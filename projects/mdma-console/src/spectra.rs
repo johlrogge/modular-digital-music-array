@@ -191,6 +191,17 @@ async fn spectrum_of(
     }
 }
 
+/// An error answer. A 404 is never cached (`no-store`, like `assets::not_found`): the spectrum may be
+/// computed later, and the browser must ask again then. Other errors carry no cache header.
+fn refused(status: StatusCode, text: impl Into<String>) -> Response {
+    let mut res = (status, text.into()).into_response();
+    if status == StatusCode::NOT_FOUND {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
+}
+
 /// `GET <BASE>/:hex/meta`
 pub async fn spectrum_meta(
     State(state): State<Arc<AppState>>,
@@ -198,7 +209,7 @@ pub async fn spectrum_meta(
 ) -> Response {
     match spectrum_of(&state, &hex).await {
         Ok(spectrum) => immutable(axum::Json(Meta::of(&spectrum)).into_response()),
-        Err(refusal) => refusal.into_response(),
+        Err((status, text)) => refused(status, text),
     }
 }
 
@@ -215,7 +226,7 @@ pub async fn spectrum_tile(
     };
     let spectrum = match spectrum_of(&state, &hex).await {
         Ok(spectrum) => spectrum,
-        Err(refusal) => return refusal.into_response(),
+        Err((status, text)) => return refused(status, text),
     };
     match spectrum.tile(level, tile) {
         Ok(bytes) => {
@@ -226,7 +237,7 @@ pub async fn spectrum_tile(
             );
             immutable(res)
         }
-        Err(e) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+        Err(e) => refused(StatusCode::NOT_FOUND, e.to_string()),
     }
 }
 
@@ -403,7 +414,8 @@ mod tests {
         ] {
             let res = send_get(test_app_in(music.path()), &path, None).await;
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
-            assert!(res.headers().get(header::CACHE_CONTROL).is_none(), "{path}");
+            // Never cached: the spectrum may be computed a moment later.
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store", "{path}");
             body_text(res).await;
         }
     }
