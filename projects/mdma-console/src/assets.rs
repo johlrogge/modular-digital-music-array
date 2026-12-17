@@ -118,6 +118,16 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/waveformLogic.js"),
     },
     Asset {
+        path: "js/waveformDraw.js",
+        content_type: JS,
+        body: include_str!("../static/js/waveformDraw.js"),
+    },
+    Asset {
+        path: "js/waveform.js",
+        content_type: JS,
+        body: include_str!("../static/js/waveform.js"),
+    },
+    Asset {
         path: "js/narrow.js",
         content_type: JS,
         body: include_str!("../static/js/narrow.js"),
@@ -418,7 +428,9 @@ mod tests {
     // page" on that page (ADR-013 amendment 2026-12-15: paging, per-group results, the run summary,
     // no overlapping actions during a run, accessible toggles).
     // 200 KiB: overview waveform logic (beat grid editor 1d-2, ADR-067 §10); measured 202143 B.
-    const JS_BUDGET_GZ: usize = 200 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 200 to 205 KiB (measured 209229 B) for drawing the overview waveform in the preview (beat grid
+    // editor 1d-3, ADR-067 section 10): waveformDraw.js, waveform.js and the timeline wiring (picker, Compute action).
+    const JS_BUDGET_GZ: usize = 205 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

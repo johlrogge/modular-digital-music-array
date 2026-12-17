@@ -163,6 +163,27 @@ export const keyText = (k) => (k && k[keyNotation]) || "";
 
 export { plural }; // defined in format.js; the other modules keep importing it via core.js
 export const enc = (s) => encodeURIComponent(s);
+
+/**
+ * One request per key: the promise `make()` returned the first time, kept in `map`. A failed one is dropped, so
+ * the next call asks again. Clear the map to forget what was fetched.
+ * @template T
+ * @param {Map<string, Promise<T>>} map
+ * @param {string} key
+ * @param {() => Promise<T>} make
+ * @returns {Promise<T>}
+ */
+export function cachedPromise(map, key, make) {
+  let p = map.get(key);
+  if (!p) {
+    p = make().catch((e) => {
+      map.delete(key);
+      throw e;
+    });
+    map.set(key, p);
+  }
+  return p;
+}
 /** The address of playlist `name`'s page, or of its sub page (`sub`: "edit"). */
 export const playlistHref = (name, sub) => "#/playlist/" + enc(name) + (sub ? "/" + sub : "");
 

@@ -681,6 +681,15 @@ button.bc-badge{cursor:pointer}
 .tl-phrase,.tl-tick{position:absolute;top:0;bottom:0;width:1px;background:var(--line);pointer-events:none}
 .tl-phrase{background:var(--text-3)}
 .tl-tick{width:2px;top:50%;background:var(--text-2)}
+/* The waveform strip is always dark, like a CDJ screen, in both themes. Its background is BG in js/waveformDraw.js: change both together. Lines on it are white with a dark halo, so they show on white, on colour and on black. */
+.tl-bar.wf{height:56px;background:#15171b}
+.tl-canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.tl-head{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--accent);box-shadow:0 0 0 1px rgba(0,0,0,.55);pointer-events:none}
+.tl-bar.wf .tl-phrase,.tl-bar.wf .tl-tick{background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.55)}
+.tl-wf-row{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2);margin-top:var(--s-2);font-size:var(--fs-xs);color:var(--text-3)}
+.tl-wf-row .btn{min-height:32px;padding:0 10px}
+.tl-profile{min-height:32px;max-width:100%;padding:0 8px;border-radius:var(--r-xs);border:1px solid var(--line);background:var(--surface-2);color:var(--text);font:inherit}
+@media (max-width:479px){.tl-bar.wf{height:44px}}
 .tl-ctl{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-2);margin-top:var(--s-2)}
 .tl-ctl .btn{min-height:38px;padding:0 12px}
 .tl-time{margin-left:auto;font-size:var(--fs-xs);color:var(--text-3)}

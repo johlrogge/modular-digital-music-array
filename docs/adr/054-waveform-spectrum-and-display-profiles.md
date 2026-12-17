@@ -147,6 +147,18 @@ The display is an **energy sum** over third-octave bands weighted by an idealise
 
 No lockstep release is needed: the new fields are additive and every route and request is new.
 
+### As built (W6 / beat grid editor 1d-3, 2026-12-17)
+
+The overview waveform in the console's preview (ADR-067 §10) differs from the plan above in these ways:
+
+- **The strip is always dark** (CDJ screen look) in both themes. This supersedes "the theme changes only the background" of §5 for the strip: only the page around it follows the theme.
+- **The profile choice is per browser** (localStorage `mdma-waveform-profile`, a picker on the overview listing the profiles by name) until W5 makes it per node; the default is the node's `active` profile, also when storage is unavailable or the remembered id is gone.
+- **Progress** is the played part under a translucent black wash plus an accent playhead line; no solid fill over the waveform.
+- **The overview never draws beats or bars**, only phrase lines and cue ticks/pins on top. One duration, the spectrum's `frames / sample_rate`, places the waveform, the phrase lines, the pins, the playhead and seeks; the player's total is used only when there is no spectrum.
+- **Caching is per whole track, not per tile and level:** meta and the tiles of the chosen level are fetched once per spectrum, and one offscreen surface is rendered per (spectrum, width, height, profile); a redraw only copies it. Only the newest surface of a spectrum is kept, and everything is forgotten when the previewed track changes or the preview ends.
+- **Compute waveform.** Without a spectrum (no `spectrum_url`, or meta 404) the bar stays plain with a "No waveform yet" hint and a "Compute waveform" action, which calls `POST /api/tracks/:hash/waveform` (an addition to §4.3's API list): 202 `{"status":"queued"}` or 200 `{"status":"complete"}`, 404 for an unknown track. After "queued" the spectrum is asked for again after 5, 10, 20 and 40 s (the catalogue is re-read first if the track had no `spectrum_url`), then the row says "Not available yet" and stops; a spectrum can be missing for good (for instance when the disk is too full). "complete" re-reads once and shows no action if there is still nothing. A 502 means a node too old for the route: the action is hidden quietly. A missing spectrum is never an error toast; 5xx loading the spectrum or a tile is shown as "Waveform unavailable (status)".
+- The spectrum routes answer 404 with `Cache-Control: no-store`, so a spectrum computed a moment later is seen.
+
 ## Alternatives considered
 
 - **Compute a stored waveform per profile** (option 1, ADR-036's sketch): every new or edited profile means a library-wide recompute. Rejected.
