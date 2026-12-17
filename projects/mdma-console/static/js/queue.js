@@ -135,7 +135,8 @@ function clearQueue() {
   else go();
 }
 
-function updateCounts() {
+/** Show the Up next count on every [data-qcount] pill (hidden when Up next is empty). */
+export function updateCounts() {
   const n = store.player.queue.length;
   for (const e of $$("[data-qcount]")) {
     e.textContent = n ? String(n) : "";

@@ -766,11 +766,43 @@ function toastUndo(msg, before, after) {
 // The requests of queue actions that wait for their answer. A repeat of the same action on the same
 // set (a held key, a double click, an impatient tap) is ignored while it is pending: a queue request
 // is not idempotent, so a second one would queue the set twice.
-const pending = new Set();
+// The second click of a double click lands after a fast answer (and often on a button the answer
+// redrew), so a request also stays blocked for SETTLE_MS after it was answered.
+export const SETTLE_MS = 600;
+let clock = () => performance.now();
 const requestKey = (set, action) => JSON.stringify(set(action));
 
-/** Whether `action` ("next", "last", "replace", "now") on `set` is waiting for its answer: its buttons and menu items show it. */
-export const queueBusy = (set, action) => pending.has(requestKey(set, action));
+/**
+ * Which requests are out or only just answered. `inFlight(key)`: waiting for the answer (what the UI
+ * shows). `held(key)`: in flight or answered less than `settleMs` ago (what refuses a repeat; the
+ * window is an invisible double-click filter). Both are pure reads. `begin` first drops the entries
+ * whose window is over, so the map does not grow. `end` starts the window, whatever the outcome.
+ */
+export function requestGuard({ now, settleMs }) {
+  const seen = new Map(); // request key -> null while waiting, else the time it was answered
+  const over = (answered) => answered !== null && now() - answered >= settleMs;
+  return {
+    inFlight: (key) => seen.get(key) === null,
+    held: (key) => seen.has(key) && !over(seen.get(key)),
+    begin(key) {
+      for (const [k, answered] of seen) if (over(answered)) seen.delete(k);
+      seen.set(key, null);
+    },
+    end: (key) => seen.set(key, now()),
+    reset: () => seen.clear(),
+  };
+}
+
+const guard = requestGuard({ now: () => clock(), settleMs: SETTLE_MS });
+/** Replace the clock the settle window reads (for tests). Does not forget requests. */
+export const setQueueClock = (now) => {
+  clock = now;
+};
+/** Forget every request, in flight or settling (for tests). */
+export const resetQueueGuard = () => guard.reset();
+
+/** Whether `action` ("next", "last", "replace", "now") on `set` is waiting for its answer: its buttons and menu items show it. The settle window after the answer is not shown. */
+export const queueBusy = (set, action) => guard.inFlight(requestKey(set, action));
 
 /** The toast of a change with `previous`: Undo puts it back. */
 function undoToast(body, msg) {
@@ -794,8 +826,8 @@ export function playNowToast(body, msg, say = toast) {
 async function queueAction(action, set, subject, done, announce = undoToast) {
   const request = set(action);
   const key = JSON.stringify(request);
-  if (pending.has(key)) return false;
-  pending.add(key);
+  if (guard.held(key)) return false;
+  guard.begin(key);
   try {
     const body = await queueCall(...request);
     if (!body) return false;
@@ -804,7 +836,7 @@ async function queueAction(action, set, subject, done, announce = undoToast) {
       return true;
     });
   } finally {
-    pending.delete(key);
+    guard.end(key); // a failed request starts the window too, deliberately: a retry is the user's next click, not the double click's
   }
 }
 

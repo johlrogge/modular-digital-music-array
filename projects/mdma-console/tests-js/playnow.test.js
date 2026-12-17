@@ -1,6 +1,6 @@
 // Play now is always offered and always plays; opening a row or a menu never touches playback.
 // fetch is stubbed; the DOM does not exist, so only what needs none is exercised.
-import { store, actions, setOf, playNowToast } from "../static/js/core.js";
+import { store, actions, setOf, playNowToast, setQueueClock, resetQueueGuard, SETTLE_MS } from "../static/js/core.js";
 import { trackMenuItems, enterAction, PLAY_NOW_QUICK } from "../static/js/lists.js";
 
 function same(actual, expected) {
@@ -92,13 +92,19 @@ Deno.test("choosing Move to bin deletes that one track at once, no confirm", asy
 });
 
 Deno.test("choosing Play now sends one queue request with action now, whatever the player does", async () => {
+  let t = 0;
+  setQueueClock(() => t);
+  resetQueueGuard();
   for (const [state, preview] of STATES) {
     const calls = await requests(state, preview, () => trackMenuItems(null, track("sha256:a"), null)[0][2]());
     same(calls, [["/api/queue", { action: "now", hashes: ["sha256:a"] }]]);
+    t += SETTLE_MS; // the next state is a new moment: a repeat then is not a double click
   }
 });
 
 Deno.test("Play now on a set sends its hashes in order", async () => {
+  setQueueClock(() => 0);
+  resetQueueGuard();
   const calls = await requests("playing", null, () => actions.playNow(setOf([track("sha256:a"), track("sha256:b")]), "Album"));
   same(calls, [["/api/queue", { action: "now", hashes: ["sha256:a", "sha256:b"] }]]);
 });
