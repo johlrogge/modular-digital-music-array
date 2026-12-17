@@ -222,12 +222,100 @@ Deno.test("node jump: a seek during a pending request replaces it", () => {
   eq([r.action, r.follower.requestedAt], [{ type: "seek", atMs: 90000 + L }, T + 1000]);
 });
 
-Deno.test("node jump: ±100 ms of jitter in the updates is no jump", () => {
-  for (const [ms, at] of [[11100, T + 1000], [10900, T + 1000], [11000, T + 1100], [11000, T + 900]]) {
-    const seen = observeNode(following().clock, node(ms), at, true);
-    eq(seen.jumped, false);
+Deno.test("node jump: jitter, late and bunched updates are no jump; a seek back or far ahead is", () => {
+  for (const [ms, at] of [[11100, T + 1000], [10900, T + 1000], [11000, T + 1100], [11000, T + 900], [11000, T + 1300], [13000, T + 1000]]) {
+    eq(observeNode(following().clock, node(ms), at, true).jumped, false);
   }
-  eq(observeNode(following().clock, node(11300), T + 1000, true).jumped, true);
+  eq(observeNode(following().clock, node(13100), T + 1000, true).jumped, true);
+  eq(observeNode(following().clock, node(9000), T + 1000, true).jumped, true);
+});
+
+/** Feed updates `[position, arrival, element position]` to a follower; the actions' types, and the follower. */
+function feed(updates, f = following()) {
+  const types = [];
+  for (const [ms, at, el] of updates) {
+    const r = tick(f, node(ms), element(el), at);
+    types.push(r.action.type);
+    f = r.follower;
+  }
+  return { types, f };
+}
+
+/** The element is where the node truly is: 10 s at T, running on. */
+const truly = (at) => 10000 + (at - T);
+
+Deno.test("late update (handled 300 ms late): no seek, the element is not replayed", () => {
+  eq(feed([[11000, T + 1300, truly(T + 1300)]]).types, ["none"]);
+});
+
+Deno.test("bunched updates (the second right after the first, 1 s further on): no seek", () => {
+  eq(feed([[11000, T + 1000, truly(T + 1000)], [12000, T + 1010, truly(T + 1010)]]).types, ["none", "none"]);
+});
+
+Deno.test("a bunched pair with 1050 ms between its positions is no jump", () => {
+  const a = observeNode(following().clock, node(11000), T + 1000, true);
+  eq(observeNode(a.clock, node(12050), T + 1010, true, a.samples).jumped, false);
+});
+
+Deno.test("repeated bunching (two ticks arrive together every 2 s): no seek in 8 ticks", () => {
+  const updates = [];
+  for (let m = 1; m <= 4; m++) {
+    const at = T + 2000 * m;
+    updates.push([10000 + 2000 * m - 1000, at, truly(at)], [10000 + 2000 * m, at + 5, truly(at + 5)]);
+  }
+  eq(feed(updates).types, Array(8).fill("none"));
+});
+
+Deno.test("steady delivery latency of 300 and of 600 ms: never a seek, however long it lasts", () => {
+  for (const latency of [300, 600]) {
+    const updates = [];
+    for (let i = 1; i <= 12; i++) updates.push([10000 + 1000 * i, T + 1000 * i + latency, truly(T + 1000 * i + latency)]);
+    eq(feed(updates).types, Array(12).fill("none"));
+  }
+});
+
+Deno.test("a small element lead (under BACK_SEEK_MS) is not replayed; a larger one is resynced", () => {
+  eq(feed([1, 2, 3, 4, 5].map((i) => [10000 + 1000 * i, T + 1000 * i, truly(T + 1000 * i) + 600])).types, Array(5).fill("none"));
+  eq(feed([1, 2, 3].map((i) => [10000 + 1000 * i, T + 1000 * i, truly(T + 1000 * i) + 900])).types, ["none", "none", "seek"]);
+});
+
+/** Updates 1..n at 1 s steps; from tick 3 the node's position is shifted by `shift`, the element is not. */
+const seekedOnNode = (shift, n) => [...Array(n).keys()].map((k) => [10000 + 1000 * (k + 1) + (k + 1 >= 3 ? shift : 0), T + 1000 * (k + 1), truly(T + 1000 * (k + 1))]);
+
+Deno.test("a 0.5 s forward seek on the node is no jump, but the drift rule catches it", () => {
+  const { types } = feed(seekedOnNode(500, 6));
+  eq(types.slice(0, 3), ["none", "none", "none"]);
+  eq(types.includes("seek"), true);
+  eq(types.filter((t) => t === "seek").length, 1);
+});
+
+Deno.test("a 0.8 s backward seek on the node is no jump, but the drift rule catches it", () => {
+  const { types } = feed(seekedOnNode(-800, 9));
+  eq(types.slice(0, 4), ["none", "none", "none", "none"]);
+  eq(types.filter((t) => t === "seek").length, 1);
+});
+
+Deno.test("a real seek back on the node is followed once, at once", () => {
+  const r = tick(following(), node(5000), element(11000), T + 1000);
+  eq(r.action, { type: "seek", atMs: 5000 + L });
+  eq(tick(r.follower, node(6000), element(5000 + L), T + 2000).action, { type: "none" });
+});
+
+Deno.test("a real forward jump of several seconds is followed once, at once", () => {
+  const r = tick(following(), node(40000), element(11000), T + 1000);
+  eq(r.action, { type: "seek", atMs: 40000 + L });
+  eq(tick(r.follower, node(41000), element(40000 + L), T + 2000).action, { type: "none" });
+});
+
+Deno.test("a false alarm (the element is where the node is) seeks nothing", () => {
+  eq(tick(following(), node(40000), element(40000), T + 1000).action, { type: "none" });
+});
+
+Deno.test("pause and resume with a late first update: no jump", () => {
+  // Paused 1.5 s after the last update: the clock's base overshoots the node's own 11200.
+  const paused = look(following(), node(11200, { state: "paused" }), element(11200, { paused: true }), T + 1500).follower;
+  const resumed = look(paused, node(11200), element(11200, { paused: true }), T + 5000).follower;
+  eq(observeNode(resumed.clock, node(11200), T + 5100, true, resumed.samples).jumped, false);
 });
 
 Deno.test("node jump: a repeated position is a stall, not a jump", () => {
@@ -245,12 +333,12 @@ Deno.test("element drift over JUMP_MS while the node runs steadily: resync at on
 Deno.test("median of 3: two drifts over 250 ms wait, the third resyncs", () => {
   let f = following();
   for (const i of [1, 2]) {
-    const r = steady(f, i, 400);
+    const r = steady(f, i, -400);
     eq(r.action, { type: "none" });
     f = r.follower;
   }
-  eq(f.drifts, [400, 400]);
-  eq(steady(f, 3, 400).action, { type: "seek", atMs: 13000 + L });
+  eq(f.drifts, [-400, -400]);
+  eq(steady(f, 3, -400).action, { type: "seek", atMs: 13000 + L });
 });
 
 Deno.test("median of 3: one stray drift among small ones does not resync; behind counts like ahead", () => {
@@ -261,9 +349,9 @@ Deno.test("median of 3: one stray drift among small ones does not resync; behind
 });
 
 Deno.test("median of 3: at most one resync per RESYNC_GAP_MS", () => {
-  const near = following({ drifts: [400, 400], lastResync: T + 1000 - RESYNC_GAP_MS + 1 });
-  eq(steady(near, 1, 400).action, { type: "none" });
-  eq(steady({ ...near, lastResync: T + 1000 - RESYNC_GAP_MS }, 1, 400).action.type, "seek");
+  const near = following({ drifts: [-400, -400], lastResync: T + 1000 - RESYNC_GAP_MS + 1 });
+  eq(steady(near, 1, -400).action, { type: "none" });
+  eq(steady({ ...near, lastResync: T + 1000 - RESYNC_GAP_MS }, 1, -400).action.type, "seek");
 });
 
 Deno.test("the drift is measured only on a position update, not on other events", () => {
