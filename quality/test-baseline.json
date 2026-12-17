@@ -420,6 +420,10 @@
       "tests": 23,
       "line_coverage_pct": 99.05
     },
+    "waveform-profile": {
+      "tests": 22,
+      "line_coverage_pct": 99.09
+    },
     "wifi-config": {
       "tests": 56,
       "line_coverage_pct": 94.26
