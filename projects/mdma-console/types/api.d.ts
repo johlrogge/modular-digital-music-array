@@ -28,8 +28,43 @@ export interface ApiTrack {
   added: string | null;
   /** Where to get its cover: `/covers/<hex>`, or the legacy `/cover/<track hash>`; null for none. */
   cover_url: string | null;
+  /** Base of its spectrum routes, `/spectra/v1/<hex>` (add `/meta` or `/<level>/<tile>`); null when it has no AudioHash. The file may still be missing (404). */
+  spectrum_url: string | null;
   /** The marks it carries live; "liked" for the default one. */
   marks: string[];
+}
+
+/**
+ * GET `<spectrum_url>/meta` (spectra.rs; 404 when the node has no spectrum file for the track).
+ * Tiles are GET `<spectrum_url>/<level>/<tile>` for `0 <= tile < levels[level].tiles`: an
+ * `application/octet-stream` body of `entry_bytes * n` bytes, entry-major (per entry the peak,
+ * then one energy code per band), `n <= tile_entries`. 400 for a malformed level or tile, 404
+ * past the end. Both are immutable (cache for good).
+ */
+export interface SpectrumMeta {
+  /** The file format version. */
+  version: number;
+  /** Entries a second at level 0. */
+  per_second: number;
+  sample_rate: number;
+  frames: number;
+  /** Entries at level 0. */
+  entries: number;
+  /** Entries in a full tile, at every level. */
+  tile_entries: number;
+  /** Bytes of an entry: 1 + bands. */
+  entry_bytes: number;
+  bands: number;
+  /** Levels 0 to 8, finest first. */
+  levels: SpectrumLevel[];
+}
+
+export interface SpectrumLevel {
+  level: number;
+  /** `per_second / 2^level` */
+  per_second: number;
+  entries: number;
+  tiles: number;
 }
 
 /** GET /api/player (player.rs). `output` is null when the node cannot say. */

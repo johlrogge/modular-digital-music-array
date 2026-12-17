@@ -6524,6 +6524,7 @@ dependencies = [
  "library-search",
  "mdma-client",
  "media-protocol",
+ "music-primitives",
  "nng",
  "nng-transport",
  "playlist-import",
@@ -6537,6 +6538,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "source-protocol",
+ "spectrum-store",
  "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
@@ -6546,6 +6548,7 @@ dependencies = [
  "tower-http 0.5.2",
  "tracing",
  "tracing-subscriber",
+ "waveform",
 ]
 
 [[package]]

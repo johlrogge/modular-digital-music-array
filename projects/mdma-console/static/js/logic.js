@@ -604,6 +604,7 @@ export function placeholderTrack(hash) {
     duration_secs: null,
     added: null,
     cover_url: null,
+    spectrum_url: null,
     marks: [],
   };
 }

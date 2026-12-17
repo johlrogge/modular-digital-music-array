@@ -36,7 +36,7 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
    - `peak`: the largest `|mid|` in the window, `round(clamp(peak, 0, 1) · 255)` (the waveform's height); the envelope's peak;
    - `band[0..28]`: the band's energy (mean of `y²` of the filtered mid over the window; 0 dB = a full-scale square), `code = clamp(round(2 · 10·log10(ms)) + 255, 0, 255)`, so `dB = (code − 255) / 2`: 0.5 dB steps from −127 to 0 dBFS, code 0 = silence.
    - No RMS plane: the total energy is the sum of the bands.
-4. **Time resolution: 150 entries a second,** with the envelope's windows and counts (`ceil(frames·150/rate)`), so the editor lines up with the envelope and cdj-media. No stored pyramid: coarser levels are made per tile request (§4.6) and cached.
+4. **Time resolution: 150 entries a second,** with the envelope's windows and counts (`ceil(frames·150/rate)`), so the editor lines up with the envelope and cdj-media. No stored pyramid: coarser levels are made per tile request (§4.6). "Cached" means the decoded level 0 of the last 4 spectra in the console's memory (checked against the file's identity on every request) plus HTTP `immutable`; levels are not memoised server-side.
 
 ### 2. Storage
 
