@@ -5944,6 +5944,7 @@ dependencies = [
  "nng",
  "nng-transport",
  "notify",
+ "playback-probe",
  "playlist-edit",
  "pretty_assertions",
  "private-file",
@@ -5960,6 +5961,7 @@ dependencies = [
  "tracing",
  "track-formatter",
  "track-spectrum",
+ "wav-parts",
 ]
 
 [[package]]
@@ -8086,6 +8088,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "wav-parts",
 ]
 
 [[package]]

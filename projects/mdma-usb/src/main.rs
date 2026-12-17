@@ -91,7 +91,7 @@ struct Args {
 
     /// The capture spool (ADR-044): finished sessions of mdma-capture are adopted from here, and
     /// a session that records counts as playing for the encoder's budget
-    #[arg(long, default_value = "/music/capture")]
+    #[arg(long, default_value = playback_probe::DEFAULT_CAPTURE_SPOOL)]
     capture_spool: PathBuf,
 
     /// Which recording device each capture input is (settings, ADR-044 §3; the package's INSTALL

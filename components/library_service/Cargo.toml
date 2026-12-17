@@ -46,6 +46,9 @@ stainless-facts = { version = "0.7.0", features = ["io"] }
 # IPC
 nng = "1.0"
 
+# What the identity lane paces by (ADR-013 amendment 2026-12-07 §1)
+playback-probe = { workspace = true }
+
 # Thread CPU/IO priority for the identity backfill worker
 libc = { workspace = true }
 
@@ -69,3 +72,5 @@ nng-transport = { workspace = true, features = ["test-support"] }
 lofty = "0.18"
 # Builds the AIFF files of the conversion worker tests in memory
 audio-fixtures = { workspace = true }
+# A capture session that records, for the identity lane's verdict
+wav-parts = { workspace = true }
