@@ -157,7 +157,7 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
  * Alt+Up / Alt+Down. `from` and `to` are the rows' own `at` indexes (a row without one: its place); via.focus is
  * set when the keyboard asked, so the owner can put the focus back on the row at `to`. Every row <li> has data-at.
  * o.initial: rows to draw first. o.storage: { get, set } for the widths (default: localStorage).
- * The rest (sub, quick, extra, end, decorate, preview, previewing, number, markCurrent) goes to trackRow.
+ * The rest (sub, quick, extra, end, decorate, previews, number, markCurrent) goes to trackRow.
  * Returns { count(), destroy() }.
  */
 export function trackList(container, rows, o = {}) {

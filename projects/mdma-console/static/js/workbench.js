@@ -24,13 +24,14 @@
 // version but the position of a list that has since changed.
 //
 // Preview: a click never interrupts playback irreversibly. The one interruption is preview, which
-// always offers Back to what was playing, and this is the one page that offers it. A click on a row
+// always offers Back to what was playing; every track menu offers it (P, ADR-031 A6), and this is the
+// one page where a plain click previews. A click on a row
 // (either pane) previews its track; a click on the previewing row pauses or resumes it; Back, B or
 // the toast's Back action ends it. What a preview holds and goes back to is the node's (ADR-031),
 // and so is which track is the preview: every row of it shows as previewing. The previewing row
 // expands into a timeline (timeline.js): seek, cues, bar lines and beat steps.
-import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, actions, editPlaylist, revertPlaylist } from "./core.js";
-import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
+import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { isPreviewOf, trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
 import { emptyNote, rowStep, setRove } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
@@ -139,18 +140,10 @@ function viewWorkbench(root, params) {
 
   // A row is previewing when the node says its track is the preview: every row of that track, in
   // both panes, whoever started the preview and however the page got here.
-  const isPreviewing = (t) => !!store.player.preview && store.player.now === t.hash;
-  const preview = (t) => actions.preview(t.hash, trackTitle(t));
-  // The row's menu item says what the click would do (lists.js does it from the same state).
-  const previewItem = (t) => {
-    const playing = store.player.state === "playing";
-    if (!isPreviewing(t)) return ["play", "Preview (P)", () => preview(t)];
-    return playing ? ["pause", "Pause preview (P)", actions.pause] : ["play", "Resume preview (P)", actions.resume];
-  };
-  const previewRow = { preview, previewing: isPreviewing };
+  const previewRow = { previews: true };
   /** A row that is previewing gets the timeline under it. */
   const withTimeline = (li, row, t) => {
-    if (isPreviewing(t)) timeline(li, t);
+    if (isPreviewOf(t.hash, store.player)) timeline(li, t);
   };
 
   const undoBtn = historyButton("Undo", "left", undo, () => undoIt(), () => busy);
@@ -368,7 +361,7 @@ function viewWorkbench(root, params) {
         sub: "artist",
         quick: { label: "Add", run: addTrack }, // swipe right
         end: (t) => [tool("plus", "Add " + quoted(t), () => addTrack(t))],
-        extra: (t) => [previewItem(t), ["plus", "Add to playlist", () => addTrack(t), "primary"]],
+        extra: (t) => [["plus", "Add to playlist", () => addTrack(t), "primary"]],
       },
       empty: { missing: () => NO_MUSIC, none: NONE },
     });
@@ -384,7 +377,7 @@ function viewWorkbench(root, params) {
         ...previewRow,
         reorder,
         end: (t) => [tool("trash", "Remove " + quoted(t) + " (Del)", () => remove(t))],
-        extra: (t) => [previewItem(t), ["trash", "Remove from playlist (Del)", () => remove(t)]],
+        extra: (t) => [["trash", "Remove from playlist (Del)", () => remove(t)]],
         decorate: (li, row, t) => {
           editable(li, row, t);
           withTimeline(li, row, t);

@@ -12,7 +12,7 @@
 import { $, $$, actions, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
 import { failure } from "./errors.js";
 import { fmt } from "./format.js";
-import { markTarget, stepKeyDir } from "./logic.js";
+import { isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, prepareSurface, profilesOnce, requestWaveform } from "./waveform.js";
 import { chosenProfile, computeNote, devicePx, fracOf, nextRecheck, outcomeOf, paintFrame, rememberProfile, spanMs } from "./waveformDraw.js";
@@ -79,7 +79,7 @@ async function spectrumOf(t) {
   }
 }
 
-const previewing = (hash) => !!store.player.preview && store.player.now === hash;
+const previewing = (hash) => isPreviewOf(hash, store.player);
 
 /** Draw again every timeline of `hash` with `spec` (default: what it has), e.g. after a state change. */
 function repaint(hash, spec) {
