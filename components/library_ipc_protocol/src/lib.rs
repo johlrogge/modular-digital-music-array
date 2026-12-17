@@ -683,6 +683,17 @@ pub enum ProtocolError {
     #[error("internal error: {message}")]
     Internal { message: String },
 
+    /// An `IdentityBackfill` that would compute spectra for which the disk has no room (plus
+    /// its reserve). Nothing was started.
+    #[error(
+        "not enough free disk space for the spectra: about {needed} needed (with a reserve), \
+         {free} free"
+    )]
+    InsufficientSpace {
+        needed: storage_primitives::ByteSize,
+        free: storage_primitives::ByteSize,
+    },
+
     #[error("playlist not found: {name}")]
     PlaylistNotFound { name: String },
 
@@ -1365,7 +1376,9 @@ pub enum LibraryRequest {
     /// Start the explicit identity-hash backfill (AudioHash, and PcmHash when
     /// `include_pcm`) for tracks that lack the requested hash fact. When
     /// `include_duration`, tracks that lack the exact `DurationMs` fact get it too
-    /// (read from the tags, no decode). The scope's fields sit flat in the request.
+    /// (read from the tags, no decode). When `include_spectrum`, tracks whose AudioHash has
+    /// no valid spectrum file get one (a decode; refused with `InsufficientSpace` when the
+    /// disk lacks room). The scope's fields sit flat in the request.
     ///
     /// Runs on a low-priority background worker in the library service and never
     /// blocks other requests. If a run is already in progress it is left alone and
@@ -2229,6 +2242,11 @@ pub struct IdentityBackfillScope {
     /// nodes that predate it.
     #[serde(default)]
     pub include_duration: bool,
+    /// Also the fine spectrum of every track whose AudioHash has no valid spectrum file
+    /// (ADR-054 §2.4): a file in the spectrum store, not a fact. Absent from clients and
+    /// nodes that predate it.
+    #[serde(default)]
+    pub include_spectrum: bool,
 }
 
 impl IdentityBackfillScope {
@@ -2236,11 +2254,12 @@ impl IdentityBackfillScope {
     pub const ALL: Self = Self {
         include_pcm: true,
         include_duration: true,
+        include_spectrum: true,
     };
 }
 
 impl std::fmt::Display for IdentityBackfillScope {
-    /// `AudioHash [+ PcmHash] [+ DurationMs]`.
+    /// `AudioHash [+ PcmHash] [+ DurationMs] [+ Spectrum]`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AudioHash")?;
         if self.include_pcm {
@@ -2248,6 +2267,9 @@ impl std::fmt::Display for IdentityBackfillScope {
         }
         if self.include_duration {
             f.write_str(" + DurationMs")?;
+        }
+        if self.include_spectrum {
+            f.write_str(" + Spectrum")?;
         }
         Ok(())
     }
@@ -2285,6 +2307,13 @@ pub enum IdentityBackfillStatus {
     Done(IdentityBackfillProgress),
     /// The last run was cancelled; progress is kept and a new run resumes.
     Cancelled(IdentityBackfillProgress),
+    /// The last run stopped on an error that every further track would meet (the disk is
+    /// full): `last_error` says which. Progress is kept and a new run resumes.
+    Failed(IdentityBackfillProgress),
+    /// A state of a newer node that this build does not know (so the next state added does
+    /// not break the clients that poll for it). Never sent by a node of this build.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Answer to `IdentityBackfill`.
@@ -3365,7 +3394,8 @@ mod tests {
                 scope,
                 IdentityBackfillScope {
                     include_pcm: true,
-                    include_duration: false
+                    include_duration: false,
+                    include_spectrum: false
                 }
             ),
             other => panic!("unexpected request: {other:?}"),
@@ -3375,8 +3405,22 @@ mod tests {
                 .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"type":"IdentityBackfill","include_pcm":true,"include_duration":true})
+            serde_json::json!({"type":"IdentityBackfill","include_pcm":true,"include_duration":true,"include_spectrum":true})
         );
+
+        // A client that predates the spectrum asks for none, and an old node's progress says none.
+        let before_spectrum = parse_request(
+            br#"{"type":"IdentityBackfill","include_pcm":false,"include_duration":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            before_spectrum,
+            LibraryRequest::IdentityBackfill(IdentityBackfillScope {
+                include_duration: true,
+                include_spectrum: false,
+                ..
+            })
+        ));
 
         let old_progress: IdentityBackfillProgress = serde_json::from_str(
             r#"{"include_pcm":true,"total":1,"done":0,"failed":0,"skipped":0,"last_error":null}"#,
@@ -3390,8 +3434,31 @@ mod tests {
         assert_eq!(IdentityBackfillScope::default().to_string(), "AudioHash");
         assert_eq!(
             IdentityBackfillScope::ALL.to_string(),
-            "AudioHash + PcmHash + DurationMs"
+            "AudioHash + PcmHash + DurationMs + Spectrum"
         );
+        let spectrum_only = IdentityBackfillScope {
+            include_spectrum: true,
+            ..Default::default()
+        };
+        assert_eq!(spectrum_only.to_string(), "AudioHash + Spectrum");
+    }
+
+    #[test]
+    fn a_refusal_for_lack_of_space_names_what_is_needed_and_what_is_free() {
+        let refusal = ProtocolError::InsufficientSpace {
+            needed: storage_primitives::ByteSize::from_gb(5),
+            free: storage_primitives::ByteSize::from_gb(3),
+        };
+        let json = serde_json::to_string(&LibraryResponse::Error(refusal.clone())).unwrap();
+        match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
+            LibraryResponse::Error(back) => {
+                assert!(matches!(back, ProtocolError::InsufficientSpace { .. }));
+                assert_eq!(back.to_string(), refusal.to_string());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let text = refusal.to_string();
+        assert!(text.contains("not enough free disk space"), "{text}");
     }
 
     #[test]
@@ -3401,6 +3468,7 @@ mod tests {
             IdentityBackfillStatus::Running(progress()),
             IdentityBackfillStatus::Done(progress()),
             IdentityBackfillStatus::Cancelled(progress()),
+            IdentityBackfillStatus::Failed(progress()),
         ] {
             let json =
                 serde_json::to_string(&LibraryResponse::IdentityBackfillStatus(status.clone()))
@@ -3413,6 +3481,24 @@ mod tests {
         let json = serde_json::to_value(IdentityBackfillStatus::Running(progress())).unwrap();
         assert_eq!(json["state"], "running");
         assert_eq!(json["total"], 5);
+    }
+
+    #[test]
+    fn a_state_of_a_newer_node_decodes_as_unknown() {
+        let status: IdentityBackfillStatus = serde_json::from_str(
+            r#"{"state":"paused","include_pcm":false,"total":1,"done":0,"failed":0,"skipped":0,"last_error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(status, IdentityBackfillStatus::Unknown);
+        let mut json = serde_json::to_value(LibraryResponse::IdentityBackfillStatus(
+            IdentityBackfillStatus::Running(progress()),
+        ))
+        .unwrap();
+        json["data"]["state"] = "paused".into();
+        assert!(matches!(
+            serde_json::from_value::<LibraryResponse>(json).unwrap(),
+            LibraryResponse::IdentityBackfillStatus(IdentityBackfillStatus::Unknown)
+        ));
     }
 
     #[test]

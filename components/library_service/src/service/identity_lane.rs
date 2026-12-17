@@ -191,7 +191,8 @@ impl LaneClock for SystemClock {
     }
 }
 
-/// What the identity lane is built from: how it paces, and where it asks what playback does.
+/// What the lane and the runs on it are built from: how it paces, where it asks what playback
+/// does, and how it asks the disk for room.
 /// There is no default: building one dials the playback socket, so the node's `main` does it
 /// explicitly, and a test or harness names a socket of its own or fakes it.
 #[derive(Clone)]
@@ -199,6 +200,8 @@ pub struct IdentityLaneConfig {
     pub pacing: IdentityPacing,
     verdicts: Arc<dyn PlaybackVerdicts>,
     clock: Arc<dyn LaneClock>,
+    /// How much room the disk the lane's spectra go to has.
+    pub(super) free_space: storage_primitives::fs::FreeSpace,
 }
 
 impl IdentityLaneConfig {
@@ -218,7 +221,15 @@ impl IdentityLaneConfig {
             clock: Arc::new(SystemClock {
                 start: std::time::Instant::now(),
             }),
+            free_space: Arc::new(storage_primitives::fs::available_bytes),
         }
+    }
+
+    /// Test-only: the disk says how much is free as `free_space` answers.
+    #[cfg(test)]
+    pub(super) fn with_free_space(mut self, free_space: storage_primitives::fs::FreeSpace) -> Self {
+        self.free_space = free_space;
+        self
     }
 
     /// Test-only: playback idle and no real sleeping.
@@ -237,8 +248,21 @@ impl IdentityLaneConfig {
             pacing: IdentityPacing::default(),
             verdicts,
             clock,
+            // A roomy disk, whatever the machine the test runs on has.
+            free_space: Arc::new(|_| Ok(storage_primitives::ByteSize::from_tb(1))),
         }
     }
+}
+
+/// How a backfill run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunEnd {
+    /// Every item was worked.
+    Finished,
+    /// A request cancelled it.
+    Cancelled,
+    /// The work itself stopped it: an error every further item would meet (the disk is full).
+    Stopped,
 }
 
 /// What the lane hands to its caller.
@@ -253,16 +277,16 @@ pub(super) enum Item<W> {
 /// What comes next in the lane.
 enum Step<W> {
     Item(Item<W>),
-    /// The open run has no items left; `cancelled` says whether it was cancelled.
-    RunEnded {
-        cancelled: bool,
-    },
+    /// The open run has no items left, and ended this way.
+    RunEnded(RunEnd),
 }
 
 struct LaneState<W> {
     priority: VecDeque<W>,
     /// The open backfill run's queued items; `None` when no run is open.
     run: Option<VecDeque<W>>,
+    /// Why the open run was cut short, if it was (the first stop wins over a cancel).
+    cut_short: Option<RunEnd>,
     /// A thread has been claimed to work the lane.
     thread_claimed: bool,
 }
@@ -305,6 +329,7 @@ impl<W> Lane<W> {
             state: Mutex::new(LaneState {
                 priority: VecDeque::new(),
                 run: None,
+                cut_short: None,
                 thread_claimed: false,
             }),
             wake: Condvar::new(),
@@ -329,6 +354,7 @@ impl<W> Lane<W> {
             return Err(RunAlreadyOpen);
         }
         self.run_cancelled.store(false, Ordering::Relaxed);
+        state.cut_short = None;
         state.run = Some(items.into());
         self.wake.notify_all();
         Ok(())
@@ -344,8 +370,21 @@ impl<W> Lane<W> {
     /// Cancel the open run: its queued items are dropped, the item in hand ends at its
     /// boundary, and priority items are left alone.
     pub(super) fn cancel_run(&self) {
+        self.cut_run_short(RunEnd::Cancelled);
+    }
+
+    /// Stop the open run because of what its own work met (as [`cancel_run`](Self::cancel_run),
+    /// but the run ends [`RunEnd::Stopped`], and a cancel that follows does not change that).
+    pub(super) fn stop_run(&self) {
+        self.cut_run_short(RunEnd::Stopped);
+    }
+
+    fn cut_run_short(&self, reason: RunEnd) {
         let mut state = self.lock();
         self.run_cancelled.store(true, Ordering::Relaxed);
+        if state.cut_short != Some(RunEnd::Stopped) {
+            state.cut_short = Some(reason);
+        }
         if let Some(items) = state.run.as_mut() {
             items.clear();
         }
@@ -402,9 +441,8 @@ impl<W> Lane<W> {
                 Some(Some(item)) => return Some(Step::Item(Item::Backfill(item))),
                 Some(None) => {
                     state.run = None;
-                    return Some(Step::RunEnded {
-                        cancelled: self.run_cancelled(),
-                    });
+                    let end = state.cut_short.take().unwrap_or(RunEnd::Finished);
+                    return Some(Step::RunEnded(end));
                 }
                 None => state = self.wake.wait(state).unwrap(),
             }
@@ -412,13 +450,13 @@ impl<W> Lane<W> {
     }
 
     /// The lane's loop, on the lane's thread until [`shutdown`](Self::shutdown): `each` does
-    /// the work of an item, `run_ended` is told (with whether it was cancelled) when a run has
-    /// no items left, which is after the last item's pacing.
-    pub(super) fn work(&self, mut each: impl FnMut(Item<W>), mut run_ended: impl FnMut(bool)) {
+    /// the work of an item, `run_ended` is told (how it ended) when a run has no items left,
+    /// which is after the last item's pacing.
+    pub(super) fn work(&self, mut each: impl FnMut(Item<W>), mut run_ended: impl FnMut(RunEnd)) {
         while let Some(step) = self.next_step() {
             match step {
                 Step::Item(item) => self.work_item(item, &mut each),
-                Step::RunEnded { cancelled } => run_ended(cancelled),
+                Step::RunEnded(end) => run_ended(end),
             }
         }
     }
@@ -550,7 +588,7 @@ mod tests {
     #[derive(Debug, Default, PartialEq)]
     struct Seen {
         items: Vec<Item<&'static str>>,
-        ended: Vec<bool>,
+        ended: Vec<RunEnd>,
     }
 
     /// Drive the lane's loop. `each` may act on the lane (cancel, enqueue); `after_run` may
@@ -606,7 +644,7 @@ mod tests {
                 Item::Backfill("b1")
             ]
         );
-        assert_eq!(seen.ended, vec![false, false]);
+        assert_eq!(seen.ended, vec![RunEnd::Finished, RunEnd::Finished]);
     }
 
     #[test]
@@ -618,9 +656,49 @@ mod tests {
             seen,
             Seen {
                 items: vec![],
-                ended: vec![false]
+                ended: vec![RunEnd::Finished]
             }
         );
+    }
+
+    #[test]
+    fn a_stopped_run_ends_stopped_and_a_cancel_after_the_stop_does_not_change_that() {
+        let lane = lane();
+        lane.open_run(vec!["a1", "a2"]).unwrap();
+        let seen = drive(
+            &lane,
+            |item| {
+                if *item == Item::Backfill("a1") {
+                    lane.stop_run();
+                    lane.cancel_run();
+                }
+            },
+            shut_down_after(1),
+        );
+        assert_eq!(seen.items, vec![Item::Backfill("a1")]);
+        assert_eq!(seen.ended, vec![RunEnd::Stopped]);
+    }
+
+    #[test]
+    fn a_stop_does_not_carry_over_to_the_next_run() {
+        let lane = lane();
+        lane.open_run(vec!["a1"]).unwrap();
+        let seen = drive(
+            &lane,
+            |item| {
+                if *item == Item::Backfill("a1") {
+                    lane.stop_run();
+                }
+            },
+            |lane, ended| {
+                if ended == 1 {
+                    lane.open_run(vec!["b1"]).unwrap();
+                } else {
+                    lane.shutdown();
+                }
+            },
+        );
+        assert_eq!(seen.ended, vec![RunEnd::Stopped, RunEnd::Finished]);
     }
 
     #[test]
@@ -637,7 +715,7 @@ mod tests {
             shut_down_after(1),
         );
         assert_eq!(seen.items, vec![Item::Backfill("a1")]);
-        assert_eq!(seen.ended, vec![true]);
+        assert_eq!(seen.ended, vec![RunEnd::Cancelled]);
     }
 
     #[test]
@@ -660,7 +738,7 @@ mod tests {
             },
         );
         assert_eq!(seen.items, vec![Item::Backfill("a1"), Item::Backfill("b1")]);
-        assert_eq!(seen.ended, vec![true, false]);
+        assert_eq!(seen.ended, vec![RunEnd::Cancelled, RunEnd::Finished]);
     }
 
     #[test]
@@ -701,7 +779,7 @@ mod tests {
             shut_down_after(1),
         );
         assert_eq!(seen.items, vec![Item::Backfill("a1"), Item::Priority("p1")]);
-        assert_eq!(seen.ended, vec![true]);
+        assert_eq!(seen.ended, vec![RunEnd::Cancelled]);
     }
 
     #[test]
@@ -758,7 +836,7 @@ mod tests {
             seen,
             Seen {
                 items: vec![],
-                ended: vec![true]
+                ended: vec![RunEnd::Cancelled]
             }
         );
         // Not a cycle that keeps the lane alive past the test.

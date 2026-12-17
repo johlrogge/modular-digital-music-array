@@ -431,6 +431,7 @@ pub(crate) fn progress(
         scope: IdentityBackfillScope {
             include_pcm,
             include_duration: false,
+            include_spectrum: false,
         },
         total,
         done,
