@@ -439,7 +439,8 @@ mod tests {
     // Raised 206 to 207 KiB for play session Restore (ADR-017 §2.9); measured 211115 B
     // Raised 207 to 208 KiB for Preview in every track menu (ADR-031 A6) and the queue settle guard; measured 212164 B
     // Raised 208 to 210 KiB for Recently played in the queue view (ADR-017 §2.10); measured 214945 B
-    const JS_BUDGET_GZ: usize = 210 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 210 to 211 KiB with the listen-along estimator (#233) merged in; measured 215693 B
+    const JS_BUDGET_GZ: usize = 211 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
