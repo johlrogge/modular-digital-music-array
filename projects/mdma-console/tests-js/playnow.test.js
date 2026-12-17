@@ -1,6 +1,6 @@
 // Play now is always offered and always plays; opening a row or a menu never touches playback.
 // fetch is stubbed; the DOM does not exist, so only what needs none is exercised.
-import { store, actions, setOf } from "../static/js/core.js";
+import { store, actions, setOf, playNowToast } from "../static/js/core.js";
 import { trackMenuItems, enterAction, PLAY_NOW_QUICK } from "../static/js/lists.js";
 
 function same(actual, expected) {
@@ -101,6 +101,36 @@ Deno.test("choosing Play now sends one queue request with action now, whatever t
 Deno.test("Play now on a set sends its hashes in order", async () => {
   const calls = await requests("playing", null, () => actions.playNow(setOf([track("sha256:a"), track("sha256:b")]), "Album"));
   same(calls, [["/api/queue", { action: "now", hashes: ["sha256:a", "sha256:b"] }]]);
+});
+
+/** A toast that remembers what it was told. */
+function fakeToast() {
+  const shown = [];
+  const toast = (msg, act, label) => shown.push({ msg, act, label });
+  toast.shown = shown;
+  return toast;
+}
+
+Deno.test("Play now that replaced Up next says how many entries and offers Restore", () => {
+  const toast = fakeToast();
+  playNowToast({ previous: ["sha256:x", "sha256:y"], queue: [] }, "Playing hypno-trance-set", toast);
+  same(toast.shown.map((s) => [s.msg, s.label]), [["Playing hypno-trance-set · previous Up next (2)", "Restore"]]);
+  same(typeof toast.shown[0].act, "function");
+});
+
+Deno.test("Play now that replaced nothing (a single track, or an empty Up next) has no Restore", () => {
+  for (const body of [{ queue: [] }, { previous: [], queue: [] }]) {
+    const toast = fakeToast();
+    playNowToast(body, "Playing T", toast);
+    same(toast.shown.map((s) => [s.msg, s.act]), [["Playing T", undefined]]);
+  }
+});
+
+Deno.test("Restore puts the replaced entries back after the set with one insert-last", async () => {
+  const toast = fakeToast();
+  playNowToast({ previous: ["sha256:x", "sha256:y"], queue: [] }, "Playing S", toast);
+  const calls = await requests("playing", null, () => toast.shown[0].act());
+  same(calls, [["/api/queue", { action: "last", hashes: ["sha256:x", "sha256:y"] }]]);
 });
 
 Deno.test("Shift+Enter plays now, plain Enter only opens the menu", () => {

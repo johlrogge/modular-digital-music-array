@@ -12,6 +12,8 @@ Amended by ADR-063 (2026-12-11): §6.10, compaction is the sanctioned rewrite pa
 
 Amended 2026-12-17: `QueueInsert` supersedes `QueueNext` and `QueueAppend` (see the amendment at the end of §2).
 
+Amended 2026-12-17: Play now of a set replaces Up next and starts a play session (§2.9).
+
 ## Context
 
 **Commands (media_protocol::Command, components/media_protocol/src/protocol.rs:14-83).**
@@ -115,6 +117,14 @@ Points marked **Decided** were decided by Joakim. Everything else is **Proposed*
    - `QueueNext` and `QueueAppend` stay accepted, as one-entry inserts, for old clients (a CLI on another machine). No new client sends them: the console, CLI, TUI, mdma_client and media_client send `QueueInsert`. They are doc-commented "Deprecated: old clients only" (no `#[deprecated]`, which would warn on the playback that still serves them) and are removed at phase 5, with the bare strings.
    - **Debt, as before:** playback ignores the deck of `Next` (one deck today, no entry records its deck yet). §1.8 (a deck other than A gets an explicit error) and §2.2's recording of the deck in the entry are to be honoured when deck B exists.
    - **Compatibility:** a new client against an old node gets "Invalid request: unknown variant `queue_insert`" (old gateway) or "invalid command: unknown variant `queue_insert`" (old playback). Both show ADR-016 §5's upgrade message; there is no fallback to the old commands. Deploy playback and gateway first, then the clients.
+
+9. **Amendment (2026-12-17): Play now of a set replaces Up next and starts a play session.** `QueueNow` (ADR-031's atomic play now, which keeps its preview rules) names a deck as before and gains `up_next: UpNext` (`Keep` | `Replace`, serde default `Keep`).
+   - **Decided (Joakim, intuition over consistency):** Play now of a playlist, album or selection of several tracks *replaces* Up next and starts a new play session; Play now of a single track slips in and *keeps* Up next. Reason: 44 stale entries, restored from the queue file at boot, stayed behind a freshly played set. "Queue" (next/last) still always appends, and Preview is untouched.
+   - **A set is more than one track**, decided by count (`UpNext::for_set_of`), not by source: every client (console, TUI, any later one) knows the count and nothing else, so one rule serves them all. A one-track playlist is a single track.
+   - `Replace` swaps out the whole of Up next for the entries after the first (the one `replace_queue`, shared with `QueueReplace`), plays the first, ends the active play session (`SessionEnded`) and starts a new one (`SessionStarted`) in the same request: exactly one of each, from playing, paused and previewing; from idle (and from a preview over nothing) there is no session to end, so only `SessionStarted`. The play facts are those of `Keep`. The queue file is written once and `QueueChanged` published once.
+   - **Compatibility:** an old client sends no `up_next` and gets `Keep`, today's behaviour. A new client against an old playback sends a field the old node ignores, so its Play now keeps Up next as before: no breakage, only the old behaviour. Deploy playback first, then the clients. Against an old playback (or gateway) the console would otherwise offer a Restore for entries that were never removed, so it attaches `previous` only when the node's answer shows a replace happened (its queue is the set's tail).
+   - **Console:** the reply to a replacing Play now carries `previous` (Up next as it was, read just before; only on 2xx; none for a single track, which loses nothing). The toast says "Playing X · previous Up next (N)" with Restore, which puts the old entries back *after* the set with one `QueueInsert { at: Last }`. The track that was cut stays cut.
+   - The CLI has no play-now command today; the TUI sends `Replace` for several tracks. No keep-up-next flag exists yet.
 
 ### 3. Play events name a deck and are unique values
 

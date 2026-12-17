@@ -114,16 +114,17 @@ fn handle_command(cmd: Command, state: &Arc<Mutex<PlaybackState>>) -> Response {
             s.queue = entries.into_iter().collect();
             ok_response()
         }
-        Command::QueueNow { entries, .. } => {
+        Command::QueueNow {
+            entries, up_next, ..
+        } => {
             if entries.is_empty() {
                 return Response::Err {
                     message: "nothing to play".to_string(),
                 };
             }
-            for entry in entries.into_iter().rev() {
-                s.queue.push_front(entry);
-            }
-            let (hash, _source) = s.queue.pop_front().expect("entries were just queued");
+            let mut entries = entries.into_iter();
+            let (hash, _source) = entries.next().expect("the set is not empty");
+            up_next.place(media_protocol::Deck::A, &mut s.queue, entries.collect());
             s.now_playing = Some(hash);
             ok_response()
         }
@@ -157,7 +158,7 @@ fn ok_response() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use media_protocol::Deck;
+    use media_protocol::{Deck, UpNext};
 
     fn hash(n: u64) -> ContentHash {
         ContentHash::new(format!("sha256:{:064x}", n))
@@ -171,7 +172,25 @@ mod tests {
         Command::QueueNow {
             deck: Deck::A,
             entries,
+            up_next: UpNext::Keep,
         }
+    }
+
+    #[test]
+    fn play_now_replacing_swaps_out_up_next() {
+        let state = Arc::new(Mutex::new(PlaybackState {
+            queue: VecDeque::from(vec![entry(9)]),
+            now_playing: Some(hash(8)),
+        }));
+        let cmd = Command::QueueNow {
+            deck: Deck::A,
+            entries: vec![entry(1), entry(2)],
+            up_next: UpNext::Replace,
+        };
+        handle_command(cmd, &state);
+        let s = state.lock().unwrap();
+        assert_eq!(s.now_playing, Some(hash(1)));
+        assert_eq!(s.queue, VecDeque::from(vec![entry(2)]));
     }
 
     #[test]

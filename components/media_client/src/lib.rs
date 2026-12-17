@@ -5,7 +5,7 @@
 
 pub use media_protocol::{
     AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PreviewStatus, QueuePlace,
-    RateConversion, Response, ResponseData, SourceName, Transport, TransportStatus,
+    RateConversion, Response, ResponseData, SourceName, Transport, TransportStatus, UpNext,
 };
 pub use playback_primitives::{PositionMs, Volume};
 
@@ -162,13 +162,18 @@ impl MediaClient {
     }
 
     /// Play `entries` now on `deck`, in the order given, in one atomic request;
-    /// Up next is kept behind them.
+    /// `up_next` says whether Up next is kept behind them or replaced.
     pub fn queue_now(
         &self,
         deck: Deck,
         entries: Vec<(ContentHash, SourceName)>,
+        up_next: UpNext,
     ) -> Result<(), ClientError> {
-        self.send_command(Command::QueueNow { deck, entries })
+        self.send_command(Command::QueueNow {
+            deck,
+            entries,
+            up_next,
+        })
     }
 
     pub fn queue_list(&self) -> Result<Vec<ContentHash>, ClientError> {

@@ -1,5 +1,5 @@
 use event_protocol::PlaybackEvent;
-use media_protocol::{CanonicalHash, Transport};
+use media_protocol::{CanonicalHash, Transport, UpNext};
 use music_facts::{MusicValue, StartReason, StopReason};
 use playback_primitives::{Deck, PositionMs, SessionId, SourceName};
 
@@ -214,8 +214,13 @@ impl PlaybackStateMachine {
     /// Play `next` now, whatever is going on (a deliberate Play now): it cannot
     /// be refused. A preview ends without going back (`resumed: None`, the held
     /// track is never reloaded) and the track it held is stopped; a playing or
-    /// paused track is stopped; idle starts a session.
-    pub fn play_now(&mut self, next: (CanonicalHash, SourceName)) -> Vec<PlaybackEffect> {
+    /// paused track is stopped; idle starts a session. With `UpNext::Replace` the
+    /// play session that was active ends and a new one starts, in this one call.
+    pub fn play_now(
+        &mut self,
+        next: (CanonicalHash, SourceName),
+        up_next: UpNext,
+    ) -> Vec<PlaybackEffect> {
         let mut effects = Vec::new();
         let stopped = match self.state.clone() {
             PlaybackState::Idle => None,
@@ -230,8 +235,26 @@ impl PlaybackStateMachine {
             }
         };
         let (hash, source) = next;
-        self.cut_to(stopped, hash, source, &mut effects);
+        if up_next == UpNext::Replace {
+            self.cut_to_new_session(stopped, hash, source, &mut effects);
+        } else {
+            self.cut_to(stopped, hash, source, &mut effects);
+        }
         effects
+    }
+
+    /// Like [`Self::cut_to`], but the session that was active ends first: the stop of the
+    /// old track belongs to it, the start of the new one to the next.
+    fn cut_to_new_session(
+        &mut self,
+        stopped: Option<CanonicalHash>,
+        hash: CanonicalHash,
+        source: SourceName,
+        effects: &mut Vec<PlaybackEffect>,
+    ) {
+        self.record_stop(stopped, effects);
+        self.maybe_end_session(effects);
+        self.start(hash, source, effects);
     }
 
     /// Record the stop of `stopped`, then start `hash` from the queue: Playing,
@@ -243,6 +266,11 @@ impl PlaybackStateMachine {
         source: SourceName,
         effects: &mut Vec<PlaybackEffect>,
     ) {
+        self.record_stop(stopped, effects);
+        self.start(hash, source, effects);
+    }
+
+    fn record_stop(&self, stopped: Option<CanonicalHash>, effects: &mut Vec<PlaybackEffect>) {
         if let Some(h) = stopped {
             // No StopEngine: LoadAndPlay below cuts immediately, and an
             // explicit stop would discard the preloaded next track.
@@ -255,7 +283,14 @@ impl PlaybackStateMachine {
                 deck: self.deck,
             }));
         }
+    }
 
+    fn start(
+        &mut self,
+        hash: CanonicalHash,
+        source: SourceName,
+        effects: &mut Vec<PlaybackEffect>,
+    ) {
         self.state = PlaybackState::Playing { hash: hash.clone() };
         self.maybe_start_session(effects);
 
@@ -880,7 +915,7 @@ mod tests {
     fn play_now_from_idle_starts_a_session_and_loads() {
         let mut sm = PlaybackStateMachine::new();
 
-        let effects = sm.play_now(queued(hash_b()).unwrap());
+        let effects = sm.play_now(queued(hash_b()).unwrap(), UpNext::Keep);
 
         assert!(has_session_started(&effects));
         assert!(sm.session_id().is_some());
@@ -900,7 +935,7 @@ mod tests {
                 sm.pause();
             }
 
-            let effects = sm.play_now(queued(hash_b()).unwrap());
+            let effects = sm.play_now(queued(hash_b()).unwrap(), UpNext::Keep);
 
             assert!(!has_session_started(&effects), "the session goes on");
             assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_b() });
@@ -916,7 +951,7 @@ mod tests {
     fn play_now_over_a_preview_of_a_held_track_ends_it_without_going_back() {
         let mut sm = previewing_over_a(Transport::Playing);
 
-        let effects = sm.play_now(queued(hash_c()).unwrap());
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Keep);
 
         assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_c() });
         let expected: Vec<_> = [ended(hash_b(), None)]
@@ -940,7 +975,7 @@ mod tests {
         sm.preview(hash_b(), None).unwrap();
         assert_eq!(sm.session_id(), None);
 
-        let effects = sm.play_now(queued(hash_c()).unwrap());
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Keep);
 
         assert!(has_session_started(&effects));
         assert!(sm.session_id().is_some());
@@ -950,6 +985,136 @@ mod tests {
             .chain(started_by_queue(hash_c(), source_b()))
             .collect();
         assert_eq!(without_session_events(effects), expected);
+    }
+
+    fn count_session_events(effects: &[PlaybackEffect]) -> (usize, usize) {
+        let count = |wanted_start: bool| {
+            effects
+                .iter()
+                .filter(|e| match e {
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionStarted { .. }) => wanted_start,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionEnded { .. }) => !wanted_start,
+                    _ => false,
+                })
+                .count()
+        };
+        (count(true), count(false))
+    }
+
+    /// The machine in each state a play now can find it, with a session where there is one.
+    fn machines_with_a_session() -> Vec<(&'static str, PlaybackStateMachine)> {
+        let playing = {
+            let mut sm = PlaybackStateMachine::new();
+            sm.play_queue(queued(hash_a())).unwrap();
+            sm
+        };
+        let paused = {
+            let mut sm = playing_machine();
+            sm.pause();
+            sm
+        };
+        vec![
+            ("playing", playing),
+            ("paused", paused),
+            ("previewing", previewing_over_a(Transport::Playing)),
+        ]
+    }
+
+    fn playing_machine() -> PlaybackStateMachine {
+        let mut sm = PlaybackStateMachine::new();
+        sm.play_queue(queued(hash_a())).unwrap();
+        sm
+    }
+
+    #[test]
+    fn replace_ends_the_session_and_starts_a_new_one_from_every_state_with_one() {
+        for (label, mut sm) in machines_with_a_session() {
+            let before = sm.session_id().cloned();
+            assert!(before.is_some(), "{label}: a session was active");
+
+            let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+
+            assert_eq!(count_session_events(&effects), (1, 1), "{label}");
+            let at = |f: fn(&PlaybackEffect) -> bool| effects.iter().position(f).unwrap();
+            let stopped = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped { .. })
+                )
+            });
+            let ended = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionEnded { .. })
+                )
+            });
+            let started = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionStarted { .. })
+                )
+            });
+            let track_started = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted { .. })
+                )
+            });
+            assert!(
+                stopped < ended && ended < started && started < track_started,
+                "{label}: stop, session end, session start, track start in that order"
+            );
+            let ended = effects.iter().find_map(|e| match e {
+                PlaybackEffect::EmitEvent(PlaybackEvent::SessionEnded { id }) => Some(id.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                ended, before,
+                "{label}: the old session is the one that ended"
+            );
+            assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_c() });
+        }
+    }
+
+    #[test]
+    fn replace_from_idle_only_starts_a_session() {
+        let mut sm = PlaybackStateMachine::new();
+
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+
+        assert_eq!(count_session_events(&effects), (1, 0));
+        assert!(sm.session_id().is_some());
+    }
+
+    #[test]
+    fn replace_over_a_preview_of_nothing_only_starts_a_session() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.preview(hash_b(), None).unwrap();
+
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+
+        assert_eq!(count_session_events(&effects), (1, 0));
+    }
+
+    #[test]
+    fn replace_leaves_the_same_play_facts_as_keep() {
+        for (label, replacing) in machines_with_a_session() {
+            let mut replacing = replacing;
+            let mut keeping = machines_with_a_session()
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1;
+
+            let replaced = replacing.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+            let kept = keeping.play_now(queued(hash_c()).unwrap(), UpNext::Keep);
+
+            assert_eq!(
+                without_session_events(replaced),
+                without_session_events(kept),
+                "{label}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

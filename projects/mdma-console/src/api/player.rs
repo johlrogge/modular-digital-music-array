@@ -30,7 +30,7 @@ use mdma_client::{
 };
 use media_protocol::{
     ContentHash, Deck, OutputHealth, PositionMs, PreviewStatus, QueuePlace, ResponseData,
-    Transport, TransportStatus,
+    Transport, TransportStatus, UpNext,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -540,15 +540,37 @@ fn replace_reply(client: &GatewayClient, set: &TrackSet) -> Reply {
 }
 
 /// Play the set now, whatever is going on: one `QueueNow`, which playback runs atomically (ends a
-/// preview, puts the set in front of Up next, cuts to it or starts). A deliberate Play now is
-/// never refused for what is playing. No `previous`: an Undo cannot un-cut a track. See [`queue`]
-/// for the replies.
+/// preview, cuts to the set or starts). A deliberate Play now is never refused for what is
+/// playing. One track slips in and keeps Up next; a set of several replaces it and starts a new
+/// play session (ADR-017 amendment 2026-12-17, [`UpNext::for_set_of`]), and then the reply carries
+/// `previous`, Up next as it was, for Restore. A single track loses nothing, so it has none. An
+/// Undo cannot un-cut a track: Restore puts the old entries back after the set. See [`queue`] for
+/// the replies.
+///
+/// `previous` is attached only when the node really replaced Up next: its answer is the set's tail
+/// (an old playback or gateway keeps Up next, and then there is nothing to restore). If Up next
+/// cannot be read first, the play is still sent (a deliberate Play now is never held back), just
+/// without `previous`.
 fn play_now_reply(client: &GatewayClient, set: &TrackSet) -> Reply {
+    let tracks = set.as_slice();
+    let up_next = UpNext::for_set_of(tracks.len());
+    let previous = match up_next {
+        UpNext::Keep => None,
+        UpNext::Replace => queue_of(client).ok(),
+    };
     let command = Command::QueueNow {
         deck: Deck::A,
-        entries: queue_entries(set.as_slice().to_vec()),
+        entries: queue_entries(tracks.to_vec()),
+        up_next,
     };
-    send_set_reply(client, &command, set.as_slice().len())
+    let reply = send_set_reply(client, &command, tracks.len());
+    let tail: Vec<String> = tracks[1..].iter().map(|h| h.to_string()).collect();
+    match previous {
+        Some(previous) if reply.0.is_success() && reply.1["queue"] == serde_json::json!(tail) => {
+            with_field(reply, "previous", strings(&previous))
+        }
+        _ => reply,
+    }
 }
 
 /// What a queue request does with the tracks it names: the one list of queue actions, whether
@@ -603,10 +625,12 @@ pub struct QueueRequest {
 /// - replace: the set becomes the whole of Up next, unconditionally (`/api/queue/edit` is the
 ///   guarded edit), in one atomic `QueueReplace`; the track that plays keeps playing;
 /// - now: the set plays now, in one atomic `QueueNow`, whatever is loaded or previewing: a
-///   deliberate click is honoured. Up next is kept behind the set.
+///   deliberate click is honoured. One track keeps Up next; several tracks replace it and start a
+///   new play session (ADR-017 amendment 2026-12-17).
 ///
 /// Replies: 200 `{queued, queue}`, with `previous` (Up next as it was just before, for Undo) for
-/// next, last and replace, and none for `now`: an Undo cannot un-cut the track it replaced; the
+/// next, last and replace, and for `now` of several tracks (Restore; the cut track stays cut);
+/// `now` of one track has none, it loses nothing; the
 /// failure's status (502/503) with `{error, queued: 0}` when playback refuses or cannot be reached
 /// (every action is one atomic command, so Up next is then as it was; no 207); 422/503
 /// when a hash can't be resolved (nothing sent); 400 without hashes; 422 for an unknown action.
@@ -1013,17 +1037,98 @@ mod tests {
         .await
     }
 
+    /// A playback whose Up next is `before` until a `QueueNow` arrives and `after` from then on;
+    /// the first `QueueList` is refused when `first_list_fails`.
+    fn playback_playing_now(
+        before: &'static [&'static str],
+        after: &'static [&'static str],
+        first_list_fails: bool,
+    ) -> FakeGateway {
+        let (mut played, mut failed_once) = (false, false);
+        FakeGateway::start(move |req| match req {
+            GatewayRequest::Playback {
+                request: Command::QueueNow { .. },
+            } => {
+                played = true;
+                playback_ok(None)
+            }
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => {
+                if first_list_fails && !std::mem::replace(&mut failed_once, true) {
+                    return playback_err("boom");
+                }
+                let queue = if played { after } else { before };
+                playback_ok(Some(ResponseData::Queue(
+                    queue.iter().map(|h| hash(h)).collect(),
+                )))
+            }
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { hash },
+            } => track_ok(hash.as_str()),
+            _ => playback_ok(None),
+        })
+    }
+
     #[tokio::test]
-    async fn play_now_while_something_is_loaded_sends_the_set_in_one_command_and_keeps_up_next() {
-        let gw = playback_script(Some(X), &[A, B, C], never);
+    async fn play_now_of_a_set_replaces_up_next_in_one_command_and_answers_what_it_replaced() {
+        let gw = playback_playing_now(&[A, B, C], &[B], false);
         let res = queue_call(&gw, "now", json!([A, B])).await;
         assert_eq!(res.status(), StatusCode::OK);
-        // No `previous`: an Undo cannot un-cut the track.
+        // `previous` is Up next as it was, read just before, for Restore.
         assert_eq!(
             body_json(res).await,
-            json!({"queued": 2, "queue": [A, B, C]})
+            json!({"queued": 2, "queue": [B], "previous": [A, B, C]})
         );
-        assert_eq!(described(&gw), [format!("play_now {A},{B}"), "list".into()]);
+        assert_eq!(
+            described(&gw),
+            [
+                "list".to_string(),
+                format!("play_now_replace {A},{B}"),
+                "list".into()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn play_now_that_an_old_playback_answered_by_keeping_up_next_has_no_previous() {
+        // The old node kept Up next (A, B, C) behind the set: nothing was replaced.
+        let gw = playback_playing_now(&[C], &[B, C], false);
+        let res = queue_call(&gw, "now", json!([A, B])).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["queue"], json!([B, C]));
+        assert!(body.get("previous").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn play_now_of_a_set_is_sent_even_when_up_next_cannot_be_read_first() {
+        let gw = playback_playing_now(&[C], &[B], true);
+        let res = queue_call(&gw, "now", json!([A, B])).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["queue"], json!([B]));
+        assert!(body.get("previous").is_none(), "{body}");
+        assert!(described(&gw)
+            .iter()
+            .any(|c| c == &format!("play_now_replace {A},{B}")));
+    }
+
+    #[tokio::test]
+    async fn play_now_of_a_single_track_keeps_up_next_and_has_no_previous() {
+        let gw = playback_script(Some(X), &[B, C], never);
+        let res = queue_call(&gw, "now", json!([A])).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(body_json(res).await.get("previous").is_none());
+        assert_eq!(described(&gw), [format!("play_now {A}"), "list".into()]);
+    }
+
+    #[tokio::test]
+    async fn play_now_of_a_set_that_playback_refuses_has_no_previous() {
+        let gw = playback_script(Some(X), &[C], |c| matches!(c, Command::QueueNow { .. }));
+        let res = queue_call(&gw, "now", json!([A, B])).await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert!(body_json(res).await.get("previous").is_none());
     }
 
     #[tokio::test]
@@ -1068,16 +1173,20 @@ mod tests {
 
     #[tokio::test]
     async fn play_now_when_idle_sends_the_set_in_one_command() {
-        let gw = playback_script(None, &[A, B, C], never);
+        let gw = playback_playing_now(&[], &[B, C], false);
         let res = queue_call(&gw, "now", json!([A, B, C])).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
-        assert_eq!(body["queue"], json!([A, B, C]));
-        assert!(body.get("previous").is_none());
+        assert_eq!(body["queue"], json!([B, C]));
+        assert_eq!(body["previous"], json!([]));
         assert_eq!(body["queued"], 3);
         assert_eq!(
             described(&gw),
-            [format!("play_now {A},{B},{C}"), "list".into()]
+            [
+                "list".to_string(),
+                format!("play_now_replace {A},{B},{C}"),
+                "list".into()
+            ]
         );
     }
 
@@ -1360,7 +1469,7 @@ mod tests {
     #[tokio::test]
     async fn undo_gets_the_queue_read_just_before_the_change() {
         // The queue the console reads is the queue the change replaced, whatever the browser held.
-        // (`now` has none: see `play_now_when_idle_queues_the_set_in_order_then_plays`.)
+        // (A play now of one track has none: it loses nothing.)
         for action in ["next", "last", "replace"] {
             let gw = playback_script(None, &[C], never);
             let res = queue_call(&gw, action, json!([A])).await;
@@ -2222,7 +2331,7 @@ mod tests {
 
     #[tokio::test]
     async fn playing_a_playlist_now_sends_the_playable_entries_in_one_command() {
-        let gw = playback_script(None, &[A, B], never);
+        let gw = playback_script(None, &[B], never);
         let res = queue_playlist(&gw, "set", "now").await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
@@ -2230,18 +2339,28 @@ mod tests {
         assert_eq!(body["skipped"], set_skipped());
         assert_eq!(
             described(&gw),
-            [format!("play_now {A},{B}"), "list".to_string()]
+            [
+                "list".to_string(),
+                format!("play_now_replace {A},{B}"),
+                "list".to_string()
+            ]
         );
     }
 
     #[tokio::test]
-    async fn playing_a_playlist_now_while_something_plays_plays_it() {
-        let gw = playback_script(Some(X), &[C], never);
+    async fn playing_a_playlist_now_while_something_plays_replaces_up_next() {
+        // The scripted queue is the set's tail both before and after: what the node answers.
+        let gw = playback_script(Some(X), &[B], never);
         let res = queue_playlist(&gw, "set", "now").await;
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await["previous"], json!([B]));
         assert_eq!(
             described(&gw),
-            [format!("play_now {A},{B}"), "list".to_string()]
+            [
+                "list".to_string(),
+                format!("play_now_replace {A},{B}"),
+                "list".to_string()
+            ]
         );
     }
 

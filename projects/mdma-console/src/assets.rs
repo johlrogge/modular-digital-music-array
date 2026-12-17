@@ -431,7 +431,8 @@ mod tests {
     // Raised 200 to 205 KiB (measured 209229 B) for drawing the overview waveform in the preview (beat grid
     // editor 1d-3, ADR-067 section 10): waveformDraw.js, waveform.js and the timeline wiring (picker, Compute action).
     // 206 KiB: queue hazards (swipe logic, queue guards); measured 210856 B
-    const JS_BUDGET_GZ: usize = 206 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 206 to 207 KiB for play session Restore (ADR-017 §2.9); measured 211115 B
+    const JS_BUDGET_GZ: usize = 207 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

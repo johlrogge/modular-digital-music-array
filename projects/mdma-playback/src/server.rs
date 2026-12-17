@@ -8,7 +8,7 @@ use event_protocol::{to_topic_message, PlaybackEvent};
 use library_ipc_client::{resolve_full_hash, ClientError, LibraryClient, ResolveError, TrackInfo};
 use media_protocol::{
     require_canonical, CanonicalHash, Command, ContentHash, Held, PreviewStatus, QueuePlace,
-    Response, ResponseData, SourceName, Transport, TransportStatus,
+    Response, ResponseData, SourceName, Transport, TransportStatus, UpNext,
 };
 use music_facts::{FactSource, MusicValue};
 use nng::Socket;
@@ -583,15 +583,22 @@ impl Server {
                     Err(refusal) => return refusal,
                 };
                 let mut queue = self.queue.lock().await;
-                queue.clear();
-                queue.extend(entries);
+                replace_queue(&mut queue, entries);
                 self.queue_changed(&queue);
                 info!("Queue replaced with {} entries", queue.len());
                 self.ok_response()
             }
-            Command::QueueNow { deck: _, entries } => {
-                info!("Queue now: {} entries", entries.len());
-                self.queue_now(entries).await
+            Command::QueueNow {
+                deck: _,
+                entries,
+                up_next,
+            } => {
+                info!(
+                    "Queue now: {} entries, up next {:?}",
+                    entries.len(),
+                    up_next
+                );
+                self.queue_now(entries, up_next).await
             }
             Command::PlayQueue => {
                 info!("Play from queue");
@@ -733,9 +740,15 @@ impl Server {
     /// Play `entries` now, whatever is going on. Under the state and queue
     /// locks, in one request: [`PlaybackStateMachine::play_now`] the first
     /// entry (ending a preview without going back, cutting off what is loaded)
-    /// and put the rest in front of Up next, which is kept. An empty set or a
-    /// prefix is refused before anything changes.
-    async fn queue_now(&self, entries: Vec<(ContentHash, SourceName)>) -> Response {
+    /// and put the rest in front of Up next, which `up_next` keeps or replaces
+    /// (the rest of the set is then all of Up next, and a new play session
+    /// starts). One queue write, one publish. An empty set or a prefix is
+    /// refused before anything changes.
+    async fn queue_now(
+        &self,
+        entries: Vec<(ContentHash, SourceName)>,
+        up_next: UpNext,
+    ) -> Response {
         let entries = match canonical_entries(entries) {
             Ok(entries) if entries.is_empty() => {
                 return Response::Err {
@@ -753,11 +766,9 @@ impl Server {
             let mut sm = self.state.lock().await;
             let mut queue = self.queue.lock().await;
             let previewed = matches!(sm.state(), PlaybackState::Previewing { .. });
-            let effects = sm.play_now((first.hash, first.source));
-            // The rest of the set plays next, in order, in front of Up next.
-            for entry in entries.rev() {
-                queue.push_front(entry);
-            }
+            let effects = sm.play_now((first.hash, first.source), up_next);
+            let rest: Vec<QueueEntry> = entries.collect();
+            up_next.place(sm.deck(), &mut queue, rest);
             self.queue_changed(&queue);
             (effects, previewed)
         };
@@ -963,6 +974,13 @@ fn canonical_entries(entries: Vec<(ContentHash, SourceName)>) -> Result<Vec<Queu
         .into_iter()
         .map(|(hash, source)| require_canonical(hash).map(|hash| QueueEntry { hash, source }))
         .collect()
+}
+
+/// Swap out the whole of Up next for `entries`: the one replace, for `QueueReplace` and a
+/// replacing `QueueNow`.
+fn replace_queue(queue: &mut VecDeque<QueueEntry>, entries: Vec<QueueEntry>) {
+    queue.clear();
+    queue.extend(entries);
 }
 
 /// Persist queue to disk (free function for use in auto_advance_task).
@@ -3442,13 +3460,151 @@ mod tests {
     // -------------------------------------------------------------------------
 
     fn queue_now(labels: &[&str]) -> Command {
+        queue_now_with(UpNext::Keep, labels)
+    }
+
+    fn queue_now_with(up_next: UpNext, labels: &[&str]) -> Command {
         Command::QueueNow {
             deck: media_protocol::Deck::A,
             entries: labels
                 .iter()
                 .map(|l| (full(l), SourceName::audio()))
                 .collect(),
+            up_next,
         }
+    }
+
+    /// Every event the subscriber gets until it has been quiet for a moment.
+    fn drain_events(events: &nng::Socket) -> Vec<PlaybackEvent> {
+        use nng::options::{Options, RecvTimeout};
+        events
+            .set_opt::<RecvTimeout>(Some(Duration::from_millis(200)))
+            .unwrap();
+        std::iter::from_fn(|| events.recv().ok())
+            .map(|msg| {
+                event_protocol::from_topic_message(msg.as_slice())
+                    .unwrap()
+                    .1
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn queue_now_replacing_makes_up_next_the_rest_of_the_set() {
+        let harness = make_harness(source_playing_a);
+        start(&harness.server, "a").await;
+        harness
+            .server
+            .queue
+            .lock()
+            .await
+            .extend([entry("z"), entry("w")]);
+        let events = harness.subscribe();
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(queue_now_with(UpNext::Replace, &["x", "y", "v"]))
+                .await,
+        );
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("x") }
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("y"), full("v")]);
+        assert!(harness.sent().contains(&load_of("x")));
+        let file = std::fs::read_to_string(&harness.server.queue_file).unwrap();
+        assert_eq!(file.matches("\"hash\"").count(), 2, "{file}");
+        let events = drain_events(&events);
+        let count = |f: fn(&PlaybackEvent) -> bool| events.iter().filter(|e| f(e)).count();
+        assert_eq!(
+            count(|e| matches!(e, PlaybackEvent::QueueChanged { .. })),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count(|e| matches!(e, PlaybackEvent::SessionEnded { .. })),
+            1,
+            "{events:?}"
+        );
+        assert_eq!(
+            count(|e| matches!(e, PlaybackEvent::SessionStarted { .. })),
+            1,
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_now_replacing_with_one_track_empties_up_next() {
+        let harness = make_harness(source_playing_a);
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(queue_now_with(UpNext::Replace, &["x"]))
+                .await,
+        );
+
+        assert_eq!(queued(&harness.server).await, Vec::<ContentHash>::new());
+    }
+
+    #[tokio::test]
+    async fn queue_now_replacing_over_a_preview_plays_the_set_without_going_back() {
+        let harness = make_harness(source_playing_a);
+        previewing_b_over_a(&harness).await;
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(queue_now_with(UpNext::Replace, &["x", "y"]))
+                .await,
+        );
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("x") }
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("y")]);
+        assert!(!harness.sent().contains(&load_of("a")));
+    }
+
+    #[tokio::test]
+    async fn queue_now_replacing_refuses_a_prefix_and_keeps_up_next() {
+        let harness = make_harness(source_playing_a);
+        harness.server.queue.lock().await.push_back(entry("z"));
+
+        let response = harness
+            .server
+            .handle_command(Command::QueueNow {
+                deck: media_protocol::Deck::A,
+                entries: vec![(short(), SourceName::audio())],
+                up_next: UpNext::Replace,
+            })
+            .await;
+
+        assert_refused(response);
+        assert_eq!(queued(&harness.server).await, vec![full("z")]);
+    }
+
+    #[tokio::test]
+    async fn queue_now_from_an_old_client_keeps_up_next() {
+        let harness = make_harness(source_playing_a);
+        harness.server.queue.lock().await.push_back(entry("z"));
+        // What an old client sends: the same command without the field.
+        let mut wire = serde_json::to_value(queue_now_with(UpNext::Replace, &["x", "y"])).unwrap();
+        wire["queue_now"]
+            .as_object_mut()
+            .unwrap()
+            .remove("up_next")
+            .expect("the field is on the wire");
+        let command: Command = serde_json::from_value(wire).unwrap();
+
+        assert_ok(harness.server.handle_command(command).await);
+
+        assert_eq!(queued(&harness.server).await, vec![full("y"), full("z")]);
     }
 
     #[tokio::test]
@@ -3552,6 +3708,7 @@ mod tests {
                     (full("x"), SourceName::audio()),
                     (short(), SourceName::audio()),
                 ],
+                up_next: UpNext::Keep,
             })
             .await;
 

@@ -37,6 +37,42 @@ impl QueuePlace {
     }
 }
 
+/// What `QueueNow` does with the Up next that was there (ADR-017 amendment 2026-12-17). A single
+/// track slips in and keeps it; a set (playlist, album, several tracks) replaces it and starts a
+/// new play session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpNext {
+    /// The rest of Up next stays, behind the entries.
+    #[default]
+    Keep,
+    /// Up next becomes the entries after the first, and a new play session starts.
+    Replace,
+}
+
+impl UpNext {
+    /// The one rule every client applies: more than one track is a set and replaces Up next.
+    pub fn for_set_of(tracks: usize) -> Self {
+        if tracks > 1 {
+            UpNext::Replace
+        } else {
+            UpNext::Keep
+        }
+    }
+
+    /// The one placement rule of a play now: `rest` (the set after its first track) goes into
+    /// `queue` in front of Up next (`Keep`, see [`QueuePlace::place`]) or becomes all of it (`Replace`).
+    pub fn place<T>(self, deck: Deck, queue: &mut VecDeque<T>, rest: Vec<T>) {
+        match self {
+            UpNext::Keep => QueuePlace::Next { deck }.place(queue, rest),
+            UpNext::Replace => {
+                queue.clear();
+                queue.extend(rest);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
@@ -127,12 +163,16 @@ pub enum Command {
     },
     /// Play `entries` now on `deck`, in the order given, in one atomic request.
     /// The deliberate exception that ends a preview (without going back); the
-    /// entries go in front of Up next (which is kept) and the first one cuts
-    /// off whatever is loaded, or starts playback when idle. An empty set is
-    /// refused before anything changes.
+    /// first entry cuts off whatever is loaded, or starts playback when idle,
+    /// and the rest go in front of Up next, which `up_next` keeps or replaces
+    /// (a replace also starts a new play session). An empty set is refused
+    /// before anything changes.
     QueueNow {
         deck: Deck,
         entries: Vec<(ContentHash, SourceName)>,
+        /// Absent from old clients: they keep Up next, as play now always did.
+        #[serde(default)]
+        up_next: UpNext,
     },
     /// Pop from queue head, load on deck A, and start playing. Resumes a
     /// paused track instead; refused while previewing, whatever the queue
@@ -314,6 +354,7 @@ mod tests {
         let now = Command::QueueNow {
             deck: Deck::A,
             entries: vec![(a.clone(), SourceName::audio())],
+            up_next: UpNext::Keep,
         };
         assert_eq!(now.hashes_held(), vec![&a]);
         assert!(now.check_canonical().is_err());
@@ -324,13 +365,44 @@ mod tests {
         let now = Command::QueueNow {
             deck: Deck::B,
             entries: vec![(ContentHash::new("a"), SourceName::audio())],
+            up_next: UpNext::Replace,
         };
         let json = serde_json::to_string(&now).unwrap();
         let decoded: Command = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             decoded,
-            Command::QueueNow { deck: Deck::B, entries } if entries.len() == 1
+            Command::QueueNow { deck: Deck::B, entries, up_next: UpNext::Replace } if entries.len() == 1
         ));
+    }
+
+    #[test]
+    fn queue_now_from_an_old_client_keeps_up_next() {
+        let old = r#"{"queue_now":{"deck":"A","entries":[]}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(old).unwrap(),
+            Command::QueueNow {
+                up_next: UpNext::Keep,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn up_next_places_the_rest_in_front_or_instead() {
+        let queue = || VecDeque::from(vec![9, 8]);
+        let mut kept = queue();
+        UpNext::Keep.place(Deck::A, &mut kept, vec![1, 2]);
+        assert_eq!(kept, VecDeque::from(vec![1, 2, 9, 8]));
+        let mut replaced = queue();
+        UpNext::Replace.place(Deck::A, &mut replaced, vec![1, 2]);
+        assert_eq!(replaced, VecDeque::from(vec![1, 2]));
+    }
+
+    #[test]
+    fn only_a_set_of_several_tracks_replaces_up_next() {
+        assert_eq!(UpNext::for_set_of(0), UpNext::Keep);
+        assert_eq!(UpNext::for_set_of(1), UpNext::Keep);
+        assert_eq!(UpNext::for_set_of(2), UpNext::Replace);
     }
 
     #[test]

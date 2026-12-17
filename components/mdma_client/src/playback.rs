@@ -3,7 +3,7 @@
 use media_client::{
     into_now_playing, into_transport, muted_of, AudioOutputConfig, AudioSinkInfo, ClientError,
     Command, ContentHash, Deck, MediaClient, PositionMs, QueuePlace, Response, ResponseData,
-    SourceName, TransportStatus,
+    SourceName, TransportStatus, UpNext,
 };
 
 /// Abstraction for playback commands, works in both gateway and direct mode.
@@ -154,15 +154,23 @@ impl PlaybackBackend {
     }
 
     /// Play `entries` now on `deck`, in the order given, in one atomic request;
-    /// Up next is kept behind them.
+    /// `up_next` says whether Up next is kept behind them or replaced.
     pub fn queue_now(
         &self,
         deck: Deck,
         entries: Vec<(ContentHash, SourceName)>,
+        up_next: UpNext,
     ) -> Result<(), ClientError> {
         match self {
-            PlaybackBackend::Direct(c) => c.queue_now(deck, entries),
-            PlaybackBackend::Gateway(gw) => gw_command(gw, Command::QueueNow { deck, entries }),
+            PlaybackBackend::Direct(c) => c.queue_now(deck, entries, up_next),
+            PlaybackBackend::Gateway(gw) => gw_command(
+                gw,
+                Command::QueueNow {
+                    deck,
+                    entries,
+                    up_next,
+                },
+            ),
         }
     }
 

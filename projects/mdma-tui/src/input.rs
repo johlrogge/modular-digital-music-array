@@ -6,7 +6,7 @@ use crate::playlist_pane::PlaylistPane;
 use crossterm::event::{KeyCode, KeyEvent};
 use mdma_client::{
     playback_error_text, upgrade_node_text, ContentHash, Deck, LibraryClientError, Mark, MarkWrite,
-    PlaybackBackend, PlaybackClientError, PlaylistName, QueuePlace, SourceName,
+    PlaybackBackend, PlaybackClientError, PlaylistName, QueuePlace, SourceName, UpNext,
 };
 
 /// Status line text for the outcome of marking the playing track with `mark`.
@@ -70,12 +70,14 @@ pub(crate) fn insert_resolved(
     playback.queue_insert(at, audio_entries(resolved))
 }
 
-/// Play `resolved` now, in the order given: one `QueueNow`.
+/// Play `resolved` now, in the order given: one `QueueNow`. Several tracks are a set and replace
+/// Up next; one track keeps it (ADR-017 amendment 2026-12-17).
 fn play_now_resolved(
     playback: &PlaybackBackend,
     resolved: Vec<ContentHash>,
 ) -> Result<(), PlaybackClientError> {
-    playback.queue_now(Deck::A, audio_entries(resolved))
+    let up_next = UpNext::for_set_of(resolved.len());
+    playback.queue_now(Deck::A, audio_entries(resolved), up_next)
 }
 
 /// Send a transport command to playback, then say `done`. A node that cannot be
@@ -969,12 +971,21 @@ mod tests {
     }
 
     #[test]
-    fn playing_a_selection_now_sends_one_queue_now() {
+    fn playing_a_selection_now_sends_one_queue_now_that_replaces_up_next() {
         let (playback, seen) = recording_playback();
         super::play_now_resolved(&playback, hashes3()).unwrap();
         let sent = seen.lock().unwrap().clone();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["queue_now"]["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(sent[0]["queue_now"]["up_next"], "replace");
+    }
+
+    #[test]
+    fn playing_one_track_now_keeps_up_next() {
+        let (playback, seen) = recording_playback();
+        super::play_now_resolved(&playback, hashes3()[..1].to_vec()).unwrap();
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent[0]["queue_now"]["up_next"], "keep");
     }
 
     // ---- parse_history_days ----

@@ -772,8 +772,26 @@ const requestKey = (set, action) => JSON.stringify(set(action));
 /** Whether `action` ("next", "last", "replace", "now") on `set` is waiting for its answer: its buttons and menu items show it. */
 export const queueBusy = (set, action) => pending.has(requestKey(set, action));
 
-/** Run a queue action on a set and toast `done`'s sentence (see `said`), with Undo when the server says the change can be undone (`previous`). A repeat while the same one is pending does nothing (false). */
-async function queueAction(action, set, subject, done) {
+/** The toast of a change with `previous`: Undo puts it back. */
+function undoToast(body, msg) {
+  if (body.previous) toastUndo(msg, body.previous, body.queue);
+  else toast(msg);
+}
+
+/**
+ * The toast of a Play now: the sentence, and when the play replaced a non-empty Up next (`previous`) how
+ * many entries, with Restore: one insert-last after the set, as any queue action (with its own Undo).
+ * `say` is the toast (replaceable for tests).
+ */
+export function playNowToast(body, msg, say = toast) {
+  const previous = body.previous || [];
+  if (!previous.length) return say(msg);
+  const restore = () => queueAction("last", ofHashes(previous), null, () => "Restored previous Up next (" + previous.length + ")");
+  say(msg + " · previous Up next (" + previous.length + ")", restore, "Restore");
+}
+
+/** Run a queue action on a set and toast `done`'s sentence (see `said`) as `announce` says (by default with Undo when the server says the change can be undone: `previous`). A repeat while the same one is pending does nothing (false). */
+async function queueAction(action, set, subject, done, announce = undoToast) {
   const request = set(action);
   const key = JSON.stringify(request);
   if (pending.has(key)) return false;
@@ -782,9 +800,7 @@ async function queueAction(action, set, subject, done) {
     const body = await queueCall(...request);
     if (!body) return false;
     return settle(body, () => {
-      const msg = said(body, subject, done);
-      if (body.previous) toastUndo(msg, body.previous, body.queue);
-      else toast(msg);
+      announce(body, said(body, subject, done));
       return true;
     });
   } finally {
@@ -974,9 +990,9 @@ export const actions = {
   queueLast: (set, subject) => queueAction("last", set, subject, (what) => what + " added to Up next"),
   /** Make the set the whole of Up next; what plays keeps playing. Toast says "Up next replaced with <subject>". */
   replaceQueue: (set, subject) => queueAction("replace", set, subject, (what) => "Up next replaced with " + what),
-  /** Play the set now, whether idle, playing, paused or previewing; Up next is kept behind it. Toast says "Playing <subject>"; no Undo (it could not un-cut the track). */
+  /** Play the set now, whether idle, playing, paused or previewing. Several tracks replace Up next (toast: "· previous Up next (N)", Restore). */
   async playNow(set, subject) {
-    const ok = await queueAction("now", set, subject, (what) => "Playing " + what);
+    const ok = await queueAction("now", set, subject, (what) => "Playing " + what, (body, msg) => playNowToast(body, msg));
     refreshPlayer();
     return ok;
   },

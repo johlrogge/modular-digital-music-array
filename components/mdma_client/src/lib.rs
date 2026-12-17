@@ -43,6 +43,6 @@ pub use library_search::TrackQuery;
 pub use media_client::{
     AudioOutputConfig, AudioSinkInfo, ClientError as PlaybackClientError, Command, Deck,
     PositionMs, PreviewStatus, QueuePlace, RateConversion, Response, ResponseData, SourceName,
-    Transport, TransportStatus,
+    Transport, TransportStatus, UpNext,
 };
 pub use source_protocol::{SourceRequest, SourceResponse};
