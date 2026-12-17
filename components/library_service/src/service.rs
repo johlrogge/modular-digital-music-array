@@ -149,7 +149,9 @@ pub struct LibraryService {
     /// backfill runs on (ADR-013 amendment 2026-12-07 §1); `CancelIdentityBackfill`
     /// cancels its open run. Lock order: `identity_backfill` may be held while taking
     /// the lane's lock, never the other way round.
-    identity_lane: Arc<identity_lane::Lane<backfill::Work>>,
+    identity_lane: Arc<identity_lane::Lane<backfill::Task>>,
+    /// Who starts the lane's thread (the node: the service, on demand; a test drives it).
+    lane_start: identity_lane::LaneStart,
     /// Serialises *retiring* an entity against *out-of-band writers*. ACID has no
     /// conditional write, so "check the entity is live, then write" races with a
     /// retire that has already read the entity's facts: a late write is not in the
@@ -407,6 +409,9 @@ mod cover_tests;
 mod dedup;
 #[cfg(test)]
 mod dedup_tests;
+#[cfg(test)]
+mod identity_item_tests;
+mod identity_items;
 mod identity_lane;
 mod known_files;
 #[cfg(test)]
@@ -1054,6 +1059,7 @@ impl LibraryService {
 
         let conversions = Arc::new(conversion::Conversions::new(conversion));
         let free_space = Arc::clone(&identity_lane.free_space);
+        let lane_start = identity_lane.start;
         let identity_lane = Arc::new(identity_lane::Lane::new(identity_lane, conversions.clone()));
 
         // The fallible bootstrap above runs before `new_cyclic`, whose closure cannot fail.
@@ -1080,6 +1086,7 @@ impl LibraryService {
             identity_backfill: Mutex::new(crate::ipc::IdentityBackfillStatus::Idle),
             free_space,
             identity_lane,
+            lane_start,
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
             recordings: Mutex::new(RecordingsView::default()),
@@ -1151,6 +1158,8 @@ impl LibraryService {
         // AIFFs still in the inbox, then start it.
         service.recover_conversions();
         service.start_conversion_worker();
+        // The ingest items a restart cut short (ADR-013 amendment 2026-12-07 §1).
+        service.recover_identity_items();
 
         Ok(service)
     }
@@ -4216,8 +4225,9 @@ impl LibraryService {
             facts.extend(self.cover_facts(&cover, true));
         }
 
-        // Identity: AudioHash v1 (PcmHash is left to the explicit backfill, unless the
-        // caller already has it). A failure is logged and simply yields no fact;
+        // Identity: AudioHash v1 here (cheap, no decode); the PcmHash and the spectrum come
+        // from the item this ingest queues on the identity lane, unless the caller already
+        // has the PcmHash (a conversion). A failure is logged and simply yields no fact;
         // ingest continues.
         facts.extend(
             identity_facts_for_blob(&blob_path, BlobFactSet::INGEST, &self.sources.blob_facts())
@@ -4241,8 +4251,15 @@ impl LibraryService {
         //
         // blob_path is derived from the FilePath fact via blob_path_for — always
         // RELATIVE (blobs/<2ch>/<hash>.<ext>), identical to every other projection.
+        //
+        // Every stored ingest, of every format and from every source, ends here: the lane
+        // computes what the track still lacks (PcmHash, the spectrum) in the background.
+        // Its marker is written first, so a crash once the facts are durable still leaves
+        // the item to the next start.
+        self.mark_identity_item(&content_hash);
         self.write_open_and_project_with(client, &content_hash, &facts)
             .map_err(acid_client::ClientError::from)?;
+        self.queue_identity_item(&content_hash);
         Ok((content_hash, warnings))
     }
 }
@@ -5190,6 +5207,14 @@ mod tests {
         let (service, metadata_dir, acid_handle, _addrs) =
             make_empty_service_over_lane(spawn_acid_server(), lane);
         (service, metadata_dir, acid_handle)
+    }
+
+    /// [`make_empty_service`] whose lane gets a thread of its own, as on the node: for the
+    /// tests of that thread (the others drive the lane, `LaneStart::Driven`).
+    pub(super) fn make_on_demand_service() -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
+        make_empty_service_with_lane(
+            IdentityLaneConfig::for_tests().with_start(identity_lane::LaneStart::OnDemand),
+        )
     }
 
     fn make_empty_service_over_lane(
@@ -13972,17 +13997,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("in.wav");
         write_test_wav(&wav, seed);
+        write_test_flac_with(path, &wav, &[]);
+    }
+
+    /// Encode the WAV at `wav` to the FLAC at `path` with the real `flac`, with `extra_args`
+    /// (a compression level, say).
+    pub(super) fn write_test_flac_with(
+        path: &std::path::Path,
+        wav: &std::path::Path,
+        extra_args: &[&str],
+    ) {
         let status = std::process::Command::new("flac")
-            .args(["-s", "-f", "-o"])
+            .args(["-s", "-f"])
+            .args(extra_args)
+            .arg("-o")
             .arg(path)
-            .arg(&wav)
+            .arg(wav)
             .status()
             .expect("flac runs");
         assert!(status.success());
     }
 
     /// Minimal valid 16-bit mono PCM WAV (0.1 s), the input of `write_test_flac`.
-    fn write_test_wav(path: &std::path::Path, seed: i16) {
+    pub(super) fn write_test_wav(path: &std::path::Path, seed: i16) {
         let samples: Vec<i16> = (0..4410i32)
             .map(|i| ((i % 100) as i16).wrapping_mul(seed))
             .collect();
@@ -14099,7 +14136,11 @@ mod tests {
     }
 
     /// Create a track whose blob is `bytes` but which has no identity facts.
-    fn seed_blob_track(service: &LibraryService, hex: &str, bytes: &[u8]) -> ContentHash {
+    pub(super) fn seed_blob_track(
+        service: &LibraryService,
+        hex: &str,
+        bytes: &[u8],
+    ) -> ContentHash {
         let hash = ContentHash::new(format!("sha256:{hex}"));
         let file_path = std::path::PathBuf::from("x.flac");
         service
@@ -14151,6 +14192,14 @@ mod tests {
     /// Wait until the backfill is not running, and answer how it ended (a hang guard of a
     /// minute, never a measure of time).
     pub(super) fn wait_for_backfill_end(service: &LibraryService) -> IdentityBackfillStatus {
+        // A driven lane has no thread: the run is worked here, on this one.
+        if service.lane_start == identity_lane::LaneStart::Driven {
+            let mut acid = None;
+            service.identity_lane.work_until_idle(
+                |item| service.work_item(item, &mut acid),
+                |end| service.end_identity_run(end),
+            );
+        }
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match service.handle_request(LibraryRequest::GetIdentityBackfillStatus) {
@@ -14468,7 +14517,7 @@ mod tests {
     /// done; when the job is let go the run completes.
     #[test]
     fn no_backfill_item_is_worked_while_a_conversion_job_is_in_hand() {
-        let (service, _dir, _acid) = make_empty_service();
+        let (service, _dir, _acid) = make_on_demand_service();
         let hash = seed_blob_track(&service, "gate0000000001", FIXTURE_S16_L8);
         service
             .conversions
@@ -14509,7 +14558,7 @@ mod tests {
     /// backfill is running, starts a thread that finishes the run.
     #[test]
     fn a_request_finding_a_run_open_without_a_lane_thread_starts_one() {
-        let (service, _dir, _acid) = make_empty_service();
+        let (service, _dir, _acid) = make_on_demand_service();
         // The "dead" thread: the claim is held, so no thread is started meanwhile.
         let dead_thread = service.identity_lane.claim_thread().unwrap();
         let progress = IdentityBackfillProgress {
@@ -14550,7 +14599,7 @@ mod tests {
 
     #[test]
     fn one_lane_thread_works_every_run() {
-        let (service, _dir, _acid) = make_empty_service();
+        let (service, _dir, _acid) = make_on_demand_service();
         seed_blob_track(&service, "lane00000000001", FIXTURE_S16_L8);
         let threads = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&threads);
@@ -14572,7 +14621,7 @@ mod tests {
 
     #[test]
     fn dropping_the_service_ends_an_idle_lane_thread() {
-        let (service, _dir, _acid) = make_empty_service();
+        let (service, _dir, _acid) = make_on_demand_service();
         seed_blob_track(&service, "lane00000000002", FIXTURE_S16_L8);
         run_backfill(&service, false);
         let lane = Arc::clone(&service.identity_lane);

@@ -2273,7 +2273,8 @@ fn a_confirmed_merge_carries_plays_marks_and_playlist_entries_and_archives_the_f
 /// A backfill write must not land inside a merge's retire and resurrect the loser.
 #[test]
 fn a_concurrent_identity_backfill_does_not_resurrect_a_merged_loser() {
-    let (service, _d, _acid) = make_empty_service();
+    // A real lane thread: the backfill must run concurrently with the parked merge.
+    let (service, _d, _acid) = super::tests::make_on_demand_service();
     // The loser has a real blob and no identity facts yet, so the backfill plans it.
     let loser = {
         let h = hash("loser0000001");

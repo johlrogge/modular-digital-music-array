@@ -30,6 +30,13 @@ use std::time::Duration;
 const STAGING_DIR: &str = "staging";
 /// A SHA-256 as hex: the name of a verified FLAC waiting in staging.
 const HEX_LEN: usize = 64;
+
+/// Whether `name` is a SHA-256 as 64 lowercase hex digits, the form every digest in a file
+/// name of staging takes (the hash's own hex, which is lowercase). The one test of the
+/// conversion sweep and of the identity lane's markers.
+pub(super) fn is_sha256_hex(name: &str) -> bool {
+    name.len() == HEX_LEN && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 /// The sidecars of the queued jobs, under staging (the sweep leaves it alone: it
 /// removes files by name pattern only).
 const JOBS_DIR: &str = "jobs";
@@ -539,7 +546,7 @@ fn end_for_error(error: ServiceError) -> JobEnd {
 }
 
 impl LibraryService {
-    fn staging_dir(&self) -> PathBuf {
+    pub(super) fn staging_dir(&self) -> PathBuf {
         self.music_dir.join(STAGING_DIR)
     }
 
@@ -683,9 +690,7 @@ impl LibraryService {
             let Some(name) = name.to_str() else { continue };
             let is_leftover = name.ends_with(".encoding.flac")
                 || name.ends_with(".rebuilt.aiff")
-                || name.strip_suffix(".flac").is_some_and(|stem| {
-                    stem.len() == HEX_LEN && stem.bytes().all(|b| b.is_ascii_hexdigit())
-                });
+                || name.strip_suffix(".flac").is_some_and(is_sha256_hex);
             if !is_leftover {
                 continue;
             }

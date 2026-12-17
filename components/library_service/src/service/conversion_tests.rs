@@ -256,6 +256,48 @@ fn a_verified_conversion_stores_the_flac_with_the_facts_of_the_aiff_and_removes_
     );
 }
 
+/// A stored conversion queues an identity item. The FLAC already carries the PcmHash (the
+/// conversion wrote it), so the item banks the spectrum and writes no hash: nothing for the
+/// self-heal to be triggered by.
+#[test]
+fn a_stored_conversion_queues_an_item_that_banks_only_the_spectrum() {
+    let rig = Rig::new(config());
+    let source = rig.put("a.aiff", &tagged_aiff());
+    assert!(matches!(rig.ingest("a.aiff"), IngestResult::Pending { .. }));
+    wait_for("the source to be removed", || !source.exists());
+    let before = only_track(&rig.service);
+    let hashes_of = |track: &IndexedTrackInfo| {
+        facts_of(track, |v| {
+            matches!(v, MusicValue::AudioHash(_) | MusicValue::PcmHash(_))
+        })
+        .map(|(v, _)| v.clone())
+        .collect::<Vec<_>>()
+    };
+    let audio = before.audio_hash().cloned().expect("an AudioHash");
+    assert!(!matches!(
+        rig.service.spectrum_store().check(&audio).unwrap(),
+        spectrum_store::Lookup::Found(_)
+    ));
+
+    let mut items = 0;
+    let mut acid = None;
+    rig.service.identity_lane.work_until_idle(
+        |item| {
+            items += 1;
+            rig.service.work_item(item, &mut acid);
+        },
+        |_| {},
+    );
+
+    assert_eq!(items, 1);
+    let after = only_track(&rig.service);
+    assert_eq!(hashes_of(&after), hashes_of(&before), "no hash was written");
+    assert!(matches!(
+        rig.service.spectrum_store().check(&audio).unwrap(),
+        spectrum_store::Lookup::Found(_)
+    ));
+}
+
 fn id3_title() -> String {
     // The title of `id3::full_tag`, as lofty reads it back.
     let dir = tempfile::tempdir().unwrap();
@@ -271,12 +313,13 @@ fn id3_title() -> String {
         .expect("the fixture tag has a title")
 }
 
-/// The files in staging, bar the directory of the job contexts.
+/// The files in staging, bar the directories of the job contexts and of the identity lane's
+/// ingest markers (a stored conversion queues one).
 fn staged(rig: &Rig) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(rig.staging())
         .map(|dir| {
             dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name != "jobs")
+                .filter(|name| name != "jobs" && name != "identity")
                 .collect()
         })
         .unwrap_or_default();

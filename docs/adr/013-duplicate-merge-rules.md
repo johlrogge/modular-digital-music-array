@@ -170,6 +170,7 @@ ADR-037 Phase 9 hit the same case on stage2 and left open whether the default wi
   - At startup the markers are re-queued; a marker whose track is gone is removed.
   - This is a narrow exception to ADR-012's "never at service startup": it finishes queued ingest work, as the conversion sidecars do (ADR-037 §7). No library-wide plan runs at startup.
   - A failed hash is retried only by `identity backfill --pcm` or `dedup --deep`.
+- **What the item computes.** The item is planned when it is taken, not when it is queued, with the widest scope: every identity fact `BlobFactSet::missing` reports under `IdentityBackfillScope::ALL` (AudioHash, PcmHash, DurationMs) and, under the AudioHash the track then has, its spectrum (ADR-054 §2). A track that is gone or retired by then is skipped and its marker removed. The marker is written before the ingest's facts, so a crash after the facts are durable still leaves the item to be queued at the next start.
 
 ### 2. The self-heal groups by PcmHash too: one rule with the scan
 

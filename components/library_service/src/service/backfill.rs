@@ -12,9 +12,14 @@
 //! One item is one track and one path: whatever the track is missing is computed, its
 //! identity facts first and then, under the AudioHash it now has, its spectrum. The
 //! spectrum is a file in the spectrum store, not a fact, so it needs no `retire_gate`.
+//!
+//! The same path works the lane's other items, one per stored ingest (ADR-013 amendment
+//! 2026-12-07 §1, see `identity_items`): such an item is planned when it is taken, with
+//! the widest scope, and its outcome is not part of any run's progress. An item that
+//! writes an identity hash ends with the self-heal of the track's duplicate group.
 
 use super::cover_sweep::in_grace;
-use super::identity_lane::{Item, RunEnd};
+use super::identity_lane::{Item, LaneStart, RunEnd};
 use super::*;
 use crate::identity::{drop_page_cache, lower_current_thread_priority};
 use crate::ipc::{
@@ -50,6 +55,41 @@ pub(super) struct Work {
     spectrum: bool,
     /// The length the index knows, for the disk estimate.
     duration_seconds: Option<u32>,
+}
+
+impl Work {
+    /// Whether the item has anything left to compute.
+    fn has_work(&self) -> bool {
+        self.opts != BlobFactSet::NONE || self.spectrum
+    }
+}
+
+/// What the lane carries: a track of a backfill run, planned with the run, or a track that
+/// was just stored, planned when its turn comes (what it still lacks then is what counts,
+/// and a marker that outlives a restart holds no more than the hash).
+pub(super) enum Task {
+    Planned(Work),
+    Ingested(ContentHash),
+}
+
+/// What one item came to.
+#[derive(Debug, Default)]
+struct ItemOutcome {
+    /// Why it failed, if it did.
+    failure: Option<String>,
+    /// Nothing was left to write for it (or its track was retired).
+    skipped: bool,
+    /// The disk is full: every further spectrum would meet it too.
+    out_of_space: bool,
+}
+
+impl ItemOutcome {
+    fn failed(why: impl Into<String>) -> Self {
+        Self {
+            failure: Some(why.into()),
+            ..Self::default()
+        }
+    }
 }
 
 /// Whether the store has no valid spectrum under `audio`. A disk error counts as absent: the
@@ -100,6 +140,9 @@ struct IdentityStep {
     retired: bool,
     had_facts: bool,
     wrote: bool,
+    /// An identity hash (AudioHash or PcmHash) of the track was written: the trigger of the
+    /// self-heal (ADR-013 amendment 2026-12-07 §2).
+    wrote_hash: bool,
     /// Why it failed, if it did.
     failure: Option<String>,
     /// The AudioHash the item's spectrum goes under: none for a retired track.
@@ -222,11 +265,17 @@ impl LibraryService {
     ///
     /// The tracks are snapshotted under the `tracks` lock; the store is read (one header per
     /// track) after it is let go.
-    fn plan_identity_backfill(&self, scope: IdentityBackfillScope) -> Vec<Work> {
+    pub(super) fn plan_identity_backfill(&self, scope: IdentityBackfillScope) -> Vec<Work> {
+        self.plan_tracks(scope, None)
+    }
+
+    /// The one planner: the tracks of the library, or only `only`, as [`Work`].
+    fn plan_tracks(&self, scope: IdentityBackfillScope, only: Option<&ContentHash>) -> Vec<Work> {
         let candidates: Vec<Candidate> = {
             let tracks = self.tracks.lock().unwrap();
             tracks
                 .iter()
+                .filter(|t| only.is_none_or(|h| t.content_hash == *h))
                 .filter(|t| !t.is_retired())
                 .filter(|t| !t.blob_path.as_os_str().is_empty())
                 .map(|t| Candidate {
@@ -265,6 +314,30 @@ impl LibraryService {
                 })
             })
             .collect()
+    }
+
+    /// Plan the item of a track that was stored: what it lacks now, of everything an item
+    /// can compute. The disk is asked as a run's plan asks it (`ensure_room_for_spectra`),
+    /// but the answer differs in what it refuses: a run is refused as a whole, an item gives
+    /// up only its spectrum (logged), so that its identity facts, which the self-heal
+    /// waits for, are never held back by a full disk. `None`: nothing to do (the track is
+    /// gone or retired, or has everything).
+    fn plan_ingested(&self, hash: &ContentHash) -> Option<Work> {
+        let work = self
+            .plan_tracks(IdentityBackfillScope::ALL, Some(hash))
+            .pop()?;
+        let room = self.ensure_room_for_spectra(std::slice::from_ref(&work));
+        if let Err(refused) = &room {
+            tracing::warn!(
+                hash = %hash.as_str(), %refused,
+                "The disk did not allow the spectrum of a stored track (no room, or its free space is unknown); its identity facts are still computed"
+            );
+        }
+        Some(Work {
+            spectrum: work.spectrum && room.is_ok(),
+            ..work
+        })
+        .filter(Work::has_work)
     }
 
     /// Refuse a run whose spectra the disk has no room for (with the reserve). A run with no
@@ -388,7 +461,11 @@ impl LibraryService {
                 message: format!("failed to start identity backfill worker: {e}"),
             });
         }
-        if self.identity_lane.open_run(work).is_err() {
+        if self
+            .identity_lane
+            .open_run(work.into_iter().map(Task::Planned).collect())
+            .is_err()
+        {
             // The status said no run was open, the lane says one is: a fault, not a state.
             *status = previous;
             return Err(ProtocolError::Internal {
@@ -401,7 +478,12 @@ impl LibraryService {
 
     /// Start the lane's thread if none runs: the first run starts it, it then lives as long
     /// as the service. A thread that died gave up its claim, so the next run starts a new one.
-    fn ensure_identity_lane_thread(&self) -> std::io::Result<()> {
+    /// The one rule of who starts it: a lane that is [`LaneStart::Driven`] gets no thread from
+    /// anyone (its caller drives it), whatever asks.
+    pub(super) fn ensure_identity_lane_thread(&self) -> std::io::Result<()> {
+        if self.lane_start == LaneStart::Driven {
+            return Ok(());
+        }
         let Some(claim) = self.identity_lane.claim_thread() else {
             return Ok(());
         };
@@ -425,13 +507,7 @@ impl LibraryService {
                             lane.shutdown();
                             return;
                         };
-                        match item {
-                            Item::Backfill(work) => {
-                                service.work_identity_item(work, &mut acid_client)
-                            }
-                            // The lane's own work (ingest, spectrum) has no producer yet.
-                            Item::Priority(_) => {}
-                        }
+                        service.work_item(item, &mut acid_client);
                     },
                     |end| match service.upgrade() {
                         Some(service) => service.end_identity_run(end),
@@ -456,7 +532,7 @@ impl LibraryService {
     /// grace period protects what is in flight, and after a run that stopped for lack of room
     /// the sweep may give some back. The sweep runs before the status is taken (it reads the
     /// index).
-    fn end_identity_run(&self, end: RunEnd) {
+    pub(super) fn end_identity_run(&self, end: RunEnd) {
         if !matches!(
             &*self.identity_backfill.lock().unwrap(),
             IdentityBackfillStatus::Running(_)
@@ -542,43 +618,81 @@ impl LibraryService {
         Ok(slot.as_ref().expect("connected just above"))
     }
 
-    /// Work one item of the run, always ending it counted in the progress.
-    fn work_identity_item(&self, w: Work, acid_client: &mut Option<AcidClient>) {
+    /// Work one item of the lane, once, whatever comes of it. An item of a run ends counted
+    /// in the run's progress; an item of the lane's own (a stored ingest) is in no run's
+    /// progress, and its marker is removed (ADR-013 amendment 2026-12-07 §1).
+    ///
+    /// A crash between an item's hash write and the self-heal that follows leaves the group
+    /// to the later dedup scan (`dedup --deep`), which ADR-013 accepts: the item queued again
+    /// at the next start finds nothing left to write, so nothing triggers the heal.
+    pub(super) fn work_item(&self, item: Item<Task>, acid_client: &mut Option<AcidClient>) {
+        let (of_run, task) = match item {
+            Item::Backfill(task) => (true, task),
+            Item::Priority(task) => (false, task),
+        };
         // Backstop only: hashing panics are already contained per hash in
         // `identity_facts_for_blob`.
-        // Whether the item is in the progress already: a panic after that must not count it
-        // a second time.
-        let mut counted = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.work_identity_item_unguarded(&w, acid_client, &mut counted)
-        }));
-        if outcome.is_err() && !counted {
-            self.update_backfill(|p| {
-                p.done += 1;
-                p.failed += 1;
-                p.last_error = Some("backfill worker panicked".into());
-            });
+            self.work_task(&task, acid_client)
+        }))
+        .unwrap_or_else(|_| ItemOutcome::failed("backfill worker panicked"));
+
+        if of_run {
+            self.count_in_run(outcome);
+            return;
+        }
+        if let Some(why) = &outcome.failure {
+            tracing::warn!(error = %why, "An ingest item failed; it is not tried again");
+        }
+        if let Task::Ingested(hash) = &task {
+            self.finish_ingest_item(hash);
         }
     }
 
-    fn work_identity_item_unguarded(
-        &self,
-        w: &Work,
-        acid_client: &mut Option<AcidClient>,
-        counted: &mut bool,
-    ) {
+    /// The item's track, planned when the item is an ingest's, then worked: the one path.
+    fn work_task(&self, task: &Task, acid_client: &mut Option<AcidClient>) -> ItemOutcome {
+        match task {
+            Task::Planned(work) => self.work_planned(work, acid_client),
+            Task::Ingested(hash) => match self.plan_ingested(hash) {
+                Some(work) => self.work_planned(&work, acid_client),
+                None => ItemOutcome {
+                    skipped: true,
+                    ..ItemOutcome::default()
+                },
+            },
+        }
+    }
+
+    /// Put an item of the open run in its progress.
+    fn count_in_run(&self, outcome: ItemOutcome) {
+        let mut counts = (0, 0, 0);
+        self.update_backfill(|p| {
+            p.done += 1;
+            if outcome.skipped {
+                p.skipped += 1;
+            }
+            if let Some(why) = outcome.failure {
+                p.failed += 1;
+                p.last_error = Some(why);
+            }
+            counts = (p.done, p.total, p.failed);
+        });
+        let (done, total, failed) = counts;
+        if done > 0 && done % PROGRESS_LOG_EVERY == 0 {
+            tracing::info!(done, total, failed, "Identity backfill progress");
+        }
+
+        if outcome.out_of_space {
+            // Every further spectrum would meet the same disk: end the run, as an error.
+            self.identity_lane.stop_run();
+        }
+    }
+
+    fn work_planned(&self, w: &Work, acid_client: &mut Option<AcidClient>) -> ItemOutcome {
         let client = match self.lane_acid_client(acid_client) {
             Ok(client) => client,
-            Err(e) => {
-                // The track counts as handled and failed, as the protocol defines.
-                self.update_backfill(|p| {
-                    p.done += 1;
-                    p.failed += 1;
-                    p.last_error = Some(format!("cannot connect to ACID: {e}"));
-                });
-                *counted = true;
-                return;
-            }
+            // The track counts as handled and failed, as the protocol defines.
+            Err(e) => return ItemOutcome::failed(format!("cannot connect to ACID: {e}")),
         };
         let sources = self.sources.blob_facts();
 
@@ -608,12 +722,15 @@ impl LibraryService {
                 MusicValue::AudioHash(h) => Some(h.clone()),
                 _ => None,
             });
-            let (retired, to_write_empty, write_error) = {
+            let (retired, to_write_empty, write_error, hash_in_write) = {
                 let gate = self.retire_gate.lock().unwrap();
                 match self.recheck_identity_facts(&gate, &w.hash, computed.facts) {
-                    Recheck::Retired => (true, true, None),
-                    Recheck::Write(to_write) if to_write.is_empty() => (false, true, None),
+                    Recheck::Retired => (true, true, None, false),
+                    Recheck::Write(to_write) if to_write.is_empty() => (false, true, None, false),
                     Recheck::Write(to_write) => {
+                        let hash_in_write = to_write.iter().any(|(v, _)| {
+                            matches!(v, MusicValue::AudioHash(_) | MusicValue::PcmHash(_))
+                        });
                         let err = match writer.write_music_facts(&w.hash, &to_write) {
                             Ok(_) => None,
                             Err(e) => {
@@ -624,7 +741,7 @@ impl LibraryService {
                                 Some(format!("write failed: {e}"))
                             }
                         };
-                        (false, false, err)
+                        (false, false, err, hash_in_write)
                     }
                 }
             };
@@ -634,6 +751,7 @@ impl LibraryService {
                 retired,
                 had_facts,
                 wrote: !to_write_empty,
+                wrote_hash: hash_in_write && write_error.is_none(),
                 audio: spectrum_audio(
                     retired,
                     computed_audio,
@@ -672,27 +790,19 @@ impl LibraryService {
         // moot); then failed; then "nothing left to write": hashed or banked by someone else.
         let skipped = identity.retired
             || (failure.is_none() && !identity.wrote && !banked && (identity.had_facts || held));
-        let mut counts = (0, 0, 0);
-        self.update_backfill(|p| {
-            p.done += 1;
-            if skipped {
-                p.skipped += 1;
-            }
-            if let Some(why) = failure {
-                p.failed += 1;
-                p.last_error = Some(why);
-            }
-            counts = (p.done, p.total, p.failed);
-        });
-        *counted = true;
-        let (done, total, failed) = counts;
-        if done > 0 && done % PROGRESS_LOG_EVERY == 0 {
-            tracing::info!(done, total, failed, "Identity backfill progress");
+
+        // An identity hash of the track just landed: its duplicate group may be complete now,
+        // whichever copy and whichever hash came last. After the spectrum, because a merge
+        // archives the loser's blob; outside the batch, because the merge takes `retire_gate`
+        // itself. A failure is logged there and never reaches the item.
+        if identity.wrote_hash {
+            self.self_heal_after_ingest_with(client, &w.hash);
         }
 
-        if out_of_space {
-            // Every further spectrum would meet the same disk: end the run, as an error.
-            self.identity_lane.stop_run();
+        ItemOutcome {
+            failure,
+            skipped,
+            out_of_space,
         }
     }
 
@@ -727,7 +837,7 @@ impl LibraryService {
                 SpectrumStep::Banked
             }
             Err(e) if is_out_of_space(&e) => {
-                tracing::error!(error = %e, "The disk is full; the spectrum run stops");
+                tracing::error!(error = %e, "The disk is full; a spectrum was not stored");
                 SpectrumStep::OutOfSpace(format!("the disk is full: {e}"))
             }
             Err(e) => {

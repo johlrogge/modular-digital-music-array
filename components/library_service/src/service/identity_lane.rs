@@ -3,8 +3,8 @@
 //! the way of music and of imports.
 //!
 //! [`Lane`] is generic over its items so that its queue and pacing can be tested without a
-//! library. It holds two queues: `priority` items (the lane's other work, ingest and spectrum
-//! items to come), which no cancel touches, and at most one open backfill run (an
+//! library. It holds two queues: `priority` items (the lane's own work: one per stored ingest),
+//! which no cancel touches, and at most one open backfill run (an
 //! `IdentityBackfill` request) with its own cancelled flag. [`Lane::work`] is the one loop
 //! that runs on the lane's thread; per item it
 //!
@@ -191,6 +191,17 @@ impl LaneClock for SystemClock {
     }
 }
 
+/// Who starts the lane's thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaneStart {
+    /// The service starts it when work arrives (an ingest, a backfill run): the node.
+    OnDemand,
+    /// Nobody spawns it: the caller drives the lane on its own thread (a test, which then
+    /// has nothing to race with).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Driven,
+}
+
 /// What the lane and the runs on it are built from: how it paces, where it asks what playback
 /// does, and how it asks the disk for room.
 /// There is no default: building one dials the playback socket, so the node's `main` does it
@@ -202,6 +213,8 @@ pub struct IdentityLaneConfig {
     clock: Arc<dyn LaneClock>,
     /// How much room the disk the lane's spectra go to has.
     pub(super) free_space: storage_primitives::fs::FreeSpace,
+    /// Who starts the lane's thread.
+    pub(super) start: LaneStart,
 }
 
 impl IdentityLaneConfig {
@@ -222,7 +235,15 @@ impl IdentityLaneConfig {
                 start: std::time::Instant::now(),
             }),
             free_space: Arc::new(storage_primitives::fs::available_bytes),
+            start: LaneStart::OnDemand,
         }
+    }
+
+    /// Test-only: who starts the lane's thread.
+    #[cfg(test)]
+    pub(super) fn with_start(mut self, start: LaneStart) -> Self {
+        self.start = start;
+        self
     }
 
     /// Test-only: the disk says how much is free as `free_space` answers.
@@ -250,6 +271,7 @@ impl IdentityLaneConfig {
             clock,
             // A roomy disk, whatever the machine the test runs on has.
             free_space: Arc::new(|_| Ok(storage_primitives::ByteSize::from_tb(1))),
+            start: LaneStart::Driven,
         }
     }
 }
@@ -289,6 +311,8 @@ struct LaneState<W> {
     cut_short: Option<RunEnd>,
     /// A thread has been claimed to work the lane.
     thread_claimed: bool,
+    /// A step was taken and is not done yet (its work and pacing, or the end of a run).
+    in_hand: bool,
 }
 
 /// A backfill run is open already: the lane takes one at a time.
@@ -331,6 +355,7 @@ impl<W> Lane<W> {
                 run: None,
                 cut_short: None,
                 thread_claimed: false,
+                in_hand: false,
             }),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
@@ -360,8 +385,8 @@ impl<W> Lane<W> {
         Ok(())
     }
 
-    /// Queue an item of the lane's own work, behind the priority items there already.
-    #[cfg(test)]
+    /// Queue an item of the lane's own work (an ingest's), behind the priority items there
+    /// already and before every item of the open run.
     pub(super) fn enqueue_priority(&self, item: W) {
         self.lock().priority.push_back(item);
         self.wake.notify_all();
@@ -428,22 +453,30 @@ impl<W> Lane<W> {
 
     /// The next step: a priority item first, then the open run's. Blocks while there is none;
     /// `None` once shut down.
-    fn next_step(&self) -> Option<Step<W>> {
+    /// With `block` false, `None` also when there is nothing to do right now (a test drives
+    /// the lane on its own thread to the end of its queues).
+    fn next_step_or(&self, block: bool) -> Option<Step<W>> {
         let mut state = self.lock();
         loop {
             if self.is_shut_down() {
                 return None;
             }
             if let Some(item) = state.priority.pop_front() {
+                state.in_hand = true;
                 return Some(Step::Item(Item::Priority(item)));
             }
             match state.run.as_mut().map(VecDeque::pop_front) {
-                Some(Some(item)) => return Some(Step::Item(Item::Backfill(item))),
+                Some(Some(item)) => {
+                    state.in_hand = true;
+                    return Some(Step::Item(Item::Backfill(item)));
+                }
                 Some(None) => {
                     state.run = None;
+                    state.in_hand = true;
                     let end = state.cut_short.take().unwrap_or(RunEnd::Finished);
                     return Some(Step::RunEnded(end));
                 }
+                None if !block => return None,
                 None => state = self.wake.wait(state).unwrap(),
             }
         }
@@ -452,12 +485,40 @@ impl<W> Lane<W> {
     /// The lane's loop, on the lane's thread until [`shutdown`](Self::shutdown): `each` does
     /// the work of an item, `run_ended` is told (how it ended) when a run has no items left,
     /// which is after the last item's pacing.
-    pub(super) fn work(&self, mut each: impl FnMut(Item<W>), mut run_ended: impl FnMut(RunEnd)) {
-        while let Some(step) = self.next_step() {
+    pub(super) fn work(&self, each: impl FnMut(Item<W>), run_ended: impl FnMut(RunEnd)) {
+        self.work_with(true, each, run_ended);
+    }
+
+    /// Test-only: [`work`](Self::work) on the calling thread until the queues are empty,
+    /// so that a test needs no thread of the lane and no waiting.
+    #[cfg(test)]
+    pub(super) fn work_until_idle(&self, each: impl FnMut(Item<W>), run_ended: impl FnMut(RunEnd)) {
+        self.work_with(false, each, run_ended);
+    }
+
+    fn work_with(
+        &self,
+        block: bool,
+        mut each: impl FnMut(Item<W>),
+        mut run_ended: impl FnMut(RunEnd),
+    ) {
+        while let Some(step) = self.next_step_or(block) {
             match step {
                 Step::Item(item) => self.work_item(item, &mut each),
                 Step::RunEnded(end) => run_ended(end),
             }
+            self.lock().in_hand = false;
+            self.wake.notify_all();
+        }
+    }
+
+    /// Test-only: block until the queues are empty, no run is open and no step is in hand
+    /// (a condition, not a sleep): what a test waits for when a thread works the lane.
+    #[cfg(test)]
+    pub(super) fn wait_until_drained(&self) {
+        let mut state = self.lock();
+        while !(state.priority.is_empty() && state.run.is_none() && !state.in_hand) {
+            state = self.wake.wait(state).unwrap();
         }
     }
 
