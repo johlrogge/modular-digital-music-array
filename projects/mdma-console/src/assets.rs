@@ -430,7 +430,8 @@ mod tests {
     // 200 KiB: overview waveform logic (beat grid editor 1d-2, ADR-067 §10); measured 202143 B.
     // Raised 200 to 205 KiB (measured 209229 B) for drawing the overview waveform in the preview (beat grid
     // editor 1d-3, ADR-067 section 10): waveformDraw.js, waveform.js and the timeline wiring (picker, Compute action).
-    const JS_BUDGET_GZ: usize = 205 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // 206 KiB: queue hazards (swipe logic, queue guards); measured 210856 B
+    const JS_BUDGET_GZ: usize = 206 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
