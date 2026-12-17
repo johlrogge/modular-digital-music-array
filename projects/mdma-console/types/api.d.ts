@@ -454,6 +454,14 @@ export type ExportStatus = RenderView & {
   download_url: string | null;
 };
 
+/**
+ * POST /api/tracks/:hash/waveform: 202 `queued` (the node computes it; check the spectrum again later) or
+ * 200 `complete` (nothing more will be computed); 404 for an unknown track.
+ */
+export interface ApiWaveformRequest {
+  status: "queued" | "complete";
+}
+
 /** One of the 28 narrow bands of a spectrum (waveform.rs ApiNarrowBand). */
 export interface ProfileBand {
   centre_hz: number;
