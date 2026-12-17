@@ -112,8 +112,9 @@ pub struct LibraryService {
     /// `drop_non_live` and `refresh_lineage` take it inside `tracks`, the latter after
     /// it has let go of `lineage`).
     ///
-    /// `identity_backfill` is independent: take it alone and never
-    /// together with another lock in this list.
+    /// `identity_backfill` is outermost, not independent (see its field): the run's planning
+    /// holds it while it takes `tracks` (briefly, to snapshot), and nothing in this list
+    /// takes it while holding another lock of the list.
     /// No projection lock may be held while calling `catch_up`.
     position: Mutex<acid_client::LogPosition>,
     /// The play events and the cover art events recorded under every entity key
@@ -142,10 +143,8 @@ pub struct LibraryService {
     /// State and progress of the explicit identity-hash backfill (see `backfill`
     /// module). Lock order: outermost, or held alone; see `position`.
     identity_backfill: Mutex<crate::ipc::IdentityBackfillStatus>,
-    /// The open run stopped on an error that every further track would meet (the disk is
-    /// full): it ends `Failed`, not `Cancelled`. Set by the lane's item, read and cleared by
-    /// the end of the run, cleared when a run starts. Independent: an atomic, no lock order.
-    identity_run_stopped: AtomicBool,
+    /// How much room the disk the spectra go to has (`statvfs`; a test says).
+    free_space: storage_primitives::fs::FreeSpace,
     /// The identity lane: the one long-lived thread and queue that the identity
     /// backfill runs on (ADR-013 amendment 2026-12-07 §1); `CancelIdentityBackfill`
     /// cancels its open run. Lock order: `identity_backfill` may be held while taking
@@ -199,9 +198,6 @@ pub struct LibraryService {
     /// the liveness check + write, to inject a concurrent change at that point.
     #[cfg(test)]
     identity_write_hook: Mutex<Option<IdentityWriteHook>>,
-    /// Test-only: what the disk of the spectra says is free, instead of `statvfs`.
-    #[cfg(test)]
-    free_space_override: Mutex<Option<storage_primitives::ByteSize>>,
     /// Test-only: an OS error number that every spectrum write fails with (`ENOSPC`).
     #[cfg(test)]
     spectrum_put_errno: Mutex<Option<i32>>,
@@ -1057,6 +1053,7 @@ impl LibraryService {
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
 
         let conversions = Arc::new(conversion::Conversions::new(conversion));
+        let free_space = Arc::clone(&identity_lane.free_space);
         let identity_lane = Arc::new(identity_lane::Lane::new(identity_lane, conversions.clone()));
 
         // The fallible bootstrap above runs before `new_cyclic`, whose closure cannot fail.
@@ -1081,15 +1078,13 @@ impl LibraryService {
             acid_events_socket: acid_events_socket.to_string(),
             self_ref: self_ref.clone(),
             identity_backfill: Mutex::new(crate::ipc::IdentityBackfillStatus::Idle),
-            identity_run_stopped: AtomicBool::new(false),
+            free_space,
             identity_lane,
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
             recordings: Mutex::new(RecordingsView::default()),
             #[cfg(test)]
             identity_write_hook: Mutex::new(None),
-            #[cfg(test)]
-            free_space_override: Mutex::new(None),
             #[cfg(test)]
             spectrum_put_errno: Mutex::new(None),
             #[cfg(test)]
@@ -5185,6 +5180,22 @@ mod tests {
     fn make_empty_service_over(
         acid: (AcidGuard, AcidAddrs),
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
+        make_empty_service_over_lane(acid, IdentityLaneConfig::for_tests())
+    }
+
+    /// [`make_empty_service`] with the identity lane built from `lane` (a test's own free space).
+    pub(super) fn make_empty_service_with_lane(
+        lane: IdentityLaneConfig,
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
+        let (service, metadata_dir, acid_handle, _addrs) =
+            make_empty_service_over_lane(spawn_acid_server(), lane);
+        (service, metadata_dir, acid_handle)
+    }
+
+    fn make_empty_service_over_lane(
+        acid: (AcidGuard, AcidAddrs),
+        lane: IdentityLaneConfig,
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
         let metadata_dir = tempfile::tempdir().unwrap();
         let (acid_handle, addrs) = acid;
         // The service goes on writing in its music dir (the cover store) after this
@@ -5197,7 +5208,7 @@ mod tests {
             &addrs.events,
             test_version(),
             ConversionConfig::default(),
-            IdentityLaneConfig::for_tests(),
+            lane,
         )
         .unwrap();
         (service, metadata_dir, acid_handle, addrs)

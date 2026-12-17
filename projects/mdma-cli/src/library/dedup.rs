@@ -312,6 +312,12 @@ fn run_deep<P: BackfillPort>(
                 p.last_error.as_deref().unwrap_or("unknown error")
             ));
         }
+        IdentityBackfillStatus::Unknown => {
+            return Err(color_eyre::eyre::eyre!(
+                "the node reports a backfill state this mdma does not know; upgrade mdma \
+                 (nothing is merged)"
+            ));
+        }
         IdentityBackfillStatus::Idle | IdentityBackfillStatus::Running(_) => {
             return Err(color_eyre::eyre::eyre!(
                 "the library service no longer reports the run (restarted?); nothing is merged. \
@@ -719,6 +725,41 @@ mod tests {
             out.contains("run 'mdma library dedup --deep' again"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_state_the_cli_does_not_know_is_its_own_failure_without_a_scan() {
+        let library = FakeLibrary::default();
+        library.starts.borrow_mut().push_back(start_pcm(3));
+        library
+            .statuses
+            .borrow_mut()
+            .push_back(Ok(IdentityBackfillStatus::Unknown));
+
+        let (result, _) = deep(&library);
+
+        assert_eq!(
+            failure_text(result),
+            "the node reports a backfill state this mdma does not know; upgrade mdma \
+             (nothing is merged)"
+        );
+        assert_eq!(*library.calls.borrow(), ["backfill pcm=true", "status"]);
+    }
+
+    #[test]
+    fn a_run_the_node_no_longer_reports_is_a_failure_without_a_scan() {
+        let library = FakeLibrary::default();
+        library.starts.borrow_mut().push_back(start_pcm(3));
+        library
+            .statuses
+            .borrow_mut()
+            .push_back(Ok(IdentityBackfillStatus::Idle));
+
+        let (result, _) = deep(&library);
+
+        let text = failure_text(result);
+        assert!(text.contains("no longer reports the run"), "{text}");
+        assert_eq!(*library.calls.borrow(), ["backfill pcm=true", "status"]);
     }
 
     #[test]

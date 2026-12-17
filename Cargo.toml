@@ -30,7 +30,6 @@ members = [
     "components/device_registry",
     "components/event_protocol",
     "components/fact_replica",
-    "components/fact_store_contract",
     "components/fact_store_memory",
     "components/gateway_client",
     "components/gateway_protocol",
@@ -51,23 +50,22 @@ members = [
     "components/music_primitives",
     "components/nng_transport",
     "components/node_discovery",
+    "components/pioneer_export",
+    "components/pioneer_import",
     "components/pipewire_dump",
     "components/playback_engine",
     "components/playback_primitives",
     "components/playback_probe",
     "components/playlist_edit",
     "components/playlist_import",
-    "components/pioneer_export",
-    "components/pioneer_import",
-    "components/rekordbox_import",
-    "components/rekordbox_import_report",
-    "components/panel_protocol",
     "components/private_file",
     "components/recorder_import",
     "components/recording_render",
     "components/recordings_facts",
     "components/recordings_protocol",
     "components/recordings_view",
+    "components/rekordbox_import",
+    "components/rekordbox_import_report",
     "components/rekordbox_roundtrip",
     "components/rekordbox_xml",
     "components/removable_media",
@@ -100,9 +98,9 @@ members = [
     "projects/mdma-admin",
     "projects/mdma-audio",
     "projects/mdma-bandcamp",
-    "projects/mdma-capture",
     "projects/bdd",
     "projects/mdma-beacon",
+    "projects/mdma-capture",
     "projects/mdma-cli",
     "projects/mdma-console",
     "projects/mdma-gateway",
@@ -173,8 +171,6 @@ node-discovery = { path = "components/node_discovery" }
 panel-protocol = { path = "components/panel_protocol" }
 pioneer-export = { path = "components/pioneer_export" }
 pioneer-import = { path = "components/pioneer_import" }
-rekordbox-import = { path = "components/rekordbox_import" }
-rekordbox-import-report = { path = "components/rekordbox_import_report" }
 pipewire-dump = { path = "components/pipewire_dump" }
 playback-engine = { path = "components/playback_engine" }
 playback-primitives = { path = "components/playback_primitives" }
@@ -187,6 +183,8 @@ recording-render = { path = "components/recording_render" }
 recordings-facts = { path = "components/recordings_facts" }
 recordings-protocol = { path = "components/recordings_protocol" }
 recordings-view = { path = "components/recordings_view" }
+rekordbox-import = { path = "components/rekordbox_import" }
+rekordbox-import-report = { path = "components/rekordbox_import_report" }
 rekordbox-roundtrip = { path = "components/rekordbox_roundtrip" }
 rekordbox-xml = { path = "components/rekordbox_xml" }
 removable-media = { path = "components/removable_media" }
@@ -238,6 +236,7 @@ serde_json = "1.0"
 sha1 = "0.10"
 sha2 = "0.10"
 socket2 = "0.5"
+stainless-facts = { version = "0.5.1", features = ["io"] }
 tempfile = "3"
 thiserror = "1.0"
 tokio = { version = "1.36", features = ["full"] }

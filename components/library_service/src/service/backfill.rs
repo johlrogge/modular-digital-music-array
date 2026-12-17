@@ -13,7 +13,8 @@
 //! identity facts first and then, under the AudioHash it now has, its spectrum. The
 //! spectrum is a file in the spectrum store, not a fact, so it needs no `retire_gate`.
 
-use super::identity_lane::Item;
+use super::cover_sweep::in_grace;
+use super::identity_lane::{Item, RunEnd};
 use super::*;
 use crate::identity::{drop_page_cache, lower_current_thread_priority};
 use crate::ipc::{
@@ -30,9 +31,11 @@ const SPECTRUM_BYTES_PER_SECOND: u64 = 150 * 29;
 const UNKNOWN_DURATION_SPECTRUM_BYTES: u64 = 1_600_000;
 /// A spectrum run is refused unless the disk has this much more than the spectra will take.
 pub(super) const SPECTRUM_FREE_SPACE_RESERVE: ByteSize = ByteSize::from_gb(2);
-/// The sweep at the end of a spectrum run leaves a file younger than this alone: a write may
-/// be in flight, and a track just ingested has not been indexed for long.
+/// The sweep at the end of a run leaves a file younger than this alone: a write may be in
+/// flight, and a track just ingested has not been indexed for long.
 pub(super) const SPECTRUM_GC_GRACE: Duration = Duration::from_secs(10 * 60);
+/// An info line with the run's progress after this many items.
+const PROGRESS_LOG_EVERY: usize = 25;
 
 /// One track to process, with only what it is still missing.
 pub(super) struct Work {
@@ -40,23 +43,13 @@ pub(super) struct Work {
     blob: PathBuf,
     /// The identity facts it lacks (`BlobFactSet::NONE` for an item that only banks a spectrum).
     opts: BlobFactSet,
-    /// The AudioHash it carries when planned (`spectrum_key`).
+    /// The AudioHash it carries when planned: `IndexedTrackInfo::audio_hash`, the one rule for
+    /// which hash keys a track's spectrum file (the console reads by the same rule).
     audio: Option<AudioHash>,
     /// Its spectrum is to be banked, once it has an AudioHash.
     spectrum: bool,
     /// The length the index knows, for the disk estimate.
     duration_seconds: Option<u32>,
-}
-
-/// THE seam: the AudioHash that keys a track's spectrum file. The console asks for a spectrum
-/// by this hash, so the backfill and the readers must agree on it; nothing else in the backfill
-/// chooses an AudioHash. (Until the index has its own accessor for this, the first AudioHash in
-/// the track's provenance.)
-fn spectrum_key(track: &IndexedTrackInfo) -> Option<AudioHash> {
-    track.provenance.iter().find_map(|(v, _)| match v {
-        MusicValue::AudioHash(h) => Some(h.clone()),
-        _ => None,
-    })
 }
 
 /// Whether the store has no valid spectrum under `audio`. A disk error counts as absent: the
@@ -113,21 +106,75 @@ struct IdentityStep {
     audio: Option<AudioHash>,
 }
 
-/// What the sweep at the end of a spectrum run removed.
+/// What the sweep at the end of a run removed, or why it did not sweep.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct SpectrumSweep {
     pub(super) spectra_removed: usize,
     pub(super) temp_files_removed: usize,
     /// Files it meant to remove and could not (logged).
     pub(super) failed: usize,
+    /// Why nothing was swept: the index is not known to be current (the sweep fails closed,
+    /// as the cover sweep does).
+    pub(super) refused: Option<String>,
 }
 
-/// Whether a file last written at `modified` is older than the grace period at `now`. A disk
-/// that does not say when counts as young.
-fn past_grace(modified: Option<SystemTime>, now: SystemTime) -> bool {
-    modified
-        .and_then(|m| now.duration_since(m).ok())
-        .is_some_and(|age| age >= SPECTRUM_GC_GRACE)
+/// The AudioHashes any indexed track carries (retired and binned ones included: they keep
+/// their files), or why that is not known: the index must have been brought up to date
+/// (`caught_up`, the cause if it was not), or an index that is behind would make every file
+/// an orphan. The one place the sweep fails closed, over plain values.
+pub(super) fn carried_audio(
+    caught_up: Result<(), String>,
+    tracks: &[IndexedTrackInfo],
+) -> Result<HashSet<String>, String> {
+    caught_up
+        .map_err(|cause| format!("the track index could not be brought up to date: {cause}"))?;
+    Ok(tracks
+        .iter()
+        .flat_map(|t| t.audio_hashes().map(str::to_owned))
+        .collect())
+}
+
+/// `Ok` when a disk with `free` room can take spectra of `needed` bytes and still have the
+/// `reserve` left. Nothing needed asks nothing of the disk.
+pub(super) fn room_for_spectra(
+    needed: ByteSize,
+    free: ByteSize,
+    reserve: ByteSize,
+) -> Result<(), ProtocolError> {
+    if needed.bytes() == 0 {
+        return Ok(());
+    }
+    let needed = needed.saturating_add(reserve);
+    if free.bytes() < needed.bytes() {
+        return Err(ProtocolError::InsufficientSpace { needed, free });
+    }
+    Ok(())
+}
+
+/// The AudioHash an item's spectrum goes under: none for a retired track; the hash the item
+/// computed only if its fact was written (or already held), so a failed write cannot leave a
+/// file under a hash the index does not carry; otherwise the hash the track carried when
+/// planned.
+pub(super) fn spectrum_audio(
+    retired: bool,
+    computed: Option<AudioHash>,
+    written: bool,
+    planned: Option<&AudioHash>,
+) -> Option<AudioHash> {
+    if retired {
+        return None;
+    }
+    computed.filter(|_| written).or_else(|| planned.cloned())
+}
+
+/// A track as the plan sees it, taken under the `tracks` lock and worked on without it.
+struct Candidate {
+    hash: ContentHash,
+    blob: PathBuf,
+    /// What identity facts it lacks, if any.
+    opts: Option<BlobFactSet>,
+    audio: Option<AudioHash>,
+    duration_seconds: Option<u32>,
 }
 
 /// Result of re-checking a planned track right before writing.
@@ -140,7 +187,7 @@ enum Recheck {
 
 fn progress_mut(status: &mut IdentityBackfillStatus) -> Option<&mut IdentityBackfillProgress> {
     match status {
-        IdentityBackfillStatus::Idle => None,
+        IdentityBackfillStatus::Idle | IdentityBackfillStatus::Unknown => None,
         IdentityBackfillStatus::Running(p)
         | IdentityBackfillStatus::Done(p)
         | IdentityBackfillStatus::Cancelled(p)
@@ -168,78 +215,103 @@ impl LibraryService {
         SpectrumStore::under_music(&self.music_dir)
     }
 
-    /// How much room the disk the spectra go to has.
-    fn free_space(&self) -> std::io::Result<ByteSize> {
-        #[cfg(test)]
-        if let Some(free) = *self.free_space_override.lock().unwrap() {
-            return Ok(free);
-        }
-        storage_primitives::fs::available_bytes(&self.music_dir)
-    }
-
     /// Plan the run: tracks with a blob that lack a requested hash fact or, when the scope
     /// asks for spectra, whose AudioHash has no valid spectrum file. Audio is planned once: a
     /// second track with the same AudioHash is left out. A track without an AudioHash is
     /// planned (it gets one first); a twin it turns out to have is found at work time.
+    ///
+    /// The tracks are snapshotted under the `tracks` lock; the store is read (one header per
+    /// track) after it is let go.
     fn plan_identity_backfill(&self, scope: IdentityBackfillScope) -> Vec<Work> {
+        let candidates: Vec<Candidate> = {
+            let tracks = self.tracks.lock().unwrap();
+            tracks
+                .iter()
+                .filter(|t| !t.is_retired())
+                .filter(|t| !t.blob_path.as_os_str().is_empty())
+                .map(|t| Candidate {
+                    hash: t.content_hash.clone(),
+                    blob: self.music_dir.join(&t.blob_path),
+                    opts: BlobFactSet::missing(scope, t.provenance.iter().map(|(v, _)| v)),
+                    audio: t.audio_hash().cloned(),
+                    duration_seconds: t.duration_seconds,
+                })
+                .collect()
+        };
         let store = self.spectrum_store();
         let mut planned_audio = HashSet::new();
-        let tracks = self.tracks.lock().unwrap();
-        tracks
-            .iter()
-            .filter(|t| !t.is_retired())
-            .filter(|t| !t.blob_path.as_os_str().is_empty())
-            .filter_map(|t| {
-                let opts = BlobFactSet::missing(scope, t.provenance.iter().map(|(v, _)| v));
-                let audio = spectrum_key(t);
+        candidates
+            .into_iter()
+            .filter_map(|c| {
                 let spectrum = scope.include_spectrum
-                    && match &audio {
+                    && match &c.audio {
                         Some(a) => {
                             spectrum_absent(&store, a)
                                 && planned_audio.insert(a.as_str().to_owned())
                         }
-                        // It gets its AudioHash in this item (`opts` asks for it).
-                        None => opts.is_some(),
+                        // No AudioHash yet: `opts` asks for it, and this item hashes first.
+                        None => true,
                     };
-                if opts.is_none() && !spectrum {
+                if c.opts.is_none() && !spectrum {
                     return None;
                 }
                 Some(Work {
-                    hash: t.content_hash.clone(),
-                    blob: self.music_dir.join(&t.blob_path),
-                    opts: opts.unwrap_or(BlobFactSet::NONE),
-                    audio,
+                    hash: c.hash,
+                    blob: c.blob,
+                    opts: c.opts.unwrap_or(BlobFactSet::NONE),
+                    audio: c.audio,
                     spectrum,
-                    duration_seconds: t.duration_seconds,
+                    duration_seconds: c.duration_seconds,
                 })
             })
             .collect()
     }
 
-    /// Refuse a run whose spectra the disk has no room for (with the reserve).
+    /// Refuse a run whose spectra the disk has no room for (with the reserve). A run with no
+    /// spectrum to compute asks nothing of the disk.
     fn ensure_room_for_spectra(&self, work: &[Work]) -> Result<(), ProtocolError> {
         let needed = spectrum_bytes_needed(work);
+        // Nothing to compute: return before the `statvfs` probe, which a run without spectra
+        // has no reason to make (or to fail on).
         if needed.bytes() == 0 {
             return Ok(());
         }
-        let free = self.free_space().map_err(|e| ProtocolError::Internal {
+        let free = (self.free_space)(&self.music_dir).map_err(|e| ProtocolError::Internal {
             message: format!("cannot tell how much disk space is free: {e}"),
         })?;
-        let needed = needed.saturating_add(SPECTRUM_FREE_SPACE_RESERVE);
-        if free.bytes() < needed.bytes() {
-            return Err(ProtocolError::InsufficientSpace { needed, free });
-        }
-        Ok(())
+        room_for_spectra(needed, free, SPECTRUM_FREE_SPACE_RESERVE)
     }
 
-    /// The sweep at the end of a spectrum run: remove the spectra no indexed track carries and
+    /// The sweep at the end of every run: remove the spectra no indexed track carries and
     /// the temporary files of writes, each only when older than [`SPECTRUM_GC_GRACE`] at `now`
     /// (so a write in flight, or a track whose facts the index has not caught up with, loses
-    /// nothing). "Carries" is wider than the key of `spectrum_key`: any AudioHash of any indexed
+    /// nothing). "Carries" is wider than the key of `audio_hash()`: any AudioHash of any indexed
     /// track, retired and binned ones included, keeps its file.
+    ///
+    /// Fails closed: the index is brought up to date first, and when that fails nothing is
+    /// removed (`refused`). No projection lock is held across the catch-up.
     pub(super) fn sweep_spectra(&self, now: SystemTime) -> SpectrumSweep {
-        let store = self.spectrum_store();
+        let caught_up = self.catch_up().map(|_| ()).map_err(|e| e.to_string());
+        self.sweep_spectra_after(now, caught_up)
+    }
+
+    /// [`sweep_spectra`](Self::sweep_spectra) given how the catch-up went.
+    pub(super) fn sweep_spectra_after(
+        &self,
+        now: SystemTime,
+        caught_up: Result<(), String>,
+    ) -> SpectrumSweep {
         let mut sweep = SpectrumSweep::default();
+        let carried = carried_audio(caught_up, &self.tracks.lock().unwrap());
+        let carried = match carried {
+            Ok(carried) => carried,
+            Err(reason) => {
+                tracing::warn!(%reason, "Spectrum sweep refused: index not current; nothing swept");
+                sweep.refused = Some(reason);
+                return sweep;
+            }
+        };
+        let store = self.spectrum_store();
         let listing = match store.list() {
             Ok(listing) => listing,
             Err(e) => {
@@ -247,15 +319,10 @@ impl LibraryService {
                 return sweep;
             }
         };
-        let carried: HashSet<String> = self
-            .tracks
-            .lock()
-            .unwrap()
-            .iter()
-            .flat_map(|t| t.audio_hashes().map(str::to_owned))
-            .collect();
         for stored in &listing.spectra {
-            if carried.contains(stored.hash.as_str()) || !past_grace(stored.modified, now) {
+            if carried.contains(stored.hash.as_str())
+                || in_grace(stored.modified, now, SPECTRUM_GC_GRACE)
+            {
                 continue;
             }
             match store.remove(&stored.hash) {
@@ -268,7 +335,7 @@ impl LibraryService {
             }
         }
         for temp in &listing.temp_files {
-            if !past_grace(temp.modified, now) {
+            if in_grace(temp.modified, now, SPECTRUM_GC_GRACE) {
                 continue;
             }
             match store.remove_temp(temp) {
@@ -300,10 +367,7 @@ impl LibraryService {
         }
 
         let work = self.plan_identity_backfill(scope);
-        if scope.include_spectrum {
-            self.ensure_room_for_spectra(&work)?;
-        }
-        self.identity_run_stopped.store(false, Ordering::Relaxed);
+        self.ensure_room_for_spectra(&work)?;
         let progress = IdentityBackfillProgress {
             scope,
             total: work.len(),
@@ -369,8 +433,8 @@ impl LibraryService {
                             Item::Priority(_) => {}
                         }
                     },
-                    |cancelled| match service.upgrade() {
-                        Some(service) => service.end_identity_run(cancelled),
+                    |end| match service.upgrade() {
+                        Some(service) => service.end_identity_run(end),
                         None => lane.shutdown(),
                     },
                 );
@@ -384,45 +448,46 @@ impl LibraryService {
         }
     }
 
-    /// The run has no items left: leave it `Done` or `Cancelled`. A cancel that came after
-    /// the last track left nothing to cancel, so that run is `Done`.
+    /// The run has no items left: leave it `Done`, `Cancelled` or `Failed`. A cancel that came
+    /// after the last track left nothing to cancel, so that run is `Done`.
     ///
-    /// A run that included spectra sweeps the store first, whether it was cancelled, stopped or
-    /// finished: orphans and stale temporary files are orphans either way, the grace period
-    /// protects what is in flight, and after a run that stopped for lack of room the sweep may
-    /// give some back. The sweep runs before the status is taken (it reads the index).
-    fn end_identity_run(&self, cancelled: bool) {
-        let scope = match &*self.identity_backfill.lock().unwrap() {
-            IdentityBackfillStatus::Running(p) => p.scope,
-            _ => return,
-        };
-        let sweep = scope
-            .include_spectrum
-            .then(|| self.sweep_spectra(SystemTime::now()));
-        let stopped = self.identity_run_stopped.swap(false, Ordering::Relaxed);
+    /// Every run sweeps the spectrum store first (ADR-054 §2.5), whether it finished, was
+    /// cancelled or stopped: orphans and stale temporary files are orphans either way, the
+    /// grace period protects what is in flight, and after a run that stopped for lack of room
+    /// the sweep may give some back. The sweep runs before the status is taken (it reads the
+    /// index).
+    fn end_identity_run(&self, end: RunEnd) {
+        if !matches!(
+            &*self.identity_backfill.lock().unwrap(),
+            IdentityBackfillStatus::Running(_)
+        ) {
+            return;
+        }
+        let sweep = self.sweep_spectra(SystemTime::now());
 
         let mut status = self.identity_backfill.lock().unwrap();
         if let IdentityBackfillStatus::Running(p) = &*status {
             let p = p.clone();
-            let cancelled = cancelled && !stopped && p.done < p.total;
+            let end = match end {
+                RunEnd::Cancelled if p.done >= p.total => RunEnd::Finished,
+                end => end,
+            };
             tracing::info!(
                 total = p.total,
                 done = p.done,
                 failed = p.failed,
                 skipped = p.skipped,
-                cancelled,
-                stopped,
-                spectra_removed = sweep.as_ref().map(|s| s.spectra_removed),
-                spectrum_temp_files_removed = sweep.as_ref().map(|s| s.temp_files_removed),
-                spectrum_sweep_failures = sweep.as_ref().map(|s| s.failed),
+                end = ?end,
+                spectra_removed = sweep.spectra_removed,
+                spectrum_temp_files_removed = sweep.temp_files_removed,
+                spectrum_sweep_failures = sweep.failed,
+                spectrum_sweep_refused = sweep.refused.as_deref(),
                 "Identity backfill finished"
             );
-            *status = if stopped {
-                IdentityBackfillStatus::Failed(p)
-            } else if cancelled {
-                IdentityBackfillStatus::Cancelled(p)
-            } else {
-                IdentityBackfillStatus::Done(p)
+            *status = match end {
+                RunEnd::Stopped => IdentityBackfillStatus::Failed(p),
+                RunEnd::Cancelled => IdentityBackfillStatus::Cancelled(p),
+                RunEnd::Finished => IdentityBackfillStatus::Done(p),
             };
         }
     }
@@ -521,7 +586,6 @@ impl LibraryService {
         // to the next run's plan) as soon as the item is done (ADR-013 amendment §1).
         let identity = self.write_batch_and_project_with(client, |writer| {
             let computed = identity_facts_for_blob(&w.blob, w.opts, &sources);
-            drop_page_cache(&w.blob);
             let hash_failed = !computed.errors.is_empty();
 
             #[cfg(test)]
@@ -565,23 +629,22 @@ impl LibraryService {
                 }
             };
 
-            // A retired track gets no spectrum either; any other goes on under the AudioHash
-            // it has now (computed above, or carried since planning).
             let failed = !retired && (hash_failed || write_error.is_some());
             IdentityStep {
                 retired,
                 had_facts,
                 wrote: !to_write_empty,
+                audio: spectrum_audio(
+                    retired,
+                    computed_audio,
+                    write_error.is_none(),
+                    w.audio.as_ref(),
+                ),
                 failure: failed.then(|| {
                     write_error
                         .or_else(|| computed.errors.last().cloned())
                         .unwrap_or_else(|| "identity facts failed".into())
                 }),
-                audio: if retired {
-                    None
-                } else {
-                    computed_audio.or_else(|| w.audio.clone())
-                },
             }
         });
 
@@ -602,11 +665,14 @@ impl LibraryService {
         }
         let banked = matches!(spectrum, Some(SpectrumStep::Banked));
         let held = matches!(spectrum, Some(SpectrumStep::Held));
+        // Both reads of the blob are done: the kernel may drop its pages (once per item).
+        drop_page_cache(&w.blob);
 
         // Exclusive outcomes: retired is skipped (even if a hash failed too, the failure is
         // moot); then failed; then "nothing left to write": hashed or banked by someone else.
         let skipped = identity.retired
             || (failure.is_none() && !identity.wrote && !banked && (identity.had_facts || held));
+        let mut counts = (0, 0, 0);
         self.update_backfill(|p| {
             p.done += 1;
             if skipped {
@@ -616,13 +682,17 @@ impl LibraryService {
                 p.failed += 1;
                 p.last_error = Some(why);
             }
+            counts = (p.done, p.total, p.failed);
         });
         *counted = true;
+        let (done, total, failed) = counts;
+        if done > 0 && done % PROGRESS_LOG_EVERY == 0 {
+            tracing::info!(done, total, failed, "Identity backfill progress");
+        }
 
         if out_of_space {
             // Every further spectrum would meet the same disk: end the run, as an error.
-            self.identity_run_stopped.store(true, Ordering::Relaxed);
-            self.identity_lane.cancel_run();
+            self.identity_lane.stop_run();
         }
     }
 
@@ -637,7 +707,6 @@ impl LibraryService {
         let started = std::time::Instant::now();
         let computed = track_spectrum::spectrum_of_file(blob);
         let decode_and_bank = started.elapsed();
-        drop_page_cache(blob);
         let spectrum = match computed {
             Ok(spectrum) => spectrum,
             Err(e) => {
@@ -648,7 +717,7 @@ impl LibraryService {
         let write_started = std::time::Instant::now();
         match self.put_spectrum(&store, audio, &spectrum) {
             Ok(()) => {
-                tracing::info!(
+                tracing::debug!(
                     audio = %audio.as_str(),
                     entries = spectrum.len(),
                     decode_and_bank_ms = u64::try_from(decode_and_bank.as_millis()).unwrap_or(u64::MAX),

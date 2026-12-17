@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 use crate::ByteSize;
 
-/// Bytes available in the directory's file system: [`available_bytes`] in production, an
-/// injected probe in tests.
+/// A probe of the bytes available in a directory's file system: [`available_bytes`] on a node.
 pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 
 /// Bytes available to an unprivileged writer in the file system holding `path`

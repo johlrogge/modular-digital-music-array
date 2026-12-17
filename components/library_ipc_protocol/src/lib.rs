@@ -2310,6 +2310,10 @@ pub enum IdentityBackfillStatus {
     /// The last run stopped on an error that every further track would meet (the disk is
     /// full): `last_error` says which. Progress is kept and a new run resumes.
     Failed(IdentityBackfillProgress),
+    /// A state of a newer node that this build does not know (so the next state added does
+    /// not break the clients that poll for it). Never sent by a node of this build.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Answer to `IdentityBackfill`.
@@ -3477,6 +3481,24 @@ mod tests {
         let json = serde_json::to_value(IdentityBackfillStatus::Running(progress())).unwrap();
         assert_eq!(json["state"], "running");
         assert_eq!(json["total"], 5);
+    }
+
+    #[test]
+    fn a_state_of_a_newer_node_decodes_as_unknown() {
+        let status: IdentityBackfillStatus = serde_json::from_str(
+            r#"{"state":"paused","include_pcm":false,"total":1,"done":0,"failed":0,"skipped":0,"last_error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(status, IdentityBackfillStatus::Unknown);
+        let mut json = serde_json::to_value(LibraryResponse::IdentityBackfillStatus(
+            IdentityBackfillStatus::Running(progress()),
+        ))
+        .unwrap();
+        json["data"]["state"] = "paused".into();
+        assert!(matches!(
+            serde_json::from_value::<LibraryResponse>(json).unwrap(),
+            LibraryResponse::IdentityBackfillStatus(IdentityBackfillStatus::Unknown)
+        ));
     }
 
     #[test]

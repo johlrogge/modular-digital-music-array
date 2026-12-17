@@ -45,33 +45,44 @@ fn identity_already_running_message(
     msg
 }
 
-/// A node that predates `--duration` ignores it and answers with a scope without
-/// it. The job it started is still useful, but the user asked for more: fail loudly.
-fn check_duration_honoured(
-    requested: IdentityBackfillScope,
+/// A node that predates `flag` ignores it and answers with a scope without it. The job it
+/// started is still useful, but the user asked for more: fail loudly. `asked` and `honoured`
+/// say whether the request and the started job have the flag.
+fn check_honoured(
+    flag: &str,
+    asked: bool,
+    honoured: bool,
     started: IdentityBackfillScope,
 ) -> Result<()> {
-    if requested.include_duration && !started.include_duration {
+    if asked && !honoured {
         return Err(color_eyre::eyre::eyre!(
-            "this node's library service predates --duration; only {started} is being \
+            "this node's library service predates {flag}; only {started} is being \
              backfilled — upgrade mdma-library"
         ));
     }
     Ok(())
 }
 
-/// Like [`check_duration_honoured`], for `--spectrum`.
-fn check_spectrum_honoured(
-    requested: IdentityBackfillScope,
-    started: IdentityBackfillScope,
-) -> Result<()> {
-    if requested.include_spectrum && !started.include_spectrum {
-        return Err(color_eyre::eyre::eyre!(
-            "this node's library service predates --spectrum; only {started} is being \
-             backfilled — upgrade mdma-library"
-        ));
+/// Every flag of the scope, in the order the command lists them: what a run of that scope is
+/// asked for with.
+fn scope_flags(scope: IdentityBackfillScope) -> String {
+    [
+        (scope.include_pcm, "--pcm"),
+        (scope.include_duration, "--duration"),
+        (scope.include_spectrum, "--spectrum"),
+    ]
+    .into_iter()
+    .filter_map(|(on, flag)| on.then_some(flag))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// The command that runs `scope` again: `base` with the scope's flags.
+fn resume_command(base: &str, scope: IdentityBackfillScope) -> String {
+    match scope_flags(scope) {
+        flags if flags.is_empty() => base.to_owned(),
+        flags => format!("{base} {flags}"),
     }
-    Ok(())
 }
 
 /// A run that stopped on an error the rest of its tracks would meet too (the disk is full):
@@ -81,8 +92,8 @@ fn failed_run_error(
     resume_with: &str,
 ) -> color_eyre::Report {
     color_eyre::eyre::eyre!(
-        "The backfill stopped after {}/{} tracks: {}. Its progress is kept; fix that and \
-         run '{resume_with}' again to resume.",
+        "The backfill stopped after {}/{} tracks: {}. Its progress is kept; free some space \
+         (or fix the error) and run '{resume_with}' again to resume.",
         progress.done,
         progress.total,
         progress.last_error.as_deref().unwrap_or("unknown error")
@@ -101,7 +112,7 @@ fn failed_run_error(
 /// per six minutes of music); the node refuses to start when its disk lacks the room.
 #[hicli::command]
 pub(crate) fn backfill(args: BackfillArgs, ctx: &Ctx) -> Result<()> {
-    use library_ipc_client::{IdentityBackfillStart, IdentityBackfillStatus};
+    use library_ipc_client::IdentityBackfillStart;
     let BackfillArgs {
         pcm: Pcm(pcm),
         duration: WithDuration(duration),
@@ -120,8 +131,18 @@ pub(crate) fn backfill(args: BackfillArgs, ctx: &Ctx) -> Result<()> {
     {
         IdentityBackfillStart::Started(p) => {
             println!("Identity backfill started: {} tracks to process", p.total);
-            check_duration_honoured(requested, p.scope)?;
-            check_spectrum_honoured(requested, p.scope)?;
+            check_honoured(
+                "--duration",
+                requested.include_duration,
+                p.scope.include_duration,
+                p.scope,
+            )?;
+            check_honoured(
+                "--spectrum",
+                requested.include_spectrum,
+                p.scope.include_spectrum,
+                p.scope,
+            )?;
         }
         IdentityBackfillStart::AlreadyRunning(p) => {
             println!("{}", identity_already_running_message(p.scope, requested))
@@ -136,12 +157,36 @@ pub(crate) fn backfill(args: BackfillArgs, ctx: &Ctx) -> Result<()> {
     }
 
     let ended = follow_backfill(&library, &mut std::io::stdout(), &pause_between_polls, ctx)?;
+    backfill_outcome(
+        ended,
+        &ctx.command("library identity backfill"),
+        &ctx.command("library identity status"),
+    )
+}
+
+/// What the command's exit says about the status that ended following. Only `Done` and
+/// `Cancelled` (the user's own doing) succeed: a run that failed, that the node no longer
+/// reports, or that is in a state this mdma does not know is an error, so a script notices.
+fn backfill_outcome(
+    ended: library_ipc_client::IdentityBackfillStatus,
+    backfill_command: &str,
+    status_command: &str,
+) -> Result<()> {
+    use library_ipc_client::IdentityBackfillStatus as S;
     match ended {
-        IdentityBackfillStatus::Failed(p) => Err(failed_run_error(
+        S::Done(_) | S::Cancelled(_) => Ok(()),
+        S::Failed(p) => Err(failed_run_error(
             &p,
-            &format!("{} --spectrum", ctx.command("library identity backfill")),
+            &resume_command(backfill_command, p.scope),
         )),
-        _ => Ok(()),
+        S::Idle | S::Running(_) => Err(color_eyre::eyre::eyre!(
+            "The library service no longer reports the run (restarted?); \
+             check with '{status_command}'"
+        )),
+        S::Unknown => Err(color_eyre::eyre::eyre!(
+            "The library service reports a backfill state this mdma does not know; \
+             upgrade mdma, and check with '{status_command}'"
+        )),
     }
 }
 
@@ -241,48 +286,65 @@ mod tests {
     }
 
     #[test]
-    fn an_older_node_that_ignores_duration_is_a_loud_failure() {
-        let asked = IdentityBackfillScope {
-            include_pcm: false,
-            include_duration: true,
-            include_spectrum: false,
-        };
-        assert_eq!(
-            failure_text::<()>(check_duration_honoured(
-                asked,
-                IdentityBackfillScope::default()
-            )),
-            "this node's library service predates --duration; only AudioHash is being \
-             backfilled — upgrade mdma-library"
-        );
-        assert!(check_duration_honoured(asked, asked).is_ok());
-        assert!(check_duration_honoured(
-            IdentityBackfillScope::default(),
-            IdentityBackfillScope::default()
-        )
-        .is_ok());
+    fn an_older_node_that_ignores_a_flag_is_a_loud_failure() {
+        let plain = IdentityBackfillScope::default();
+        for flag in ["--duration", "--spectrum"] {
+            assert_eq!(
+                failure_text::<()>(check_honoured(flag, true, false, plain)),
+                format!(
+                    "this node's library service predates {flag}; only AudioHash is being \
+                     backfilled — upgrade mdma-library"
+                )
+            );
+            assert!(check_honoured(flag, true, true, plain).is_ok());
+            assert!(check_honoured(flag, false, false, plain).is_ok());
+        }
     }
 
     #[test]
-    fn an_older_node_that_ignores_spectrum_is_a_loud_failure() {
-        let asked = IdentityBackfillScope {
-            include_spectrum: true,
-            ..Default::default()
-        };
+    fn only_a_run_that_ended_well_or_was_cancelled_is_a_success() {
+        use library_ipc_client::IdentityBackfillStatus as S;
+        let p = || crate::test_support::progress(false, 3, 3, 0);
+        let run = |ended| backfill_outcome(ended, "mdma library identity backfill", "STATUS");
+        assert!(run(S::Done(p())).is_ok());
+        assert!(run(S::Cancelled(p())).is_ok());
+        let failed = failure_text::<()>(run(S::Failed(p())));
+        assert!(failed.starts_with("The backfill stopped after 3/3 tracks"));
+        for ended in [S::Idle, S::Running(p())] {
+            assert_eq!(
+                failure_text::<()>(run(ended)),
+                "The library service no longer reports the run (restarted?); check with 'STATUS'"
+            );
+        }
         assert_eq!(
-            failure_text::<()>(check_spectrum_honoured(
-                asked,
-                IdentityBackfillScope::default()
-            )),
-            "this node's library service predates --spectrum; only AudioHash is being \
-             backfilled — upgrade mdma-library"
+            failure_text::<()>(run(S::Unknown)),
+            "The library service reports a backfill state this mdma does not know; \
+             upgrade mdma, and check with 'STATUS'"
         );
-        assert!(check_spectrum_honoured(asked, asked).is_ok());
-        assert!(check_spectrum_honoured(
-            IdentityBackfillScope::default(),
-            IdentityBackfillScope::default()
-        )
-        .is_ok());
+    }
+
+    #[test]
+    fn the_flags_of_a_scope_are_what_asks_for_it_again() {
+        let scope = |include_pcm, include_duration, include_spectrum| IdentityBackfillScope {
+            include_pcm,
+            include_duration,
+            include_spectrum,
+        };
+        assert_eq!(scope_flags(scope(false, false, false)), "");
+        assert_eq!(scope_flags(scope(false, false, true)), "--spectrum");
+        assert_eq!(
+            scope_flags(scope(true, true, true)),
+            "--pcm --duration --spectrum"
+        );
+        assert_eq!(scope_flags(scope(true, false, true)), "--pcm --spectrum");
+        assert_eq!(
+            resume_command("mdma library identity backfill", scope(false, true, false)),
+            "mdma library identity backfill --duration"
+        );
+        assert_eq!(
+            resume_command("mdma library identity backfill", scope(false, false, false)),
+            "mdma library identity backfill"
+        );
     }
 
     #[test]
@@ -295,7 +357,8 @@ mod tests {
                 "mdma library identity backfill --spectrum"
             ))),
             "The backfill stopped after 4/10 tracks: no space left on device. Its progress \
-             is kept; fix that and run 'mdma library identity backfill --spectrum' again to resume."
+             is kept; free some space (or fix the error) and run \
+             'mdma library identity backfill --spectrum' again to resume."
         );
     }
 
