@@ -746,6 +746,13 @@ impl LibraryClient {
     pub fn identity_backfill_cancel(&self) -> Result<IdentityBackfillStatus, ClientError> {
         interpret_identity_backfill_status(self.request(&LibraryRequest::CancelIdentityBackfill)?)
     }
+
+    /// Have the node compute what one track still lacks now, ahead of any backfill.
+    pub fn prioritise_identity(&self, hash: &ContentHash) -> Result<IdentityPriority, ClientError> {
+        interpret_identity_prioritised(
+            self.request(&LibraryRequest::PrioritiseIdentity { hash: hash.clone() })?,
+        )
+    }
 }
 
 /// Interpret the answer to `DedupScan`.
@@ -871,6 +878,19 @@ pub fn interpret_identity_backfill_status(
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(ClientError::Protocol(ProtocolError::Internal {
             message: "Unexpected response to IdentityBackfillStatus".to_string(),
+        })),
+    }
+}
+
+/// Interpret the answer to `PrioritiseIdentity`.
+pub fn interpret_identity_prioritised(
+    response: LibraryResponse,
+) -> Result<IdentityPriority, ClientError> {
+    match response {
+        LibraryResponse::IdentityPrioritised(priority) => Ok(priority),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to PrioritiseIdentity".to_string(),
         })),
     }
 }

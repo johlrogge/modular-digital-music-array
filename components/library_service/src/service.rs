@@ -2434,6 +2434,11 @@ impl LibraryService {
                 LibraryResponse::IdentityBackfillStatus(self.cancel_identity_backfill())
             }
 
+            LibraryRequest::PrioritiseIdentity { hash } => match self.prioritise_identity(&hash) {
+                Ok(priority) => LibraryResponse::IdentityPrioritised(priority),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
             // Server-side alias of WriteMark for old clients. They can't decode new
             // error variants, so a bad scope is an `Internal` error.
             LibraryRequest::WriteBookmark { hash, scope } => {

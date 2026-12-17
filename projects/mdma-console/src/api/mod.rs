@@ -33,6 +33,7 @@ pub mod sources;
 pub mod system;
 pub mod timeline;
 pub mod track_bin;
+pub mod track_waveform;
 
 /// All `/api/...` routes.
 ///
@@ -47,6 +48,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/match", get(library::tracks_match))
         .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
+        .route(
+            "/api/tracks/:hash/waveform",
+            post(track_waveform::prioritise),
+        )
         .route("/api/library/match", get(library::library_match))
         .route("/api/library/duplicates", get(duplicates::list))
         .route("/api/library/duplicates/merge", post(duplicates::merge))
@@ -372,6 +377,16 @@ pub fn library_failed(error: &ClientError) -> Reply {
             refusal_reply_tagged(status, refusal, "kind")
         }
         _ => error_reply(status, error.to_string()),
+    }
+}
+
+/// The reply for a library call that failed on a track the request's path named: a track the
+/// library does not know is a 404 (the path named it), anything else as [`library_failed`].
+pub fn track_path_failed(error: &ClientError) -> Reply {
+    let (status, body) = library_failed(error);
+    match error {
+        ClientError::Protocol(ProtocolError::TrackNotFound { .. }) => (StatusCode::NOT_FOUND, body),
+        _ => (status, body),
     }
 }
 

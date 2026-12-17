@@ -14,6 +14,7 @@
 use super::backfill::Task;
 use super::conversion::is_sha256_hex;
 use super::*;
+use crate::ipc::IdentityPriority;
 
 /// Where the markers live, under staging (the conversion sweep leaves directories alone).
 const IDENTITY_DIR: &str = "identity";
@@ -48,6 +49,43 @@ impl LibraryService {
         self.identity_lane
             .enqueue_priority(Task::Ingested(hash.clone()));
         self.wake_identity_lane();
+    }
+
+    /// Handle `PrioritiseIdentity` (the waveform fast lane): queue the item an ingest would
+    /// have queued for this track, on the same priority queue, with the same marker. One path:
+    /// the item plans what the track lacks when it is taken. A track that lacks nothing is
+    /// not queued, and neither is one whose item waits already (its marker is there, until
+    /// the lane has worked it).
+    ///
+    /// `AlreadyQueued` is best-effort and takes no lock: a duplicate item (a request racing
+    /// the lane's removal of the marker) is harmless, it plans empty. A stuck marker (facts
+    /// durable, queue never reached) is left to the restart sweep; the answer still wakes the
+    /// lane, which recovers a thread that died.
+    pub(super) fn prioritise_identity(
+        &self,
+        hash: &ContentHash,
+    ) -> Result<IdentityPriority, ProtocolError> {
+        let full = {
+            let tracks = self.tracks.lock().unwrap();
+            let track = resolve_visible(&tracks, hash.as_str())
+                .map_err(|u| unresolved_error(hash.as_str(), u))?;
+            if track.is_retired() {
+                return Err(ProtocolError::TrackNotFound {
+                    hash: hash.as_str().to_owned(),
+                });
+            }
+            track.content_hash.clone()
+        };
+        if !self.lacks_identity_work(&full) {
+            return Ok(IdentityPriority::AlreadyComplete);
+        }
+        if self.identity_marker(&full).exists() {
+            self.wake_identity_lane();
+            return Ok(IdentityPriority::AlreadyQueued);
+        }
+        self.mark_identity_item(&full);
+        self.queue_identity_item(&full);
+        Ok(IdentityPriority::Queued)
     }
 
     /// The item ended, however it ended: its marker goes.

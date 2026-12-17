@@ -269,6 +269,14 @@ impl LibraryService {
         self.plan_tracks(scope, None)
     }
 
+    /// Whether a track lacks anything an item computes (the disk is not asked: an item
+    /// that finds no room gives up only its spectrum).
+    pub(super) fn lacks_identity_work(&self, hash: &ContentHash) -> bool {
+        !self
+            .plan_tracks(IdentityBackfillScope::ALL, Some(hash))
+            .is_empty()
+    }
+
     /// The one planner: the tracks of the library, or only `only`, as [`Work`].
     fn plan_tracks(&self, scope: IdentityBackfillScope, only: Option<&ContentHash>) -> Vec<Work> {
         let candidates: Vec<Candidate> = {
