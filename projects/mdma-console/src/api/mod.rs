@@ -33,6 +33,7 @@ pub mod sources;
 pub mod system;
 pub mod timeline;
 pub mod track_bin;
+pub mod waveform;
 
 /// All `/api/...` routes.
 ///
@@ -54,6 +55,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/library/duplicates/merge-automatic",
             post(duplicates::merge_automatic),
         )
+        .route("/api/waveform/profiles", get(waveform::profiles))
         .route("/api/marks", post(marks::marks))
         .route("/api/marks/config", get(marks::config))
         .route("/api/energy", post(energy::energy))
