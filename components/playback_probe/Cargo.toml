@@ -14,6 +14,7 @@ lossless-encoder = { workspace = true }
 media-client = { workspace = true }
 nng-transport = { workspace = true }
 tracing = { workspace = true }
+wav-parts = { workspace = true }
 
 [dev-dependencies]
 nng-transport = { workspace = true, features = ["test-support"] }

@@ -158,6 +158,11 @@ impl Job {
             last_error: None,
         }
     }
+
+    /// Not waiting to retry at `now`.
+    fn is_due(&self, now: Instant) -> bool {
+        !matches!(self.not_before, Some(t) if t > now)
+    }
 }
 
 /// Removes the verified FLAC in staging when dropped.
@@ -200,6 +205,12 @@ struct Queue {
     /// The worker is inside a condvar wait. Set under the lock before the wait
     /// releases it, so seeing it set under the lock means the worker is parked.
     waiting: bool,
+    /// A worker thread was started for this queue.
+    worker_started: bool,
+    /// Test-only: the identity lane's gate has seen a job held and parked on it. Set under
+    /// the lock just before the wait releases it (like `waiting`), and never reset.
+    #[cfg(test)]
+    gate_waiting: bool,
 }
 
 /// The job queue and what the worker needs to run it.
@@ -207,7 +218,43 @@ pub(super) struct Conversions {
     config: ConversionConfig,
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Notified whenever the worker lets go of a job (and on shutdown): what the identity
+    /// lane waits on.
+    released: Condvar,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Queue {
+    /// The worker holds a job: one in hand, or one that is due. With no worker (it did
+    /// not start) nothing is held, whatever is queued.
+    fn busy(&self, now: Instant) -> bool {
+        self.worker_started
+            && (self.current.is_some() || self.pending.iter().any(|j| j.is_due(now)))
+    }
+}
+
+impl super::identity_lane::ConversionGate for Conversions {
+    fn wait_idle(&self, interrupted: &dyn Fn() -> bool) {
+        // `interrupted` is asked before the queue lock is taken, never under it.
+        while !interrupted() {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut queue = self.lock();
+            if queue.shutdown || !queue.busy(Instant::now()) {
+                return;
+            }
+            #[cfg(test)]
+            {
+                queue.gate_waiting = true;
+            }
+            // Parked until the worker lets go of a job; the timeout only bounds how long
+            // a cancel goes unnoticed.
+            drop(
+                self.released
+                    .wait_timeout(queue, super::identity_lane::INTERRUPT_POLL)
+                    .unwrap(),
+            );
+        }
+    }
 }
 
 impl Conversions {
@@ -216,12 +263,40 @@ impl Conversions {
             config,
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
+            released: Condvar::new(),
             worker: Mutex::new(None),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap()
+    }
+
+    /// A worker thread now takes this queue's jobs.
+    fn mark_worker_started(&self) {
+        self.lock().worker_started = true;
+    }
+
+    /// Test-only: a job the worker holds, until [`release_for_test`](Self::release_for_test).
+    #[cfg(test)]
+    pub(super) fn hold_for_test(&self, path: &Path) {
+        let mut queue = self.lock();
+        queue.worker_started = true;
+        queue.current = Some(path.to_path_buf());
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_for_test(&self) {
+        self.finish();
+    }
+
+    /// Test-only: return once the gate has seen a held job and parked on it. A hang guard
+    /// belongs around the caller.
+    #[cfg(test)]
+    pub(super) fn wait_until_gate_waits_for_test(&self) {
+        while !self.lock().gate_waiting {
+            std::thread::yield_now();
+        }
     }
 
     /// Claim `path` for a job about to be queued (`enqueue` releases it): false when
@@ -271,10 +346,7 @@ impl Conversions {
                 return None;
             }
             let now = Instant::now();
-            let due = queue
-                .pending
-                .iter()
-                .position(|j| !matches!(j.not_before, Some(t) if t > now));
+            let due = queue.pending.iter().position(|j| j.is_due(now));
             if let Some(i) = due {
                 let job = queue.pending.remove(i).expect("position is in range");
                 queue.current = Some(job.path.clone());
@@ -297,6 +369,7 @@ impl Conversions {
 
     fn finish(&self) {
         self.lock().current = None;
+        self.released.notify_all();
     }
 
     /// The current job is in the library as `hash`: remember how it ended.
@@ -312,6 +385,7 @@ impl Conversions {
             .done
             .push_front((path, hash, warnings, Instant::now()));
         queue.done.truncate(RECENT_OUTCOMES);
+        self.released.notify_all();
     }
 
     /// Forget the outcomes older than `RECENT_OUTCOME_AGE` at `now`.
@@ -333,12 +407,14 @@ impl Conversions {
             job.last_error = Some(error);
             queue.pending.push_back(job);
         }
+        self.released.notify_all();
     }
 
     fn give_up(&self, job: Job, error: String) {
         let mut queue = self.lock();
         queue.current = None;
         queue.failed.push((job.path, error));
+        self.released.notify_all();
     }
 
     /// Stop the worker after the job in hand, and wait for it to end.
@@ -375,6 +451,7 @@ impl Conversions {
     pub(super) fn request_shutdown(&self) {
         self.lock().shutdown = true;
         self.wake.notify_all();
+        self.released.notify_all();
     }
 
     /// Every file the worker holds, relative to the inbox: the one being converted,
@@ -638,7 +715,10 @@ impl LibraryService {
                 }
             });
         match spawned {
-            Ok(handle) => *self.conversions.worker.lock().unwrap() = Some(handle),
+            Ok(handle) => {
+                self.conversions.mark_worker_started();
+                *self.conversions.worker.lock().unwrap() = Some(handle);
+            }
             Err(e) => tracing::warn!(error = %e, "The conversion worker did not start"),
         }
     }
@@ -860,6 +940,105 @@ mod queue_tests {
             .into_iter()
             .map(|i| (i.path.as_str().to_string(), i.state))
             .collect()
+    }
+
+    /// Run `body` on a thread of its own and fail if it has not finished in two minutes: no
+    /// test blocks without bound. A hang guard, never a measure of time.
+    fn bounded(body: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            body();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(120)).is_ok(),
+            "the test body panicked or did not finish in two minutes"
+        );
+    }
+
+    /// A queue whose worker is there (no thread: the test plays the worker).
+    fn conversions_with_worker(max_attempts: u32) -> Conversions {
+        let c = conversions(max_attempts);
+        c.mark_worker_started();
+        c
+    }
+
+    /// The identity lane waits for as long as a job is held, and goes on when it is let go.
+    #[test]
+    fn the_gate_holds_while_a_job_is_in_hand_and_opens_when_it_is_let_go() {
+        use super::super::identity_lane::ConversionGate;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let inbox = tempfile::tempdir().unwrap();
+        let c = Arc::new(conversions_with_worker(3));
+        c.enqueue(job(inbox.path(), "a.aiff"));
+        let _in_hand = c.next_job().unwrap();
+
+        let let_go = Arc::new(AtomicBool::new(false));
+        let asks = AtomicUsize::new(0);
+        let (waited_tx, waited_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let waiter = {
+            let (c, let_go) = (Arc::clone(&c), Arc::clone(&let_go));
+            std::thread::spawn(move || {
+                c.wait_idle(&|| {
+                    // The second ask comes after a round of waiting with the job held:
+                    // the first one is before the queue was looked at.
+                    if asks.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let _ = waited_tx.send(());
+                    }
+                    false
+                });
+                // Only reachable once the job is let go.
+                done_tx.send(let_go.load(Ordering::SeqCst)).unwrap();
+            })
+        };
+        waited_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        let_go.store(true, Ordering::SeqCst);
+        c.finish();
+
+        assert!(done_rx.recv_timeout(Duration::from_secs(60)).unwrap());
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn the_gate_is_open_for_a_job_that_waits_to_retry_and_for_an_interrupt() {
+        use super::super::identity_lane::ConversionGate;
+        bounded(|| {
+            let inbox = tempfile::tempdir().unwrap();
+            let c = conversions_with_worker(3);
+            let mut waiting = job(inbox.path(), "a.aiff");
+            waiting.not_before = Some(Instant::now() + Duration::from_secs(3600));
+            c.enqueue(waiting);
+            c.wait_idle(&|| false);
+
+            c.enqueue(job(inbox.path(), "b.aiff"));
+            c.wait_idle(&|| true);
+        });
+    }
+
+    #[test]
+    fn the_gate_is_open_when_no_worker_was_started() {
+        use super::super::identity_lane::ConversionGate;
+        bounded(|| {
+            let inbox = tempfile::tempdir().unwrap();
+            let c = conversions(3);
+            c.enqueue(job(inbox.path(), "a.aiff"));
+            c.wait_idle(&|| false);
+        });
+    }
+
+    #[test]
+    fn a_job_is_due_unless_it_waits_to_retry() {
+        let inbox = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut j = job(inbox.path(), "a.aiff");
+        assert!(j.is_due(now));
+        j.not_before = Some(now + Duration::from_secs(1));
+        assert!(!j.is_due(now));
+        assert!(j.is_due(now + Duration::from_secs(1)));
     }
 
     #[test]

@@ -35,6 +35,10 @@ use std::time::Instant;
 use thiserror::Error;
 
 pub use conversion::{ConversionConfig, RetryPolicy};
+pub use identity_lane::{
+    DutyFactor, IdentityLaneConfig, IdentityPacing, InvalidDutyFactor, DEFAULT_CAPTURE_SPOOL,
+    DEFAULT_IDLE_DUTY_FACTOR, DEFAULT_PLAYBACK_DUTY_FACTOR, DEFAULT_PLAYBACK_SOCKET,
+};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -138,8 +142,11 @@ pub struct LibraryService {
     /// State and progress of the explicit identity-hash backfill (see `backfill`
     /// module). Lock order: outermost, or held alone; see `position`.
     identity_backfill: Mutex<crate::ipc::IdentityBackfillStatus>,
-    /// Set by `CancelIdentityBackfill`; the worker checks it between tracks.
-    identity_cancel: std::sync::atomic::AtomicBool,
+    /// The identity lane: the one long-lived thread and queue that the identity
+    /// backfill runs on (ADR-013 amendment 2026-12-07 §1); `CancelIdentityBackfill`
+    /// cancels its open run. Lock order: `identity_backfill` may be held while taking
+    /// the lane's lock, never the other way round.
+    identity_lane: Arc<identity_lane::Lane<backfill::Work>>,
     /// Serialises *retiring* an entity against *out-of-band writers*. ACID has no
     /// conditional write, so "check the entity is live, then write" races with a
     /// retire that has already read the entity's facts: a late write is not in the
@@ -231,6 +238,7 @@ impl Drop for LibraryService {
     /// thread that drops the last handle).
     fn drop(&mut self) {
         self.conversions.request_shutdown();
+        self.identity_lane.shutdown();
     }
 }
 
@@ -393,6 +401,7 @@ mod cover_tests;
 mod dedup;
 #[cfg(test)]
 mod dedup_tests;
+mod identity_lane;
 mod known_files;
 #[cfg(test)]
 mod known_files_tests;
@@ -959,28 +968,10 @@ fn adopt_recordings_covers(music_dir: &Path) {
 }
 
 impl LibraryService {
-    /// Create a new library service. `version` is the release version of the binary
-    /// hosting it (ADR-020).
-    pub fn new(
-        music_dir: PathBuf,
-        metadata_dir: PathBuf,
-        acid_socket: &str,
-        version: ReleaseVersion,
-    ) -> Result<Arc<Self>, ServiceError> {
-        Self::new_with_events(
-            music_dir,
-            metadata_dir,
-            acid_socket,
-            "ipc:///run/mdma/acid-events.sock",
-            version,
-        )
-    }
-
-    /// Create a new library service with an explicit ACID events socket address.
-    ///
-    /// Returns an `Arc` because the identity backfill worker needs an owning handle
-    /// to the service (`Arc::new_cyclic`).
-    pub fn new_with_events(
+    /// Test-only: a service with the default conversion worker and an identity lane that
+    /// asks no playback and does not sleep (`IdentityLaneConfig::for_tests`).
+    #[cfg(test)]
+    pub(super) fn new_with_events(
         music_dir: PathBuf,
         metadata_dir: PathBuf,
         acid_socket: &str,
@@ -994,11 +985,16 @@ impl LibraryService {
             acid_events_socket,
             version,
             ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
         )
     }
 
-    /// [`new_with_events`](Self::new_with_events) with the AIFF conversion worker
-    /// built from `conversion`.
+    /// Create a new library service over the ACID sockets, with the AIFF conversion worker
+    /// built from `conversion` and the identity lane from `identity_lane`. `version` is the
+    /// release version of the binary hosting it (ADR-020).
+    ///
+    /// Returns an `Arc` because the identity lane's thread needs an owning handle to the
+    /// service while it works (`Arc::new_cyclic`).
     pub fn new_with_conversion(
         music_dir: PathBuf,
         metadata_dir: PathBuf,
@@ -1006,6 +1002,7 @@ impl LibraryService {
         acid_events_socket: &str,
         version: ReleaseVersion,
         conversion: ConversionConfig,
+        identity_lane: IdentityLaneConfig,
     ) -> Result<Arc<Self>, ServiceError> {
         Self::new_with_startup_retry(
             music_dir,
@@ -1014,6 +1011,7 @@ impl LibraryService {
             acid_events_socket,
             version,
             conversion,
+            identity_lane,
             &acid_startup_backoff(),
             &RealClock::start(),
         )
@@ -1029,6 +1027,7 @@ impl LibraryService {
         acid_events_socket: &str,
         version: ReleaseVersion,
         conversion: ConversionConfig,
+        identity_lane: IdentityLaneConfig,
         backoff: &Backoff,
         clock: &dyn Clock,
     ) -> Result<Arc<Self>, ServiceError> {
@@ -1045,6 +1044,9 @@ impl LibraryService {
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
 
+        let conversions = Arc::new(conversion::Conversions::new(conversion));
+        let identity_lane = Arc::new(identity_lane::Lane::new(identity_lane, conversions.clone()));
+
         // The fallible bootstrap above runs before `new_cyclic`, whose closure cannot fail.
         let service = Arc::new_cyclic(|self_ref| Self {
             music_dir,
@@ -1059,7 +1061,7 @@ impl LibraryService {
             acid_client,
             album_cover_cache: Mutex::new(album_cover_cache),
             fact_index: Mutex::new(loaded.fact_index),
-            conversions: Arc::new(conversion::Conversions::new(conversion)),
+            conversions,
             position: Mutex::new(position),
             lineage: Mutex::new(loaded.lineage),
             lineage_current: AtomicBool::new(false),
@@ -1067,7 +1069,7 @@ impl LibraryService {
             acid_events_socket: acid_events_socket.to_string(),
             self_ref: self_ref.clone(),
             identity_backfill: Mutex::new(crate::ipc::IdentityBackfillStatus::Idle),
-            identity_cancel: std::sync::atomic::AtomicBool::new(false),
+            identity_lane,
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
             recordings: Mutex::new(RecordingsView::default()),
@@ -5171,12 +5173,14 @@ mod tests {
         // The service goes on writing in its music dir (the cover store) after this
         // returns, so the dir must outlive it: it lives with the ACID guard.
         let music_dir = addrs.scratch_dir();
-        let service = LibraryService::new_with_events(
+        let service = LibraryService::new_with_conversion(
             music_dir,
             metadata_dir.path().to_path_buf(),
             &addrs.facts,
             &addrs.events,
             test_version(),
+            ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
         )
         .unwrap();
         (service, metadata_dir, acid_handle, addrs)
@@ -5201,6 +5205,7 @@ mod tests {
             &addrs.events,
             test_version(),
             conversion,
+            IdentityLaneConfig::for_tests(),
         )
         .unwrap()
     }
@@ -5208,14 +5213,7 @@ mod tests {
     /// A fresh service over the log of a running ACID server: a restart, which
     /// loads the index by bootstrapping from the stream.
     pub(super) fn restart_service(addrs: &AcidAddrs) -> Arc<LibraryService> {
-        LibraryService::new_with_events(
-            addrs.scratch_dir(),
-            addrs.scratch_dir(),
-            &addrs.facts,
-            &addrs.events,
-            test_version(),
-        )
-        .unwrap()
+        service_over(&addrs.scratch_dir(), addrs, ConversionConfig::default())
     }
 
     pub(super) fn make_service_with_playlists_dir(
@@ -9788,6 +9786,7 @@ mod tests {
             &nng_transport::unique_inproc("acid-nobody-events"),
             test_version(),
             ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
             &no_retry(),
             &retry::FakeClock::default(),
         );
@@ -9829,6 +9828,7 @@ mod tests {
             &nng_transport::unique_inproc("acid-nobody-events"),
             test_version(),
             ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
             &no_retry(),
             &retry::FakeClock::default(),
         );
@@ -14117,6 +14117,12 @@ mod tests {
             LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::Started(_)) => {}
             other => panic!("expected a started backfill, got {other:?}"),
         }
+        wait_for_backfill_end(service)
+    }
+
+    /// Wait until the backfill is not running, and answer how it ended (a hang guard of a
+    /// minute, never a measure of time).
+    fn wait_for_backfill_end(service: &LibraryService) -> IdentityBackfillStatus {
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
             match service.handle_request(LibraryRequest::GetIdentityBackfillStatus) {
@@ -14370,14 +14376,7 @@ mod tests {
 
         release_tx.send(()).unwrap();
         retire.join().unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        while matches!(
-            service.identity_backfill_status(),
-            IdentityBackfillStatus::Running(_)
-        ) {
-            assert!(Instant::now() < deadline, "backfill did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_for_backfill_end(&service);
 
         assert!(
             service.resolve_hash(&hash).is_err(),
@@ -14433,6 +14432,134 @@ mod tests {
         assert_eq!(
             service.identity_backfill_status(),
             IdentityBackfillStatus::Idle
+        );
+    }
+
+    /// No backfill item is worked while the conversion worker holds a job: with one held,
+    /// the lane parks at the gate (the wait below returns only once it has), nothing is
+    /// done; when the job is let go the run completes.
+    #[test]
+    fn no_backfill_item_is_worked_while_a_conversion_job_is_in_hand() {
+        let (service, _dir, _acid) = make_empty_service();
+        let hash = seed_blob_track(&service, "gate0000000001", FIXTURE_S16_L8);
+        service
+            .conversions
+            .hold_for_test(std::path::Path::new("held.aiff"));
+
+        let started = service.handle_request(LibraryRequest::IdentityBackfill(
+            IdentityBackfillScope::default(),
+        ));
+        assert!(matches!(
+            started,
+            LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::Started(_))
+        ));
+        // A hang guard around the wait for the gate.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conversions = Arc::clone(&service.conversions);
+        std::thread::spawn(move || {
+            conversions.wait_until_gate_waits_for_test();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the lane never parked at the gate");
+
+        let IdentityBackfillStatus::Running(p) = service.identity_backfill_status() else {
+            panic!("the run must still be running");
+        };
+        assert_eq!((p.total, p.done), (1, 0), "{p:?}");
+        assert!(identity_facts_in_acid(&service, &hash).is_empty());
+
+        service.conversions.release_for_test();
+        let IdentityBackfillStatus::Done(p) = wait_for_backfill_end(&service) else {
+            panic!("expected Done");
+        };
+        assert_eq!((p.total, p.done, p.failed), (1, 1, 0), "{p:?}");
+        assert_eq!(identity_facts_in_acid(&service, &hash).len(), 1);
+    }
+
+    /// A lane thread that died leaves its run open; the next request, which is told the
+    /// backfill is running, starts a thread that finishes the run.
+    #[test]
+    fn a_request_finding_a_run_open_without_a_lane_thread_starts_one() {
+        let (service, _dir, _acid) = make_empty_service();
+        // The "dead" thread: the claim is held, so no thread is started meanwhile.
+        let dead_thread = service.identity_lane.claim_thread().unwrap();
+        let progress = IdentityBackfillProgress {
+            scope: IdentityBackfillScope::default(),
+            total: 0,
+            done: 0,
+            failed: 0,
+            skipped: 0,
+            last_error: None,
+        };
+        *service.identity_backfill.lock().unwrap() =
+            IdentityBackfillStatus::Running(progress.clone());
+        service.identity_lane.open_run(vec![]).unwrap();
+        let ask = || {
+            service.handle_request(LibraryRequest::IdentityBackfill(
+                IdentityBackfillScope::default(),
+            ))
+        };
+        assert!(matches!(
+            ask(),
+            LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::AlreadyRunning(_))
+        ));
+        assert!(matches!(
+            service.identity_backfill_status(),
+            IdentityBackfillStatus::Running(_)
+        ));
+
+        drop(dead_thread);
+        assert!(matches!(
+            ask(),
+            LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::AlreadyRunning(_))
+        ));
+        assert_eq!(
+            wait_for_backfill_end(&service),
+            IdentityBackfillStatus::Done(progress)
+        );
+    }
+
+    #[test]
+    fn one_lane_thread_works_every_run() {
+        let (service, _dir, _acid) = make_empty_service();
+        seed_blob_track(&service, "lane00000000001", FIXTURE_S16_L8);
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&threads);
+        *service.identity_write_hook.lock().unwrap() = Some(Box::new(move |_, _| {
+            let thread = std::thread::current();
+            seen.lock()
+                .unwrap()
+                .push((thread.id(), thread.name().map(str::to_owned)));
+        }));
+
+        run_backfill(&service, false);
+        run_backfill(&service, true);
+
+        let threads = threads.lock().unwrap();
+        assert_eq!(threads.len(), 2, "one item in each run: {threads:?}");
+        assert_eq!(threads[0], threads[1]);
+        assert_eq!(threads[0].1.as_deref(), Some("identity-lane"));
+    }
+
+    #[test]
+    fn dropping_the_service_ends_an_idle_lane_thread() {
+        let (service, _dir, _acid) = make_empty_service();
+        seed_blob_track(&service, "lane00000000002", FIXTURE_S16_L8);
+        run_backfill(&service, false);
+        let lane = Arc::clone(&service.identity_lane);
+
+        drop(service);
+
+        // A hang guard, not a measure of time: the thread ends when the service is gone.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lane.wait_for_thread_to_end();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(),
+            "the lane thread outlived the service"
         );
     }
 
