@@ -57,6 +57,22 @@ macro_rules! prefixed_sha256_newtype {
             pub fn as_str(&self) -> &str {
                 &self.0
             }
+
+            /// The 64 lowercase hex digits of the digest, without the version prefix: what a
+            /// file named for the hash is called.
+            pub fn hex(&self) -> &str {
+                // The prefix is there by construction (every constructor validates or
+                // renders it).
+                &self.0[Self::PREFIX_V1.len()..]
+            }
+
+            /// The hash whose digest is these 64 lowercase hex digits (the inverse of
+            /// [`hex`](Self::hex)).
+            pub fn from_hex(
+                hex: &str,
+            ) -> Result<Self, $crate::prefixed_hash::PrefixedHashParseError> {
+                format!("{}{hex}", Self::PREFIX_V1).parse()
+            }
         }
 
         impl ::std::str::FromStr for $name {

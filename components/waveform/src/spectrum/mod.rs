@@ -27,8 +27,8 @@ pub use bands::{max_shift_entries, Band, BAND_COUNT, NOMINAL_HZ, SHIFT_ENTRIES};
 #[doc(hidden)]
 pub use bank::BankKind;
 pub use format::{
-    DecodeError, EncodeError, EnergyCode, InvalidLevel, Level, Spectrum, TileOutOfRange,
-    ENTRY_BYTES, HEADER_BYTES, MAX_LEVEL, TILE_ENTRIES, VERSION,
+    DecodeError, EncodeError, EnergyCode, InvalidLevel, Level, Spectrum, SpectrumInfo,
+    TileOutOfRange, ENTRY_BYTES, HEADER_BYTES, MAX_LEVEL, TILE_ENTRIES, VERSION,
 };
 
 use crate::{entry_count, mid, window_start, Channels, Interleaved, SampleRate, WindowClock};

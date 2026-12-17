@@ -364,6 +364,10 @@
       "tests": 74,
       "line_coverage_pct": 97.92
     },
+    "spectrum-store": {
+      "tests": 19,
+      "line_coverage_pct": 96.9
+    },
     "stick-files": {
       "tests": 16,
       "line_coverage_pct": 99.56
@@ -391,6 +395,10 @@
     "track-matcher": {
       "tests": 34,
       "line_coverage_pct": 100
+    },
+    "track-spectrum": {
+      "tests": 10,
+      "line_coverage_pct": 97.25
     },
     "tui-base": {
       "tests": 6,

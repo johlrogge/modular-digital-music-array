@@ -36,6 +36,18 @@ mod tests {
     }
 
     #[test]
+    fn hex_is_the_digest_without_the_prefix_and_parses_back() {
+        let h = AudioHash::from_sha256_v1(digest());
+        assert_eq!(h.hex().len(), 64);
+        assert_eq!(format!("{}{}", AudioHash::PREFIX_V1, h.hex()), h.as_str());
+        assert_eq!(AudioHash::from_hex(h.hex()), Ok(h));
+        assert_eq!(
+            AudioHash::from_hex("ABC"),
+            Err(AudioHashParseError::BadDigest)
+        );
+    }
+
+    #[test]
     fn serde_json_roundtrip() {
         let h = AudioHash::from_sha256_v1(digest());
         let json = serde_json::to_string(&h).unwrap();

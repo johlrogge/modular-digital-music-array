@@ -232,12 +232,13 @@ impl CoverStore {
     /// The held image `hash` names, opened for reading: what a server reads from. The file is
     /// opened without following a symlink and checked to be a regular file on the opened handle,
     /// so nothing swapped in between a lookup and the read can make it serve another file (as
-    /// [`find`](Self::find) followed by opening the path could).
+    /// [`find`](Self::find) followed by opening the path could). The open does not block, so a
+    /// FIFO put in a cover's place is refused rather than waited on.
     pub fn open(&self, hash: &CoverHash) -> Option<(CoverKind, File)> {
         CoverKind::ALL.into_iter().find_map(|kind| {
             let file = OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(self.path(hash, kind))
                 .ok()?;
             file.metadata().ok()?.is_file().then_some((kind, file))
@@ -673,6 +674,20 @@ mod tests {
         let other = gif();
         fs::create_dir(store.path(&hash_of(&other), CoverKind::Gif)).unwrap();
         assert!(store.open(&hash_of(&other)).is_none());
+    }
+
+    #[test]
+    fn open_refuses_a_fifo_instead_of_waiting_on_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CoverStore::under_music(dir.path());
+        let hash = hash_of(&png());
+        fs::create_dir_all(store.dir()).unwrap();
+        let place = store.path(&hash, CoverKind::Png);
+        let c_path = std::ffi::CString::new(place.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        assert!(store.open(&hash).is_none());
     }
 
     #[test]
