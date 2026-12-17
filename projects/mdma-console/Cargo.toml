@@ -21,6 +21,8 @@ cover-store = { workspace = true }
 music-primitives = { workspace = true }
 spectrum-store = { workspace = true }
 waveform = { workspace = true }
+# Used from slice 1d (the console's waveform profiles); here so the profile workspace has it.
+waveform-profile = { workspace = true }
 inbox-utils = { path = "../../components/inbox_utils" }
 library-ipc-client = { path = "../../components/library_ipc_client" }
 gateway-client = { path = "../../components/gateway_client" }

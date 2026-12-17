@@ -6550,6 +6550,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "waveform",
+ "waveform-profile",
 ]
 
 [[package]]
@@ -11290,6 +11291,14 @@ version = "0.66.0"
 dependencies = [
  "pretty_assertions",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "waveform-profile"
+version = "0.66.0"
+dependencies = [
+ "thiserror 1.0.69",
+ "waveform",
 ]
 
 [[package]]

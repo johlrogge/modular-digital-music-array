@@ -23,6 +23,9 @@ pub const SHIFT_ENTRIES: [u8; BAND_COUNT] = [
     2, 7, 6, 5, 4, 3, 2, 2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
+/// `10^(1/20)`: the ratio of a third-octave band's edge to its centre.
+const THIRD_OCTAVE_HALF_WIDTH: f64 = 1.122_018_454_301_963_3;
+
 /// The exponent of the exact centres: `fc(n) = 1000 * 10^(n / 10)`, `n = index - 15`.
 const FIRST_N: i32 = -15;
 
@@ -54,14 +57,24 @@ impl Band {
         1000.0 * 10f64.powf(f64::from(FIRST_N + i32::from(self.0)) / 10.0)
     }
 
+    /// The third-octave width around the centre, `fc * 10^(-1/20)` to `fc * 10^(1/20)`; the
+    /// open bands (0 and 27) use the same width.
+    pub fn nominal_span_hz(self) -> (f64, f64) {
+        let centre = self.centre_hz();
+        (
+            centre / THIRD_OCTAVE_HALF_WIDTH,
+            centre * THIRD_OCTAVE_HALF_WIDTH,
+        )
+    }
+
     /// The lower edge, `fc * 10^(-1/20)`; `None` for band 0, which is open downwards.
     pub fn low_edge_hz(self) -> Option<f64> {
-        (self.index() > 0).then(|| self.centre_hz() / 10f64.powf(0.05))
+        (self.index() > 0).then(|| self.nominal_span_hz().0)
     }
 
     /// The upper edge, `fc * 10^(1/20)`; `None` for the last band, which is open upwards.
     pub fn high_edge_hz(self) -> Option<f64> {
-        (self.index() + 1 < BAND_COUNT).then(|| self.centre_hz() * 10f64.powf(0.05))
+        (self.index() + 1 < BAND_COUNT).then(|| self.nominal_span_hz().1)
     }
 
     /// The group delay of the band's filter at its centre, in seconds (analytic).
@@ -164,6 +177,16 @@ mod tests {
             let edge = below.high_edge_hz().unwrap();
             assert!((above.low_edge_hz().unwrap() / edge - 1.0).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn the_half_width_constant_is_ten_to_the_one_twentieth() {
+        assert!((THIRD_OCTAVE_HALF_WIDTH - 10f64.powf(0.05)).abs() < 1e-15);
+        let (low, high) = Band::new(15).unwrap().nominal_span_hz();
+        assert!((low * high - 1000.0 * 1000.0).abs() < 1e-6);
+        // The open bands have the same width, just no edge on the open side.
+        let (low0, _) = Band::new(0).unwrap().nominal_span_hz();
+        assert!(low0 < 31.6 && Band::new(0).unwrap().low_edge_hz().is_none());
     }
 
     #[test]

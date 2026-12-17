@@ -83,6 +83,12 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
    | `pioneer-v10` | Pioneer DJM-V10 4-band | LOW `low_pass 250 lr24`, LOW MID `band_pass 250–700 lr24`, HI MID `band_pass 700–2000 lr24`, HI `high_pass 2000 lr24`; `partition` | Pioneer: HI −∞/+6 (2 kHz), HI MID −26/+6 (1.2 kHz), LOW MID −26/+6 (400 Hz), LOW −∞/+6 (200 Hz). Edges inferred (700 Hz ≈ √(400·1200)). |
 
    On file, not shipped in v1: Xone:96 (LO 180, LO MID 350, HI MID 1.1k, HI 3k), Xone:43 isolator (310 Hz / 1 kHz / 3.8 kHz), Xone:3D isolator (120 Hz / 1.2 kHz / 10 kHz), Xone:62 and Xone:32 (asymmetric EQs, not isolators).
+   **As built (W2, 2026-12-17):**
+   - **Colours.** The ADR gave none. `cdj-3` uses the rekordbox/CDJ look: blue low (`#286ff0`), amber mid (`#f2a91c`), white high (`#f5f5f5`). The other eight use red `#e53935` (low), orange `#fb8c00` (low mid), green `#43a047` (mid, or high mid) and blue `#1e88e5` (high).
+   - **Style.** `cdj-3` is `blended` (the CDJ look); the other eight are `layered`.
+   - **Sampling.** The open outer bands (0 and 27) are sampled over the same third-octave width around their centre as the inner ones (`Band::nominal_span_hz`, `fc · 10^(±1/20)`).
+   - **"Ascending"** (§3.2) means: a band-pass's low is strictly below its high, and a band may start at the previous band's end (`cdj-3`'s mid starts where its low ends).
+   - **Unique ids** are checked across profiles (`ensure_unique_ids`), e.g. a custom profile against the built-ins.
 4. **Measuring a mixer** (proposed follow-up): a sine sweep through a channel, recorded (MDMA capture or a recorder), flat and with each band killed in turn, gives the real crossovers and slopes. This replaces the inferred edges and placeholder Qs, starting with the Xone:23's low split and the Xone:92's bell Qs.
 5. **Custom profiles:** a copy of any built-in, edited in Settings.
 
@@ -130,7 +136,7 @@ The display is an **energy sum** over third-octave bands weighted by an idealise
 |---|---|---|
 | W1a | `waveform::spectrum` band table and format constants | — |
 | W1 | `SpectrumBuilder` (plain bank as oracle, multirate bank, group-delay shift, quantisation, `.mdsp` read/write, `Spectrum::tile`), timing example (`spectrum_timing`); **the multirate gate is decided: multirate (§1.2, measured 2026-12-17)** | W1a |
-| W2 | `components/waveform_profile`: model, validation, weights, built-ins, fact codec | W1a (parallel with W1) |
+| W2 | `components/waveform_profile`: model, validation, weights, built-ins, fact codec (deferred, W5) | W1a (parallel with W1) |
 | W3 | Library: spectrum step on the identity worker, store, GC, `TrackInfo.audio`, CLI `--spectrum`; Pi measurement | W1, ADR-036 §7, the identity worker |
 | W4 | Console spectrum routes, `spectrum_url`, `api.d.ts` | W1; `TrackInfo.audio` (stubbable) |
 | W5 | Profiles: node facts (or the fallback file), `/api/waveform/*`, Settings → Waveforms | W2; ADR-053; W3 for the button |

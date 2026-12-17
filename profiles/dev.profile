@@ -77,6 +77,7 @@ track-matcher = "components/track_matcher"
 usb-view = "components/usb_view"
 wav-parts = "components/wav_parts"
 waveform = "components/waveform"
+waveform-profile = "components/waveform_profile"
 wifi-config = "components/wifi_config"
 stick-files = "components/stick_files"
 
