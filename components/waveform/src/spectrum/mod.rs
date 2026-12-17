@@ -36,9 +36,9 @@ use bank::Bank;
 
 /// The bank that makes version 1 files.
 ///
-/// The multirate bank, which is cheaper: on a Pi 5 the plain bank took 2.34 times as long
-/// (`cargo run --example spectrum_timing`; decided in ADR-054 §1.2). The plain bank stays as
-/// the test oracle and in the timing.
+/// The multirate bank, which is cheaper on a Pi 5 (`cargo run --example spectrum_timing`;
+/// measured and decided in ADR-054 §1.2). The plain bank stays as the test oracle and in the
+/// timing.
 const V1_BANK: BankKind = BankKind::Multirate;
 
 /// The spectrum of interleaved `samples` (a trailing partial frame is ignored).
