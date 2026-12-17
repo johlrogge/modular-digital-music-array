@@ -176,10 +176,15 @@ impl GatewayResponse {
     }
 }
 
-/// True if a gateway-level error message means "this gateway does not
-/// understand the request" (e.g. an old gateway receiving `Identify`).
+/// Prefix of the error a playback service answers when it cannot parse a command (an old
+/// playback receiving a command it does not know). Frozen like [`INVALID_REQUEST_PREFIX`].
+pub const INVALID_COMMAND_PREFIX: &str = "invalid command:";
+
+/// True if an error message means "this gateway or playback service does not understand the
+/// request" (e.g. an old gateway receiving `Identify`, or an old playback receiving a command it
+/// does not know).
 pub fn is_unsupported_request(message: &str) -> bool {
-    message.starts_with(INVALID_REQUEST_PREFIX)
+    message.starts_with(INVALID_REQUEST_PREFIX) || message.starts_with(INVALID_COMMAND_PREFIX)
 }
 
 /// Current version of the identity payload.

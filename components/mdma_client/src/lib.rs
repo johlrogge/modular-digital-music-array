@@ -18,7 +18,8 @@ mod version;
 pub use client_config::ClientConfig;
 pub use env::{ClientEnv, Locations};
 pub use error::{
-    map_gw_to_lib_error, newer_node_text, source_label, unreadable_answer_text, upgrade_node_text,
+    map_gw_to_lib_error, newer_node_text, playback_error_text, source_label,
+    unreadable_answer_text, upgrade_node_text,
 };
 pub use gateway_client::{NodeIdentity, SourceRequestError};
 pub use library::LibraryBackend;
@@ -41,7 +42,7 @@ pub use library_ipc_client::{
 pub use library_search::TrackQuery;
 pub use media_client::{
     AudioOutputConfig, AudioSinkInfo, ClientError as PlaybackClientError, Command, Deck,
-    PositionMs, PreviewStatus, RateConversion, Response, ResponseData, SourceName, Transport,
-    TransportStatus,
+    PositionMs, PreviewStatus, QueuePlace, RateConversion, Response, ResponseData, SourceName,
+    Transport, TransportStatus,
 };
 pub use source_protocol::{SourceRequest, SourceResponse};

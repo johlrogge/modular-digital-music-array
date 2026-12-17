@@ -4,7 +4,7 @@
 // exception is a preview row (opts.preview, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, typing, h, icon, store, actions, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { conflictCurrent, failure, reason } from "./errors.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
@@ -12,6 +12,7 @@ import { art } from "./art.js";
 import { bpmText, fmt, songCounts } from "./format.js";
 import { isIdle, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
+import { lockAxis, shouldCommit } from "./swipeLogic.js";
 
 const PAGE = 60;
 const SWIPE_THRESHOLD = 96;
@@ -30,12 +31,18 @@ export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, 
   let x0 = null;
   let y0 = 0;
   let dx = 0;
+  let mx = 0;
+  let my = 0;
+  let axis = null;
   el.addEventListener(
     "touchstart",
     (e) => {
       x0 = e.touches[0].clientX;
       y0 = e.touches[0].clientY;
       dx = 0;
+      mx = 0;
+      my = 0;
+      axis = null;
     },
     { passive: true },
   );
@@ -43,12 +50,14 @@ export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, 
     "touchmove",
     (e) => {
       if (x0 === null) return;
-      const mx = (e.touches[0].clientX - x0) * sign;
-      const my = e.touches[0].clientY - y0;
-      if (Math.abs(my) > Math.abs(mx) && dx === 0) {
-        x0 = null; // a vertical scroll, not a swipe
+      mx = (e.touches[0].clientX - x0) * sign;
+      my = e.touches[0].clientY - y0;
+      axis = lockAxis(axis, mx, my);
+      if (axis === "y") {
+        x0 = null; // a vertical scroll, not a swipe: locked out for the rest of the gesture
         return;
       }
+      if (axis === null) return; // too short to tell yet
       dx = Math.max(0, Math.min(max, mx));
       el.style.transform = "translateX(" + sign * dx + "px)";
       if (onMove) onMove(dx, dx >= threshold);
@@ -63,7 +72,7 @@ export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, 
     setTimeout(() => (el.style.transition = ""), 200);
     const moved = dx > 8;
     if (onEnd) onEnd(moved);
-    if (commit && dx >= threshold && onCommit) onCommit();
+    if (commit && shouldCommit(axis, mx, my, threshold) && onCommit) onCommit();
   };
   el.addEventListener("touchend", () => end(true));
   el.addEventListener("touchcancel", () => end(false));
@@ -86,10 +95,12 @@ export function trackMenuItems(anchor, track, extra) {
   const items = [];
   const label = trackTitle(track);
   const set = setOf([track]);
-  items.push(["play", "Play now", () => actions.playNow(set, label), "primary"]);
-  items.push(["next-up", "Queue next", () => actions.queueNext(set, label)]);
-  items.push(["plus", "Queue last", () => actions.queueLast(set, label)]);
-  items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label)]);
+  // An item whose request is still pending is disabled and aria-busy: a second choice would queue the track again.
+  const busy = (action) => queueBusy(set, action);
+  items.push(["play", "Play now", () => actions.playNow(set, label), "primary", busy("now"), busy("now")]);
+  items.push(["next-up", "Queue next", () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
+  items.push(["plus", "Queue last", () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
+  items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
   if (extra) items.push(...extra);
   // Each item does what its label says: mark or unmark is chosen from the same `marks` the labels came from.
   const marks = marksOf(track.hash);
@@ -244,6 +255,20 @@ export function playlistMenu(anchor, tracks, label) {
 /** What Enter does on a focused row: Shift+Enter plays it now (deliberate); plain Enter only opens the menu. */
 export const enterAction = (shiftKey) => (shiftKey ? "play-now" : "open");
 
+/**
+ * What a key does to a focused row's queue: "next" for Shift+N, "last" for Shift+L, else null. A bare
+ * n or l does nothing (a brush of the key must not change Up next), and neither does a repeat of a
+ * held key (each queue request adds the track again).
+ */
+export function queueKeyAction(e) {
+  if (!e.shiftKey || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return null;
+  // With Caps Lock on, Shift+N reports "n": the chord is Shift plus the letter, in either case.
+  const letter = e.key.toUpperCase();
+  if (letter === "N") return "next";
+  if (letter === "L") return "last";
+  return null;
+}
+
 /** The Play now quick button of a row: what it says and its hint. */
 export const PLAY_NOW_QUICK = { label: "Play now", title: "Play now (Shift+Enter)" };
 
@@ -297,7 +322,7 @@ function unavailableRow(t, opts, index) {
  * (default) or "album" under the title; extra(t, i): menu items
  * spliced in after Queue last, where `i` is the row's index (a list may hold a track twice).
  * Tap/click or Enter opens the action menu and never plays; Shift+Enter (and the Play now quick button)
- * plays the track now, over whatever plays; N / L queue next / last from the keyboard, M likes and
+ * plays the track now, over whatever plays; Shift+N / Shift+L queue next / last from the keyboard, M likes and
  * Shift+1..9 sets the node's macro marks (a heart and mark chips show what it carries); on phones swipe
  * right past ~96px runs opts.quick ({ label, run(t, i) }), by default Queue last.
  * More opts: end(t, i) -> nodes shown first in the row's button area (an unavailable line gets
@@ -325,8 +350,8 @@ function resolvedRow(t, opts, index) {
   const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
   // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
-  const qn = h("button", { class: "qa", title: "Queue next (N)", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
-  const ql = h("button", { class: "qa", title: "Queue last (L)", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
+  const qn = h("button", { class: "qa", title: "Queue next (Shift+N)", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
+  const ql = h("button", { class: "qa", title: "Queue last (Shift+L)", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
   const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" });
   const mks = h("span", { class: "mks" });
   const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
@@ -413,15 +438,15 @@ function resolvedRow(t, opts, index) {
   const queueLast = () => actions.queueLast(setOf([t]), title);
   pn.addEventListener("click", (e) => {
     e.stopPropagation();
-    playNow();
+    whileBusy(pn, playNow);
   });
   qn.addEventListener("click", (e) => {
     e.stopPropagation();
-    queueNext();
+    whileBusy(qn, queueNext);
   });
   ql.addEventListener("click", (e) => {
     e.stopPropagation();
-    queueLast();
+    whileBusy(ql, queueLast);
   });
 
   // A plain tap or click opens the menu, or previews in a preview row. It never plays otherwise.
@@ -443,6 +468,7 @@ function resolvedRow(t, opts, index) {
   });
   row.addEventListener("keydown", (e) => {
     if (e.target !== row || e.ctrlKey || e.metaKey || e.altKey) return;
+    const queueKey = queueKeyAction(e);
     // Shift+Enter is the one key that plays: a deliberate Play now. Enter only opens the menu.
     if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") {
       e.preventDefault();
@@ -467,10 +493,11 @@ function resolvedRow(t, opts, index) {
           break;
         }
       }
-    } else if (e.key === "n" || e.key === "N") {
-      queueNext();
-    } else if (e.key === "l" || e.key === "L") {
-      queueLast();
+    } else if (queueKey) {
+      // Shift+N / Shift+L: a deliberate chord, never a brush of a bare letter, and not repeated by a held key.
+      e.preventDefault();
+      if (queueKey === "next") queueNext();
+      else queueLast();
     } else if ((e.key === "m" || e.key === "M") && !e.shiftKey) {
       if (!e.repeat) flip(LIKED);
     } else {
@@ -567,11 +594,35 @@ export function pagedList(container, tracks, opts = {}) {
  */
 export function queueButtons(set, subject, { suffix = "" } = {}) {
   const row = h("div", { class: "btn-row" });
-  row.appendChild(h("button", { class: "btn primary", onclick: () => actions.playNow(set, subject) }, [icon("play", "fill sm"), "Play now" + suffix]));
-  row.appendChild(h("button", { class: "btn", onclick: () => actions.queueNext(set, subject) }, [icon("next-up", "sm"), "Queue next" + suffix]));
-  row.appendChild(h("button", { class: "btn", onclick: () => actions.queueLast(set, subject) }, [icon("plus", "sm"), "Queue last" + suffix]));
-  row.appendChild(h("button", { class: "btn", onclick: () => actions.replaceQueue(set, subject) }, [icon("queue", "sm"), "Replace queue" + suffix]));
+  const button = (cls, ic, label, run) => {
+    const b = h("button", { class: cls }, [icon(ic, ic === "play" ? "fill sm" : "sm"), label + suffix]);
+    b.onclick = () => whileBusy(b, run);
+    return b;
+  };
+  row.appendChild(button("btn primary", "play", "Play now", () => actions.playNow(set, subject)));
+  row.appendChild(button("btn", "next-up", "Queue next", () => actions.queueNext(set, subject)));
+  row.appendChild(button("btn", "plus", "Queue last", () => actions.queueLast(set, subject)));
+  row.appendChild(button("btn", "queue", "Replace queue", () => actions.replaceQueue(set, subject)));
   return row;
+}
+
+/**
+ * Run `run` with `btn` aria-busy, aria-disabled and dimmed until it settles; a click while it runs
+ * does nothing. Not `disabled`: a disabled button drops the keyboard focus, and the person who
+ * pressed it would lose their place in the list.
+ */
+async function whileBusy(btn, run) {
+  if (btn.getAttribute("aria-busy") === "true") return;
+  btn.setAttribute("aria-busy", "true");
+  btn.setAttribute("aria-disabled", "true");
+  btn.style.opacity = ".55";
+  try {
+    await run();
+  } finally {
+    btn.removeAttribute("aria-busy");
+    btn.removeAttribute("aria-disabled");
+    btn.style.opacity = "";
+  }
 }
 
 /** Bar offered when a list is narrowed: acts on exactly the tracks passed in (the visible ones). Null for an empty list. */
@@ -605,8 +656,8 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 /** What every track row answers to for moving between rows (aria-keyshortcuts). */
 export const ROW_KEYS = "ArrowUp ArrowDown j k Home End g Shift+G";
 
-/** What a track row's keys do to its track: Shift+Enter plays now, N / L queue next / last, M likes (aria-keyshortcuts). */
-export const ROW_ACTION_KEYS = "Shift+Enter N L M";
+/** What a track row's keys do to its track: Shift+Enter plays now, Shift+N / Shift+L queue next / last, M likes (aria-keyshortcuts). */
+export const ROW_ACTION_KEYS = "Shift+Enter Shift+N Shift+L M";
 
 /** Up/Down as a step along a list: shared with the workbench's Alt+Up/Down move. */
 export const STEP = { ArrowUp: -1, ArrowDown: 1 };
@@ -645,7 +696,7 @@ const focusRowEl = (r) => {
  * to its ends, and Esc lets go of it. From the bare page (nothing has the focus) only j, k, g and G
  * enter a list (the arrows and Home/End stay the browser's, to scroll): the one last used, else the
  * first shown, j/k at its roving row. j and k ignore case; g and G do not (vim: G is the end).
- * Tab, h and l are not taken: Tab moves between lists natively (l is Queue last, Left/Right beat
+ * Tab, h and l are not taken: Tab moves between lists natively (Left/Right beat
  * steps). A key a row or the page already handled (defaultPrevented), one with Ctrl, Alt or Meta,
  * and any key while typing, are left alone. The row's own keys (M, N, L, P, Delete ...) are theirs.
  */

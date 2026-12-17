@@ -6,7 +6,10 @@ use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use colored::Colorize;
 use library_ipc_client::{CanonicalHash, ContentHash, TrackInfo};
-use mdma_client::{resolve_in_queue, LibraryBackend, PlaybackBackend, SourceName};
+use mdma_client::{
+    playback_error_text, resolve_in_queue, Deck, LibraryBackend, PlaybackBackend, QueuePlace,
+    SourceName,
+};
 use track_formatter::{short_hash, unavailable_line};
 
 /// The canonical hash of each of `hashes`, resolved by the library: for adding
@@ -30,14 +33,31 @@ fn queue_next_resolved(
     playback: &PlaybackBackend,
     hashes: &[ContentHash],
 ) -> Result<usize> {
+    insert_resolved(
+        library,
+        playback,
+        QueuePlace::Next { deck: Deck::A },
+        hashes,
+    )
+}
+
+/// One atomic `QueueInsert` of `hashes` (the first ends up first). Returns how many.
+fn insert_resolved(
+    library: &LibraryBackend,
+    playback: &PlaybackBackend,
+    at: QueuePlace,
+    hashes: &[ContentHash],
+) -> Result<usize> {
     let resolved = resolve_for_playback(library, hashes)?;
-    // Prepend in reverse so the first hash ends up at the front of the queue.
-    for content_hash in resolved.iter().rev() {
-        playback
-            .queue_next(content_hash.into(), SourceName::audio())
-            .map_err(display_error)?;
-    }
-    Ok(resolved.len())
+    let count = resolved.len();
+    let entries = resolved
+        .into_iter()
+        .map(|hash| (hash.into(), SourceName::audio()))
+        .collect();
+    playback
+        .queue_insert(at, entries)
+        .map_err(|e| display_error(playback_error_text(&e, "CLI")))?;
+    Ok(count)
 }
 
 /// Queue `hashes` at the end. Returns how many.
@@ -46,13 +66,7 @@ fn queue_append_resolved(
     playback: &PlaybackBackend,
     hashes: &[ContentHash],
 ) -> Result<usize> {
-    let resolved = resolve_for_playback(library, hashes)?;
-    for content_hash in &resolved {
-        playback
-            .queue_append(content_hash.into(), SourceName::audio())
-            .map_err(display_error)?;
-    }
-    Ok(resolved.len())
+    insert_resolved(library, playback, QueuePlace::Last, hashes)
 }
 
 /// Remove `hashes` from the queue, however they are spelled. Returns how many went.
@@ -337,11 +351,22 @@ mod tests {
         spelled.iter().map(|h| ContentHash::new(*h)).collect()
     }
 
-    fn append(hash: &str) -> serde_json::Value {
-        recorded(&Command::QueueAppend {
-            hash: ContentHash::new(hash),
-            source: SourceName::audio(),
+    const NEXT: QueuePlace = QueuePlace::Next {
+        deck: mdma_client::Deck::A,
+    };
+
+    fn insert(at: QueuePlace, labels: &[&str]) -> serde_json::Value {
+        recorded(&Command::QueueInsert {
+            at,
+            entries: labels
+                .iter()
+                .map(|h| (ContentHash::new(*h), SourceName::audio()))
+                .collect(),
         })
+    }
+
+    fn append(hash: &str) -> serde_json::Value {
+        insert(QueuePlace::Last, &[hash])
     }
 
     #[test]
@@ -354,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn next_sends_full_hashes_so_the_first_ends_up_in_front() {
+    fn next_sends_one_insert_of_full_hashes_in_order() {
         let fake = services();
         queue_next_resolved(
             &fake.library,
@@ -362,13 +387,29 @@ mod tests {
             &hashes(&["9fb4105e0a1b", "12345678"]),
         )
         .unwrap();
-        let next = |hash: &str| {
-            recorded(&Command::QueueNext {
-                hash: ContentHash::new(hash),
-                source: SourceName::audio(),
-            })
-        };
-        assert_eq!(fake.sent(), vec![next(B), next(A)]);
+        assert_eq!(fake.sent(), vec![insert(NEXT, &[A, B])]);
+    }
+
+    #[test]
+    fn an_old_node_that_does_not_know_queue_insert_is_told_to_upgrade() {
+        // An old playback refuses a command it cannot parse; no fallback to the old commands.
+        let fake = services();
+        let address = nng_transport::unique_inproc("cli-old-playback");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let count = seen.clone();
+        mdma_client::test_support::serve(&address, move |_| {
+            *count.lock().unwrap() += 1;
+            br#"{"status":"err","message":"invalid command: unknown variant `queue_insert`, expected one of"}"#.to_vec()
+        });
+        let old = PlaybackBackend::connect_direct(&address).unwrap();
+        for result in [
+            queue_append_resolved(&fake.library, &old, &hashes(&[A])),
+            queue_next_resolved(&fake.library, &old, &hashes(&[A])),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.to_string(), mdma_client::upgrade_node_text("CLI"));
+        }
+        assert_eq!(*seen.lock().unwrap(), 2, "one request each, no retries");
     }
 
     #[test]

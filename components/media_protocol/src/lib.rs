@@ -5,6 +5,6 @@ pub use playback_primitives::{
     PositionMs, RateConversion, SourceName,
 };
 pub use protocol::{
-    require_canonical, Command, Held, PreviewStatus, Response, ResponseData, Transport,
+    require_canonical, Command, Held, PreviewStatus, QueuePlace, Response, ResponseData, Transport,
     TransportStatus,
 };

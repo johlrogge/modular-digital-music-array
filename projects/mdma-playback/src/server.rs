@@ -7,8 +7,8 @@ use color_eyre::Result;
 use event_protocol::{to_topic_message, PlaybackEvent};
 use library_ipc_client::{resolve_full_hash, ClientError, LibraryClient, ResolveError, TrackInfo};
 use media_protocol::{
-    require_canonical, CanonicalHash, Command, ContentHash, Held, PreviewStatus, Response,
-    ResponseData, SourceName, Transport, TransportStatus,
+    require_canonical, CanonicalHash, Command, ContentHash, Held, PreviewStatus, QueuePlace,
+    Response, ResponseData, SourceName, Transport, TransportStatus,
 };
 use music_facts::{FactSource, MusicValue};
 use nng::Socket;
@@ -527,28 +527,16 @@ impl Server {
                     },
                 }
             }
+            // Deprecated, for old clients (ADR-017 amendment 2026-12-17): one-entry inserts.
             Command::QueueNext { hash, source } => {
-                info!("Queue next: hash={:?} source={:?}", hash, source);
-                let hash = match require_canonical(hash) {
-                    Ok(hash) => hash,
-                    Err(refusal) => return refusal,
-                };
-                let mut queue = self.queue.lock().await;
-                queue.push_front(QueueEntry { hash, source });
-                self.queue_changed(&queue);
-                self.ok_response()
+                self.queue_insert(QueuePlace::Next { deck: Deck::A }, vec![(hash, source)])
+                    .await
             }
             Command::QueueAppend { hash, source } => {
-                info!("Queue append: hash={:?} source={:?}", hash, source);
-                let hash = match require_canonical(hash) {
-                    Ok(hash) => hash,
-                    Err(refusal) => return refusal,
-                };
-                let mut queue = self.queue.lock().await;
-                queue.push_back(QueueEntry { hash, source });
-                self.queue_changed(&queue);
-                self.ok_response()
+                self.queue_insert(QueuePlace::Last, vec![(hash, source)])
+                    .await
             }
+            Command::QueueInsert { at, entries } => self.queue_insert(at, entries).await,
             Command::QueueList => {
                 let hashes: Vec<ContentHash> = self
                     .queue
@@ -590,13 +578,7 @@ impl Server {
             }
             Command::QueueReplace { entries } => {
                 // All or nothing: one prefix keeps the old queue.
-                let entries = match entries
-                    .into_iter()
-                    .map(|(hash, source)| {
-                        require_canonical(hash).map(|hash| QueueEntry { hash, source })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                {
+                let entries = match canonical_entries(entries) {
                     Ok(entries) => entries,
                     Err(refusal) => return refusal,
                 };
@@ -723,17 +705,38 @@ impl Server {
         }
     }
 
+    /// Put `entries` into Up next as one block ([`QueuePlace::place`]). Every entry is validated
+    /// first, and an empty set is refused: a refusal changes nothing. One queue lock for the whole
+    /// block, so concurrent inserts never interleave, and one write of the queue file. The deck of
+    /// `Next` is not used yet: there is one deck today (ADR-017 §1.8 once deck B exists).
+    async fn queue_insert(
+        &self,
+        at: QueuePlace,
+        entries: Vec<(ContentHash, SourceName)>,
+    ) -> Response {
+        info!("Queue insert {:?}: {} entries", at, entries.len());
+        let entries = match canonical_entries(entries) {
+            Ok(entries) if entries.is_empty() => {
+                return Response::Err {
+                    message: "nothing to queue".to_string(),
+                };
+            }
+            Ok(entries) => entries,
+            Err(refusal) => return refusal,
+        };
+        let mut queue = self.queue.lock().await;
+        at.place(&mut queue, entries);
+        self.queue_changed(&queue);
+        self.ok_response()
+    }
+
     /// Play `entries` now, whatever is going on. Under the state and queue
     /// locks, in one request: [`PlaybackStateMachine::play_now`] the first
     /// entry (ending a preview without going back, cutting off what is loaded)
     /// and put the rest in front of Up next, which is kept. An empty set or a
     /// prefix is refused before anything changes.
     async fn queue_now(&self, entries: Vec<(ContentHash, SourceName)>) -> Response {
-        let entries = match entries
-            .into_iter()
-            .map(|(hash, source)| require_canonical(hash).map(|hash| QueueEntry { hash, source }))
-            .collect::<Result<Vec<_>, _>>()
-        {
+        let entries = match canonical_entries(entries) {
             Ok(entries) if entries.is_empty() => {
                 return Response::Err {
                     message: "nothing to play".to_string(),
@@ -951,6 +954,15 @@ fn publish_event_on_socket(socket: &nng::Socket, event: &PlaybackEvent) {
     if let Err(e) = socket.send(&msg) {
         warn!("Failed to publish event: {:?}", e);
     }
+}
+
+/// The entries of a command as queue entries, all or nothing: the first hash that is not a full
+/// one refuses the whole set (the error response to send back).
+fn canonical_entries(entries: Vec<(ContentHash, SourceName)>) -> Result<Vec<QueueEntry>, Response> {
+    entries
+        .into_iter()
+        .map(|(hash, source)| require_canonical(hash).map(|hash| QueueEntry { hash, source }))
+        .collect()
 }
 
 /// Persist queue to disk (free function for use in auto_advance_task).
@@ -3549,6 +3561,166 @@ mod tests {
             harness.server.state.lock().await.state(),
             &PlaybackState::Playing { hash: h("a") }
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // QueueInsert: a block into Up next, all or nothing
+    // -------------------------------------------------------------------------
+
+    fn queue_insert(at: media_protocol::QueuePlace, labels: &[&str]) -> Command {
+        Command::QueueInsert {
+            at,
+            entries: labels
+                .iter()
+                .map(|l| (full(l), SourceName::audio()))
+                .collect(),
+        }
+    }
+
+    const NEXT: media_protocol::QueuePlace = media_protocol::QueuePlace::Next {
+        deck: media_protocol::Deck::A,
+    };
+
+    #[tokio::test]
+    async fn queue_insert_with_nothing_to_queue_is_refused_and_changes_nothing() {
+        let server = make_server();
+        server.queue.lock().await.push_back(entry("z"));
+
+        for at in [NEXT, media_protocol::QueuePlace::Last] {
+            let response = server.handle_command(queue_insert(at, &[])).await;
+            assert!(matches!(response, Response::Err { .. }), "{response:?}");
+            assert_eq!(queued(&server).await, vec![full("z")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_legacy_commands_are_one_entry_inserts() {
+        let server = make_server();
+        server.queue.lock().await.push_back(entry("z"));
+        assert_ok(
+            server
+                .handle_command(Command::QueueNext {
+                    hash: full("x"),
+                    source: SourceName::audio(),
+                })
+                .await,
+        );
+        assert_ok(
+            server
+                .handle_command(Command::QueueAppend {
+                    hash: full("y"),
+                    source: SourceName::audio(),
+                })
+                .await,
+        );
+        assert_eq!(queued(&server).await, vec![full("x"), full("z"), full("y")]);
+    }
+
+    #[tokio::test]
+    async fn queue_insert_next_puts_the_block_in_front_in_order() {
+        let server = make_server();
+        server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(server.handle_command(queue_insert(NEXT, &["x", "y"])).await);
+
+        assert_eq!(queued(&server).await, vec![full("x"), full("y"), full("z")]);
+    }
+
+    #[tokio::test]
+    async fn queue_insert_last_puts_the_block_after_in_order() {
+        let server = make_server();
+        server.queue.lock().await.push_back(entry("z"));
+
+        assert_ok(
+            server
+                .handle_command(queue_insert(media_protocol::QueuePlace::Last, &["x", "y"]))
+                .await,
+        );
+
+        assert_eq!(queued(&server).await, vec![full("z"), full("x"), full("y")]);
+    }
+
+    #[tokio::test]
+    async fn queue_insert_with_a_refused_entry_changes_nothing() {
+        let server = make_server();
+        server.queue.lock().await.push_back(entry("z"));
+
+        for at in [NEXT, media_protocol::QueuePlace::Last] {
+            let response = server
+                .handle_command(Command::QueueInsert {
+                    at,
+                    entries: vec![
+                        (full("x"), SourceName::audio()),
+                        (short(), SourceName::audio()),
+                    ],
+                })
+                .await;
+            assert_refused(response);
+            assert_eq!(queued(&server).await, vec![full("z")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_concurrent_inserts_each_land_as_a_contiguous_block() {
+        let server = make_server();
+        server.queue.lock().await.push_back(entry("z"));
+
+        let (a, b) = tokio::join!(
+            server.handle_command(queue_insert(
+                media_protocol::QueuePlace::Last,
+                &["a1", "a2", "a3"]
+            )),
+            server.handle_command(queue_insert(
+                media_protocol::QueuePlace::Last,
+                &["b1", "b2", "b3"]
+            )),
+        );
+        assert_ok(a);
+        assert_ok(b);
+
+        let queue = queued(&server).await;
+        let a_block = [full("a1"), full("a2"), full("a3")];
+        let b_block = [full("b1"), full("b2"), full("b3")];
+        let expected_ab: Vec<_> = [full("z")]
+            .into_iter()
+            .chain(a_block.clone())
+            .chain(b_block.clone())
+            .collect();
+        let expected_ba: Vec<_> = [full("z")]
+            .into_iter()
+            .chain(b_block)
+            .chain(a_block)
+            .collect();
+        assert!(queue == expected_ab || queue == expected_ba, "{queue:?}");
+    }
+
+    #[tokio::test]
+    async fn queue_insert_persists_and_announces_once() {
+        let harness = make_harness(source_playing_a);
+        let events = harness.subscribe();
+        {
+            use nng::options::{Options, RecvTimeout};
+            events
+                .set_opt::<RecvTimeout>(Some(Duration::from_millis(200)))
+                .unwrap();
+        }
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(queue_insert(
+                    media_protocol::QueuePlace::Last,
+                    &["x", "y", "z"],
+                ))
+                .await,
+        );
+
+        let msg = events.recv().expect("one queue event");
+        let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
+        assert_eq!(event, PlaybackEvent::QueueChanged { length: 3 });
+        assert!(events.recv().is_err(), "the queue is announced once");
+        let file = std::fs::read_to_string(&harness.server.queue_file).unwrap();
+        assert_eq!(file.matches("\"hash\"").count(), 3, "{file}");
     }
 
     #[tokio::test]

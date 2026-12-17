@@ -4,7 +4,7 @@
 //! Used by mdma-cli.
 
 pub use media_protocol::{
-    AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PreviewStatus,
+    AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PreviewStatus, QueuePlace,
     RateConversion, Response, ResponseData, SourceName, Transport, TransportStatus,
 };
 pub use playback_primitives::{PositionMs, Volume};
@@ -151,12 +151,24 @@ impl MediaClient {
         })
     }
 
-    pub fn queue_next(&self, hash: ContentHash, source: SourceName) -> Result<(), ClientError> {
-        self.send_command(Command::QueueNext { hash, source })
+    /// Put `entries` into Up next as one block, in the order given, atomically:
+    /// a refused entry changes nothing.
+    pub fn queue_insert(
+        &self,
+        at: QueuePlace,
+        entries: Vec<(ContentHash, SourceName)>,
+    ) -> Result<(), ClientError> {
+        self.send_command(Command::QueueInsert { at, entries })
     }
 
-    pub fn queue_append(&self, hash: ContentHash, source: SourceName) -> Result<(), ClientError> {
-        self.send_command(Command::QueueAppend { hash, source })
+    /// Play `entries` now on `deck`, in the order given, in one atomic request;
+    /// Up next is kept behind them.
+    pub fn queue_now(
+        &self,
+        deck: Deck,
+        entries: Vec<(ContentHash, SourceName)>,
+    ) -> Result<(), ClientError> {
+        self.send_command(Command::QueueNow { deck, entries })
     }
 
     pub fn queue_list(&self) -> Result<Vec<ContentHash>, ClientError> {

@@ -2,28 +2,33 @@
 
 use crate::world::MdmaWorld;
 use cucumber::{given, then, when};
-use mdma_client::SourceName;
+use mdma_client::{Deck, QueuePlace, SourceName};
 
 #[given(regex = r#"^the queue contains "([^"]*)"$"#)]
 async fn queue_contains(world: &mut MdmaWorld, hash: String) {
     world.ensure_env();
     let content_hash = world.library_hash(&hash);
-    if let Err(e) = world
-        .playback()
-        .queue_append(content_hash, SourceName::audio())
-    {
+    if let Err(e) = insert(world, QueuePlace::Last, content_hash) {
         world.last_error = Some(e.to_string());
     }
+}
+
+/// One entry from the audio source, put at `at` in one `QueueInsert`.
+fn insert(
+    world: &mut MdmaWorld,
+    at: QueuePlace,
+    hash: mdma_client::ContentHash,
+) -> Result<(), mdma_client::PlaybackClientError> {
+    world
+        .playback()
+        .queue_insert(at, vec![(hash, SourceName::audio())])
 }
 
 #[when(regex = r#"^I append "([^"]*)" to the queue$"#)]
 async fn append_to_queue(world: &mut MdmaWorld, hash: String) {
     world.ensure_env();
     let content_hash = world.library_hash(&hash);
-    match world
-        .playback()
-        .queue_append(content_hash, SourceName::audio())
-    {
+    match insert(world, QueuePlace::Last, content_hash) {
         Ok(()) => world.last_error = None,
         Err(e) => world.last_error = Some(e.to_string()),
     }
@@ -33,10 +38,7 @@ async fn append_to_queue(world: &mut MdmaWorld, hash: String) {
 #[when(regex = r#"^I append the short hash "([^"]*)" to the queue$"#)]
 async fn append_short_hash_to_queue(world: &mut MdmaWorld, hash: String) {
     world.ensure_env();
-    match world
-        .playback()
-        .queue_append(mdma_client::ContentHash::new(hash), SourceName::audio())
-    {
+    match insert(world, QueuePlace::Last, mdma_client::ContentHash::new(hash)) {
         Ok(()) => world.last_error = None,
         Err(e) => world.last_error = Some(e.to_string()),
     }
@@ -46,10 +48,7 @@ async fn append_short_hash_to_queue(world: &mut MdmaWorld, hash: String) {
 async fn prepend_to_queue(world: &mut MdmaWorld, hash: String) {
     world.ensure_env();
     let content_hash = world.library_hash(&hash);
-    match world
-        .playback()
-        .queue_next(content_hash, SourceName::audio())
-    {
+    match insert(world, QueuePlace::Next { deck: Deck::A }, content_hash) {
         Ok(()) => world.last_error = None,
         Err(e) => world.last_error = Some(e.to_string()),
     }

@@ -2,8 +2,8 @@
 
 use media_client::{
     into_now_playing, into_transport, muted_of, AudioOutputConfig, AudioSinkInfo, ClientError,
-    Command, ContentHash, Deck, MediaClient, PositionMs, Response, ResponseData, SourceName,
-    TransportStatus,
+    Command, ContentHash, Deck, MediaClient, PositionMs, QueuePlace, Response, ResponseData,
+    SourceName, TransportStatus,
 };
 
 /// Abstraction for playback commands, works in both gateway and direct mode.
@@ -140,17 +140,29 @@ impl PlaybackBackend {
         }
     }
 
-    pub fn queue_next(&self, hash: ContentHash, source: SourceName) -> Result<(), ClientError> {
+    /// Put `entries` into Up next as one block, in the order given, atomically:
+    /// a refused entry changes nothing.
+    pub fn queue_insert(
+        &self,
+        at: QueuePlace,
+        entries: Vec<(ContentHash, SourceName)>,
+    ) -> Result<(), ClientError> {
         match self {
-            PlaybackBackend::Direct(c) => c.queue_next(hash, source),
-            PlaybackBackend::Gateway(gw) => gw_command(gw, Command::QueueNext { hash, source }),
+            PlaybackBackend::Direct(c) => c.queue_insert(at, entries),
+            PlaybackBackend::Gateway(gw) => gw_command(gw, Command::QueueInsert { at, entries }),
         }
     }
 
-    pub fn queue_append(&self, hash: ContentHash, source: SourceName) -> Result<(), ClientError> {
+    /// Play `entries` now on `deck`, in the order given, in one atomic request;
+    /// Up next is kept behind them.
+    pub fn queue_now(
+        &self,
+        deck: Deck,
+        entries: Vec<(ContentHash, SourceName)>,
+    ) -> Result<(), ClientError> {
         match self {
-            PlaybackBackend::Direct(c) => c.queue_append(hash, source),
-            PlaybackBackend::Gateway(gw) => gw_command(gw, Command::QueueAppend { hash, source }),
+            PlaybackBackend::Direct(c) => c.queue_now(deck, entries),
+            PlaybackBackend::Gateway(gw) => gw_command(gw, Command::QueueNow { deck, entries }),
         }
     }
 

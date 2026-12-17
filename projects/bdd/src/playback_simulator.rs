@@ -83,12 +83,13 @@ fn handle_command(cmd: Command, state: &Arc<Mutex<PlaybackState>>) -> Response {
     let mut s = state.lock().unwrap();
 
     match cmd {
-        Command::QueueAppend { hash, source } => {
-            s.queue.push_back((hash, source));
-            ok_response()
-        }
-        Command::QueueNext { hash, source } => {
-            s.queue.push_front((hash, source));
+        Command::QueueInsert { at, entries } => {
+            if entries.is_empty() {
+                return Response::Err {
+                    message: "nothing to queue".to_string(),
+                };
+            }
+            at.place(&mut s.queue, entries);
             ok_response()
         }
         Command::QueueList => {

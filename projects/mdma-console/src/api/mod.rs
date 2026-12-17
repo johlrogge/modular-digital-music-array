@@ -365,9 +365,26 @@ impl Failure {
     }
 }
 
+/// What a person reads of a playback failure: its own words, except a node that did not
+/// understand the command (an old gateway or playback, [`gateway_client::is_unsupported_request`]),
+/// which is told to upgrade (ADR-016 §5).
+pub fn playback_failure_text(failure: &PlaybackFailure) -> String {
+    match failure {
+        PlaybackFailure::Refused(message) | PlaybackFailure::Unexpected(message)
+            if gateway_client::is_unsupported_request(message) =>
+        {
+            mdma_client::upgrade_node_text("console")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// The reply for a playback command that failed ([`playback_failure_status`]).
 pub fn playback_failed(failure: &PlaybackFailure) -> Reply {
-    error_reply(playback_failure_status(failure), failure.to_string())
+    error_reply(
+        playback_failure_status(failure),
+        playback_failure_text(failure),
+    )
 }
 
 /// The reply for a library call that failed ([`library_failure_status`]). A typed merge refusal
