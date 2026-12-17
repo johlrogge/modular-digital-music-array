@@ -339,6 +339,21 @@ impl IndexedTrackInfo {
         })
     }
 
+    /// THE rule for which AudioHash keys a track's spectrum file (ADR-054 §2): the latest live
+    /// `AudioHash` fact of the track itself, as `FilePath` is latest-wins.
+    ///
+    /// `AudioHash` is a file-derived fact and a dedup merge never copies it (ADR-013,
+    /// `CarryRule::Skip`), so a merged winner holds only the hash of its own file, the one that
+    /// plays; a retired loser's hash is not on it. Several live hashes mean the file changed
+    /// under one entity, and the latest describes the current one. Every reader (the console
+    /// routes, the backfill) calls this and never picks a hash itself.
+    pub fn audio_hash(&self) -> Option<&music_primitives::AudioHash> {
+        self.provenance.iter().rev().find_map(|(v, _)| match v {
+            MusicValue::AudioHash(h) => Some(h),
+            _ => None,
+        })
+    }
+
     /// Every AudioHash this track holds, as the hash string (version prefix included).
     pub fn audio_hashes(&self) -> impl Iterator<Item = &str> {
         self.provenance.iter().filter_map(|(v, _)| match v {

@@ -670,6 +670,10 @@ pub struct ApiTrack {
     /// (cover store, ADR-042) when the library states the image's hash, else the legacy
     /// `/cover/<url-encoded track hash>` when it only knows the old path.
     pub cover_url: Option<String>,
+    /// Where the browser gets the track's spectrum (ADR-054 §4.6): `/spectra/v1/<hex>` of its
+    /// AudioHash, or null when the library has none. Whether the file is there is asked of
+    /// `<spectrum_url>/meta` (404 when it is not).
+    pub spectrum_url: Option<String>,
     /// The marks the track carries live: "liked" for the default mark, then named marks.
     pub marks: Vec<String>,
 }
@@ -689,6 +693,7 @@ impl From<&TrackInfo> for ApiTrack {
             duration_secs: t.duration.map(|d| d.value()),
             added: t.added.clone(),
             cover_url: cover_url(t),
+            spectrum_url: t.audio_hash.as_ref().map(crate::spectra::spectrum_url_for),
             marks: t.marks.iter().map(Mark::to_string).collect(),
         }
     }
@@ -744,7 +749,7 @@ mod tests {
     }
 
     /// The JS contract (static/js/logic.js): exactly these keys, always all present.
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 14] = [
         "added",
         "album",
         "artist",
@@ -756,6 +761,7 @@ mod tests {
         "hash",
         "key",
         "marks",
+        "spectrum_url",
         "title",
         "track_number",
     ];
@@ -804,6 +810,21 @@ mod tests {
         t.cover_art_path = Some("cover-art/abc123.jpg".into());
         let json = serde_json::to_value(ApiTrack::from(&t)).unwrap();
         assert_eq!(json["cover_url"], format!("/covers/{hex}"));
+    }
+
+    #[test]
+    fn a_spectrum_url_is_the_audio_hash_under_spectra_v1_and_null_without_one() {
+        let hash = music_primitives::AudioHash::from_sha256_v1([0xab; 32]);
+        let mut t = bare("sha256:abc123");
+        let json = serde_json::to_value(ApiTrack::from(&t)).unwrap();
+        assert!(json["spectrum_url"].is_null());
+
+        t.audio_hash = Some(hash);
+        let json = serde_json::to_value(ApiTrack::from(&t)).unwrap();
+        assert_eq!(
+            json["spectrum_url"],
+            format!("/spectra/v1/{}", "ab".repeat(32))
+        );
     }
 
     #[test]

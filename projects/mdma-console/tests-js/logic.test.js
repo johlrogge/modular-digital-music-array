@@ -852,7 +852,7 @@ Deno.test("initials: two leading letters upper-cased, punctuation ignored, ? whe
 
 Deno.test("placeholder track: every ApiTrack key present, null but the hash, no cover, no marks", () => {
   const t = placeholderTrack("sha256:x");
-  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,cover_url,marks");
+  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,cover_url,spectrum_url,marks");
   eq(t.hash, "sha256:x");
   eq(t.cover_url, null);
   eq(t.marks.length, 0);
