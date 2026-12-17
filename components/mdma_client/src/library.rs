@@ -5,16 +5,16 @@ use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome}
 use library_ipc_client::{
     content_to_hashes, dotted_service_value, energy_sources, interpret_archive_emptied,
     interpret_archive_listing, interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
-    interpret_identity_backfill, interpret_identity_backfill_status, interpret_known_files,
-    interpret_playlist_entries, interpret_recording, interpret_recordings, resolve_full_hash,
-    resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
-    ContentHash, CoverSweepReport, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
-    FactType, FileIdentity, FileMatch, IdentityBackfillScope, IdentityBackfillStart,
-    IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
-    LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
-    OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
-    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
-    Unmark,
+    interpret_identity_backfill, interpret_identity_backfill_status,
+    interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
+    interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
+    ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError, ContentHash, CoverSweepReport,
+    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity, FileMatch,
+    IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority,
+    InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest,
+    LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo,
+    PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo, ResolveError,
+    ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -643,6 +643,16 @@ impl LibraryBackend {
             LibraryBackend::Direct(c) => c.identity_backfill_cancel(),
             LibraryBackend::Gateway(_) => interpret_identity_backfill_status(
                 self.request(&LibraryRequest::CancelIdentityBackfill)?,
+            ),
+        }
+    }
+
+    /// Have the node compute what one track still lacks now, ahead of any backfill.
+    pub fn prioritise_identity(&self, hash: &ContentHash) -> Result<IdentityPriority, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.prioritise_identity(hash),
+            LibraryBackend::Gateway(_) => interpret_identity_prioritised(
+                self.request(&LibraryRequest::PrioritiseIdentity { hash: hash.clone() })?,
             ),
         }
     }

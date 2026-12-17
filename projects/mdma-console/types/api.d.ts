@@ -67,6 +67,18 @@ export interface SpectrumLevel {
   tiles: number;
 }
 
+/**
+ * POST /api/tracks/{hash}/waveform (track_waveform.rs): compute this one track's spectrum now, ahead of
+ * any running backfill. 202 `queued` (queued now, or earlier and not worked yet: poll the
+ * spectrum's `/meta`, 404 until it is there); 200 `complete` (nothing more will be computed for
+ * this track, nothing was queued: read the track's `spectrum_url`, which may still be null, e.g.
+ * a track without a blob); 404 for an unknown track, other refusals `{error}` with their own
+ * status.
+ */
+export interface ApiWaveformRequest {
+  status: "queued" | "complete";
+}
+
 /** GET /api/player (player.rs). `output` is null when the node cannot say. */
 export interface ApiPlayer {
   state: "idle" | "playing" | "paused";

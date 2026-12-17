@@ -16,7 +16,7 @@
 //!
 //! Never an error with a success status.
 
-use super::{error_reply, library_failed, Reply};
+use super::{error_reply, library_failed, track_path_failed, Reply};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
@@ -61,12 +61,8 @@ fn bin_failed(error: &ClientError) -> Reply {
     };
     // The one policy of every route (`library_failure_status`), except that here an unknown
     // hash is a 404 (the path named it), and each bin refusal says its reason.
-    let (mut status, mut body) = library_failed(error);
+    let (status, mut body) = track_path_failed(error);
     let reason = match refusal {
-        ProtocolError::TrackNotFound { .. } => {
-            status = StatusCode::NOT_FOUND;
-            None
-        }
         ProtocolError::TrackNotBinned { .. } => Some("not_binned"),
         ProtocolError::TrackPurged { .. } => Some("purged"),
         ProtocolError::BinBusy => Some("busy"),
