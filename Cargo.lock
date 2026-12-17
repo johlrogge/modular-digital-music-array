@@ -5953,12 +5953,14 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "spectrum-store",
  "stainless-facts",
  "storage_primitives",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
  "track-formatter",
+ "track-spectrum",
  "wav-parts",
 ]
 
@@ -9695,6 +9697,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spectrum-store"
+version = "0.66.0"
+dependencies = [
+ "libc",
+ "music-primitives",
+ "pretty_assertions",
+ "private-file",
+ "tempfile",
+ "thiserror 1.0.69",
+ "waveform",
+]
+
+[[package]]
 name = "spin"
 version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10790,6 +10805,18 @@ version = "0.12.0"
 dependencies = [
  "music-primitives",
  "pretty_assertions",
+]
+
+[[package]]
+name = "track-spectrum"
+version = "0.66.0"
+dependencies = [
+ "audio-decoder",
+ "audio-fixtures",
+ "pretty_assertions",
+ "tempfile",
+ "thiserror 1.0.69",
+ "waveform",
 ]
 
 [[package]]

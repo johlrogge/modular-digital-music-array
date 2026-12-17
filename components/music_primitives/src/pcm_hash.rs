@@ -39,6 +39,17 @@ mod tests {
     }
 
     #[test]
+    fn hex_is_the_digest_without_the_prefix_and_parses_back() {
+        let h = PcmHash::from_sha256_v1(digest());
+        assert_eq!(h.hex().len(), 64);
+        assert_eq!(PcmHash::from_hex(h.hex()), Ok(h));
+        assert_eq!(
+            PcmHash::from_hex("abc"),
+            Err(PrefixedHashParseError::BadDigest)
+        );
+    }
+
+    #[test]
     fn serde_json_roundtrip() {
         let h = PcmHash::from_sha256_v1(digest());
         let json = serde_json::to_string(&h).unwrap();

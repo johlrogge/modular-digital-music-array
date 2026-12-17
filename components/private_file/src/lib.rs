@@ -57,6 +57,15 @@ fn write_file_atomic_with(
     sync_parent(parent)
 }
 
+/// The file name a temp file of [`write_file_atomic`] was written for: `.<name>.<random>.tmp`
+/// gives `<name>`. `None` for any other name. For sweeps that tidy up after writes that did not
+/// finish.
+pub fn temp_target(file_name: &str) -> Option<&str> {
+    let inner = file_name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (target, random) = inner.rsplit_once('.')?;
+    (!target.is_empty() && !random.is_empty()).then_some(target)
+}
+
 /// Write `contents` to `path` atomically with mode 0600 (owner only).
 pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_file_atomic(path, contents, 0o600)
@@ -188,6 +197,35 @@ mod tests {
         .expect("write");
 
         assert_eq!(seen.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn temp_target_recognises_the_names_of_its_own_temp_files() {
+        assert_eq!(temp_target(".f.k3j2h1.tmp"), Some("f"));
+        assert_eq!(temp_target(".a.mdsp.Ab12Cd.tmp"), Some("a.mdsp"));
+        for other in [
+            "f",
+            ".f.tmp",
+            "f.k3j2h1.tmp",
+            ".f.k3j2h1",
+            "..tmp",
+            ".f..tmp",
+            "",
+        ] {
+            assert_eq!(temp_target(other), None, "{other}");
+        }
+        // And it is what a real write leaves behind when it dies: the name tempfile makes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kept = tempfile::Builder::new()
+            .prefix(".f.")
+            .suffix(".tmp")
+            .tempfile_in(dir.path())
+            .expect("temp")
+            .into_temp_path()
+            .keep()
+            .expect("keep");
+        let name = kept.file_name().and_then(|n| n.to_str()).expect("name");
+        assert_eq!(temp_target(name), Some("f"));
     }
 
     #[test]

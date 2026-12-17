@@ -19,6 +19,9 @@ thiserror = "1.0"
 
 # Internal components
 cover-store = { workspace = true }
+# Not used yet: the library computes and stores spectra next (ADR-054 W3).
+spectrum-store = { workspace = true }
+track-spectrum = { workspace = true }
 library-search = { workspace = true }
 library-projection = { workspace = true }
 playlist-edit = { workspace = true }

@@ -41,7 +41,7 @@ pub enum DecodeError {
     #[error("spectrum file declares a sample rate of 0")]
     ZeroSampleRate,
     #[error("spectrum file has {actual} bytes, its header says {expected}")]
-    LengthMismatch { expected: u64, actual: usize },
+    LengthMismatch { expected: u64, actual: u64 },
     #[error("spectrum file has {header} entries but {frames} frames at {rate} Hz make {expected}")]
     EntryCountMismatch {
         header: u32,
@@ -141,17 +141,31 @@ impl Level {
     }
 }
 
-/// What a header says, checked against the file's length.
-struct Header {
-    rate: SampleRate,
-    frames: u64,
+/// What a header says, checked against the file's length: all a store needs to know a file is
+/// a version-1 file without reading its entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpectrumInfo {
+    pub rate: SampleRate,
+    pub frames: u64,
+    /// Entries, `ceil(frames * 150 / rate)`.
+    pub entries: usize,
 }
 
-impl Header {
-    fn parse(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let header = bytes
+impl SpectrumInfo {
+    /// Check a file from its first bytes (`head`, at least [`HEADER_BYTES`] of them when the
+    /// file has that many) and its whole length, with the verdicts of [`Spectrum::decode`].
+    pub fn from_file_head(head: &[u8], file_len: u64) -> Result<Self, DecodeError> {
+        let header = head
             .get(..HEADER_BYTES)
-            .ok_or(DecodeError::Truncated { len: bytes.len() })?;
+            .ok_or(DecodeError::Truncated { len: head.len() })?;
+        Self::parse_header(header, file_len)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Self::from_file_head(bytes, bytes.len() as u64)
+    }
+
+    fn parse_header(header: &[u8], file_len: u64) -> Result<Self, DecodeError> {
         if header[0..4] != MAGIC {
             return Err(DecodeError::BadMagic);
         }
@@ -184,10 +198,10 @@ impl Header {
             header[27],
         ]);
         let expected_len = HEADER_BYTES as u64 + ENTRY_BYTES as u64 * u64::from(count);
-        if bytes.len() as u64 != expected_len {
+        if file_len != expected_len {
             return Err(DecodeError::LengthMismatch {
                 expected: expected_len,
-                actual: bytes.len(),
+                actual: file_len,
             });
         }
         let expected_count =
@@ -200,7 +214,11 @@ impl Header {
                 expected: expected_count,
             });
         }
-        Ok(Self { rate, frames })
+        Ok(Self {
+            rate,
+            frames,
+            entries: count as usize,
+        })
     }
 }
 
@@ -282,7 +300,7 @@ impl Spectrum {
     /// Read a whole file. Anything that is not exactly a version-1 file of the right length
     /// is an error, and the caller treats the file as absent.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let Header { rate, frames } = Header::parse(bytes)?;
+        let SpectrumInfo { rate, frames, .. } = SpectrumInfo::parse(bytes)?;
         Ok(Self {
             rate,
             frames,
@@ -292,7 +310,7 @@ impl Spectrum {
 
     /// [`Spectrum::decode`] for a file already in memory: the entries are not copied again.
     pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Self, DecodeError> {
-        let Header { rate, frames } = Header::parse(&bytes)?;
+        let SpectrumInfo { rate, frames, .. } = SpectrumInfo::parse(&bytes)?;
         bytes.drain(..HEADER_BYTES);
         Ok(Self {
             rate,
@@ -482,6 +500,42 @@ mod tests {
             })
             .collect();
         assert_eq!(refused, vec![[true, true]; 3]);
+    }
+
+    #[test]
+    fn a_header_and_the_file_length_are_enough_to_check_a_file() {
+        let bytes = counting(10).encode().unwrap();
+        let info = SpectrumInfo::from_file_head(&bytes[..HEADER_BYTES], bytes.len() as u64);
+        assert_eq!(
+            info,
+            Ok(SpectrumInfo {
+                rate: rate(150),
+                frames: 10,
+                entries: 10
+            })
+        );
+        // The same verdicts as a whole-file decode.
+        assert_eq!(
+            SpectrumInfo::from_file_head(&bytes[..HEADER_BYTES], bytes.len() as u64 - 1),
+            Err(DecodeError::LengthMismatch {
+                expected: bytes.len() as u64,
+                actual: bytes.len() as u64 - 1
+            })
+        );
+        assert_eq!(
+            SpectrumInfo::from_file_head(&bytes[..10], 10),
+            Err(DecodeError::Truncated { len: 10 })
+        );
+        assert_eq!(
+            SpectrumInfo::from_file_head(&[], 0),
+            Err(DecodeError::Truncated { len: 0 })
+        );
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert_eq!(
+            SpectrumInfo::from_file_head(&bad[..HEADER_BYTES], bad.len() as u64),
+            Err(DecodeError::BadMagic)
+        );
     }
 
     #[test]
