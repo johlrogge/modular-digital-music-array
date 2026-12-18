@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { afterStart, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -331,6 +331,15 @@ Deno.test("preview intent: Space starts when nothing is the editor's, stops when
 Deno.test("preview intent: leaving stops only what the editor started (even before the node has answered); a preview from a list plays on", () => {
   const d = (mine, previewing) => previewDecision({ mine, previewing }, "close");
   eq([d(false, false), d(true, false), d(false, true), d(true, true)], ["none", "stop", "none", "stop"]);
+});
+
+Deno.test("preview intent: after the start's answer the editor owns the preview only while the node says it plays", () => {
+  const a = (mine, ok, previewing) => afterStart({ mine, ok, previewing });
+  eq(a(true, true, true), { mine: true, confirmed: true });
+  eq(a(true, true, false), { mine: false, confirmed: false }); // accepted but already gone or replaced: not ours to stop
+  eq(a(true, false, false), { mine: false, confirmed: false }); // refused
+  eq(a(false, true, true), { mine: false, confirmed: false }); // stopped before the answer: unchanged
+  eq(a(false, true, false), { mine: false, confirmed: false });
 });
 
 Deno.test("playhead: the preview's position while this track is the one previewing, else none", () => {

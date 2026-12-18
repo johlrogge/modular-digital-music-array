@@ -39,6 +39,18 @@ export function previewDecision({ mine, previewing }, event) {
   return mine || previewing ? "stop" : "start";
 }
 
+/**
+ * The editor's intent once its start request is answered (`ok`: false when refused; `previewing`: the node says
+ * this track is the preview now). The preview is the editor's only while it plays: accepted but already gone or
+ * replaced, it is not ours to stop later. A start stopped before the answer (`mine` already false) stays so.
+ * @param {{ mine: boolean, ok: boolean, previewing: boolean }} state
+ * @returns {{ mine: boolean, confirmed: boolean }}
+ */
+export function afterStart({ mine, ok, previewing }) {
+  const ours = mine && ok !== false && previewing;
+  return { mine: ours, confirmed: ours };
+}
+
 /** The zoom steps: seconds visible, tightest first. */
 export const ZOOMS = [4, 8, 16, 32, 64];
 export const DEFAULT_ZOOM = 16;

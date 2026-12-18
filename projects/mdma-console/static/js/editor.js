@@ -14,7 +14,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, afterStart, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -120,8 +120,8 @@ export function openEditor(track, returnFocus) {
     if (previewDecision({ mine, previewing: previewing() }, "toggle") === "stop") return stopPreview();
     mine = true;
     return actions.preview(track.hash, title, cursorMs).then((ok) => {
-      if (ok === false) mine = false; // refused: nothing is previewing
-      else if (mine) confirmed = previewing(); // sent and answered; true for one that was never sent (replaced) is not
+      // Ours only while the node says it plays: refused, replaced or already over, a later stop is not ours to send.
+      ({ mine, confirmed } = afterStart({ mine, ok, previewing: previewing() }));
     });
   };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
