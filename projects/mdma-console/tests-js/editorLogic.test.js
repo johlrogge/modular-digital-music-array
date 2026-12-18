@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { afterStart, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { afterStart, barBeat, gridReadout, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -319,6 +319,66 @@ Deno.test("scene: the preview playhead is placed like a line when it is in the w
   eq(view(0), { x: 450 });
   eq(view(4000), null); // past the window
   eq(view(null), null);
+});
+
+/** A grid as the node sends it: beat n at first + round(n * period) (whole ms), the beats from 0 ms on, `before` of them before beat 1. */
+function nodeGrid({ first, bpm, perBar = 4, before = 3, count = 40, source = "rekordbox_stick" }) {
+  const period = 60000 / bpm;
+  const beats_ms = Array.from({ length: before + count }, (_, i) => first + Math.round((i - before) * period));
+  return { bpm, beats_per_bar: perBar, beat_one_ms: first, beat_one_index: before, source, beats_ms };
+}
+
+Deno.test("barBeat: beat 1 is 1.1, beats wrap every beats_per_bar, a beat before 1.1 is 0.4, earlier bars go negative", () => {
+  const grid = nodeGrid({ first: 4000, bpm: 120, before: 8, count: 80 }); // a beat every 500 ms, 8 beats before beat 1
+  const at = (ms) => barBeat(ms, grid);
+  eq(at(4000), "1.1");
+  eq(at(4500), "1.2");
+  eq(at(5500), "1.4");
+  eq(at(6000), "2.1"); // wraps
+  eq(at(4250), "1.1"); // between beats: the beat it is in
+  eq(at(3500), "0.4");
+  eq(at(2000), "0.1");
+  eq(at(1500), "-1.4"); // bars before 1.1 count down through 0 into the negatives
+  eq(at(4000 + 4 * 500 * 16), "17.1");
+  const triple = nodeGrid({ first: 4000, bpm: 120, perBar: 3, before: 8, count: 20 });
+  eq([4000, 5500, 7000].map((ms) => barBeat(ms, triple)), ["1.1", "2.1", "3.1"]);
+});
+
+Deno.test("barBeat: before the first listed beat is the beat before it", () => {
+  const grid = nodeGrid({ first: 1700, bpm: 128, before: 3, count: 4 }); // first listed beat at 294 ms
+  eq(barBeat(grid.beats_ms[0], grid), "0.2"); // 3 beats before 1.1
+  eq(barBeat(0, grid), "0.1"); // before the first listed beat: one more back
+});
+
+Deno.test("barBeat: the readout steps exactly at each drawn beat line of a whole-ms grid", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0, count: 64 }); // 468.75 ms a beat: lines at 156, 625 (624.75 rounded), 1094 ...
+  grid.beats_ms.forEach((line, i) => {
+    const want = Math.floor(i / 4) + 1 + "." + ((i % 4) + 1);
+    eq([i, barBeat(line, grid)], [i, want]); // on the line
+    if (i) eq([i, barBeat(line - 1, grid)], [i, Math.floor((i - 1) / 4) + 1 + "." + (((i - 1) % 4) + 1)]); // a ms before: the previous beat
+  });
+});
+
+Deno.test("barBeat: none when the node did not say where beat 1 is among the beats", () => {
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beat_one_index: null }), null);
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beats_ms: [], beat_one_index: null }), null);
+});
+
+Deno.test("gridReadout: position, bpm and source; without a grid why there is none", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0 });
+  eq(gridReadout({ grid }, 156), "1.1 · 128.00 BPM · rekordbox stick");
+  eq(gridReadout({ grid: { ...grid, source: "rekordbox_xml" } }, 156), "1.1 · 128.00 BPM · rekordbox xml");
+  eq(gridReadout({ grid: { ...grid, source: "unknown" } }, 156), "1.1 · 128.00 BPM · imported");
+  eq(gridReadout({ grid: { ...grid, beat_one_index: null } }, 156), "128.00 BPM · rekordbox stick"); // no position to give
+  eq(gridReadout({ grid: null }, 156), NO_GRID);
+});
+
+Deno.test("scene: beat 1 is placed when it is in the window, else not at all", () => {
+  const at = (beat_one_ms) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: { ...NO_LINES, beat_one_ms }, cues: [] }).beatOne;
+  eq(at(1600), { x: 1250 });
+  eq(at(30000), null); // out of the window
+  eq(at(null), null); // no grid
+  eq(at(undefined), null);
 });
 
 Deno.test("preview intent: Space starts when nothing is the editor's, stops when it sent a start or the node says it previews", () => {

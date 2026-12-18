@@ -14,7 +14,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, afterStart, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, afterStart, gridReadout, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -90,11 +90,12 @@ export function openEditor(track, returnFocus) {
   const time = h("span", { class: "ed-time num" });
   const zoomNote = h("span", { class: "ed-time num", title: "Visible: + zooms in, - zooms out", text: zoomSec + " s" });
   const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key" });
+  const readout = h("span", { class: "ed-time num", title: "Bar.beat at the cursor, the grid's tempo and where it came from" });
   const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
   const body = h("div", { class: "ed-overview" }, [h("span", { class: "kicker", text: "Loading" })]);
   const title = trackTitle(track);
   const el = h("div", { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" }, [
-    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
+    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, readout, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
     help,
     body,
   ]);
@@ -197,6 +198,7 @@ export function openEditor(track, returnFocus) {
       ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(viewWindow(cursorMs, zoomSec), span()));
       paintScroll();
       time.textContent = clockText(cursorMs, span());
+      readout.textContent = gridReadout(data, cursorMs);
     };
     ov = overview({
       phrases_ms: phrasesOf(data),

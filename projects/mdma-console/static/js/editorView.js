@@ -28,6 +28,7 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
   let size = null; // { width, height, dpr } in device pixels, once there is room
   let cursor = ""; // the css colour of the editor's cursor, read once the view is on the page
   let playhead = ""; // and of the preview's playhead
+  let beatOne = ""; // and of the beat 1 marker
   let ready = new Map(); // page key -> surface: the pages of the window and their neighbours, and no others
   let asked = new Set(); // page keys out for a surface
   let stopped = false;
@@ -62,7 +63,7 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
     ready = new Map([...ready].filter(([key]) => near.has(key))); // the pages scrolled past are the cache's, not ours
     asked = new Set([...asked].filter((key) => near.has(key)));
     const pages = [...visible].filter(([key]) => ready.has(key)).map(([key, p]) => ({ surface: ready.get(key), x: p.x }));
-    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, head: now.head && { x: now.head.x, colour: playhead }, pages, lines: now.lines, cues: now.cues });
+    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, head: now.head && { x: now.head.x, colour: playhead }, beatOne: now.beatOne && { x: now.beatOne.x, colour: beatOne }, pages, lines: now.lines, cues: now.cues });
     if (!meta) return;
     const wanted = pages.length === visible.size ? near : visible; // the neighbours once what is in view is there
     for (const [key, p] of wanted) if (!ready.has(key) && !asked.has(key)) ask(p, key);
@@ -90,8 +91,10 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
     start() {
       release = holdStrip({ el, url: meta ? spec.url : null, onResize: resize });
       const css = getComputedStyle(el);
-      cursor = css.getPropertyValue("--ed-cursor").trim() || "#00e5ff";
-      playhead = css.getPropertyValue("--ed-playhead").trim() || "#ff9100";
+      const colour = (name, fallback) => css.getPropertyValue(name).trim() || fallback;
+      cursor = colour("--ed-cursor", "#00e5ff");
+      playhead = colour("--ed-playhead", "#ff9100");
+      beatOne = colour("--ed-beat-one", "#c06bff");
       resize();
     },
     paint(next) {

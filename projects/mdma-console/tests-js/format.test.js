@@ -158,3 +158,9 @@ Deno.test("bpmText: a unit follows the number only when there is one", () => {
   eq(bpmText({ bpm: 124.2 }, " BPM"), "124 BPM");
   eq(bpmText({ bpm: null }, " BPM"), "");
 });
+
+Deno.test("bpmText: digits asks for decimals", () => {
+  eq(bpmText({ bpm: 128 }, " BPM", 2), "128.00 BPM");
+  eq(bpmText({ bpm: 127.6 }, "", 1), "127.6");
+  eq(bpmText({ bpm: null }, "", 2), "");
+});
