@@ -1215,6 +1215,26 @@ admin-cross:
 deploy-admin host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): admin-cross
     @just _deploy-svc mdma-admin mdma-admin {{host}}
 
+# Cross-compile USB service for aarch64 (dev profile workspace)
+[group('build')]
+usb-cross:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ZIG_GLOBAL_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zig"
+    mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
+    echo "Building USB for aarch64..."
+    cargo polylith cargo --profile dev zigbuild --release --target aarch64-unknown-linux-gnu.2.38 \
+        --bin mdma-usb
+    echo ""
+    echo "USB built!"
+    file target/aarch64-unknown-linux-gnu/release/mdma-usb
+    ls -lh target/aarch64-unknown-linux-gnu/release/mdma-usb
+
+# Deploy USB service to Pi
+[group('dev')]
+deploy-usb host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): usb-cross
+    @just _deploy-svc mdma-usb mdma-usb {{host}}
+
 # Cross-compile TUI for aarch64 (dev profile workspace)
 [group('build')]
 tui-cross:
