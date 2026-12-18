@@ -8,7 +8,7 @@ import { h, icon, route, store, catalogue, enc, plural, setOf } from "./core.js"
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { queueButtons, albumCard, topbar, moveSetToBin } from "./lists.js";
+import { queueButtons, albumCard, backLink, pageHead, moveSetToBin } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
 import { SETTINGS_LINK } from "./links.js";
 
@@ -51,17 +51,7 @@ export function collectionHeader(cfg, all, rows, narrowed) {
   ]);
 }
 
-/** The link back to the page this one belongs to. */
-export const backLink = (href, text) => h("a", { class: "back", href }, [icon("left", "sm"), text]);
-
-export { SETTINGS_LINK }; // defined in links.js with the other back links; the pages keep importing it from here
-
-/** A sub page's head: a back link to `back` ({ href, text }), then the title. Returns the topbar. */
-export function pageHead(root, back, title) {
-  const top = topbar(title);
-  root.append(h("div", { class: "coll-bar" }, [backLink(back.href, back.text)]), top);
-  return top;
-}
+export { SETTINGS_LINK, backLink, pageHead }; // defined in links.js and lists.js; the pages keep importing them from here
 
 /**
  * A collection page drawn into `root`: back link, header, pane. Returns the router's cleanup.

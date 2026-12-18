@@ -124,6 +124,11 @@ export function typing(a = document.activeElement) {
 /** A section heading's count: <span class="kicker">07</span>. */
 export const kicker = (n) => h("span", { class: "kicker", text: paddedCount(n) });
 
+/** Write `text` into `el` only when it changed: a live region announces every write, repeats included. */
+export const setText = (el, text) => {
+  if (el.textContent !== text) el.textContent = text;
+};
+
 /* ------------------------------------------------------------ key notation */
 
 // Per-device preference, kept in localStorage like the theme. The server sends every key in all three
