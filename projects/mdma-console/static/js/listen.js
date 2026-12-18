@@ -17,6 +17,7 @@
 // Importing it does nothing; init() wires the page.
 import { $$, on, store } from "./core.js";
 import { claimLocal, releaseLocal, onLocalFree } from "./localSound.js";
+import { browserStorage, pref } from "./storage.js";
 import {
   watch, decide, started, blocked, refuse, initial, view, failure, formatOf, sounds,
   onPress, onHear, onLeave, onRestore, onHold, onFree, MEDIA_ERR_NETWORK,
@@ -41,21 +42,8 @@ let pendingMs = null; // where to start once the item's metadata is in
 
 const now = () => performance.now();
 
-function read(key) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function write(key, value) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // a private window: the choice lasts this page
-  }
-}
+/** On or off, kept for the next page load (and read by every tab); a private window keeps it for this page only. */
+const savedMode = pref(browserStorage, MODE_KEY, ["on", "off"], "off");
 
 /* ------------------------------------------------------------ following */
 
@@ -192,7 +180,7 @@ function enter(next) {
 
 function toggle() {
   const next = onPress(mode, follower, env());
-  write(MODE_KEY, next.mode === "on" ? "on" : "off");
+  savedMode.write(next.mode === "on" ? "on" : "off");
   enter(next);
 }
 
@@ -234,7 +222,7 @@ export function init() {
   audio = new Audio();
   audio.preload = "auto";
   volumeWorks = probeVolume();
-  const saved = read(VOLUME_KEY);
+  const saved = browserStorage.get(VOLUME_KEY);
   const vol = Number(saved);
   if (volumeWorks && saved !== null && vol >= 0 && vol <= 1) audio.volume = vol;
 
@@ -264,7 +252,7 @@ export function init() {
     r.addEventListener("input", () => {
       audio.volume = Number(r.value) / 100;
       r.style.setProperty("--p", r.value + "%");
-      write(VOLUME_KEY, String(audio.volume));
+      browserStorage.set(VOLUME_KEY, String(audio.volume));
     });
   });
 
@@ -278,10 +266,10 @@ export function init() {
   // Leaving (it may be kept and shown again): the tab goes where a reload would put it, and tells the others.
   addEventListener("pagehide", () => enter(onLeave(mode, follower, env())));
   addEventListener("pageshow", (e) => {
-    if (e.persisted) enter(onRestore(read(MODE_KEY), follower, env()));
+    if (e.persisted) enter(onRestore(savedMode.read(), follower, env()));
   });
 
   // A saved "on" comes back waiting for a press: no sound on load, and nothing claimed from a tab that sounds.
   // It asks who sounds: a tab that does answers with a claim, and this one shows "Playing in another tab".
-  enter(onRestore(read(MODE_KEY), follower, env()));
+  enter(onRestore(savedMode.read(), follower, env()));
 }
