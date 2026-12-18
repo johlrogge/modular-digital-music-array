@@ -22,15 +22,15 @@ const BEAT_NUMERATOR: i128 = 6_000_000;
 /// remote) snaps the same way and only passes "snap or not".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeatGrid {
-    first_beat_ms: u32,
+    first_beat_ms: i32,
     bpm: Bpm,
     beats_per_bar: NonZeroU8,
 }
 
 impl BeatGrid {
-    /// A grid anchored at `first_beat_ms`. A bar of zero beats has no lines,
-    /// so it cannot be built.
-    pub fn new(first_beat_ms: u32, bpm: Bpm, beats_per_bar: NonZeroU8) -> Self {
+    /// A grid anchored at `first_beat_ms` (beat 0; may be negative, ADR-059).
+    /// A bar of zero beats has no lines, so it cannot be built.
+    pub fn new(first_beat_ms: i32, bpm: Bpm, beats_per_bar: NonZeroU8) -> Self {
         Self {
             first_beat_ms,
             bpm,
@@ -38,8 +38,64 @@ impl BeatGrid {
         }
     }
 
-    pub fn first_beat_ms(&self) -> u32 {
+    pub fn first_beat_ms(&self) -> i32 {
         self.first_beat_ms
+    }
+
+    /// The same lattice shifted `delta_ms` later (earlier when negative):
+    /// every beat moves by exactly `delta_ms`. Saturates at the i32 range.
+    pub fn nudged(&self, delta_ms: i32) -> Self {
+        Self {
+            first_beat_ms: self.first_beat_ms.saturating_add(delta_ms),
+            ..*self
+        }
+    }
+
+    /// Where an export starts the grid (ADR-059 §8): the first beat at or after 0 ms and its
+    /// position in its bar. That is the anchor (a downbeat) when beat 0 is in the track, else
+    /// the first beat after it that is, so beats before the first bar survive the export.
+    pub fn export_anchor(&self) -> ExportAnchor {
+        let bar = i64::from(self.beats_per_bar.get());
+        let mut beat = 0;
+        if self.first_beat_ms < 0 {
+            beat = self.nearest_beat_number(0).saturating_sub(2).max(0);
+            while self.beat_ms(beat) < 0 {
+                beat += 1;
+            }
+        }
+        ExportAnchor {
+            beat,
+            ms: u32::try_from(self.beat_ms(beat)).unwrap_or(u32::MAX),
+            // One-based; `beat_one` is beat 0 until V3.
+            beat_in_bar: u8::try_from(beat.rem_euclid(bar) + 1).unwrap_or(1),
+        }
+    }
+
+    /// The first bar start at or after 0 ms, in whole milliseconds: the anchor itself when
+    /// beat 0 is in the track. What a constant-tempo export names as its first beat (the
+    /// format counts beats back from it, with their place in the bar).
+    pub fn first_bar_start_ms(&self) -> u32 {
+        if self.first_beat_ms >= 0 {
+            return self.first_beat_ms as u32;
+        }
+        let bar = i64::from(self.beats_per_bar.get());
+        let first = self.export_anchor().beat;
+        let bar_start = (first + bar - 1) / bar * bar;
+        u32::try_from(self.beat_ms(bar_start)).unwrap_or(u32::MAX)
+    }
+
+    /// Whether both grids have the same lattice (ADR-059 §7): the same tempo and bar length,
+    /// and the anchor of one a bar start of the other, so the same beats and the same bar
+    /// phase whichever bar each is anchored at. (An export starts at the first beat from
+    /// zero and reads back as the same lattice.) The import compares by this rule at its
+    /// input's precision: `rekordbox_import::grid::same_grid`.
+    pub fn same_lattice(&self, other: &Self) -> bool {
+        let on = |a: &Self, b: &Self| {
+            a.nearest_bar_start_ms(i64::from(b.first_beat_ms)) == i64::from(b.first_beat_ms)
+        };
+        self.bpm == other.bpm
+            && self.beats_per_bar == other.beats_per_bar
+            && (on(self, other) || on(other, self))
     }
 
     pub fn bpm(&self) -> Bpm {
@@ -66,8 +122,26 @@ impl BeatGrid {
 
     /// The number of the beat nearest to `ms` (halfway rounds up).
     pub fn nearest_beat_number(&self, ms: u64) -> i64 {
+        self.nearest_beat_number_at(i64::try_from(ms).unwrap_or(i64::MAX))
+    }
+
+    /// [`nearest_beat_number`](Self::nearest_beat_number) for a position that may be before
+    /// the start of the track.
+    fn nearest_beat_number_at(&self, ms: i64) -> i64 {
         let offset = i128::from(ms) - i128::from(self.first_beat_ms);
         (offset * self.hundredths() + BEAT_NUMERATOR / 2).div_euclid(BEAT_NUMERATOR) as i64
+    }
+
+    /// The bar start (a beat that is a multiple of `beats_per_bar` from beat 0) nearest to `ms`,
+    /// which may lie before the start of the track.
+    pub fn nearest_bar_start_ms(&self, ms: i64) -> i64 {
+        let bar = i64::from(self.beats_per_bar.get());
+        let below = self.nearest_beat_number_at(ms).div_euclid(bar) * bar;
+        [below - bar, below, below + bar]
+            .into_iter()
+            .map(|beat| self.beat_ms(beat))
+            .min_by_key(|at| (at - ms).abs())
+            .unwrap_or(ms)
     }
 
     /// `ms` snapped to the nearest beat. A beat before the start of the track
@@ -112,6 +186,17 @@ impl BeatGrid {
             .saturating_mul(NonZeroU32::from(bars_per_phrase.get()));
         self.lines(duration_ms, beats)
     }
+}
+
+/// Where an export starts a grid ([`BeatGrid::export_anchor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportAnchor {
+    /// The beat number counted from beat 0 (0 when beat 0 is in the track).
+    pub beat: i64,
+    /// Its position, whole milliseconds from the start of the track.
+    pub ms: u32,
+    /// Its position in its bar, counting from 1.
+    pub beat_in_bar: u8,
 }
 
 /// How many bars make a phrase. Never zero: a phrase of no bars has no lines.
@@ -224,6 +309,23 @@ mod frame_tests {
     }
 
     #[test]
+    fn a_negative_anchor_gives_negative_frames_that_are_never_listed() {
+        let g = BeatGrid::new(
+            -300,
+            Bpm::from_u32(120).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(g.beat_frame(0, 1000), -300);
+        assert_eq!(g.beat_frame(1, 1000), 200);
+        assert_eq!(
+            beats(g, 1000, 0..1_300),
+            vec![(200, 1), (700, 2), (1_200, 3)]
+        );
+        assert_eq!(beats(g, 48_000, 0..9_600), vec![]);
+        assert_eq!(beats(g, 48_000, 0..9_601), vec![(9_600, 1)]);
+    }
+
+    #[test]
     fn bar_starts_are_every_beats_per_bar_beats_including_before_the_anchor() {
         let g = grid_120();
         let starts: Vec<i64> = (-5..=5).filter(|n| g.is_bar_start(*n)).collect();
@@ -276,7 +378,7 @@ mod tests {
     use proptest::prelude::*;
 
     /// A grid of whole `bpm`, in bars of `per_bar` beats (not zero).
-    fn grid(first_beat_ms: u32, bpm: u32, per_bar: u8) -> BeatGrid {
+    fn grid(first_beat_ms: i32, bpm: u32, per_bar: u8) -> BeatGrid {
         BeatGrid::new(
             first_beat_ms,
             Bpm::from_u32(bpm).unwrap(),
@@ -433,7 +535,7 @@ mod tests {
 
     prop_compose! {
         fn any_grid()(
-            first in 0u32..120_000,
+            first in 0i32..120_000,
             hundredths in 2_000u32..=99_999,
             per_bar in 1u8..=12,
         ) -> BeatGrid {
@@ -445,7 +547,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nudging_moves_the_anchor_and_may_go_negative() {
+        let g = grid_120();
+        assert_eq!(g.nudged(5).first_beat_ms(), 105);
+        assert_eq!(g.nudged(-250).first_beat_ms(), -150);
+        assert_eq!(g.nudged(-250).beat_ms(1), 350);
+        assert_eq!(
+            g.nudged(i32::MIN).nudged(i32::MIN).first_beat_ms(),
+            i32::MIN
+        );
+    }
+
+    #[test]
+    fn a_negative_anchor_only_has_lines_inside_the_track() {
+        let g = grid(-100, 120, 4);
+        assert_eq!(g.bars(4_000), vec![1_900, 3_900]);
+        assert_eq!(g.nearest_beat(0), 0, "beat 0 is at -100 ms: clamped");
+        assert_eq!(g.nearest_beat(300), 400);
+    }
+
+    #[test]
+    fn an_export_starts_at_the_anchor_or_the_first_beat_from_zero_with_its_place_in_the_bar() {
+        let at = |g: BeatGrid| {
+            let a = g.export_anchor();
+            (a.beat, a.ms, a.beat_in_bar)
+        };
+        assert_eq!(at(grid(250, 120, 4)), (0, 250, 1));
+        // Beats at -100, 400, 900, ...: the first from zero is beat 1, the bar's second.
+        assert_eq!(at(grid(-100, 120, 4)), (1, 400, 2));
+        // A beat exactly at 0 stays there; here it is the start of a bar.
+        assert_eq!(at(grid(-2_000, 120, 4)), (4, 0, 1));
+    }
+
+    #[test]
+    fn the_first_bar_start_from_zero_is_the_anchor_or_the_first_downbeat_after_it() {
+        assert_eq!(grid(250, 120, 4).first_bar_start_ms(), 250);
+        // Bar starts at -100, 1 900, 3 900.
+        assert_eq!(grid(-100, 120, 4).first_bar_start_ms(), 1_900);
+        assert_eq!(grid(-2_000, 120, 4).first_bar_start_ms(), 0);
+    }
+
+    #[test]
+    fn same_lattice_ignores_nothing_but_equal_beats() {
+        let g = grid_120();
+        assert!(g.same_lattice(&grid(100, 120, 4)));
+        assert!(!g.same_lattice(&g.nudged(1)));
+        assert!(!g.same_lattice(&grid(100, 121, 4)));
+        assert!(!g.same_lattice(&grid(100, 120, 3)));
+    }
+
+    #[test]
+    fn the_same_lattice_anchored_at_another_bar_is_the_same_lattice() {
+        let negative = grid(-100, 120, 4);
+        // The export writes the first bar start from zero (1 900 ms); the beat before it
+        // (1 400 ms) is the same beats but another bar phase.
+        assert!(negative.same_lattice(&grid(1_900, 120, 4)));
+        assert!(grid(1_900, 120, 4).same_lattice(&negative));
+        assert!(!negative.same_lattice(&grid(1_400, 120, 4)));
+        assert!(!negative.same_lattice(&grid(1_901, 120, 4)));
+    }
+
     proptest! {
+        #[test]
+        fn nudging_moves_every_beat_by_the_delta(
+            g in any_grid(),
+            delta in -50_000i32..50_000,
+            n in -1_000i64..1_000,
+        ) {
+            prop_assert_eq!(g.nudged(delta).beat_ms(n), g.beat_ms(n) + i64::from(delta));
+        }
+
+        #[test]
+        fn nudging_back_restores_the_grid(g in any_grid(), delta in -50_000i32..50_000) {
+            prop_assert!(g.nudged(delta).nudged(-delta).same_lattice(&g));
+        }
+
         #[test]
         fn nearest_beat_is_monotonic(g in any_grid(), a in 0u64..1_000_000, b in 0u64..1_000_000) {
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };

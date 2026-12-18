@@ -279,6 +279,7 @@ Accepted, 2026-12-11 (Joakim approved the direction).
 - **ADR-059 (musical time) must build on claim tags:**
   - It settles the value formats of Bpm, BeatGrid and MemoryCue (micro-BPM, beat-anchored cues) before S0 freezes the claim tags. The compaction then converts hundredths to micro-BPM once and exactly (×10⁴ in `v`). Otherwise ADR-059 needs a tolerant value format.
   - A beat-anchored cue resolves against a grid. ADR-059 decides whether a cue claim anchors to the grid the view shows, or to its own claimant's grid. Recommended: the grid the view shows (M2, "a grid change moves the cues"), with exports converting at that grid.
+  - Resolved by ADR-059 §3: an imported cue resolves through its own claimant's grid.
   - `GridMethod::User` and `GridMethod::Analysis` are claimants (§4.4).
 - **#203 exposes claims.**
   - `TrackClaims { family → [ClaimView { claimant, values, first_at, last_at, tool, version }], current, overridden }`, from the one view.
@@ -354,4 +355,4 @@ Memory first (ADR-056); a tempdir only for `fact_store_file`.
 
 ## Related
 
-ADR-001, ADR-004, ADR-014, ADR-016, ADR-017, ADR-018 (superseded for writes), ADR-020, ADR-021, ADR-034, ADR-035, ADR-046, ADR-052, ADR-053, ADR-056, ADR-057, ADR-059 (reserved), #203. stainless-facts ADR-001, ADR-002, ADR-004, ADR-005, ADR-007 (decision 9, reaffirmed 2026-12-11, #25); `docs/guides/adoption.md`; `examples/scoped_liveness.rs`, `examples/differential_check.rs`.
+ADR-001, ADR-004, ADR-014, ADR-016, ADR-017, ADR-018 (superseded for writes), ADR-020, ADR-021, ADR-034, ADR-035, ADR-046, ADR-052, ADR-053, ADR-056, ADR-057, [ADR-059](059-musical-time.md), #203. stainless-facts ADR-001, ADR-002, ADR-004, ADR-005, ADR-007 (decision 9, reaffirmed 2026-12-11, #25); `docs/guides/adoption.md`; `examples/scoped_liveness.rs`, `examples/differential_check.rs`.

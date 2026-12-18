@@ -237,7 +237,7 @@ export function toast(msg, act, label = "Undo", opts = {}) {
 
 /**
  * Run a request and toast what it says: `call("remove it", () => api(...), { done, own, reasons, ignore })`,
- * see calls.js callOr. Resolves `{ ok: true, value }`, or `{ ok: false }` after toasting why not.
+ * see calls.js callOr. Resolves `{ ok: true, value }`, or `{ ok: false, error }` after toasting why not.
  */
 export const call = (what, perform, opts) => callOr(toast, what, perform, opts);
 

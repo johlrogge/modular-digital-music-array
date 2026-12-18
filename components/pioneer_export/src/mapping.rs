@@ -130,13 +130,17 @@ pub(crate) fn export_date(day: Day) -> ExportDate {
 
 /// A constant grid for a 4/4 grid fact; none otherwise (a wrong grid is worse than none). The
 /// bool says a grid was dropped for not being 4/4.
+///
+/// The first beat is the first bar start at or after 0 ms (ADR-059 §8): the anchor itself unless
+/// beat 0 lies before the track. cdj-media counts the beats before it back to 0 ms, with their
+/// place in the bar, so the beats before the first bar survive.
 fn map_grid(grid: Option<&BeatGridInfo>) -> (Grid, bool) {
     match grid {
         None => (Grid::None, false),
         Some(grid) if grid.beats_per_bar != 4 => (Grid::None, true),
         Some(grid) => (
             Grid::Constant {
-                first_beat: Millis::new(grid.first_beat_ms),
+                first_beat: Millis::new(grid.first_bar_start_ms()),
                 tempo: Bpm::from_centi(grid.bpm.as_hundredths()),
             },
             false,
@@ -251,7 +255,7 @@ mod tests {
         }
     }
 
-    fn grid(first_beat_ms: u32, bpm: f32, beats_per_bar: u8) -> BeatGridInfo {
+    fn grid(first_beat_ms: i32, bpm: f32, beats_per_bar: u8) -> BeatGridInfo {
         BeatGridInfo {
             first_beat_ms,
             bpm: MdmaBpm::from_f32(bpm).unwrap(),
@@ -376,6 +380,21 @@ mod tests {
             Grid::Constant {
                 first_beat: Millis::new(241),
                 tempo: Bpm::from_centi(12_346),
+            }
+        );
+    }
+
+    #[test]
+    fn a_negative_anchor_is_constant_from_its_first_bar_start_after_zero() {
+        // 120 BPM: beats at -100, 400, ...; the bar starts are -100, 1 900. cdj-media counts
+        // the beats before 1 900 back to 0 ms (see the PQTZ round trip in pioneer_import).
+        let (got, dropped) = map_grid(Some(&grid(-100, 120.0, 4)));
+        assert!(!dropped);
+        assert_eq!(
+            got,
+            Grid::Constant {
+                first_beat: Millis::new(1_900),
+                tempo: Bpm::from_centi(12_000),
             }
         );
     }

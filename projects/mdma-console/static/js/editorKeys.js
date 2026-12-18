@@ -10,9 +10,9 @@ import { altGr, typedKey } from "./keys.js";
 
 /**
  * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
- * documented (its keys are handled by the reducer's own rules).
+ * documented (its keys are handled by the reducer's own rules). A row with `mode: "grid"` only acts in grid mode.
  * `label` names the keys in the help when they do not show (Space).
- * @type {{ keys: string[], label?: string, text: string, effect?: string | { move: string, dir: number } }[]}
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, effect?: string | { move: string, dir: number } | { grid: string, dir?: number } }[]}
  */
 export const KEYMAP = [
   { keys: ["j"], text: "Beat back", effect: { move: "beat", dir: -1 } },
@@ -31,11 +31,18 @@ export const KEYMAP = [
   { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
   { keys: ["-"], text: "Zoom out", effect: "zoom-out" },
   { keys: ["?"], text: "This help", effect: "help" },
-  { keys: ["Esc"], text: "Clear a count, close help, leave" },
+  { keys: ["T"], text: "Grid mode until Esc (status GRID); a count before it carries on: 10T then l is 10 ms" },
+  { keys: ["t"], text: "Grid mode for the next key only (10tl is 10 ms)" },
+  { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", effect: { grid: "nudge", dir: -1 } },
+  { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", effect: { grid: "nudge", dir: 1 } },
+  { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", effect: { grid: "revert" } },
+  { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave" },
 ];
 
-/** The effect of each single key of the table. */
-const EFFECTS = new Map(KEYMAP.filter((r) => r.effect).flatMap((r) => r.keys.map((k) => [k, r.effect])));
+/** The effect of each single key of the table, outside grid mode (`mode` unset) and in it (`mode: "grid"`, over the other). */
+const effectsOf = (mode) => new Map(KEYMAP.filter((r) => r.effect && r.mode === mode).flatMap((r) => r.keys.map((k) => [k, r.effect])));
+const EFFECTS = effectsOf(undefined);
+const GRID_EFFECTS = effectsOf("grid");
 
 /** A browser or OS shortcut: Ctrl or Meta held. Not when the layout types a symbol with them (AltGr). */
 const isChord = (e) => (e.ctrlKey || e.metaKey) && !altGr(e);
@@ -64,11 +71,11 @@ export function keyOf(e) {
   return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
 }
 
-/** @typedef {{ count: string, pending: "'" | null, help: boolean }} KeyState a count being typed, a ' waiting for its letter, the help showing */
-export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false });
+/** @typedef {{ count: string, pending: "'" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ' waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
+export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false, grid: null });
 
-/** What the status line shows of a half-typed command: the count or the '. @param {KeyState} s */
-export const pendingText = (s) => s.count || s.pending || "";
+/** What the status line shows: GRID in grid mode, then the half-typed command, the count or the '. @param {KeyState} s */
+export const pendingText = (s) => [s.grid && "GRID", s.count || s.pending].filter(Boolean).join(" ");
 
 /** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
 const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
@@ -94,18 +101,22 @@ function step(state, k) {
   const none = { state, effect: "none" };
   if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta || (k.control && CONTROL_KEYS.has(k.key))) return none;
   const cleared = { ...state, count: "", pending: null };
+  // After any key but a digit or Esc, acted on or ignored: a one-shot grid mode (t) is over, a sticky one (T) stays until Esc.
+  const after = { ...cleared, grid: state.grid === "sticky" ? state.grid : null };
   if (k.key === "Escape") {
     if (state.count || state.pending) return { state: cleared, effect: "consumed" };
+    if (state.grid) return { state: { ...cleared, grid: null }, effect: "consumed" };
     return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
   }
   if (state.pending) {
     const jump = k.key === "'" ? "back" : MARK.test(k.key) ? k.key.toUpperCase() : null;
-    return { state: cleared, effect: jump ? { jump } : "consumed" };
+    return { state: after, effect: jump ? { jump } : "consumed" };
   }
   if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
-  const effect = EFFECTS.get(k.key);
-  if (!effect) return { state: cleared, effect: "none" };
-  if (effect === "mark") return { state: { ...cleared, pending: "'" }, effect: "consumed" };
-  if (effect === "help") return { state: { ...cleared, help: !state.help }, effect };
-  return { state: cleared, effect: typeof effect === "string" ? effect : { ...effect, n: Number(state.count) || 1 } };
+  if (k.key === "T" || k.key === "t") return { state: { ...state, grid: k.key === "T" ? "sticky" : "once" }, effect: "consumed" }; // a count typed before it carries on
+  const effect = (state.grid && GRID_EFFECTS.get(k.key)) || EFFECTS.get(k.key);
+  if (!effect) return { state: after, effect: "none" };
+  if (effect === "mark") return { state: { ...after, pending: "'" }, effect: "consumed" };
+  if (effect === "help") return { state: { ...after, help: !state.help }, effect };
+  return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: Number(state.count) || 1 } };
 }

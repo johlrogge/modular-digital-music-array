@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub mod bin;
 pub mod duplicates;
 pub mod energy;
+pub mod grid;
 pub mod history;
 pub mod inbox;
 pub mod inbox_files;
@@ -50,6 +51,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/match", get(library::tracks_match))
         .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
+        .route("/api/tracks/:hash/grid", post(grid::grid))
         .route(
             "/api/tracks/:hash/waveform",
             post(track_waveform::prioritise),
@@ -554,10 +556,13 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::InvalidEdit { .. }
             | ProtocolError::ServiceFactsToOwnedLayer
             | ProtocolError::RecordingOutsideRecordings { .. }
-            | ProtocolError::InvalidFact { .. },
+            | ProtocolError::InvalidFact { .. }
+            | ProtocolError::NoGrid
+            | ProtocolError::NothingBeneath,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }
+            | ProtocolError::GridChanged { .. }
             | ProtocolError::FactKindTooNew { .. }
             | ProtocolError::UnknownFactKind { .. }
             | ProtocolError::TrackNotBinned { .. }

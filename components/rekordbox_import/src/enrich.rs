@@ -396,7 +396,7 @@ impl Enricher<'_> {
                 &mut grid_decided,
                 entity,
                 choice,
-                last_import_grid(entity).as_ref(),
+                last_import_grid(existing).as_ref(),
                 existing.and_then(|t| t.beat_grid.as_ref()),
                 self.input.precision,
             );

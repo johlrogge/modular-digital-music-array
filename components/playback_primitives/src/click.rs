@@ -28,7 +28,7 @@ pub struct Click(BeatGrid);
 
 #[derive(Serialize, Deserialize)]
 struct ClickWire {
-    first_beat_ms: u32,
+    first_beat_ms: i32,
     bpm_hundredths: u32,
     beats_per_bar: u8,
 }
@@ -37,7 +37,7 @@ impl Click {
     /// A click along the grid anchored at `first_beat_ms` with `bpm_hundredths` and
     /// `beats_per_bar`, refused when either is no grid.
     pub fn try_new(
-        first_beat_ms: u32,
+        first_beat_ms: i32,
         bpm_hundredths: u32,
         beats_per_bar: u8,
     ) -> Result<Self, ClickError> {
@@ -95,6 +95,17 @@ mod tests {
         assert_eq!(
             json,
             r#"{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":3}"#
+        );
+        assert_eq!(serde_json::from_str::<Click>(&json).unwrap(), click);
+    }
+
+    #[test]
+    fn a_negative_anchor_crosses_the_wire() {
+        let click = Click::try_new(-5, 12_000, 4).unwrap();
+        let json = serde_json::to_string(&click).unwrap();
+        assert_eq!(
+            json,
+            r#"{"first_beat_ms":-5,"bpm_hundredths":12000,"beats_per_bar":4}"#
         );
         assert_eq!(serde_json::from_str::<Click>(&json).unwrap(), click);
     }

@@ -8,7 +8,7 @@ Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm).
 - **Builds on:** ADR-054 (spectrum and display profiles), ADR-063 (per-source claims), ADR-057 (rekordbox stick import), ADR-031 (preview hold and seek), ADR-040 (JS views, Rust view models), ADR-045 (CDJ stick export), ADR-056 (tests in memory).
 - **Split:**
   - This ADR is the product model.
-  - ADR-059 (musical time, reserved, not written) holds the value formats and the position encoding. It is needed before slice 2.
+  - [ADR-059](059-musical-time.md) (musical time, written, accepted) holds the value formats and the position encoding. It is needed before slice 2.
   - ADR-061 (reserved) keeps set roles only; track structure moves here.
 
 ## Context
@@ -136,10 +136,10 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 | 1c | Spectrum on the node (W3 + W4). Backfill on every node, dudemusic included when reachable (about 1.5 GB for about 900 tracks). | 1b |
 | 1d | Overview waveform in the preview (W6 subset). | 1c |
 | 1e | The editor mode's scrolling view (W7), read-only, with the jump keys. | 1d |
-| 2 | Grid editing. | ADR-059, ADR-063 S0 + S1 |
+| 2 | Grid editing. | ADR-059 |
 | 3 | Structure. | 2, cdj-media phrase reading |
 | 4 | Cues, patterns and export flags. | 2, 3; CDJ memory-cue limit measured |
-| 5 | Metronome. | — |
+| 5 | Metronome. Moved into slice 1 by ADR-059. | — |
 
 ## Alternatives considered
 

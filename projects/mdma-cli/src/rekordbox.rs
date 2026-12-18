@@ -676,11 +676,7 @@ fn build_rekordbox_track(
         .beat_grid
         .as_ref()
         .map_or_else(TempoSet::default, |g| {
-            TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
-                g.first_beat_ms,
-                g.bpm,
-                g.beats_per_bar,
-            ))
+            TempoSet::single(rekordbox_roundtrip::tempo_from_grid(g))
         });
 
     rekordbox_xml::RefreshedTrack {

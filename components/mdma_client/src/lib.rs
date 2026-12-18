@@ -22,7 +22,7 @@ pub use error::{
     unreadable_answer_text, upgrade_node_text,
 };
 pub use gateway_client::{NodeIdentity, SourceRequestError};
-pub use library::LibraryBackend;
+pub use library::{LibraryBackend, UserGrid};
 pub use node::{Answer, NeededBy, Node, NodeError, NodeOptions};
 pub use node_discovery::{NodeSpec, RemoteTarget, Source, Target};
 pub use playback::PlaybackBackend;

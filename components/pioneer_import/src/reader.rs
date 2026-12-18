@@ -923,6 +923,20 @@ mod tests {
         }
     }
 
+    /// A grid whose beat 0 lies before the track is exported as a constant grid from its first
+    /// bar start after 0 ms (ADR-059 §8): the PQTZ has the beats back to 0 ms with their place
+    /// in the bar, and the XML anchor the reader derives is on that beat, in that place.
+    #[test]
+    fn a_constant_grid_from_a_later_bar_start_has_the_beats_before_it_from_zero() {
+        // 120 BPM from the bar start at 1 900 ms: the first beat from zero is 400 ms, the
+        // bar's second.
+        let t = read_one(constant(1_900, 12_000, 5));
+        let anchor = t.track.tempo.first().expect("an anchor");
+        assert_eq!((anchor.inizio_seconds, anchor.battito), (0.4, Some(2)));
+        let grid = grid_from_tempo(anchor, None).expect("a grid");
+        assert_eq!(grid.first_beat_ms, 1_900);
+    }
+
     proptest! {
         /// Through the whole reader, every beat of a constant grid is rebuilt within 1 ms.
         #[test]
@@ -967,7 +981,7 @@ mod tests {
             let fact = grid_from_tempo(t.track.tempo.first().unwrap(), None);
             prop_assert_eq!(
                 fact,
-                Some(music_facts::BeatGrid { first_beat_ms: first, bpm, beats_per_bar: 4, method: None })
+                Some(music_facts::BeatGrid { first_beat_ms: first as i32, bpm, beats_per_bar: 4, method: None })
             );
         }
     }

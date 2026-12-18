@@ -1,0 +1,143 @@
+# ADR-059: Musical time: grid values, positions on beats, grid edits
+
+## Status
+
+Accepted, 2026-12-18 (Joakim approved the model and answers).
+
+- **Builds on:** ADR-063 (per-source claims), ADR-057 (rekordbox stick import), ADR-045 (CDJ stick export), ADR-031 (preview hold and seek), ADR-053 (tolerant readers), ADR-056 (tests in memory).
+- **Amends:**
+  - ADR-067:
+    - Slice 2 depends on this ADR, not on ADR-063 S0 + S1.
+    - The metronome moves into slice 1.
+    - Without a structure, phrases are counted from beat 1, not beat 0.
+    - The keys are as in §9.
+  - ROADMAP M2: the view resolves cue positions; imports do not convert them.
+- **Shipping before ADR-063:** accepted (§5).
+
+## Context
+
+- ADR-067 needs positions that survive a grid fix, and grid edits that are whole values from one source.
+- **Today:**
+  - A grid is one constant-tempo anchor, with tempo in hundredths of a BPM.
+  - Cues are `position_ms`.
+  - The projection shows the latest grid from any source.
+- **What rekordbox gives:** whole milliseconds and constant tempo. Variable-tempo imports are already refused.
+
+## Decision
+
+### 1. The grid value
+
+`BeatGrid { first_beat_ms: i32, bpm: hundredths, beats_per_bar: u8, beat_one: i32, method? }`
+
+- **Lattice.** Beat k is at `first_beat_ms + k·period`. `first_beat_ms` is beat 0 and may be negative.
+- **`beat_one`** is the lattice index of a bar's beat 1. Absent means 0. Bars and phrases are counted from it.
+- **Display.** n = k − beat_one, bar = ⌊n / bpb⌋ + 1, beat = n mod bpb + 1. Before beat 1, bars are 0 or negative.
+- **Constant tempo only.** A tempo map is a different value type. Imports keep refusing variable tempo.
+
+### 2. Units
+
+- **Time:** whole milliseconds (rekordbox's precision). A grid shift is 1 ms.
+- **Tempo:** hundredths of a BPM.
+  - Micro-BPM (key `micro_bpm`) arrives with the ×2/÷2 buttons (halving 127.33 is not exact in hundredths) or with the ADR-063 compaction, whichever comes first.
+- No floats in the model or on the wire.
+
+### 3. Positions
+
+- **Positions MDMA writes are lattice indices:** user cues, phrase starts, the load cue.
+- **Imported positions stay in their claimant's terms.** A rekordbox cue stays in ms, so the claim remains what rekordbox said.
+- **The view resolves them,** in `library_projection` only. An ms cue resolves through its claimant's grid:
+  - k = the nearest beat, o = the offset from it.
+  - It is shown at `shown.beat_ms(k) + o`.
+  - This is exact when the shown grid equals the claimant's grid.
+  - A cue whose claimant has no grid stays at its ms.
+- JS never resolves positions.
+
+### 4. Edits
+
+Each edit is a pure function on `music_primitives::BeatGrid`.
+
+| Edit | Key | Effect |
+|---|---|---|
+| Bar start here | b | `beat_one` moves to the index ≡ cursor (mod bpb) nearest to it, at most bpb/2 away. No beat moves. |
+| Phrase start here | p | `beat_one = cursor`. |
+| Nudge Δ ms | h/l | `first_beat_ms += Δ`. Positions move with their beat. |
+| ×2 / ÷2 | buttons only | After slice 4. Positions are rewritten as User cue claims in the same batch. |
+
+### 5. Writing an edit
+
+- **An edit writes the whole new grid as the User claim.** No delta facts.
+  - Legacy logs: retract the previous user grid and assert `BeatGrid` with origin User, in one batch.
+  - Claim logs: `BeatGridByUser`.
+- **Compare-and-set.** The write names the grid it expects. A mismatch is `GridChanged`, 409 (never 200).
+- **Revert** (R) retracts the User claim, and the view falls back to the next grid.
+- **Until ADR-063 R1:**
+  - The shown grid is the latest surviving one.
+  - A rekordbox import does a 3-way merge and keeps an MDMA edit unless rekordbox changed too. If both changed (`EditedInBoth`), rekordbox wins and the import reports it.
+
+### 6. Undo and history
+
+- Every edit is a fact on the node at once.
+- **u/U undo and redo** by reading the user's previous grids from the node, so undo survives a reload and works across devices.
+- **An undo is a new forward write.** The history stays in the log.
+- Fact-log compaction will limit undo depth later (#178, "gone gone" purge).
+
+### 7. Comparing grids
+
+- **Grids compare by lattice, not by field:** the same beats at the incoming precision, the same tempo at that precision, the same bar phase.
+- **Uses:**
+  - Import "unchanged".
+  - The MDMA-stick roundtrip (0 facts).
+- Cues compare by resolved position.
+
+### 8. Wire and exports
+
+- **Wire:**
+  - `first_beat_ms` becomes signed, under the same key.
+  - `beat_one` is skipped when 0.
+  - Legacy lines read and write byte-identical.
+  - Old readers drop negative anchors.
+  - **Gate:** the Mac CLI is upgraded together with prod.
+  - **Click on the wire:** an older mdma-audio refuses a whole Load whose click has a negative anchor. This path only exists within one node/release.
+- **Exports** (PQTZ, XML) write the shown lattice:
+  - The first beat at or after 0 ms.
+  - Beat-in-bar from `beat_one`.
+  - Cues at their resolved ms.
+  - cdj-media owns the formats.
+
+### 9. Metronome and keys
+
+- **Metronome:**
+  - The click is mixed on the node into the editor preview only, sample-aligned at the track's rate.
+  - No latency offset.
+  - Bar starts (from `beat_one` on) are accented.
+  - Each grid shift restarts the playing preview from the cursor (accepted).
+- **Keys (editor):**
+  - c toggles the metronome (normal mode).
+  - T is grid mode until Esc; t is grid mode for one action.
+  - In grid mode: h/l shift 1 ms (counts work, e.g. `10l`), b bar start, p phrase start, R revert.
+  - u/U undo and redo.
+  - +/- stay zoom.
+
+## Slices (usable vehicles)
+
+| Slice | What |
+|---|---|
+| V1a | Readout: bar.beat, BPM, source; a beat-1 marker. |
+| V1b | Metronome. |
+| V2 | Shift the grid in ms and keep it; revert. |
+| V3 | b / p. |
+| V4 | Cues follow their beat; a ½-beat shift button. |
+| V5 | Undo and redo from the node. |
+| V6 | ×2 / ÷2 buttons, after ADR-067 slice 4. |
+
+## Alternatives considered
+
+- **Re-anchor beat 0 on a bar fix.** Rejected: it rewrites every position stored as an index.
+- **Convert imported cue ms to beats at import.** Rejected: the claim would stop being what rekordbox said.
+- **A level exponent for ×2/÷2.** Rejected.
+- **Delta edit facts.** Rejected: grids are whole, from one source.
+- **Page-local or localStorage undo.** Rejected: lost on reload, and stale across tabs and the CLI.
+
+## Open questions
+
+None.

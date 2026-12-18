@@ -421,6 +421,7 @@ mod spectrum_backfill_tests;
 mod track_bin;
 #[cfg(test)]
 mod track_bin_tests;
+mod user_grid;
 
 /// The payload of `retire_gate`. It can only be made by `new_gate`, so a
 /// `MutexGuard<RetireToken>` is proof of holding the real gate.
@@ -2465,6 +2466,13 @@ impl LibraryService {
                 Ok(outcome) => LibraryResponse::TrackUnmarked(outcome),
                 Err(e) => LibraryResponse::Error(e),
             },
+
+            LibraryRequest::SetUserGrid { hash, grid, expect } => {
+                match self.set_user_grid(&hash, grid, expect) {
+                    Ok((shown, by)) => LibraryResponse::UserGridSet { shown, by },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
 
             LibraryRequest::WriteFact {
                 hash,
@@ -8198,6 +8206,176 @@ mod tests {
         write_to_layer(&service, LayerName::Library, &hash, grid(None));
         assert!(nothing(retract(Some(GridMethod::RekordboxStick))));
         assert!(retracted(retract(None)));
+    }
+
+    // ---- the user's grid edit (ADR-059 §5) --------------------------------------
+
+    fn bar_grid(first_beat_ms: i32) -> music_facts::BeatGrid {
+        music_facts::BeatGrid {
+            first_beat_ms,
+            bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    /// A track with rekordbox's grid at `first_beat_ms`.
+    fn track_with_rekordbox_grid(
+        service: &LibraryService,
+        name: &str,
+        first_beat_ms: i32,
+    ) -> ContentHash {
+        let hash = ContentHash::new(format!("sha256:{name}"));
+        seed_track(service, &hash, "Grid");
+        let response = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::BeatGrid(bar_grid(first_beat_ms)).into(),
+            source: Some(crate::ipc::rekordbox_source("1")),
+            layer: LayerName::Library,
+        });
+        assert!(matches!(response, LibraryResponse::FactWritten));
+        hash
+    }
+
+    fn set_user_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::SetUserGrid {
+            hash: hash.clone(),
+            grid,
+            expect,
+        })
+    }
+
+    /// The grid `GetTrack` shows and who it is by.
+    fn shown_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+    ) -> (Option<i32>, Option<crate::ipc::GridBy>) {
+        match service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() }) {
+            LibraryResponse::Track(t) => (t.beat_grid.map(|g| g.first_beat_ms), t.beat_grid_by),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_grid_shows_over_rekordboxs_and_a_revert_falls_back_to_it() {
+        use crate::ipc::GridBy;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_a", 100);
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox))
+        );
+
+        let set = set_user_grid(&service, &hash, Some(bar_grid(-20)), Some(bar_grid(100)));
+        assert!(matches!(
+            set,
+            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::User) }
+                if g.first_beat_ms == -20
+        ));
+        assert_eq!(shown_grid(&service, &hash), (Some(-20), Some(GridBy::User)));
+
+        let revert = set_user_grid(&service, &hash, None, Some(bar_grid(-20)));
+        assert!(matches!(
+            revert,
+            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::Rekordbox) }
+                if g.first_beat_ms == 100
+        ));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox))
+        );
+    }
+
+    #[test]
+    fn a_second_edit_replaces_the_first_so_one_revert_undoes_both() {
+        use crate::ipc::GridBy;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_b", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+        assert_eq!(shown_grid(&service, &hash), (Some(102), Some(GridBy::User)));
+        // The same grid again leaves one live user grid too.
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(102)));
+        assert_eq!(shown_grid(&service, &hash), (Some(102), Some(GridBy::User)));
+
+        set_user_grid(&service, &hash, None, Some(bar_grid(102)));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox))
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_grid_that_changed_is_refused_and_writes_nothing() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_c", 100);
+        let stale = set_user_grid(&service, &hash, Some(bar_grid(5)), Some(bar_grid(99)));
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), by: Some(crate::ipc::GridBy::Rekordbox) })
+                if g.first_beat_ms == 100
+        ));
+        // Expecting no grid when there is one is as stale.
+        let none = set_user_grid(&service, &hash, Some(bar_grid(5)), None);
+        assert!(matches!(
+            none,
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+        assert_eq!(shown_grid(&service, &hash).0, Some(100));
+    }
+
+    #[test]
+    fn a_grid_is_expected_by_lattice_not_by_method() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_d", 100);
+        let with_method = music_facts::BeatGrid {
+            method: Some(music_facts::GridMethod::RekordboxXml),
+            ..bar_grid(100)
+        };
+        let set = set_user_grid(&service, &hash, Some(bar_grid(110)), Some(with_method));
+        assert!(
+            matches!(set, LibraryResponse::UserGridSet { .. }),
+            "{set:?}"
+        );
+    }
+
+    #[test]
+    fn a_revert_with_no_grid_is_refused_and_an_unknown_track_is_not_found() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:user_grid_e");
+        seed_track(&service, &hash, "No grid");
+        assert!(matches!(
+            set_user_grid(&service, &hash, None, None),
+            LibraryResponse::Error(ProtocolError::NoGrid)
+        ));
+        // A grid can be set where there is none, expecting none.
+        assert!(matches!(
+            set_user_grid(&service, &hash, Some(bar_grid(7)), None),
+            LibraryResponse::UserGridSet { .. }
+        ));
+        assert!(matches!(
+            set_user_grid(&service, &ContentHash::new("sha256:nope"), None, None),
+            LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_revert_of_an_unedited_grid_changes_nothing() {
+        use crate::ipc::GridBy;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_f", 100);
+        assert!(matches!(
+            set_user_grid(&service, &hash, None, Some(bar_grid(100))),
+            LibraryResponse::UserGridSet {
+                by: Some(GridBy::Rekordbox),
+                ..
+            }
+        ));
     }
 
     // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------

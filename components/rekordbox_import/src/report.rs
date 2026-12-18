@@ -1418,7 +1418,7 @@ mod tests {
 
     // ── grids ───────────────────────────────────────────────────────────────────
 
-    fn grid_at(ms: u32) -> BeatGrid {
+    fn grid_at(ms: i32) -> BeatGrid {
         BeatGrid {
             first_beat_ms: ms,
             bpm: Bpm::from_f32(128.0).unwrap(),

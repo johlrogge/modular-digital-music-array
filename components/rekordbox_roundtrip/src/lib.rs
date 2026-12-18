@@ -133,7 +133,7 @@ pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option
     let downbeat_seconds = anchor.inizio_seconds + f64::from(beats_to_downbeat) * beat_len_seconds;
     // Round to ms once, at the end. `BeatGrid` handles beats before the anchor
     // (negative beat numbers), so moving the anchor later loses nothing.
-    let first_beat_ms = (downbeat_seconds * 1000.0).round().max(0.0) as u32;
+    let first_beat_ms = (downbeat_seconds * 1000.0).round().max(0.0) as i32;
     Some(BeatGrid {
         first_beat_ms,
         bpm,
@@ -146,15 +146,17 @@ pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option
 /// The `<TEMPO>` anchor an MDMA `BeatGrid` is written as on export: the exact
 /// inverse of [`grid_from_tempo`] for a single-anchor grid.
 ///
-/// `first_beat_ms` is a downbeat, so `Battito` is 1; `Inizio` is its position in
-/// seconds; `Bpm` is the grid's; `Metro` is `beats_per_bar/4` (0 beats per bar
+/// `Inizio` is the grid's first beat at or after 0 ms, in seconds, and `Battito` its place
+/// in its bar (ADR-059 §8: `BeatGrid::export_anchor`; a downbeat, so 1, unless beat 0 lies
+/// before the track); `Bpm` is the grid's; `Metro` is `beats_per_bar/4` (0 beats per bar
 /// leaves `Metro` unset, which is written as 4/4).
-pub fn tempo_from_grid(first_beat_ms: u32, bpm: Bpm, beats_per_bar: u8) -> TempoAnchor {
+pub fn tempo_from_grid(grid: &BeatGrid) -> TempoAnchor {
+    let start = grid.export_anchor();
     TempoAnchor {
-        inizio_seconds: f64::from(first_beat_ms) / 1000.0,
-        bpm: Some(bpm.as_f32()),
-        metro_numerator: NonZeroU8::new(beats_per_bar),
-        battito: Some(1),
+        inizio_seconds: f64::from(start.ms) / 1000.0,
+        bpm: Some(grid.bpm.as_f32()),
+        metro_numerator: NonZeroU8::new(grid.beats_per_bar),
+        battito: Some(start.beat_in_bar),
     }
 }
 
@@ -570,7 +572,7 @@ mod tests {
 
     // ── grid_from_tempo ───────────────────────────────────────────────────────
 
-    fn first_beat_ms_of(grid: Option<BeatGrid>) -> u32 {
+    fn first_beat_ms_of(grid: Option<BeatGrid>) -> i32 {
         match grid {
             Some(grid) => grid.first_beat_ms,
             None => panic!("expected a BeatGrid"),
@@ -597,35 +599,39 @@ mod tests {
             (12.5, 99.99, 6),
         ] {
             let anchor = tempo(inizio, Some(bpm), Some(metro), Some(1));
-            let Some(BeatGrid {
-                first_beat_ms,
-                bpm: grid_bpm,
-                beats_per_bar,
-                ..
-            }) = grid_from_tempo(&anchor, None)
-            else {
+            let Some(grid) = grid_from_tempo(&anchor, None) else {
                 panic!("no grid for {anchor:?}");
             };
-            assert_eq!(
-                tempo_from_grid(first_beat_ms, grid_bpm, beats_per_bar),
-                anchor
-            );
+            assert_eq!(tempo_from_grid(&grid), anchor);
+        }
+    }
+
+    fn plain(first_beat_ms: i32, bpm: Bpm) -> BeatGrid {
+        BeatGrid {
+            first_beat_ms,
+            bpm,
+            beats_per_bar: 4,
+            method: None,
         }
     }
 
     #[test]
     fn grid_to_tempo_to_grid_is_the_identity() {
         let bpm = Bpm::from_f32(128.57).unwrap();
-        let anchor = tempo_from_grid(18, bpm, 4);
-        assert_eq!(
-            grid_from_tempo(&anchor, None),
-            Some(BeatGrid {
-                first_beat_ms: 18,
-                bpm,
-                beats_per_bar: 4,
-                method: None,
-            })
-        );
+        let anchor = tempo_from_grid(&plain(18, bpm));
+        assert_eq!(grid_from_tempo(&anchor, None), Some(plain(18, bpm)));
+    }
+
+    #[test]
+    fn a_negative_anchor_is_exported_at_its_first_beat_from_zero_and_reads_back_as_the_lattice() {
+        // 120 BPM in 4/4: beats at -100, 400, ...; bar starts at -100, 1 900.
+        let grid = plain(-100, Bpm::from_u32(120).unwrap());
+        let anchor = tempo_from_grid(&grid);
+        // Beats before the first bar survive: the anchor is the bar's second beat.
+        assert_eq!((anchor.inizio_seconds, anchor.battito), (0.4, Some(2)));
+        let back = grid_from_tempo(&anchor, None).expect("a grid");
+        assert_eq!(back.first_beat_ms, 1_900);
+        assert!(back.same_grid_as(&grid), "the same lattice");
     }
 
     #[test]
@@ -633,7 +639,7 @@ mod tests {
         // Rekordbox is the source of truth for grids: 0.000, beat 1, 4/4 is imported
         // like any other grid (it used to be skipped as an old-export placeholder).
         let bpm = Bpm::from_f32(128.0).unwrap();
-        let anchor = tempo_from_grid(0, bpm, 4);
+        let anchor = tempo_from_grid(&plain(0, bpm));
         assert_eq!(
             grid_from_tempo(&anchor, None),
             Some(BeatGrid {

@@ -1,0 +1,416 @@
+//! The user's edit of a track's beat grid (ADR-059 §4, §5): shift it in milliseconds and keep
+//! it, or revert to the grid beneath. The node does the maths (`music_primitives::BeatGrid::
+//! nudged`) and the library writes the whole new grid as the user's claim; the browser only
+//! says what it saw (`expect`) and what it wants.
+
+use super::timeline::ApiGrid;
+use super::{lib, library_failed, reply_response, track_path_failed, Reply};
+use crate::AppState;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::Response,
+    Json,
+};
+use library_ipc_client::{
+    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, ProtocolError, TrackInfo,
+};
+use mdma_client::{LibraryBackend, UserGrid};
+use serde::Deserialize;
+use std::sync::Arc;
+
+/// The grid the browser saw: what identifies its lattice, in the timeline's shape (`bpm_hundredths`
+/// as `GET /api/tracks/{hash}/timeline` gives it; the other fields it carries are ignored). Absent
+/// or null: the browser saw no grid.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct ExpectedGrid {
+    first_beat_ms: i32,
+    bpm_hundredths: u32,
+    beats_per_bar: u8,
+}
+
+impl ExpectedGrid {
+    fn info(self) -> Result<BeatGridInfo, String> {
+        let bpm = Bpm::try_from(self.bpm_hundredths).map_err(|e| {
+            format!(
+                "expect.bpm_hundredths {} is not a usable tempo: {e}",
+                self.bpm_hundredths
+            )
+        })?;
+        Ok(BeatGridInfo {
+            first_beat_ms: self.first_beat_ms,
+            bpm,
+            beats_per_bar: self.beats_per_bar,
+            method: None,
+        })
+    }
+}
+
+/// The body of `POST /api/tracks/{hash}/grid`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum GridEdit {
+    /// Shift the grid `ms` milliseconds later (earlier when negative) and keep it as the user's.
+    Nudge {
+        ms: i32,
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
+    /// Drop the user's grid: the grid beneath shows again.
+    Revert {
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
+}
+
+/// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}` or
+/// `{"op": "revert", "expect": <grid|null>}`, `expect` being the grid as the timeline gave it.
+///
+/// Replies:
+/// - 200 `{grid}`: the grid the track shows now, as the timeline gives it (with `by`); null when
+///   the track has none;
+/// - 409 `{error, reason: "grid_changed", grid}`: the grid is not the one `expect` names (it
+///   changed meanwhile); `grid` is what shows now and nothing was written;
+/// - 422 `{error, reason: "no_grid"}`: there is no grid to nudge or revert;
+/// - 422 `{error, reason: "nothing_beneath"}`: a revert that would leave the track with no grid
+///   (every grid it has is the user's);
+/// - 422 for a body that is not one of the two edits (or an `expect` with no usable tempo);
+/// - 404 for a track the library does not know; otherwise the library failure's status.
+pub async fn grid(
+    State(state): State<Arc<AppState>>,
+    Path(hash): Path<String>,
+    Json(edit): Json<GridEdit>,
+) -> Response {
+    let hash = ContentHash::new(hash);
+    match lib(&state, move |backend| edit_grid(backend, &hash, &edit)).await {
+        Ok(reply) => reply_response(reply),
+        Err(response) => response,
+    }
+}
+
+fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
+    let (expect, nudge) = match edit {
+        GridEdit::Nudge { ms, expect } => (expect, Some(*ms)),
+        GridEdit::Revert { expect } => (expect, None),
+    };
+    let expect = match expect.map(ExpectedGrid::info).transpose() {
+        Ok(expect) => expect,
+        Err(message) => return super::error_reply(StatusCode::UNPROCESSABLE_ENTITY, message),
+    };
+    let track = match backend.get_track(hash) {
+        Ok(track) => track,
+        Err(e) => return track_path_failed(&e),
+    };
+    let shown = track.beat_grid;
+    let new = match nudge {
+        None => None,
+        Some(ms) => {
+            // A grid with no beats per bar is not a grid to shift.
+            let Some((shown, grid)) = shown.and_then(|s| Some((s, s.grid()?))) else {
+                return refused(&track, &ClientError::Protocol(ProtocolError::NoGrid));
+            };
+            // The base is the grid the browser saw, which must still be the one shown.
+            if !same_lattice(expect.as_ref(), Some(&shown)) {
+                let changed = ProtocolError::GridChanged {
+                    shown: Some(shown),
+                    by: track.beat_grid_by,
+                };
+                return refused(&track, &ClientError::Protocol(changed));
+            }
+            Some(BeatGridInfo {
+                first_beat_ms: grid.nudged(ms).first_beat_ms(),
+                ..shown
+            })
+        }
+    };
+    // A nudge names the grid it was computed from, so a write between the read and this one
+    // is refused by the library; a revert names the browser's.
+    let expect = if nudge.is_some() { shown } else { expect };
+    match backend.set_user_grid(hash, new.as_ref(), expect.as_ref()) {
+        // What the library says now shows, with the lines of the track as it was read: no
+        // second read that could fail after the write is made.
+        Ok(UserGrid { shown, by }) => (
+            StatusCode::OK,
+            serde_json::json!({ "grid": shown.as_ref().and_then(|g| ApiGrid::of_grid(g, by, track.length_ms())) }),
+        ),
+        Err(e) => refused(&track, &e),
+    }
+}
+
+/// The reply for a failed edit: the typed grid refusals say why and, for a changed grid, what
+/// shows now and by whom; any other failure is the library failure's.
+fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
+    let with_reason = |reason: &str, grid: Option<serde_json::Value>| {
+        let (status, mut body) = library_failed(error);
+        body["reason"] = reason.into();
+        if let Some(grid) = grid {
+            body["grid"] = grid;
+        }
+        (status, body)
+    };
+    match error {
+        ClientError::Protocol(ProtocolError::GridChanged { shown, by }) => {
+            let grid = shown
+                .as_ref()
+                .and_then(|g| ApiGrid::of_grid(g, *by, track.length_ms()));
+            with_reason("grid_changed", Some(serde_json::json!(grid)))
+        }
+        ClientError::Protocol(ProtocolError::NoGrid) => with_reason("no_grid", None),
+        ClientError::Protocol(ProtocolError::NothingBeneath) => {
+            with_reason("nothing_beneath", None)
+        }
+        _ => track_path_failed(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{
+        bare_track, body_json, library_ok, send_post_json, test_app_with, FakeGateway,
+    };
+    use gateway_client::{GatewayRequest, GatewayResponse, LibraryRequest, LibraryResponse};
+    use library_ipc_client::{DurationSeconds, GridBy, TrackInfo};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    fn grid_at(first_beat_ms: i32) -> BeatGridInfo {
+        BeatGridInfo {
+            first_beat_ms,
+            bpm: Bpm::from_u32(120).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    fn track_with(grid: Option<BeatGridInfo>, by: Option<GridBy>) -> TrackInfo {
+        let mut t = bare_track("sha256:aa");
+        t.duration = Some(DurationSeconds::new(5));
+        t.beat_grid = grid;
+        t.beat_grid_by = by;
+        t
+    }
+
+    /// The expected-grid JSON the browser sends back: the timeline's shape.
+    fn seen(first_beat_ms: i32) -> serde_json::Value {
+        json!({"first_beat_ms": first_beat_ms, "bpm_hundredths": 12000, "beats_per_bar": 4})
+    }
+
+    /// A library holding one track, `sha256:aa`, with `shown` as its grid; `set` answers every
+    /// `SetUserGrid` (and is told what was sent).
+    fn library(
+        shown: Option<BeatGridInfo>,
+        set: LibraryResponse,
+    ) -> (FakeGateway, Arc<Mutex<Vec<LibraryRequest>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&sent);
+        let gw = FakeGateway::start(move |req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { hash },
+            } if hash.as_str() == "sha256:aa" => library_ok(LibraryResponse::Track(Box::new(
+                track_with(shown, Some(GridBy::User)),
+            ))),
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { hash },
+            } => library_ok(LibraryResponse::Error(ProtocolError::TrackNotFound {
+                hash: hash.as_str().to_owned(),
+            })),
+            GatewayRequest::Library {
+                request: request @ LibraryRequest::SetUserGrid { .. },
+            } => {
+                record.lock().unwrap().push(request.clone());
+                library_ok(set.clone())
+            }
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        (gw, sent)
+    }
+
+    fn set_ok() -> LibraryResponse {
+        LibraryResponse::UserGridSet {
+            shown: None,
+            by: None,
+        }
+    }
+
+    /// The library's answer to a write: this grid shows now, by this author.
+    fn set_shown(first_beat_ms: i32, by: GridBy) -> LibraryResponse {
+        LibraryResponse::UserGridSet {
+            shown: Some(grid_at(first_beat_ms)),
+            by: Some(by),
+        }
+    }
+
+    async fn post(gw: &FakeGateway, hash: &str, body: serde_json::Value) -> Response {
+        let path = format!("/api/tracks/{hash}/grid");
+        send_post_json(test_app_with(gw.addr()), &path, &body).await
+    }
+
+    #[tokio::test]
+    async fn a_nudge_sends_the_shifted_grid_expecting_the_one_shown() {
+        let (gw, sent) = library(Some(grid_at(100)), set_shown(-150, GridBy::User));
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": -250, "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        // The grid the library says shows now, as the timeline gives it: its lines inside the
+        // 5 s track, `by` included, built without reading the track again.
+        assert_eq!(body["grid"]["first_beat_ms"], -150);
+        assert_eq!(body["grid"]["by"], "user");
+        assert_eq!(body["grid"]["bpm_hundredths"], 12000);
+        assert_eq!(body["grid"]["beats_ms"][0], 350);
+        assert_eq!(
+            gw.requests()
+                .iter()
+                .filter(|r| matches!(
+                    r,
+                    GatewayRequest::Library {
+                        request: LibraryRequest::GetTrack { .. }
+                    }
+                ))
+                .count(),
+            1
+        );
+        let sent = sent.lock().unwrap();
+        let [LibraryRequest::SetUserGrid { grid, expect, .. }] = sent.as_slice() else {
+            panic!("one SetUserGrid, got {sent:?}");
+        };
+        // Beat 0 now lies before the track: a negative anchor is a grid.
+        assert_eq!(grid.map(|g| g.first_beat_ms), Some(-150));
+        assert_eq!(expect.map(|g| g.first_beat_ms), Some(100));
+    }
+
+    #[tokio::test]
+    async fn a_revert_sends_no_grid_and_names_what_the_browser_saw() {
+        let (gw, sent) = library(Some(grid_at(100)), set_shown(40, GridBy::Rekordbox));
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "revert", "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["grid"]["first_beat_ms"], 40);
+        assert_eq!(body["grid"]["by"], "rekordbox");
+        let sent = sent.lock().unwrap();
+        let [LibraryRequest::SetUserGrid {
+            grid: None,
+            expect: Some(e),
+            ..
+        }] = sent.as_slice()
+        else {
+            panic!("a revert, got {sent:?}");
+        };
+        assert_eq!(e.first_beat_ms, 100);
+    }
+
+    #[tokio::test]
+    async fn a_nudge_of_a_grid_that_changed_is_409_with_the_grid_shown_and_writes_nothing() {
+        let (gw, sent) = library(Some(grid_at(100)), set_ok());
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": 1, "expect": seen(99)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body = body_json(res).await;
+        assert_eq!(body["reason"], "grid_changed");
+        assert_eq!(body["grid"]["first_beat_ms"], 100);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_librarys_refusal_of_a_stale_revert_is_409_with_the_grid_shown() {
+        let changed = LibraryResponse::Error(ProtocolError::GridChanged {
+            shown: Some(grid_at(100)),
+            by: Some(GridBy::Rekordbox),
+        });
+        let (gw, _) = library(Some(grid_at(100)), changed);
+        let res = post(&gw, "sha256:aa", json!({"op": "revert", "expect": seen(7)})).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body = body_json(res).await;
+        assert_eq!(body["reason"], "grid_changed");
+        assert_eq!(body["grid"]["by"], "rekordbox", "by comes from the refusal");
+        assert_eq!(body["grid"]["first_beat_ms"], 100);
+    }
+
+    #[tokio::test]
+    async fn a_nudge_with_no_grid_is_422_no_grid() {
+        let (gw, sent) = library(None, set_ok());
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": 1, "expect": null}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_json(res).await["reason"], "no_grid");
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revert_the_library_refuses_as_no_grid_is_422() {
+        let refused = LibraryResponse::Error(ProtocolError::NoGrid);
+        let (gw, _) = library(None, refused);
+        let res = post(&gw, "sha256:aa", json!({"op": "revert", "expect": null})).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_json(res).await["reason"], "no_grid");
+    }
+
+    #[tokio::test]
+    async fn a_revert_that_would_leave_no_grid_is_422_nothing_beneath() {
+        let refused = LibraryResponse::Error(ProtocolError::NothingBeneath);
+        let (gw, _) = library(Some(grid_at(100)), refused);
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "revert", "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_json(res).await["reason"], "nothing_beneath");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_track_is_404() {
+        let (gw, _) = library(Some(grid_at(100)), set_ok());
+        let res = post(
+            &gw,
+            "sha256:nope",
+            json!({"op": "revert", "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_an_edit_is_422_and_writes_nothing() {
+        let (gw, sent) = library(Some(grid_at(100)), set_ok());
+        for body in [
+            json!({"op": "shrug"}),
+            json!({"op": "nudge"}),
+            json!({"op": "nudge", "ms": "a lot"}),
+            json!({"op": "nudge", "ms": 1, "expect": {"first_beat_ms": 1}}),
+        ] {
+            let res = post(&gw, "sha256:aa", body.clone()).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        // A tempo that is no tempo is as bad a body.
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "revert", "expect": {"first_beat_ms": 1, "bpm_hundredths": 0, "beats_per_bar": 4}}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+}

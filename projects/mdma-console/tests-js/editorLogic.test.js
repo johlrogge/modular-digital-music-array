@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridReadout, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -325,7 +325,7 @@ Deno.test("scene: the preview playhead is placed like a line when it is in the w
 function nodeGrid({ first, bpm, perBar = 4, before = 3, count = 40, source = "rekordbox_stick" }) {
   const period = 60000 / bpm;
   const beats_ms = Array.from({ length: before + count }, (_, i) => first + Math.round((i - before) * period));
-  return { bpm, beats_per_bar: perBar, beat_one_ms: first, beat_one_index: before, source, beats_ms };
+  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths: Math.round(bpm * 100), beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
 }
 
 Deno.test("barBeat: beat 1 is 1.1, beats wrap every beats_per_bar, a beat before 1.1 is 0.4, earlier bars go negative", () => {
@@ -359,9 +359,17 @@ Deno.test("barBeat: the readout steps exactly at each drawn beat line of a whole
   });
 });
 
-Deno.test("barBeat: none when the node did not say where beat 1 is among the beats", () => {
-  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beat_one_index: null }), null);
-  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beats_ms: [], beat_one_index: null }), null);
+Deno.test("barBeat: none when the node gave no lines", () => {
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), first_beat_number: null }), null);
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beats_ms: [], first_beat_number: null }), null);
+});
+
+Deno.test("barBeat: a grid anchored before the track counts from the node's first_beat_number", () => {
+  // A 0 ms grid nudged 5 ms earlier: beat 1 at -5 is outside the track; the first line (495) is one beat after it, so 1.2.
+  const nudged = { bpm: 120, beats_per_bar: 4, beats_ms: [495, 995, 1495, 1995, 2495], first_beat_number: 1 };
+  eq(barBeat(495, nudged), "1.2");
+  eq(barBeat(1995, nudged), "2.1");
+  eq(barBeat(0, nudged), "1.1"); // before the first line: the beat it is in, one more back
 });
 
 Deno.test("gridReadout: position, bpm and source; without a grid why there is none", () => {
@@ -369,8 +377,45 @@ Deno.test("gridReadout: position, bpm and source; without a grid why there is no
   eq(gridReadout({ grid }, 156), "1.1 · 128.00 BPM · rekordbox stick");
   eq(gridReadout({ grid: { ...grid, source: "rekordbox_xml" } }, 156), "1.1 · 128.00 BPM · rekordbox xml");
   eq(gridReadout({ grid: { ...grid, source: "unknown" } }, 156), "1.1 · 128.00 BPM · imported");
-  eq(gridReadout({ grid: { ...grid, beat_one_index: null } }, 156), "128.00 BPM · rekordbox stick"); // no position to give
+  eq(gridReadout({ grid: { ...grid, first_beat_number: null } }, 156), "128.00 BPM · rekordbox stick"); // no position to give
   eq(gridReadout({ grid: null }, 156), NO_GRID);
+});
+
+Deno.test("gridReadout: the user's own grid says it was edited in MDMA, whatever its source", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0 });
+  eq(gridReadout({ grid: { ...grid, by: "user" } }, 156), "1.1 · 128.00 BPM · edited in MDMA");
+  eq(gridReadout({ grid: { ...grid, by: "user", source: "unknown" } }, 156), "1.1 · 128.00 BPM · edited in MDMA");
+  eq(gridReadout({ grid: { ...grid, by: null } }, 156), "1.1 · 128.00 BPM · rekordbox stick");
+});
+
+Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none; both carry the grid on screen as expect", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4 };
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 1 }, grid), { op: "nudge", ms: -1, expect });
+  eq(gridEdit({ grid: "nudge", dir: 1, n: 10 }, grid), { op: "nudge", ms: 10, expect });
+  eq(gridEdit({ grid: "revert" }, grid), { op: "revert", expect });
+  eq(gridEdit({ grid: "revert" }, null), { op: "revert", expect: null });
+  eq(gridEdit({ move: "beat", dir: 1, n: 1 }, grid), null);
+  eq(gridEdit("click", grid), null);
+});
+
+Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
+  const nudge = { grid: "nudge", dir: 1, n: 1 };
+  const revert = { grid: "revert" };
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, nudge), "The grid changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, nudge), "No beat grid to shift");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, revert), "No beat grid to revert");
+  eq(gridRefusal({ body: { reason: "nothing_beneath" } }, revert), "Nothing to revert to: this is the only grid");
+  eq(gridRefusal({ body: { error: "boom" } }, nudge), null);
+  eq(gridRefusal(null, nudge), null);
+  eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
+});
+
+Deno.test("restartAfterEdit: a playing preview starts again after a grid edit only when the click is on", () => {
+  eq(restartAfterEdit({ click: true, mine: true, previewing: false }), true);
+  eq(restartAfterEdit({ click: true, mine: false, previewing: true }), true);
+  eq(restartAfterEdit({ click: true, mine: false, previewing: false }), false); // nothing plays
+  eq(restartAfterEdit({ click: false, mine: true, previewing: true }), false); // nothing audible changed
 });
 
 Deno.test("scene: beat 1 is placed when it is in the window, else not at all", () => {

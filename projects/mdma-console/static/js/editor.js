@@ -4,7 +4,7 @@
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it). A click in either moves the cursor; + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
-// It edits nothing. Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
+// It edits only the beat grid (grid mode, T or t: h and l shift it 1 ms, R reverts it; editGrid). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
 // restarts a preview that plays, with or without a click along the grid): it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
 // stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
@@ -14,8 +14,8 @@
 // While it is open no key reaches the page: a capture listener on window, there only while the editor is
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
-import { $$, actions, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, gridReadout, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
+import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -67,6 +67,10 @@ export function openEditor(track, returnFocus) {
   let cursorMs = 0; // kept here: a redraw of the views (a failed tile) must not move it
   let back = null; // where the cursor was before the last jump: what '' returns to
   let loaded = null; // the timeline, once it has loaded
+  let loadedSpec = null; // and the spectrum it was shown with
+  let editing = Promise.resolve(); // the grid edits in flight, one after the other
+  let queued = 0; // how many of them are not done
+  let heard = false; // an edit went through since the preview last started again
   let keys = initialKeys();
   let zoomSec = Number(zoomPref.read());
   let repaint = () => {}; // draws both views and the clock, once there are views
@@ -137,6 +141,35 @@ export function openEditor(track, returnFocus) {
     clickNote.textContent = click ? "click on" : "click off";
     return next.restart ? startPreview() : undefined;
   };
+  /**
+   * A grid-mode edit (h, l, R): ask the node, then draw the grid it answers (also the one that shows after a 409) without
+   * fetching the timeline again; a preview that plays with the click on starts again from the cursor once a burst is done. Edits run one
+   * after the other, so each names the grid the one before it left.
+   */
+  const editGrid = (effect) => {
+    queued += 1;
+    const task = async () => {
+      const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid) }), {
+        reasons: (e) => gridRefusal(e, effect),
+      });
+      const shown = sent.ok ? sent.value.grid : sent.error?.body?.grid;
+      if (!open() || shown === undefined) return;
+      loaded.grid = shown; // the cached timeline is this object: it shows the edit when the editor opens again
+      show(loaded, loadedSpec);
+      heard ||= sent.ok;
+    };
+    // A failure inside one edit must not stop the chain; only the last of a burst restarts the preview.
+    editing = editing
+      .then(task)
+      .catch(() => {})
+      .then(() => {
+        queued -= 1;
+        if (queued || !heard) return;
+        heard = false;
+        if (restartAfterEdit({ click, mine, previewing: previewing() })) return startPreview();
+      })
+      .catch(() => {});
+  };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
   const run = (effect, repeat) => {
     if (effect === "leave") {
@@ -150,6 +183,7 @@ export function openEditor(track, returnFocus) {
     } else if (!loaded) return;
     else if (effect === "preview") togglePreview();
     else if (effect === "click") toggleMetronome();
+    else if (effect.grid) editGrid(effect);
     else if (effect.move) {
       const lines = motionLines(loaded, effect.move);
       const to = motionTarget(lines, cursorMs, effect.dir, effect.n);
@@ -201,6 +235,7 @@ export function openEditor(track, returnFocus) {
   const show = (data, spec) => {
     for (const view of [ov, sv]) if (view) view.stop();
     loaded = data;
+    loadedSpec = spec;
     const span = () => spanMs(spec.meta || null, data.duration_ms);
     const onFail = (e) => show(data, { error: e });
     paintScroll = () => {

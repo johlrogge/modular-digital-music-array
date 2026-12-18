@@ -55,6 +55,14 @@ impl Precision {
         incoming == Self::round(current, self.time_step_ms)
     }
 
+    /// Is the `current` grid anchor (which may be negative, ADR-059) the `incoming` one, at
+    /// this precision?
+    pub(crate) fn same_anchor_ms(self, incoming: i32, current: i32) -> bool {
+        let step = i64::from(self.time_step_ms);
+        let rounded = (i64::from(current) + step / 2).div_euclid(step) * step;
+        i64::from(incoming) == rounded
+    }
+
     /// Is the `current` tempo the `incoming` one, at this precision?
     pub(crate) fn same_bpm(self, incoming: Bpm, current: Bpm) -> bool {
         incoming.as_hundredths() == Self::round(current.as_hundredths(), self.bpm_step_hundredths)

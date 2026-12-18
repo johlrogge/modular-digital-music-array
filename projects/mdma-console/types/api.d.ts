@@ -93,13 +93,17 @@ export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";
 /** The beat grid of a timeline with its lines worked out (timeline.rs ApiGrid); every list is in ms, within the track. */
 export interface ApiGrid {
   bpm: number;
+  /** The tempo exactly, in hundredths of a BPM (an edit's expect). */
+  bpm_hundredths: number;
   beats_per_bar: number;
-  /** The stored anchor; the editor reads beat_one_ms and beat_one_index. */
+  /** The stored anchor (beat 0), signed: negative when it lies before the track. */
   first_beat_ms: number;
-  /** Where beat 1 is (today the anchor, first_beat_ms). */
+  /** Where beat 1 is (today the anchor, first_beat_ms); signed. */
   beat_one_ms: number;
-  /** Which entry of beats_ms is beat 1; null when it is not among them. */
-  beat_one_index: number | null;
+  /** The musical beat number of beats_ms[0] counted from beat 1 (0: it is beat 1; negative: beats precede it); null without lines. */
+  first_beat_number: number | null;
+  /** Who the grid is by; null from a node that does not say. */
+  by: "user" | "rekordbox" | "other" | null;
   /** How the grid was obtained; "unknown" is an older import without a method. */
   source: ApiGridSource;
   beats_ms: number[];

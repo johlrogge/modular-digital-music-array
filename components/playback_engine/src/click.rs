@@ -139,6 +139,30 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_anchor_clicks_only_the_beats_inside_the_track_with_the_bar_phase_kept() {
+        let rate = 48_000u32;
+        let ms = |ms: u64| (ms * u64::from(rate) / 1000) as usize;
+        // Beat 0 at -300 ms (before the track): beats at 200 (beat 1), 700, 1200, and 1700 (beat 4, a bar start).
+        let click = Click::try_new(-300, 12_000, 4).unwrap();
+        let out = rendered(click, rate, 0, ms(2_000));
+        let length = click_frames(rate) as usize;
+        let mut expected = vec![0.0f32; out.len()];
+        for (onset, accent) in [
+            (ms(200), false),
+            (ms(700), false),
+            (ms(1_200), false),
+            (ms(1_700), true),
+        ] {
+            for i in 0..length {
+                let value = click_sample(rate, accent, i as u64);
+                expected[(onset + i) * 2] = value;
+                expected[(onset + i) * 2 + 1] = value;
+            }
+        }
+        assert_eq!(out, expected);
+    }
+
+    #[test]
     fn the_first_beat_of_a_bar_is_higher_and_louder() {
         let rate = 48_000;
         let out = rendered(click_120(), rate, 0, 48_000);
