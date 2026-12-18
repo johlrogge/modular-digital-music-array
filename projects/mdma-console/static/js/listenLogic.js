@@ -59,6 +59,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
  *   requestedAt: number | null,
  *   refused: Refusal | null,
  *   blocked: boolean,
+ *   claimed: { at: number, tab: string } | null,
  * }} Follower
  * @typedef {{ type: "load", item: string, src: string, atMs: number, play: boolean }
  *   | { type: "seek", atMs: number }
@@ -75,6 +76,7 @@ export const LISTENING_HERE = "Listening on this device";
 export const CANT_KEEP_UP = "Can't keep up";
 export const HELD_BY_RECORDING = "Paused: a recording is playing here";
 export const TAP_TO_LISTEN = "Tap to start listening here";
+export const PLAYING_ELSEWHERE = "Playing in another tab";
 
 /** The lead before anything was measured, and its bounds (ms). */
 export const LEAD_START_MS = 150;
@@ -119,15 +121,16 @@ export const initial = () => ({
   requestedAt: null,
   refused: null,
   blocked: false,
+  claimed: null,
 });
 
 /**
  * Forget what belongs to the item and the session (a stopped listen), keep the lead (it is the device's)
- * and the node's clock (it is the node's).
+ * and the node's clock with its samples (they are the node's).
  * @param {Follower} f
  * @returns {Follower}
  */
-export const restart = (f) => ({ ...initial(), lead: f.lead, clock: f.clock });
+export const restart = (f) => ({ ...initial(), lead: f.lead, clock: f.clock, samples: f.samples });
 
 /** @param {number} n @param {number} lo @param {number} hi */
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -189,16 +192,33 @@ const PAUSE = /** @type {Action} */ ({ type: "pause" });
 const stopped = (e) => (e.paused ? NONE : PAUSE);
 
 /**
- * One reconcile step: the action that brings the element towards the node, and the follower after it.
- * `tick` is true when the call comes from a position update: only then can the node jump or the
- * element's drift be measured.
+ * @typedef {{ follower: Follower, seen: ReturnType<typeof observeNode> }} Watched what an observation of the node made of the follower, and what it saw
+ */
+
+/**
+ * Watch the node: every tab keeps the node's clock (position estimate, samples) up to date on every
+ * event, whatever it does with the element, so a press can start at the true position inside the gesture.
+ * Call it ONCE per event, then `decide` on its result: a second observation would consume the tick and
+ * lose the jump. `tick` is true when the call comes from a position update.
  * @param {Follower} before
- * @param {Input} input
+ * @param {{ player: Snapshot, now: number, tick?: boolean }} input
+ * @returns {Watched}
+ */
+export function watch(before, { player, now, tick = false }) {
+  const seen = observeNode(before.clock, player, now, tick, before.samples);
+  return { follower: { ...before, clock: seen.clock, samples: seen.samples }, seen };
+}
+
+/**
+ * One reconcile step: the action that brings the element towards the node, and the follower after it.
+ * Only the tab that listens decides. The drift is measured only on a position update (the tick of `watch`).
+ * @param {Watched} watched
+ * @param {Observation} element
+ * @param {Snapshot} player
+ * @param {number} now
  * @returns {{ follower: Follower, action: Action }}
  */
-export function reconcile(before, { player, now, element, tick = false }) {
-  const seen = observeNode(before.clock, player, now, tick, before.samples);
-  const f = { ...before, clock: seen.clock, samples: seen.samples };
+export function decide({ follower: f, seen }, element, player, now) {
   const c = seen.clock;
   if (player.offline) return { follower: f, action: NONE };
   const item = player.state === "idle" ? null : player.now;
@@ -212,6 +232,8 @@ export function reconcile(before, { player, now, element, tick = false }) {
     // Where the new item is not known yet (its position has not come): the old one must not play on.
     if (nodeMs === null) return { follower: f, action: stopped(element) };
     const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
+    // A browser that refused: nothing is loaded until the press, which loads and plays inside the gesture.
+    if (f.blocked) return { follower: f, action: stopped(element) };
     return {
       follower: { ...fresh, requestedAt: playing ? now : null },
       action: { type: "load", item, src: partsOf(item)[0], atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing },
@@ -253,6 +275,14 @@ export function reconcile(before, { player, now, element, tick = false }) {
 }
 
 /**
+ * Watch, then decide: one step for a follower that listens.
+ * @param {Follower} before
+ * @param {Input} input
+ * @returns {{ follower: Follower, action: Action }}
+ */
+export const reconcile = (before, { player, now, element, tick = false }) => decide(watch(before, { player, now, tick }), element, player, now);
+
+/**
  * The element started sounding (`playing`, or `seeked` while playing with enough data): the time since
  * the request feeds the lead. A `playing` after a stall has no request and changes nothing but `blocked`.
  * @param {Follower} f
@@ -288,18 +318,146 @@ export const unblocked = (f) => ({ ...f, blocked: false });
  */
 export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, requestedAt: null });
 
+/* ------------------------------------------------------------ one follower per browser */
+
+// The toggle is ONE switch per browser, shown the same in every tab. Every tab of the origin shares the
+// saved on/off, and the tabs tell each other (a BroadcastChannel); at most one sounds. A tab is:
+//   off        listening along is off
+//   waiting    restored from a saved on, never claimed: "Tap to start listening here"
+//   on         this tab listens (it claimed); `blocked` only means the browser refused to play: a press retries
+//   held       this tab listens, but a recording plays here
+//   elsewhere  another tab listens: shown pressed, "Playing in another tab"
+// Only a press claims the stream; loading a page never does. Every transition returns the whole next
+// state and the messages to say: { mode, follower, say }; listen.js only applies the side effects.
+//
+//   state       press                      hears claim  hears off  hears left  hears query
+//   off         on, says claim             elsewhere    off        waiting     -
+//   waiting     on, says claim             elsewhere    off        waiting     -
+//   on          off, says off              elsewhere*   off*       waiting*    answers claim
+//   on, refused on (unblocked), says claim elsewhere*   off*       waiting*    answers claim
+//   held        off, says off              elsewhere*   off*       waiting*    answers claim
+//   elsewhere   off, says off              elsewhere    off        waiting     -
+//   (* only when the message is newer than this tab's own claim, ordered by (at, tab); older is ignored)
+//   pagehide: the tab that sounds says left; every tab goes where a reload would put it (restore).
+//   restore:  a saved on is waiting, anything else is off; it says query, and a tab that sounds answers claim.
+//   hold/free (a recording takes the device, and lets it go): on <-> held, nothing else changes.
+// Every tab keeps the node's clock (watch, on every event); only the tab that listens acts (decide).
+/** What a tab says: it starts sounding, turns off, leaves, or (just loaded) asks who sounds. */
+export const LISTEN_CLAIM = "claim";
+export const LISTEN_OFF = "off";
+export const LISTEN_LEFT = "left";
+export const LISTEN_QUERY = "query";
+
+/**
+ * @typedef {"off" | "waiting" | "on" | "held" | "elsewhere"} Mode
+ * @typedef {{ tab: string, at: number }} Env this page's id (random, one per page) and the time (ms)
+ * @typedef {{ kind: string, tab: string, at: number }} Message
+ * @typedef {{ mode: Mode, follower: Follower, say: Message[] }} Next
+ */
+
+/** Whether this tab is the one that listens: it claimed (playing, or refused by the browser), or a recording holds it. @param {Mode} mode */
+export const sounds = (mode) => mode === "on" || mode === "held";
+
+/** @param {string} kind @param {Env} env @returns {Message} */
+const message = (kind, env) => ({ kind, tab: env.tab, at: env.at });
+
+/** Whether `m` is later than the claim `c`: ordered by (at, tab). @param {Env} m @param {Env} c */
+const newer = (m, c) => (m.at !== c.at ? m.at > c.at : m.tab > c.tab);
+
+/** What a tab becomes when it hears of another that listens, nobody, or that one leaving. */
+const HEARD = new Map([[LISTEN_CLAIM, /** @type {Mode} */ ("elsewhere")], [LISTEN_OFF, /** @type {Mode} */ ("off")], [LISTEN_LEFT, /** @type {Mode} */ ("waiting")]]);
+
+/**
+ * The press on the toggle. A tab that is off or waiting starts (a fresh follower: the press is the
+ * gesture) and claims; one the browser refused plays again and claims anew; every other state turns
+ * listening off everywhere.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @param {Env} env
+ * @returns {Next}
+ */
+export function onPress(mode, f, env) {
+  const claimed = { at: env.at, tab: env.tab };
+  if (mode === "on" && f.blocked) return { mode: "on", follower: { ...unblocked(f), claimed }, say: [message(LISTEN_CLAIM, env)] };
+  if (sounds(mode) || mode === "elsewhere") return { mode: "off", follower: restart(f), say: [message(LISTEN_OFF, env)] };
+  return { mode: "on", follower: { ...restart(f), claimed }, say: [message(LISTEN_CLAIM, env)] };
+}
+
+/**
+ * Another tab said `m`. A claim means it listens (this one shows elsewhere), an off means nobody does, a
+ * left means it went but the saved on stays (waiting). A tab that sounds yields only to a message newer
+ * than its own claim. A query is answered with a claim by the tab that sounds.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @param {Message} m
+ * @param {Env} env
+ * @returns {Next}
+ */
+export function onHear(mode, f, m, env) {
+  const claimed = /** @type {Env} */ (f.claimed); // a tab that sounds always has claimed
+  const say = m.kind === LISTEN_QUERY && sounds(mode) ? [message(LISTEN_CLAIM, claimed)] : [];
+  const to = HEARD.get(m.kind);
+  if (!to || (sounds(mode) && !newer(m, claimed))) return { mode, follower: f, say };
+  return { mode: to, follower: restart(f), say };
+}
+
+/**
+ * A page loaded or came back from the back/forward cache, with `saved` ("on" | "off" | null) in the
+ * shared storage: an "on" is waiting for a press, never claimed, and no sound starts. It asks who sounds.
+ * @param {string | null} saved
+ * @param {Follower} f
+ * @param {Env} env
+ * @returns {Next}
+ */
+export const onRestore = (saved, f, env) => ({ mode: saved === "on" ? "waiting" : "off", follower: restart(f), say: [message(LISTEN_QUERY, env)] });
+
+/**
+ * The page is going away (it may be kept and shown again): the tab that sounds says left, and every tab
+ * goes where a reload would put it (what the shared storage says: on unless this tab was off).
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @param {Env} env
+ * @returns {Next}
+ */
+export function onLeave(mode, f, env) {
+  const back = onRestore(mode === "off" ? "off" : "on", f, env);
+  return { ...back, say: sounds(mode) ? [message(LISTEN_LEFT, env)] : [] };
+}
+
+/** The follower starts over (the element is let go of) but keeps its claim: the tab still listens. @param {Follower} f */
+const holding = (f) => ({ ...restart(f), claimed: f.claimed });
+
+/**
+ * A recording took the device: a tab that plays holds (it still listens, silently); any other is unchanged.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @returns {Next}
+ */
+export const onHold = (mode, f) => (mode === "on" ? { mode: "held", follower: holding(f), say: [] } : { mode, follower: f, say: [] });
+
+/**
+ * The device is free again: a held tab plays on, from where the node is; any other is unchanged.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @returns {Next}
+ */
+export const onFree = (mode, f) => ({ mode: mode === "held" ? "on" : mode, follower: f, say: [] });
+
 /**
  * What the toggle shows: pressed or not, its tooltip, and the note beside it ("" for none). Its
  * accessible name is always LISTEN_HERE; pressed says whether it is on, the note describes it.
- * `mode`: off; on (following); held (a recording plays on this device).
- * @param {"off" | "on" | "held"} mode
+ * `mode`: off; waiting (a saved on, tap to start); on (following); held (a recording plays on this
+ * device); elsewhere (another tab listens).
+ * @param {Mode} mode
  * @param {Follower} f
  * @param {Snapshot} p
  */
 export function view(mode, f, p) {
   if (mode === "off") return { pressed: false, tooltip: LISTEN_HERE, note: "" };
   let note = "";
-  if (mode === "held") note = HELD_BY_RECORDING;
+  if (mode === "elsewhere") note = PLAYING_ELSEWHERE;
+  else if (mode === "waiting") note = TAP_TO_LISTEN;
+  else if (mode === "held") note = HELD_BY_RECORDING;
   else if (f.refused && f.refused.item === p.now) note = f.refused.notice;
   else if (f.blocked) note = TAP_TO_LISTEN;
   else if (f.struggling) note = CANT_KEEP_UP;
