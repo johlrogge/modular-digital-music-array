@@ -9,7 +9,7 @@
 import { bpmText, plural } from "./format.js";
 import { classify, reason } from "./errors.js";
 import { insertOps } from "./cursorLogic.js";
-import { chord, noModifiers } from "./keys.js";
+import { noModifiers, typedKey } from "./keys.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
 /** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
@@ -916,7 +916,7 @@ export function macroKey(e, macros) {
  * @param {import("./keys.js").KeyLike} e
  * @param {string[]} macros the node's macro marks, in key order
  */
-export const markKeyAction = (e, macros) => (chord(e) === "m" ? LIKED : macroKey(e, macros));
+export const markKeyAction = (e, macros) => (noModifiers(e) && typedKey(e) === "m" ? LIKED : macroKey(e, macros));
 
 /**
  * A heart button as it is painted: pressed, the icon id, the accessible name, the tooltip and its key.

@@ -46,6 +46,11 @@ Deno.test("bare means no Ctrl, Alt or Meta", () => {
   for (const mod of ["ctrlKey", "altKey", "metaKey"]) same(bare(key("m", { [mod]: true })), false);
 });
 
+Deno.test("a Windows AltGr chord (Ctrl+Alt) is no heart and no macro: row keys are physical-key rules", () => {
+  same(markKeyAction(key("m", { ctrlKey: true, altKey: true }), MACROS), null);
+  same(markKeyAction(key("m", { getModifierState: (n) => n === "AltGraph" }), MACROS), null);
+});
+
 Deno.test("a bare m is the heart, also with Caps Lock", () => {
   same(markKeyAction(key("m"), MACROS), LIKED);
   same(markKeyAction(key("M"), MACROS), LIKED);

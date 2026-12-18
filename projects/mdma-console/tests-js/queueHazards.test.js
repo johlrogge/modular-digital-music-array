@@ -34,6 +34,11 @@ Deno.test("Shift+N with Ctrl, Alt or Meta is somebody else's chord", () => {
   for (const mod of ["ctrlKey", "altKey", "metaKey"]) same(queueKeyAction(key("N", { shiftKey: true, [mod]: true })), null);
 });
 
+Deno.test("Ctrl+Alt (a Windows AltGr) is no queue chord either", () => {
+  same(queueKeyAction(key("N", { shiftKey: true, ctrlKey: true, altKey: true })), null);
+  same(queueKeyAction(key("L", { shiftKey: true, ctrlKey: true, altKey: true })), null);
+});
+
 Deno.test("other keys with Shift do nothing", () => {
   same(queueKeyAction(key("M", { shiftKey: true })), null);
   same(queueKeyAction(key("Enter", { shiftKey: true })), null);

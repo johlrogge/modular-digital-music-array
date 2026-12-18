@@ -14,7 +14,7 @@ import { h, store, onView } from "./core.js";
 import { sortTracks } from "./logic.js";
 import { browserStorage } from "./storage.js";
 import { captureDrag } from "./pointer.js";
-import { pagedList, emptyNote, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
+import { pagedList, emptyNote, addKeys, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, MAX_PX } from "./trackListLogic.js";
 
@@ -282,7 +282,7 @@ export function trackList(container, rows, o = {}) {
       li.dataset.at = String(t.at ?? i);
       if (reorder) {
         attachReorder(li, row, ul(), reorder, rows, drag);
-        if (reorder.enabled()) row.setAttribute("aria-keyshortcuts", [row.getAttribute("aria-keyshortcuts"), REORDER_KEYS].filter(Boolean).join(" "));
+        if (reorder.enabled()) addKeys(row, REORDER_KEYS);
       }
       if (o.decorate) o.decorate(li, row, t, i);
     },
@@ -307,6 +307,21 @@ export function trackList(container, rows, o = {}) {
       if (raf) cancelAnimationFrame(raf);
     },
   };
+}
+
+/**
+ * Draw anew into `region` what `make(initial)` builds (a trackList, or null for a note): the list drawn
+ * before (`prev`) is destroyed and the region emptied first. With `keep` (a redraw for the same query)
+ * `initial` is how many rows `prev` had drawn, and the scroll position is put back. Returns what `make` did.
+ */
+export function redrawList(region, prev, keep, make) {
+  const initial = keep && prev ? prev.count() : 0;
+  const scrollY = window.scrollY;
+  if (prev) prev.destroy();
+  region.innerHTML = "";
+  const list = make(initial);
+  if (keep) window.scrollTo(0, scrollY);
+  return list;
 }
 
 /* ============================================================ narrowed track pane */
@@ -376,26 +391,24 @@ export function narrowedTracks(o) {
       const ts = failed ? [] : everything.filter((t) => !set || set.has(t.hash));
       const rows = global ? sortTracks(ts, store.sort.by, store.sort.dir) : ts;
 
-      const initial = keep && list ? list.count() : 0;
-      const scrollY = window.scrollY;
       // A row that has the focus gets it back once the rows are drawn anew (a preview changes the
       // player, which redraws, and the keyboard goes on from the row it was on), if it is still there.
       const focused = rowFocus(region);
       const roving = rowRove(region);
-      if (list) list.destroy();
-      list = null;
-      region.innerHTML = "";
-      if (failed) {
-        region.appendChild(emptyNote(...searchFailedNote(state.error)));
-      } else if (!rows.length) {
-        const hint = nFilters && o.filtersHint ? o.filtersHint(state, { text, f, nFilters }) : null; // a line of its own for these filters
-        region.appendChild(emptyNote(...(hint ? [FILTERS_EMPTY_NOTE[0], hint] : nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
-      } else {
+      list = redrawList(region, list, keep, (initial) => {
+        if (failed) {
+          region.appendChild(emptyNote(...searchFailedNote(state.error)));
+          return null;
+        }
+        if (!rows.length) {
+          const hint = nFilters && o.filtersHint ? o.filtersHint(state, { text, f, nFilters }) : null; // a line of its own for these filters
+          region.appendChild(emptyNote(...(hint ? [FILTERS_EMPTY_NOTE[0], hint] : nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
+          return null;
+        }
         const above = o.above ? o.above(rows) : null;
         if (above) region.appendChild(above);
-        list = trackList(region, rows, { ...row, listId: o.listId, sortable: global, onSort: (by) => setSort(by), initial });
-      }
-      if (keep) window.scrollTo(0, scrollY);
+        return trackList(region, rows, { ...row, listId: o.listId, sortable: global, onSort: (by) => setSort(by), initial });
+      });
       // The Tab stop stays on its row (the focus, when a row had it, takes it there by itself).
       if (roving) {
         const r = rowsOfKey(region, roving.key)[roving.nth];

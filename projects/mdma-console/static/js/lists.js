@@ -4,16 +4,17 @@
 // exception is a preview row (opts.previews, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, macroForKey, keyText, api, toast, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
-import { conflictCurrent, failure, reason } from "./errors.js";
-import { loader } from "./flow.js";
+import { $$, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { conflictCurrent, reason } from "./errors.js";
+import { exclusive, loader } from "./flow.js";
+import { noModifiers } from "./keys.js";
 import { SETTINGS_LINK } from "./links.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { art } from "./art.js";
 import { openEditor } from "./editor.js";
 import { bpmText, fmt, songCounts } from "./format.js";
-import { isIdle, isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { isIdle, isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, markKeyAction, likeView, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
 import { lockAxis, shouldCommit } from "./swipeLogic.js";
 
@@ -157,14 +158,18 @@ export function trackMenuItems(anchor, track, extra) {
   store.macros.forEach((m, i) => items.push(["tag", (marks.includes(m) ? "Remove " + markLabel(m) + " mark" : "Mark as " + markLabel(m)) + " (Shift+" + (i + 1) + ")", flip(m)]));
   items.push(["sliders", "Set energy ›", () => energyMenu(anchor, [track], label)]);
   items.push(["plus", "Add to playlist ›", () => playlistMenu(anchor, [track], label)]);
-  const nav = [];
-  if (track.album) nav.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(track.album))]);
-  if (track.artist) nav.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(track.artist))]);
+  const nav = goToItems(track);
   if (nav.length) items.push("-", ...nav);
   // A line the catalogue lacks (a placeholder) is not a track the console can name: it is not offered.
   if (store.tracks.has(track.hash)) items.push("-", ["bin", "Move to bin", () => moveToBin(track)]);
   return items;
 }
+
+/** The "Go to album" and "Go to artist" menu items of `track` (openMenu's format): only for what the track has. */
+export const goToItems = (track) => [
+  ...(track.album ? [["disc", "Go to album", () => (location.hash = "#/album/" + enc(track.album))]] : []),
+  ...(track.artist ? [["user", "Go to artist", () => (location.hash = "#/artist/" + enc(track.artist))]] : []),
+];
 
 /* ------------------------------------------------------------ the bin */
 
@@ -256,26 +261,19 @@ async function appendTo(name, hashes, duplicates) {
  * both adds back.
  */
 export async function addToPlaylist(name, hashes, duplicates = "Skip", before = null) {
-  let res;
-  try {
-    res = await appendTo(name, hashes, duplicates);
-  } catch (e) {
-    toast(failure("add to “" + name + "”", e, { 409: "“" + name + "” changed elsewhere. Try again." }));
-    return;
-  }
+  const added = await call("add to “" + name + "”", () => appendTo(name, hashes, duplicates), { own: { 409: "“" + name + "” changed elsewhere. Try again." } });
+  if (!added.ok) return;
+  const res = added.value;
   loadPlaylists();
   const { wrote, skipped } = editOutcome(res);
   const back = before ?? res.previous;
   const undo = [
     "Undo",
     async () => {
-      try {
-        await revertPlaylist(name, res.snapshot.version, back);
-        loadPlaylists();
-        toast("Removed from " + name);
-      } catch (e) {
-        toast(failure("undo", e, { 409: "“" + name + "” changed since; can't undo" }));
-      }
+      const undone = await call("undo", () => revertPlaylist(name, res.snapshot.version, back), { own: { 409: "“" + name + "” changed since; can't undo" } });
+      if (!undone.ok) return;
+      loadPlaylists();
+      toast("Removed from " + name);
     },
   ];
   const again = ["Add again", () => addToPlaylist(name, skipped, "Keep", back)];
@@ -309,7 +307,7 @@ export const enterAction = (shiftKey) => (shiftKey ? "play-now" : "open");
  * held key (each queue request adds the track again).
  */
 export function queueKeyAction(e) {
-  if (!e.shiftKey || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return null;
+  if (!e.shiftKey || e.repeat || !noModifiers(e)) return null;
   // With Caps Lock on, Shift+N reports "n": the chord is Shift plus the letter, in either case.
   const letter = e.key.toUpperCase();
   if (letter === QUEUE_NEXT_KEY) return "next";
@@ -466,13 +464,13 @@ function resolvedRow(t, opts, index) {
   const flip = (m) => (painted.includes(m) ? actions.unmark : actions.mark)(t.hash, title, m);
   row._msync = () => {
     painted = marksOf(t.hash);
-    const liked = painted.includes(LIKED);
-    heart.replaceChildren(icon(liked ? "heart-fill" : "heart", "sm"));
-    heart.classList.toggle("on", liked);
-    heart.setAttribute("aria-pressed", String(liked));
-    heart.setAttribute("aria-label", (liked ? "Unlike " : "Like ") + title);
-    heart.setAttribute("aria-keyshortcuts", "M");
-    heart.title = liked ? "Unlike (M)" : "Like (M)";
+    const view = likeView(painted.includes(LIKED), title);
+    heart.replaceChildren(icon(view.icon, "sm"));
+    heart.classList.toggle("on", view.pressed);
+    heart.setAttribute("aria-pressed", String(view.pressed));
+    heart.setAttribute("aria-label", view.label);
+    heart.setAttribute("aria-keyshortcuts", view.keys);
+    heart.title = view.title;
     mks.replaceChildren(...painted.filter((m) => m !== LIKED).map((m) => h("span", { class: "mk", text: markLabel(m) })));
     energyCell.textContent = COLUMNS.energy.text(store.tracks.get(t.hash) || t, CELL_FMT);
   };
@@ -484,18 +482,13 @@ function resolvedRow(t, opts, index) {
   const playNow = () => actions.playNow(setOf([t]), title);
   const queueNext = () => actions.queueNext(setOf([t]), title);
   const queueLast = () => actions.queueLast(setOf([t]), title);
-  pn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    whileBusy(pn, playNow);
-  });
-  qn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    whileBusy(qn, queueNext);
-  });
-  ql.addEventListener("click", (e) => {
-    e.stopPropagation();
-    whileBusy(ql, queueLast);
-  });
+  for (const [button, run] of [[pn, playNow], [qn, queueNext], [ql, queueLast]]) {
+    const go = gated(button, run);
+    button.addEventListener("click", (e) => {
+      e.stopPropagation();
+      go();
+    });
+  }
 
   // A plain tap or click opens the menu, or previews in a preview row. It never plays otherwise.
   let swiped = false;
@@ -515,7 +508,7 @@ function resolvedRow(t, opts, index) {
     else open(e);
   });
   row.addEventListener("keydown", (e) => {
-    if (e.target !== row || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target !== row || !noModifiers(e)) return;
     const queueKey = queueKeyAction(e);
     // Shift+Enter is the one key that plays: a deliberate Play now. Enter only opens the menu.
     if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") {
@@ -550,13 +543,12 @@ function resolvedRow(t, opts, index) {
       e.preventDefault();
       if (queueKey === "next") queueNext();
       else queueLast();
-    } else if ((e.key === "m" || e.key === "M") && !e.shiftKey) {
-      if (!e.repeat) flip(LIKED);
     } else {
-      const macro = macroForKey(e);
-      if (macro) {
+      // M likes; Shift+1..9 sets the node's macro marks.
+      const mark = markKeyAction(e, store.macros);
+      if (mark) {
         e.preventDefault();
-        if (!e.repeat) flip(macro);
+        if (!e.repeat) flip(mark);
       }
     }
   });
@@ -648,7 +640,7 @@ export function queueButtons(set, subject, { suffix = "" } = {}) {
   const row = h("div", { class: "btn-row" });
   const button = (cls, ic, label, run) => {
     const b = h("button", { class: cls }, [icon(ic, ic === "play" ? "fill sm" : "sm"), label + suffix]);
-    b.onclick = () => whileBusy(b, run);
+    b.onclick = gated(b, run);
     return b;
   };
   row.appendChild(button("btn primary", "play", "Play now", () => actions.playNow(set, subject)));
@@ -659,30 +651,27 @@ export function queueButtons(set, subject, { suffix = "" } = {}) {
 }
 
 /**
- * Run `run` with `btn` aria-busy, aria-disabled and dimmed until it settles; a click while it runs
- * does nothing. Not `disabled`: a disabled button drops the keyboard focus, and the person who
- * pressed it would lose their place in the list.
+ * The click handler that runs `run` with `button` aria-busy, aria-disabled and dimmed until it settles;
+ * a click while it runs does nothing. Not `disabled`: a disabled button drops the keyboard focus, and
+ * the person who pressed it would lose their place in the list.
  */
-async function whileBusy(btn, run) {
-  if (btn.getAttribute("aria-busy") === "true") return;
-  btn.setAttribute("aria-busy", "true");
-  btn.setAttribute("aria-disabled", "true");
-  btn.style.opacity = ".55";
-  try {
-    await run();
-  } finally {
-    btn.removeAttribute("aria-busy");
-    btn.removeAttribute("aria-disabled");
-    btn.style.opacity = "";
-  }
+function gated(button, run) {
+  const gate = exclusive((on) => {
+    for (const attr of ["aria-busy", "aria-disabled"]) {
+      if (on) button.setAttribute(attr, "true");
+      else button.removeAttribute(attr);
+    }
+    button.style.opacity = on ? ".55" : "";
+  });
+  return () => gate.run(run);
 }
 
 /** Bar offered when a list is narrowed: acts on exactly the tracks passed in (the visible ones). Null for an empty list. */
 export function bulkBar(tracks) {
   if (!tracks.length) return null;
   const what = plural(tracks.length, "track");
-  const energy = h("button", { class: "btn", "aria-haspopup": "menu", onclick: (e) => energyMenu(e.currentTarget, tracks, what) }, [icon("sliders", "sm"), "Set energy ›"]);
-  const add = h("button", { class: "btn", "aria-haspopup": "menu", onclick: (e) => playlistMenu(e.currentTarget, tracks, what) }, [icon("plus", "sm"), "Add to playlist ›"]);
+  const energy = btn("sliders", "Set energy ›", { "aria-haspopup": "menu", onclick: (e) => energyMenu(e.currentTarget, tracks, what) });
+  const add = btn("plus", "Add to playlist ›", { "aria-haspopup": "menu", onclick: (e) => playlistMenu(e.currentTarget, tracks, what) });
   return h("div", { class: "bulk" }, [h("span", { class: "kicker", text: what + " match" }), queueButtons(setOf(tracks), what), energy, add]);
 }
 
@@ -726,11 +715,20 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 /** A note in place of rows while they load. */
 export const loadingNote = (text = "Loading…") => h("div", { class: "empty", text });
 
-/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given; `spaced` sets space above it (a section below others). */
-export const sectionHead = (title, { count, link, spaced = false } = {}) => h("div", { class: "section-head" + (spaced ? " spaced" : "") }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
+/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given; `spaced` sets space above it (a section below others), `style` is any other inline style. */
+export const sectionHead = (title, { count, link, spaced = false, style } = {}) => h("div", { class: "section-head" + (spaced ? " spaced" : ""), style }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
 
 /** A button with an icon before its label. `attrs.class` is added to "btn". */
 export const btn = (iconId, label, attrs = {}) => h("button", { ...attrs, class: ["btn", attrs.class].filter(Boolean).join(" ") }, [icon(iconId, "sm"), label]);
+
+/** A link that looks like a button, with an icon before its label. `cls` is added to "btn"; `attrs` go on the <a>. */
+export const linkBtn = (href, iconId, label, cls = "ghost", attrs = {}) => h("a", { ...attrs, class: ["btn", cls].filter(Boolean).join(" "), href, style: "text-decoration:none" }, [icon(iconId, "sm"), label]);
+
+/** Set aria-pressed on each of `buttons` to what `isOn(button, index)` says. */
+export const pressOnly = (buttons, isOn) => buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(isOn(b, i))));
+
+/** Add `keys` to the aria-keyshortcuts of `el` (the row navigation keys lists.js gave it stay). */
+export const addKeys = (el, keys) => el.setAttribute("aria-keyshortcuts", [el.getAttribute("aria-keyshortcuts"), keys].filter(Boolean).join(" "));
 
 /** A row's title cell: the title and, under it, a small `sub` (text or a node). `keepSmall` keeps the sub line small on narrow screens too. */
 export const titleCell = (title, sub, { keepSmall = false } = {}) => h("span", { class: "ttl" + (keepSmall ? " keep-small" : "") }, [title, sub ? h("small", {}, [sub]) : null]);
@@ -764,16 +762,11 @@ export function loadInto(region, { life, load, render, failTitle, failed = (e, r
   return { reload: (arg) => view.reload(arg) };
 }
 
-/** Which of `items` ([id, text]) is pressed when `current` is chosen, in order. */
-export const pressedStates = (items, current) => items.map(([id]) => id === current);
-
-/** A segmented control: one button per item, the one of `current` pressed; a press calls `pick(id)` and moves the mark. */
+/** A segmented control: one button per item ([id, text]), the one of `current` pressed; a press calls `pick(id)` and moves the mark. */
 export function segmented(label, items, current, pick) {
-  const press = (now) => pressedStates(items, now).forEach((on, i) => buttons[i].setAttribute("aria-pressed", String(on)));
-  const states = pressedStates(items, current);
-  const buttons = items.map(([id, text], i) =>
+  const press = (now) => pressOnly(buttons, (_, i) => items[i][0] === now);
+  const buttons = items.map(([id, text]) =>
     h("button", {
-      "aria-pressed": String(states[i]),
       text,
       onclick: () => {
         pick(id);
@@ -781,6 +774,7 @@ export function segmented(label, items, current, pick) {
       },
     }),
   );
+  press(current);
   return h("div", { class: "seg", role: "group", "aria-label": label }, buttons);
 }
 
@@ -842,11 +836,11 @@ const focusRowEl = (r) => {
  * enter a list (the arrows and Home/End stay the browser's, to scroll): the one last used, else the
  * first shown, j/k at its roving row. j and k ignore case; g and G do not (vim: G is the end).
  * Tab, h and l are not taken: Tab moves between lists natively (Left/Right beat
- * steps). A key a row or the page already handled (defaultPrevented), one with Ctrl, Alt or Meta,
- * and any key while typing, are left alone. The row's own keys (M, N, L, P, Delete ...) are theirs.
+ * steps). A key a row or the page already handled (defaultPrevented), one with Ctrl, Alt, Meta or AltGr
+ * (keys.js noModifiers: row keys are shortcuts, not typed characters), and any key while typing, are left alone. The row's own keys (M, N, L, P, Delete ...) are theirs.
  */
 function rowNav(e) {
-  if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || typing()) return;
+  if (e.defaultPrevented || !noModifiers(e) || typing()) return;
   if (e.shiftKey && e.key !== "G") return;
   const a = document.activeElement;
   const cur = a && a.closest(NAV);
@@ -892,6 +886,9 @@ const rowKey = (r) => (r.dataset.mid !== undefined ? "track:" + r.dataset.mid : 
 
 /** The focusable rows of `key` drawn in `region`, in order (a list may hold a track twice). */
 export const rowsOfKey = (region, key) => $$(NAV, region).filter((r) => rowKey(r) === key);
+
+/** The row of `region` whose list index is `at` (the data-at trackList.js puts on every <li>), or null. */
+export const rowAt = (region, at) => region.querySelector('li[data-at="' + at + '"] .trow');
 
 /** Which row of `region` is `row`: { key, nth } (the nth row of that key), or null if it is not in it. */
 function rowPlace(region, row) {

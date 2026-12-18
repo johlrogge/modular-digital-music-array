@@ -1,26 +1,11 @@
-// lists.js settings-page helpers: the pure parts (pressedStates) and holding on a stand-in element.
-import { holding, markBusy, pressedStates, regionShows } from "../static/js/lists.js";
+// lists.js helpers on stand-in elements: pressOnly, addKeys, goToItems, holding, markBusy, regionShows.
+import { addKeys, goToItems, holding, markBusy, pressOnly, regionShows } from "../static/js/lists.js";
 import { exclusive } from "../static/js/flow.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
-
-const ITEMS = [
-  ["dark", "Dark"],
-  ["light", "Light"],
-];
-
-Deno.test("pressedStates: exactly the current item is pressed", () => {
-  same(pressedStates(ITEMS, "light"), [false, true]);
-  same(pressedStates(ITEMS, "dark"), [true, false]);
-});
-
-Deno.test("pressedStates: a current that is no item presses nothing", () => {
-  same(pressedStates(ITEMS, "other"), [false, false]);
-  same(pressedStates([], "dark"), []);
-});
 
 /** An element with the two things holding touches: setAttribute and the buttons inside. */
 function fakeEl() {
@@ -58,6 +43,37 @@ Deno.test("markBusy: says busy and leaves the buttons to their owner", async () 
   });
   same(during, ["true", [false, false]]);
   same(seen(el), ["false", [false, false]]);
+});
+
+/** A button stand-in that keeps what is set on it. */
+const pressable = (aria = null) => {
+  const attrs = new Map(aria ? [["aria-keyshortcuts", aria]] : []);
+  return { attrs, setAttribute: (n, v) => attrs.set(n, v), getAttribute: (n) => attrs.get(n) ?? null };
+};
+
+Deno.test("pressOnly: each button is pressed as isOn says, given the button and its place", () => {
+  const buttons = [pressable(), pressable(), pressable()];
+  pressOnly(buttons, (_, i) => i === 1);
+  same(buttons.map((b) => b.attrs.get("aria-pressed")), ["false", "true", "false"]);
+});
+
+Deno.test("addKeys: the element keeps its keys and answers to the new ones too", () => {
+  const row = pressable("ArrowUp ArrowDown");
+  addKeys(row, "Delete");
+  same(row.attrs.get("aria-keyshortcuts"), "ArrowUp ArrowDown Delete");
+  for (const none of [pressable(), pressable("")]) {
+    addKeys(none, "Delete"); // nothing before: no stray space
+    same(none.attrs.get("aria-keyshortcuts"), "Delete");
+  }
+  addKeys(row, "");
+  same(row.attrs.get("aria-keyshortcuts"), "ArrowUp ArrowDown Delete");
+});
+
+Deno.test("goToItems: only what the track has, album first", () => {
+  const names = (t) => goToItems(t).map((i) => i[1]);
+  same(names({ album: "B", artist: "A" }), ["Go to album", "Go to artist"]);
+  same(names({ artist: "A" }), ["Go to artist"]);
+  same(names({}), []);
 });
 
 Deno.test("regionShows: loading first and on Try again, keep on a reload, else what settled", () => {

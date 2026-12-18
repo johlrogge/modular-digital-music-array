@@ -4,11 +4,12 @@
 // configurations of it, and so is the playlist page (playlist.js). Browsing never changes playback;
 // only Play now does. The buttons come from lists.js queueButtons. NO_MUSIC and
 // missing() are the notes shared by every page that needs the catalogue (playlist.js too).
-import { h, icon, route, store, catalogue, enc, plural, setOf } from "./core.js";
+import { h, route, store, catalogue, enc, plural, setOf } from "./core.js";
+import { exclusive } from "./flow.js";
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { queueButtons, albumCard, backLink, pageHead, moveSetToBin } from "./lists.js";
+import { queueButtons, btn, sectionHead, albumCard, backLink, pageHead, moveSetToBin } from "./lists.js";
 import { narrowedTracks } from "./trackList.js";
 import { SETTINGS_LINK } from "./links.js";
 
@@ -28,15 +29,9 @@ export function collectionHeader(cfg, all, rows, narrowed) {
   for (const a of cfg.actions ? cfg.actions() : []) btns.appendChild(a);
   // A set of tracks can go to the bin (one Undo restores it); a playlist's lines are not the tracks' to bin.
   if (cfg.binnable && rows.length) {
-    const move = h("button", { class: "btn" }, [icon("bin", "sm"), "Move " + plural(rows.length, "song") + " to bin"]);
-    move.onclick = async () => {
-      move.disabled = true; // the moves go one track at a time: a second click would start them again
-      try {
-        await moveSetToBin(rows);
-      } finally {
-        move.disabled = false;
-      }
-    };
+    // The moves go one track at a time: a second click would start them again.
+    const moving = exclusive((on) => (move.disabled = on));
+    const move = btn("bin", "Move " + plural(rows.length, "song") + " to bin", { onclick: () => moving.run(() => moveSetToBin(rows)) });
     btns.appendChild(move);
   }
   const byline = cfg.byline ? cfg.byline(all) : null;
@@ -126,10 +121,10 @@ function artistAbove(rows) {
   if (albums.length) {
     const grid = h("div", { class: "grid" });
     for (const a of albums) grid.appendChild(albumCard(a));
-    box.appendChild(h("div", { class: "section-head" }, [h("h2", {}, ["Albums ", h("span", { class: "kicker", text: String(albums.length) })])]));
+    box.appendChild(sectionHead("Albums", { count: albums.length }));
     box.appendChild(grid);
   }
-  box.appendChild(h("div", { class: "section-head", style: "margin-top:var(--s-4)" }, [h("h2", {}, ["Tracks ", h("span", { class: "kicker", text: String(rows.length) })])]));
+  box.appendChild(sectionHead("Tracks", { count: rows.length, style: "margin-top:var(--s-4)" }));
   return box;
 }
 

@@ -8,10 +8,13 @@
 // (workbench.js), which uses the server's edit routes (ADR-027 §9). A playlist linked to Bandcamp
 // shows a badge and a Sync button (ADR-032): the sync is a job the page starts and polls, and its
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
-import { h, icon, route, setText, store, api, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
+import { h, icon, route, setText, store, api, call, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
 import { playlistRows, albumCovers } from "./logic.js";
 import { phaseText, reportText, songCounts } from "./format.js";
+import { callOr } from "./calls.js";
+import { latest } from "./flow.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
+import { btn, linkBtn } from "./lists.js";
 import { followJob, lifetime } from "./poll.js";
 import { binWithUndo } from "./destructive.js";
 import { restoreRequest, PLAYLIST_RESTORE_OWN } from "./bin.js";
@@ -85,7 +88,7 @@ const BANDCAMP_LIST = "/api/bandcamp/playlists";
 
 /** What a failed Bandcamp call says, by status; `own` has the sentences of the call itself. Any other failure is told as errors.js tells it. */
 const COMMON_SAY = { 400: "That is not a playlist name", 401: "Bandcamp is not signed in", 429: "Bandcamp asked to slow down. Try again in a minute.", 502: "Couldn't reach Bandcamp", 503: "Couldn't reach Bandcamp" };
-const say = (own, e, what) => failure(what, e, { ...COMMON_SAY, ...own });
+const bandcampSay = (own = {}) => ({ ...COMMON_SAY, ...own });
 const SYNC_SAY = { 404: "This playlist is gone", 409: "This playlist is no longer linked to Bandcamp" };
 const LINK_SAY = { 422: "That doesn't look like a Bandcamp playlist address" };
 
@@ -115,13 +118,8 @@ const finished = (job) => job.phase === "done" || job.phase === "failed";
 
 /** Undo a sync: revert the playlist to its `undo.previous` if it is still at `undo.version` (the library refuses to overwrite a later edit). */
 async function undoSync(name, undo) {
-  try {
-    await revertPlaylist(name, undo.version, undo.previous);
-    toast("Sync undone");
-    tell(name, { reload: true });
-  } catch (e) {
-    toast(failure("undo the sync", e, { 409: "This playlist changed after the sync, so it was left as it is." }));
-  }
+  const undone = await call("undo the sync", () => revertPlaylist(name, undo.version, undo.previous), { own: { 409: "This playlist changed after the sync, so it was left as it is." }, done: () => "Sync undone" });
+  if (undone.ok) tell(name, { reload: true });
 }
 
 let follower = null;
@@ -184,7 +182,7 @@ async function startSync(name) {
       tell(name, { reload: true });
       if ((await loadLink(name)) !== null) return;
     }
-    toast(say(SYNC_SAY, e, "start the sync"));
+    toast(failure("start the sync", e, bandcampSay(SYNC_SAY)));
     return;
   }
   follow(mine);
@@ -245,12 +243,8 @@ function paintSync(button, text) {
 
 /** Link `name` to the Bandcamp playlist at `source`: its link, or null once `fail(text)` has been told why not. */
 async function makeLink(name, source, fail = toast) {
-  try {
-    return await api(playlistPath(name, "link"), { body: { source } });
-  } catch (e) {
-    fail(say(LINK_SAY, e, "link this playlist"));
-    return null;
-  }
+  const made = await callOr(fail, "link this playlist", () => api(playlistPath(name, "link"), { body: { source } }), { own: bandcampSay(LINK_SAY) });
+  return made.ok ? made.value : null;
 }
 
 /** Link `name` to `source` for a page that asked: `linked(link)` hears of it, and the toast says so. True when linked. */
@@ -264,12 +258,8 @@ async function linkNow(name, source, linked) {
 
 /** Drop the Bandcamp link of `name` (DELETE /api/playlists/{name}/link); `unlinked()` hears of it, and the toast says so. True when unlinked. */
 async function unlinkNow(name, unlinked) {
-  try {
-    await api(playlistPath(name, "link"), { method: "DELETE" });
-  } catch (e) {
-    toast(say({}, e, "unlink this playlist"));
-    return false;
-  }
+  const gone = await call("unlink this playlist", () => api(playlistPath(name, "link"), { method: "DELETE" }), { own: bandcampSay() });
+  if (!gone.ok) return false;
   unlinked();
   toast("Unlinked from Bandcamp");
   return true;
@@ -297,16 +287,13 @@ const NOTHING = (text) => [null, text, () => {}, null, true];
 async function pickBandcamp(anchor, { head, unlinkedOnly, extra }, picked) {
   let dismissed = false;
   openMenu(anchor, [NOTHING("Loading your Bandcamp playlists…")], [head], { onClose: () => (dismissed = true) });
-  let lists;
-  try {
-    lists = await api(BANDCAMP_LIST);
-  } catch (e) {
+  const listed = await call("list your Bandcamp playlists", () => api(BANDCAMP_LIST), { own: bandcampSay() });
+  if (!listed.ok) {
     if (!dismissed) closeMenu();
-    toast(say({}, e, "list your Bandcamp playlists"));
     return;
   }
   if (dismissed) return;
-  const shown = unlinkedOnly ? lists.filter((l) => !l.linked_to) : lists;
+  const shown = unlinkedOnly ? listed.value.filter((l) => !l.linked_to) : listed.value;
   const rows = shown.map((l) => {
     const text = l.title + " · " + plural(l.track_count, "track");
     return l.linked_to ? NOTHING(text + " · linked to " + l.linked_to) : ["cloud", text, () => picked(l)];
@@ -357,7 +344,7 @@ function drawPlaylist(root, name, state, page, act) {
     const slot = h("span");
     const paste = [null, "Paste a URL…", () => askLink(slot, opener, name, act.linked)];
     const choose = () => pickBandcamp(opener, { head: "Link to Bandcamp", extra: paste }, (playlist) => linkNow(name, playlist.source, act.linked));
-    const opener = h("button", { class: "btn", "aria-expanded": "false", onclick: choose }, [icon("cloud", "sm"), "Link to Bandcamp…"]);
+    const opener = btn("cloud", "Link to Bandcamp…", { "aria-expanded": "false", onclick: choose });
     return [opener, slot];
   };
   return collectionPage(root, {
@@ -368,20 +355,16 @@ function drawPlaylist(root, name, state, page, act) {
       actions: () =>
         state.status === "ready"
           ? [
-              h("a", { class: "btn", href: playlistHref(name, "edit"), style: "text-decoration:none" }, [icon("wrench", "sm"), "Edit"]),
+              linkBtn(playlistHref(name, "edit"), "wrench", "Edit", ""),
               ...bandcampButtons(),
-              h(
-                "button",
-                {
-                  class: "btn danger",
-                  onclick: async (e) => {
-                    const button = e.currentTarget;
-                    button.disabled = true;
-                    if (!(await binPlaylist(name, state.version))) button.disabled = false;
-                  },
+              btn("trash", "Delete", {
+                class: "danger",
+                onclick: async (e) => {
+                  const button = e.currentTarget;
+                  button.disabled = true;
+                  if (!(await binPlaylist(name, state.version))) button.disabled = false;
                 },
-                [icon("trash", "sm"), "Delete"],
-              ),
+              }),
             ]
           : [],
       label: "Playlist",
@@ -425,14 +408,12 @@ export function askNewPlaylist(slot, opener) {
  * null once the server's message has been toasted (a name taken is 409). The caller keeps its input.
  */
 async function createPlaylist(name) {
-  try {
-    const made = await api("/api/playlists", { body: { name } });
+  const made = await call("create the playlist", async () => {
+    const created = await api("/api/playlists", { body: { name } });
     await loadPlaylists();
-    return made.name;
-  } catch (e) {
-    toast(nodeWords(e));
-    return null;
-  }
+    return created.name;
+  }, { reasons: nodeWords });
+  return made.ok ? made.value : null;
 }
 
 /** Ask for the name of an empty playlist. Enter creates it and opens it in the workbench; Esc, or leaving the field empty, cancels. A name the field's pattern refuses is reported by the field; any other refusal shows as a toast with the server's message, and the input stays. */
@@ -476,9 +457,11 @@ function viewPlaylist(root, params) {
     root.innerHTML = "";
     stop = drawPlaylist(root, name, state, page, { sync: () => startSync(name), linked, unlinked });
   };
+  const next = latest();
   const reload = async () => {
+    const fresh = next();
     const [read, link] = await Promise.all([load(name), loadLink(name)]);
-    if (life.gone) return;
+    if (life.gone || !fresh()) return; // a newer reload has asked since
     state = read;
     page.link = link;
     draw();

@@ -6,9 +6,10 @@
 // be queued twice). Nothing here touches playback.
 import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf, placeholderTrack } from "./logic.js";
 import { art } from "./art.js";
-import { $$, actions, api, confirmDlg, h, icon, on, onView, plural, route, store } from "./core.js";
+import { $$, actions, api, confirmDlg, h, on, onView, plural, route, store } from "./core.js";
 import { reason } from "./errors.js";
 import { trackList } from "./trackList.js";
+import { btn, emptyNote, rowAt } from "./lists.js";
 import { historyLoader, historyRows, playedText, startedAPlay } from "./historyLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
@@ -115,7 +116,7 @@ function renderRows(box, opts = {}) {
   }
   box.appendChild(h("div", { class: "q-label", text: (isIdle(p) && snap.length ? "Ready · " : "Next · ") + plural(snap.length, "song") }));
   if (!snap.length) {
-    box.appendChild(h("div", { class: "empty", html: "<b>Nothing queued</b>Open any track and choose Queue next or Queue last." }));
+    box.appendChild(emptyNote("Nothing queued", "Open any track and choose Queue next or Queue last."));
     return;
   }
   const nw = opts.narrow;
@@ -124,7 +125,7 @@ function renderRows(box, opts = {}) {
   const visible = queueTracks(snap).filter((t) => !filtered || nw.set.has(t.hash));
   if (filtered) box.appendChild(filterBar(visible.length, snap.length, nw.failed, nw.onClear));
   if (visible.length) box._list = trackList(box, visible, { listId: "queue", ...queueRow(snap, filtered) });
-  if (focusAt !== null) box.querySelector('li[data-at="' + focusAt + '"] .trow')?.focus({ preventScroll: true });
+  if (focusAt !== null) rowAt(box, focusAt)?.focus({ preventScroll: true });
 }
 
 /* ------------------------------------------------------------ recently played */
@@ -150,7 +151,7 @@ function historySection() {
     list = null;
     el.innerHTML = "";
     el.appendChild(h("div", { class: "q-label", text: "Recently played" }));
-    if (s.loaded && !s.rows.length) el.appendChild(h("div", { class: "empty", html: "<b>Nothing played yet</b>Tracks you play show up here." }));
+    if (s.loaded && !s.rows.length) el.appendChild(emptyNote("Nothing played yet", "Tracks you play show up here."));
     if (s.rows.length) {
       list = trackList(el, historyRows(s.rows, store.tracks), {
         listId: "history",
@@ -159,13 +160,14 @@ function historySection() {
         end: (t) => [h("span", { class: "sub played-at", text: playedText(t) })],
       });
     }
-    if (s.error) el.appendChild(h("div", { class: "empty", role: "status" }, [h("b", { text: "Could not read the history" }), reason(s.error)]));
-    // Retry runs what failed (the first page, a start over, or More); else More continues the list.
-    if (s.failed) {
-      el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => loader.retry() }, [s.busy ? "Loading…" : "Retry"]));
-    } else if (s.more) {
-      el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => loader.more() }, [s.busy ? "Loading…" : "More"]));
+    if (s.error) {
+      const note = emptyNote("Could not read the history", reason(s.error));
+      note.setAttribute("role", "status");
+      el.appendChild(note);
     }
+    // Retry runs what failed (the first page, a start over, or More); else More continues the list.
+    const [text, run] = s.failed ? ["Retry", loader.retry] : s.more ? ["More", loader.more] : [];
+    if (run) el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => run() }, [s.busy ? "Loading…" : text]));
   }
   return {
     el,
@@ -224,7 +226,7 @@ export function init() {
   route(
     "queue",
     (root) => {
-      const clear = h("button", { class: "btn ghost", onclick: clearQueue }, [icon("trash", "sm"), "Clear"]);
+      const clear = btn("trash", "Clear", { class: "ghost", onclick: clearQueue });
       root.appendChild(h("div", { class: "topbar" }, [h("h1", { text: "Up next" }), clear]));
       const box = h("div", { class: "qview" });
       const onClear = () => clearNarrowing(KEY);

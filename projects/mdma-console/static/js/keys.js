@@ -1,5 +1,6 @@
 // @ts-check
 // Keys, named once. Pure: it reads a KeyboardEvent's fields (key, the modifiers) and nothing else.
+// Row and shortcut keys use noModifiers; bare is only for matching a typed character ("?", "+", "/").
 
 /**
  * @typedef {object} KeyLike a KeyboardEvent, or anything shaped like it
