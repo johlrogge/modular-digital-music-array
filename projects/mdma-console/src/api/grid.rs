@@ -3,7 +3,7 @@
 //! nudged`) and the library writes the whole new grid as the user's claim; the browser only
 //! says what it saw (`expect`) and what it wants.
 
-use super::timeline::ApiGrid;
+use super::timeline::{ApiCue, ApiGrid};
 use super::{lib, library_failed, reply_response, track_path_failed, Reply};
 use crate::AppState;
 use axum::{
@@ -73,6 +73,14 @@ pub enum GridEdit {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
     },
+    /// Shift the grid half a beat later (`dir` 1) or earlier (`dir` -1): the node works out
+    /// the milliseconds, the browser does no beat maths.
+    #[serde(rename = "half_beat")]
+    HalfBeat {
+        dir: i32,
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
     /// Drop the user's grid: the grid beneath shows again.
     Revert {
         #[serde(default)]
@@ -84,20 +92,23 @@ pub enum GridEdit {
 #[derive(Debug, Clone, Copy)]
 enum Shift {
     Nudge(i32),
+    HalfBeat(i32),
     Bar(u64),
     Phrase(u64),
 }
 
 /// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}`,
 /// `{"op": "bar", "at_ms": 1234, "expect": ...}` (bar start here), `{"op": "phrase", "at_ms":
-/// 1234, "expect": ...}` (phrase start here) or `{"op": "revert", "expect": <grid|null>}`,
-/// `expect` being the grid as the timeline gave it.
+/// 1234, "expect": ...}` (phrase start here), `{"op": "half_beat", "dir": 1 | -1, "expect": ...}`
+/// (half a beat later or earlier) or `{"op": "revert", "expect": <grid|null>}`, `expect` being the
+/// grid as the timeline gave it.
 ///
 /// Replies:
-/// - 200 `{grid}`: the grid the track shows now, as the timeline gives it (with `by`); null when
-///   the track has none;
-/// - 409 `{error, reason: "grid_changed", grid}`: the grid is not the one `expect` names (it
-///   changed meanwhile); `grid` is what shows now and nothing was written;
+/// - 200 `{grid, cues}`: the grid the track shows now, as the timeline gives it (with `by`); null
+///   when the track has none; and the cues as they show with it, as the timeline gives them (they
+///   follow their beats; the library's answer carries them);
+/// - 409 `{error, reason: "grid_changed", grid, cues}`: the grid is not the one `expect` names (it
+///   changed meanwhile); `grid` and `cues` are what shows now and nothing was written;
 /// - 422 `{error, reason: "no_grid"}`: there is no grid to nudge or revert;
 /// - 422 `{error, reason: "nothing_beneath"}`: a revert that would leave the track with no grid
 ///   (every grid it has is the user's);
@@ -118,6 +129,13 @@ pub async fn grid(
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
     let (expect, shift) = match edit {
         GridEdit::Nudge { ms, expect } => (expect, Some(Shift::Nudge(*ms))),
+        GridEdit::HalfBeat { dir, .. } if !matches!(dir, -1 | 1) => {
+            return super::error_reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("half_beat dir is 1 (later) or -1 (earlier), not {dir}"),
+            )
+        }
+        GridEdit::HalfBeat { dir, expect } => (expect, Some(Shift::HalfBeat(*dir))),
         GridEdit::Bar { at_ms, expect } => (expect, Some(Shift::Bar(*at_ms))),
         GridEdit::Phrase { at_ms, expect } => (expect, Some(Shift::Phrase(*at_ms))),
         GridEdit::Revert { expect } => (expect, None),
@@ -143,12 +161,14 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                 let changed = ProtocolError::GridChanged {
                     shown: Some(shown),
                     by: track.beat_grid_by,
+                    cues: track.memory_cues.clone(),
                 };
                 return refused(&track, &ClientError::Protocol(changed));
             }
             // The beat under the position is the node's to find: the same snap everywhere.
             let edited = match shift {
                 Shift::Nudge(ms) => grid.nudged(ms),
+                Shift::HalfBeat(dir) => grid.nudged(dir * grid.half_beat_ms()),
                 Shift::Bar(at_ms) => grid.with_bar_start_at(grid.nearest_beat_number(at_ms)),
                 Shift::Phrase(at_ms) => grid.with_phrase_start_at(grid.nearest_beat_number(at_ms)),
             };
@@ -159,11 +179,14 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
     // is refused by the library; a revert names the browser's.
     let expect = if shift.is_some() { shown } else { expect };
     match backend.set_user_grid(hash, new.as_ref(), expect.as_ref()) {
-        // What the library says now shows, with the lines of the track as it was read: no
-        // second read that could fail after the write is made.
-        Ok(UserGrid { shown, by }) => (
+        // What the library says now shows, with the lines of the track as it was read, and the
+        // cues as the library shows them with that grid (they follow their beats, ADR-059 §3).
+        Ok(UserGrid { shown, by, cues }) => (
             StatusCode::OK,
-            serde_json::json!({ "grid": shown.as_ref().and_then(|g| ApiGrid::of_grid(g, by, track.length_ms())) }),
+            serde_json::json!({
+                "grid": shown.as_ref().and_then(|g| ApiGrid::of_grid(g, by, track.length_ms())),
+                "cues": ApiCue::of_cues(&cues),
+            }),
         ),
         Err(e) => refused(&track, &e),
     }
@@ -181,11 +204,14 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
         (status, body)
     };
     match error {
-        ClientError::Protocol(ProtocolError::GridChanged { shown, by }) => {
+        ClientError::Protocol(ProtocolError::GridChanged { shown, by, cues }) => {
             let grid = shown
                 .as_ref()
                 .and_then(|g| ApiGrid::of_grid(g, *by, track.length_ms()));
-            with_reason("grid_changed", Some(serde_json::json!(grid)))
+            let (status, mut body) = with_reason("grid_changed", Some(serde_json::json!(grid)));
+            // The cues as they show with the grid shown now.
+            body["cues"] = serde_json::json!(ApiCue::of_cues(cues));
+            (status, body)
         }
         ClientError::Protocol(ProtocolError::NoGrid) => with_reason("no_grid", None),
         ClientError::Protocol(ProtocolError::NothingBeneath) => {
@@ -202,7 +228,7 @@ mod tests {
         bare_track, body_json, library_ok, send_post_json, test_app_with, FakeGateway,
     };
     use gateway_client::{GatewayRequest, GatewayResponse, LibraryRequest, LibraryResponse};
-    use library_ipc_client::{DurationSeconds, GridBy, TrackInfo};
+    use library_ipc_client::{CueInfo, CueKind, DurationSeconds, GridBy, TrackInfo};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -215,6 +241,12 @@ mod tests {
         t.duration = Some(DurationSeconds::new(5));
         t.beat_grid = grid;
         t.beat_grid_by = by;
+        t.memory_cues = vec![CueInfo {
+            position_ms: 1200,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        }];
         t
     }
 
@@ -259,14 +291,27 @@ mod tests {
         LibraryResponse::UserGridSet {
             shown: None,
             by: None,
+            cues: vec![],
         }
     }
 
-    /// The library's answer to a write: this grid shows now, by this author.
+    /// The cue as the library shows it once the grid moved: not where the track was read.
+    fn moved_cue() -> CueInfo {
+        CueInfo {
+            position_ms: 1250,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        }
+    }
+
+    /// The library's answer to a write: this grid shows now, by this author, with the cue
+    /// moved along.
     fn set_shown(first_beat_ms: i32, by: GridBy) -> LibraryResponse {
         LibraryResponse::UserGridSet {
             shown: Some(grid_at(first_beat_ms)),
             by: Some(by),
+            cues: vec![moved_cue()],
         }
     }
 
@@ -287,11 +332,16 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
         // The grid the library says shows now, as the timeline gives it: its lines inside the
-        // 5 s track, `by` included, built without reading the track again.
+        // 5 s track, `by` included.
         assert_eq!(body["grid"]["first_beat_ms"], -150);
         assert_eq!(body["grid"]["by"], "user");
         assert_eq!(body["grid"]["bpm_hundredths"], 12000);
         assert_eq!(body["grid"]["beats_ms"][0], 350);
+        // The cues follow their beats (ADR-059 §3): the library's answer carries them as they
+        // show with the new grid (not where the track was read), as the timeline gives them.
+        assert_eq!(body["cues"][0]["at_ms"], 1250);
+        assert_eq!(body["cues"][0]["kind"], "hot");
+        // One read of the track, before the write; none after it.
         assert_eq!(
             gw.requests()
                 .iter()
@@ -325,6 +375,61 @@ mod tests {
             panic!("one SetUserGrid with a grid, got {sent:?}");
         };
         (*grid, *expect)
+    }
+
+    #[tokio::test]
+    async fn half_a_beat_is_the_nodes_to_compute_either_way() {
+        // 120 BPM: a beat is 500 ms, half is 250. The browser sends only the direction.
+        for (dir, first) in [(1, 350), (-1, -150)] {
+            let (gw, sent) = library(Some(grid_at(100)), set_shown(first, GridBy::User));
+            let res = post(
+                &gw,
+                "sha256:aa",
+                json!({"op": "half_beat", "dir": dir, "expect": seen(100)}),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK, "{dir}");
+            let (grid, expect) = written(&sent);
+            assert_eq!(grid.first_beat_ms, first, "{dir}");
+            assert_eq!(expect, Some(grid_at(100)));
+        }
+    }
+
+    #[tokio::test]
+    async fn half_a_beat_needs_a_direction_and_a_grid() {
+        let (gw, sent) = library(Some(grid_at(100)), set_ok());
+        for dir in [0, 2, -3] {
+            let res = post(
+                &gw,
+                "sha256:aa",
+                json!({"op": "half_beat", "dir": dir, "expect": seen(100)}),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{dir}");
+        }
+        let (bare, none_sent) = library(None, set_ok());
+        let res = post(
+            &bare,
+            "sha256:aa",
+            json!({"op": "half_beat", "dir": 1, "expect": null}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_json(res).await["reason"], "no_grid");
+        assert!(sent.lock().unwrap().is_empty() && none_sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_edit_carries_the_cues_as_they_show_now() {
+        let (gw, _) = library(Some(grid_at(100)), set_ok());
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": 1, "expect": seen(99)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(res).await["cues"][0]["at_ms"], 1200);
     }
 
     #[tokio::test]
@@ -461,6 +566,7 @@ mod tests {
         let changed = LibraryResponse::Error(ProtocolError::GridChanged {
             shown: Some(grid_at(100)),
             by: Some(GridBy::Rekordbox),
+            cues: vec![moved_cue()],
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let res = post(&gw, "sha256:aa", json!({"op": "revert", "expect": seen(7)})).await;
@@ -469,6 +575,10 @@ mod tests {
         assert_eq!(body["reason"], "grid_changed");
         assert_eq!(body["grid"]["by"], "rekordbox", "by comes from the refusal");
         assert_eq!(body["grid"]["first_beat_ms"], 100);
+        assert_eq!(
+            body["cues"][0]["at_ms"], 1250,
+            "the cues come from the refusal"
+        );
     }
 
     #[tokio::test]

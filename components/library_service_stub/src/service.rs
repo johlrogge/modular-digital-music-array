@@ -755,7 +755,9 @@ impl LibraryService {
 
             LibraryRequest::SetUserGrid { hash, grid, expect } => {
                 match self.set_user_grid(&hash, grid, expect) {
-                    Ok((shown, by)) => LibraryResponse::UserGridSet { shown, by },
+                    Ok(library_projection::ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
                     Err(e) => LibraryResponse::Error(e),
                 }
             }
@@ -1218,13 +1220,7 @@ impl LibraryService {
         hash: &ContentHash,
         grid: Option<music_facts::BeatGrid>,
         expect: Option<music_facts::BeatGrid>,
-    ) -> Result<
-        (
-            Option<music_facts::BeatGrid>,
-            Option<library_ipc_protocol::GridBy>,
-        ),
-        ProtocolError,
-    > {
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
         let library_projection::UserGridEdit { retract, assert } =
             self.with_track(&full_hash, |t| t.plan_user_grid(grid, expect))??;
@@ -1244,7 +1240,7 @@ impl LibraryService {
                 Operation::Assert,
             );
         }
-        self.with_track(&full_hash, |t| t.shown_grid())
+        self.with_track(&full_hash, |t| t.shown_grid_and_cues())
     }
 
     fn with_track<R>(
@@ -2589,7 +2585,7 @@ mod tests {
     /// What the answer says shows now: the anchor and who it is by.
     fn shown_by(resp: LibraryResponse) -> (Option<i32>, Option<library_ipc_protocol::GridBy>) {
         match resp {
-            LibraryResponse::UserGridSet { shown, by } => (shown.map(|g| g.first_beat_ms), by),
+            LibraryResponse::UserGridSet { shown, by, .. } => (shown.map(|g| g.first_beat_ms), by),
             other => panic!("expected UserGridSet, got {other:?}"),
         }
     }

@@ -158,11 +158,19 @@ pub struct ApiTimeline {
     pub grid: Option<ApiGrid>,
 }
 
+impl ApiCue {
+    /// `cues` as the library shows them (resolved onto the shown grid, ADR-059 §3): the one
+    /// mapping the timeline and a grid edit's reply share.
+    pub fn of_cues(cues: &[CueInfo]) -> Vec<Self> {
+        cues.iter().map(Self::from).collect()
+    }
+}
+
 impl From<&TrackInfo> for ApiTimeline {
     fn from(t: &TrackInfo) -> Self {
         Self {
             duration_ms: t.length_ms(),
-            cues: t.memory_cues.iter().map(ApiCue::from).collect(),
+            cues: ApiCue::of_cues(&t.memory_cues),
             grid: ApiGrid::of(t),
         }
     }

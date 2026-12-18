@@ -15,7 +15,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -98,11 +98,13 @@ export function openEditor(track, returnFocus) {
   const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key" });
   const clickNote = h("span", { class: "ed-time num", title: "c: the metronome, a click on every beat and a higher one on each bar's first, while listening", text: "click off" });
   const readout = h("span", { class: "ed-time num", title: "Bar.beat at the cursor, the grid's tempo and where it came from" });
+  // Shift the grid half a beat (H and L in grid mode): there while grid mode is on. The node works out how long that is.
+  const halfButtons = [-1, 1].map((dir) => h("button", { class: "btn ghost", hidden: true, title: "Shift the grid half a beat " + (dir < 0 ? "earlier (H" : "later (L") + " in grid mode); the cues move with their beats", onclick: () => loaded && editGrid({ grid: "half", dir }) }, [dir < 0 ? "½ beat earlier" : "½ beat later"]));
   const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
   const body = h("div", { class: "ed-overview" }, [h("span", { class: "kicker", text: "Loading" })]);
   const title = trackTitle(track);
   const el = h("div", { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" }, [
-    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, readout, clickNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
+    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, readout, ...halfButtons, clickNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
     help,
     body,
   ]);
@@ -153,9 +155,10 @@ export function openEditor(track, returnFocus) {
       const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid, at) }), {
         reasons: (e) => gridRefusal(e, effect),
       });
-      const shown = sent.ok ? sent.value.grid : sent.error?.body?.grid;
+      const { grid: shown, cues } = editShown(sent);
       if (!open() || shown === undefined) return;
       loaded.grid = shown; // the cached timeline is this object: it shows the edit when the editor opens again
+      loaded.cues = cues; // the cues moved with their beats: the node resolves them, with the grid
       show(loaded, loadedSpec);
       heard ||= sent.ok;
     };
@@ -204,6 +207,7 @@ export function openEditor(track, returnFocus) {
     const out = editorKey(keys, keyOf(e));
     keys = out.state;
     status.textContent = pendingText(keys);
+    for (const b of halfButtons) b.hidden = !keys.grid;
     help.hidden = !keys.help;
     if (out.effect === "none") return; // not ours: its default stays
     e.preventDefault();

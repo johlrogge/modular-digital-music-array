@@ -50,6 +50,9 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
   - It is shown at `shown.beat_ms(k) + o`.
   - This is exact when the shown grid equals the claimant's grid.
   - A cue whose claimant has no grid stays at its ms.
+- **The claimant** of a cue is its first asserter: the source of the first live assertion of that exact cue value. A later source stating the same value does not take it over. The claimant's grid is the latest live grid asserted by that same source (same tool and origin kind, any version), not any grid of the same author kind.
+- **Index alignment (invariant).** Beats are matched by lattice index k, not by time or bar phase. A shown grid made from the claimant's by a nudge or by moving beat 1 keeps the index base, so k names the same musical beat. A grid re-based onto another anchor (the same lattice, anchor n beats later) moves every cue by n whole beats. Every grid edit of §4 must keep the index base.
+- **Clamping.** A resolved position is clamped at 0 ms. It is not clamped at the end of the track. A loop's start is clamped like any cue and its length is kept. Cues may collapse onto 0.
 - JS never resolves positions.
 
 ### 4. Edits

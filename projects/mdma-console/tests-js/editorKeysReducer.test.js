@@ -133,6 +133,17 @@ Deno.test("b and p in grid mode set the bar start and the phrase start; outside 
   same(press(["T", k("b", { repeat: true })]).last, "consumed"); // a held key does not set it again
 });
 
+Deno.test("H and L in grid mode shift the grid half a beat; outside it they are the memory cue jumps still", () => {
+  const grid = press("T");
+  const shifts = (key, state) => press(key, state).last.grid + " " + press(key, state).last.dir;
+  same(shifts("H", grid.state), "half -1");
+  same(shifts("L", grid.state), "half 1");
+  same(press("L").last, { move: "memory", dir: 1, n: 1 });
+  same(press("H").last, { move: "memory", dir: -1, n: 1 });
+  same(press("tL").last.grid, "half"); // one action, then the jump is back
+  same(press("tLL").last, { move: "memory", dir: 1, n: 1 });
+});
+
 Deno.test("t is grid mode for exactly one action", () => {
   const once = press("t");
   same([once.last, once.state.grid, pendingText(once.state)], ["consumed", "once", "GRID"]);

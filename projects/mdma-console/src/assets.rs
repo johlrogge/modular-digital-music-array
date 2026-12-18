@@ -500,7 +500,8 @@ mod tests {
     // Raised 241 to 242 KiB with the editor's grid readout (V1a: bar.beat, BPM, source, the beat 1 marker); measured 247527 B
     // Raised 242 to 243 KiB with the editor's metronome (V1b: c toggles a click on the preview) merged in; about 248.4 KB
     // Raised 243 to 245 KiB with the editor's grid shift and revert (V2 grid shift); measured 249908 B
-    const JS_BUDGET_GZ: usize = 245 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 245 to 246 KiB with the editor's half-beat shift and cues that follow the grid (V4); measured 251265 B
+    const JS_BUDGET_GZ: usize = 246 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

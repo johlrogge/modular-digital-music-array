@@ -675,12 +675,15 @@ pub enum ProtocolError {
     },
 
     /// A `SetUserGrid` whose `expect` is not the grid shown now: someone else changed it.
-    /// Nothing was written; `shown` is what shows now and `by` who it is by.
+    /// Nothing was written; `shown` is what shows now, `by` who it is by and `cues` the cues as
+    /// they show with it (absent from a library that predates it: none).
     #[error("the beat grid changed under the edit")]
     GridChanged {
         shown: Option<BeatGridInfo>,
         #[serde(default)]
         by: Option<GridBy>,
+        #[serde(default)]
+        cues: Vec<CueInfo>,
     },
 
     /// A `SetUserGrid` revert of a track that has no grid at all. Nothing was written.
@@ -1781,10 +1784,13 @@ pub enum LibraryResponse {
     TrackUnmarked(Unmark),
 
     /// Answer to `SetUserGrid`: the grid shown now and who it is by (none: the track has no
-    /// grid).
+    /// grid), and the cues as they show with it: they follow their beats (ADR-059 §3). The cues
+    /// are absent from a library that predates it (none).
     UserGridSet {
         shown: Option<BeatGridInfo>,
         by: Option<GridBy>,
+        #[serde(default)]
+        cues: Vec<CueInfo>,
     },
 
     /// Fact written successfully.
@@ -3173,6 +3179,7 @@ mod tests {
             ProtocolError::GridChanged {
                 shown: Some(grid_at(7)),
                 by: Some(GridBy::User),
+                cues: vec![],
             },
             ProtocolError::NoGrid,
         ] {
@@ -3182,6 +3189,33 @@ mod tests {
                 LibraryResponse::Error(ProtocolError::GridChanged { .. } | ProtocolError::NoGrid)
             ));
         }
+    }
+
+    /// ADR-059 §3: an edit's answer carries the cues as they show; one from a library that
+    /// predates the field reads with none.
+    #[test]
+    fn a_grid_edits_answer_carries_the_cues_and_reads_without_them() {
+        let cue = CueInfo {
+            position_ms: 1_234,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        let set = LibraryResponse::UserGridSet {
+            shown: Some(grid_at(7)),
+            by: Some(GridBy::User),
+            cues: vec![cue.clone()],
+        };
+        let json = serde_json::to_string(&set).unwrap();
+        let LibraryResponse::UserGridSet { cues, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("{json}");
+        };
+        assert_eq!(cues, vec![cue]);
+        let old = r#"{"type":"UserGridSet","data":{"shown":null,"by":null}}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(old).unwrap(),
+            LibraryResponse::UserGridSet { cues, .. } if cues.is_empty()
+        ));
     }
 
     #[test]

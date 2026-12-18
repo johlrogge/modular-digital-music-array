@@ -4,8 +4,7 @@
 //! retract alone, so the grid beneath (a rekordbox import's) shows again.
 
 use super::*;
-use crate::ipc::GridBy;
-use library_projection::UserGridEdit;
+use library_projection::{ShownGrid, UserGridEdit};
 use music_facts::BeatGrid;
 
 impl LibraryService {
@@ -16,7 +15,7 @@ impl LibraryService {
         hash: &ContentHash,
         grid: Option<BeatGrid>,
         expect: Option<BeatGrid>,
-    ) -> Result<(Option<BeatGrid>, Option<GridBy>), ProtocolError> {
+    ) -> Result<ShownGrid, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
         // The compare-and-set covers writers that go through this library's IPC loop (which is
         // single-threaded, so nothing of theirs lands between this plan and the batch); a
@@ -39,7 +38,7 @@ impl LibraryService {
             })
             .map_err(acid_error)?;
         }
-        self.with_track(&full_hash, |t| t.shown_grid())
+        self.with_track(&full_hash, |t| t.shown_grid_and_cues())
     }
 
     fn with_track<R>(

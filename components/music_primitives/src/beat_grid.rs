@@ -85,6 +85,33 @@ impl BeatGrid {
         }
     }
 
+    /// Half a beat, in whole milliseconds, rounded to the nearest (a half millisecond rounds
+    /// up): what a "shift half a beat" nudges by (ADR-059 §4). The node's, so the browser does
+    /// no beat maths.
+    pub fn half_beat_ms(&self) -> i32 {
+        let h = self.hundredths();
+        let half = (BEAT_NUMERATOR + h) / (2 * h);
+        i32::try_from(half).unwrap_or(i32::MAX)
+    }
+
+    /// Where a cue at `ms` in this grid's terms (its claimant's, ADR-059 §3) shows on the
+    /// `shown` grid: on the same beat index `k` (the nearest one of this grid), at the same
+    /// offset `o` from it, so `shown.beat_ms(k) + o`. Exact when `shown` is this lattice.
+    ///
+    /// - Beats are matched by lattice index, not by time or bar phase: a `shown` grid made from
+    ///   this one by a nudge or by moving beat 1 keeps the index base, so `k` is the same
+    ///   musical beat. A grid whose anchor was re-based (the same lattice, anchor `n` beats
+    ///   later) moves every cue by `n` whole beats.
+    /// - Clamped at 0 ms (a cue cannot lie before the track), not at the end of the track;
+    ///   cues may collapse onto 0. A loop's start is clamped like any cue; its length is the
+    ///   caller's and is kept.
+    pub fn resolve_cue_ms(&self, shown: &Self, ms: u32) -> u32 {
+        let k = self.nearest_beat_number(u64::from(ms));
+        let offset = i64::from(ms) - self.beat_ms(k);
+        let at = shown.beat_ms(k).saturating_add(offset);
+        u32::try_from(at.max(0)).unwrap_or(u32::MAX)
+    }
+
     /// The number of the first beat of the lattice that is in the track (at or after 0 ms),
     /// whichever side of beat 0 it is: negative when beats precede the anchor inside the track.
     fn first_beat_in_track(&self) -> i64 {
@@ -589,6 +616,47 @@ mod tests {
             g.nudged(i32::MIN).nudged(i32::MIN).first_beat_ms(),
             i32::MIN
         );
+    }
+
+    #[test]
+    fn half_a_beat_is_half_the_period_rounded_to_a_whole_ms() {
+        assert_eq!(grid_120().half_beat_ms(), 250);
+        // 128 BPM: a beat is 468.75 ms, half is 234.375.
+        assert_eq!(grid(0, 128, 4).half_beat_ms(), 234);
+        // 127 BPM: 472.44 ms a beat, half 236.22.
+        assert_eq!(grid(0, 127, 4).half_beat_ms(), 236);
+        assert_eq!(grid_120().nudged(grid_120().half_beat_ms()).beat_ms(0), 350);
+    }
+
+    #[test]
+    fn a_cue_keeps_its_beat_and_its_offset_on_the_shown_grid() {
+        let claimant = grid_120(); // beats at 100, 600, 1100, ...
+                                   // Exact where the shown grid is the claimant's.
+        assert_eq!(claimant.resolve_cue_ms(&claimant, 1_070), 1_070);
+        // A nudge moves every cue by the nudge, off-beat offset kept.
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(30), 1_070), 1_100);
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(-80), 2_333), 2_253);
+        // Moving beat 1 moves no beat, so no cue.
+        assert_eq!(
+            claimant.resolve_cue_ms(&claimant.with_beat_one(3).nudged(0), 1_070),
+            1_070
+        );
+    }
+
+    /// Beats are matched by lattice index: the same lattice anchored 4 beats later is a
+    /// different index base, and every cue moves by 4 whole beats (ADR-059 §3).
+    #[test]
+    fn a_rebased_anchor_moves_cues_by_whole_beats() {
+        let claimant = grid_120();
+        let rebased = claimant.nudged(2_000);
+        assert_eq!(claimant.resolve_cue_ms(&rebased, 1_070), 3_070);
+    }
+
+    #[test]
+    fn a_cue_never_shows_before_the_start_of_the_track() {
+        let claimant = grid_120();
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(-150), 100), 0);
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(-150), 400), 250);
     }
 
     #[test]

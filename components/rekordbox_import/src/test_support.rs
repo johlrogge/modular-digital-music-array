@@ -86,6 +86,34 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
             _ => {}
         }
     }
+    // The view shows each cue on its beat through its claimant's grid (ADR-059 §3), by the
+    // projection's own rule (`resolve_cues`) over the same (value, source) assertions.
+    let held: Vec<(MusicValue, FactSource)> = facts
+        .iter()
+        .filter_map(|(fact, source)| match fact {
+            OpenMusicValue::Known(value) => Some((value.clone(), source.clone())),
+            OpenMusicValue::Unknown(_) => None,
+        })
+        .collect();
+    let raw: Vec<library_projection::IndexedCue> = t
+        .memory_cues
+        .iter()
+        .map(|c| library_projection::IndexedCue {
+            position_ms: c.position_ms,
+            kind: c.kind.clone(),
+            label: c.label.clone(),
+            index: c.index,
+        })
+        .collect();
+    t.memory_cues = library_projection::resolve_cues(&raw, &held, t.beat_grid.as_ref())
+        .into_iter()
+        .map(|c| CueInfo {
+            position_ms: c.position_ms,
+            kind: c.kind,
+            label: c.label,
+            index: c.index,
+        })
+        .collect();
     t
 }
 

@@ -35,6 +35,8 @@ export const KEYMAP = [
   { keys: ["t"], text: "Grid mode for the next key only (10tl is 10 ms)" },
   { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", effect: { grid: "nudge", dir: -1 } },
   { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", effect: { grid: "nudge", dir: 1 } },
+  { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid half a beat earlier; the cues move with their beats", effect: { grid: "half", dir: -1 } },
+  { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid half a beat later (a double kick: the cues follow)", effect: { grid: "half", dir: 1 } },
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", effect: { grid: "bar" } },
   { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", effect: { grid: "revert" } },

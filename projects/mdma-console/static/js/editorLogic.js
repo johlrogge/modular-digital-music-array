@@ -257,15 +257,16 @@ const originText = (grid) => (grid.by === "user" ? "edited in MDMA" : SOURCE_TEX
 export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, grid), bpmText(grid, " BPM", 2), originText(grid)].filter(Boolean).join(" · ") : NO_GRID);
 
 /**
- * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n }`, `{ grid: "bar" }`,
- * `{ grid: "phrase" }` or `{ grid: "revert" }`): the op (in ms for a nudge, at the cursor `cursorMs` for a bar or
- * phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
+ * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n }`, `{ grid: "half", dir }`,
+ * `{ grid: "bar" }`, `{ grid: "phrase" }` or `{ grid: "revert" }`): the op (in ms for a nudge, a direction for half a beat,
+ * at the cursor `cursorMs` for a bar or phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
  * when that is no longer the grid shown). Null when the effect is no grid edit.
  * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs]
  */
 export function gridEdit(effect, grid, cursorMs = 0) {
   const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n, expect };
+  if (effect?.grid === "half") return { op: "half_beat", dir: effect.dir, expect }; // the node knows how long half a beat is
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
   if (effect?.grid === "revert") return { op: "revert", expect };
   return null;
@@ -285,6 +286,18 @@ export function gridRefusal(e, effect) {
     nothing_beneath: "Nothing to revert to: this is the only grid",
   };
   return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
+}
+
+/**
+ * What shows after a grid edit, from the node's answer to it (the 200, or the 409 that says what shows now): the grid
+ * (undefined when the answer has none: nothing to redraw; null is no grid) and the cues, which follow their beats and
+ * which the node resolves and sends with the grid.
+ * @param {{ ok: boolean, value?: any, error?: { body?: any } | null }} sent
+ * @returns {{ grid: any, cues: any[] | undefined }}
+ */
+export function editShown(sent) {
+  const body = sent.ok ? sent.value : sent.error?.body;
+  return { grid: body?.grid, cues: body?.cues };
 }
 
 /**

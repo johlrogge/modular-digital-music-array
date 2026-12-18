@@ -506,12 +506,25 @@ impl Enricher<'_> {
                         index,
                     },
                     Some(t),
-                ) => t.memory_cues.iter().any(|c| {
-                    precision.same_ms(*position_ms, c.position_ms)
-                        && precision.same_cue_kind(kind, &c.kind)
-                        && (label.is_none() || c.label == *label)
-                        && c.index == *index
-                }),
+                ) => {
+                    // The library shows its cues on its beats (ADR-059 §3). An incoming cue
+                    // is current where the library shows it (a stick made from the library),
+                    // or where it would show as rekordbox's own claim: the stick that gave
+                    // the cues, after the grid was shifted in MDMA.
+                    let as_claimed = match (&t.rekordbox_beat_grid, &t.beat_grid) {
+                        (Some(claimant), Some(shown)) => {
+                            claimant.resolve_cue_ms(shown, *position_ms)
+                        }
+                        _ => *position_ms,
+                    };
+                    t.memory_cues.iter().any(|c| {
+                        (precision.same_ms(*position_ms, c.position_ms)
+                            || precision.same_ms(as_claimed, c.position_ms))
+                            && precision.same_cue_kind(kind, &c.kind)
+                            && (label.is_none() || c.label == *label)
+                            && c.index == *index
+                    })
+                }
                 _ => false,
             };
             if already_current {

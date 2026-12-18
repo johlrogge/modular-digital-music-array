@@ -8856,6 +8856,7 @@ dependencies = [
  "audio-format",
  "cdj-media",
  "library-ipc-client",
+ "library-projection",
  "library-scan",
  "library-search",
  "mdma-client",

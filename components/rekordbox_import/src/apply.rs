@@ -2530,6 +2530,119 @@ mod enrich_tests {
         }
     }
 
+    /// rekordbox's cues, in rekordbox's terms (ADR-059 §3), under the rekordbox grid.
+    fn seed_rekordbox_cues(lib: &FakeLibrary) {
+        for (position_ms, kind, index) in [
+            (2_000, CueKind::Hot, Some(1)),
+            (3_001, CueKind::Memory, None),
+        ] {
+            lib.seed(
+                &hash(),
+                MusicValue::MemoryCue {
+                    position_ms,
+                    kind,
+                    label: None,
+                    index,
+                },
+                rekordbox_source("0"),
+            );
+        }
+    }
+
+    /// ADR-059 §3, §7, §8: the cues of a nudged grid follow their beats; a stick made
+    /// afterwards names them where they now show, and importing it back writes nothing
+    /// (not a second shift, not a cue fact).
+    #[test]
+    fn a_stick_of_a_shifted_grid_names_the_cues_where_they_show_and_reads_back_as_nothing() {
+        for nudged in [520, 420] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox_grid(&lib, 500);
+            seed_rekordbox_cues(&lib);
+            seed_user_grid(&lib, nudged);
+            let shown: Vec<u32> = lib
+                .backend
+                .get_track(&hash())
+                .unwrap()
+                .memory_cues
+                .iter()
+                .map(|c| c.position_ms)
+                .collect();
+            let by = nudged - 500;
+            let moved = |ms: u32| u32::try_from(i64::from(ms) + i64::from(by)).unwrap();
+            assert!(
+                shown.contains(&moved(2_000)) && shown.contains(&moved(3_001)),
+                "{nudged} {shown:?}"
+            );
+            let (stick, states) = stick_of_library(&lib);
+            let before = shown_cues(&lib);
+
+            let run = crate::test_support::run_stick(
+                &lib,
+                &stick,
+                &states,
+                ladder,
+                data::Selection::default(),
+            );
+            assert_eq!(lib.write_count(), 0, "{nudged}\n{}\n{}", run.out, run.err);
+            assert_eq!(
+                shown_cues(&lib),
+                before,
+                "{nudged}: the cues show as before"
+            );
+            assert!(
+                run.out.contains(
+                    "Memory cues  applied 0, unchanged 4, kept local 0 (conflict), \
+                     kept MDMA edit 0, failed 0"
+                ),
+                "{nudged}\n{}",
+                run.out
+            );
+        }
+    }
+
+    /// The stick of the grid as rekordbox gave it, imported after the user shifted the grid:
+    /// the grid edit stays and so do the cues, which show shifted; nothing is written.
+    #[test]
+    fn the_stick_that_gave_the_cues_reads_back_as_nothing_after_a_shift() {
+        for nudged in [520, 420] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox_grid(&lib, 500);
+            seed_rekordbox_cues(&lib);
+            let (stick, states) = stick_of_library(&lib);
+            seed_user_grid(&lib, nudged);
+            let before = shown_cues(&lib);
+
+            let run = crate::test_support::run_stick(
+                &lib,
+                &stick,
+                &states,
+                ladder,
+                data::Selection::default(),
+            );
+            assert_eq!(lib.write_count(), 0, "{nudged}\n{}\n{}", run.out, run.err);
+            assert_eq!(
+                shown_cues(&lib),
+                before,
+                "{nudged}: the cues show as before"
+            );
+            assert!(
+                run.out.contains(
+                    "Beat grid    applied 0, unchanged 0, kept local 0 (conflict), \
+                     kept MDMA edit 1, failed 0"
+                ),
+                "{nudged}\n{}",
+                run.out
+            );
+        }
+    }
+
+    /// The cues the library shows now, in its order.
+    fn shown_cues(lib: &FakeLibrary) -> Vec<library_ipc_client::CueInfo> {
+        lib.backend.get_track(&hash()).unwrap().memory_cues
+    }
+
     /// The same, one field stated differently on the stick: exactly that tag is written.
     #[test]
     fn a_tag_changed_on_the_stick_is_the_only_write_of_the_round_trip() {
