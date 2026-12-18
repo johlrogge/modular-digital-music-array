@@ -38,6 +38,9 @@ const MODULES = {
   recordings: () => import("../static/js/recordings.js"),
   views: () => import("../static/js/views.js"),
   rail: () => import("../static/js/rail.js"),
+  overview: () => import("../static/js/overview.js"),
+  editorKeys: () => import("../static/js/editorKeys.js"),
+  editor: () => import("../static/js/editor.js"),
   timeline: () => import("../static/js/timeline.js"),
   workbench: () => import("../static/js/workbench.js"),
   about: () => import("../static/js/about.js"),
@@ -58,6 +61,11 @@ const MODULES = {
   cursorLogic: () => import("../static/js/cursorLogic.js"),
   navLogic: () => import("../static/js/navLogic.js"),
   navUi: () => import("../static/js/navUi.js"),
+  flow: () => import("../static/js/flow.js"),
+  calls: () => import("../static/js/calls.js"),
+  keys: () => import("../static/js/keys.js"),
+  storage: () => import("../static/js/storage.js"),
+  pointer: () => import("../static/js/pointer.js"),
 };
 
 /** Run `fn` with fetch, timers, storage, EventSource and global listeners replaced by traps; resolves to what was touched. */

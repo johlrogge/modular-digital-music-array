@@ -2,7 +2,7 @@
 // The host a console extension gets (ADR-049 section 6): a frozen, versioned object made from the
 // console's own functions, so a plugin never imports a console file and a test can pass a fake.
 // Pure: fetch and every console function come in as arguments, so nothing here touches the page.
-import { failure } from "./errors.js";
+import { failure, parseBody, UNREADABLE } from "./errors.js";
 
 /** The host API version this console speaks. A manifest's `host_api` must equal it. */
 export const HOST_API = 1;
@@ -106,15 +106,9 @@ export function createRequest(fetchFn) {
     } catch (e) {
       throw unreachable();
     }
-    /** @type {unknown} */
-    let parsed = null;
-    try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch (e) {
-      parsed = res.ok ? undefined : { error: text };
-    }
+    const parsed = parseBody(text, res.ok);
     if (!res.ok) throw requestErrorFrom(res.status, parsed, res.headers ? res.headers.get("Retry-After") : null);
-    if (parsed === undefined) throw new HostRequestError({ status: res.status, kind: "unknown", message: "The node's answer could not be read." });
+    if (parsed === undefined) throw new HostRequestError({ status: res.status, kind: "unknown", message: UNREADABLE });
     return parsed;
   };
 }

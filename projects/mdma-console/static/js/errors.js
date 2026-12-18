@@ -69,6 +69,40 @@ export function reason(e) {
 export const nodeWords =(e) => (isNetwork(e) ? reason(e) : nodeSaid(e) || reason(e));
 
 /**
+ * The parsed body of an answer's `text`: "" is null, JSON is parsed. Text that is no JSON is the body
+ * `{ error: text }` of a failed answer (`ok` false: a proxy's page, a plain-text refusal), and
+ * undefined for a successful one: the caller says it could not be read.
+ * @param {string} text
+ * @param {boolean} ok whether the status was 2xx
+ * @returns {any}
+ */
+export function parseBody(text, ok) {
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return ok ? undefined : { error: text };
+  }
+}
+
+/** What the node's answer says when a 2xx body is no JSON (a proxy's page, a cut-off answer). */
+export const UNREADABLE = "The node's answer could not be read.";
+
+/**
+ * An answer as a result: `{ ok: true, body }` for a 2xx whose body reads, else `{ ok: false, status,
+ * body }` for core.js to throw as an ApiError: the failed answer's own body, or for a 2xx that is
+ * no JSON the `UNREADABLE` refusal (a good answer nobody can read is not a success).
+ * @param {number} status
+ * @param {boolean} ok whether the status was 2xx
+ * @param {string} text the body
+ * @returns {{ ok: true, body: any } | { ok: false, status: number, body: any }}
+ */
+export function answerOf(status, ok, text) {
+  const body = parseBody(text, ok);
+  if (body === undefined) return { ok: false, status, body: { error: UNREADABLE } };
+  return ok ? { ok: true, body } : { ok: false, status, body };
+}
+
+/**
  * "Couldn't <what>: <why>", or the sentence of the call's own for the status (`own`: { status: sentence }).
  * @param {string} what
  * @param {Failure | null | undefined} e

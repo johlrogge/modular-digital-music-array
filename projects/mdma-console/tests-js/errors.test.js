@@ -1,5 +1,5 @@
 // How a failed request is told: one class per kind of failure, one wording per class.
-import { classify, conflictCurrent, failure, isConflict, isDown, isGone, isNetwork, nodeSaid, nodeWords, reason } from "../static/js/errors.js";
+import { classify, conflictCurrent, failure, isConflict, isDown, isGone, isNetwork, nodeSaid, nodeWords, parseBody, answerOf, UNREADABLE, reason } from "../static/js/errors.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -8,6 +8,35 @@ function same(actual, expected) {
 
 // What core.js ApiError looks like: a status (0: the network failed) and the parsed body, if any.
 const err = (status, error) => ({ status, body: error === undefined ? null : { error }, message: error || "HTTP " + status });
+
+Deno.test("parseBody: nothing is null, JSON is parsed", () => {
+  same(parseBody("", true), null);
+  same(parseBody("", false), null);
+  same(parseBody('{"error":"no"}', false), { error: "no" });
+  same(parseBody("[1,2]", true), [1, 2]);
+});
+
+Deno.test("parseBody: text that is no JSON is the error of a failed answer, and unreadable for a good one", () => {
+  same(parseBody("Bad gateway", false), { error: "Bad gateway" });
+  same(parseBody("<html>", true), undefined);
+});
+
+Deno.test("answerOf: a 2xx that reads is the body, an empty one is null", () => {
+  same(answerOf(200, true, '{"a":1}'), { ok: true, body: { a: 1 } });
+  same(answerOf(204, true, ""), { ok: true, body: null });
+});
+
+Deno.test("answerOf: a failed answer keeps its status and body, and its plain text is the error", () => {
+  same(answerOf(409, false, '{"error":"busy"}'), { ok: false, status: 409, body: { error: "busy" } });
+  same(answerOf(502, false, "Bad gateway"), { ok: false, status: 502, body: { error: "Bad gateway" } });
+});
+
+Deno.test("answerOf: a 2xx that is no JSON is a failure that says it could not be read", () => {
+  const a = answerOf(200, true, "<html>");
+  same(a, { ok: false, status: 200, body: { error: UNREADABLE } });
+  same(UNREADABLE, "The node's answer could not be read.");
+  same(reason({ status: a.status, body: a.body }), UNREADABLE);
+});
 
 Deno.test("classify: status 0 is the network", () => {
   same(classify(err(0, "offline")), "network");

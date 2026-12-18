@@ -1,0 +1,143 @@
+// The overview strip of a track (ADR-054 section 5, ADR-067 section 2): the waveform when the track has a
+// spectrum, else a plain bar, with phrase lines, cue markers and a head (the playhead of a preview, the
+// cursor of the editor), and the visible window when one is given. Never beats or bars: those belong to
+// a zoomed-in view. The node says where everything is; this only draws it. The preview timeline
+// (timeline.js) and the editor (editor.js) both use it.
+//
+// The waveform is rendered off screen when the width or profile is new and copied to the canvas on every
+// paint (waveform.js caches the tiles and surfaces), so a redraw per player event only copies a surface.
+import { h } from "./core.js";
+import { prepareSurface, releaseSpectrum, retainSpectrum } from "./waveform.js";
+import { chosenProfile, computeNote, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
+
+const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
+
+/** A resize settles for this long before the waveform is rendered at the new size (a drag fires many). */
+const RESIZE_MS = 120;
+
+/** The style that puts a marker at `ms` along a strip of `span` ms: the one rule for phrase lines, cues and pins. */
+export const leftAt = (ms, span) => "left:" + fracOf(ms, span) * 100 + "%";
+
+/** The phrase starts (ms) of a timeline body: none without a grid. */
+export const phrasesOf = (data) => (data.grid ? data.grid.phrases_ms : []);
+
+/**
+ * The row under a strip that says what is the matter with the waveform: an error, or for a track without a
+ * spectrum what the compute `state` allows (computeNote) with a "Compute waveform" button when `onCompute` is
+ * given. For a track with a waveform it holds `picker` (the profile picker), if any. [] when it has nothing to say.
+ */
+export function waveformRow(spec, { state, picker, onCompute }) {
+  let kids;
+  if (spec.error) kids = [h("span", { class: "kicker", role: "alert", text: "Waveform unavailable (" + (spec.error.status || "offline") + ")" })];
+  else if (spec.meta) kids = [picker];
+  else {
+    const { note, action } = computeNote(state);
+    kids = [note ? h("span", { class: "kicker", role: "status", text: note }) : null, action && onCompute ? h("button", { class: "btn ghost", onclick: (e) => ((e.currentTarget.disabled = true), onCompute()) }, ["Compute waveform"]) : null];
+  }
+  return kids.some(Boolean) ? [h("div", { class: "tl-wf-row" }, kids)] : []; // replaceChildren would print a null
+}
+
+/**
+ * Build the strip. `phrases_ms` and `cues` ({ at_ms }) are drawn as given; `span()` is the one duration (ms)
+ * of waveform, lines and click; `spec` is { meta, url, profiles } or { meta: null } or { error }.
+ * `onPick(frac, e)` is called for a click on the strip (0..1 along it); `onFail(e)` when a tile fails to load.
+ * Returns { el, start, paint, setProfile, profile, stop }: put `el` on the page, then call start() (it
+ * needs the size) and paint({ head, played }, visible) on every tick: `head` is where the head line goes and
+ * `played` how much of the strip is dimmed (a playhead passes both; a cursor only the head), both 0..1;
+ * `visible` is { from_ms, to_ms } or omitted.
+ */
+export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }) {
+  const meta = spec.meta || null;
+  const at = (ms) => leftAt(ms, span());
+  const fill = meta ? null : h("div", { class: "tl-fill" });
+  const head = h("i", { class: "tl-head" });
+  const canvas = meta ? h("canvas", { class: "tl-canvas" }) : null;
+  const win = h("i", { class: "tl-win", hidden: true });
+  const el = h("div", { class: meta ? "tl-bar wf" : "tl-bar", title }, [
+    canvas,
+    fill,
+    ...phrases_ms.map((ms) => h("i", { class: "tl-phrase", style: at(ms) })),
+    ...cues.map((c) => h("i", { class: "tl-tick", style: at(c.at_ms) })),
+    win,
+    head,
+  ]);
+  el.addEventListener("click", (e) => {
+    const r = el.getBoundingClientRect();
+    if (!span() || !r.width) return;
+    onPick(fracOf(e.clientX - r.left, r.width), e);
+  });
+
+  let profile = meta ? chosenProfile(spec.profiles) : null;
+  let shown = null; // { surface, w, h, id } on the canvas now
+  let played = 0;
+  let renderSeq = 0; // the newest render wins: an older one finishing late must not overwrite it
+  let stopped = false;
+  let held = false; // the spectrum is retained (start() was called, stop() was not)
+  let ro = null; // the size observer, when there is a waveform
+  let settle = null; // the timer of the debounced render
+  const frame = () => shown && paintFrame(canvas.getContext("2d"), shown.surface, shown.w, shown.h, played);
+  const render = async () => {
+    const cssW = el.clientWidth;
+    if (!meta || !cssW) return;
+    const dpr = window.devicePixelRatio || 1;
+    const [w, hh] = [devicePx(cssW, dpr), devicePx(el.clientHeight, dpr)];
+    if (shown && shown.w === w && shown.h === hh && shown.id === profile.id) return;
+    const ticket = ++renderSeq;
+    const id = profile.id;
+    let done;
+    try {
+      done = await prepareSurface(spec.url, profile, w, hh, makeSurface);
+    } catch (e) {
+      // A tile failed (not kept, so the next draw asks again): say so instead of an empty strip.
+      if (!stopped && el.isConnected) onFail(e);
+      return;
+    }
+    if (!done || ticket !== renderSeq || stopped || !el.isConnected) return;
+    canvas.width = w; // sizing clears the canvas
+    canvas.height = hh;
+    shown = { surface: done.surface, w, h: hh, id };
+    frame();
+  };
+
+  return {
+    el,
+    start() {
+      if (meta) {
+        retainSpectrum(spec.url); // on screen: not evicted by other tracks' spectra until stop()
+        held = true;
+      }
+      if (meta && typeof ResizeObserver !== "undefined") {
+        ro = new ResizeObserver(() => {
+          clearTimeout(settle);
+          settle = setTimeout(render, RESIZE_MS);
+        });
+        ro.observe(el);
+      }
+      render();
+    },
+    paint({ head: headFrac, played: playedFrac }, visible = null) {
+      played = playedFrac;
+      head.style.left = headFrac * 100 + "%";
+      if (fill) fill.style.width = played * 100 + "%";
+      win.hidden = !visible;
+      if (visible) {
+        const from = fracOf(visible.from_ms, span());
+        win.style.left = from * 100 + "%";
+        win.style.width = (fracOf(visible.to_ms, span()) - from) * 100 + "%";
+      }
+      if (meta) frame();
+    },
+    setProfile(p) {
+      profile = p;
+      render();
+    },
+    profile: () => profile,
+    stop() {
+      stopped = true;
+      if (held) releaseSpectrum(spec.url);
+      held = false;
+      clearTimeout(settle);
+      if (ro) ro.disconnect();
+    },
+  };
+}

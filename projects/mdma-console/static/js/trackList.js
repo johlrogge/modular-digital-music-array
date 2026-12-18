@@ -12,27 +12,11 @@
 // Nothing here runs at import time.
 import { h, store, onView } from "./core.js";
 import { sortTracks } from "./logic.js";
+import { browserStorage } from "./storage.js";
+import { captureDrag } from "./pointer.js";
 import { pagedList, emptyNote, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, MAX_PX } from "./trackListLogic.js";
-
-/** localStorage that never throws (private mode, quota): a width that cannot be kept is just not kept. */
-const browserStorage = {
-  get(key) {
-    try {
-      return localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  },
-  set(key, value) {
-    try {
-      localStorage.setItem(key, value);
-    } catch {
-      /* not kept */
-    }
-  },
-};
 
 /** How far one arrow key press moves a column's edge, in px. */
 const KEY_STEP = 8;
@@ -73,16 +57,12 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
     e.preventDefault();
     e.stopPropagation();
     if (drag.active) drag.active();
-    handle.setPointerCapture(e.pointerId);
     const from = items().indexOf(li);
     const scroller = scrollerOf(ul);
     const line = h("div", { class: "tlist-drop", "aria-hidden": "true", hidden: "" });
-    ul.appendChild(line);
-    li.classList.add("dragging");
     let to = from;
     let y = e.clientY;
     let raf = 0;
-    let over = false;
     const aim = () => {
       const all = items();
       to = dropIndex(y, all.map((it) => { const r = it.getBoundingClientRect(); return r.top + r.height / 2; }), from);
@@ -104,36 +84,29 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
       else window.scrollBy(0, step);
       aim();
     };
-    const move = (ev) => {
-      y = ev.clientY;
-      aim();
-    };
-    const end = (commit) => {
-      if (over) return;
-      over = true;
-      drag.active = null;
-      cancelAnimationFrame(raf);
-      handle.removeEventListener("pointermove", move);
-      handle.removeEventListener("pointerup", up);
-      handle.removeEventListener("pointercancel", cancel);
-      handle.removeEventListener("lostpointercapture", cancel);
-      document.removeEventListener("keydown", key, true);
-      line.remove();
-      li.classList.remove("dragging");
-      if (commit && to !== from) reorder.onMove(...moveTargets(rows, from, to));
-    };
-    const up = () => end(true);
-    const cancel = () => end(false);
     const key = (ev) => {
       if (ev.key !== "Escape") return;
       ev.preventDefault();
-      end(false);
+      cancel();
     };
+    const cancel = captureDrag(handle, e, {
+      move: (ev) => {
+        y = ev.clientY;
+        aim();
+      },
+      end: (commit) => {
+        drag.active = null;
+        cancelAnimationFrame(raf);
+        document.removeEventListener("keydown", key, true);
+        line.remove();
+        li.classList.remove("dragging");
+        if (commit && to !== from) reorder.onMove(...moveTargets(rows, from, to));
+      },
+    });
+    // Captured first: if the pointer cannot be captured nothing below has run and nothing is left behind.
     drag.active = cancel;
-    handle.addEventListener("pointermove", move);
-    handle.addEventListener("pointerup", up);
-    handle.addEventListener("pointercancel", cancel);
-    handle.addEventListener("lostpointercapture", cancel);
+    ul.appendChild(line);
+    li.classList.add("dragging");
     document.addEventListener("keydown", key, true);
     raf = requestAnimationFrame(tick);
   });
@@ -235,26 +208,16 @@ export function trackList(container, rows, o = {}) {
       if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
-      rz.setPointerCapture(e.pointerId);
       use();
       const x0 = e.clientX;
       const dragBy = trade() || (() => {});
-      let over = false;
-      const move = (ev) => dragBy(ev.clientX - x0);
-      const done = () => {
-        if (over) return;
-        over = true;
-        rz.removeEventListener("pointermove", move);
-        rz.removeEventListener("pointerup", done);
-        rz.removeEventListener("pointercancel", done);
-        rz.removeEventListener("lostpointercapture", done);
-        if (document.activeElement !== rz) release();
-        keep();
-      };
-      rz.addEventListener("pointermove", move);
-      rz.addEventListener("pointerup", done);
-      rz.addEventListener("pointercancel", done);
-      rz.addEventListener("lostpointercapture", done);
+      captureDrag(rz, e, {
+        move: (ev) => dragBy(ev.clientX - x0),
+        end: () => {
+          if (document.activeElement !== rz) release();
+          keep();
+        },
+      });
     });
     rz.addEventListener("keydown", (e) => {
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {

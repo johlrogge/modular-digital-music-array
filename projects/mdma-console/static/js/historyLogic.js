@@ -3,6 +3,7 @@
 // node's library folds the plays (library_projection); nothing here counts anything. Pure: the loader
 // takes the request as a parameter, so queue.js wires it to api() and the tests to a stub.
 import { ago } from "./format.js";
+import { loader } from "./flow.js";
 import { placeholderTrack } from "./logic.js";
 
 /** Plays in a page: the first, and each More. */
@@ -12,7 +13,7 @@ export const HISTORY_PAGE = 50;
  * @typedef {{ hash: string, at_ms: number }} Play
  * @typedef {{ plays: Play[], next: Play | null }} Page
  * @typedef {"reload" | "more"} Op
- * @typedef {{ rows: Play[], next: Play | null, loaded: boolean, busy: boolean, error: string | null, failed: Op | null, more: boolean }} HistoryState
+ * @typedef {{ rows: Play[], next: Play | null, loaded: boolean, busy: boolean, error: unknown, failed: Op | null, more: boolean }} HistoryState (`error` is what the request threw, for errors.js to tell)
  */
 
 /**
@@ -27,59 +28,35 @@ export const historyUrl = (before) =>
  * The loader of the history: `get(path)` resolves the parsed page `{ plays, next }` (or rejects with
  * an Error). `reload()` starts over from the newest; `more()` fetches the page after the last play
  * shown. An answer that comes after a reload began is dropped. A failed page keeps the rows, says why
- * in `error` and which operation failed in `failed` ("reload": the first page or a start over; "more");
+ * in `error` (what the request threw) and which operation failed in `failed` ("reload": the first page or a start over; "more");
  * `retry()` runs that operation again. `onChange` is called after every change.
  * @param {(path: string) => Promise<Page>} get
  * @param {() => void} [onChange]
  */
 export function historyLoader(get, onChange = () => {}) {
-  /** @type {Play[]} */
-  let rows = [];
-  /** @type {Play | null} */
-  let next = null;
-  let loaded = false;
-  let busy = false;
-  /** @type {string | null} */
-  let error = null;
-  /** @type {Op | null} */
-  let failed = null;
-  let token = 0;
-
-  /** @param {Op} op */
-  async function run(op) {
-    const append = op === "more";
-    const mine = ++token;
-    busy = true;
-    onChange();
-    try {
-      const body = await get(historyUrl(append ? next : null));
-      if (mine !== token) return;
-      rows = append ? rows.concat(body.plays) : body.plays;
-      next = body.next;
-      loaded = true;
-      error = null;
-      failed = null;
-    } catch (e) {
-      if (mine !== token) return;
-      error = e instanceof Error ? e.message : String(e);
-      failed = op;
-    }
-    busy = false;
-    onChange();
-  }
+  const base = loader(async (/** @type {Op} */ op, /** @type {{ rows: Play[], next: Play | null } | null} */ had) => {
+    const append = op === "more" && had !== null;
+    const body = await get(historyUrl(append ? had.next : null));
+    return { rows: append ? had.rows.concat(body.plays) : body.plays, next: body.next };
+  }, onChange);
 
   const more = async () => {
-    if (busy || !loaded || next === null) return;
-    await run("more");
+    const { busy, value } = base.state();
+    if (busy || value === null || value.next === null) return;
+    await base.reload("more");
   };
 
   return {
     /** @returns {HistoryState} */
-    state: () => ({ rows, next, loaded, busy, error, failed, more: loaded && next !== null }),
-    reload: () => run("reload"),
+    state: () => {
+      const { kind, value, busy, error, arg } = base.state();
+      const next = value ? value.next : null;
+      return { rows: value ? value.rows : [], next, loaded: value !== null, busy, error, failed: kind === "failed" ? arg : null, more: value !== null && next !== null };
+    },
+    reload: () => base.reload("reload"),
     more,
     /** Run again what failed; nothing when nothing did. */
-    retry: () => (failed === "more" ? more() : failed === "reload" ? run("reload") : Promise.resolve()),
+    retry: base.retry,
   };
 }
 

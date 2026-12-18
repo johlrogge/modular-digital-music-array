@@ -19,6 +19,13 @@ export function fmt(secs) {
 }
 
 /**
+ * A position in a track as "m:ss / m:ss" (position, then length), or just the position when the length is unknown (0).
+ * @param {number} posMs
+ * @param {number} totalMs
+ */
+export const clockText = (posMs, totalMs) => fmt(Math.floor(posMs / 1000)) + (totalMs ? " / " + fmt(totalMs / 1000) : "");
+
+/**
  * A length in seconds as "m:ss", or "h:mm:ss" from an hour up; rounded to the second, never negative.
  * @param {number} secs
  */

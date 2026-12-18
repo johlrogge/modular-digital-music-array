@@ -67,6 +67,31 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/poll.js"),
     },
     Asset {
+        path: "js/flow.js",
+        content_type: JS,
+        body: include_str!("../static/js/flow.js"),
+    },
+    Asset {
+        path: "js/calls.js",
+        content_type: JS,
+        body: include_str!("../static/js/calls.js"),
+    },
+    Asset {
+        path: "js/keys.js",
+        content_type: JS,
+        body: include_str!("../static/js/keys.js"),
+    },
+    Asset {
+        path: "js/storage.js",
+        content_type: JS,
+        body: include_str!("../static/js/storage.js"),
+    },
+    Asset {
+        path: "js/pointer.js",
+        content_type: JS,
+        body: include_str!("../static/js/pointer.js"),
+    },
+    Asset {
         path: "js/destructive.js",
         content_type: JS,
         body: include_str!("../static/js/destructive.js"),
@@ -196,6 +221,21 @@ const ASSETS: &[Asset] = &[
         path: "js/workbench.js",
         content_type: JS,
         body: include_str!("../static/js/workbench.js"),
+    },
+    Asset {
+        path: "js/overview.js",
+        content_type: JS,
+        body: include_str!("../static/js/overview.js"),
+    },
+    Asset {
+        path: "js/editorKeys.js",
+        content_type: JS,
+        body: include_str!("../static/js/editorKeys.js"),
+    },
+    Asset {
+        path: "js/editor.js",
+        content_type: JS,
+        body: include_str!("../static/js/editor.js"),
     },
     Asset {
         path: "js/timeline.js",
@@ -440,8 +480,10 @@ mod tests {
     // Raised 207 to 208 KiB for Preview in every track menu (ADR-031 A6) and the queue settle guard; measured 212164 B
     // Raised 208 to 210 KiB for Recently played in the queue view (ADR-017 §2.10); measured 214945 B
     // Raised 210 to 211 KiB with the listen-along estimator (#233) merged in; measured 215693 B
-    // Raised 211 to 214 KiB for one listen-along switch per browser (tabs tell each other, claim tie-break); measured 218318 B
-    const JS_BUDGET_GZ: usize = 214 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 211 to 217 KiB with the grid editor mode shell (1e-1); measured 221241 B
+    // Raised 217 to 222 KiB with the shared console helpers merged in; measured 227083 B
+    // Raised 222 to 225 KiB with one listen-along switch per browser merged in; measured 230378 B
+    const JS_BUDGET_GZ: usize = 225 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
