@@ -296,6 +296,8 @@ pub async fn mute(State(state): State<Arc<AppState>>, Json(req): Json<MuteReques
 #[derive(Debug, Deserialize)]
 pub struct PreviewRequest {
     hash: Option<String>,
+    /// Where the preview starts (ms into the track); absent, at the start.
+    from_ms: Option<u64>,
 }
 
 /// The one policy of every transport route (pause, resume, preview, back, seek): a refusal by
@@ -309,7 +311,8 @@ fn transport_failed(failure: &PlaybackFailure) -> Reply {
     }
 }
 
-/// `POST /api/preview {hash}`: play the track at once on deck A, holding what is audible to go
+/// `POST /api/preview {hash, from_ms?}`: play the track at once on deck A (from `from_ms`, a seek
+/// before any audio; absent, from the start), holding what is audible to go
 /// back to (ADR-031), and answer like `GET /api/player`. The hash is resolved like every hash
 /// bound for playback.
 /// Replies: 400 without a hash, 422 for a hash the library does not know (nothing is sent), 409
@@ -323,6 +326,7 @@ pub async fn preview(
         Ok(h) => h,
         Err(response) => return response,
     };
+    let from_ms = req.from_ms.map(PositionMs::new);
     let resolver = Arc::clone(&state);
     respond(
         gw(&state, move |client| {
@@ -331,6 +335,7 @@ pub async fn preview(
                     let command = Command::Preview {
                         deck: Deck::A,
                         hash: resolved.remove(0).into(),
+                        from_ms,
                     };
                     then_player(client, &command, transport_failed)
                 }
@@ -1769,9 +1774,39 @@ mod tests {
             .filter(|c| matches!(c, Command::Preview { .. }))
             .collect();
         assert!(
-            matches!(&previews[..], [Command::Preview { deck: Deck::A, hash }] if hash.as_str() == A),
+            matches!(&previews[..], [Command::Preview { deck: Deck::A, hash, from_ms: None }] if hash.as_str() == A),
             "{previews:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn previewing_from_a_position_sends_it_with_the_preview() {
+        let gw = playback_script(Some(A), &[], never);
+        let res = preview_call(&gw, json!({"hash": SHORT_A, "from_ms": 30_000})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let previews: Vec<_> = gw
+            .commands()
+            .into_iter()
+            .filter(|c| matches!(c, Command::Preview { .. }))
+            .collect();
+        assert!(
+            matches!(&previews[..], [Command::Preview { from_ms: Some(p), .. }] if *p == PositionMs::new(30_000)),
+            "{previews:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_that_is_no_position_is_refused_and_sends_nothing() {
+        let gw = playback_script(Some(A), &[], never);
+        for from_ms in [json!(-1), json!("soon"), json!(1.5)] {
+            let res = preview_call(&gw, json!({"hash": SHORT_A, "from_ms": from_ms})).await;
+            assert!(
+                res.status().is_client_error(),
+                "{from_ms}: {}",
+                res.status()
+            );
+        }
+        assert!(gw.commands().is_empty());
     }
 
     #[tokio::test]

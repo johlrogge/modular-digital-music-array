@@ -4,20 +4,24 @@
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it). A click in either moves the cursor; + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
-// It is read-only: it edits nothing and sends nothing to playback. The cursor is not a playhead: nothing is
-// dimmed behind it.
+// It edits nothing. Opening it and moving the cursor never touch playback; only Space does: it starts the
+// console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
+// stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
+// playhead (--ed-playhead) apart from the cursor, and leaving the editor ends it. The cursor is not a playhead:
+// nothing is dimmed behind it.
 //
 // While it is open no key reaches the page: a capture listener on window, there only while the editor is
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
-import { $$, h, toast } from "./core.js";
-import { DEFAULT_ZOOM, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, viewWindow, zoomBy } from "./editorLogic.js";
+import { $$, actions, h, store, toast } from "./core.js";
+import { DEFAULT_ZOOM, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
 import { clockText } from "./format.js";
-import { motionTarget, trackTitle } from "./logic.js";
+import { isPreviewOf, motionTarget, trackTitle } from "./logic.js";
 import { overview, phrasesOf, waveformRow } from "./overview.js";
+import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
 import { releaseTimeline, withTimeline } from "./timeline.js";
 import { fracOf, spanMs } from "./waveformDraw.js";
@@ -65,12 +69,23 @@ export function openEditor(track, returnFocus) {
   let keys = initialKeys();
   let zoomSec = Number(zoomPref.read());
   let repaint = () => {}; // draws both views and the clock, once there are views
+  let paintScroll = () => {}; // draws the scrolling view (cursor and playhead), once there is one
+  let head = null; // the preview playhead as last drawn
+  let mine = false; // the editor sent a preview and no stop since (true before the node has answered): editorLogic previewDecision
+  let confirmed = false; // the node has answered that start
+  const previewing = () => isPreviewOf(track.hash, store.player);
+  // The playhead runs on player.js's clock: draw the scrolling view again when it moved (or appeared, or went),
+  // not on every tick of nothing. A preview that ended by itself is no longer the editor's.
+  const stopProgress = onProgress(() => {
+    if (mine && confirmed && !previewing()) mine = confirmed = false;
+    if (playheadMs(store.player, track.hash, position().pos) !== head) paintScroll();
+  });
   const round = latest();
   const open = round(); // true until the editor closes (a round() starts a new one)
   const time = h("span", { class: "ed-time num" });
   const zoomNote = h("span", { class: "ed-time num", title: "Visible: + zooms in, - zooms out", text: zoomSec + " s" });
   const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key" });
-  const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.keys.join(" ") }), h("dd", { text: r.text })]));
+  const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
   const body = h("div", { class: "ed-overview" }, [h("span", { class: "kicker", text: "Loading" })]);
   const title = trackTitle(track);
   const el = h("div", { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" }, [
@@ -78,13 +93,31 @@ export function openEditor(track, returnFocus) {
     help,
     body,
   ]);
+  /** The editor's preview follows the cursor: seek it there (exactly; the node refuses a seek for another track). */
+  const followCursor = () => mine && seekTo(cursorMs, { placement: "free", hash: track.hash });
   const moveTo = (ms) => {
     cursorMs = ms;
     repaint();
+    followCursor();
   };
   const jump = (ms) => {
     ({ cursorMs, back } = jumpTo(cursorMs, ms));
     repaint();
+    followCursor();
+  };
+  /** Stop the preview (the editor's intent ends at once, not when the node answers). */
+  const stopPreview = () => {
+    mine = confirmed = false;
+    return actions.back();
+  };
+  /** Space: stop or start the preview (editorLogic previewDecision). It starts at the cursor: the node seeks before any audio. Nothing else starts one. */
+  const togglePreview = () => {
+    if (previewDecision({ mine, previewing: previewing() }, "toggle") === "stop") return stopPreview();
+    mine = true;
+    return actions.preview(track.hash, title, cursorMs).then((ok) => {
+      if (!ok) mine = false; // refused: nothing is previewing
+      else if (mine) confirmed = true;
+    });
   };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
   const run = (effect, repeat) => {
@@ -97,6 +130,7 @@ export function openEditor(track, returnFocus) {
       zoomNote.textContent = zoomSec + " s";
       repaint();
     } else if (!loaded) return;
+    else if (effect === "preview") togglePreview();
     else if (effect.move) {
       const lines = motionLines(loaded, effect.move);
       const to = motionTarget(lines, cursorMs, effect.dir, effect.n);
@@ -126,6 +160,8 @@ export function openEditor(track, returnFocus) {
   const close = (follow) => {
     round();
     opened = false;
+    stopProgress();
+    if (previewDecision({ mine, previewing: previewing() }, "close") === "stop") stopPreview(); // leaving ends the editor's preview
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("hashchange", onPage);
     for (const view of [ov, sv]) if (view) view.stop();
@@ -147,9 +183,13 @@ export function openEditor(track, returnFocus) {
     loaded = data;
     const span = () => spanMs(spec.meta || null, data.duration_ms);
     const onFail = (e) => show(data, { error: e });
+    paintScroll = () => {
+      head = playheadMs(store.player, track.hash, position().pos);
+      sv.paint({ cursorMs, zoomSec, playheadMs: head });
+    };
     repaint = () => {
       ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(viewWindow(cursorMs, zoomSec), span()));
-      sv.paint({ cursorMs, zoomSec });
+      paintScroll();
       time.textContent = clockText(cursorMs, span());
     };
     ov = overview({

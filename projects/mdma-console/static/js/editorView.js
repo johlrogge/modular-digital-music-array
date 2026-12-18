@@ -15,7 +15,8 @@ import { chosenProfile, devicePx, paintScroll } from "./waveformDraw.js";
  * Build the view of a timeline body `data` and its `spec` ({ meta, url, profiles } or { meta: null } or { error }).
  * `span()` is the one duration (ms); `view` is { cursorMs, zoomSec } to begin with; `onPick(ms)` is called for a
  * click (a track time within the track); `onFail(e)` when a page fails to load. Returns { el, start, paint, stop }:
- * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec }) whenever either changes.
+ * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec, playheadMs }) whenever one
+ * changes (playheadMs: the preview's position, null or absent when none runs; its colour is --ed-playhead).
  */
 export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
   const meta = spec.meta || null;
@@ -26,6 +27,7 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
   let view = first;
   let size = null; // { width, height, dpr } in device pixels, once there is room
   let cursor = ""; // the css colour of the editor's cursor, read once the view is on the page
+  let playhead = ""; // and of the preview's playhead
   let ready = new Map(); // page key -> surface: the pages of the window and their neighbours, and no others
   let asked = new Set(); // page keys out for a surface
   let stopped = false;
@@ -54,13 +56,13 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
 
   const draw = () => {
     if (!size) return;
-    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues });
+    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: view.playheadMs });
     const visible = new Map(now.pages.map((p) => [keyOf(p), p]));
     const near = new Map([...visible, ...neighbourPages(now.pages, span() || 0).map((p) => [keyOf(p), p])]);
     ready = new Map([...ready].filter(([key]) => near.has(key))); // the pages scrolled past are the cache's, not ours
     asked = new Set([...asked].filter((key) => near.has(key)));
     const pages = [...visible].filter(([key]) => ready.has(key)).map(([key, p]) => ({ surface: ready.get(key), x: p.x }));
-    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, pages, lines: now.lines, cues: now.cues });
+    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, head: now.head && { x: now.head.x, colour: playhead }, pages, lines: now.lines, cues: now.cues });
     if (!meta) return;
     const wanted = pages.length === visible.size ? near : visible; // the neighbours once what is in view is there
     for (const [key, p] of wanted) if (!ready.has(key) && !asked.has(key)) ask(p, key);
@@ -87,7 +89,9 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
     el,
     start() {
       release = holdStrip({ el, url: meta ? spec.url : null, onResize: resize });
-      cursor = getComputedStyle(el).getPropertyValue("--ed-cursor").trim() || "#00e5ff";
+      const css = getComputedStyle(el);
+      cursor = css.getPropertyValue("--ed-cursor").trim() || "#00e5ff";
+      playhead = css.getPropertyValue("--ed-playhead").trim() || "#ff9100";
       resize();
     },
     paint(next) {

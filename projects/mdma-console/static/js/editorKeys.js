@@ -11,7 +11,8 @@ import { altGr, typedKey } from "./keys.js";
 /**
  * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
  * documented (its keys are handled by the reducer's own rules).
- * @type {{ keys: string[], text: string, effect?: string | { move: string, dir: number } }[]}
+ * `label` names the keys in the help when they do not show (Space).
+ * @type {{ keys: string[], label?: string, text: string, effect?: string | { move: string, dir: number } }[]}
  */
 export const KEYMAP = [
   { keys: ["j"], text: "Beat back", effect: { move: "beat", dir: -1 } },
@@ -25,6 +26,7 @@ export const KEYMAP = [
   { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars" },
   { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", effect: "mark" },
   { keys: ["''"], text: "Jump back to where the last jump left" },
+  { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", effect: "preview" },
   { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
   { keys: ["-"], text: "Zoom out", effect: "zoom-out" },
   { keys: ["?"], text: "This help", effect: "help" },
@@ -58,7 +60,7 @@ export function keyRoute(e, yielded = false) {
  */
 export function keyOf(e) {
   const typed = altGr(e);
-  return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat };
+  return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
 }
 
 /** @typedef {{ count: string, pending: "'" | null, help: boolean }} KeyState a count being typed, a ' waiting for its letter, the help showing */
@@ -70,14 +72,16 @@ export const pendingText = (s) => s.count || s.pending || "";
 /** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
 const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
 const MARK = /^[a-hA-H]$/;
+/** The keys that press a button, link or field the key went to (its activation keys): that control's, not the editor's. */
+const CONTROL_KEYS = new Set([" ", "Enter"]);
 
 /**
  * One step of the editor's keys: the new state and what to do.
  * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
- * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", { move: "beat" | "bar" |
+ * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", { move: "beat" | "bar" |
  * "phrase" | "memory", dir: 1 | -1, n } or { jump: "A".."H" | "back" }. A held key repeats only moves.
  * @param {KeyState} state
- * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean }} k
+ * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean }} k control: the key went to a button, link or field
  * @returns {{ state: KeyState, effect: any }}
  */
 export function editorKey(state, k) {
@@ -87,7 +91,7 @@ export function editorKey(state, k) {
 
 function step(state, k) {
   const none = { state, effect: "none" };
-  if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta) return none;
+  if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta || (k.control && CONTROL_KEYS.has(k.key))) return none;
   const cleared = { ...state, count: "", pending: null };
   if (k.key === "Escape") {
     if (state.count || state.pending) return { state: cleared, effect: "consumed" };

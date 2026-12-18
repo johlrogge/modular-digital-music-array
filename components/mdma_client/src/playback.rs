@@ -101,7 +101,14 @@ impl PlaybackBackend {
     pub fn preview(&self, deck: Deck, hash: ContentHash) -> Result<(), ClientError> {
         match self {
             PlaybackBackend::Direct(c) => c.preview(deck, hash),
-            PlaybackBackend::Gateway(gw) => gw_command(gw, Command::Preview { deck, hash }),
+            PlaybackBackend::Gateway(gw) => gw_command(
+                gw,
+                Command::Preview {
+                    deck,
+                    hash,
+                    from_ms: None,
+                },
+            ),
         }
     }
 

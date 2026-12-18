@@ -33,7 +33,7 @@ import { match, parseHash } from "./routeMatch.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
-import { exclusive, requestGuard } from "./flow.js";
+import { exclusive, requestGuard, sequence } from "./flow.js";
 
 /* ============================================================ store + events */
 
@@ -966,22 +966,25 @@ async function setEnergy(tracks, level, subject) {
 // node, which holds every rule (where a seek lands, what a preview goes back to, what it refuses),
 // and applies the player the node answers with. A refusal (409) is toasted in the node's own words.
 // Each resolves true when the node did it, false after toasting why not. One request at a time:
-// one made while another is out is dropped (false, no toast), as a held key would send many.
+// one made while another is out follows flow.js `sequence`, the one guard of every player POST: `when:
+// "drop"` (pause, resume, mute, skip, start: a double click) is refused, false and no toast; `when: "wait"`
+// (seek, preview, back) takes the single waiting slot, the newest replacing an older one, so a held key
+// leaves playback where the last key put it and a stop is never lost to a seek. A request that no longer
+// applies when its turn comes (`still`) is not sent.
 
-let transportBusy = false;
+const lane = sequence();
 
-async function playerAction(path, body, what) {
-  if (transportBusy) return false;
-  transportBusy = true;
-  try {
-    applyPlayer(await api(path, { method: "POST", body }));
-    return true;
-  } catch (e) {
-    toast(isConflict(e) ? nodeWords(e) : failure(what, e));
-    return false;
-  } finally {
-    transportBusy = false;
-  }
+/** POST `body` to `path` in the lane and apply the player it answers with. @param {string} path @param {any} body @param {string} what @param {{ when?: "drop" | "wait", still?: () => boolean }} [how] */
+function playerAction(path, body, what, how) {
+  return lane(async () => {
+    try {
+      applyPlayer(await api(path, { method: "POST", body }));
+      return true;
+    } catch (e) {
+      toast(isConflict(e) ? nodeWords(e) : failure(what, e));
+      return false;
+    }
+  }, how);
 }
 
 /** What the player says it plays, for a toast. */
@@ -1003,13 +1006,25 @@ export const actions = {
     return ok;
   },
   /** Idle with a non-empty queue: start the queue. */
-  async start() {
-    const body = await queueCall("/api/start", {}, "Already playing");
-    if (!body) return false;
-    if (Array.isArray(body.queue)) applyQueue(body.queue);
-    refreshPlayer();
-    return true;
-  },
+  start: () =>
+    lane(async () => {
+      const body = await queueCall("/api/start", {}, "Already playing");
+      if (!body) return false;
+      if (Array.isArray(body.queue)) applyQueue(body.queue);
+      refreshPlayer();
+      return true;
+    }),
+  /** Skip to the next track (the player is refetched after). */
+  skip: () =>
+    lane(async () => {
+      try {
+        await api("/player/skip", { method: "POST" });
+      } catch (e) {
+        toast(isConflict(e) ? nodeWords(e) : failure("skip", e, { 409: "The player is busy" }));
+      }
+      refreshPlayer();
+      return true;
+    }),
   editQueue,
   /** Mark the track `hash` (named `subject` in the toast) with `mark` ("liked" by default). Toast says "Liked “X”", with Undo when it changed. */
   mark: (hash, subject, mark = LIKED) => setMark("mark", hash, subject, mark),
@@ -1023,24 +1038,25 @@ export const actions = {
   mute: (muted) => playerAction("/api/mute", { muted }, muted ? "mute" : "unmute"),
   /** Resume what is paused (the preview, while one runs). */
   resume: () => playerAction("/api/resume", {}, "resume"),
-  /** Play the track `hash` (named `subject`) at once over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */
-  async preview(hash, subject) {
-    const ok = await playerAction("/api/preview", { hash }, "preview");
+  /** Play the track `hash` (named `subject`) at once (from `fromMs` into it when given; a seek before any audio, not a play then seek) over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */
+  async preview(hash, subject, fromMs) {
+    const ok = await playerAction("/api/preview", fromMs == null ? { hash } : { hash, from_ms: Math.round(fromMs) }, "preview", { when: "wait" });
     if (ok) toast("Previewing “" + subject + "”", actions.back, "Back");
     return ok;
   },
   /** End the preview and go back to what it held (stop, when it held nothing). Toast says where it went. */
   async back() {
-    const ok = await playerAction("/api/preview/back", {}, "go back");
+    const ok = await playerAction("/api/preview/back", {}, "go back", { when: "wait" });
     if (ok) toast(store.player.now ? "Back to “" + nowTitle() + "”" : "Preview stopped");
     return ok;
   },
   /**
    * Move the audible track: { to_ms, placement: "snap"|"free", hash? } or { by_beats, hash? }. The
    * node snaps to the beat or places freely as asked. With `hash` it refuses (409) unless that
-   * track is the audible one, so a seek meant for a preview that just ended moves nothing.
+   * track is the audible one, so a seek meant for a preview that just ended moves nothing. It is also
+   * checked when its turn comes: one for a track that is no longer audible is not sent at all.
    */
-  seek: (body) => playerAction("/api/seek", body, "seek"),
+  seek: (body) => playerAction("/api/seek", body, "seek", { when: "wait", still: () => !body.hash || store.player.now === body.hash }),
 };
 
 /** How many event subscriptions and routes exist, and whether a fallback is set: for tests that importing registers nothing. */

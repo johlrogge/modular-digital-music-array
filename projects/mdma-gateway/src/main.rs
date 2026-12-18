@@ -2136,6 +2136,7 @@ mod tests {
                 request: Command::Preview {
                     deck: Deck::A,
                     hash: hash.clone(),
+                    from_ms: None,
                 },
             },
         );
@@ -2150,7 +2151,7 @@ mod tests {
         );
         assert!(matches!(
             commands.recv().unwrap(),
-            Command::Preview { deck: Deck::A, hash: h } if h == hash
+            Command::Preview { deck: Deck::A, hash: h, from_ms: None } if h == hash
         ));
 
         let end = ask(
@@ -2171,6 +2172,45 @@ mod tests {
         assert!(matches!(
             commands.recv().unwrap(),
             Command::EndPreview { deck: Deck::A }
+        ));
+    }
+
+    /// A preview's start position crosses the gateway to playback unchanged.
+    #[test]
+    fn a_preview_start_position_passes_through_the_gateway() {
+        use media_protocol::{Command, ContentHash, Deck, PositionMs, Response};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let hash = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
+
+        let preview = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::Preview {
+                    deck: Deck::A,
+                    hash: hash.clone(),
+                    from_ms: Some(PositionMs::new(30_000)),
+                },
+            },
+        );
+        assert!(
+            matches!(
+                preview,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            commands.recv().unwrap(),
+            Command::Preview { deck: Deck::A, hash: h, from_ms: Some(p) }
+                if h == hash && p == PositionMs::new(30_000)
         ));
     }
 

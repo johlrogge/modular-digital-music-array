@@ -78,6 +78,62 @@ export function exclusive(onChange = () => {}) {
 }
 
 /**
+ * One run at a time, the newest waiting: `run(fn)` while another is out does not call `fn` yet; it waits, and a
+ * newer `run` replaces it (the replaced one resolves undefined, never called). When the current run settles the
+ * waiting one is sent, so the last thing asked is always what ends up done (a held key's seeks). A throw goes to
+ * its own caller and does not stop the one waiting. `busy()` says whether one is out.
+ */
+export function latestWins() {
+  let busy = false;
+  /** @type {{ fn: () => any, resolve: (v: any) => void } | null} */
+  let waiting = null;
+  /**
+   * @template T
+   * @param {() => Promise<T> | T} fn
+   * @returns {Promise<T | undefined>}
+   */
+  async function run(fn) {
+    if (busy) {
+      waiting?.resolve(undefined);
+      return new Promise((resolve) => (waiting = { fn, resolve }));
+    }
+    busy = true;
+    try {
+      return await fn();
+    } finally {
+      busy = false;
+      const next = waiting;
+      waiting = null;
+      if (next) next.resolve(run(next.fn));
+    }
+  }
+  return { busy: () => busy, run };
+}
+
+/**
+ * The one lane of requests that must not overlap (the player's POSTs). `lane(run, { when, still })`:
+ * - `when: "drop"` (default): refused while one is out or waiting, resolves false without calling `run` (a
+ *   double click or a held key sends one).
+ * - `when: "wait"`: takes the single waiting slot, replacing an older waiting one (which resolves true: the
+ *   newer stands in for it). What was asked last is what is done, and a stop is never lost to a seek.
+ * `still()` is asked when the turn comes, right before `run`: false means it no longer applies; `run` is not
+ * called and the request resolves true.
+ */
+export function sequence() {
+  const lane = latestWins();
+  /**
+   * @template T
+   * @param {() => Promise<T> | T} run
+   * @param {{ when?: "drop" | "wait", still?: () => boolean }} [how]
+   * @returns {Promise<T | boolean>}
+   */
+  return (run, { when = "drop", still = () => true } = {}) => {
+    if (when === "drop" && lane.busy()) return Promise.resolve(false);
+    return lane.run(() => (still() ? run() : true)).then((answer) => answer ?? true);
+  };
+}
+
+/**
  * @typedef {{ kind: "loading" | "ready" | "failed", value: any, error: unknown, busy: boolean, arg: any }} LoadState
  *   loading: nothing has answered yet; ready: the last answer is the value; failed: the last try failed
  *   (`error` is what it threw, for errors.js to tell) and `value` is still the last answer, or null.

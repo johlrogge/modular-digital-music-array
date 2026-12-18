@@ -118,9 +118,13 @@ pub enum Command {
     /// holds that track, its position and its transport, and goes back to it
     /// when the preview ends by itself or on `EndPreview`. Previewing again
     /// replaces the preview and keeps the hold. A preview is not a play.
+    /// `from_ms` starts it there (a seek applied before any audio; kept within
+    /// the track like `Seek`); absent, it starts at the start.
     Preview {
         deck: Deck,
         hash: ContentHash,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_ms: Option<PositionMs>,
     },
     /// End the preview and restore what was held. A no-op when nothing is
     /// previewing. Answers `ResponseData::NowPlaying` with the track that is
@@ -494,12 +498,28 @@ mod tests {
         let preview = Command::Preview {
             deck: Deck::A,
             hash: hash.clone(),
+            from_ms: None,
         };
         let json = serde_json::to_string(&preview).unwrap();
+        // Absent start: the wire form of every older client, unchanged.
         assert_eq!(json, r#"{"preview":{"deck":"A","hash":"9fb4105e"}}"#);
         assert!(matches!(
             serde_json::from_str::<Command>(&json).unwrap(),
-            Command::Preview { deck: Deck::A, hash: h } if h == hash
+            Command::Preview { deck: Deck::A, hash: h, from_ms: None } if h == hash
+        ));
+        let from = Command::Preview {
+            deck: Deck::A,
+            hash: hash.clone(),
+            from_ms: Some(PositionMs::new(30_000)),
+        };
+        let json = serde_json::to_string(&from).unwrap();
+        assert_eq!(
+            json,
+            r#"{"preview":{"deck":"A","hash":"9fb4105e","from_ms":30000}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::Preview { from_ms: Some(p), .. } if p == PositionMs::new(30_000)
         ));
         assert_eq!(preview.hashes_held(), vec![&hash]);
         assert!(preview.check_canonical().is_err(), "a prefix is refused");

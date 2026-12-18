@@ -712,7 +712,7 @@ button.bc-badge{cursor:pointer}
 .ed-overview .tl-bar{height:160px}
 /* The editor's cursor is one colour: the overview's head (here) and the scrolling view's cursor (editorView.js reads this property).
    Cue colours are not shared: the overview draws them as white DOM ticks, the canvas in waveformDraw.js CUE_COLOUR. */
-.editor{--ed-cursor:#00e5ff}
+.editor{--ed-cursor:#00e5ff;--ed-playhead:#ff9100}
 .ed-overview .tl-head{background:var(--ed-cursor)}
 @media (max-width:479px){.ed-overview .tl-bar{height:120px}}
 /* The scrolling zoomed view under the overview (editorView.js): dark like the overview strip, drawn on one canvas. */

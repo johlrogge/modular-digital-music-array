@@ -6,7 +6,7 @@
 //
 // The cursor stays in the middle: the window is `zoom` seconds wide with the cursor at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
-import { NO_GRID, hotCueMs } from "./logic.js";
+import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -14,6 +14,29 @@ import { NO_GRID, hotCueMs } from "./logic.js";
  * @typedef {"phrase" | "bar" | "beat"} LineKind
  * @typedef {import("../../types/api.d.ts").ApiCue} Cue
  */
+
+/**
+ * Where the preview's playhead is in track `hash`: `posMs` while that track is the one previewing, else null (the
+ * cursor is not a playhead: without a preview there is none).
+ * @param {{ now?: string | null, preview?: unknown } | null | undefined} player
+ * @param {string} hash
+ * @param {number} posMs
+ */
+export const playheadMs = (player, hash, posMs) => (isPreviewOf(hash, player) ? posMs : null);
+
+/**
+ * What the editor does about its preview on Space ("toggle") or when it closes ("close"): "start", "stop" or
+ * "none". `mine`: the editor sent a start and no stop since (true before the node has answered); `previewing`:
+ * the node says this track is the preview. Either makes it live, so a stop is never lost to a reply still on
+ * its way, and a track the editor never previewed is left alone.
+ * @param {{ mine: boolean, previewing: boolean }} state
+ * @param {"toggle" | "close"} event
+ * @returns {"start" | "stop" | "none"}
+ */
+export function previewDecision({ mine, previewing }, event) {
+  if (mine || previewing) return "stop";
+  return event === "toggle" ? "start" : "none";
+}
 
 /** The zoom steps: seconds visible, tightest first. */
 export const ZOOMS = [4, 8, 16, 32, 64];
@@ -174,10 +197,12 @@ export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
 /**
  * Everything the scrolling view draws for a window, as plain placements: the pages (to fetch and blit), the lines
  * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines, cues: Cue[] }} view
+ * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window.
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines, cues: Cue[], playheadMs?: number | null }} view
  */
-export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues }) {
+export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null }) {
   return {
+    head: head !== null && head >= win.fromMs && head <= win.toMs ? { x: Math.round(xOf(head, win, widthPx)) } : null,
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: Math.round(xOf(l.ms, win, widthPx)), kind: l.kind })),
     cues: cues

@@ -9,11 +9,11 @@
 // like the theme. While previewing and no text field has the focus: Left / Right step n beats,
 // Shift+Left / Shift+Right go to the previous / next bar start and PageUp / PageDown to the previous /
 // next phrase start (both logic.js markTarget; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
-import { $, $$, actions, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
+import { $, $$, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
 import { callOr } from "./calls.js";
 import { clockText, fmt } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
-import { onProgress, position, seekAt, transport } from "./player.js";
+import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
 import { leftAt, overview, phrasesOf, waveformRow } from "./overview.js";
 import { browserStorage, pref } from "./storage.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
@@ -117,9 +117,9 @@ async function compute(hash) {
 
 // Every seek names the track the timeline is of (`hash`): one sent as the preview ends is refused
 // by the node instead of moving the track that comes back.
-const beats = (hash, dir) => transport(() => actions.seek({ by_beats: dir * step, hash }));
+const beats = (hash, dir) => seekBeats(dir * step, hash);
 const jump = (hash, cue) => seekMs(hash, cue.at_ms);
-const seekMs = (hash, ms) => transport(() => actions.seek({ to_ms: ms, placement: "free", hash }));
+const seekMs = (hash, ms) => seekTo(ms, { placement: "free", hash });
 
 // A player event redraws the rows and so the timeline, which drops the keyboard focus with the old
 // control. The control that had it (by its data attribute) is remembered here and focused again in
