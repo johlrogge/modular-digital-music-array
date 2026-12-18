@@ -27,10 +27,13 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
+import { LIKED, macroKey, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
 import { match, parseHash } from "./routeMatch.js";
-import { failure, isConflict, isDown, nodeWords } from "./errors.js";
+import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
+import { callOr } from "./calls.js";
+import { pref, browserStorage } from "./storage.js";
+import { exclusive, requestGuard } from "./flow.js";
 
 /* ============================================================ store + events */
 
@@ -130,17 +133,14 @@ export const KEY_NOTATIONS = [
   ["camelot", "Camelot"],
   ["open_key", "Open Key"],
 ];
-const KEY_NOTATION_KEY = "mdma-key-notation";
 const DEFAULT_KEY_NOTATION = "musical";
-
-function readKeyNotation() {
-  try {
-    const n = localStorage.getItem(KEY_NOTATION_KEY);
-    return KEY_NOTATIONS.some(([id]) => id === n) ? n : DEFAULT_KEY_NOTATION;
-  } catch (e) {
-    return DEFAULT_KEY_NOTATION;
-  }
-}
+// Storage that is off just does not keep the choice: it lasts until the page reloads.
+const keyNotationPref = pref(
+  browserStorage,
+  "mdma-key-notation",
+  KEY_NOTATIONS.map(([id]) => id),
+  DEFAULT_KEY_NOTATION,
+);
 
 let keyNotation = DEFAULT_KEY_NOTATION; // read from localStorage by init()
 
@@ -149,11 +149,7 @@ export const getKeyNotation = () => keyNotation;
 /** Choose the notation keys are shown in and draw the current view again. */
 export function setKeyNotation(n) {
   keyNotation = n;
-  try {
-    localStorage.setItem(KEY_NOTATION_KEY, n);
-  } catch (e) {
-    /* storage is off: the choice lasts until the page reloads */
-  }
+  keyNotationPref.write(n);
   renderRoute();
   emit("notation");
 }
@@ -216,6 +212,12 @@ export function toast(msg, act, label = "Undo", opts = {}) {
   toastTimer = setTimeout(() => t.classList.remove("on"), acts.length ? 6000 : 2600);
 }
 
+/**
+ * Run a request and toast what it says: `call("remove it", () => api(...), { done, own, reasons, ignore })`,
+ * see calls.js callOr. Resolves `{ ok: true, value }`, or `{ ok: false }` after toasting why not.
+ */
+export const call = (what, perform, opts) => callOr(toast, what, perform, opts);
+
 let confirmOnCancel = null;
 
 /** Close the confirm without an answer (Cancel, Esc, or another confirm taking its place) and tell `onCancel`. */
@@ -265,7 +267,7 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
     open.focus();
     return;
   }
-  let busy = false;
+  const sending = exclusive();
   const close = (refocus) => {
     slot.replaceChildren();
     opener.setAttribute("aria-expanded", "false");
@@ -284,13 +286,10 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
   });
   async function send() {
     const name = input.value.trim();
-    if (!name || busy || !input.reportValidity()) return;
-    busy = true;
-    try {
+    if (!name || sending.busy() || !input.reportValidity()) return;
+    await sending.run(async () => {
       if (await submit(name)) close(false);
-    } finally {
-      busy = false;
-    }
+    });
   }
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
@@ -303,7 +302,7 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
     }
   });
   input.addEventListener("blur", () => {
-    if (!busy && !input.value) close(false);
+    if (!sending.busy() && !input.value) close(false);
   });
   slot.replaceChildren(input);
   opener.setAttribute("aria-expanded", "true");
@@ -390,7 +389,7 @@ export function closeMenu() {
  * before every feature module's init(): its capture handlers must be the first ones registered.
  */
 export function init() {
-  keyNotation = readKeyNotation();
+  keyNotation = keyNotationPref.read();
   document.addEventListener(
     "click",
     (e) => {
@@ -451,14 +450,9 @@ export async function api(path, opts = {}) {
     throw new ApiError(0, { error: "offline" });
   }
   const text = await res.text();
-  let body = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch (e) {
-    body = { error: text };
-  }
-  if (!res.ok) throw new ApiError(res.status, body);
-  return body;
+  const answer = answerOf(res.status, res.ok, text);
+  if (!answer.ok) throw new ApiError(answer.status, answer.body);
+  return answer.body;
 }
 
 /** Send the ops (ADR-027 §9) to playlist `name`, read at `version`: the server's answer ({ snapshot, previous?, skipped }). */
@@ -772,27 +766,6 @@ export const SETTLE_MS = 600;
 let clock = () => performance.now();
 const requestKey = (set, action) => JSON.stringify(set(action));
 
-/**
- * Which requests are out or only just answered. `inFlight(key)`: waiting for the answer (what the UI
- * shows). `held(key)`: in flight or answered less than `settleMs` ago (what refuses a repeat; the
- * window is an invisible double-click filter). Both are pure reads. `begin` first drops the entries
- * whose window is over, so the map does not grow. `end` starts the window, whatever the outcome.
- */
-export function requestGuard({ now, settleMs }) {
-  const seen = new Map(); // request key -> null while waiting, else the time it was answered
-  const over = (answered) => answered !== null && now() - answered >= settleMs;
-  return {
-    inFlight: (key) => seen.get(key) === null,
-    held: (key) => seen.has(key) && !over(seen.get(key)),
-    begin(key) {
-      for (const [k, answered] of seen) if (over(answered)) seen.delete(k);
-      seen.set(key, null);
-    },
-    end: (key) => seen.set(key, now()),
-    reset: () => seen.clear(),
-  };
-}
-
 const guard = requestGuard({ now: () => clock(), settleMs: SETTLE_MS });
 /** Replace the clock the settle window reads (for tests). Does not forget requests. */
 export const setQueueClock = (now) => {
@@ -880,11 +853,7 @@ export async function loadMarksConfig() {
 }
 
 /** Shift+1..9 as an index into the macros: the macro the key stands for, or null. */
-export function macroForKey(e) {
-  if (!e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return null;
-  const d = /^Digit([1-9])$/.exec(e.code || "");
-  return d ? store.macros[Number(d[1]) - 1] || null : null;
-}
+export const macroForKey = (e) => macroKey(e, store.macros);
 
 /** POST one mark change and apply the marks the server returns. The body, or null after toasting why not. */
 async function markCall(action, hash, mark) {

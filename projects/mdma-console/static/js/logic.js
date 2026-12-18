@@ -9,6 +9,7 @@
 import { bpmText, plural } from "./format.js";
 import { classify, reason } from "./errors.js";
 import { insertOps } from "./cursorLogic.js";
+import { chord, noModifiers } from "./keys.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
 /** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
@@ -898,6 +899,37 @@ export function filterGroups(f) {
 
 /** The default mark's name: what the server calls the heart. Every other mark is a named one. */
 export const LIKED = "liked";
+
+/**
+ * Shift+1..9 as an index into `macros`: the macro the key stands for, or null.
+ * @param {import("./keys.js").KeyLike} e
+ * @param {string[]} macros
+ */
+export function macroKey(e, macros) {
+  if (!e.shiftKey || !noModifiers(e)) return null; // the physical key, so AltGr is no way to type it
+  const d = /^Digit([1-9])$/.exec(e.code || "");
+  return d ? macros[Number(d[1]) - 1] || null : null;
+}
+
+/**
+ * The mark a key press stands for: LIKED for a bare m, the macro for Shift+digit, else null.
+ * @param {import("./keys.js").KeyLike} e
+ * @param {string[]} macros the node's macro marks, in key order
+ */
+export const markKeyAction = (e, macros) => (chord(e) === "m" ? LIKED : macroKey(e, macros));
+
+/**
+ * A heart button as it is painted: pressed, the icon id, the accessible name, the tooltip and its key.
+ * @param {boolean} liked
+ * @param {string} title the track's title
+ */
+export const likeView = (liked, title) => ({
+  pressed: liked,
+  icon: liked ? "heart-fill" : "heart",
+  label: (liked ? "Unlike " : "Like ") + title,
+  title: liked ? "Unlike (M)" : "Like (M)",
+  keys: "M",
+});
 
 /**
  * A mark for people: "Liked", "Banger".

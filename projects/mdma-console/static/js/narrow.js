@@ -14,6 +14,7 @@ import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam
 import { relativeParams, relativeChips, sideOf, cursorSettings, fixedSettings, clearRelative, chooseSteps, keyPreview } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
 import { lifetime } from "./poll.js";
+import { debounce, latest } from "./flow.js";
 
 /** Key of the Library view's narrowing state. */
 export const LIBRARY_KEY = "lib";
@@ -260,18 +261,6 @@ export function matchLibrary(text, f) {
  */
 export function matchRelative(text, f, near) {
   return anyFromCursor(f) ? lookup(LIBRARY_MATCH, matchQuery(f, text, near)) : matchSet(text, f);
-}
-
-/**
- * Stale-reply guard. `const next = latest()`; each `const fresh = next()` starts a new round and
- * makes every earlier `fresh()` return false, so a slower earlier reply can be dropped.
- */
-function latest() {
-  let n = 0;
-  return () => {
-    const mine = ++n;
-    return () => mine === n;
-  };
 }
 
 /** Reset the search text and the filters of view `key` only. Emits "filters" so that view rebuilds. */
@@ -559,12 +548,11 @@ function narrowBar(o) {
     value: store.nb[o.key] || "",
     "aria-label": o.placeholder,
   });
-  let timer;
+  const search = debounce(() => o.onChange(), 120);
   input.addEventListener("input", () => {
     store.nb[o.key] = input.value;
     persist();
-    clearTimeout(timer);
-    timer = setTimeout(o.onChange, 120);
+    search();
   });
   // Esc lets go of the field so row keys like j/k work next. preventDefault: Chromium would clear a search field's text, un-narrowing the list.
   input.addEventListener("keydown", (e) => {
@@ -649,7 +637,7 @@ function narrowBar(o) {
     for (const c of relativeChips(f, resolved, sides())) if (relative[c.dimension]) relative[c.dimension](c.text, c.dropped);
   };
   bar.focusInput = () => input.focus();
-  bar.dispose = () => clearTimeout(timer); // call from the view's cleanup: no stray search after leaving
+  bar.dispose = search.cancel; // call from the view's cleanup: no stray search after leaving
   return bar;
 }
 
@@ -761,16 +749,12 @@ export function narrowedView(o) {
   }
 
   // The same debounce as typing: a burst (the cursor stepping through rows, a run of edits) asks once.
-  let soonTimer;
-  function refreshSoon(opts) {
-    clearTimeout(soonTimer);
-    soonTimer = setTimeout(() => refresh(opts), 120);
-  }
+  const refreshSoon = debounce((opts) => refresh(opts), 120);
 
   life.onEnd(on("filters", (key) => key === o.key && refresh({ bar: true })));
   if (o.sort) life.onEnd(on("sort", () => refresh({ bar: true })));
   life.onEnd(() => barEl && barEl.dispose());
-  life.onEnd(() => clearTimeout(soonTimer));
+  life.onEnd(refreshSoon.cancel);
 
   return { el, refresh, refreshSoon, focus: () => barEl && barEl.focusInput(), dispose: life.end };
 }

@@ -1,13 +1,19 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
 import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
+
 import golden from "./fixtures/bpm_params.json" with { type: "json" }; // shared with the Rust test in src/api/library.rs
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
 }
+
+Deno.test("likeView: a heart says what a press does, and its key", () => {
+  eq(JSON.stringify(likeView(false, "Song")), JSON.stringify({ pressed: false, icon: "heart", label: "Like Song", title: "Like (M)", keys: "M" }));
+  eq(JSON.stringify(likeView(true, "Song")), JSON.stringify({ pressed: true, icon: "heart-fill", label: "Unlike Song", title: "Unlike (M)", keys: "M" }));
+});
 
 Deno.test("ownedLogEvent: an event with no log or the library log is the catalogue's; another log's is not", () => {
   eq(ownedLogEvent({ type: "FactsAsserted" }), true);

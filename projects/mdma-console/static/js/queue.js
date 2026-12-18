@@ -7,6 +7,7 @@
 import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf, placeholderTrack } from "./logic.js";
 import { art } from "./art.js";
 import { $$, actions, api, confirmDlg, h, icon, on, onView, plural, route, store } from "./core.js";
+import { reason } from "./errors.js";
 import { trackList } from "./trackList.js";
 import { historyLoader, historyRows, playedText, startedAPlay } from "./historyLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
@@ -158,7 +159,7 @@ function historySection() {
         end: (t) => [h("span", { class: "sub played-at", text: playedText(t) })],
       });
     }
-    if (s.error) el.appendChild(h("div", { class: "empty", role: "status" }, [h("b", { text: "Could not read the history" }), s.error]));
+    if (s.error) el.appendChild(h("div", { class: "empty", role: "status" }, [h("b", { text: "Could not read the history" }), reason(s.error)]));
     // Retry runs what failed (the first page, a start over, or More); else More continues the list.
     if (s.failed) {
       el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => loader.retry() }, [s.busy ? "Loading…" : "Retry"]));
