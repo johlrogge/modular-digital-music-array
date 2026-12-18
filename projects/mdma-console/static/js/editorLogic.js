@@ -27,15 +27,16 @@ export const playheadMs = (player, hash, posMs) => (isPreviewOf(hash, player) ? 
 /**
  * What the editor does about its preview on Space ("toggle") or when it closes ("close"): "start", "stop" or
  * "none". `mine`: the editor sent a start and no stop since (true before the node has answered); `previewing`:
- * the node says this track is the preview. Either makes it live, so a stop is never lost to a reply still on
- * its way, and a track the editor never previewed is left alone.
+ * the node says this track is the preview. Space stops either (a stop is never lost to a reply still on its way;
+ * a preview started from a list is stopped by the deliberate Space). Closing stops only `mine`: the editor never
+ * touches playback but by Space, so a preview the user started elsewhere plays on.
  * @param {{ mine: boolean, previewing: boolean }} state
  * @param {"toggle" | "close"} event
  * @returns {"start" | "stop" | "none"}
  */
 export function previewDecision({ mine, previewing }, event) {
-  if (mine || previewing) return "stop";
-  return event === "toggle" ? "start" : "none";
+  if (event === "close") return mine ? "stop" : "none";
+  return mine || previewing ? "stop" : "start";
 }
 
 /** The zoom steps: seconds visible, tightest first. */

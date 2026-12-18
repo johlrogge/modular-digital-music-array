@@ -1,5 +1,5 @@
 // flow.js: requestGuard, latest, exclusive, loader, debounce. Timers are a fake env; nothing waits.
-import { debounce, exclusive, latest, latestWins, loader, requestGuard, sequence } from "../static/js/flow.js";
+import { DROPPED, debounce, exclusive, latest, loader, requestGuard, sequence } from "../static/js/flow.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -50,37 +50,11 @@ Deno.test("exclusive: a run while busy is dropped without calling fn", async () 
   same(calls, ["first", "third"]);
 });
 
-Deno.test("latestWins: a run while busy waits, only the newest waiting one is sent when the current settles", async () => {
-  const w = latestWins();
-  const calls = [];
-  let release;
-  const first = w.run(() => (calls.push("first"), new Promise((r) => (release = r))));
-  same(w.busy(), true);
-  const second = w.run(() => (calls.push("second"), "2"));
-  const third = w.run(() => (calls.push("third"), "3"));
-  same(calls, ["first"]); // nothing is sent while one is out
-  same(await second, undefined); // replaced by a newer one: never called
-  release("1");
-  same([await first, await third], ["1", "3"]);
-  same([calls, w.busy()], [["first", "third"], false]);
-});
-
-Deno.test("latestWins: what was sent last is the newest asked, whatever came between", async () => {
-  const w = latestWins();
-  const sent = [];
-  let release;
-  w.run(() => new Promise((r) => (release = r)));
-  const runs = [1, 2, 3, 4, 5].map((n) => w.run(() => sent.push(n)));
-  release();
-  await Promise.all(runs);
-  same(sent, [5]);
-});
-
-Deno.test("latestWins: a throw releases and still sends the one waiting; the throw goes to its caller", async () => {
-  const w = latestWins();
+Deno.test("sequence: a throw releases the lane, still sends the one waiting, and goes to its own caller", async () => {
+  const lane = sequence();
   let fail;
-  const first = w.run(() => new Promise((_, reject) => (fail = reject)));
-  const waiting = w.run(() => "next");
+  const first = lane(() => new Promise((_, reject) => (fail = reject)), { when: "seek" });
+  const waiting = lane(() => "next", { when: "control" });
   fail(new Error("boom"));
   let thrown = null;
   try {
@@ -88,37 +62,60 @@ Deno.test("latestWins: a throw releases and still sends the one waiting; the thr
   } catch (e) {
     thrown = e.message;
   }
-  same([thrown, await waiting, w.busy()], ["boom", "next", false]);
+  same([thrown, await waiting, await lane(() => "free", { when: "drop" })], ["boom", "next", "free"]);
 });
 
-Deno.test("sequence: drop is refused while one is out or waiting; wait takes the one waiting slot, the newest replacing", async () => {
+/** A lane with one request out, held until `release()`. */
+function busyLane() {
   const lane = sequence();
   const calls = [];
   let release;
-  const first = lane(() => (calls.push("seek1"), new Promise((r) => (release = r))), { when: "wait" });
-  same(await lane(() => calls.push("pause"), { when: "drop" }), false); // busy: dropped, not called
-  const seek2 = lane(() => (calls.push("seek2"), "2"), { when: "wait" });
-  const back = lane(() => (calls.push("back"), true), { when: "wait" }); // replaces the waiting seek
-  same(await lane(() => calls.push("resume"), { when: "drop" }), false); // a waiting one still keeps it busy
-  same(await seek2, true); // replaced: the newer one stands in for it
-  release(true);
-  same([await first, await back], [true, true]);
-  same(calls, ["seek1", "back"]);
+  const first = lane(() => (calls.push("first"), new Promise((r) => (release = r))), { when: "seek" });
+  return { lane, calls, first, release: (v = true) => release(v) };
+}
+
+Deno.test("sequence: drop is refused with DROPPED while one is out or waiting, without calling it", async () => {
+  const { lane, calls, first, release } = busyLane();
+  same(await lane(() => calls.push("skip"), { when: "drop" }), DROPPED);
+  const waiting = lane(() => calls.push("back"), { when: "control" });
+  same(await lane(() => calls.push("skip2"), { when: "drop" }), DROPPED); // a waiting one keeps it busy
+  release();
+  await Promise.all([first, waiting]);
+  same(calls, ["first", "back"]);
   same(await lane(() => "idle again", { when: "drop" }), "idle again");
 });
 
-Deno.test("sequence: a request that is no longer true when its turn comes is not sent and answers true", async () => {
-  const lane = sequence();
-  const calls = [];
-  let now = "a";
-  let release;
-  const first = lane(() => new Promise((r) => (release = r)), { when: "wait" });
-  const seek = lane(() => calls.push("seek"), { when: "wait", still: () => now === "a" });
-  now = "b";
-  release(true);
+Deno.test("sequence: the newest replaces an older one in its own slot; the replaced one answers true, never called", async () => {
+  const { lane, calls, first, release } = busyLane();
+  const seek1 = lane(() => calls.push("seek1"), { when: "seek" });
+  const seek2 = lane(() => calls.push("seek2"), { when: "seek" });
+  const pause = lane(() => calls.push("pause"), { when: "control" });
+  const resume = lane(() => calls.push("resume"), { when: "control" });
+  same([await seek1, await pause], [true, true]);
+  release();
+  await Promise.all([first, seek2, resume]);
+  same(calls, ["first", "resume", "seek2"]);
+});
+
+Deno.test("sequence: a seek never replaces a waiting control request", async () => {
+  const { lane, calls, first, release } = busyLane();
+  const preview = lane(() => calls.push("preview"), { when: "control" });
+  const seek = lane(() => calls.push("seek"), { when: "seek" });
+  release();
+  await Promise.all([first, preview, seek]);
+  same(calls, ["first", "preview", "seek"]);
+});
+
+Deno.test("sequence: control drains before the seek, and a seek that no longer applies is skipped, answering true", async () => {
+  const { lane, calls, first, release } = busyLane();
+  let previewing = true;
+  const seek = lane(() => calls.push("seek"), { when: "seek", still: () => previewing });
+  const back = lane(() => (previewing = false, calls.push("back")), { when: "control" });
+  release();
   await first;
-  same([await seek, calls], [true, []]);
-  same(await lane(() => calls.push("sent"), { when: "wait", still: () => true }), 1);
+  same([await back, await seek], [2, true]);
+  same(calls, ["first", "back"]); // the seek's turn came after the back: still() said no
+  same(await lane(() => calls.push("sent"), { when: "seek", still: () => true }), 3);
 });
 
 Deno.test("exclusive: onChange sees true on entry and false on exit", async () => {

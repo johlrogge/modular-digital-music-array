@@ -220,11 +220,11 @@ function renderProgress() {
 /* ------------------------------------------------------------ transport */
 
 // Every request goes through core.js's one lane (actions): none is sent while the player is offline, and
-// the player is fetched again after one that was refused or failed.
+// the player is fetched again after one that failed (a dropped double click is not one).
 
 const online = async (send) => {
   if (store.player.offline) return;
-  if ((await send()) !== true) refreshPlayer();
+  if ((await send()) === false) refreshPlayer();
 };
 
 /**
@@ -319,7 +319,7 @@ export function init() {
       skip();
     } else if (t.hasAttribute("data-mute")) {
       e.stopPropagation();
-      if (!muteButton(store.player).disabled) actions.mute(!store.player.muted);
+      if (!muteButton(store.player).disabled) online(() => actions.mute(!store.player.muted));
     } else if (t.hasAttribute("data-back")) {
       e.stopPropagation();
       online(actions.back);

@@ -496,8 +496,8 @@ mod tests {
     // Raised 226 to 227 KiB with the settings pages on the shared helpers merged in; about 231.4 KB, too close to 226 KiB to keep it
     // Raised 227 to 234 KiB with the editor's scrolling zoomed view (1e-2) merged in; about 239.2 KB
     // Raised 234 to 237 KiB with the editor's navigation keys (1e-3) merged in; measured 242313 B
-    // Raised 237 to 240 KiB with the editor's Space preview (1e-4: start position, one sequenced player lane) merged in; measured 245092 B
-    const JS_BUDGET_GZ: usize = 240 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 237 to 241 KiB with the editor's Space preview (1e-4: start position, one sequenced player lane) merged in; measured 245826 B
+    const JS_BUDGET_GZ: usize = 241 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

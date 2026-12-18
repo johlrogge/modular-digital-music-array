@@ -328,9 +328,9 @@ Deno.test("preview intent: Space starts when nothing is the editor's, stops when
   eq(d(true, false, "toggle"), "stop");
 });
 
-Deno.test("preview intent: leaving stops what the editor started, even before the node has answered; else leaves playback alone", () => {
+Deno.test("preview intent: leaving stops only what the editor started (even before the node has answered); a preview from a list plays on", () => {
   const d = (mine, previewing) => previewDecision({ mine, previewing }, "close");
-  eq([d(false, false), d(true, false), d(false, true), d(true, true)], ["none", "stop", "stop", "stop"]);
+  eq([d(false, false), d(true, false), d(false, true), d(true, true)], ["none", "stop", "none", "stop"]);
 });
 
 Deno.test("playhead: the preview's position while this track is the one previewing, else none", () => {

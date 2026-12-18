@@ -7,13 +7,13 @@
 // It edits nothing. Opening it and moving the cursor never touch playback; only Space does: it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
 // stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
-// playhead (--ed-playhead) apart from the cursor, and leaving the editor ends it. The cursor is not a playhead:
+// playhead (--ed-playhead) apart from the cursor, and leaving the editor ends it, but only a preview Space started (never one started from a list). The cursor is not a playhead:
 // nothing is dimmed behind it.
 //
 // While it is open no key reaches the page: a capture listener on window, there only while the editor is
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
-import { $$, actions, h, store, toast } from "./core.js";
+import { $$, actions, h, on, store, toast } from "./core.js";
 import { DEFAULT_ZOOM, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
@@ -75,10 +75,15 @@ export function openEditor(track, returnFocus) {
   let confirmed = false; // the node has answered that start
   const previewing = () => isPreviewOf(track.hash, store.player);
   // The playhead runs on player.js's clock: draw the scrolling view again when it moved (or appeared, or went),
-  // not on every tick of nothing. A preview that ended by itself is no longer the editor's.
+  // not on every tick of nothing.
   const stopProgress = onProgress(() => {
-    if (mine && confirmed && !previewing()) mine = confirmed = false;
     if (playheadMs(store.player, track.hash, position().pos) !== head) paintScroll();
+  });
+  // The player changed (the progress clock does not run when nothing plays): a preview the node has answered that
+  // is no longer there (it ended by itself) is no longer the editor's, and the playhead goes.
+  const stopPlayer = on("player", () => {
+    if (mine && confirmed && !previewing()) mine = confirmed = false;
+    paintScroll();
   });
   const round = latest();
   const open = round(); // true until the editor closes (a round() starts a new one)
@@ -115,8 +120,8 @@ export function openEditor(track, returnFocus) {
     if (previewDecision({ mine, previewing: previewing() }, "toggle") === "stop") return stopPreview();
     mine = true;
     return actions.preview(track.hash, title, cursorMs).then((ok) => {
-      if (!ok) mine = false; // refused: nothing is previewing
-      else if (mine) confirmed = true;
+      if (ok === false) mine = false; // refused: nothing is previewing
+      else if (mine) confirmed = previewing(); // sent and answered; true for one that was never sent (replaced) is not
     });
   };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
@@ -161,7 +166,8 @@ export function openEditor(track, returnFocus) {
     round();
     opened = false;
     stopProgress();
-    if (previewDecision({ mine, previewing: previewing() }, "close") === "stop") stopPreview(); // leaving ends the editor's preview
+    stopPlayer();
+    if (previewDecision({ mine, previewing: previewing() }, "close") === "stop") stopPreview(); // leaving ends only a preview the editor started
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("hashchange", onPage);
     for (const view of [ov, sv]) if (view) view.stop();
