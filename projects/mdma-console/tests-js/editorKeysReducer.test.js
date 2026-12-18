@@ -113,7 +113,7 @@ Deno.test("T is grid mode until Esc: h and l shift the grid 1 ms, counts multipl
   same(press("h", grid.state).last, { grid: "nudge", dir: -1, n: 1 });
   same(press("l", grid.state).last, { grid: "nudge", dir: 1, n: 1 });
   same(press("10l", grid.state).last, { grid: "nudge", dir: 1, n: 10 });
-  same(press("R", grid.state).last, { grid: "revert", n: 1 });
+  same(press("R", grid.state).last, { grid: "revert" });
   const again = press("ll", grid.state); // sticky: still in grid mode after an action
   same([again.last, again.state.grid], [{ grid: "nudge", dir: 1, n: 1 }, "sticky"]);
   same(pendingText(press("1", grid.state).state), "GRID 1");
@@ -126,6 +126,22 @@ Deno.test("t is grid mode for exactly one action", () => {
   const done = press("5h", once.state);
   same([done.last, done.state], [{ grid: "nudge", dir: -1, n: 5 }, initialKeys()]);
   same(press("lh", once.state).last, { move: "phrase", dir: -1, n: 1 }); // the second is no longer a grid key
+});
+
+Deno.test("a count typed before t or T carries into grid mode, like one typed after", () => {
+  same(press("10tl").last, { grid: "nudge", dir: 1, n: 10 });
+  same(press("t10l").last, { grid: "nudge", dir: 1, n: 10 });
+  same(press("10Th").last, { grid: "nudge", dir: -1, n: 10 });
+  same(pendingText(press("10t").state), "GRID 10");
+});
+
+Deno.test("t is over after the next key, whether it was a grid key, ignored or a mark", () => {
+  const x = press("tx"); // not the editor's key: nothing done, grid mode left
+  same([x.last, x.state], ["none", initialKeys()]);
+  const mark = press("t'");
+  same([mark.last, mark.state.grid, mark.state.pending], ["consumed", null, "'"]); // the mark uses up the shot
+  same(press("t'a").last, { jump: "A" });
+  same(press("tll").effects[2], { move: "phrase", dir: 1, n: 1 }); // the second l is the phrase move again
 });
 
 Deno.test("outside grid mode h and l move the phrase and R does nothing", () => {
@@ -201,8 +217,8 @@ Deno.test("every key of the keymap, pressed, gives the effect of its row; none i
   for (const row of KEYMAP.filter((r) => r.effect)) {
     for (const key of row.keys) {
       same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
-      const out = editorKey(initialKeys(), { key });
-      const expected = row.effect === "mark" ? "'" : typeof row.effect === "string" ? row.effect : { ...row.effect, n: 1 };
+      const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key });
+      const expected = row.effect === "mark" ? "'" : typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 };
       same([key, row.effect === "mark" ? out.state.pending : out.effect], [key, expected]);
     }
   }

@@ -97,6 +97,7 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
   - Legacy lines read and write byte-identical.
   - Old readers drop negative anchors.
   - **Gate:** the Mac CLI is upgraded together with prod.
+  - **Click on the wire:** an older mdma-audio refuses a whole Load whose click has a negative anchor. This path only exists within one node/release.
 - **Exports** (PQTZ, XML) write the shown lattice:
   - The first beat at or after 0 ms.
   - Beat-in-bar from `beat_one`.

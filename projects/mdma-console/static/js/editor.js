@@ -15,7 +15,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, gridEdit, gridReadout, gridRefusal, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -69,6 +69,8 @@ export function openEditor(track, returnFocus) {
   let loaded = null; // the timeline, once it has loaded
   let loadedSpec = null; // and the spectrum it was shown with
   let editing = Promise.resolve(); // the grid edits in flight, one after the other
+  let queued = 0; // how many of them are not done
+  let heard = false; // an edit went through since the preview last started again
   let keys = initialKeys();
   let zoomSec = Number(zoomPref.read());
   let repaint = () => {}; // draws both views and the clock, once there are views
@@ -141,21 +143,32 @@ export function openEditor(track, returnFocus) {
   };
   /**
    * A grid-mode edit (h, l, R): ask the node, then draw the grid it answers (also the one that shows after a 409) without
-   * fetching the timeline again; a preview that plays starts again from the cursor with the click as it was. Edits run one
+   * fetching the timeline again; a preview that plays with the click on starts again from the cursor once a burst is done. Edits run one
    * after the other, so each names the grid the one before it left.
    */
   const editGrid = (effect) => {
-    editing = editing.then(async () => {
-      let refused = null;
-      const sent = await call("shift the grid", () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid) }), {
-        reasons: (e) => ((refused = e), gridRefusal(e)),
+    queued += 1;
+    const task = async () => {
+      const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid) }), {
+        reasons: (e) => gridRefusal(e, effect),
       });
-      const shown = sent.ok ? sent.value.grid : refused?.body?.grid;
+      const shown = sent.ok ? sent.value.grid : sent.error?.body?.grid;
       if (!open() || shown === undefined) return;
       loaded.grid = shown; // the cached timeline is this object: it shows the edit when the editor opens again
       show(loaded, loadedSpec);
-      if (sent.ok && (mine || previewing())) startPreview();
-    });
+      heard ||= sent.ok;
+    };
+    // A failure inside one edit must not stop the chain; only the last of a burst restarts the preview.
+    editing = editing
+      .then(task)
+      .catch(() => {})
+      .then(() => {
+        queued -= 1;
+        if (queued || !heard) return;
+        heard = false;
+        if (restartAfterEdit({ click, mine, previewing: previewing() })) return startPreview();
+      })
+      .catch(() => {});
   };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
   const run = (effect, repeat) => {

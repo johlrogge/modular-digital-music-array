@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridEdit, gridReadout, gridRefusal, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -400,11 +400,22 @@ Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none
 });
 
 Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
-  eq(gridRefusal({ body: { reason: "grid_changed" } }), "The grid changed elsewhere; shown now");
-  eq(gridRefusal({ body: { reason: "no_grid" } }), "No beat grid to shift");
-  eq(gridRefusal({ body: { reason: "nothing_beneath" } }), "Nothing to revert to: this is the only grid");
-  eq(gridRefusal({ body: { error: "boom" } }), null);
-  eq(gridRefusal(null), null);
+  const nudge = { grid: "nudge", dir: 1, n: 1 };
+  const revert = { grid: "revert" };
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, nudge), "The grid changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, nudge), "No beat grid to shift");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, revert), "No beat grid to revert");
+  eq(gridRefusal({ body: { reason: "nothing_beneath" } }, revert), "Nothing to revert to: this is the only grid");
+  eq(gridRefusal({ body: { error: "boom" } }, nudge), null);
+  eq(gridRefusal(null, nudge), null);
+  eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
+});
+
+Deno.test("restartAfterEdit: a playing preview starts again after a grid edit only when the click is on", () => {
+  eq(restartAfterEdit({ click: true, mine: true, previewing: false }), true);
+  eq(restartAfterEdit({ click: true, mine: false, previewing: true }), true);
+  eq(restartAfterEdit({ click: true, mine: false, previewing: false }), false); // nothing plays
+  eq(restartAfterEdit({ click: false, mine: true, previewing: true }), false); // nothing audible changed
 });
 
 Deno.test("scene: beat 1 is placed when it is in the window, else not at all", () => {

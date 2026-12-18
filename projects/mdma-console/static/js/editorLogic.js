@@ -269,11 +269,28 @@ export function gridEdit(effect, grid) {
   return null;
 }
 
-/** What a refused grid edit says, by the node's reason; null for a failure the generic toast words. @param {{ body?: { reason?: string } } | null} e */
-export function gridRefusal(e) {
-  const say = { grid_changed: "The grid changed elsewhere; shown now", no_grid: "No beat grid to shift", nothing_beneath: "Nothing to revert to: this is the only grid" };
+/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string }} effect */
+export const gridEditWhat = (effect) => (effect.grid === "revert" ? "revert the grid" : "shift the grid");
+
+/**
+ * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string }} effect the edit that was refused
+ */
+export function gridRefusal(e, effect) {
+  const say = {
+    grid_changed: "The grid changed elsewhere; shown now",
+    no_grid: effect.grid === "revert" ? "No beat grid to revert" : "No beat grid to shift",
+    nothing_beneath: "Nothing to revert to: this is the only grid",
+  };
   return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
 }
+
+/**
+ * Whether a preview that plays starts again from the cursor after a grid edit: only when the click is on (without it
+ * nothing audible changed), and a preview the editor started or the node says plays (as for toggleClick).
+ * @param {{ click: boolean, mine: boolean, previewing: boolean }} state
+ */
+export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine || previewing);
 
 /**
  * Everything the scrolling view draws for a window, as plain placements: the pages (to fetch and blit), the lines
