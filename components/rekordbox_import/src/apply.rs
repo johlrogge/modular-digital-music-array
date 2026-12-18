@@ -2193,7 +2193,7 @@ mod enrich_tests {
     /// the downbeat rebuilt from the first beat (`F + round(n · beat length)`), which a stick
     /// that rounds every beat itself can be 1 ms from. With `nudge`, the user moved that grid.
     /// `LegacyStickRebuild`: nothing is written; without a nudge the grid is unchanged, with
-    /// one it stays, said so.
+    /// one it stays, said so (unless the nudge lands on the stick's own downbeat: unchanged).
     fn real_stick_imports_with_no_write(
         t0: f64,
         centi: u32,
@@ -2238,7 +2238,15 @@ mod enrich_tests {
             ladder,
             data::Selection::default(),
         );
-        let said = if nudge.is_some() {
+        // A nudge onto the downbeat the stick itself lists (the rebuild is up to 1 ms off it) is
+        // the stick's grid: unchanged, not an edit.
+        let stick_downbeat = real_stick_beats(t0, centi, position, 16)
+            .beats()
+            .get(to_downbeat as usize)
+            .map(|b| i64::from(b.time().get()));
+        let on_the_sticks_downbeat =
+            nudge.is_some_and(|by| stick_downbeat == Some(i64::from(legacy + by)));
+        let said = if nudge.is_some() && !on_the_sticks_downbeat {
             "unchanged 0, kept local 0 (conflict), kept MDMA edit 1"
         } else {
             "unchanged 1, kept local 0 (conflict), kept MDMA edit 0"
@@ -2276,6 +2284,13 @@ mod enrich_tests {
         assert_eq!(listed[..3], [63, 531, 1_000]);
         real_stick_imports_with_no_write(62.5, 12_800, 3, None).unwrap();
         real_stick_imports_with_no_write(62.5, 12_800, 3, Some(7)).unwrap();
+    }
+
+    /// A failing proptest seed: the 1 ms nudge lands exactly on the downbeat the stick lists
+    /// (1 519), so the user's grid is the stick's grid and reads as unchanged.
+    #[test]
+    fn a_1_ms_user_nudge_onto_the_sticks_own_downbeat_is_unchanged() {
+        real_stick_imports_with_no_write(112.34463856015557, 12_800, 2, Some(1)).unwrap();
     }
 
     proptest::proptest! {
