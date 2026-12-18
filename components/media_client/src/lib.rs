@@ -125,7 +125,11 @@ impl MediaClient {
     /// Play `hash` (a full one) at once, holding what is audible to go back to
     /// (ADR-031). Previewing again replaces the preview.
     pub fn preview(&self, deck: Deck, hash: ContentHash) -> Result<(), ClientError> {
-        self.send_command(Command::Preview { deck, hash })
+        self.send_command(Command::Preview {
+            deck,
+            hash,
+            from_ms: None,
+        })
     }
 
     /// End the preview and go back to what it held; nothing happens when no

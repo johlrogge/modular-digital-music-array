@@ -466,13 +466,17 @@ impl Server {
                     execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
                 self.create_response(result, None)
             }
-            Command::Preview { deck: _, hash } => {
+            Command::Preview {
+                deck: _,
+                hash,
+                from_ms,
+            } => {
                 let hash = match require_canonical(hash) {
                     Ok(hash) => hash,
                     Err(refusal) => return refusal,
                 };
-                info!("Preview {}", hash);
-                self.preview(hash).await
+                info!("Preview {} from {:?}", hash, from_ms);
+                self.preview(hash, from_ms).await
             }
             Command::EndPreview { deck: _ } => {
                 info!("Ending preview");
@@ -827,14 +831,14 @@ impl Server {
     /// them, and refuses the preview when they are missing or are not the
     /// track it has as audible (a gapless switch in between, an unreadable
     /// position, a source that could not be asked).
-    async fn preview(&self, hash: CanonicalHash) -> Response {
+    async fn preview(&self, hash: CanonicalHash, from: Option<PositionMs>) -> Response {
         let state = self.state.lock().await.state().clone();
         let observed = self
             .ask_source(&state)
             .await
             .as_ref()
             .and_then(observed_position);
-        match self.state.lock().await.preview(hash, observed) {
+        match self.state.lock().await.preview_at(hash, observed, from) {
             Err(refusal) => refusal_response(refusal),
             Ok(effects) => self.run_preview_effects(effects).await,
         }
@@ -3111,6 +3115,7 @@ mod tests {
         Command::Preview {
             deck: media_protocol::Deck::A,
             hash: full(label),
+            from_ms: None,
         }
     }
 
@@ -3189,6 +3194,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_preview_from_a_position_loads_and_seeks_before_it_plays() {
+        let harness = make_harness(source_playing_a);
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(Command::Preview {
+                    deck: media_protocol::Deck::A,
+                    hash: full("b"),
+                    from_ms: Some(PositionMs::new(30_000)),
+                })
+                .await,
+        );
+
+        assert_eq!(
+            harness.sent(),
+            vec![
+                load_of("b"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::new(30_000)
+                },
+                StreamCommand::Play
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_preview_refuses_a_prefix_and_changes_nothing() {
         let harness = make_harness(source_playing_a);
 
@@ -3197,6 +3229,7 @@ mod tests {
             .handle_command(Command::Preview {
                 deck: media_protocol::Deck::A,
                 hash: short(),
+                from_ms: None,
             })
             .await;
 

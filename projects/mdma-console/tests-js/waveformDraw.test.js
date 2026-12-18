@@ -118,6 +118,17 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
   ]);
 });
 
+Deno.test("paintScroll: a preview playhead is a line in its own colour under the cursor; none without one", () => {
+  const ctx = fakeCtx();
+  ctx.fillText = () => {};
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", head: { x: 150, colour: "#abcdef" }, pages: [], lines: [], cues: [] });
+  eq(ctx.ops.slice(-2), [["fillRect", "#abcdef", 149, 0, 2, 100], ["fillRect", "#123456", 99, 0, 2, 100]]);
+  const plain = fakeCtx();
+  plain.fillText = () => {};
+  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", pages: [], lines: [], cues: [] });
+  eq(plain.ops.length, 2);
+});
+
 Deno.test("paintScroll: a strip with no pages is the plain background with its lines; widths scale with the pixel ratio", () => {
   const ctx = fakeCtx();
   ctx.fillText = () => {};

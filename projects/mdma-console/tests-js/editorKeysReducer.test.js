@@ -34,6 +34,16 @@ Deno.test("a count repeats the next motion: 16K, 2l, 10j; 0 continues a count bu
   same(press("0").state, initialKeys());
 });
 
+Deno.test("Space is the preview toggle, listed in the help as Space; a focused control keeps its Space", () => {
+  same(press(" ").last, "preview");
+  same(press("5 ").last, "preview");
+  same(press("5 ").state, initialKeys());
+  for (const key of [" ", "Enter"]) same(editorKey(initialKeys(), { key, control: true }), { state: initialKeys(), effect: "none" });
+  same(editorKey(initialKeys(), { key: "j", control: true }).effect, { move: "beat", dir: -1, n: 1 }); // only its activation keys are the control's
+  same(KEYMAP.find((r) => r.effect === "preview").label, "Space");
+  same(editorKey(initialKeys(), { key: " ", repeat: true }).effect, "consumed"); // a held Space does not toggle again
+});
+
 Deno.test("a count is used once; the next motion is a single step", () => {
   same(press("3kk").last, { move: "beat", dir: 1, n: 1 });
   same(press("3k").state, initialKeys());

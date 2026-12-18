@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { afterStart, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -310,4 +310,42 @@ Deno.test("scene: the pages, lines and cues of a cursor, placed in device px, wi
   eq(scene.pages, [{ startSec: 0, endSec: 4, x: 450 }]); // 0 s is 0.9 s into a 4 s window: 450 px of 2000
   eq(scene.lines, [{ x: 500, kind: "phrase" }, { x: 750, kind: "beat" }, { x: 1000, kind: "beat" }, { x: 1250, kind: "beat" }, { x: 1500, kind: "bar" }]);
   eq(scene.cues, [{ x: 1000, kind: "hot", text: "B" }, { x: 1250, kind: "memory", text: "" }]); // the cue at 30 s is out of the window
+  eq(scene.head, null); // no preview
+});
+
+Deno.test("scene: the preview playhead is placed like a line when it is in the window, else not at all", () => {
+  const view = (playheadMs) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], playheadMs }).head;
+  eq(view(1600), { x: 1250 });
+  eq(view(0), { x: 450 });
+  eq(view(4000), null); // past the window
+  eq(view(null), null);
+});
+
+Deno.test("preview intent: Space starts when nothing is the editor's, stops when it sent a start or the node says it previews", () => {
+  const d = (mine, previewing, event) => previewDecision({ mine, previewing }, event);
+  eq([d(false, false, "toggle"), d(true, false, "toggle"), d(false, true, "toggle"), d(true, true, "toggle")], ["start", "stop", "stop", "stop"]);
+  // Two quick Spaces: the start was sent (mine) before the node answered, so the second is a stop.
+  eq(d(true, false, "toggle"), "stop");
+});
+
+Deno.test("preview intent: leaving stops only what the editor started (even before the node has answered); a preview from a list plays on", () => {
+  const d = (mine, previewing) => previewDecision({ mine, previewing }, "close");
+  eq([d(false, false), d(true, false), d(false, true), d(true, true)], ["none", "stop", "none", "stop"]);
+});
+
+Deno.test("preview intent: after the start's answer the editor owns the preview only while the node says it plays", () => {
+  const a = (mine, ok, previewing) => afterStart({ mine, ok, previewing });
+  eq(a(true, true, true), { mine: true, confirmed: true });
+  eq(a(true, true, false), { mine: false, confirmed: false }); // accepted but already gone or replaced: not ours to stop
+  eq(a(true, false, false), { mine: false, confirmed: false }); // refused
+  eq(a(false, true, true), { mine: false, confirmed: false }); // stopped before the answer: unchanged
+  eq(a(false, true, false), { mine: false, confirmed: false });
+});
+
+Deno.test("playhead: the preview's position while this track is the one previewing, else none", () => {
+  const player = (now, preview) => ({ now, preview });
+  eq(playheadMs(player("a", { back_to: null }), "a", 4200), 4200);
+  eq(playheadMs(player("a", null), "a", 4200), null); // playing, not previewing
+  eq(playheadMs(player("b", { back_to: null }), "a", 4200), null); // another track previews
+  eq(playheadMs(null, "a", 4200), null);
 });

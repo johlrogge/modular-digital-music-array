@@ -99,12 +99,12 @@ const MARKER_PX = 16; // css px: the side of a cue marker
 /**
  * One frame of the scrolling view (ADR-067 section 2) from what editorLogic.js's sceneOf placed: the strip's
  * background, the waveform pages (`surface` at `x`), the beat, bar and phrase lines, the cue markers (hot cues
- * with their letter) and the cursor in the middle, in the colour `cursor`. `width` and `height` are device pixels,
+ * with their letter), the preview playhead `head` when there is one and the cursor in the middle, in the colour `cursor`. `width` and `height` are device pixels,
  * `dpr` the ratio the css sizes (line widths, markers) scale by; every `x` is in device pixels.
  * @param {any} ctx a 2D context
- * @param {{ width: number, height: number, dpr: number, cursor: string, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string }[] }} frame
+ * @param {{ width: number, height: number, dpr: number, cursor: string, head?: { x: number, colour: string } | null, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string }[] }} frame
  */
-export function paintScroll(ctx, { width, height, dpr, cursor, pages, lines, cues }) {
+export function paintScroll(ctx, { width, height, dpr, cursor, head = null, pages, lines, cues }) {
   const px = (/** @type {number} */ css) => Math.max(1, Math.round(css * dpr));
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
@@ -128,9 +128,14 @@ export function paintScroll(ctx, { width, height, dpr, cursor, pages, lines, cue
       ctx.fillText(text, x + box / 2, top + box / 2);
     }
   }
-  ctx.fillStyle = cursor;
   const w = px(2);
-  ctx.fillRect(Math.round(width / 2) - Math.floor(w / 2), 0, w, height);
+  /** @param {number} x @param {string} colour */
+  const stripe = (x, colour) => {
+    ctx.fillStyle = colour;
+    ctx.fillRect(x - Math.floor(w / 2), 0, w, height);
+  };
+  if (head) stripe(head.x, head.colour);
+  stripe(Math.round(width / 2), cursor);
 }
 
 /** The one duration (ms) of waveform, phrase lines and seek: the spectrum's when there is one, else the player's. @param {SpectrumMeta | null} meta @param {number} totalMs */

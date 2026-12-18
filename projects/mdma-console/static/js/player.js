@@ -7,8 +7,7 @@
 import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmt } from "./format.js";
-import { failure, isConflict, nodeSaid } from "./errors.js";
-import { $, $$, actions, api, enc, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, toast, typing } from "./core.js";
+import { $, $$, actions, enc, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, typing } from "./core.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -220,49 +219,44 @@ function renderProgress() {
 
 /* ------------------------------------------------------------ transport */
 
-let busy = false;
+// Every request goes through core.js's one lane (actions): none is sent while the player is offline, and
+// the player is fetched again after one that failed (a dropped double click is not one).
+
+const online = async (send) => {
+  if (store.player.offline) return;
+  if ((await send()) === false) refreshPlayer();
+};
 
 /**
- * Run one transport request at a time. `fn` may resolve true when it already applied the new
- * player state itself (the actions answer with it); otherwise the player is refetched after.
+ * Seek the track `hash` (default: what the bar shows playing) to `ms`, `placement` "snap" (the node
+ * moves it to the nearest beat) or "free" (exactly there). It moves nothing if another track is
+ * audible by the time it arrives. The one seek of the console: the local clock forgets its position
+ * (the next one legitimately jumps).
  */
-export async function transport(fn) {
-  if (busy || store.player.offline) return;
-  busy = true;
-  let applied = false;
-  try {
-    applied = (await fn()) === true;
-  } catch (e) {
-    const served = nodeSaid(e);
-    toast(isConflict(e) && served && served !== "busy" ? served : failure("skip", e, { 409: "The player is busy" }));
-  } finally {
-    busy = false;
-    if (!applied) refreshPlayer();
-  }
+export function seekTo(ms, { placement = "free", hash = store.player.now } = {}) {
+  clock = clockForget(clock);
+  return actions.seek({ to_ms: Math.round(ms), placement, hash });
 }
 
-/**
- * Seek to the fraction `frac` (0..1) of the audible track: the node places it on the nearest beat,
- * or exactly where asked when `free`. The seek names `hash` (default: what the bar shows playing),
- * so it moves nothing if another track is audible by the time it arrives.
- */
+/** Seek `beats` beats (negative: back) from where the track `hash` is; the node counts them. */
+export function seekBeats(beats, hash) {
+  clock = clockForget(clock);
+  return actions.seek({ by_beats: beats, hash });
+}
+
+/** Seek to the fraction `frac` (0..1) of the audible track, snapped to the beat unless `free`. */
 export function seekAt(frac, free, hash = store.player.now, dur = durationMs()) {
-  if (!dur) return Promise.resolve();
-  clock = clockForget(clock); // the next position legitimately jumps
-  return transport(() => actions.seek({ to_ms: Math.round(frac * dur), placement: free ? "free" : "snap", hash }));
+  return dur ? seekTo(frac * dur, { placement: free ? "free" : "snap", hash }) : Promise.resolve();
 }
 
 function togglePlay() {
   const p = store.player;
-  if (p.offline) return Promise.resolve();
-  if (isIdle(p)) return p.queue.length ? transport(() => actions.start()) : Promise.resolve();
-  if (p.state === "playing") return transport(() => actions.pause());
-  return transport(() => actions.resume()); // paused
+  if (isIdle(p)) return p.queue.length ? online(actions.start) : Promise.resolve();
+  return online(p.state === "playing" ? actions.pause : actions.resume); // paused: resume
 }
 
 function skip() {
-  if (isIdle(store.player)) return Promise.resolve();
-  return transport(() => api("/player/skip", { method: "POST" }));
+  return isIdle(store.player) ? Promise.resolve() : online(actions.skip);
 }
 
 /* ------------------------------------------------------------ full player open/close */
@@ -325,10 +319,10 @@ export function init() {
       skip();
     } else if (t.hasAttribute("data-mute")) {
       e.stopPropagation();
-      if (!muteButton(store.player).disabled) actions.mute(!store.player.muted);
+      if (!muteButton(store.player).disabled) online(() => actions.mute(!store.player.muted));
     } else if (t.hasAttribute("data-back")) {
       e.stopPropagation();
-      transport(() => actions.back());
+      online(actions.back);
     } else if (t.hasAttribute("data-open-queue")) {
       e.stopPropagation();
       closePlayer();
@@ -382,7 +376,7 @@ export function init() {
     // B goes back while previewing, from anywhere but a text field, menu, sheet or dialog.
     if ((e.key === "b" || e.key === "B") && !e.shiftKey && store.player.preview && !typing(a)) {
       e.preventDefault();
-      if (!e.repeat) transport(() => actions.back());
+      if (!e.repeat) online(actions.back);
       return;
     }
     // M likes and Shift+1..9 sets a macro mark on the track the bar shows, but only when no row has

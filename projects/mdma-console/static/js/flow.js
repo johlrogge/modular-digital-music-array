@@ -77,6 +77,56 @@ export function exclusive(onChange = () => {}) {
   };
 }
 
+/** What a "drop" request resolves when it is refused: it was not sent, and nothing stands in for it. */
+export const DROPPED = "dropped";
+
+/**
+ * The one lane of requests that must not overlap (the player's POSTs). `lane(run, { when, still })`, `when` the
+ * policy:
+ * - "drop" (default): refused while one is out or waiting, resolves DROPPED without calling `run` (a double click).
+ * - "control": waits its turn in the control slot (preview, back, pause, resume, mute); the newest replaces an
+ *   older waiting control request.
+ * - "seek": waits its turn in the seek slot; the newest replaces an older waiting seek (a held key).
+ * A waiting request replaced in its own slot resolves true (the newer stands in for it) and is never called. The
+ * slots never replace each other, and when the current one settles control goes first, then the seek. `still()` is
+ * asked when the turn comes, right before `run`: false means it no longer applies; `run` is not called and the
+ * request resolves true. A throw goes to its own caller and does not stop the ones waiting.
+ */
+export function sequence() {
+  let busy = false;
+  /** @type {Record<"control" | "seek", { run: () => any, still: () => boolean, resolve: (v: any) => void } | null>} */
+  const slots = { control: null, seek: null };
+  /** @param {{ run: () => any, still: () => boolean }} item */
+  async function turn({ run, still }) {
+    busy = true;
+    try {
+      return still() ? ((await run()) ?? true) : true;
+    } finally {
+      busy = false;
+      const next = slots.control ?? slots.seek;
+      if (next) {
+        slots[slots.control ? "control" : "seek"] = null;
+        next.resolve(turn(next));
+      }
+    }
+  }
+  /**
+   * @template T
+   * @param {() => Promise<T> | T} run
+   * @param {{ when?: "drop" | "control" | "seek", still?: () => boolean }} [how]
+   * @returns {Promise<T | boolean | typeof DROPPED>}
+   */
+  return (run, { when = "drop", still = () => true } = {}) => {
+    const item = { run, still };
+    if (!busy) return turn(item);
+    if (when === "drop") return Promise.resolve(DROPPED);
+    return new Promise((resolve) => {
+      slots[when]?.resolve(true);
+      slots[when] = { ...item, resolve };
+    });
+  };
+}
+
 /**
  * @typedef {{ kind: "loading" | "ready" | "failed", value: any, error: unknown, busy: boolean, arg: any }} LoadState
  *   loading: nothing has answered yet; ready: the last answer is the value; failed: the last try failed
