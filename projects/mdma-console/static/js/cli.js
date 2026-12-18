@@ -1,24 +1,19 @@
 // Settings > System > Command line: install mdma and mdma-tui on the computer the browser runs on.
 import { appInfo, h } from "./core.js";
-import { SETTINGS_LINK, pageHead } from "./collections.js";
-import { copyWithToast } from "./clipboard.js";
+import { copyButton } from "./clipboard.js";
+import { sectionHead, settingsPage } from "./lists.js";
 import { SCOPES, pageModel, platform, scopeNote } from "./cliLogic.js";
 
 function card(scope, command, platformId) {
   return h("div", { class: "section" }, [
-    h("div", { class: "section-head" }, [h("h2", { text: scope.title + (scope.recommended ? " (recommended)" : "") })]),
+    sectionHead(scope.title + (scope.recommended ? " (recommended)" : "")),
     h("p", { class: "sub", text: "Installs to " + scope.where + ". " + scopeNote(scope, platformId) }),
     h("pre", { style: "white-space:pre-wrap;word-break:break-all;user-select:all", "data-scope": scope.id, text: command }),
-    h("button", {
-      class: "btn",
-      text: "Copy command",
-      onclick: () => copyWithToast(command, "Command copied"),
-    }),
+    copyButton(command, "Copy command", "Command copied"),
   ]);
 }
 
 export function viewCli(root) {
-  pageHead(root, SETTINGS_LINK, "Command line");
   const { node, version } = appInfo();
   const ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.userAgent;
   const where = platform(ua);
@@ -40,7 +35,7 @@ export function viewCli(root) {
     }
     kids.push(
       h("div", { class: "section" }, [
-        h("div", { class: "section-head" }, [h("h2", { text: "After installing" })]),
+        sectionHead("After installing"),
         h("pre", { text: "mdma ping\nmdma-tui" }),
         h("p", { class: "sub", text: "(or the full path the installer printed, if Terminal doesn't find them yet)" }),
         h("p", { class: "sub", text: "Update later with `mdma self-update`." }),
@@ -53,11 +48,11 @@ export function viewCli(root) {
     : [h("a", { href: model.releasesPage, text: "All releases on GitHub" })];
   kids.push(
     h("div", { class: "section" }, [
-      h("div", { class: "section-head" }, [h("h2", { text: "Manual downloads" })]),
+      sectionHead("Manual downloads"),
       h("p", { class: "sub" }, links),
       h("p", { class: "sub", text: "If macOS refuses to open a file you downloaded in the browser, run: xattr -d com.apple.quarantine mdma mdma-tui" }),
     ]),
   );
 
-  root.appendChild(h("div", { class: "settings-wrap" }, kids));
+  settingsPage(root, "Command line", kids);
 }

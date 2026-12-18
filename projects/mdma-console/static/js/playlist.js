@@ -8,7 +8,7 @@
 // (workbench.js), which uses the server's edit routes (ADR-027 §9). A playlist linked to Bandcamp
 // shows a badge and a Sync button (ADR-032): the sync is a job the page starts and polls, and its
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
-import { h, icon, route, store, api, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
+import { h, icon, route, setText, store, api, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
 import { playlistRows, albumCovers } from "./logic.js";
 import { phaseText, reportText, songCounts } from "./format.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
@@ -238,7 +238,7 @@ function linkBadge(link, page) {
 function paintSync(button, text) {
   const label = button.querySelector(".sync-label");
   const next = text || "Sync";
-  if (label.textContent !== next) label.textContent = next;
+  setText(label, next);
   if (text) button.setAttribute("aria-disabled", "true");
   else button.removeAttribute("aria-disabled");
 }

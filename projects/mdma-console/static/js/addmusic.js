@@ -1,8 +1,8 @@
 // Settings > Add music: upload tracks to the inbox and ingest what waits there.
-import { api, confirmDlg, fill, h, icon, kicker, plural, toast } from "./core.js";
-import { SETTINGS_LINK, pageHead } from "./collections.js";
-import { emptyNote, failedNote } from "./lists.js";
-import { failure, reason } from "./errors.js";
+import { api, call, confirmDlg, fill, h, icon, plural, toast } from "./core.js";
+import { btn, emptyNote, failedNote, holding, loadingNote, sectionHead, settingsPage, titleCell } from "./lists.js";
+import { exclusive } from "./flow.js";
+import { reason } from "./errors.js";
 import { createPoller, lifetime } from "./poll.js";
 import { attempt, confirmIrreversible } from "./destructive.js";
 import { canActOn, doneRows, fileNote, inboxFiles, ingestSummary, ingestedOne, isConverting, uploadRows } from "./logic.js";
@@ -11,24 +11,25 @@ const MAX_ROWS = 200; // the inbox list shows this many; the rest is a count
 const POLL_MS = 2000; // how often the list is read again while a conversion runs
 const MAX_FAILS = 3; // failed polls in a row before the page says so and stops
 
-const row = (icn, name, note, actions) => h("div", { role: "listitem" }, [h("span", { class: "ico" }, [icon(icn)]), h("span", { class: "ttl" }, [name, note ? h("small", { text: note }) : null]), actions ? h("div", { class: "btn-row" }, actions) : null]);
+const row = (icn, name, note, actions) => h("div", { role: "listitem" }, [h("span", { class: "ico" }, [icon(icn)]), titleCell(name, note), actions ? h("div", { class: "btn-row" }, actions) : null]);
 const list = (label, rows) => h("div", { class: "list", role: "list", "aria-label": label }, rows);
 
 export function viewAddMusic(root) {
-  pageHead(root, SETTINGS_LINK, "Add music");
   const results = h("div", { "aria-live": "polite" });
   const inbox = h("div");
-  const head = h("div", { class: "section-head" });
+  const head = h("div");
   const input = h("input", { type: "file", id: "add-music-files", multiple: "", onchange: () => send() });
-  const ingest = h("button", { class: "btn primary", onclick: () => ingestAll() }, [icon("download", "sm"), "Ingest all"]);
+  const ingest = btn("download", "Ingest all", { class: "primary", onclick: () => ingestAll() });
+  const ingestRow = h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [ingest]);
+  const ingesting = exclusive(holding(ingestRow)); // Ingest all is one request at a time
   const uploadBox = h("div", { class: "section" }, [
     h("label", { class: "field", for: "add-music-files" }, ["Upload music files or a ZIP", input]),
     results,
   ]);
-  const heading = (count) => head.replaceChildren(h("h2", {}, ["Inbox", count == null ? null : " ", count == null ? null : kicker(count)]));
+  const heading = (count) => head.replaceChildren(sectionHead("Inbox", { count }));
   heading(null);
   // The button stays outside the list a poll redraws, so it keeps its focus.
-  root.appendChild(h("div", { class: "settings-wrap" }, [uploadBox, h("div", { class: "section" }, [head, inbox, h("div", { class: "btn-row", style: "margin-top:var(--s-4)" }, [ingest])])]));
+  settingsPage(root, "Add music", [uploadBox, h("div", { class: "section" }, [head, inbox, ingestRow])]);
   const life = lifetime();
   const busy = new Set(); // files with an Ingest or Remove in flight
 
@@ -47,7 +48,7 @@ export function viewAddMusic(root) {
   life.onEnd(poller.stop);
 
   function loadInbox() {
-    inbox.replaceChildren(h("div", { class: "empty", text: "Loading…" }));
+    inbox.replaceChildren(loadingNote());
     ingest.disabled = true;
     poller.poke({ failFast: true });
   }
@@ -58,7 +59,7 @@ export function viewAddMusic(root) {
     const files = inboxFiles(data);
     const done = doneRows(data);
     heading(files.length);
-    const all = ingest.hasAttribute("aria-busy");
+    const all = ingesting.busy();
     ingest.disabled = !files.length || all; // a poll must not undo the in-flight guard
     const focused = inbox.contains(document.activeElement) && document.activeElement.getAttribute("aria-label");
     fill(
@@ -76,7 +77,7 @@ export function viewAddMusic(root) {
     const files = Array.from(input.files);
     if (!files.length) return;
     input.disabled = true;
-    results.replaceChildren(h("div", { class: "empty", text: "Uploading " + plural(files.length, "file") + "…" }));
+    results.replaceChildren(loadingNote("Uploading " + plural(files.length, "file") + "…"));
     const form = new FormData();
     for (const f of files) form.append("files", f); // the field name `/upload` reads
     try {
@@ -102,7 +103,7 @@ export function viewAddMusic(root) {
         failWhat: label.toLowerCase() + " " + f.path,
         before: () => {
           busy.add(f.path);
-          btn.disabled = true;
+          button.disabled = true;
         },
         after: () => {
           busy.delete(f.path);
@@ -111,22 +112,14 @@ export function viewAddMusic(root) {
       };
       const name = label + " " + f.path;
       const onclick = ask ? () => confirmIrreversible({ ...doing, confirm: confirmDlg, title: name + "?", what: "the file from the inbox", okLabel: label }) : () => attempt(doing);
-      const btn = h("button", { class: "btn " + cls, "aria-label": name, disabled: busy.has(f.path), onclick }, [icon(icn, "sm"), label]);
-      return btn;
+      const button = btn(icn, label, { class: cls, "aria-label": name, disabled: busy.has(f.path), onclick });
+      return button;
     };
     return [act("Ingest", "download", "ghost", "/api/inbox/ingest", ingestedOne), act("Remove", "trash", "danger", "/api/inbox/delete", () => "Removed " + f.path, true)];
   }
 
   async function ingestAll() {
-    ingest.disabled = true;
-    ingest.setAttribute("aria-busy", "true");
-    try {
-      toast(ingestSummary(await api("/ingest-all", { method: "POST" })));
-    } catch (e) {
-      toast(failure("ingest", e));
-    } finally {
-      ingest.removeAttribute("aria-busy");
-    }
+    await ingesting.run(() => call("ingest", () => api("/ingest-all", { method: "POST" }), { done: ingestSummary }));
     if (!life.gone) loadInbox();
   }
 
