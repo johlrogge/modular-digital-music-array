@@ -191,7 +191,7 @@ Order: S1 runs in parallel with S2. Then S3, S4 in the same release as S2, S5 af
 1. **Offline plays out.** With the event stream lost, the browser keeps playing what it has and corrects nothing; it does not pause (§2).
 2. **Node jumps are not element drift.** A seek or Back on the node resyncs at once, is not counted toward "Can't keep up" and is not backed off; only the element's own drift goes through median-of-3, 1500 ms and the back-off (§2).
 3. **`seeked` counts as started** for the lead, but only while playing with enough data (`readyState >= 3`) (§2).
-4. **"Tap to start listening here".** A browser that refuses to play without a gesture (after a reload with listening on) shows this note, in the player bar too (it takes the subtitle's place while shown, so touch screens see it, not only a tooltip), and the next press on the toggle starts playback instead of turning it off.
+4. **"Tap to start listening here".** A tab that has not played yet shows this note: one loaded with a saved "on" (it never plays on its own, see "Amendment: one follower per browser"), or a browser that refuses to play without a gesture. It shows in the player bar too (it takes the subtitle's place while shown, so touch screens see it, not only a tooltip), and the next press on the toggle starts playback instead of turning it off.
 5. **The toggle while a recording holds the device** turns listening off. The toggle's accessible name is always "Listen on this device"; pressed says it is on, and the note is its description.
 
 ## Amendment: one estimate of the node's position (issue #233)
@@ -202,3 +202,35 @@ Measuring updates against a clock extrapolated to when they were handled made la
 - **A node jump** is an update that is more than **250 ms behind the last position the node reported**, or more than **2000 ms ahead of the estimate** (clearly more than a tick plus jitter). It restarts the window. It resyncs at once, past a request in flight and the back-off, but only when the element is actually off (the tolerance below): a false alarm seeks nothing.
 - **Element drift** = element position − estimate, with an asymmetric tolerance: an element **behind** by more than 250 ms, or **ahead** by more than **700 ms**, is off (median of 3, at most once per 3 s; a single drift over 1500 ms at once). The estimate lags the truth by the delivery latency, which reads as the element being ahead; replaying audio is worse than starting late. Up to 700 ms of steady delivery latency is therefore tolerated, at the price that a node seek backwards by less than 700 ms is not followed.
 - Node seeks smaller than the jump thresholds (for example 0.5 s forward, 0.8 s backward) are not jumps; the drift rule finds them within a few updates and they count toward "Can't keep up" like any element resync.
+
+## Amendment: one follower per browser
+
+The on/off choice is kept in `localStorage` (`mdma.listen`), shared by every tab and window of the origin, and every page restored a saved "on" by playing at once (Chrome allows that autoplay on a site with high media engagement). Nothing told the tabs about each other: a background tab played on its own while the tab in front showed "off"; pressing there started a second element, and pressing again stopped only that tab's own. The listener heard the DAC plus two browser streams and could not get just the DAC. Since the node's output may be dead and listening still follows, this could go on unnoticed. Listening along is now **one switch per browser, shown the same in every tab**, and loading a page never makes sound.
+
+**States of a tab** (`listenLogic.js`; every transition is pure and returns `{ mode, follower, say }`, `listen.js` only applies the side effects):
+
+| State | Meaning | Shown |
+|---|---|---|
+| off | listening along is off | not pressed |
+| waiting | restored from a saved "on", never claimed | pressed, "Tap to start listening here" |
+| on | this tab listens: it claimed. `blocked` only means the browser refused to play | pressed (refused: "Tap to start listening here") |
+| held | this tab listens, a recording plays here (localSound.js) | pressed, "Paused: a recording is playing here" |
+| elsewhere | another tab listens | pressed, "Playing in another tab" |
+
+| State | Press | Hears claim | Hears off | Hears left | Hears query |
+|---|---|---|---|---|---|
+| off | on, says claim | elsewhere | off | waiting | none |
+| waiting | on, says claim | elsewhere | off | waiting | none |
+| on | off, says off | elsewhere\* | off\* | waiting\* | says claim |
+| on, refused | plays again, says claim | elsewhere\* | off\* | waiting\* | says claim |
+| held | off, says off | elsewhere\* | off\* | waiting\* | says claim |
+| elsewhere | off, says off | elsewhere | off | waiting | none |
+
+\* only when the message is newer than the tab's own claim; an older one is ignored.
+
+- **Messages** go over a `BroadcastChannel` ("mdma.listen") as `{ kind, tab, at }`: `tab` is a random id per page, `at` is `Date.now()`. A **claim** says "I listen" (from a press, or in answer to a query, carrying the tab's own claim stamp). **off** says nobody listens (a press that turns it off, in any tab, turns every tab off; the stream is not moved: to move it, press off and then on in the tab you want). **left** says the tab that listened went away: the saved "on" stays, so every tab shows "Tap to start" and the next press anywhere claims. **query** is asked by a page that loads: a tab that listens answers with a claim, so the new tab shows "Playing in another tab" instead of "Tap to start"; no answer leaves it waiting (saved "on") or off.
+- **Tie-break.** Two presses before either message arrives would leave two tabs sounding. A tab that sounds yields only to a claim, off or left **newer than its own claim**, ordered by (`at`, `tab`); an older message is ignored. Exactly one tab keeps sounding, the one with the later claim, and the other shows "elsewhere". The clock and the id are injected into the transitions, so this is tested without timers.
+- **No autoplay on load.** A saved "on" restores to waiting: nothing is loaded, nothing plays, nothing is claimed from a tab that sounds. Only a press claims. The press loads and plays inside the gesture, exactly like a press in an off tab, and at the node's true position: **every tab keeps the node's clock** (`watch`: the position estimate and its samples, updated on every event whatever the tab shows), **only the tab that listens acts** (`decide`: load, seek, play, pause). A tab that is off, waiting or showing elsewhere therefore never starts from a stale or unknown position, and the press needs no wait for the next position update (which would fall outside the gesture on iOS). The node is observed once per event: `reconcile` is `watch` then `decide`. A follower the browser refused (`blocked`) does not load a new item either, until the press.
+- **pagehide and pageshow.** On `pagehide` the tab that sounds says left, and every tab goes to the state a reload would give it (waiting for a saved "on", else off), letting go of the file and the device. On `pageshow` with `persisted` (back/forward cache) the page restores the same way from the storage and asks who sounds. Init, pagehide and pageshow share one restore transition.
+- **Without `BroadcastChannel`** (an old browser) the tab talks to a channel that sends and hears nothing, through the same interface, so it behaves as a single tab: the saved "on" still waits for a press and never plays on load.
+- **Not covered:** a recording played in one tab and listening along in another still overlap (localSound.js is per page).

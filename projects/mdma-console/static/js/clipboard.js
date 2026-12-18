@@ -1,7 +1,7 @@
 // @ts-check
 // Copy text to the clipboard, for the pages that show a command to paste. The console is often served
 // over plain http, where the clipboard API is missing, so a hidden textarea and execCommand are the fallback.
-import { toast } from "./core.js";
+import { h, toast } from "./core.js";
 
 /**
  * Put `text` on the clipboard. Resolves to whether it worked.
@@ -39,3 +39,12 @@ export async function copyText(text) {
 export async function copyWithToast(text, done = "Copied") {
   toast((await copyText(text)) ? done : "Couldn't copy, select the command and copy it by hand");
 }
+
+/**
+ * A button that copies `text`, saying `done` in a toast. Its label is the button's words; the screen
+ * reader hears the text it copies too.
+ * @param {string} text
+ * @param {string} [label]
+ * @param {string} [done]
+ */
+export const copyButton = (text, label = "Copy", done) => h("button", { class: "btn", type: "button", "aria-label": label + ": " + text, text: label, onclick: () => copyWithToast(text, done) });

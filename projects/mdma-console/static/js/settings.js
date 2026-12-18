@@ -1,8 +1,9 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
-import { KEY_NOTATIONS, api, getKeyNotation, h, icon, route, setKeyNotation, toast } from "./core.js";
-import { SETTINGS_LINK, pageHead } from "./collections.js";
-import { emptyNote, failedNote, topbar } from "./lists.js";
-import { failure } from "./errors.js";
+import { KEY_NOTATIONS, api, call, getKeyNotation, h, icon, route, setKeyNotation, toast } from "./core.js";
+import { SETTINGS_LINK } from "./links.js";
+import { emptyNote, holding, loadInto, pageHead, sectionHead, segmented, settingsPage, titleCell, topbar } from "./lists.js";
+import { exclusive } from "./flow.js";
+import { browserStorage, pref } from "./storage.js";
 import { lifetime } from "./poll.js";
 import { speakerRows } from "./logic.js";
 import { viewAbout } from "./about.js";
@@ -23,126 +24,86 @@ const THEMES = [
   ["light", "Light"],
 ];
 
-function getTheme() {
-  try {
-    return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark";
-  } catch (e) {
-    return "dark";
-  }
-}
+// Storage that is off does not keep the choice: it lasts until the page reloads.
+const themePref = pref(
+  browserStorage,
+  THEME_KEY,
+  THEMES.map(([id]) => id),
+  "dark",
+);
 
 function setTheme(t) {
   if (t === "light") document.documentElement.dataset.theme = "light";
   else delete document.documentElement.dataset.theme;
-  try {
-    localStorage.setItem(THEME_KEY, t);
-  } catch (e) {
-    /* storage is off: the choice lasts until the page reloads */
-  }
+  themePref.write(t);
 }
 
 /* ------------------------------------------------------------ pages */
 
-function seg(label, items, current, pick) {
-  const box = h(
-    "div",
-    { class: "seg", role: "group", "aria-label": label },
-    items.map(([id, text]) =>
-      h("button", {
-        "aria-pressed": String(id === current),
-        text,
-        onclick: () => {
-          pick(id);
-          box.querySelectorAll("button").forEach((b, i) => b.setAttribute("aria-pressed", String(items[i][0] === id)));
-        },
-      }),
-    ),
-  );
-  return box;
-}
-
 const inUse = (on) => (on ? [h("span", { text: "In use" }), icon("check", "sm")] : []);
 
 function viewSpeakers(root) {
-  pageHead(root, SETTINGS_LINK, "Speakers");
   const body = h("div", { class: "section" });
-  root.appendChild(h("div", { class: "settings-wrap" }, [body]));
+  settingsPage(root, "Speakers", [body]);
   const life = lifetime();
 
-  async function load() {
-    body.replaceChildren(h("div", { class: "empty", text: "Loading…" }));
-    let rows;
-    try {
-      const [outputs, config] = await Promise.all([api("/player/audio-outputs"), api("/player/audio-output")]);
-      rows = speakerRows(outputs, config);
-    } catch (e) {
-      if (!life.gone) body.replaceChildren(...failedNote("Couldn't load speakers", e, load));
-      return;
-    }
-    if (life.gone) return;
-    if (!rows.length) return body.replaceChildren(emptyNote("No speakers found", "The node reports no audio output devices."));
+  function speakers(rows) {
+    if (!rows.length) return [emptyNote("No speakers found", "The node reports no audio output devices.")];
     const list = h(
       "div",
       { class: "list", role: "group", "aria-label": "Audio output" },
       rows.map((r) =>
-        h("button", { "data-name": r.name, "aria-pressed": String(r.current), onclick: (e) => pick(r, list, e.currentTarget) }, [
+        h("button", { "data-name": r.name, "aria-pressed": String(r.current), onclick: (e) => pick(r, e.currentTarget) }, [
           h("span", { class: "ico" }, [icon("speaker")]),
-          h("span", { class: "ttl", text: r.label }),
+          titleCell(r.label),
           h("span", { class: "val" }, inUse(r.current)),
         ]),
       ),
     );
-    body.replaceChildren(list);
-  }
+    const switching = exclusive(holding(list));
 
-  async function pick(r, list, btn) {
-    if (btn.getAttribute("aria-pressed") === "true") return; // already the output: do not send it again
-    const buttons = list.querySelectorAll("button");
-    list.setAttribute("aria-busy", "true");
-    buttons.forEach((b) => (b.disabled = true));
-    try {
-      await api("/player/audio-output", { body: { device_name: r.name } });
-    } catch (e) {
-      toast(failure("switch to " + r.label, e));
-      return;
-    } finally {
-      list.removeAttribute("aria-busy");
-      buttons.forEach((b) => (b.disabled = false));
+    async function pick(r, btn) {
+      if (btn.getAttribute("aria-pressed") === "true") return; // already the output: do not send it again
+      const switched = await switching.run(() => call("switch to " + r.label, () => api("/player/audio-output", { body: { device_name: r.name } })));
+      if (!switched || !switched.ok) return;
+      // The POST answers { success: true } only, so the pick itself is what gets painted.
+      list.querySelectorAll("button").forEach((b) => {
+        const on = b.dataset.name === r.name;
+        b.setAttribute("aria-pressed", String(on));
+        b.querySelector(".val").replaceChildren(...inUse(on));
+      });
+      toast("Audio output changed to " + r.label);
     }
-    // The POST answers { success: true } only, so the pick itself is what gets painted.
-    buttons.forEach((b) => {
-      const on = b.dataset.name === r.name;
-      b.setAttribute("aria-pressed", String(on));
-      b.querySelector(".val").replaceChildren(...inUse(on));
-    });
-    toast("Audio output changed to " + r.label);
+    return [list];
   }
 
-  load();
+  loadInto(body, {
+    life,
+    load: async () => speakerRows(...(await Promise.all([api("/player/audio-outputs"), api("/player/audio-output")]))),
+    failTitle: "Couldn't load speakers",
+    render: speakers,
+  }).reload();
   return life.end;
 }
 
 function viewKeyNotation(root) {
   pageHead(root, SETTINGS_LINK, "Key notation");
-  root.appendChild(h("div", { class: "section" }, [seg("Key notation", KEY_NOTATIONS, getKeyNotation(), setKeyNotation)]));
+  root.appendChild(h("div", { class: "section" }, [segmented("Key notation", KEY_NOTATIONS, getKeyNotation(), setKeyNotation)]));
 }
 
 function viewTheme(root) {
   pageHead(root, SETTINGS_LINK, "Theme");
-  root.appendChild(h("div", { class: "section" }, [seg("Theme", THEMES, getTheme(), setTheme)]));
+  root.appendChild(h("div", { class: "section" }, [segmented("Theme", THEMES, themePref.read(), setTheme)]));
 }
 
 // Service mode and reboot live on a page of their own (/admin), which comes back here.
 function viewAdvanced(root) {
-  pageHead(root, SETTINGS_LINK, "Advanced");
-  root.appendChild(
-    h("div", { class: "settings-wrap" }, [
-      h("div", { class: "section" }, [
-        h("p", { class: "sub", text: "Service mode and rebooting the node. Music stops while the node restarts." }),
-        h("a", { class: "btn", href: "/admin" }, ["Open the admin page", icon("right", "sm")]),
-      ]),
+  settingsPage(root, "Advanced", [
+    h("div", { class: "section" }, [
+      h("p", { class: "sub", text: "Service mode and rebooting the node. Music stops while the node restarts." }),
+      h("a", { class: "btn", href: "/admin" }, ["Open the admin page", icon("right", "sm")]),
     ]),
-  );
+  ]);
 }
 
 /* ------------------------------------------------------------ index */
@@ -189,14 +150,14 @@ function viewIndex(root) {
       if (!shown.length) continue;
       root.appendChild(
         h("div", { class: "section" }, [
-          h("div", { class: "section-head" }, [h("h2", { text: title })]),
+          sectionHead(title),
           h(
             "div",
             { class: "list" },
             shown.map((e) =>
               h("a", { href: e.href || "#/settings/" + e.id, class: e.muted ? "muted" : null }, [
                 h("span", { class: "ico" }, [icon(e.icon)]),
-                h("span", { class: "ttl" }, [e.title, h("small", { text: e.sub })]),
+                titleCell(e.title, e.sub),
                 h("span", { class: "chev" }, [icon("right", "sm")]),
               ]),
             ),
