@@ -3148,6 +3148,46 @@ mod tests {
     }
 
     #[test]
+    fn a_grid_of_zero_beats_per_bar_is_not_a_grid_to_set() {
+        let track = track_with_grids(&[(100, false)]);
+        let none = music_facts::BeatGrid {
+            beats_per_bar: 0,
+            ..plain_grid(5)
+        };
+        assert!(matches!(
+            track.plan_user_grid(Some(none), Some(plain_grid(100))),
+            Err(ProtocolError::InvalidFact { .. })
+        ));
+    }
+
+    #[test]
+    fn the_shown_grid_and_its_author_come_together_or_not_at_all() {
+        use library_ipc_protocol::GridBy;
+        assert_eq!(track_with_grids(&[]).shown_grid(), (None, None));
+        assert_eq!(track_with_grids(&[]).beat_grid_by(), None);
+        let (grid, by) = track_with_grids(&[(100, false), (110, true)]).shown_grid();
+        assert_eq!(
+            (grid.map(|g| g.first_beat_ms), by),
+            (Some(110), Some(GridBy::User))
+        );
+    }
+
+    #[test]
+    fn the_live_grids_of_an_author_are_distinct_and_the_track_info_carries_them() {
+        use library_ipc_protocol::GridBy;
+        // The same user grid asserted twice is one live grid; rekordbox's is its own base.
+        let track = track_with_grids(&[(100, false), (110, true), (110, true)]);
+        assert_eq!(track.live_grids_by(GridBy::User), vec![plain_grid(110)]);
+        assert_eq!(track.latest_grid_by(GridBy::Other), None);
+        let info = track_info(&track, &AlbumCovers::build(std::slice::from_ref(&track)));
+        assert_eq!(info.beat_grid_by, Some(GridBy::User));
+        assert_eq!(info.rekordbox_beat_grid.map(|g| g.first_beat_ms), Some(100));
+        let bare = track_with_grids(&[]);
+        let info = track_info(&bare, &AlbumCovers::build(std::slice::from_ref(&bare)));
+        assert_eq!((info.beat_grid_by, info.rekordbox_beat_grid), (None, None));
+    }
+
+    #[test]
     fn a_user_grid_plan_for_a_track_with_no_grid_sets_one_and_refuses_a_revert() {
         let bare = track_with_grids(&[]);
         let plan = bare.plan_user_grid(Some(plain_grid(7)), None).unwrap();

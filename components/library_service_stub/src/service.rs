@@ -2550,6 +2550,109 @@ mod tests {
         );
     }
 
+    // ---- the user's grid edit (ADR-059 §5) ---------------------------------------
+
+    const GRID_TRACK: &str = "sha256:usergrid01";
+
+    fn grid_at(first_beat_ms: i32) -> music_facts::BeatGrid {
+        music_facts::BeatGrid {
+            first_beat_ms,
+            bpm: music_facts::Bpm::from_u32(120).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    /// A stub holding `GRID_TRACK`, with a grid at 100 ms from a source that is not the user's
+    /// (as an import's, or an older writer's) when `loaded`.
+    fn service_with_grid_track(loaded: bool) -> Arc<LibraryService> {
+        use stainless_facts::Operation::Assert;
+        let mut facts = vec![(
+            GRID_TRACK,
+            MusicValue::Title(music_facts::Title::new("T")),
+            Assert,
+        )];
+        if loaded {
+            facts.push((GRID_TRACK, MusicValue::BeatGrid(grid_at(100)), Assert));
+        }
+        service_from_facts("user-grid", &facts)
+    }
+
+    fn set_user_grid(
+        svc: &LibraryService,
+        hash: &str,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        svc.handle_request(LibraryRequest::SetUserGrid {
+            hash: ContentHash::new(hash),
+            grid,
+            expect,
+        })
+    }
+
+    /// What the answer says shows now: the anchor and who it is by.
+    fn shown_by(resp: LibraryResponse) -> (Option<i32>, Option<library_ipc_protocol::GridBy>) {
+        match resp {
+            LibraryResponse::UserGridSet { shown, by } => (shown.map(|g| g.first_beat_ms), by),
+            other => panic!("expected UserGridSet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_grid_shows_over_the_loaded_one_and_a_revert_falls_back_to_it() {
+        use library_ipc_protocol::GridBy;
+        let svc = service_with_grid_track(true);
+        let set = set_user_grid(&svc, GRID_TRACK, Some(grid_at(-20)), Some(grid_at(100)));
+        assert_eq!(shown_by(set), (Some(-20), Some(GridBy::User)));
+        // A second edit replaces the first: one revert undoes both.
+        let again = set_user_grid(&svc, GRID_TRACK, Some(grid_at(-30)), Some(grid_at(-20)));
+        assert_eq!(shown_by(again), (Some(-30), Some(GridBy::User)));
+        let revert = set_user_grid(&svc, GRID_TRACK, None, Some(grid_at(-30)));
+        assert_eq!(shown_by(revert), (Some(100), Some(GridBy::Other)));
+        // Reverting what is not the user's changes nothing.
+        let nothing = set_user_grid(&svc, GRID_TRACK, None, Some(grid_at(100)));
+        assert_eq!(shown_by(nothing), (Some(100), Some(GridBy::Other)));
+    }
+
+    #[test]
+    fn an_edit_of_a_grid_that_changed_is_refused_and_writes_nothing() {
+        let svc = service_with_grid_track(true);
+        let stale = set_user_grid(&svc, GRID_TRACK, Some(grid_at(5)), Some(grid_at(99)));
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), .. })
+                if g.first_beat_ms == 100
+        ));
+        let track = svc.get_track(&ContentHash::new(GRID_TRACK)).unwrap();
+        assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(100));
+    }
+
+    #[test]
+    fn a_revert_is_refused_without_a_grid_or_with_nothing_beneath() {
+        let bare = service_with_grid_track(false);
+        assert!(matches!(
+            set_user_grid(&bare, GRID_TRACK, None, None),
+            LibraryResponse::Error(ProtocolError::NoGrid)
+        ));
+        // Only the user's own grid: reverting would leave none.
+        let set = set_user_grid(&bare, GRID_TRACK, Some(grid_at(7)), None);
+        assert!(
+            matches!(set, LibraryResponse::UserGridSet { .. }),
+            "{set:?}"
+        );
+        assert!(matches!(
+            set_user_grid(&bare, GRID_TRACK, None, Some(grid_at(7))),
+            LibraryResponse::Error(ProtocolError::NothingBeneath)
+        ));
+    }
+
+    #[test]
+    fn a_grid_edit_of_an_unknown_track_is_not_found() {
+        let svc = service_with_grid_track(true);
+        assert_track_not_found(set_user_grid(&svc, "sha256:nope", Some(grid_at(1)), None));
+    }
+
     fn write_mark(svc: &LibraryService, hash: &str, mark: &Mark) -> LibraryResponse {
         svc.handle_request(LibraryRequest::WriteMark {
             hash: ContentHash::new(hash),
