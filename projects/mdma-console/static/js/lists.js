@@ -9,6 +9,7 @@ import { conflictCurrent, failure, reason } from "./errors.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { art } from "./art.js";
+import { openEditor } from "./editor.js";
 import { bpmText, fmt, songCounts } from "./format.js";
 import { isIdle, isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
@@ -94,6 +95,27 @@ export function trackMenu(anchor, track, extra, opts) {
 export const PREVIEW_KEY = "P";
 export const QUEUE_NEXT_KEY = "N"; // with Shift
 export const QUEUE_LAST_KEY = "L"; // with Shift
+export const EDIT_KEY = "E";
+
+/**
+ * Open the editor (ADR-067) on `track` from `anchor`: the row the key was pressed on, or what a menu was
+ * opened at (a row's more button, a row, or something that is not a row). When the editor closes the focus
+ * goes back to the same row, or, if `follow` (Esc, Close: a redraw may have replaced it), to its place
+ * (as narrowedTracks does). Without a row it goes back to the anchor, if that is still on the page.
+ */
+function editFrom(anchor, track) {
+  const row = anchor && anchor.closest(".trow");
+  const region = row && (row.closest("main") || document.body);
+  const place = rowPlace(region, row);
+  const returnTo = (follow) => {
+    if (!row) return anchor && anchor.isConnected ? anchor : null;
+    return row.isConnected ? row : follow && place ? rowsOfKey(region, place.key)[place.nth] : null;
+  };
+  openEditor(track, (follow) => {
+    const back = returnTo(follow);
+    if (back) back.focus({ preventScroll: true });
+  });
+}
 
 /**
  * What Preview (P) does to `track`, from the player as it is: start the preview, or, when this track
@@ -124,6 +146,7 @@ export function trackMenuItems(anchor, track, extra) {
   items.push(["plus", "Queue last (Shift+" + QUEUE_LAST_KEY + ")", () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
   items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
   items.push(previewItem(track)); // in every track menu: it never touches Up next (ADR-031 A6)
+  items.push(["sliders", "Open in editor (" + EDIT_KEY + ")", () => editFrom(anchor, track)]);
   if (extra) items.push(...extra);
   // Each item does what its label says: mark or unmark is chosen from the same `marks` the labels came from.
   const marks = marksOf(track.hash);
@@ -504,6 +527,9 @@ function resolvedRow(t, opts, index) {
       // P previews on every row; a preview row's own activate is the same rule drawn with its state.
       e.preventDefault();
       if (!e.repeat) pa.run();
+    } else if (e.key.toUpperCase() === EDIT_KEY && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat) editFrom(row, t);
     } else if (activate && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
       if (e.repeat) return;
@@ -680,8 +706,8 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 /** What every track row answers to for moving between rows (aria-keyshortcuts). */
 export const ROW_KEYS = "ArrowUp ArrowDown j k Home End g Shift+G";
 
-/** What a track row's keys do to its track: Shift+Enter plays now, Shift+N / Shift+L queue next / last, P previews, M likes (aria-keyshortcuts). */
-export const ROW_ACTION_KEYS = "Shift+Enter Shift+" + QUEUE_NEXT_KEY + " Shift+" + QUEUE_LAST_KEY + " " + PREVIEW_KEY + " M";
+/** What a track row's keys do to its track: Shift+Enter plays now, Shift+N / Shift+L queue next / last, P previews, E opens the editor, M likes (aria-keyshortcuts). */
+export const ROW_ACTION_KEYS = "Shift+Enter Shift+" + QUEUE_NEXT_KEY + " Shift+" + QUEUE_LAST_KEY + " " + PREVIEW_KEY + " " + EDIT_KEY + " M";
 
 /** Up/Down as a step along a list: shared with the workbench's Alt+Up/Down move. */
 export const STEP = { ArrowUp: -1, ArrowDown: 1 };

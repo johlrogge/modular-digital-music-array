@@ -11,11 +11,12 @@
 // next phrase start (both logic.js markTarget; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
 import { $, $$, actions, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
 import { failure } from "./errors.js";
-import { fmt } from "./format.js";
+import { clockText, fmt } from "./format.js";
 import { isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
-import { forgetSpectra, forgetSpectrum, loadSpectrum, prepareSurface, profilesOnce, requestWaveform } from "./waveform.js";
-import { chosenProfile, computeNote, devicePx, fracOf, nextRecheck, outcomeOf, paintFrame, rememberProfile, spanMs } from "./waveformDraw.js";
+import { leftAt, overview, phrasesOf, waveformRow } from "./overview.js";
+import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
+import { fracOf, nextRecheck, outcomeOf, rememberProfile, spanMs } from "./waveformDraw.js";
 
 const STEPS = [1, 4, 8, 16, 32];
 const STEP_KEY = "mdma-beat-step";
@@ -63,7 +64,8 @@ const timelines = new Map(); // hash -> Promise of the body
 const timelineOf = (hash) => cachedPromise(timelines, hash, () => api("/api/tracks/" + enc(hash) + "/timeline"));
 
 // The overview waveform (ADR-054, ADR-067 section 10). Spectrum, tiles and rendered surfaces are cached in
-// waveform.js until the previewed track changes, so the redraw every player event causes only copies a surface.
+// waveform.js (a few spectra at most, the ones on screen always), so the redraw every player event causes only
+// copies a surface.
 // Without a spectrum the bar stays plain, with a hint and a "Compute waveform" action; after "queued" the
 // spectrum is asked for again a few times with growing delays (RECHECK_MS), then "Not available yet".
 const computes = new Map(); // hash -> state of Compute waveform: queued, unavailable, complete, hidden (see computeNote)
@@ -131,8 +133,6 @@ async function compute(hash) {
   repaint(hash);
 }
 
-const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
-
 // Every seek names the track the timeline is of (`hash`): one sent as the preview ends is refused
 // by the node instead of moving the track that comes back.
 const beats = (hash, dir) => transport(() => actions.seek({ by_beats: dir * step, hash }));
@@ -154,13 +154,11 @@ function controlKey(b) {
 /** Draw the timeline of `data` (of the track `hash`) into `el`, and keep its playhead on the local clock while `el` is on the page. */
 function draw(el, data, hash, spec) {
   if (el._stop) el._stop(); // drawn again (a state change): the old drawing's clock and observer go
-  let ro = null; // the size observer, when there is a waveform
   const stop = () => {
     stopProgress();
-    if (ro) ro.disconnect();
+    ov.stop();
   };
   el._stop = stop;
-  const gen = (el._gen = (el._gen || 0) + 1);
   el._data = data;
   el._hash = hash;
   el._spec = spec;
@@ -169,27 +167,18 @@ function draw(el, data, hash, spec) {
   const total = () => position().dur || data.duration_ms;
   // ONE duration for the waveform, the phrase lines, the pins and seeking.
   const span = () => spanMs(meta, total());
-  const at = (ms) => "left:" + fracOf(ms, span()) * 100 + "%";
-  const fill = meta ? null : h("div", { class: "tl-fill" });
-  const head = meta ? h("i", { class: "tl-head" }) : null;
-  const canvas = meta ? h("canvas", { class: "tl-canvas" }) : null;
   const time = h("span", { class: "tl-time num" });
-  const bar = h(
-    "div",
-    { class: meta ? "tl-bar wf" : "tl-bar", title: "Click to seek · snaps to the beat when there is one · hold Alt to place freely" },
-    [
-      canvas,
-      fill,
-      ...(data.grid ? data.grid.phrases_ms.map((ms) => h("i", { class: "tl-phrase", style: at(ms) })) : []),
-      ...data.cues.filter((c) => c.kind !== "hot").map((c) => h("i", { class: "tl-tick", style: at(c.at_ms) })),
-      head,
-    ],
-  );
-  bar.addEventListener("click", (e) => {
-    const r = bar.getBoundingClientRect();
-    if (!span() || !r.width) return;
-    seekAt(fracOf(e.clientX - r.left, r.width), e.altKey, hash, span());
+  // A tile that fails to load: draw again with the error instead of an empty strip.
+  const ov = overview({
+    phrases_ms: phrasesOf(data),
+    cues: data.cues.filter((c) => c.kind !== "hot"), // the hot cues are the pins
+    span,
+    spec,
+    title: "Click to seek · snaps to the beat when there is one · hold Alt to place freely",
+    onPick: (frac, e) => seekAt(frac, e.altKey, hash, span()),
+    onFail: (e) => draw(el, data, hash, { error: e }),
   });
+  const bar = ov.el;
   const pins = h(
     "div",
     { class: "tl-pins" },
@@ -197,13 +186,12 @@ function draw(el, data, hash, spec) {
       .filter((c) => c.kind === "hot")
       .map((c, i) => {
         const name = c.label || (c.index != null ? String(c.index + 1) : "•");
-        return h("button", { class: "tl-pin", "data-pin": i, style: at(c.at_ms), title: "Jump to " + name + " · " + fmt(c.at_ms / 1000), onclick: () => jump(hash, c) }, [name]);
+        return h("button", { class: "tl-pin", "data-pin": i, style: leftAt(c.at_ms, span()), title: "Jump to " + name + " · " + fmt(c.at_ms / 1000), onclick: () => jump(hash, c) }, [name]);
       }),
   );
   const nSeg = h("div", { class: "seg", role: "group", "aria-label": "Beats per step" }, STEPS.map((n) => h("button", { "data-n": n, onclick: () => setStep(n) }, [n])));
   const stepBtn = (dir) => h("button", { class: "btn", "data-beats": dir, onclick: () => beats(hash, dir) });
   // Under the bar: the profile picker, or what is the matter with the waveform.
-  let profile = meta ? chosenProfile(spec.profiles) : null;
   const picker = meta
     ? h(
         "select",
@@ -212,21 +200,15 @@ function draw(el, data, hash, spec) {
           "data-profile": "1",
           "aria-label": "Waveform profile",
           onchange: (e) => {
-            profile = spec.profiles.profiles.find((p) => p.id === e.target.value) || profile;
+            const profile = spec.profiles.profiles.find((p) => p.id === e.target.value) || ov.profile();
             rememberProfile(profile.id);
-            render();
+            ov.setProfile(profile);
           },
         },
-        spec.profiles.profiles.map((p) => h("option", { value: p.id, selected: p.id === profile.id, text: p.name })),
+        spec.profiles.profiles.map((p) => h("option", { value: p.id, selected: p.id === ov.profile().id, text: p.name })),
       )
     : null;
-  const { note, action } = computeNote(computes.get(hash));
-  const asideKids = spec.error
-    ? [h("span", { class: "kicker", role: "alert", text: "Waveform unavailable (" + (spec.error.status || "offline") + ")" })]
-    : meta
-      ? [picker]
-      : [note ? h("span", { class: "kicker", role: "status", text: note }) : null, action ? h("button", { class: "btn ghost", onclick: (e) => ((e.currentTarget.disabled = true), compute(hash)) }, ["Compute waveform"]) : null];
-  const aside = asideKids.some(Boolean) ? [h("div", { class: "tl-wf-row" }, asideKids)] : []; // replaceChildren would print a null
+  const aside = waveformRow(spec, { state: computes.get(hash), picker, onCompute: () => compute(hash) });
   el.replaceChildren(pins, bar, ...aside, h("div", { class: "tl-ctl" }, [stepBtn(-1), nSeg, stepBtn(1), time]));
   paintSteps(el);
   const lost = !document.activeElement || document.activeElement === document.body;
@@ -235,60 +217,40 @@ function draw(el, data, hash, spec) {
     if (same) same.focus();
   }
 
-  // The waveform: render (cached, off screen) when the width or profile is new, copy it to the canvas on every paint.
-  let shown = null; // { surface, w, h, id } on the canvas now
-  let frac = 0;
-  let renderSeq = 0; // the newest render wins: an older one finishing late must not overwrite it
-  const frame = () => shown && paintFrame(canvas.getContext("2d"), shown.surface, shown.w, shown.h, frac);
-  const render = async () => {
-    const cssW = bar.clientWidth;
-    if (!meta || !cssW) return;
-    const dpr = window.devicePixelRatio || 1;
-    const [w, hh] = [devicePx(cssW, dpr), devicePx(bar.clientHeight, dpr)];
-    if (shown && shown.w === w && shown.h === hh && shown.id === profile.id) return;
-    const ticket = ++renderSeq;
-    const id = profile.id;
-    let done;
-    try {
-      done = await prepareSurface(spec.url, profile, w, hh, makeSurface);
-    } catch (e) {
-      // A tile failed (not kept, so the next draw asks again): say so instead of an empty strip.
-      if (el._gen === gen && el.isConnected) draw(el, data, hash, { error: e });
-      return;
-    }
-    if (!done || ticket !== renderSeq || el._gen !== gen || !el.isConnected) return;
-    canvas.width = w; // sizing clears the canvas
-    canvas.height = hh;
-    shown = { surface: done.surface, w, h: hh, id };
-    frame();
-  };
-  if (meta && typeof ResizeObserver !== "undefined") {
-    ro = new ResizeObserver(render);
-    ro.observe(bar);
-  }
-  render();
+  ov.start();
 
   const paint = () => {
     if (!el.isConnected) return stop();
     const { pos } = position();
-    frac = fracOf(pos, span());
-    if (head) head.style.left = frac * 100 + "%";
-    else fill.style.width = frac * 100 + "%";
-    if (meta) frame();
-    time.textContent = fmt(Math.floor(pos / 1000)) + (total() ? " / " + fmt(total() / 1000) : "");
+    const frac = fracOf(pos, span());
+    ov.paint({ head: frac, played: frac });
+    time.textContent = clockText(pos, total());
   };
   const stopProgress = onProgress(paint);
   paint();
+}
+
+/**
+ * Fetch the timeline of track `t` and its spectrum (see spectrumOf) and give both to `draw(data, spec)`;
+ * when the timeline cannot be fetched, `el` says so instead. The one load path of every view of a track.
+ */
+export function withTimeline(t, el, draw) {
+  Promise.all([timelineOf(t.hash), spectrumOf(t)]).then(
+    ([data, spec]) => draw(data, spec),
+    () => el.replaceChildren(h("span", { class: "kicker", text: "Timeline unavailable" })),
+  );
+}
+
+/** Drop the fetched timeline of `hash` unless it is the track being previewed (its timeline is still on the page). */
+export function releaseTimeline(hash) {
+  if (!previewing(hash)) timelines.delete(hash);
 }
 
 /** Put the timeline of track `t` (the one being previewed) under its row `li`. */
 export function timeline(li, t) {
   const el = h("div", { class: "tl", "aria-busy": "true" });
   li.appendChild(el);
-  Promise.all([timelineOf(t.hash), spectrumOf(t)]).then(
-    ([data, spec]) => draw(el, data, t.hash, spec),
-    () => el.replaceChildren(h("span", { class: "kicker", text: "Timeline unavailable" })),
-  );
+  withTimeline(t, el, (data, spec) => draw(el, data, t.hash, spec));
 }
 
 /**
@@ -304,7 +266,7 @@ export function init() {
       // The preview ended or moved to another track: what was fetched for the old one goes.
       previewed = now;
       timelines.clear(); // cues may have changed by the next preview
-      forgetSpectra(); // a spectrum may have been computed by then; no canvases pile up across tracks
+      forgetSpectra(); // a spectrum may have been computed by then: ask the node again so it shows up
       computes.clear();
     }
     if (!store.player.preview) focused = null; // a preview started elsewhere (CLI, TUI) must not pull the focus

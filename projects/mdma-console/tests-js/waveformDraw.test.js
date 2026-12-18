@@ -17,7 +17,7 @@ import {
   outcomeOf,
   devicePx,
 } from "../static/js/waveformDraw.js";
-import { loadSpectrum, prepareSurface, forgetSpectra, requestWaveform, surfaceCount } from "../static/js/waveform.js";
+import { loadSpectrum, prepareSurface, forgetSpectra, releaseSpectrum, requestWaveform, retainSpectrum, surfaceCount } from "../static/js/waveform.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -80,7 +80,7 @@ Deno.test("paintFrame: draws the surface once, dims exactly the played part", ()
   eq(ctx.ops, [["clearRect", 0, 0, 100, 40], ["drawImage", 0, 0], ["fillRect", DIM, 0, 0, 25, 40]]);
   const start = fakeCtx();
   paintFrame(start, "SURFACE", 100, 40, 0);
-  eq(start.ops.some((o) => o[0] === "fillRect"), false);
+  eq(start.ops.some((o) => o[0] === "fillRect"), false); // played = 0 dims nothing: an editor cursor is not a playhead
   const over = fakeCtx();
   paintFrame(over, "SURFACE", 100, 40, 7);
   eq(over.ops.at(-1), ["fillRect", DIM, 0, 0, 100, 40]);
@@ -192,6 +192,47 @@ Deno.test("only the newest surface of a spectrum is kept: resizing does not pile
     await prepareSurface("/spectra/v1/xyz", profile, 10, 20, make); // another spectrum keeps its own
     eq(surfaceCount(), 2);
     forgetSpectra();
+    eq(surfaceCount(), 0);
+  });
+});
+
+Deno.test("only the last few spectra are kept, whoever asks: the oldest is fetched again", async () => {
+  await withFetch(serve, async (calls) => {
+    const metaCalls = () => calls.filter((u) => u.endsWith("/meta")).length;
+    for (const id of ["a", "b", "c"]) await loadSpectrum("/spectra/v1/" + id);
+    await loadSpectrum("/spectra/v1/a"); // still kept
+    eq(metaCalls(), 3);
+    await loadSpectrum("/spectra/v1/d"); // the fourth: b, asked for longest ago, goes
+    await loadSpectrum("/spectra/v1/a");
+    eq(metaCalls(), 4);
+    await loadSpectrum("/spectra/v1/b");
+    eq(metaCalls(), 5);
+  });
+});
+
+Deno.test("a spectrum on screen is not evicted by others, and goes once it is released", async () => {
+  await withFetch(serve, async (calls) => {
+    const metaCalls = () => calls.filter((u) => u.endsWith("/meta")).length;
+    await loadSpectrum("/spectra/v1/a");
+    retainSpectrum("/spectra/v1/a");
+    for (const id of ["b", "c", "d", "e"]) await loadSpectrum("/spectra/v1/" + id);
+    eq(metaCalls(), 5);
+    await loadSpectrum("/spectra/v1/a"); // retained: still cached
+    eq(metaCalls(), 5);
+    releaseSpectrum("/spectra/v1/a");
+    for (const id of ["f", "g", "h"]) await loadSpectrum("/spectra/v1/" + id); // three newer ones push a out
+    await loadSpectrum("/spectra/v1/a");
+    eq(metaCalls(), 9); // f, g, h, and a again
+  });
+});
+
+Deno.test("a spectrum evicted while its tiles load leaves nothing behind", async () => {
+  await withFetch(serve, async () => {
+    const make = (w, h) => ({ w, h, getContext: () => fakeCtx() });
+    const profile = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+    const pending = prepareSurface("/spectra/v1/a", profile, 10, 20, make);
+    for (const id of ["b", "c", "d"]) await loadSpectrum("/spectra/v1/" + id); // pushes a out while it loads
+    await pending;
     eq(surfaceCount(), 0);
   });
 });
