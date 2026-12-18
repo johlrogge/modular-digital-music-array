@@ -125,11 +125,16 @@ function viewBin(root) {
       done: (summary) => summary.text,
       failWhat: "empty the bin",
       after: async () => {
-        await reloadAfterBin();
-        emptyBtn.disabled = false;
-        if (life.gone) return;
-        await drawAll();
-        focus();
+        try {
+          await reloadAfterBin();
+        } finally {
+          // whatever the reload did, the button comes back and the sections are read again
+          emptyBtn.disabled = false;
+          if (!life.gone) {
+            await drawAll();
+            focus();
+          }
+        }
       },
     });
   };

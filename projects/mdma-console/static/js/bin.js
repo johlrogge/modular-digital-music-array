@@ -3,12 +3,12 @@
 // `restoreBinned`). Restore answers 409 when the name is taken: the row then asks "Restore as…"
 // with an input where the user types a name (core.js askName; the console never suggests one).
 // Purge cannot be undone, so it confirms. The page that holds the sections is binView.js.
-import { h, kicker, api, enc, plural, toast, confirmDlg, loadPlaylists, askName } from "./core.js";
+import { h, api, enc, plural, toast, confirmDlg, loadPlaylists, askName } from "./core.js";
 import { isGone } from "./errors.js";
 import { confirmIrreversible, runRestore } from "./destructive.js";
 import { exclusive } from "./flow.js";
 import { ago } from "./format.js";
-import { btn, emptyNote, failedNote, titleCell } from "./lists.js";
+import { btn, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./lists.js";
 
 /** The sentence for a restore whose name is taken, said once for every place that asks for another name. */
 const taken = (name) => "There is already a playlist called “" + name + "”. Type another name.";
@@ -45,28 +45,28 @@ export async function restoreBinned(id, as) {
  * after each draw, `onLoaded(null, "absent" | "failed")` when it could not be read. Returns { draw }.
  */
 export function binSection(container, { life, kind, load, row, note, absent = () => null, onLoaded = () => {}, focus = () => {} }) {
-  const head = h("div", { class: "section-head spaced" });
-  const body = h("div");
-  container.append(head, body);
+  const region = h("div");
+  container.append(region);
 
-  async function draw(refocus) {
-    let list;
-    try {
-      list = await load();
-    } catch (e) {
-      if (life.gone) return;
+  // loadInto drops a reply a newer reload has overtaken, so a stale list never reaches onLoaded.
+  const view = loadInto(region, {
+    life,
+    load,
+    render: (list) => {
+      onLoaded(list);
+      return [sectionHead(kind, { count: list.length, spaced: true }), list.length ? h("div", { class: "list" }, list.map((item) => row(item, draw, life))) : emptyNote(...note)];
+    },
+    failed: (e, retry) => {
       const why = absent(e);
-      head.replaceChildren(h("h2", { text: kind }));
-      body.replaceChildren(...(why ? [emptyNote(...why)] : failedNote("Couldn't load " + kind.toLowerCase(), e, () => draw(false))));
       onLoaded(null, why ? "absent" : "failed");
-      return;
-    }
-    if (life.gone) return;
-    head.replaceChildren(h("h2", {}, [kind + " ", kicker(list.length)]));
-    if (list.length) body.replaceChildren(h("div", { class: "list" }, list.map((item) => row(item, draw, life))));
-    else body.replaceChildren(emptyNote(...note));
-    onLoaded(list);
-    if (refocus) focus();
+      return [sectionHead(kind, { spaced: true }), ...(why ? [emptyNote(...why)] : failedNote("Couldn't load " + kind.toLowerCase(), e, retry))];
+    },
+  });
+
+  /** Read the list again (the reload resolves once it is drawn); `refocus` then moves the focus. */
+  async function draw(refocus) {
+    await view.reload();
+    if (refocus && !life.gone) focus();
   }
 
   return { draw };
