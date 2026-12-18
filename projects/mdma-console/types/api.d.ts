@@ -87,11 +87,21 @@ export interface ApiCue {
   index: number | null;
 }
 
+/** Where a beat grid came from (timeline.rs ApiGridSource). */
+export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";
+
 /** The beat grid of a timeline with its lines worked out (timeline.rs ApiGrid); every list is in ms, within the track. */
 export interface ApiGrid {
   bpm: number;
   beats_per_bar: number;
+  /** The stored anchor; the editor reads beat_one_ms and beat_one_index. */
   first_beat_ms: number;
+  /** Where beat 1 is (today the anchor, first_beat_ms). */
+  beat_one_ms: number;
+  /** Which entry of beats_ms is beat 1; null when it is not among them. */
+  beat_one_index: number | null;
+  /** How the grid was obtained; "unknown" is an older import without a method. */
+  source: ApiGridSource;
   beats_ms: number[];
   bars_ms: number[];
   phrases_ms: number[];

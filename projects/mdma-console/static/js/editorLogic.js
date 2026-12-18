@@ -6,6 +6,7 @@
 //
 // The cursor stays in the middle: the window is `zoom` seconds wide with the cursor at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
+import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
 
 /**
@@ -224,15 +225,45 @@ export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
   return lines.sort((a, b) => a.ms - b.ms);
 }
 
+/** @param {number | null | undefined} ms @param {Window} win @param {number} widthPx The x of a time that is in the window, else null (also for no time). */
+const placed = (ms, win, widthPx) => (typeof ms === "number" && ms >= win.fromMs && ms <= win.toMs ? { x: Math.round(xOf(ms, win, widthPx)) } : null);
+
+/**
+ * Where the cursor is in the grid, as "bar.beat" (bar 1 beat 1 is the grid's beat 1): the beat it is in, counted
+ * from the node's own lines (`beats_ms`, with `beat_one_index` the one that is beat 1), wrapping every
+ * `beats_per_bar`. No beat arithmetic here: the node says where every beat is. Before beat 1 the beats count back:
+ * the beat before 1.1 is 0.4 (in 4/4), and bars before that are negative. Null when the node did not say which
+ * beat is beat 1.
+ * @param {number} cursorMs
+ * @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms" | "beat_one_index" | "beats_per_bar">} grid
+ * @returns {string | null}
+ */
+export function barBeat(cursorMs, { beats_ms: beats, beat_one_index: oneIndex, beats_per_bar: perBar }) {
+  if (oneIndex === null || !beats.length) return null;
+  const beat = beats.filter((ms) => ms <= cursorMs).length - 1 - oneIndex;
+  return Math.floor(beat / perBar) + 1 + "." + ((((beat % perBar) + perBar) % perBar) + 1);
+}
+
+/** What the grid's `source` says in the readout. @type {Record<import("../../types/api.d.ts").ApiGridSource, string>} */
+const SOURCE_TEXT = { rekordbox_stick: "rekordbox stick", rekordbox_xml: "rekordbox xml", unknown: "imported" };
+
+/**
+ * The status line of the grid inspector: "17.1 · 128.00 BPM · rekordbox stick" at the cursor (no bar.beat when the
+ * node gave none), or why there is no grid. @param {{ grid: import("../../types/api.d.ts").ApiGrid | null }} data @param {number} cursorMs
+ */
+export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, grid), bpmText(grid, " BPM", 2), SOURCE_TEXT[grid.source]].filter(Boolean).join(" · ") : NO_GRID);
+
 /**
  * Everything the scrolling view draws for a window, as plain placements: the pages (to fetch and blit), the lines
  * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
- * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window.
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines, cues: Cue[], playheadMs?: number | null }} view
+ * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window;
+ * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one).
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null }} view
  */
 export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null }) {
   return {
-    head: head !== null && head >= win.fromMs && head <= win.toMs ? { x: Math.round(xOf(head, win, widthPx)) } : null,
+    head: placed(head, win, widthPx),
+    beatOne: placed(grid.beat_one_ms, win, widthPx),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: Math.round(xOf(l.ms, win, widthPx)), kind: l.kind })),
     cues: cues
