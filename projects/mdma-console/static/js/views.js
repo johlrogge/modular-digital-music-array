@@ -1,7 +1,7 @@
 // Home and Library views. Library has the tabs Tracks / Albums / Artists / Playlists; only Tracks
 // is fully built here, the other tabs show a plain card grid that the browsing phase replaces.
 // lists.js and narrow.js supply the rows, cards and the narrowing bar.
-import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, enc, plural } from "./core.js";
+import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, albumHref, enc, plural } from "./core.js";
 import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
@@ -48,7 +48,7 @@ function viewHome(root) {
       quick.appendChild(playlistTile(p, { style: "text-decoration:none;color:inherit" }));
     }
     for (const a of albums.slice(0, 4)) {
-      quick.appendChild(h("a", { href: "#/album/" + enc(a.name), style: "text-decoration:none;color:inherit" }, [art(a.name, { cover: a.cover }), h("span", { text: a.name })]));
+      quick.appendChild(h("a", { href: albumHref(a.name), style: "text-decoration:none;color:inherit" }, [art(a.name, { cover: a.cover }), h("span", { text: a.name })]));
     }
     root.appendChild(quick);
 

@@ -1,5 +1,5 @@
 // Text formatting shown across the console: durations, counts, times, BPM, sync progress.
-import { formatBytes, formatDuration, plural, fmt, clockText, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
+import { formatBytes, formatDuration, plural, fmt, fmtMs, remainingText, clockText, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
@@ -16,6 +16,21 @@ Deno.test("fmt: minutes and zero-padded seconds, rounded to the second", () => {
   eq(fmt(65), "1:05");
   eq(fmt(59.6), "1:00");
   eq(fmt(3600), "60:00");
+});
+
+Deno.test("fmtMs: floors by default, and rounds as told", () => {
+  eq(fmtMs(119600), "1:59");
+  eq(fmtMs(119600, "round"), "2:00");
+  eq(fmtMs(119100, "ceil"), "2:00");
+  eq(fmtMs(-500), "0:00");
+});
+
+Deno.test("remainingText: the time left counts up to the next second; no length is -0:00", () => {
+  eq(remainingText(0, 180000), "-3:00");
+  eq(remainingText(59500, 180000), "-2:01"); // 120.5 s left
+  eq(remainingText(180000, 180000), "-0:00");
+  eq(remainingText(5000, 0), "-0:00");
+  eq(remainingText(190000, 180000), "-0:00"); // past the end never shows a plus
 });
 
 Deno.test("clockText: the position floors to the second, the length rounds, and an unknown length is left out", () => {

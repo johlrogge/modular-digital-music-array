@@ -27,13 +27,13 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, macroKey, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
+import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
 import { match, parseHash } from "./routeMatch.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
-import { exclusive, requestGuard, sequence } from "./flow.js";
+import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
 
 /* ============================================================ store + events */
 
@@ -129,6 +129,16 @@ export const setText = (el, text) => {
   if (el.textContent !== text) el.textContent = text;
 };
 
+/** Paint a toggle button from its view ({ pressed, label, title, icon?, keys? }: logic.js likeView, muteButton); classes stay the caller's. */
+export function paintToggle(btn, view) {
+  btn.setAttribute("aria-pressed", String(view.pressed));
+  btn.setAttribute("aria-label", view.label);
+  btn.title = view.title;
+  if (view.keys) btn.setAttribute("aria-keyshortcuts", view.keys);
+  const use = btn.querySelector("use");
+  if (use && view.icon) use.setAttribute("href", "#i-" + view.icon);
+}
+
 /* ------------------------------------------------------------ key notation */
 
 // Per-device preference, kept in localStorage like the theme. The server sends every key in all three
@@ -187,6 +197,14 @@ export function cachedPromise(map, key, make) {
 }
 /** The address of playlist `name`'s page, or of its sub page (`sub`: "edit"). */
 export const playlistHref = (name, sub) => "#/playlist/" + enc(name) + (sub ? "/" + sub : "");
+export const albumHref = (name) => "#/album/" + enc(name);
+export const artistHref = (name) => "#/artist/" + enc(name);
+
+/** The "Go to album" / "Go to artist" menu items of `track` (only for what it has). */
+export const goToItems = (track) => [
+  ...(track.album ? [["disc", "Go to album", () => (location.hash = albumHref(track.album))]] : []),
+  ...(track.artist ? [["user", "Go to artist", () => (location.hash = artistHref(track.artist))]] : []),
+];
 
 /* ============================================================ toast + confirm */
 
@@ -435,6 +453,7 @@ export class ApiError extends Error {
  * JSON fetch against the console. Resolves the parsed body of any 2xx response (a 207 partial
  * success resolves; read the body). Rejects with ApiError otherwise. A FormData, Blob, File or ArrayBuffer body
  * goes as it is (`contentType` overrides the Content-Type of a Blob or ArrayBuffer); anything else is JSON.
+ * `as: "bytes"`: a 2xx body resolves as a Uint8Array. `missing: v`: a 404 resolves `v` (null) instead of rejecting.
  */
 export async function api(path, opts = {}) {
   const init = { method: opts.method || (opts.body !== undefined ? "POST" : "GET"), headers: {} };
@@ -454,6 +473,8 @@ export async function api(path, opts = {}) {
   } catch (e) {
     throw new ApiError(0, { error: "offline" });
   }
+  if (res.status === 404 && "missing" in opts) return opts.missing;
+  if (res.ok && opts.as === "bytes") return new Uint8Array(await res.arrayBuffer());
   const text = await res.text();
   const answer = answerOf(res.status, res.ok, text);
   if (!answer.ok) throw new ApiError(answer.status, answer.body);
@@ -560,13 +581,8 @@ export async function refreshPlayer() {
   }
 }
 
-let catalogueTimer;
-
 /** Reload the catalogue once things have been quiet for 2 s (ACID events come in bursts). */
-function loadCatalogueSoon() {
-  clearTimeout(catalogueTimer);
-  catalogueTimer = setTimeout(loadCatalogue, 2000);
-}
+const loadCatalogueSoon = debounce(loadCatalogue, 2000);
 
 /** Route one server event (SSE JSON) to the store. */
 export function handleServerEvent(ev) {
@@ -857,18 +873,11 @@ export async function loadMarksConfig() {
   }
 }
 
-/** Shift+1..9 as an index into the macros: the macro the key stands for, or null. */
-export const macroForKey = (e) => macroKey(e, store.macros);
-
 /** POST one mark change and apply the marks the server returns. The body, or null after toasting why not. */
 async function markCall(action, hash, mark) {
-  let body;
-  try {
-    body = await api("/api/marks", { body: { action, hashes: [hash], mark } });
-  } catch (e) {
-    toast(failure("change the mark", e));
-    return null;
-  }
+  const sent = await call("change the mark", () => api("/api/marks", { body: { action, hashes: [hash], mark } }));
+  if (!sent.ok) return null;
+  const body = sent.value;
   settled(body);
   if (body.error) {
     toast("Couldn't change the mark: " + body.error);
@@ -916,15 +925,10 @@ async function setMark(action, hash, subject, mark) {
 
 /** POST one energy change and apply the tracks the server returns. The body (a 207's carries `error`), or null after toasting why there is none. */
 async function energyCall(hashes, level) {
-  let body;
-  try {
-    body = await api("/api/energy", { body: { hashes, level } });
-  } catch (e) {
-    toast(failure("set the energy", e));
-    return null;
-  }
-  settled(body);
-  return body;
+  const sent = await call("set the energy", () => api("/api/energy", { body: { hashes, level } }));
+  if (!sent.ok) return null;
+  settled(sent.value);
+  return sent.value;
 }
 
 /**

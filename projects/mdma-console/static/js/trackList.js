@@ -13,6 +13,7 @@
 import { h, store, onView } from "./core.js";
 import { sortTracks } from "./logic.js";
 import { browserStorage } from "./storage.js";
+import { chord } from "./keys.js";
 import { captureDrag } from "./pointer.js";
 import { pagedList, emptyNote, addKeys, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
@@ -22,7 +23,7 @@ import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tr
 const KEY_STEP = 8;
 /** What a reorderable row answers to besides the row keys (aria-keyshortcuts), and the menu's two moves. */
 const REORDER_KEYS = "Alt+ArrowUp Alt+ArrowDown";
-const MOVE_ITEMS = [
+const ALT_STEP = { "Alt+ArrowUp": STEP.ArrowUp, "Alt+ArrowDown": STEP.ArrowDown };const MOVE_ITEMS = [
   [-1, "up", "Move up (Alt+↑)"],
   [1, "down", "Move down (Alt+↓)"],
 ];
@@ -111,9 +112,10 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
     raf = requestAnimationFrame(tick);
   });
   row.addEventListener("keydown", (e) => {
-    if (e.target !== row || !e.altKey || e.ctrlKey || e.metaKey || !STEP[e.key] || !reorder.enabled()) return;
+    const step = ALT_STEP[chord(e)];
+    if (e.target !== row || !step || !reorder.enabled()) return;
     const at = items().indexOf(li);
-    const to = stepTarget(at, STEP[e.key], items().length);
+    const to = stepTarget(at, step, items().length);
     if (to === null) return;
     e.preventDefault();
     reorder.onMove(...moveTargets(rows, at, to), { focus: true });

@@ -1,5 +1,6 @@
-// lists.js helpers on stand-in elements: pressOnly, addKeys, goToItems, holding, markBusy, regionShows.
-import { addKeys, goToItems, holding, markBusy, pressOnly, regionShows } from "../static/js/lists.js";
+// lists.js helpers (and core.js goToItems) on stand-in elements: pressOnly, addKeys, goToItems, holding, markBusy, regionShows.
+import { goToItems } from "../static/js/core.js";
+import { addKeys, holding, markBusy, pressOnly, regionShows } from "../static/js/lists.js";
 import { exclusive } from "../static/js/flow.js";
 
 function same(actual, expected) {

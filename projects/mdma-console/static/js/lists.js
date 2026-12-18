@@ -4,7 +4,7 @@
 // exception is a preview row (opts.previews, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$, albumHref, artistHref, goToItems, paintToggle, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { conflictCurrent, reason } from "./errors.js";
 import { exclusive, loader } from "./flow.js";
 import { noModifiers } from "./keys.js";
@@ -164,12 +164,6 @@ export function trackMenuItems(anchor, track, extra) {
   if (store.tracks.has(track.hash)) items.push("-", ["bin", "Move to bin", () => moveToBin(track)]);
   return items;
 }
-
-/** The "Go to album" and "Go to artist" menu items of `track` (openMenu's format): only for what the track has. */
-export const goToItems = (track) => [
-  ...(track.album ? [["disc", "Go to album", () => (location.hash = "#/album/" + enc(track.album))]] : []),
-  ...(track.artist ? [["user", "Go to artist", () => (location.hash = "#/artist/" + enc(track.artist))]] : []),
-];
 
 /* ------------------------------------------------------------ the bin */
 
@@ -398,7 +392,7 @@ function resolvedRow(t, opts, index) {
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
   const qn = h("button", { class: "qa", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
   const ql = h("button", { class: "qa", title: "Queue last (Shift+" + QUEUE_LAST_KEY + ")", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
-  const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" });
+  const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" }, [icon("heart", "sm")]);
   const mks = h("span", { class: "mks" });
   const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
   const sub = opts.sub === "album" ? t.album || "" : t.artist || "";
@@ -465,12 +459,8 @@ function resolvedRow(t, opts, index) {
   row._msync = () => {
     painted = marksOf(t.hash);
     const view = likeView(painted.includes(LIKED), title);
-    heart.replaceChildren(icon(view.icon, "sm"));
     heart.classList.toggle("on", view.pressed);
-    heart.setAttribute("aria-pressed", String(view.pressed));
-    heart.setAttribute("aria-label", view.label);
-    heart.setAttribute("aria-keyshortcuts", view.keys);
-    heart.title = view.title;
+    paintToggle(heart, view);
     mks.replaceChildren(...painted.filter((m) => m !== LIKED).map((m) => h("span", { class: "mk", text: markLabel(m) })));
     energyCell.textContent = COLUMNS.energy.text(store.tracks.get(t.hash) || t, CELL_FMT);
   };
@@ -932,7 +922,7 @@ export function playlistTracks(pl) {
 
 /** Card for an album as grouped by logic.groupAlbums. */
 export function albumCard(a) {
-  return card(a.name, a.artist || "", { cover: a.cover }, () => a.tracks, "#/album/" + enc(a.name));
+  return card(a.name, a.artist || "", { cover: a.cover }, () => a.tracks, albumHref(a.name));
 }
 
 /** Card for a playlist ({ name, hashes, unavailable }). */
@@ -953,7 +943,7 @@ export function playlistTile(pl, attrs, { mosaic = true } = {}) {
 
 /** Card for an artist as grouped by logic.groupArtists. */
 export function artistCard(a) {
-  return card(a.name, plural(a.albums.length, "album"), { round: true }, () => a.tracks, "#/artist/" + enc(a.name));
+  return card(a.name, plural(a.albums.length, "album"), { round: true }, () => a.tracks, artistHref(a.name));
 }
 
 /** Albums grouped from tracks, most recently added first (by newest track). */

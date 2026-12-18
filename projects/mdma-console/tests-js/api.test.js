@@ -42,6 +42,36 @@ Deno.test("api: a Blob without a type, and an ArrayBuffer, go raw as octet-strea
   same([a.body === blob, b.body === bytes, a.method], [true, true, "POST"]);
 });
 
+/** Run `fn` with fetch answering `response`; resolves `fn`'s outcome as { value } or { error }. */
+async function outcome(response, fn) {
+  const saved = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve(response);
+  try {
+    return { value: await fn() };
+  } catch (error) {
+    return { error };
+  } finally {
+    globalThis.fetch = saved;
+  }
+}
+
+Deno.test("api: as bytes resolves a 2xx body as a Uint8Array", async () => {
+  const got = await outcome(new Response(new Uint8Array([1, 2, 3])), () => api("/tile", { as: "bytes" }));
+  same([got.value instanceof Uint8Array, Array.from(got.value)], [true, [1, 2, 3]]);
+});
+
+Deno.test("api: as bytes still rejects a failure with the node's words", async () => {
+  const got = await outcome(new Response('{"error":"no tile"}', { status: 500 }), () => api("/tile", { as: "bytes" }));
+  same([got.error.status, got.error.message], [500, "no tile"]);
+});
+
+Deno.test("api: missing null resolves a 404 as null, and every other failure rejects", async () => {
+  same((await outcome(new Response("", { status: 404 }), () => api("/meta", { missing: null }))).value, null);
+  same((await outcome(new Response("", { status: 404 }), () => api("/meta"))).error.status, 404);
+  same((await outcome(new Response("", { status: 500 }), () => api("/meta", { missing: null }))).error.status, 500);
+  same((await outcome(new Response('{"a":1}'), () => api("/meta", { missing: null }))).value, { a: 1 });
+});
+
 Deno.test("api: any other body is still JSON", async () => {
   const [[, init]] = await sent(() => api("/x", { body: { a: 1 } }));
   same([init.headers, init.body], [{ "content-type": "application/json" }, '{"a":1}']);

@@ -7,6 +7,7 @@
 // The waveform is rendered off screen when the width or profile is new and copied to the canvas on every
 // paint (waveform.js caches the tiles and surfaces), so a redraw per player event only copies a surface.
 import { h } from "./core.js";
+import { reason } from "./errors.js";
 import { debounce, latest } from "./flow.js";
 import { prepareSurface, releaseSpectrum, retainSpectrum } from "./waveform.js";
 import { chosenProfile, computeNote, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
@@ -49,7 +50,7 @@ export const phrasesOf = (data) => (data.grid ? data.grid.phrases_ms : []);
  */
 export function waveformRow(spec, { state, picker, onCompute }) {
   let kids;
-  if (spec.error) kids = [h("span", { class: "kicker", role: "alert", text: "Waveform unavailable (" + (spec.error.status || "offline") + ")" })];
+  if (spec.error) kids = [h("span", { class: "kicker", role: "alert", text: "Waveform unavailable (" + reason(spec.error) + ")" })];
   else if (spec.meta) kids = [picker];
   else {
     const { note, action } = computeNote(state);

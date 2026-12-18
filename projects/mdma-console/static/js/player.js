@@ -4,10 +4,11 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
-import { fmt } from "./format.js";
-import { $, $$, actions, enc, h, icon, macroForKey, keyText, marksOf, on, openMenu, refreshPlayer, store, typing } from "./core.js";
+import { fmtMs, remainingText } from "./format.js";
+import { $, $$, actions, artistHref, goToItems, h, icon, keyText, marksOf, on, openMenu, paintToggle, refreshPlayer, store, typing } from "./core.js";
+import { noModifiers } from "./keys.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -65,7 +66,7 @@ function setPlayIcon(btn, shown) {
 function previewLabel(pv) {
   if (!pv.back_to) return { sub: "Back stops playback", back: "Back, stops playback" };
   const held = trackTitle(store.tracks.get(pv.back_to));
-  return { sub: "Back to " + held + " · " + fmt(pv.back_at_ms / 1000), back: "Back to " + held };
+  return { sub: "Back to " + held + " · " + fmtMs(pv.back_at_ms), back: "Back to " + held };
 }
 
 function render() {
@@ -107,9 +108,9 @@ function render() {
     $("#p-title").textContent = track ? trackTitle(track) : "Now playing";
     const a = $("#p-artist");
     a.textContent = track ? track.artist || "" : "";
-    a.setAttribute("href", track && track.artist ? "#/artist/" + enc(track.artist) : "#/library");
+    a.setAttribute("href", track && track.artist ? artistHref(track.artist) : "#/library");
     const dur = durationMs(); // the same length the remaining-time display counts down from
-    $("#p-meta").textContent = metaLine(track, track ? keyText(track.key) : "", dur ? fmt(dur / 1000) : "");
+    $("#p-meta").textContent = metaLine(track, track ? keyText(track.key) : "", dur ? fmtMs(dur, "round") : "");
     $("#p-kick").textContent = pv ? "Previewing" : "Playing from";
     $("#p-from").textContent = pv ? pv.sub : "Up next";
     paintArt($("#p-art"), track);
@@ -139,11 +140,7 @@ function render() {
   const mute = muteButton(p);
   $$("[data-mute]").forEach((btn) => {
     btn.disabled = mute.disabled;
-    btn.setAttribute("aria-pressed", String(mute.pressed));
-    btn.setAttribute("aria-label", mute.label);
-    btn.title = mute.title;
-    const use = btn.querySelector("use");
-    if (use) use.setAttribute("href", "#i-" + mute.icon);
+    paintToggle(btn, mute);
   });
   const seekOn = !p.offline && !idle;
   $$("[data-seek]").forEach((r) => {
@@ -161,15 +158,11 @@ let shown = null; // { track, marks } or null
 function renderMarks(track) {
   const marks = track ? marksOf(track.hash) : [];
   shown = track ? { track, marks } : null;
-  const liked = marks.includes(LIKED);
+  const view = likeView(marks.includes(LIKED), track ? trackTitle(track) : "");
   $$("[data-like-now]").forEach((b) => {
     b.hidden = !track;
-    b.classList.toggle("on", liked);
-    b.setAttribute("aria-pressed", String(liked));
-    b.setAttribute("aria-label", (liked ? "Unlike " : "Like ") + (track ? trackTitle(track) : ""));
-    b.setAttribute("aria-keyshortcuts", "M");
-    b.title = liked ? "Unlike (M)" : "Like (M)";
-    b.querySelector("use").setAttribute("href", liked ? "#i-heart-fill" : "#i-heart");
+    b.classList.toggle("on", view.pressed);
+    paintToggle(b, view);
   });
   $("#p-marks").replaceChildren(
     ...(track ? store.macros : []).map((m, i) =>
@@ -209,10 +202,10 @@ function renderProgress() {
     r.style.setProperty("--p", Number(r.value) / 10 + "%");
   });
   $$("[data-el]").forEach((e) => {
-    e.textContent = fmt(Math.floor(pos / 1000));
+    e.textContent = fmtMs(pos);
   });
   $$("[data-rem]").forEach((e) => {
-    e.textContent = idle || !dur ? "-0:00" : "-" + fmt(Math.ceil((dur - pos) / 1000));
+    e.textContent = remainingText(pos, idle ? 0 : dur);
   });
   progressHooks.forEach((fn) => fn());
 }
@@ -333,9 +326,7 @@ export function init() {
       e.stopPropagation();
       const tr = currentTrack();
       if (!tr) return;
-      const items = [];
-      if (tr.album) items.push(["disc", "Go to album", () => (location.hash = "#/album/" + enc(tr.album))]);
-      if (tr.artist) items.push(["user", "Go to artist", () => (location.hash = "#/artist/" + enc(tr.artist))]);
+      const items = goToItems(tr);
       if (items.length) openMenu(t, items, [trackTitle(tr), tr.artist || ""]);
     } else if (t.hasAttribute("data-like-now")) {
       e.stopPropagation();
@@ -363,7 +354,7 @@ export function init() {
       return;
     }
     const a = document.activeElement;
-    if (e.key === " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === " " && noModifiers(e)) {
       // Space toggles playback only from the page itself or the player overlay, never from inside
       // a menu, sheet, dialog, narrowing bar or any control. A preview row (lists.js) may have the
       // focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
@@ -372,7 +363,7 @@ export function init() {
       togglePlay();
       return;
     }
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!noModifiers(e)) return;
     // B goes back while previewing, from anywhere but a text field, menu, sheet or dialog.
     if ((e.key === "b" || e.key === "B") && !e.shiftKey && store.player.preview && !typing(a)) {
       e.preventDefault();
@@ -382,15 +373,10 @@ export function init() {
     // M likes and Shift+1..9 sets a macro mark on the track the bar shows, but only when no row has
     // the focus (a row handles its own) and not from inside a text field, menu, sheet or dialog.
     if (!shown || typing(a) || (a && a.closest(".trow"))) return;
-    if ((e.key === "m" || e.key === "M") && !e.shiftKey) {
+    const mark = markKeyAction(e, store.macros);
+    if (mark) {
       e.preventDefault();
-      if (!e.repeat) flipShown();
-    } else {
-      const macro = macroForKey(e);
-      if (macro) {
-        e.preventDefault();
-        if (!e.repeat) flipShown(macro);
-      }
+      if (!e.repeat) flipShown(mark);
     }
   });
 

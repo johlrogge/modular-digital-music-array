@@ -16,8 +16,6 @@ const surfaces = new Map(); // url|width|height|profile id -> Promise<{ surface,
 const pages = new Map(); // url|width|height|profile id|start|end -> Promise<{ surface, meta }>, the least recently used first
 const pageCache = new Map(); // "profiles" -> Promise<WaveformProfiles>, once per page
 
-const statusError = (what, status) => Object.assign(new Error(what + " answered " + status), { status });
-
 // The cache is bounded by construction: only the spectra asked for last are kept, whoever asks (the
 // previewed track, the editor's, ...), plus the ones a strip on screen retains (retainSpectrum).
 const KEEP_SPECTRA = 3;
@@ -63,30 +61,19 @@ export function releaseSpectrum(url) {
   trim();
 }
 
-/** The spectrum's meta, or null when the node has none (404; remembered until forgetSpectra). Other failures throw with `.status`. */
+/** The spectrum's meta, or null when the node has none (404; remembered until forgetSpectra). Other failures reject with ApiError (status 0: offline). */
 export const loadSpectrum = (url) => {
   const at = recent.indexOf(url);
   if (at >= 0) recent.splice(at, 1);
   recent.push(url);
   trim();
-  return kept(metas, url, url, async () => {
-    const res = await fetch(url + "/meta");
-    if (res.status === 404) return null;
-    if (!res.ok) throw statusError("the spectrum", res.status);
-    return res.json();
-  });
+  return kept(metas, url, url, () => api(url + "/meta", { missing: null }));
 };
 
 /** The tiles `wanted` (indexes) of level index `level`, as an array with each at its own index (the others are holes). A failed tile fails the call and is not kept. */
 const loadTiles = async (url, level, wanted) => {
   const got = await Promise.all(
-    wanted.map((tile) =>
-      kept(tiles, url, [url, level, tile].join("|"), async () => {
-        const res = await fetch(url + "/" + level + "/" + tile);
-        if (!res.ok) throw statusError("a spectrum tile", res.status);
-        return new Uint8Array(await res.arrayBuffer());
-      }),
-    ),
+    wanted.map((tile) => kept(tiles, url, [url, level, tile].join("|"), () => api(url + "/" + level + "/" + tile, { as: "bytes" }))),
   );
   const byIndex = [];
   wanted.forEach((tile, i) => (byIndex[tile] = got[i]));
@@ -104,8 +91,8 @@ async function renderWindow(url, meta, profile, [width, height], makeSurface, st
 
 /**
  * The offscreen surface of the track's waveform for this size and profile: fetched, decoded and rendered the
- * first time, the same surface after. Resolves to null when the track has no spectrum; rejects (with `.status`)
- * when the node fails, and the next call asks again.
+ * first time, the same surface after. Resolves to null when the track has no spectrum; rejects with ApiError
+ * (status 0: offline) when the node fails, and the next call asks again.
  * @param {string} url the track's spectrum_url
  * @param {import("./waveformLogic.js").WaveformProfile} profile
  * @param {number} width device pixels

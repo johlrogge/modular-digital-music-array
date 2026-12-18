@@ -1,5 +1,5 @@
 // Keys named once: chord, bare, AltGr and the marks a key stands for. Plain objects stand in for KeyboardEvents.
-import { altGr, bare, chord } from "../static/js/keys.js";
+import { altGr, bare, chord, noModifiers } from "../static/js/keys.js";
 import { LIKED, markKeyAction } from "../static/js/logic.js";
 
 function same(actual, expected) {
@@ -44,6 +44,12 @@ Deno.test("bare means no Ctrl, Alt or Meta", () => {
   same(bare(key("m")), true);
   same(bare(key("M", { shiftKey: true })), true);
   for (const mod of ["ctrlKey", "altKey", "metaKey"]) same(bare(key("m", { [mod]: true })), false);
+});
+
+Deno.test("a row key refuses every modifier, Alt+Delete included (workbench's remove rule)", () => {
+  same([noModifiers(key("Delete")), noModifiers(key("Backspace"))], [true, true]);
+  for (const mod of ["ctrlKey", "altKey", "metaKey"]) same([noModifiers(key("Delete", { [mod]: true })), noModifiers(key("Backspace", { [mod]: true }))], [false, false]);
+  same(noModifiers(key("Delete", { getModifierState: (n) => n === "AltGraph" })), false);
 });
 
 Deno.test("a Windows AltGr chord (Ctrl+Alt) is no heart and no macro: row keys are physical-key rules", () => {

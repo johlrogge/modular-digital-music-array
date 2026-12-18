@@ -4,7 +4,7 @@
 // configurations of it, and so is the playlist page (playlist.js). Browsing never changes playback;
 // only Play now does. The buttons come from lists.js queueButtons. NO_MUSIC and
 // missing() are the notes shared by every page that needs the catalogue (playlist.js too).
-import { h, route, store, catalogue, enc, plural, setOf } from "./core.js";
+import { h, route, store, catalogue, artistHref, plural, setOf } from "./core.js";
 import { exclusive } from "./flow.js";
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
@@ -84,7 +84,7 @@ const albumTracks = (name) => catalogue().filter((t) => t.album === name).sort(a
 function albumByline(all) {
   const artists = [...new Set(all.map((t) => t.artist).filter(Boolean))];
   if (artists.length > 1) return "Various artists";
-  return artists.length ? h("a", { href: "#/artist/" + enc(artists[0]), text: artists[0] }) : null;
+  return artists.length ? h("a", { href: artistHref(artists[0]), text: artists[0] }) : null;
 }
 
 function viewAlbum(root, params) {

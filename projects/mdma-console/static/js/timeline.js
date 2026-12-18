@@ -9,9 +9,9 @@
 // like the theme. While previewing and no text field has the focus: Left / Right step n beats,
 // Shift+Left / Shift+Right go to the previous / next bar start and PageUp / PageDown to the previous /
 // next phrase start (both logic.js markTarget; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
-import { $, $$, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
-import { callOr } from "./calls.js";
-import { clockText, fmt } from "./format.js";
+import { $, $$, api, cachedPromise, call, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
+import { clockText, fmtMs } from "./format.js";
+import { noModifiers } from "./keys.js";
 import { NO_GRID, hotCueMs, isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
 import { leftAt, overview, phrasesOf, waveformRow } from "./overview.js";
@@ -106,7 +106,7 @@ function recheck(hash, attempt = 0) {
 
 async function compute(hash) {
   // A refusal that says the node is too old is a state (outcomeOf), not an error to toast.
-  const { ok, value: state } = await callOr(toast, "compute the waveform", () => requestWaveform(hash).then(outcomeOf, (e) => outcomeOf(null, e) ?? Promise.reject(e)));
+  const { ok, value: state } = await call("compute the waveform", () => requestWaveform(hash).then(outcomeOf, (e) => outcomeOf(null, e) ?? Promise.reject(e)));
   if (ok && !state) toast("The node's answer to computing the waveform was not understood");
   if (!state) return repaint(hash);
   computes.set(hash, state);
@@ -168,7 +168,7 @@ function draw(el, data, hash, spec) {
       .filter((c) => c.kind === "hot")
       .map((c, i) => {
         const name = c.label || (c.index != null ? String(c.index + 1) : "•");
-        return h("button", { class: "tl-pin", "data-pin": i, style: leftAt(c.at_ms, span()), title: "Jump to " + name + " · " + fmt(c.at_ms / 1000), onclick: () => jump(hash, c) }, [name]);
+        return h("button", { class: "tl-pin", "data-pin": i, style: leftAt(c.at_ms, span()), title: "Jump to " + name + " · " + fmtMs(c.at_ms), onclick: () => jump(hash, c) }, [name]);
       }),
   );
   const nSeg = h("div", { class: "seg", role: "group", "aria-label": "Beats per step" }, STEPS.map((n) => h("button", { "data-n": n, onclick: () => setStep(n) }, [n])));
@@ -265,7 +265,7 @@ export function init() {
   });
 
   document.addEventListener("keydown", (e) => {
-    if (!store.player.preview || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!store.player.preview || !noModifiers(e)) return;
     if (typing()) return;
     const tl = $(".tl");
     if (!tl || !tl._data) return;
