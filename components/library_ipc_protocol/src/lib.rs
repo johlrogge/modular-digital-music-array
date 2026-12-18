@@ -674,6 +674,24 @@ pub enum ProtocolError {
         message: String,
     },
 
+    /// A `SetUserGrid` whose `expect` is not the grid shown now: someone else changed it.
+    /// Nothing was written; `shown` is what shows now and `by` who it is by.
+    #[error("the beat grid changed under the edit")]
+    GridChanged {
+        shown: Option<BeatGridInfo>,
+        #[serde(default)]
+        by: Option<GridBy>,
+    },
+
+    /// A `SetUserGrid` revert of a track that has no grid at all. Nothing was written.
+    #[error("the track has no beat grid")]
+    NoGrid,
+
+    /// A `SetUserGrid` revert that would leave the track with no grid: every live grid is the
+    /// user's (older imports were tagged User). Nothing was written.
+    #[error("there is no other beat grid beneath the user's to fall back to")]
+    NothingBeneath,
+
     #[error("inbox file not found: {path}")]
     InboxFileNotFound { path: String },
 
@@ -1428,6 +1446,19 @@ pub enum LibraryRequest {
     /// Answered with `LibraryResponse::TrackUnmarked`.
     UnmarkTrack { hash: ContentHash, mark: Mark },
 
+    /// Set the track's grid as the user's, or revert it (ADR-059 §5): `grid` is the whole new
+    /// grid, absent to revert (retract the user's grids, so the next grid shows). Written only
+    /// if the grid shown now is the lattice `expect` (absent: no grid); else refused with
+    /// `GridChanged`. A revert of a track with no grid is refused with `NoGrid`, and one that
+    /// would leave it with none with `NothingBeneath`.
+    /// Answered with `LibraryResponse::UserGridSet`.
+    SetUserGrid {
+        hash: ContentHash,
+        grid: Option<BeatGridInfo>,
+        #[serde(default)]
+        expect: Option<BeatGridInfo>,
+    },
+
     /// Write a single fact for a track. Used for importing metadata from external sources.
     ///
     /// `source` is the writer's own source. Absent, the fact is the user's
@@ -1749,6 +1780,13 @@ pub enum LibraryResponse {
     /// Answer to `UnmarkTrack`.
     TrackUnmarked(Unmark),
 
+    /// Answer to `SetUserGrid`: the grid shown now and who it is by (none: the track has no
+    /// grid).
+    UserGridSet {
+        shown: Option<BeatGridInfo>,
+        by: Option<GridBy>,
+    },
+
     /// Fact written successfully.
     FactWritten,
 
@@ -1862,6 +1900,50 @@ pub struct CueInfo {
 /// `music_primitives::BeatGrid` to snap and step with.
 pub type BeatGridInfo = music_facts::BeatGrid;
 
+/// Who the shown beat grid is by (ADR-059 §5): what a reader may say about where a grid came
+/// from without knowing every writer's vocabulary. The one mapping from a fact source to it is
+/// [`GridBy::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridBy {
+    /// The user's own source: a grid edited in MDMA.
+    User,
+    /// A rekordbox import.
+    Rekordbox,
+    /// Any other source (an older import, a script).
+    Other,
+}
+
+impl GridBy {
+    /// The grid's author, by the source that asserted it.
+    pub fn of(source: &FactSource) -> Self {
+        match source.origin.kind.as_str() {
+            USER_ORIGIN => GridBy::User,
+            REKORDBOX_ORIGIN => GridBy::Rekordbox,
+            _ => GridBy::Other,
+        }
+    }
+
+    /// The wire word (`"user"`, `"rekordbox"`, `"other"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GridBy::User => "user",
+            GridBy::Rekordbox => "rekordbox",
+            GridBy::Other => "other",
+        }
+    }
+}
+
+/// Whether two optional grids are the same lattice (ADR-059 §7): both absent, or both present
+/// with the same anchor, tempo and bar (the method is not compared).
+pub fn same_lattice(a: Option<&BeatGridInfo>, b: Option<&BeatGridInfo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_grid_as(b),
+        _ => false,
+    }
+}
+
 /// The audio properties of a track's file, as the facts the library measures from it.
 ///
 /// One group for the facts that are only ever read from the file. Plain data: the
@@ -1911,6 +1993,8 @@ impl TrackInfo {
             stopped: None,
             memory_cues: Vec::new(),
             beat_grid: None,
+            beat_grid_by: None,
+            rekordbox_beat_grid: None,
             role: None,
             energy: None,
             genre: None,
@@ -1980,6 +2064,15 @@ pub struct TrackInfo {
     /// Projected beat-grid anchor. None when no BeatGrid fact has been asserted.
     #[serde(default)]
     pub beat_grid: Option<BeatGridInfo>,
+    /// Who the shown `beat_grid` is by. Absent when there is no grid, and from nodes that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_grid_by: Option<GridBy>,
+    /// The live grid a rekordbox import wrote, which an edit in MDMA leaves beneath it: the
+    /// base of the import's three-way rule. Absent when there is none, and from nodes that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekordbox_beat_grid: Option<BeatGridInfo>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -3027,6 +3120,83 @@ mod tests {
             method: None,
         };
         assert_eq!(info.grid(), None);
+    }
+
+    fn grid_at(first_beat_ms: i32) -> BeatGridInfo {
+        BeatGridInfo {
+            first_beat_ms,
+            bpm: Bpm::from_u32(120).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        }
+    }
+
+    #[test]
+    fn a_grid_is_by_the_origin_of_its_source() {
+        assert_eq!(GridBy::of(&user_fact_source("1")), GridBy::User);
+        assert_eq!(GridBy::of(&rekordbox_source("1")), GridBy::Rekordbox);
+        assert_eq!(
+            GridBy::of(&FactSource::new("mdma", "1", "Unknown")),
+            GridBy::Other
+        );
+        assert_eq!(
+            serde_json::to_string(&GridBy::Rekordbox).unwrap(),
+            "\"rekordbox\""
+        );
+    }
+
+    #[test]
+    fn grids_compare_by_lattice_and_none_matches_only_none() {
+        let a = grid_at(10);
+        let with_method = BeatGridInfo {
+            method: Some(GridMethod::RekordboxXml),
+            ..a
+        };
+        assert!(same_lattice(Some(&a), Some(&with_method)));
+        assert!(same_lattice(None, None));
+        assert!(!same_lattice(Some(&a), None));
+        assert!(!same_lattice(Some(&a), Some(&grid_at(11))));
+    }
+
+    #[test]
+    fn set_user_grid_travels_with_a_negative_anchor_and_its_refusals_decode() {
+        let request = LibraryRequest::SetUserGrid {
+            hash: ContentHash::new("sha256:aa"),
+            grid: Some(grid_at(-5)),
+            expect: Some(grid_at(0)),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""first_beat_ms":-5"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::SetUserGrid { grid: Some(g), expect: Some(e), .. }
+                if g.first_beat_ms == -5 && e.first_beat_ms == 0
+        ));
+        // A revert states no grid; `expect` may be left out.
+        let revert: LibraryRequest =
+            serde_json::from_str(r#"{"type":"SetUserGrid","hash":"sha256:aa","grid":null}"#)
+                .unwrap();
+        assert!(matches!(
+            revert,
+            LibraryRequest::SetUserGrid {
+                grid: None,
+                expect: None,
+                ..
+            }
+        ));
+        for error in [
+            ProtocolError::GridChanged {
+                shown: Some(grid_at(7)),
+                by: Some(GridBy::User),
+            },
+            ProtocolError::NoGrid,
+        ] {
+            let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+                LibraryResponse::Error(ProtocolError::GridChanged { .. } | ProtocolError::NoGrid)
+            ));
+        }
     }
 
     #[test]

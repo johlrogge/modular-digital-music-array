@@ -150,6 +150,8 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
             })
             .collect(),
         beat_grid: t.beat_grid,
+        beat_grid_by: t.beat_grid.and(t.beat_grid_by()),
+        rekordbox_beat_grid: t.latest_grid_by(library_ipc_protocol::GridBy::Rekordbox),
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),

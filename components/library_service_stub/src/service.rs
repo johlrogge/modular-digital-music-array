@@ -753,6 +753,13 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
+            LibraryRequest::SetUserGrid { hash, grid, expect } => {
+                match self.set_user_grid(&hash, grid, expect) {
+                    Ok((shown, by)) => LibraryResponse::UserGridSet { shown, by },
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::WriteSubjectFacts {
                 layer,
                 subject,
@@ -1201,6 +1208,59 @@ impl LibraryService {
             self.project(&full_hash, value, source, Operation::Retract);
         }
         Ok(Unmark::Retracted { count })
+    }
+
+    /// The user's grid edit: the projection's plan (`plan_user_grid`), written as the real
+    /// service writes it (retract the user's grids, then assert the new one).
+    #[allow(clippy::type_complexity)]
+    fn set_user_grid(
+        &self,
+        hash: &ContentHash,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> Result<
+        (
+            Option<music_facts::BeatGrid>,
+            Option<library_ipc_protocol::GridBy>,
+        ),
+        ProtocolError,
+    > {
+        let full_hash = self.resolve_hash(hash)?;
+        let library_projection::UserGridEdit { retract, assert } =
+            self.with_track(&full_hash, |t| t.plan_user_grid(grid, expect))??;
+        for old in retract {
+            self.project(
+                &full_hash,
+                MusicValue::BeatGrid(old),
+                self.user_source(),
+                Operation::Retract,
+            );
+        }
+        if let Some(new) = assert {
+            self.project(
+                &full_hash,
+                MusicValue::BeatGrid(new),
+                self.user_source(),
+                Operation::Assert,
+            );
+        }
+        self.with_track(&full_hash, |t| t.shown_grid())
+    }
+
+    fn with_track<R>(
+        &self,
+        hash: &ContentHash,
+        read: impl FnOnce(&IndexedTrackInfo) -> R,
+    ) -> Result<R, ProtocolError> {
+        self.tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.content_hash == *hash)
+            .map(read)
+            .ok_or_else(|| ProtocolError::TrackNotFound {
+                hash: hash.as_str().to_owned(),
+            })
     }
 
     /// Resolve a partial hash to a full hash (the real service's `resolve_prefix`).

@@ -2462,7 +2462,7 @@ mod tests {
 
     // ---- the late grid conflict, through the real decision path -------------------------
 
-    fn rb_with_grid(id: u32, first_beat_ms: u32) -> RekordboxTrack {
+    fn rb_with_grid(id: u32, first_beat_ms: i32) -> RekordboxTrack {
         RekordboxTrack {
             track_id: id,
             name: "Sunrise".to_string(),
@@ -2470,9 +2470,12 @@ mod tests {
             total_time: 300,
             average_bpm: Some(128.0),
             tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
-                first_beat_ms,
-                library_ipc_client::Bpm::from_f32(128.0).unwrap(),
-                4,
+                &music_facts::BeatGrid {
+                    first_beat_ms,
+                    bpm: library_ipc_client::Bpm::from_f32(128.0).unwrap(),
+                    beats_per_bar: 4,
+                    method: None,
+                },
             )),
             ..RekordboxTrack::default()
         }
@@ -2521,7 +2524,7 @@ mod tests {
                 &tracks(fresh),
             ))
         };
-        let grids = |library: &FakeLibrary| -> Vec<u32> {
+        let grids = |library: &FakeLibrary| -> Vec<i32> {
             library
                 .facts_of(&shared)
                 .into_iter()

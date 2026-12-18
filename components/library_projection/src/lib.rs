@@ -72,6 +72,14 @@ pub struct IndexedCue {
     pub index: Option<u8>,
 }
 
+/// What a `SetUserGrid` writes ([`IndexedTrackInfo::plan_user_grid`]): retract these user
+/// grids, then assert `assert` (none for a revert), all as the user's. Both empty is a no-op.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserGridEdit {
+    pub retract: Vec<music_facts::BeatGrid>,
+    pub assert: Option<music_facts::BeatGrid>,
+}
+
 /// The covers of one precedence tier: an image hash and/or a legacy path (at least one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoverRef<'a> {
@@ -237,6 +245,109 @@ impl IndexedTrackInfo {
     pub fn has_live_attribute(&self, value: &MusicValue) -> bool {
         let kind = value.kind();
         self.provenance.iter().any(|(v, _)| v.kind() == kind)
+    }
+
+    /// Who the shown grid is by: the source of the live grid assertion the fold shows
+    /// (the latest surviving one, ADR-059 §5). The one place grid authorship is read.
+    pub fn beat_grid_by(&self) -> Option<library_ipc_protocol::GridBy> {
+        self.latest_grid(|_| true).map(|(_, by)| by)
+    }
+
+    /// The latest live grid `by` asserted, as stored (method included): what an import's
+    /// three-way rule takes as its base for `GridBy::Rekordbox`.
+    pub fn latest_grid_by(
+        &self,
+        by: library_ipc_protocol::GridBy,
+    ) -> Option<music_facts::BeatGrid> {
+        self.latest_grid(|b| b == by).map(|(grid, _)| grid)
+    }
+
+    /// The latest live grid assertion whose author `keep`s, with its author.
+    fn latest_grid(
+        &self,
+        keep: impl Fn(library_ipc_protocol::GridBy) -> bool,
+    ) -> Option<(music_facts::BeatGrid, library_ipc_protocol::GridBy)> {
+        self.provenance
+            .iter()
+            .rev()
+            .find_map(|(v, source)| match v {
+                MusicValue::BeatGrid(grid) => {
+                    let by = library_ipc_protocol::GridBy::of(source);
+                    keep(by).then_some((*grid, by))
+                }
+                _ => None,
+            })
+    }
+
+    /// The distinct live grids `by` asserted, each as it is stored (method included, so a
+    /// retract names it exactly), oldest first.
+    pub fn live_grids_by(&self, by: library_ipc_protocol::GridBy) -> Vec<music_facts::BeatGrid> {
+        let mut grids: Vec<music_facts::BeatGrid> = Vec::new();
+        for (value, source) in &self.provenance {
+            if let MusicValue::BeatGrid(grid) = value {
+                if library_ipc_protocol::GridBy::of(source) == by && !grids.contains(grid) {
+                    grids.push(*grid);
+                }
+            }
+        }
+        grids
+    }
+
+    /// The grid shown and who it is by, together.
+    pub fn shown_grid(
+        &self,
+    ) -> (
+        Option<music_facts::BeatGrid>,
+        Option<library_ipc_protocol::GridBy>,
+    ) {
+        match self.beat_grid {
+            Some(grid) => (Some(grid), self.beat_grid_by()),
+            None => (None, None),
+        }
+    }
+
+    /// What a `SetUserGrid` does to this track (ADR-059 §5): the one decision both library
+    /// services write by. `grid` is the whole new grid, `None` to revert; `expect` the grid
+    /// the editor saw, compared by lattice with the one shown now.
+    ///
+    /// An edit retracts every live user grid, as stored, and asserts the new one (as the
+    /// user's, without a method); a revert is the retracts alone, so the grid beneath shows.
+    /// Refused: `GridChanged` when `expect` is not what shows, `NoGrid` for a revert of a
+    /// track with no grid, `NothingBeneath` for a revert that would leave it with none (every
+    /// live grid is the user's: older grids were tagged User), `InvalidFact` for a grid of zero
+    /// beats per bar. `expect` is compared as `BeatGrid::same_lattice` does (the import's
+    /// `same_grid` is the same rule at its input's precision).
+    pub fn plan_user_grid(
+        &self,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> Result<UserGridEdit, ProtocolError> {
+        if grid.is_some_and(|g| g.grid().is_none()) {
+            return Err(ProtocolError::InvalidFact {
+                reason: "a beat grid has at least one beat per bar".to_owned(),
+            });
+        }
+        if !library_ipc_protocol::same_lattice(expect.as_ref(), self.beat_grid.as_ref()) {
+            return Err(ProtocolError::GridChanged {
+                shown: self.beat_grid,
+                by: self.beat_grid_by(),
+            });
+        }
+        if grid.is_none() {
+            if self.beat_grid.is_none() {
+                return Err(ProtocolError::NoGrid);
+            }
+            if self
+                .latest_grid(|by| by != library_ipc_protocol::GridBy::User)
+                .is_none()
+            {
+                return Err(ProtocolError::NothingBeneath);
+            }
+        }
+        Ok(UserGridEdit {
+            retract: self.live_grids_by(library_ipc_protocol::GridBy::User),
+            assert: grid.map(|g| music_facts::BeatGrid { method: None, ..g }),
+        })
     }
 
     pub fn new_empty(entity: String) -> Self {
@@ -2907,7 +3018,184 @@ mod tests {
         assert_eq!(track(cleared).beat_grid, None);
     }
 
-    fn grid_value(first_beat_ms: u32, method: Option<music_facts::GridMethod>) -> MusicValue {
+    /// The shown grid is the latest surviving one, and says who it is by; a revert (a
+    /// retract of the user's grid) falls back to the rekordbox grid beneath it, which stays
+    /// readable as the import's base while the user's shows.
+    #[test]
+    fn the_shown_grid_says_who_it_is_by_and_a_revert_falls_back() {
+        use library_ipc_protocol::GridBy;
+        let ingest = src("ingest", "1.0.0");
+        let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
+        let user = FactSource::new("mdma", "1", "User");
+        let track = |facts: Vec<MusicFact>| {
+            let mut all = vec![
+                assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
+                assert_fact(
+                    "sha256:aabbcc",
+                    MusicValue::FilePath(PathBuf::from("x/y.flac")),
+                    1,
+                    &ingest,
+                ),
+            ];
+            all.extend(facts);
+            project(all).tracks.remove(0)
+        };
+        let base = vec![assert_fact(
+            "sha256:aabbcc",
+            grid_value(1_000, None),
+            2,
+            &rekordbox,
+        )];
+        let rb = track(base.clone());
+        assert_eq!(rb.beat_grid_by(), Some(GridBy::Rekordbox));
+
+        let mut edited = base;
+        edited.push(assert_fact(
+            "sha256:aabbcc",
+            grid_value(-40, None),
+            3,
+            &user,
+        ));
+        let edited_track = track(edited.clone());
+        assert_eq!(edited_track.beat_grid.map(|g| g.first_beat_ms), Some(-40));
+        assert_eq!(edited_track.beat_grid_by(), Some(GridBy::User));
+        assert_eq!(
+            edited_track.live_grids_by(GridBy::Rekordbox),
+            vec![rb.beat_grid.unwrap()]
+        );
+        assert_eq!(edited_track.live_grids_by(GridBy::User).len(), 1);
+
+        edited.push(retract_fact(
+            "sha256:aabbcc",
+            grid_value(-40, None),
+            4,
+            &user,
+        ));
+        let reverted = track(edited);
+        assert_eq!(reverted.beat_grid.map(|g| g.first_beat_ms), Some(1_000));
+        assert_eq!(reverted.beat_grid_by(), Some(GridBy::Rekordbox));
+        assert!(reverted.live_grids_by(GridBy::User).is_empty());
+    }
+
+    /// The track after `grids` were asserted in order, each by `user` (true) or rekordbox.
+    fn track_with_grids(grids: &[(i32, bool)]) -> IndexedTrackInfo {
+        let ingest = src("ingest", "1.0.0");
+        let mut all = vec![
+            assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
+            assert_fact(
+                "sha256:aabbcc",
+                MusicValue::FilePath(PathBuf::from("x/y.flac")),
+                1,
+                &ingest,
+            ),
+        ];
+        for (at, (ms, user)) in grids.iter().enumerate() {
+            let source = FactSource::new("mdma", "1", if *user { "User" } else { "Rekordbox" });
+            let method = (!user).then_some(music_facts::GridMethod::RekordboxStick);
+            all.push(assert_fact(
+                "sha256:aabbcc",
+                grid_value(*ms, method),
+                2 + at as u32,
+                &source,
+            ));
+        }
+        project(all).tracks.remove(0)
+    }
+
+    fn plain_grid(first_beat_ms: i32) -> music_facts::BeatGrid {
+        match grid_value(first_beat_ms, None) {
+            MusicValue::BeatGrid(g) => g,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_grid_plan_retracts_every_user_grid_and_asserts_without_a_method() {
+        let track = track_with_grids(&[(100, false), (110, true), (120, true)]);
+        let stick = music_facts::BeatGrid {
+            method: Some(music_facts::GridMethod::RekordboxXml),
+            ..plain_grid(130)
+        };
+        let plan = track
+            .plan_user_grid(Some(stick), Some(plain_grid(120)))
+            .unwrap();
+        assert_eq!(plan.retract, vec![plain_grid(110), plain_grid(120)]);
+        assert_eq!(plan.assert, Some(plain_grid(130)), "the method is stripped");
+    }
+
+    #[test]
+    fn a_user_grid_plan_is_refused_for_a_grid_that_changed() {
+        let track = track_with_grids(&[(100, false)]);
+        let refused = track.plan_user_grid(Some(plain_grid(5)), Some(plain_grid(99)));
+        assert!(matches!(
+            refused,
+            Err(ProtocolError::GridChanged { shown: Some(g), by: Some(library_ipc_protocol::GridBy::Rekordbox) })
+                if g.first_beat_ms == 100
+        ));
+        // Expecting no grid when there is one is as stale; so is the reverse.
+        assert!(matches!(
+            track.plan_user_grid(Some(plain_grid(5)), None),
+            Err(ProtocolError::GridChanged { .. })
+        ));
+        let bare = track_with_grids(&[]);
+        assert!(matches!(
+            bare.plan_user_grid(Some(plain_grid(5)), Some(plain_grid(5))),
+            Err(ProtocolError::GridChanged {
+                shown: None,
+                by: None
+            })
+        ));
+    }
+
+    #[test]
+    fn a_user_grid_plan_for_a_track_with_no_grid_sets_one_and_refuses_a_revert() {
+        let bare = track_with_grids(&[]);
+        let plan = bare.plan_user_grid(Some(plain_grid(7)), None).unwrap();
+        assert_eq!((plan.retract, plan.assert), (vec![], Some(plain_grid(7))));
+        assert!(matches!(
+            bare.plan_user_grid(None, None),
+            Err(ProtocolError::NoGrid)
+        ));
+    }
+
+    #[test]
+    fn a_revert_is_the_retract_alone_and_is_refused_when_nothing_is_beneath() {
+        let edited = track_with_grids(&[(100, false), (110, true)]);
+        let plan = edited.plan_user_grid(None, Some(plain_grid(110))).unwrap();
+        assert_eq!((plan.retract, plan.assert), (vec![plain_grid(110)], None));
+
+        // Older grids were tagged User: reverting would leave the track with none.
+        let only_user = track_with_grids(&[(100, true), (110, true)]);
+        assert!(matches!(
+            only_user.plan_user_grid(None, Some(plain_grid(110))),
+            Err(ProtocolError::NothingBeneath)
+        ));
+        // Editing one is still fine: it replaces them.
+        assert!(only_user
+            .plan_user_grid(Some(plain_grid(5)), Some(plain_grid(110)))
+            .is_ok());
+    }
+
+    /// The user's grid under a newer rekordbox one: the shown grid is rekordbox's, a revert
+    /// still retracts the user's (so it cannot resurface), and the latest rekordbox grid is
+    /// the import's base.
+    #[test]
+    fn a_user_grid_under_a_newer_rekordbox_grid_is_reverted_without_changing_what_shows() {
+        use library_ipc_protocol::GridBy;
+        let track = track_with_grids(&[(100, false), (110, true), (120, false)]);
+        assert_eq!(track.beat_grid_by(), Some(GridBy::Rekordbox));
+        assert_eq!(
+            track
+                .latest_grid_by(GridBy::Rekordbox)
+                .map(|g| g.first_beat_ms),
+            Some(120),
+            "the latest, not the first"
+        );
+        let plan = track.plan_user_grid(None, Some(plain_grid(120))).unwrap();
+        assert_eq!((plan.retract, plan.assert), (vec![plain_grid(110)], None));
+    }
+
+    fn grid_value(first_beat_ms: i32, method: Option<music_facts::GridMethod>) -> MusicValue {
         MusicValue::BeatGrid(music_facts::BeatGrid {
             first_beat_ms,
             bpm: music_facts::Bpm::from_u32(120).unwrap(),

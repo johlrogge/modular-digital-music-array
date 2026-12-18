@@ -2,7 +2,7 @@
 //! for grids, ADR-005 amended 2026-12-08) and what enrich does about it.
 
 use crate::precision::Precision;
-use library_ipc_client::ContentHash;
+use library_ipc_client::{ContentHash, TrackInfo};
 use music_facts::BeatGrid;
 use rekordbox_import_report::ChangeWhy;
 
@@ -67,9 +67,16 @@ pub(crate) enum GridDecision {
 
 /// Is `info` the grid `grid`, at `precision`? The method is not compared (ADR-057
 /// decision 8): an XML grid equal to a stored stick grid at the XML precision is
-/// current, whatever method the stored one has.
+/// current, whatever method the stored one has. The same lattice rule as
+/// `music_primitives::BeatGrid::same_lattice` (ADR-059 §7), at the input's precision.
 pub(crate) fn same_grid(info: &BeatGrid, grid: &BeatGrid, precision: Precision) -> bool {
-    precision.same_ms(grid.first_beat_ms, info.first_beat_ms)
+    // The lattice, not the field (ADR-059 §7): the incoming anchor is a bar start of the
+    // stored grid, so a negative stored anchor equals the first bar start an export wrote.
+    let stored_anchor = info.grid().map_or(info.first_beat_ms, |g| {
+        let near = g.nearest_bar_start_ms(i64::from(grid.first_beat_ms));
+        i32::try_from(near).unwrap_or(info.first_beat_ms)
+    });
+    precision.same_anchor_ms(grid.first_beat_ms, stored_anchor)
         && precision.same_bpm(grid.bpm, info.bpm)
         && info.beats_per_bar == grid.beats_per_bar
 }
@@ -104,14 +111,12 @@ pub(crate) fn decide_grid(
 }
 
 /// The grid the last rekordbox import wrote for this track: the base of the
-/// three-way rule ([`decide_grid`]). The library does not yet tell the import which
-/// source asserted a grid fact (`GetFacts` and `TrackInfo` carry no provenance), so
-/// no base can be known and MDMA's grid always counts as unedited: rekordbox wins.
-/// When the library exposes the latest grid fact with the rekordbox origin (issue
-/// #203, "Library: expose the last rekordbox-imported beat grid per track"), it
-/// belongs here.
-pub(crate) fn last_import_grid(_hash: &ContentHash) -> Option<BeatGrid> {
-    None
+/// three-way rule ([`decide_grid`]). The library exposes the live grid with the
+/// rekordbox origin (`TrackInfo::rekordbox_beat_grid`, issue #203): an edit in MDMA
+/// (ADR-059 §5) leaves it beneath the user's. A node or fetch that gives none counts
+/// MDMA's grid as unedited: rekordbox wins.
+pub(crate) fn last_import_grid(track: Option<&TrackInfo>) -> Option<BeatGrid> {
+    track.and_then(|t| t.rekordbox_beat_grid)
 }
 
 /// `first beat 156 ms, 128.00 bpm, 4/bar`: a grid as a change shows it, without the
@@ -160,8 +165,11 @@ pub(crate) fn plan_grid_action(
             GridDecision::Take(case) => GridAction::Write {
                 grid: *grid,
                 case,
-                // The stored grid, method included: a retract names it exactly.
-                retract: current.copied(),
+                // The stored grid, method included: a retract names it exactly. It is the
+                // import's own grid (`base`) when there is one: after an edit in MDMA the
+                // shown grid is the user's, which this source's retract would not cancel,
+                // leaving the old rekordbox grid live under the new one.
+                retract: base.or(current).copied(),
             },
             GridDecision::KeepMdma => GridAction::KeepMdma { rekordbox: *grid },
         },
@@ -187,7 +195,7 @@ mod tests {
 
     // ── beat grid re-import ──────────────────────────────────────────────────────
 
-    fn grid_value(first_beat_ms: u32) -> BeatGrid {
+    fn grid_value(first_beat_ms: i32) -> BeatGrid {
         BeatGrid {
             first_beat_ms,
             bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
@@ -196,13 +204,13 @@ mod tests {
         }
     }
 
-    fn grid_info(first_beat_ms: u32) -> BeatGrid {
+    fn grid_info(first_beat_ms: i32) -> BeatGrid {
         grid_value(first_beat_ms)
     }
 
     use music_facts::GridMethod;
 
-    fn stick_info(first_beat_ms: u32) -> BeatGrid {
+    fn stick_info(first_beat_ms: i32) -> BeatGrid {
         BeatGrid {
             method: Some(GridMethod::RekordboxStick),
             ..grid_info(first_beat_ms)
@@ -346,7 +354,7 @@ mod tests {
 
     const XML: super::Precision = super::Precision::XML;
 
-    fn decide(base: Option<u32>, mdma: Option<u32>, rekordbox: u32) -> GridDecision {
+    fn decide(base: Option<i32>, mdma: Option<i32>, rekordbox: i32) -> GridDecision {
         super::decide_grid(
             base.map(grid_info).as_ref(),
             mdma.map(grid_info).as_ref(),

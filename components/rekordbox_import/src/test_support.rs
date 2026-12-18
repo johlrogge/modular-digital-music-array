@@ -3,7 +3,7 @@
 //! back, the way the real one does.
 
 use library_ipc_client::{
-    user_fact_source, ContentHash, CueInfo, EnergyLevel, FactSource, LibraryRequest,
+    user_fact_source, ContentHash, CueInfo, EnergyLevel, FactSource, GridBy, LibraryRequest,
     LibraryResponse, MusicValue, OpaqueValue, OpenMusicValue, ProtocolError, ServiceFactList,
     ServiceKey, TrackInfo,
 };
@@ -36,9 +36,9 @@ type Answer = Box<dyn FnMut(&LibraryRequest) -> Option<LibraryResponse> + Send>;
 
 /// Projects what was written the way the library does: the last BPM, key, grid, energy and
 /// tag, every distinct cue. A service fact (an unknown attribute) shows in no projection.
-fn project(key: &str, facts: &[OpenMusicValue]) -> TrackInfo {
+fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
     let mut t = track(key);
-    for fact in facts {
+    for (fact, source) in facts {
         let OpenMusicValue::Known(fact) = fact else {
             continue;
         };
@@ -58,7 +58,14 @@ fn project(key: &str, facts: &[OpenMusicValue]) -> TrackInfo {
             MusicValue::Isrc(v) => t.isrc = Some(v.to_string()),
             MusicValue::Bpm(b) => t.bpm = Some(b),
             MusicValue::Key(k) => t.key = Some(k),
-            MusicValue::BeatGrid(grid) => t.beat_grid = Some(grid),
+            MusicValue::BeatGrid(grid) => {
+                let by = GridBy::of(source);
+                t.beat_grid = Some(grid);
+                t.beat_grid_by = Some(by);
+                if by == GridBy::Rekordbox {
+                    t.rekordbox_beat_grid = Some(grid);
+                }
+            }
             MusicValue::Energy(energy) => t.energy = Some(energy),
             MusicValue::MemoryCue {
                 position_ms,
@@ -194,10 +201,8 @@ impl FakeLibrary {
                 }
                 LibraryRequest::GetTrack { hash } => {
                     let key = key_of(&hash);
-                    let values: Vec<OpenMusicValue> = facts
-                        .get(&key)
-                        .map_or_else(Vec::new, |f| f.iter().map(|(v, _)| v.clone()).collect());
-                    LibraryResponse::Track(Box::new(project(&key, &values)))
+                    let held = facts.get(&key).map_or(&[][..], Vec::as_slice);
+                    LibraryResponse::Track(Box::new(project(&key, held)))
                 }
                 // The raw list of the facts, as the library gives it: the history, in log
                 // order, as display name and text.

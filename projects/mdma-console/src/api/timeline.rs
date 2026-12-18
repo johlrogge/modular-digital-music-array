@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, State},
     response::{IntoResponse, Json, Response},
 };
-use library_ipc_client::{BarsPerPhrase, ContentHash, CueInfo, CueKind, TrackInfo};
+use library_ipc_client::{BarsPerPhrase, ContentHash, CueInfo, CueKind, GridBy, TrackInfo};
 use serde::Serialize;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -51,15 +51,52 @@ impl From<&CueInfo> for ApiCue {
 /// The beat grid with its lines worked out: `beats_ms` (every beat, for the editor's zoomed view),
 /// `bars_ms` (every downbeat within the track, for the keyboard's bar jumps) and `phrases_ms` (every
 /// default-sized phrase start, what the overview draws and the phrase jumps use). The overview
-/// never shows beats or bars.
+/// never shows beats or bars. `first_beat_ms` is beat 0 and is negative when it lies before the
+/// track (ADR-059); the lines are only those inside the track. `by` says who the grid is by
+/// (`"user"`, `"rekordbox"` or `"other"`; null from a node that does not say).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiGrid {
     pub bpm: f32,
+    /// The tempo exactly, in hundredths of a BPM: what an edit's `expect` sends back (no floats
+    /// in the model, ADR-059 §2); `bpm` is for display.
+    pub bpm_hundredths: u32,
     pub beats_per_bar: u8,
-    pub first_beat_ms: u32,
+    pub first_beat_ms: i32,
+    pub by: Option<GridBy>,
     pub beats_ms: Vec<u64>,
     pub bars_ms: Vec<u64>,
     pub phrases_ms: Vec<u64>,
+}
+
+impl ApiGrid {
+    /// The grid the track shows, with its lines worked out; none for no grid.
+    pub fn of(t: &TrackInfo) -> Option<Self> {
+        Self::of_grid(t.beat_grid.as_ref()?, t.beat_grid_by, t.length_ms())
+    }
+
+    /// `info` as the timeline gives a grid, its lines worked out within a track of `duration_ms`
+    /// (none known: no lines); none for a grid of zero beats per bar.
+    pub fn of_grid(
+        info: &library_ipc_client::BeatGridInfo,
+        by: Option<GridBy>,
+        duration_ms: Option<u64>,
+    ) -> Option<Self> {
+        let grid = info.grid()?;
+        Some(Self {
+            bpm: grid.bpm().as_f32(),
+            bpm_hundredths: grid.bpm().as_hundredths(),
+            beats_per_bar: grid.beats_per_bar().get(),
+            first_beat_ms: grid.first_beat_ms(),
+            by,
+            beats_ms: duration_ms
+                .map(|d| grid.lines(d, NonZeroU32::MIN))
+                .unwrap_or_default(),
+            bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
+            phrases_ms: duration_ms
+                .map(|d| grid.phrases(d, BarsPerPhrase::DEFAULT))
+                .unwrap_or_default(),
+        })
+    }
 }
 
 /// The body of `GET /api/tracks/{hash}/timeline`. `grid` is null for a track with no beat grid;
@@ -74,33 +111,16 @@ pub struct ApiTimeline {
 
 impl From<&TrackInfo> for ApiTimeline {
     fn from(t: &TrackInfo) -> Self {
-        let duration_ms = t.length_ms();
-        let grid = t
-            .beat_grid
-            .as_ref()
-            .and_then(|info| info.grid())
-            .map(|grid| ApiGrid {
-                bpm: grid.bpm().as_f32(),
-                beats_per_bar: grid.beats_per_bar().get(),
-                first_beat_ms: grid.first_beat_ms(),
-                beats_ms: duration_ms
-                    .map(|d| grid.lines(d, NonZeroU32::MIN))
-                    .unwrap_or_default(),
-                bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
-                phrases_ms: duration_ms
-                    .map(|d| grid.phrases(d, BarsPerPhrase::DEFAULT))
-                    .unwrap_or_default(),
-            });
         Self {
-            duration_ms,
+            duration_ms: t.length_ms(),
             cues: t.memory_cues.iter().map(ApiCue::from).collect(),
-            grid,
+            grid: ApiGrid::of(t),
         }
     }
 }
 
 /// `GET /api/tracks/{hash}/timeline`: `{duration_ms, cues: [{at_ms, kind, label, index}], grid:
-/// null | {bpm, beats_per_bar, first_beat_ms, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
+/// null | {bpm, bpm_hundredths, beats_per_bar, first_beat_ms, by, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
 /// [`super::track_path_failed`] (a hash the library does not know is a 404).
 pub async fn timeline(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
     match lib(&state, move |backend| {
@@ -138,6 +158,7 @@ mod tests {
             beats_per_bar: 4,
             method: None,
         });
+        t.beat_grid_by = Some(GridBy::Rekordbox);
         t.memory_cues = vec![
             CueInfo {
                 position_ms: 3000,
@@ -191,8 +212,10 @@ mod tests {
                 ],
                 "grid": {
                     "bpm": 120.0,
+                    "bpm_hundredths": 12000,
                     "beats_per_bar": 4,
                     "first_beat_ms": 100,
+                    "by": "rekordbox",
                     "beats_ms": [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600],
                     "bars_ms": [100, 2100, 4100],
                     "phrases_ms": [100],

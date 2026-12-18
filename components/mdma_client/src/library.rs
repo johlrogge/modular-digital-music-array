@@ -8,13 +8,14 @@ use library_ipc_client::{
     interpret_identity_backfill, interpret_identity_backfill_status,
     interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
     interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
-    ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError, ContentHash, CoverSweepReport,
-    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity, FileMatch,
-    IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority,
-    InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest,
-    LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo,
-    PlaylistEntry, PlaylistName, ProtocolError, RecordingId, RecordingInfo, ResolveError,
-    ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
+    CoverSweepReport, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType,
+    FileIdentity, FileMatch, GridBy, IdentityBackfillScope, IdentityBackfillStart,
+    IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSource,
+    LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
+    MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
+    Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -393,6 +394,23 @@ impl LibraryBackend {
         interpret_track_unmarked(self.request(&LibraryRequest::UnmarkTrack {
             hash: hash.clone(),
             mark: mark.clone(),
+        })?)
+    }
+
+    /// Set the track's grid as the user's, or revert it with `grid: None` (ADR-059 §5), if the
+    /// grid shown now is the lattice `expect`. Answers the grid shown afterwards and who it is by;
+    /// a stale `expect` is `ProtocolError::GridChanged`, a revert of a track with no grid
+    /// `ProtocolError::NoGrid`.
+    pub fn set_user_grid(
+        &self,
+        hash: &ContentHash,
+        grid: Option<&BeatGridInfo>,
+        expect: Option<&BeatGridInfo>,
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::SetUserGrid {
+            hash: hash.clone(),
+            grid: grid.copied(),
+            expect: expect.copied(),
         })?)
     }
 
@@ -815,6 +833,21 @@ fn interpret_track_unmarked(response: LibraryResponse) -> Result<Unmark, ClientE
     }
 }
 
+/// The grid a `SetUserGrid` leaves showing, and who it is by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UserGrid {
+    pub shown: Option<BeatGridInfo>,
+    pub by: Option<GridBy>,
+}
+
+fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, ClientError> {
+    match response {
+        LibraryResponse::UserGridSet { shown, by } => Ok(UserGrid { shown, by }),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(unexpected("SetUserGrid")),
+    }
+}
+
 fn interpret_fact_written(response: LibraryResponse) -> Result<(), ClientError> {
     match response {
         LibraryResponse::FactWritten => Ok(()),
@@ -1009,6 +1042,30 @@ mod tests {
     fn interpret_track_unmarked_names_the_operation_on_an_unexpected_response() {
         let err = interpret_track_unmarked(LibraryResponse::Pong).unwrap_err();
         assert!(err.to_string().contains("UnmarkTrack"), "{err}");
+    }
+
+    #[test]
+    fn interpret_user_grid_set_returns_the_shown_grid_and_refusals_propagate() {
+        let got = interpret_user_grid_set(LibraryResponse::UserGridSet {
+            shown: None,
+            by: None,
+        });
+        assert_eq!(
+            got.unwrap(),
+            UserGrid {
+                shown: None,
+                by: None
+            }
+        );
+        assert!(matches!(
+            interpret_user_grid_set(LibraryResponse::Error(ProtocolError::GridChanged {
+                shown: None,
+                by: None
+            })),
+            Err(ClientError::Protocol(ProtocolError::GridChanged { .. }))
+        ));
+        let err = interpret_user_grid_set(LibraryResponse::Pong).unwrap_err();
+        assert!(err.to_string().contains("SetUserGrid"), "{err}");
     }
 
     #[test]

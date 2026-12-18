@@ -845,18 +845,19 @@ mod enrich_tests {
         })
     }
 
-    fn rb(artist: &str, first_beat_ms: u32) -> RekordboxTrack {
+    fn rb(artist: &str, first_beat_ms: i32) -> RekordboxTrack {
         RekordboxTrack {
             name: "Sunrise".to_string(),
             artist: artist.to_string(),
             total_time: 300,
             average_bpm: Some(128.0),
             tonality: Some("8A".to_string()),
-            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
+            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(&BeatGrid {
                 first_beat_ms,
-                Bpm::from_f32(128.0).unwrap(),
-                4,
-            )),
+                bpm: Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method: None,
+            })),
             position_marks: vec![PositionMark {
                 name: String::new(),
                 mark_type: 0,
@@ -917,7 +918,7 @@ mod enrich_tests {
             grid_lines(&report),
             vec![
                 "Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first beat 0 \
-                 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
+                 ms, 128.00 bpm, 4/bar (edited in rekordbox)"
                     .to_string()
             ]
         );
@@ -1092,17 +1093,21 @@ mod enrich_tests {
 
     /// A rekordbox track whose second TEMPO anchor is off the first one's grid: a
     /// variable tempo, whose first-anchor grid at `first_beat_ms` is only a truncation.
-    fn rb_variable(first_beat_ms: u32) -> RekordboxTrack {
+    fn rb_variable(first_beat_ms: i32) -> RekordboxTrack {
         let mut track = rb("Someone", first_beat_ms);
-        let first =
-            rekordbox_roundtrip::tempo_from_grid(first_beat_ms, Bpm::from_f32(128.0).unwrap(), 4);
+        let first = rekordbox_roundtrip::tempo_from_grid(&BeatGrid {
+            first_beat_ms,
+            bpm: Bpm::from_f32(128.0).unwrap(),
+            beats_per_bar: 4,
+            method: None,
+        });
         let mut second = first.clone();
         second.inizio_seconds += 60.1;
         track.tempo = TempoSet::new(vec![first, second]);
         track
     }
 
-    fn truncation(first_beat_ms: u32) -> MusicValue {
+    fn truncation(first_beat_ms: i32) -> MusicValue {
         grid_with(first_beat_ms, None)
     }
 
@@ -1440,12 +1445,12 @@ mod enrich_tests {
             grid_lines(&other),
             vec![
                 "Someone - Sunrise: first beat 1234 ms, 128.00 bpm, 4/bar \u{2192} first beat \
-                 1235 ms, 128.00 bpm, 4/bar (rekordbox is the source of truth)"
+                 1235 ms, 128.00 bpm, 4/bar (edited in rekordbox)"
             ]
         );
     }
 
-    fn grid_with(first_beat_ms: u32, method: Option<GridMethod>) -> MusicValue {
+    fn grid_with(first_beat_ms: i32, method: Option<GridMethod>) -> MusicValue {
         MusicValue::BeatGrid(BeatGrid {
             first_beat_ms,
             bpm: Bpm::from_f32(128.0).unwrap(),
@@ -2111,6 +2116,165 @@ mod enrich_tests {
         assert_eq!(run.summary.counts.applied, 1);
         assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
         assert!(run.out.contains("Metadata"), "the metadata kind ran");
+    }
+
+    /// The stick `pioneer_export` builds from the library track as it shows now, and the
+    /// buckets that say the stick's one file is the library's.
+    fn stick_of_library(
+        lib: &FakeLibrary,
+    ) -> (pioneer_import::StickCollection, HashMap<String, Bucket>) {
+        use pioneer_export::{map_track, AiffAudio, Day, KeyNotation, StickTrack};
+
+        let info = lib.backend.get_track(&hash()).expect("the track");
+        let mapped = map_track(
+            &StickTrack::tagged(info),
+            &AiffAudio {
+                channels: 2,
+                frames: 44_100 * 240,
+                sample_rate: 44_100,
+                depth: 16,
+                file_size: 1_000,
+            },
+            Day {
+                year: 2026,
+                month: 12,
+                day: 10,
+            },
+            KeyNotation::default(),
+        )
+        .expect("a track for the stick");
+        (
+            stick_of(vec![mapped.track]),
+            HashMap::from([(path_of("Roundtrip"), same_file())]),
+        )
+    }
+
+    /// The library track with rekordbox's stick grid at `first_beat_ms`, as an import wrote it.
+    fn seed_rekordbox_grid(lib: &FakeLibrary, first_beat_ms: i32) {
+        lib.seed(
+            &hash(),
+            MusicValue::BeatGrid(BeatGrid {
+                first_beat_ms,
+                bpm: Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method: Some(GridMethod::RekordboxStick),
+            }),
+            library_ipc_client::rekordbox_source("0"),
+        );
+    }
+
+    /// The user's grid edit (ADR-059): the whole grid, as the user's.
+    fn seed_user_grid(lib: &FakeLibrary, first_beat_ms: i32) {
+        lib.seed(
+            &hash(),
+            MusicValue::BeatGrid(BeatGrid {
+                first_beat_ms,
+                bpm: Bpm::from_f32(128.0).unwrap(),
+                beats_per_bar: 4,
+                method: None,
+            }),
+            library_ipc_client::user_fact_source("0"),
+        );
+    }
+
+    /// ADR-059 §5: a nudge in MDMA, then the import of the stick that gave rekordbox's grid
+    /// (unchanged since): the edit stays, said so, and nothing is written.
+    #[test]
+    fn a_nudged_grid_is_kept_when_the_stick_is_the_one_that_gave_the_grid() {
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        seed_rekordbox_grid(&lib, 500);
+        let (stick, states) = stick_of_library(&lib);
+        seed_user_grid(&lib, 520);
+
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert!(
+            run.out.contains(
+                "Beat grid    applied 0, unchanged 0, kept local 0 (conflict), \
+                 kept MDMA edit 1, failed 0"
+            ),
+            "{}",
+            run.out
+        );
+    }
+
+    /// A user edit, then a stick whose rekordbox grid changed: the import's grid replaces the
+    /// old rekordbox grid, which does not stay live beneath it (retracting the new one does
+    /// not bring the old one back).
+    #[test]
+    fn a_changed_rekordbox_grid_after_a_user_edit_replaces_the_old_rekordbox_grid() {
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        seed_rekordbox_grid(&lib, 500);
+        seed_user_grid(&lib, 520);
+        // The stick of a library whose rekordbox grid is 700.
+        let other = FakeLibrary::new();
+        seed_the_library_track(&other);
+        seed_rekordbox_grid(&other, 700);
+        let (stick, states) = stick_of_library(&other);
+
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        let track = lib.backend.get_track(&hash()).unwrap();
+        let rekordbox = |t: &TrackInfo| t.rekordbox_beat_grid.map(|g| g.first_beat_ms);
+        assert_eq!(rekordbox(&track), Some(700), "{}\n{}", run.out, run.err);
+        assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(700));
+
+        let new = track.rekordbox_beat_grid.unwrap();
+        let retracted = lib
+            .backend
+            .retract_fact_as(&hash(), MusicValue::BeatGrid(new), &rekordbox_source("0"))
+            .unwrap();
+        assert!(retracted);
+        let after = lib.backend.get_track(&hash()).unwrap();
+        assert_eq!(
+            rekordbox(&after),
+            None,
+            "the old rekordbox grid is not live"
+        );
+        assert_eq!(after.beat_grid.map(|g| g.first_beat_ms), Some(520));
+    }
+
+    /// ADR-059 §7, §8: a stick built from a nudged grid, positive or negative, is the same
+    /// lattice, so importing it back writes no grid fact.
+    #[test]
+    fn a_stick_built_from_a_nudged_grid_imports_back_as_the_same_lattice() {
+        for nudged in [520, -80] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox_grid(&lib, 500);
+            seed_user_grid(&lib, nudged);
+            let (stick, states) = stick_of_library(&lib);
+
+            let run = crate::test_support::run_stick(
+                &lib,
+                &stick,
+                &states,
+                ladder,
+                data::Selection::default(),
+            );
+            assert_eq!(lib.write_count(), 0, "{nudged}\n{}\n{}", run.out, run.err);
+            assert!(
+                run.out.contains(
+                    "Beat grid    applied 0, unchanged 1, kept local 0 (conflict), \
+                     kept MDMA edit 0, failed 0"
+                ),
+                "{nudged}\n{}",
+                run.out
+            );
+        }
     }
 
     /// The same, one field stated differently on the stick: exactly that tag is written.
@@ -3134,7 +3298,7 @@ mod enrich_tests {
         "  Key          applied 0, unchanged 1, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
         "  Beat grid    applied 1, unchanged 0, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
         "    grid: Someone - Sunrise: first beat 156 ms, 128.00 bpm, 4/bar \u{2192} first beat 0 ms, \
-         128.00 bpm, 4/bar (rekordbox is the source of truth)\n",
+         128.00 bpm, 4/bar (edited in rekordbox)\n",
         "  Memory cues  applied 0, unchanged 1, kept local 0 (conflict), kept MDMA edit 0, failed 0\n",
         "Energy: applied 1, cleared 0, kept local 0 (conflict), unchanged 0, failed 0\n",
     );
