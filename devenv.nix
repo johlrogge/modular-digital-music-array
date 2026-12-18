@@ -287,7 +287,7 @@ in
              "--allow"
              "deploy-library" "deploy-console" "deploy-playback" "deploy-gateway"
              "deploy-bandcamp" "deploy-audio" "deploy-acid" "deploy-cli" "deploy-tui" "deploy-capture"
-             "deploy-dev" ];
+             "deploy-admin" "deploy-usb" "deploy-dev" ];
   };
 
   claude.code.agents = {
@@ -446,7 +446,7 @@ in
 
         TOOL USAGE:
         - Build packages: mcp__just-ci__just_run (pkg-build-all, pkg-acid, pkg-audio, etc.)
-        - Deploy to Pi: mcp__just-deploy__just_run (deploy-library, deploy-gateway, etc.)
+        - Deploy to Pi: mcp__just-deploy__just_run (deploy-library, deploy-gateway, deploy-admin, deploy-usb, etc.)
         - SSH to Pi: mcp__ssh__ssh_run (service status, logs, debugging)
         - SCP files: mcp__ssh__scp_transfer
         - Workspace info: mcp__cargo-polylith__polylith_info / polylith_check

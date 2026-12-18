@@ -168,6 +168,22 @@ Deno.test("loader: a stale answer is dropped", async () => {
   same(l.state().busy, false);
 });
 
+Deno.test("loader: an older reply that lands last is never drawn, and a reload resolves only after its draw", async () => {
+  const p = pending();
+  const drawn = [];
+  const l = loader(p.get, () => {
+    if (!l.state().busy) drawn.push(l.state().value);
+  });
+  const older = l.reload();
+  const newer = l.reload();
+  p.calls[1].resolve("new");
+  await newer;
+  same(drawn, ["new"]); // drawn by the time the reload resolved
+  p.calls[0].resolve("old");
+  await older;
+  same(drawn, ["new"]); // the overtaken answer drew nothing
+});
+
 Deno.test("loader: a failure keeps the last value and says why; retry loads again", async () => {
   const p = pending();
   const l = loader(p.get);

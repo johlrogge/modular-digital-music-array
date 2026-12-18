@@ -110,6 +110,7 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 /* ================= SECTIONS / CARDS ================= */
 .section{margin-top:var(--s-6)}
 .section-head{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:var(--s-3)}
+.section-head.spaced{margin-top:var(--s-3)}
 .section-head h2{font-size:var(--fs-xl);line-height:1.3;margin:0;font-weight:800;letter-spacing:-.02em;display:flex;align-items:baseline;gap:var(--s-3)}
 .section-head h2 .kicker{font-weight:500;letter-spacing:.06em}
 .link{font-family:var(--font-mono);color:var(--text-2);font-size:var(--fs-xs);font-weight:500;letter-spacing:.08em;text-transform:uppercase;text-decoration:none;padding:12px 0}

@@ -40,12 +40,13 @@ fn note_to_print(target: &Target, notes: Notes) -> Option<String> {
 }
 
 /// True when the CLI should talk to the local services over IPC instead of a
-/// gateway: sockets were given explicitly, or the library socket exists here.
+/// gateway: sockets were given explicitly, or the library socket exists here and
+/// this user may connect to it.
 pub(super) fn local_ipc_wanted(
     sockets_given_explicitly: bool,
-    library_socket_exists: bool,
+    library_socket_usable: bool,
 ) -> bool {
-    sockets_given_explicitly || library_socket_exists
+    sockets_given_explicitly || library_socket_usable
 }
 
 /// Gateway client settings for a resolved target. Prefers the IP so NNG
