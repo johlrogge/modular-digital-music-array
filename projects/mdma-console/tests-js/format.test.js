@@ -1,5 +1,5 @@
 // Text formatting shown across the console: durations, counts, times, BPM, sync progress.
-import { formatBytes, formatDuration, plural, fmt,fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
+import { formatBytes, formatDuration, plural, fmt, clockText, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
@@ -16,6 +16,12 @@ Deno.test("fmt: minutes and zero-padded seconds, rounded to the second", () => {
   eq(fmt(65), "1:05");
   eq(fmt(59.6), "1:00");
   eq(fmt(3600), "60:00");
+});
+
+Deno.test("clockText: the position floors to the second, the length rounds, and an unknown length is left out", () => {
+  eq(clockText(5000, 0), "0:05");
+  eq(clockText(59900, 61500), "0:59 / 1:02"); // 59.9 s is still 0:59; 61.5 s is 1:02
+  eq(clockText(0, 61500), "0:00 / 1:02");
 });
 
 Deno.test("fmt: a negative time is zero", () => {
