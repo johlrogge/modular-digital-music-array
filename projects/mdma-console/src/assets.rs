@@ -67,6 +67,31 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/poll.js"),
     },
     Asset {
+        path: "js/flow.js",
+        content_type: JS,
+        body: include_str!("../static/js/flow.js"),
+    },
+    Asset {
+        path: "js/calls.js",
+        content_type: JS,
+        body: include_str!("../static/js/calls.js"),
+    },
+    Asset {
+        path: "js/keys.js",
+        content_type: JS,
+        body: include_str!("../static/js/keys.js"),
+    },
+    Asset {
+        path: "js/storage.js",
+        content_type: JS,
+        body: include_str!("../static/js/storage.js"),
+    },
+    Asset {
+        path: "js/pointer.js",
+        content_type: JS,
+        body: include_str!("../static/js/pointer.js"),
+    },
+    Asset {
         path: "js/destructive.js",
         content_type: JS,
         body: include_str!("../static/js/destructive.js"),
@@ -440,7 +465,8 @@ mod tests {
     // Raised 207 to 208 KiB for Preview in every track menu (ADR-031 A6) and the queue settle guard; measured 212164 B
     // Raised 208 to 210 KiB for Recently played in the queue view (ADR-017 §2.10); measured 214945 B
     // Raised 210 to 211 KiB with the listen-along estimator (#233) merged in; measured 215693 B
-    const JS_BUDGET_GZ: usize = 211 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 211 to 216 KiB with the shared console helpers; measured 220828 B
+    const JS_BUDGET_GZ: usize = 216 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

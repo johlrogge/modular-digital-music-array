@@ -5,7 +5,7 @@
 /** @typedef {{ setTimer: (fn: () => void, ms: number) => unknown, clearTimer: (t: unknown) => void, hidden: () => boolean, onVisibility: (fn: () => void) => () => void }} Env */
 
 /** @returns {Env} */
-const browserEnv = () => ({
+export const browserEnv = () => ({
   setTimer: (fn, ms) => setTimeout(fn, ms),
   clearTimer: (t) => clearTimeout(/** @type {number} */ (t)),
   hidden: () => document.hidden,

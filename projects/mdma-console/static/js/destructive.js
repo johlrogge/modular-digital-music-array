@@ -5,6 +5,7 @@
 // `reasons(e)` returns the text for a failure it knows (see `refusalsFrom`) or null, so playlists
 // and recordings each bring their own words.
 import { failure, isConflict } from "./errors.js";
+import { callOr } from "./calls.js";
 
 /**
  * @typedef {(msg: string, act?: (() => unknown) | null, label?: string) => unknown} Toast core.js toast
@@ -63,14 +64,9 @@ export async function runRestore(restore, { reasons = () => null, own = {} } = {
  * @returns {Promise<boolean>}
  */
 export async function binWithUndo({ toast, bin, restore, failWhat, binnedText, restoredText, takenText, takenLabel, onTaken, onBinned, onRestored, reasons = () => null, own = {}, restoreOwn = {} }) {
-  let binned;
-  try {
-    binned = await bin();
-  } catch (caught) {
-    const e = /** @type {Failure} */ (caught);
-    toast(reasons(e) || failure(failWhat, e, own));
-    return false;
-  }
+  const out = await callOr(toast, failWhat, bin, { reasons, own });
+  if (!out.ok) return false;
+  const binned = out.value;
   if (onBinned) await onBinned(binned);
   toast(binnedText, async () => {
     const out = await runRestore(() => restore(binned), { reasons, own: restoreOwn });
@@ -91,13 +87,7 @@ export async function binWithUndo({ toast, bin, restore, failWhat, binnedText, r
  */
 export async function attempt({ toast, perform, failWhat, done, reasons = () => null, own = {}, ignore = () => false, before, after }) {
   if (before) before();
-  try {
-    const result = await perform();
-    if (done) toast(done(result));
-  } catch (caught) {
-    const e = /** @type {Failure} */ (caught);
-    if (!ignore(e)) toast(reasons(e) || failure(failWhat, e, own));
-  }
+  await callOr(toast, failWhat, perform, { done, reasons, own, ignore });
   if (after) await after();
 }
 

@@ -1,6 +1,7 @@
 // Recently played (ADR-017 §2.10): the pages of GET /api/history, the cursor "More" sends, the rows
 // drawn from them, and when a start of play reloads them. The loader takes the fetch as a parameter;
 // nothing here needs a DOM.
+import { reason } from "../static/js/errors.js";
 import { HISTORY_PAGE, historyUrl, historyLoader, historyRows, playedText, startedAPlay } from "../static/js/historyLogic.js";
 
 function same(actual, expected) {
@@ -76,7 +77,7 @@ Deno.test("a failed first load shows no rows, says why, and Retry loads the firs
   const n = node([failure(502), { plays: [play("a", 300)], next: null }]);
   const h = historyLoader(n.get);
   await h.reload();
-  same([h.state().rows, h.state().error, h.state().failed, h.state().loaded], [[], "HTTP 502", "reload", false]);
+  same([h.state().rows, h.state().error.message, h.state().failed, h.state().loaded], [[], "HTTP 502", "reload", false]);
   await h.retry();
   same(n.paths, ["/api/history?limit=50", "/api/history?limit=50"]);
   same([h.state().rows.map((r) => r.hash), h.state().error, h.state().failed], [["a"], null, null]);
@@ -106,10 +107,16 @@ Deno.test("a failed More keeps the rows, and Retry asks for the same page again"
   const h = historyLoader(n.get);
   await h.reload();
   await h.more();
-  same([h.state().rows.map((r) => r.hash), h.state().error, h.state().failed, h.state().more], [["a"], "HTTP 502", "more", true]);
+  same([h.state().rows.map((r) => r.hash), h.state().error.message, h.state().failed, h.state().more], [["a"], "HTTP 502", "more", true]);
   await h.retry();
   same(n.paths[1], n.paths[2]);
   same([h.state().rows.map((r) => r.hash), h.state().error, h.state().failed], [["a", "b"], null, null]);
+});
+
+Deno.test("a failure keeps the error itself: a 500 is told in errors.js's wording", async () => {
+  const h = historyLoader(node([failure(500)]).get);
+  await h.reload();
+  same(reason(h.state().error), "The node hit a problem. Try again in a moment.");
 });
 
 Deno.test("Retry with nothing failed asks for nothing", async () => {
