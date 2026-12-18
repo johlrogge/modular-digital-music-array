@@ -4,19 +4,35 @@
 // device" toggles (player bar and full player), the local volume, and remembers on/off per device
 // (localStorage). It never sends a playback command.
 //
+// One follower per browser, one switch shown the same in every tab: the tabs tell each other over a
+// BroadcastChannel. A press claims the stream (the other tabs show "Playing in another tab"); a press
+// that turns it off, in any tab, turns every tab off. The tab that sounds says left on pagehide (the
+// others wait, "Tap to start"), and a tab that loads asks who sounds. A page that loads with a saved
+// "on" never plays by itself: it waits for a press. The transitions and their table are pure, in
+// listenLogic.js; enter() here only applies their side effects.
+//
 // A recording played locally (recordings.js) pauses listening along: one sound on this device at a
 // time (localSound.js). When the recording stops, listening along carries on.
 //
 // Importing it does nothing; init() wires the page.
 import { $$, on, store } from "./core.js";
 import { claimLocal, releaseLocal, onLocalFree } from "./localSound.js";
-import { reconcile, started, blocked, unblocked, refuse, restart, initial, view, failure, formatOf, MEDIA_ERR_NETWORK } from "./listenLogic.js";
+import { browserStorage, pref } from "./storage.js";
+import {
+  watch, decide, started, blocked, refuse, initial, view, failure, formatOf, sounds,
+  onPress, onHear, onLeave, onRestore, onHold, onFree, MEDIA_ERR_NETWORK,
+} from "./listenLogic.js";
 
-const MODE_KEY = "mdma.listen"; // "on" | "off"
+const MODE_KEY = "mdma.listen"; // "on" | "off": what the next page load restores
+const CHANNEL = "mdma.listen"; // the tabs of this browser tell each other who sounds
+/** A browser without BroadcastChannel has one tab's worth of listening: nobody to tell, nobody to hear. */
+const alone = { postMessage() {}, addEventListener() {} };
+let channel = alone;
+const TAB = Math.random().toString(36).slice(2); // this page's id (no crypto.randomUUID on plain http)
 const VOLUME_KEY = "mdma.listen.volume"; // 0..1, the element's volume (never the node's)
 const HAVE_FUTURE_DATA = 3; // HTMLMediaElement.readyState: enough data to play on
 
-/** @type {"off" | "on" | "held"} */
+/** @type {import("./listenLogic.js").Mode} */
 let mode = "off";
 let follower = initial();
 /** @type {HTMLAudioElement | null} */
@@ -26,21 +42,8 @@ let pendingMs = null; // where to start once the item's metadata is in
 
 const now = () => performance.now();
 
-function read(key) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function write(key, value) {
-  try {
-    localStorage.setItem(key, value);
-  } catch {
-    // a private window: the choice lasts this page
-  }
-}
+/** On or off, kept for the next page load (and read by every tab); a private window keeps it for this page only. */
+const savedMode = pref(browserStorage, MODE_KEY, ["on", "off"], "off");
 
 /* ------------------------------------------------------------ following */
 
@@ -53,12 +56,21 @@ const observe = () => ({
   waiting: !audio.paused && audio.readyState < HAVE_FUTURE_DATA,
 });
 
-/** One reconcile step; `tick` when a position update came. */
+/**
+ * One step per event; `tick` when a position update came. Every tab watches the node (its clock stays
+ * true, so a press can start at the right place inside the gesture); only the tab that listens decides
+ * what the element does. The node is observed once: watch, then decide on its result.
+ */
 function step(tick = false) {
-  if (mode === "on" && audio) {
-    const r = reconcile(follower, { player: store.player, now: now(), element: observe(), tick });
-    follower = r.follower;
-    apply(r.action);
+  if (audio) {
+    const t = now();
+    const watched = watch(follower, { player: store.player, now: t, tick });
+    follower = watched.follower;
+    if (mode === "on") {
+      const r = decide(watched, observe(), store.player, t);
+      follower = r.follower;
+      apply(r.action);
+    }
   }
   draw();
 }
@@ -140,40 +152,36 @@ async function failed() {
 
 /* ------------------------------------------------------------ on, off, held */
 
-/** A recording took the device: stop sounding, wait for it to be free. */
-const hold = () => {
-  if (mode !== "on") return;
-  mode = "held";
-  drop();
-  follower = restart(follower);
-  draw();
-};
+/** A recording took the device: stop sounding, wait for it to be free (onLocalFree below). */
+const hold = () => enter(onHold(mode, follower));
 
-function start() {
-  mode = "on";
-  write(MODE_KEY, "on");
-  follower = restart(follower);
-  claimLocal(hold); // a recording playing here stops
-  step(); // inside the press: the browser lets it play
-}
+/** This page's id and the time, for the messages (listenLogic orders them by both). */
+const env = () => ({ tab: TAB, at: Date.now() });
 
-function stop() {
-  mode = "off";
-  write(MODE_KEY, "off");
-  drop();
-  follower = restart(follower);
-  releaseLocal(hold);
-  draw();
+/** Tell the other tabs of this browser (one sounds at a time). */
+const tell = (message) => channel.postMessage(message);
+
+/**
+ * Take a transition of listenLogic: the side effects are all that is decided here. A tab that stops
+ * playing lets go of the file; one that stops listening lets go of the device; one that starts playing
+ * claims the device (a recording playing here stops). The words go out before the step, which draws,
+ * and, inside a press, lets the browser play.
+ * @param {import("./listenLogic.js").Next} next
+ */
+function enter(next) {
+  if (mode === "on" && next.mode !== "on") drop();
+  if (sounds(mode) && !sounds(next.mode)) releaseLocal(hold);
+  if (mode !== "on" && next.mode === "on") claimLocal(hold);
+  mode = next.mode;
+  follower = next.follower;
+  next.say.forEach(tell);
+  step();
 }
 
 function toggle() {
-  if (mode === "on" && follower.blocked) {
-    // The press is the gesture the browser waited for: play from where the node is.
-    follower = unblocked(follower);
-    return step();
-  }
-  if (mode === "off") start();
-  else stop(); // on, or held by a recording: off
+  const next = onPress(mode, follower, env());
+  savedMode.write(next.mode === "on" ? "on" : "off");
+  enter(next);
 }
 
 /* ------------------------------------------------------------ drawing */
@@ -191,7 +199,7 @@ function draw() {
     n.hidden = !v.note;
   });
   $$("[data-listen-vol]").forEach((r) => {
-    r.hidden = mode === "off" || !volumeWorks;
+    r.hidden = !sounds(mode) || !volumeWorks;
   });
 }
 
@@ -214,7 +222,7 @@ export function init() {
   audio = new Audio();
   audio.preload = "auto";
   volumeWorks = probeVolume();
-  const saved = read(VOLUME_KEY);
+  const saved = browserStorage.get(VOLUME_KEY);
   const vol = Number(saved);
   if (volumeWorks && saved !== null && vol >= 0 && vol <= 1) audio.volume = vol;
 
@@ -244,23 +252,24 @@ export function init() {
     r.addEventListener("input", () => {
       audio.volume = Number(r.value) / 100;
       r.style.setProperty("--p", r.value + "%");
-      write(VOLUME_KEY, String(audio.volume));
+      browserStorage.set(VOLUME_KEY, String(audio.volume));
     });
   });
 
   on("position", () => step(true));
   on("player", () => step()); // a resume rebases the follower's node clock here (clockSync)
   on("queue", () => step());
-  onLocalFree(() => {
-    if (mode !== "held") return;
-    mode = "on";
-    claimLocal(hold);
-    step();
+  onLocalFree(() => enter(onFree(mode, follower)));
+
+  channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(CHANNEL) : alone;
+  channel.addEventListener("message", (e) => enter(onHear(mode, follower, e.data, env())));
+  // Leaving (it may be kept and shown again): the tab goes where a reload would put it, and tells the others.
+  addEventListener("pagehide", () => enter(onLeave(mode, follower, env())));
+  addEventListener("pageshow", (e) => {
+    if (e.persisted) enter(onRestore(savedMode.read(), follower, env()));
   });
 
-  if (read(MODE_KEY) === "on") {
-    mode = "on";
-    claimLocal(hold);
-  }
-  step();
+  // A saved "on" comes back waiting for a press: no sound on load, and nothing claimed from a tab that sounds.
+  // It asks who sounds: a tab that does answers with a claim, and this one shows "Playing in another tab".
+  enter(onRestore(savedMode.read(), follower, env()));
 }
