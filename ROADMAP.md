@@ -155,7 +155,7 @@ This should happen before inviting other users onto the system.
 **M2 — Musical time (ADR-059):**
 - BPM as a fixed-point integer with 6 decimals (micro-BPM); no floating point in the model or on the wire; existing hundredths facts read unchanged
 - Cue positions anchored to beats (beat index plus offset, ms derived from the grid); a grid change moves the cues; tracks without a grid keep ms
-- Imports convert ms to beats through the incoming grid; exports convert back and round at their format's limit (PQTZ hundredths, ms cues); the MDMA-stick roundtrip still writes 0 facts
+- The view resolves cue positions; imports do not convert them (ADR-059). Exports resolve through the shown grid and round at their format's limit (PQTZ hundredths, ms cues); the MDMA-stick roundtrip still writes 0 facts
 - Lands before editing and analysis write grids or cues
 
 **M3 — Edit metadata in MDMA (ADR-058):**
