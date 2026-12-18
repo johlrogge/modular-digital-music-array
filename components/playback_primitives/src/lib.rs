@@ -1,3 +1,7 @@
+mod click;
+
+pub use click::{Click, ClickError};
+
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
@@ -91,7 +95,7 @@ impl Display for SessionId {
 }
 
 // Full and short forms of a content hash live in music_primitives.
-pub use music_primitives::{CanonicalHash, ContentHash, NotCanonical};
+pub use music_primitives::{BeatGrid, CanonicalHash, ContentHash, NotCanonical};
 
 #[derive(Debug, Error)]
 pub enum PlaybackError {

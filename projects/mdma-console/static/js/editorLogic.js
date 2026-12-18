@@ -6,6 +6,7 @@
 //
 // The cursor stays in the middle: the window is `zoom` seconds wide with the cursor at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
+import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
 
 /**
@@ -50,6 +51,23 @@ export function afterStart({ mine, ok, previewing }) {
   const ours = mine && ok !== false && previewing;
   return { mine: ours, confirmed: ours };
 }
+
+/**
+ * What `c` does: flip the metronome, and restart the preview when one plays (`mine` or `previewing`, as for Space)
+ * so it is heard with or without the click from the cursor on. With none playing only the setting changes: the click
+ * is in the next preview Space starts. The click is never sent to anything but a preview. Turning it on for a
+ * track with no beat grid (`hasGrid` false) is refused up front: nothing changes, so no setting is left that would
+ * make every Space fail. Turning it off is always allowed.
+ * @param {{ click: boolean, mine: boolean, previewing: boolean, hasGrid: boolean }} state
+ * @returns {{ click: boolean, restart: boolean, refused: boolean }}
+ */
+export function toggleClick({ click, mine, previewing, hasGrid }) {
+  if (!click && !hasGrid) return { click: false, restart: false, refused: true };
+  return { click: !click, restart: mine || previewing, refused: false };
+}
+
+/** What the editor says when `c` is pressed on a track with no beat grid. */
+export const NO_GRID_FOR_CLICK = "No beat grid to click along with";
 
 /** The zoom steps: seconds visible, tightest first. */
 export const ZOOMS = [4, 8, 16, 32, 64];
@@ -207,15 +225,67 @@ export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
   return lines.sort((a, b) => a.ms - b.ms);
 }
 
+/** @param {number | null | undefined} ms @param {Window} win @param {number} widthPx The x of a time that is in the window, else null (also for no time). */
+const placed = (ms, win, widthPx) => (typeof ms === "number" && ms >= win.fromMs && ms <= win.toMs ? { x: Math.round(xOf(ms, win, widthPx)) } : null);
+
+/**
+ * Where the cursor is in the grid, as "bar.beat" (bar 1 beat 1 is the grid's beat 1): the beat it is in, counted
+ * from the node's own lines (`beats_ms`; `first_beat_number` is the musical number of the first of them counted
+ * from beat 1, whatever the anchor), wrapping every `beats_per_bar`. No beat arithmetic here: the node says where
+ * every beat is. Before beat 1 the beats count back: the beat before 1.1 is 0.4 (in 4/4), and bars before that are
+ * negative. Null when the node gave no lines.
+ * @param {number} cursorMs
+ * @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms" | "first_beat_number" | "beats_per_bar">} grid
+ * @returns {string | null}
+ */
+export function barBeat(cursorMs, { beats_ms: beats, first_beat_number: first, beats_per_bar: perBar }) {
+  if (first === null || !beats.length) return null;
+  const beat = beats.filter((ms) => ms <= cursorMs).length - 1 + first;
+  return Math.floor(beat / perBar) + 1 + "." + ((((beat % perBar) + perBar) % perBar) + 1);
+}
+
+/** What the grid's `source` says in the readout. @type {Record<import("../../types/api.d.ts").ApiGridSource, string>} */
+const SOURCE_TEXT = { rekordbox_stick: "rekordbox stick", rekordbox_xml: "rekordbox xml", unknown: "imported" };
+
+/** What the readout says of where a grid came from: the user's own edit, else the import's source. @param {import("../../types/api.d.ts").ApiGrid} grid */
+const originText = (grid) => (grid.by === "user" ? "edited in MDMA" : SOURCE_TEXT[grid.source]);
+
+/**
+ * The status line of the grid inspector: "17.1 · 128.00 BPM · rekordbox stick" at the cursor (no bar.beat when the
+ * node gave none), or why there is no grid. @param {{ grid: import("../../types/api.d.ts").ApiGrid | null }} data @param {number} cursorMs
+ */
+export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, grid), bpmText(grid, " BPM", 2), originText(grid)].filter(Boolean).join(" · ") : NO_GRID);
+
+/**
+ * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n }` or
+ * `{ grid: "revert" }`): the op, in ms for a nudge, and `expect`, the lattice of the grid on screen (the node
+ * refuses with 409 when that is no longer the grid shown). Null when the effect is no grid edit.
+ * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid
+ */
+export function gridEdit(effect, grid) {
+  const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, beats_per_bar: grid.beats_per_bar };
+  if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n, expect };
+  if (effect?.grid === "revert") return { op: "revert", expect };
+  return null;
+}
+
+/** What a refused grid edit says, by the node's reason; null for a failure the generic toast words. @param {{ body?: { reason?: string } } | null} e */
+export function gridRefusal(e) {
+  const say = { grid_changed: "The grid changed elsewhere; shown now", no_grid: "No beat grid to shift", nothing_beneath: "Nothing to revert to: this is the only grid" };
+  return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
+}
+
 /**
  * Everything the scrolling view draws for a window, as plain placements: the pages (to fetch and blit), the lines
  * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
- * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window.
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines, cues: Cue[], playheadMs?: number | null }} view
+ * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window;
+ * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one).
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null }} view
  */
 export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null }) {
   return {
-    head: head !== null && head >= win.fromMs && head <= win.toMs ? { x: Math.round(xOf(head, win, widthPx)) } : null,
+    head: placed(head, win, widthPx),
+    beatOne: placed(grid.beat_one_ms, win, widthPx),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: Math.round(xOf(l.ms, win, widthPx)), kind: l.kind })),
     cues: cues

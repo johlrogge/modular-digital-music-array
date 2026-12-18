@@ -1044,9 +1044,9 @@ export const actions = {
   mute: (muted) => playerAction("/api/mute", { muted }, muted ? "mute" : "unmute", { when: "control" }),
   /** Resume what is paused (the preview, while one runs). */
   resume: () => playerAction("/api/resume", {}, "resume", { when: "control" }),
-  /** Play the track `hash` (named `subject`) at once (from `fromMs` into it when given; a seek before any audio, not a play then seek) over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */
-  preview: (hash, subject, fromMs) =>
-    playerAction("/api/preview", fromMs == null ? { hash } : { hash, from_ms: Math.round(fromMs) }, "preview", {
+  /** Play the track `hash` (named `subject`) at once (from `fromMs` into it when given; a seek before any audio, not a play then seek) over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. With `click` it ticks along the track's beat grid (the node reads the grid; a track without one is refused). Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */
+  preview: (hash, subject, fromMs, click = false) =>
+    playerAction("/api/preview", { hash, ...(fromMs == null ? {} : { from_ms: Math.round(fromMs) }), ...(click ? { click: true } : {}) }, "preview", {
       when: "control",
       done: () => toast("Previewing “" + subject + "”", actions.back, "Back"),
     }),

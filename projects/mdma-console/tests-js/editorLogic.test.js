@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { afterStart, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridEdit, gridReadout, gridRefusal, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -321,6 +321,100 @@ Deno.test("scene: the preview playhead is placed like a line when it is in the w
   eq(view(null), null);
 });
 
+/** A grid as the node sends it: beat n at first + round(n * period) (whole ms), the beats from 0 ms on, `before` of them before beat 1. */
+function nodeGrid({ first, bpm, perBar = 4, before = 3, count = 40, source = "rekordbox_stick" }) {
+  const period = 60000 / bpm;
+  const beats_ms = Array.from({ length: before + count }, (_, i) => first + Math.round((i - before) * period));
+  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths: Math.round(bpm * 100), beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
+}
+
+Deno.test("barBeat: beat 1 is 1.1, beats wrap every beats_per_bar, a beat before 1.1 is 0.4, earlier bars go negative", () => {
+  const grid = nodeGrid({ first: 4000, bpm: 120, before: 8, count: 80 }); // a beat every 500 ms, 8 beats before beat 1
+  const at = (ms) => barBeat(ms, grid);
+  eq(at(4000), "1.1");
+  eq(at(4500), "1.2");
+  eq(at(5500), "1.4");
+  eq(at(6000), "2.1"); // wraps
+  eq(at(4250), "1.1"); // between beats: the beat it is in
+  eq(at(3500), "0.4");
+  eq(at(2000), "0.1");
+  eq(at(1500), "-1.4"); // bars before 1.1 count down through 0 into the negatives
+  eq(at(4000 + 4 * 500 * 16), "17.1");
+  const triple = nodeGrid({ first: 4000, bpm: 120, perBar: 3, before: 8, count: 20 });
+  eq([4000, 5500, 7000].map((ms) => barBeat(ms, triple)), ["1.1", "2.1", "3.1"]);
+});
+
+Deno.test("barBeat: before the first listed beat is the beat before it", () => {
+  const grid = nodeGrid({ first: 1700, bpm: 128, before: 3, count: 4 }); // first listed beat at 294 ms
+  eq(barBeat(grid.beats_ms[0], grid), "0.2"); // 3 beats before 1.1
+  eq(barBeat(0, grid), "0.1"); // before the first listed beat: one more back
+});
+
+Deno.test("barBeat: the readout steps exactly at each drawn beat line of a whole-ms grid", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0, count: 64 }); // 468.75 ms a beat: lines at 156, 625 (624.75 rounded), 1094 ...
+  grid.beats_ms.forEach((line, i) => {
+    const want = Math.floor(i / 4) + 1 + "." + ((i % 4) + 1);
+    eq([i, barBeat(line, grid)], [i, want]); // on the line
+    if (i) eq([i, barBeat(line - 1, grid)], [i, Math.floor((i - 1) / 4) + 1 + "." + (((i - 1) % 4) + 1)]); // a ms before: the previous beat
+  });
+});
+
+Deno.test("barBeat: none when the node gave no lines", () => {
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), first_beat_number: null }), null);
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beats_ms: [], first_beat_number: null }), null);
+});
+
+Deno.test("barBeat: a grid anchored before the track counts from the node's first_beat_number", () => {
+  // A 0 ms grid nudged 5 ms earlier: beat 1 at -5 is outside the track; the first line (495) is one beat after it, so 1.2.
+  const nudged = { bpm: 120, beats_per_bar: 4, beats_ms: [495, 995, 1495, 1995, 2495], first_beat_number: 1 };
+  eq(barBeat(495, nudged), "1.2");
+  eq(barBeat(1995, nudged), "2.1");
+  eq(barBeat(0, nudged), "1.1"); // before the first line: the beat it is in, one more back
+});
+
+Deno.test("gridReadout: position, bpm and source; without a grid why there is none", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0 });
+  eq(gridReadout({ grid }, 156), "1.1 · 128.00 BPM · rekordbox stick");
+  eq(gridReadout({ grid: { ...grid, source: "rekordbox_xml" } }, 156), "1.1 · 128.00 BPM · rekordbox xml");
+  eq(gridReadout({ grid: { ...grid, source: "unknown" } }, 156), "1.1 · 128.00 BPM · imported");
+  eq(gridReadout({ grid: { ...grid, first_beat_number: null } }, 156), "128.00 BPM · rekordbox stick"); // no position to give
+  eq(gridReadout({ grid: null }, 156), NO_GRID);
+});
+
+Deno.test("gridReadout: the user's own grid says it was edited in MDMA, whatever its source", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0 });
+  eq(gridReadout({ grid: { ...grid, by: "user" } }, 156), "1.1 · 128.00 BPM · edited in MDMA");
+  eq(gridReadout({ grid: { ...grid, by: "user", source: "unknown" } }, 156), "1.1 · 128.00 BPM · edited in MDMA");
+  eq(gridReadout({ grid: { ...grid, by: null } }, 156), "1.1 · 128.00 BPM · rekordbox stick");
+});
+
+Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none; both carry the grid on screen as expect", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4 };
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 1 }, grid), { op: "nudge", ms: -1, expect });
+  eq(gridEdit({ grid: "nudge", dir: 1, n: 10 }, grid), { op: "nudge", ms: 10, expect });
+  eq(gridEdit({ grid: "revert" }, grid), { op: "revert", expect });
+  eq(gridEdit({ grid: "revert" }, null), { op: "revert", expect: null });
+  eq(gridEdit({ move: "beat", dir: 1, n: 1 }, grid), null);
+  eq(gridEdit("click", grid), null);
+});
+
+Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
+  eq(gridRefusal({ body: { reason: "grid_changed" } }), "The grid changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }), "No beat grid to shift");
+  eq(gridRefusal({ body: { reason: "nothing_beneath" } }), "Nothing to revert to: this is the only grid");
+  eq(gridRefusal({ body: { error: "boom" } }), null);
+  eq(gridRefusal(null), null);
+});
+
+Deno.test("scene: beat 1 is placed when it is in the window, else not at all", () => {
+  const at = (beat_one_ms) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: { ...NO_LINES, beat_one_ms }, cues: [] }).beatOne;
+  eq(at(1600), { x: 1250 });
+  eq(at(30000), null); // out of the window
+  eq(at(null), null); // no grid
+  eq(at(undefined), null);
+});
+
 Deno.test("preview intent: Space starts when nothing is the editor's, stops when it sent a start or the node says it previews", () => {
   const d = (mine, previewing, event) => previewDecision({ mine, previewing }, event);
   eq([d(false, false, "toggle"), d(true, false, "toggle"), d(false, true, "toggle"), d(true, true, "toggle")], ["start", "stop", "stop", "stop"]);
@@ -340,6 +434,26 @@ Deno.test("preview intent: after the start's answer the editor owns the preview 
   eq(a(true, false, false), { mine: false, confirmed: false }); // refused
   eq(a(false, true, true), { mine: false, confirmed: false }); // stopped before the answer: unchanged
   eq(a(false, true, false), { mine: false, confirmed: false });
+});
+
+Deno.test("click: c flips the metronome, and restarts the preview only when one plays (the editor's or the node's)", () => {
+  const c = (click, mine, previewing) => toggleClick({ click, mine, previewing, hasGrid: true });
+  eq(c(false, false, false), { click: true, restart: false, refused: false }); // nothing plays: only the setting changes
+  eq(c(true, false, false), { click: false, restart: false, refused: false });
+  eq(c(false, true, false), { click: true, restart: true, refused: false }); // started, the node has not answered yet
+  eq(c(false, false, true), { click: true, restart: true, refused: false });
+  eq(c(true, true, true), { click: false, restart: true, refused: false }); // off again: restarts without the click
+});
+
+Deno.test("click: toggling twice is the setting it was", () => {
+  const once = toggleClick({ click: false, mine: false, previewing: false, hasGrid: true });
+  eq(toggleClick({ ...once, mine: false, previewing: false, hasGrid: true }).click, false);
+});
+
+Deno.test("click: on a track with no grid c is refused and changes nothing, even with a preview playing; off is always allowed", () => {
+  eq(toggleClick({ click: false, mine: true, previewing: true, hasGrid: false }), { click: false, restart: false, refused: true });
+  eq(toggleClick({ click: true, mine: true, previewing: true, hasGrid: false }), { click: false, restart: true, refused: false });
+  eq(NO_GRID_FOR_CLICK, "No beat grid to click along with");
 });
 
 Deno.test("playhead: the preview's position while this track is the one previewing, else none", () => {

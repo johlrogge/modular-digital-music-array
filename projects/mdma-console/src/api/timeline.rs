@@ -9,7 +9,9 @@ use axum::{
     extract::{Path, State},
     response::{IntoResponse, Json, Response},
 };
-use library_ipc_client::{BarsPerPhrase, ContentHash, CueInfo, CueKind, GridBy, TrackInfo};
+use library_ipc_client::{
+    BarsPerPhrase, ContentHash, CueInfo, CueKind, GridBy, GridMethod, TrackInfo,
+};
 use serde::Serialize;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -48,6 +50,25 @@ impl From<&CueInfo> for ApiCue {
     }
 }
 
+/// Where a beat grid came from, as the library's `GridMethod` says; a grid without a method is an older import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiGridSource {
+    RekordboxStick,
+    RekordboxXml,
+    Unknown,
+}
+
+impl From<Option<GridMethod>> for ApiGridSource {
+    fn from(method: Option<GridMethod>) -> Self {
+        match method {
+            Some(GridMethod::RekordboxStick) => Self::RekordboxStick,
+            Some(GridMethod::RekordboxXml) => Self::RekordboxXml,
+            None => Self::Unknown,
+        }
+    }
+}
+
 /// The beat grid with its lines worked out: `beats_ms` (every beat, for the editor's zoomed view),
 /// `bars_ms` (every downbeat within the track, for the keyboard's bar jumps) and `phrases_ms` (every
 /// default-sized phrase start, what the overview draws and the phrase jumps use). The overview
@@ -61,8 +82,20 @@ pub struct ApiGrid {
     /// in the model, ADR-059 §2); `bpm` is for display.
     pub bpm_hundredths: u32,
     pub beats_per_bar: u8,
+    /// The grid's anchor, as stored (beat 0; signed, may lie before the track). It is what an edit's
+    /// `expect` sends back.
     pub first_beat_ms: i32,
+    /// Where beat 1 (the downbeat bar 1 starts on) is: today the anchor, `first_beat_ms`. May be
+    /// negative; the editor's beat-1 marker only shows it inside the track.
+    pub beat_one_ms: i32,
+    /// The musical beat number of `beats_ms[0]` counted from beat 1: 0 when it is beat 1, negative
+    /// when beats precede it, positive when beat 1 lies before the track. Null only when there are
+    /// no lines. The browser counts bar.beat from it, so it works for any anchor.
+    pub first_beat_number: Option<i64>,
+    /// Who the grid is by.
     pub by: Option<GridBy>,
+    /// How the grid was obtained.
+    pub source: ApiGridSource,
     pub beats_ms: Vec<u64>,
     pub bars_ms: Vec<u64>,
     pub phrases_ms: Vec<u64>,
@@ -82,15 +115,21 @@ impl ApiGrid {
         duration_ms: Option<u64>,
     ) -> Option<Self> {
         let grid = info.grid()?;
+        let beats_ms: Vec<u64> = duration_ms
+            .map(|d| grid.lines(d, NonZeroU32::MIN))
+            .unwrap_or_default();
+        // Beat 1 is the anchor (beat 0) until the grid has a `beat_one` (ADR-059 V3).
+        let first_beat_number = beats_ms.first().map(|&at| grid.nearest_beat_number(at));
         Some(Self {
             bpm: grid.bpm().as_f32(),
             bpm_hundredths: grid.bpm().as_hundredths(),
             beats_per_bar: grid.beats_per_bar().get(),
             first_beat_ms: grid.first_beat_ms(),
+            beat_one_ms: grid.first_beat_ms(),
+            first_beat_number,
             by,
-            beats_ms: duration_ms
-                .map(|d| grid.lines(d, NonZeroU32::MIN))
-                .unwrap_or_default(),
+            source: info.method.into(),
+            beats_ms,
             bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
             phrases_ms: duration_ms
                 .map(|d| grid.phrases(d, BarsPerPhrase::DEFAULT))
@@ -120,7 +159,7 @@ impl From<&TrackInfo> for ApiTimeline {
 }
 
 /// `GET /api/tracks/{hash}/timeline`: `{duration_ms, cues: [{at_ms, kind, label, index}], grid:
-/// null | {bpm, bpm_hundredths, beats_per_bar, first_beat_ms, by, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
+/// null | {bpm, bpm_hundredths, beats_per_bar, first_beat_ms, beat_one_ms, first_beat_number, by, source, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
 /// [`super::track_path_failed`] (a hash the library does not know is a 404).
 pub async fn timeline(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
     match lib(&state, move |backend| {
@@ -215,13 +254,67 @@ mod tests {
                     "bpm_hundredths": 12000,
                     "beats_per_bar": 4,
                     "first_beat_ms": 100,
+                    "beat_one_ms": 100,
+                    "first_beat_number": 0,
                     "by": "rekordbox",
+                    "source": "unknown",
                     "beats_ms": [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600],
                     "bars_ms": [100, 2100, 4100],
                     "phrases_ms": [100],
                 },
             })
         );
+    }
+
+    #[test]
+    fn the_grid_says_where_beat_one_is_and_where_it_came_from() {
+        let grid = ApiTimeline::from(&gridded()).grid.unwrap();
+        assert_eq!(grid.beat_one_ms, 100);
+        assert_eq!(grid.bpm, 120.0);
+        assert_eq!(grid.source, ApiGridSource::Unknown); // no method: an older import
+        for (method, source) in [
+            (GridMethod::RekordboxStick, "rekordbox_stick"),
+            (GridMethod::RekordboxXml, "rekordbox_xml"),
+        ] {
+            let mut t = gridded();
+            t.beat_grid.as_mut().unwrap().method = Some(method);
+            let body = serde_json::to_value(ApiTimeline::from(&t)).unwrap();
+            assert_eq!(body["grid"]["source"], source);
+        }
+    }
+
+    #[test]
+    fn the_first_line_is_numbered_from_beat_one() {
+        let number = |anchor: i32| {
+            let mut t = gridded();
+            t.beat_grid.as_mut().unwrap().first_beat_ms = anchor;
+            ApiTimeline::from(&t).grid.unwrap().first_beat_number
+        };
+        // Beats every 500 ms: anchored at the first line there is nothing before it.
+        assert_eq!(number(100), Some(0));
+        // Beat 1 at 1600 ms: lines at 100, 600, 1100 come three beats before it.
+        assert_eq!(number(1600), Some(-3));
+        // A negative anchor: beat 1 at -400 is outside, the first line (100) is one beat after it.
+        assert_eq!(number(-400), Some(1));
+        // Nudged 5 ms earlier: the first line (495) is one beat after the anchor.
+        assert_eq!(number(-5), Some(1));
+    }
+
+    #[test]
+    fn a_negative_anchor_is_carried_signed_and_the_lines_stay_inside_the_track() {
+        let mut t = gridded();
+        t.beat_grid.as_mut().unwrap().first_beat_ms = -5;
+        let grid = ApiTimeline::from(&t).grid.unwrap();
+        assert_eq!(grid.first_beat_ms, -5);
+        assert_eq!(grid.beat_one_ms, -5);
+        assert_eq!(grid.beats_ms[..3], [495, 995, 1495]);
+    }
+
+    #[test]
+    fn there_is_no_first_line_number_without_lines() {
+        let mut t = gridded();
+        t.duration = None;
+        assert_eq!(ApiTimeline::from(&t).grid.unwrap().first_beat_number, None);
     }
 
     #[tokio::test]

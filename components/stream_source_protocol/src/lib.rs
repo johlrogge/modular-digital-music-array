@@ -15,7 +15,7 @@
 //! currently audible). `ClearPreload` cancels a pending preload.
 
 use music_primitives::ContentHash;
-pub use playback_primitives::{AudioOutputConfig, AudioSinkInfo, OutputHealth, PositionMs};
+pub use playback_primitives::{AudioOutputConfig, AudioSinkInfo, Click, OutputHealth, PositionMs};
 
 /// Commands sent FROM the queue manager TO a stream source.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24,7 +24,15 @@ pub enum StreamCommand {
     /// Load content by content hash. Used by file-backed sources (mdma-audio).
     /// Streaming sources (bluetooth, radio) do not use Load — they play whatever
     /// their source currently has active.
-    Load { content_hash: ContentHash },
+    ///
+    /// `click` makes the source tick along a beat grid while this track plays (the
+    /// editor's metronome); absent, it does not, so a plain load always clears an
+    /// earlier click. An older source ignores it and plays without.
+    Load {
+        content_hash: ContentHash,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click: Option<Click>,
+    },
     /// Preload the track that follows the current one so the source can switch
     /// to it gaplessly. Replaces any existing preload. File playback sources only.
     Preload { content_hash: ContentHash },
@@ -250,6 +258,7 @@ mod tests {
     fn stream_command_load_serialize() {
         let cmd = StreamCommand::Load {
             content_hash: ContentHash::new("abc123"),
+            click: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(json, r#"{"cmd":"load","content_hash":"abc123"}"#);
@@ -260,9 +269,28 @@ mod tests {
         let parsed: StreamCommand =
             serde_json::from_str(r#"{"cmd":"load","content_hash":"abc123"}"#).unwrap();
         assert!(matches!(parsed, StreamCommand::Load { .. }));
-        if let StreamCommand::Load { content_hash } = parsed {
+        if let StreamCommand::Load {
+            content_hash,
+            click,
+        } = parsed
+        {
             assert_eq!(content_hash, ContentHash::new("abc123"));
+            assert_eq!(click, None, "an older playback sends no click");
         }
+    }
+
+    #[test]
+    fn stream_command_load_with_a_click_round_trips() {
+        let cmd = StreamCommand::Load {
+            content_hash: ContentHash::new("abc123"),
+            click: Some(Click::try_new(250, 12_800, 4).unwrap()),
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(
+            json,
+            r#"{"cmd":"load","content_hash":"abc123","click":{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":4}}"#
+        );
+        assert_eq!(serde_json::from_str::<StreamCommand>(&json).unwrap(), cmd);
     }
 
     #[test]

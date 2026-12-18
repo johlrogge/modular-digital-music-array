@@ -27,11 +27,23 @@ export const KEYMAP = [
   { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", effect: "mark" },
   { keys: ["''"], text: "Jump back to where the last jump left" },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", effect: "preview" },
+  { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
   { keys: ["-"], text: "Zoom out", effect: "zoom-out" },
   { keys: ["?"], text: "This help", effect: "help" },
-  { keys: ["Esc"], text: "Clear a count, close help, leave" },
+  { keys: ["T"], text: "Grid mode until Esc (status GRID)" },
+  { keys: ["t"], text: "Grid mode for one action" },
+  { keys: ["h", "l"], label: "h l (grid mode)", text: "Shift the grid 1 ms earlier or later (a count multiplies: 10l is 10 ms)" },
+  { keys: ["R"], label: "R (grid mode)", text: "Revert to the grid beneath, the imported one" },
+  { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave" },
 ];
+
+/** In grid mode h and l shift the grid and R reverts it; every other key is as outside it. */
+const GRID_EFFECTS = new Map([
+  ["h", { grid: "nudge", dir: -1 }],
+  ["l", { grid: "nudge", dir: 1 }],
+  ["R", { grid: "revert" }],
+]);
 
 /** The effect of each single key of the table. */
 const EFFECTS = new Map(KEYMAP.filter((r) => r.effect).flatMap((r) => r.keys.map((k) => [k, r.effect])));
@@ -63,11 +75,11 @@ export function keyOf(e) {
   return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
 }
 
-/** @typedef {{ count: string, pending: "'" | null, help: boolean }} KeyState a count being typed, a ' waiting for its letter, the help showing */
-export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false });
+/** @typedef {{ count: string, pending: "'" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ' waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
+export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false, grid: null });
 
-/** What the status line shows of a half-typed command: the count or the '. @param {KeyState} s */
-export const pendingText = (s) => s.count || s.pending || "";
+/** What the status line shows: GRID in grid mode, then the half-typed command, the count or the '. @param {KeyState} s */
+export const pendingText = (s) => [s.grid && "GRID", s.count || s.pending].filter(Boolean).join(" ");
 
 /** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
 const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
@@ -78,7 +90,7 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
 /**
  * One step of the editor's keys: the new state and what to do.
  * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
- * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", { move: "beat" | "bar" |
+ * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", { move: "beat" | "bar" |
  * "phrase" | "memory", dir: 1 | -1, n } or { jump: "A".."H" | "back" }. A held key repeats only moves.
  * @param {KeyState} state
  * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean }} k control: the key went to a button, link or field
@@ -93,18 +105,22 @@ function step(state, k) {
   const none = { state, effect: "none" };
   if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta || (k.control && CONTROL_KEYS.has(k.key))) return none;
   const cleared = { ...state, count: "", pending: null };
+  // After a key that is acted on: a one-shot grid mode (t) is over, a sticky one (T) stays until Esc.
+  const after = { ...cleared, grid: state.grid === "sticky" ? state.grid : null };
   if (k.key === "Escape") {
     if (state.count || state.pending) return { state: cleared, effect: "consumed" };
+    if (state.grid) return { state: { ...cleared, grid: null }, effect: "consumed" };
     return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
   }
   if (state.pending) {
     const jump = k.key === "'" ? "back" : MARK.test(k.key) ? k.key.toUpperCase() : null;
-    return { state: cleared, effect: jump ? { jump } : "consumed" };
+    return { state: after, effect: jump ? { jump } : "consumed" };
   }
   if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
-  const effect = EFFECTS.get(k.key);
-  if (!effect) return { state: cleared, effect: "none" };
-  if (effect === "mark") return { state: { ...cleared, pending: "'" }, effect: "consumed" };
-  if (effect === "help") return { state: { ...cleared, help: !state.help }, effect };
-  return { state: cleared, effect: typeof effect === "string" ? effect : { ...effect, n: Number(state.count) || 1 } };
+  if (k.key === "T" || k.key === "t") return { state: { ...cleared, grid: k.key === "T" ? "sticky" : "once" }, effect: "consumed" };
+  const effect = (state.grid && GRID_EFFECTS.get(k.key)) || EFFECTS.get(k.key);
+  if (!effect) return { state: after, effect: "none" };
+  if (effect === "mark") return { state: { ...after, pending: "'" }, effect: "consumed" };
+  if (effect === "help") return { state: { ...after, help: !state.help }, effect };
+  return { state: after, effect: typeof effect === "string" ? effect : { ...effect, n: Number(state.count) || 1 } };
 }

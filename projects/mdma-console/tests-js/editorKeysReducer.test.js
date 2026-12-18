@@ -44,6 +44,16 @@ Deno.test("Space is the preview toggle, listed in the help as Space; a focused c
   same(editorKey(initialKeys(), { key: " ", repeat: true }).effect, "consumed"); // a held Space does not toggle again
 });
 
+Deno.test("c is the click toggle, a plain letter on a Swedish layout; a held c toggles once; it is no hot cue outside '", () => {
+  same(press("c").last, "click");
+  same(press("5c").last, "click");
+  same(press("5c").state, initialKeys());
+  same(editorKey(initialKeys(), { key: "c", repeat: true }).effect, "consumed");
+  same(editorKey(initialKeys(), { key: "c", ctrl: true }).effect, "none"); // Ctrl+C is the browser's
+  same(press("'c").last, { jump: "C" }); // after ' it still names the hot cue
+  same(KEYMAP.find((r) => r.effect === "click").keys, ["c"]);
+});
+
 Deno.test("a count is used once; the next motion is a single step", () => {
   same(press("3kk").last, { move: "beat", dir: 1, n: 1 });
   same(press("3k").state, initialKeys());
@@ -61,7 +71,7 @@ Deno.test("'a to 'h jump to the hot cue, capitals too; '' jumps back", () => {
     same(press("'" + l.toUpperCase()).last, { jump: l.toUpperCase() });
   }
   same(press("''").last, { jump: "back" });
-  same(press("'").state, { count: "", pending: "'", help: false });
+  same(press("'").state, { count: "", pending: "'", help: false, grid: null });
   same(pendingText(press("'").state), "'");
 });
 
@@ -95,6 +105,51 @@ Deno.test("Esc clears innermost first: a count or ', then the help, then it leav
   same([out.last, out.state.help], ["help", false]);
   out = press([esc], out.state); // then the editor
   same(out.last, "leave");
+});
+
+Deno.test("T is grid mode until Esc: h and l shift the grid 1 ms, counts multiply, R reverts, the cursor does not move", () => {
+  const grid = press("T");
+  same([grid.last, grid.state.grid, pendingText(grid.state)], ["consumed", "sticky", "GRID"]);
+  same(press("h", grid.state).last, { grid: "nudge", dir: -1, n: 1 });
+  same(press("l", grid.state).last, { grid: "nudge", dir: 1, n: 1 });
+  same(press("10l", grid.state).last, { grid: "nudge", dir: 1, n: 10 });
+  same(press("R", grid.state).last, { grid: "revert", n: 1 });
+  const again = press("ll", grid.state); // sticky: still in grid mode after an action
+  same([again.last, again.state.grid], [{ grid: "nudge", dir: 1, n: 1 }, "sticky"]);
+  same(pendingText(press("1", grid.state).state), "GRID 1");
+  same(press("j", grid.state).last, { move: "beat", dir: -1, n: 1 }); // other keys are as ever
+});
+
+Deno.test("t is grid mode for exactly one action", () => {
+  const once = press("t");
+  same([once.last, once.state.grid, pendingText(once.state)], ["consumed", "once", "GRID"]);
+  const done = press("5h", once.state);
+  same([done.last, done.state], [{ grid: "nudge", dir: -1, n: 5 }, initialKeys()]);
+  same(press("lh", once.state).last, { move: "phrase", dir: -1, n: 1 }); // the second is no longer a grid key
+});
+
+Deno.test("outside grid mode h and l move the phrase and R does nothing", () => {
+  same(press("h").last, { move: "phrase", dir: -1, n: 1 });
+  same(press("l").last, { move: "phrase", dir: 1, n: 1 });
+  same(press("R").last, "none");
+});
+
+Deno.test("Esc leaves grid mode first, then the editor as before", () => {
+  const esc = k("Escape");
+  let out = press(["T", esc]);
+  same([out.last, out.state], ["consumed", initialKeys()]);
+  out = press(["t", esc]);
+  same([out.last, out.state], ["consumed", initialKeys()]);
+  out = press(["T", "3", esc]); // the count first, grid mode stays
+  same([out.state.count, out.state.grid], ["", "sticky"]);
+  out = press(["?", "T", esc], initialKeys()); // grid mode before the help
+  same([out.last, out.state.help, out.state.grid], ["consumed", true, null]);
+  same(press([esc], out.state).last, "help");
+  same(press([esc]).last, "leave");
+});
+
+Deno.test("a held h does not shift the grid again", () => {
+  same(press(["T", k("h", { repeat: true })]).last, "consumed");
 });
 
 Deno.test("? toggles the help; the state says whether it shows", () => {

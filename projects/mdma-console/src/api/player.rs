@@ -10,7 +10,7 @@
 
 use super::library::playlist_name;
 use super::{
-    error_reply, gw, library, library_failed, parse_hashes, playback_failed,
+    error_reply, gw, library, library_backend, library_failed, parse_hashes, playback_failed,
     playback_failure_status, playback_failure_text, queue_entries, resolve_for_playback,
     resolve_for_queue_replace, respond, send, PlaybackFailure, Reply,
 };
@@ -29,7 +29,7 @@ use mdma_client::{
     seek_to, skip_beats, LibraryBackend, NodeError, Placement, PlaybackBackend, SeekError,
 };
 use media_protocol::{
-    ContentHash, Deck, OutputHealth, PositionMs, PreviewStatus, QueuePlace, ResponseData,
+    Click, ContentHash, Deck, OutputHealth, PositionMs, PreviewStatus, QueuePlace, ResponseData,
     Transport, TransportStatus, UpNext,
 };
 use serde::{Deserialize, Serialize};
@@ -298,6 +298,28 @@ pub struct PreviewRequest {
     hash: Option<String>,
     /// Where the preview starts (ms into the track); absent, at the start.
     from_ms: Option<u64>,
+    /// Tick along the track's beat grid (the editor's metronome); absent, no click.
+    #[serde(default)]
+    click: bool,
+}
+
+/// The click of `hash`'s beat grid, read from the library. A track without a usable grid has
+/// nothing to click along with: 422, never a click at a guessed tempo.
+fn click_of(state: &AppState, hash: &ContentHash) -> Result<Click, Reply> {
+    let track = library_backend(state)?
+        .get_track(hash)
+        .map_err(|e| library_failed(&e))?;
+    track
+        .beat_grid
+        .as_ref()
+        .and_then(|info| info.grid())
+        .map(Click::from)
+        .ok_or_else(|| {
+            error_reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "the track has no beat grid to click along with",
+            )
+        })
 }
 
 /// The one policy of every transport route (pause, resume, preview, back, seek): a refusal by
@@ -311,11 +333,13 @@ fn transport_failed(failure: &PlaybackFailure) -> Reply {
     }
 }
 
-/// `POST /api/preview {hash, from_ms?}`: play the track at once on deck A (from `from_ms`, a seek
+/// `POST /api/preview {hash, from_ms?, click?}`: play the track at once on deck A (from `from_ms`, a seek
 /// before any audio; absent, from the start), holding what is audible to go
 /// back to (ADR-031), and answer like `GET /api/player`. The hash is resolved like every hash
-/// bound for playback.
-/// Replies: 400 without a hash, 422 for a hash the library does not know (nothing is sent), 409
+/// bound for playback. With `click: true` the preview ticks along the track's beat grid, which
+/// is read from the library here (playback never learns about grids).
+/// Replies: 400 without a hash, 422 for a hash the library does not know or, with a click, a
+/// track without a beat grid (nothing is sent), 409
 /// with playback's words when it refuses (for example when the source does not say where the
 /// playing track is), 502/503 per [`playback_failure_status`].
 pub async fn preview(
@@ -327,15 +351,26 @@ pub async fn preview(
         Err(response) => return response,
     };
     let from_ms = req.from_ms.map(PositionMs::new);
+    let want_click = req.click;
     let resolver = Arc::clone(&state);
     respond(
         gw(&state, move |client| {
             match resolve_for_playback(&resolver, &hashes) {
                 Ok(mut resolved) => {
+                    let hash: ContentHash = resolved.remove(0).into();
+                    let click = if want_click {
+                        match click_of(&resolver, &hash) {
+                            Ok(click) => Some(click),
+                            Err(reply) => return reply,
+                        }
+                    } else {
+                        None
+                    };
                     let command = Command::Preview {
                         deck: Deck::A,
-                        hash: resolved.remove(0).into(),
+                        hash,
                         from_ms,
+                        click,
                     };
                     then_player(client, &command, transport_failed)
                 }
@@ -1774,7 +1809,7 @@ mod tests {
             .filter(|c| matches!(c, Command::Preview { .. }))
             .collect();
         assert!(
-            matches!(&previews[..], [Command::Preview { deck: Deck::A, hash, from_ms: None }] if hash.as_str() == A),
+            matches!(&previews[..], [Command::Preview { deck: Deck::A, hash, from_ms: None, click: None }] if hash.as_str() == A),
             "{previews:?}"
         );
     }
@@ -1793,6 +1828,67 @@ mod tests {
             matches!(&previews[..], [Command::Preview { from_ms: Some(p), .. }] if *p == PositionMs::new(30_000)),
             "{previews:?}"
         );
+    }
+
+    /// The `Preview` commands the node received.
+    fn previews(gw: &FakeGateway) -> Vec<Command> {
+        gw.commands()
+            .into_iter()
+            .filter(|c| matches!(c, Command::Preview { .. }))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn previewing_with_a_click_sends_the_tracks_grid_with_the_preview() {
+        // 120 BPM from 100 ms, in 4/4.
+        let gw = seek_script(true, Some(grid()));
+        let res = preview_call(&gw, json!({"hash": A, "from_ms": 30_000, "click": true})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let sent = previews(&gw);
+        assert!(
+            matches!(
+                &sent[..],
+                [Command::Preview { click: Some(c), from_ms: Some(_), .. }]
+                    if *c == Click::try_new(100, 12_000, 4).unwrap()
+            ),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn previewing_with_a_click_on_a_track_without_a_grid_is_422_and_sends_nothing() {
+        let gw = seek_script(true, None);
+        let res = preview_call(&gw, json!({"hash": A, "click": true})).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(body_json(res).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("beat grid"));
+        assert!(previews(&gw).is_empty());
+    }
+
+    #[tokio::test]
+    async fn previewing_without_asking_for_a_click_sends_none_whatever_the_grid() {
+        let gw = seek_script(true, Some(grid()));
+        for body in [json!({"hash": A}), json!({"hash": A, "click": false})] {
+            let res = preview_call(&gw, body).await;
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        let sent = previews(&gw);
+        assert_eq!(sent.len(), 2);
+        assert!(
+            sent.iter()
+                .all(|c| matches!(c, Command::Preview { click: None, .. })),
+            "{sent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_click_that_is_not_a_boolean_is_refused_and_sends_nothing() {
+        let gw = seek_script(true, Some(grid()));
+        let res = preview_call(&gw, json!({"hash": A, "click": "yes"})).await;
+        assert!(res.status().is_client_error(), "{}", res.status());
+        assert!(gw.commands().is_empty());
     }
 
     #[tokio::test]

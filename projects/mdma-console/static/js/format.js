@@ -135,8 +135,9 @@ export function songCounts(songs, unavailable) {
 export const paddedCount = (n) => String(n).padStart(2, "0");
 
 /**
- * A track's BPM rounded to a whole number, then `unit` (e.g. " BPM"); "" when it has none.
+ * A track's BPM rounded to `digits` decimals (a whole number by default), then `unit` (e.g. " BPM"); "" when it has none.
  * @param {{ bpm?: number | null }} t
  * @param {string} [unit]
+ * @param {number} [digits]
  */
-export const bpmText = (t, unit = "") => (t.bpm == null ? "" : Math.round(t.bpm) + unit);
+export const bpmText = (t, unit = "", digits = 0) => (t.bpm == null ? "" : t.bpm.toFixed(digits) + unit);
