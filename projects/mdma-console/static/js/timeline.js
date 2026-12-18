@@ -12,7 +12,7 @@
 import { $, $$, actions, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
 import { callOr } from "./calls.js";
 import { clockText, fmt } from "./format.js";
-import { isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
+import { NO_GRID, hotCueMs, isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
 import { leftAt, overview, phrasesOf, waveformRow } from "./overview.js";
 import { browserStorage, pref } from "./storage.js";
@@ -21,7 +21,6 @@ import { fracOf, nextRecheck, outcomeOf, rememberProfile, spanMs } from "./wavef
 
 const STEPS = [1, 4, 8, 16, 32];
 const DEFAULT_STEP = 8;
-const NO_GRID = "No beat grid for this track";
 const stepPref = pref(browserStorage, "mdma-beat-step", STEPS.map(String), String(DEFAULT_STEP));
 
 let step = DEFAULT_STEP; // read from localStorage by init()
@@ -289,8 +288,8 @@ export function init() {
     } else if (/^[1-8]$/.test(e.key)) {
       e.preventDefault();
       if (e.repeat) return;
-      const cue = tl._data.cues.find((c) => c.kind === "hot" && c.index === Number(e.key) - 1);
-      if (cue) jump(tl._hash, cue);
+      const at = hotCueMs(tl._data.cues, Number(e.key) - 1);
+      if (at !== null) seekMs(tl._hash, at);
       else toast("No hot cue " + e.key);
     }
   });

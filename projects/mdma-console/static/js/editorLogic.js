@@ -6,6 +6,7 @@
 //
 // The cursor stays in the middle: the window is `zoom` seconds wide with the cursor at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
+import { NO_GRID, hotCueMs } from "./logic.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -60,6 +61,43 @@ export const hotCueLetter = (index) => (typeof index === "number" && Number.isIn
 
 /** What a cue's marker says: a hot cue its letter (a dot when it has no pad), a loop "L", a memory cue nothing. @param {Cue} cue */
 export const cueText = (cue) => (cue.kind === "hot" ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
+
+/** The memory cues' times, in time order: the ones a CDJ's memory prev/next walks (hot cues and loops are not). @param {Cue[]} cues */
+export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory").map((c) => c.at_ms).sort((a, b) => a - b);
+
+const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phrase: "phrases_ms" });
+
+/** The sorted times a motion of `kind` ("beat", "bar", "phrase", "memory") walks along: a grid's lines or the memory cues. @param {{ grid: GridLines | null, cues: Cue[] }} data @param {"beat" | "bar" | "phrase" | "memory"} kind */
+export const motionLines = (data, kind) => (kind === "memory" ? memoryCues(data.cues) : gridLines(data)[LINE_LISTS[kind]]);
+
+/**
+ * What a motion that found no target says: "No more that way" when there are lines (the cursor is at the end),
+ * else why there are none. @param {{ grid: GridLines | null }} data @param {"beat" | "bar" | "phrase" | "memory"} kind @param {number[]} lines
+ */
+export function motionMiss(data, kind, lines) {
+  if (lines.length) return "No more that way";
+  if (kind === "memory") return "No memory cues";
+  return data.grid ? "No " + kind + "s in this grid" : NO_GRID;
+}
+
+/** Whether a motion of `kind` is a jump '' can return from: memory cues are (like vim's }), the grid's steps are not. @param {string} kind */
+export const isJumpKind = (kind) => kind === "memory";
+
+/**
+ * A jump from `cursorMs` to `to`: the cursor is at `to` and `back` is where it came from, what '' returns to. A
+ * stack of one: jumping back is itself a jump, so '' toggles between the two places.
+ * @param {number} cursorMs
+ * @param {number} to
+ */
+export const jumpTo = (cursorMs, to) => ({ cursorMs: to, back: cursorMs });
+
+/**
+ * Where a jump goes: hot cue "A" to "H", or "back" to `back` (null before any jump). Null when there is no such place.
+ * @param {Cue[]} cues
+ * @param {number | null} back
+ * @param {string} jump
+ */
+export const jumpTarget = (cues, back, jump) => (jump === "back" ? back : hotCueMs(cues, jump.charCodeAt(0) - 65));
 
 /**
  * The fixed time pages the window touches within the track, as wide as the view (the window's width): page p is

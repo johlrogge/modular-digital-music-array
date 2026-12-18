@@ -1,30 +1,106 @@
-// Who gets a key while the editor is open (ADR-067 section 9). Nothing here touches the page.
-// The editor listens in the capture phase only while it is open and asks keyRoute about every keydown, so
-// no page handler (player.js, lists.js rowNav, timeline.js) sees a key. Two questions are kept apart:
-// whether a key reaches the page (never, while the editor is open) and whether its default action is
-// taken (only for a key the editor acts on). Tab, a control's Enter and Space, and the browser's own
-// shortcuts keep their defaults. Match on e.key, never e.code: the keys the ADR keeps off [ ] { } \ | ~
-// and backtick are the ones a Swedish layout types with AltGr.
-import { altGr, bare } from "./keys.js";
+// Who gets a key while the editor is open, and what the editor does with it (ADR-067 section 9). Nothing here
+// touches the page. The editor listens in the capture phase only while it is open and asks keyRoute about every
+// keydown, so no page handler (player.js, lists.js rowNav, timeline.js) sees a key. Two questions are kept apart:
+// whether a key reaches the page (never, while the editor is open) and whether its default action is taken
+// (only for a key the editor acts on: it calls preventDefault, notably for ', which would open Firefox's
+// quick find). Tab, a control's Enter and Space, and the browser's own shortcuts keep their defaults. Match on
+// e.key, never e.code: the keys the ADR keeps off [ ] { } \ | ~ and backtick are the ones a Swedish layout types
+// with AltGr. The keys that move are one table (KEYMAP); the help lists the same table.
+import { altGr, typedKey } from "./keys.js";
 
-/** The keys that zoom the scrolling view: `+` in and `-` out; `=` is `+` without Shift on a US layout. */
-const ZOOM_KEYS = new Map([["+", "zoom-in"], ["=", "zoom-in"], ["-", "zoom-out"]]);
+/**
+ * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
+ * documented (its keys are handled by the reducer's own rules).
+ * @type {{ keys: string[], text: string, effect?: string | { move: string, dir: number } }[]}
+ */
+export const KEYMAP = [
+  { keys: ["j"], text: "Beat back", effect: { move: "beat", dir: -1 } },
+  { keys: ["k"], text: "Beat forward", effect: { move: "beat", dir: 1 } },
+  { keys: ["J"], text: "Bar back", effect: { move: "bar", dir: -1 } },
+  { keys: ["K"], text: "Bar forward", effect: { move: "bar", dir: 1 } },
+  { keys: ["h"], text: "Phrase back", effect: { move: "phrase", dir: -1 } },
+  { keys: ["l"], text: "Phrase forward", effect: { move: "phrase", dir: 1 } },
+  { keys: ["H"], text: "Previous memory cue", effect: { move: "memory", dir: -1 } },
+  { keys: ["L"], text: "Next memory cue", effect: { move: "memory", dir: 1 } },
+  { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars" },
+  { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", effect: "mark" },
+  { keys: ["''"], text: "Jump back to where the last jump left" },
+  { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
+  { keys: ["-"], text: "Zoom out", effect: "zoom-out" },
+  { keys: ["?"], text: "This help", effect: "help" },
+  { keys: ["Esc"], text: "Clear a count, close help, leave" },
+];
+
+/** The effect of each single key of the table. */
+const EFFECTS = new Map(KEYMAP.filter((r) => r.effect).flatMap((r) => r.keys.map((k) => [k, r.effect])));
 
 /** A browser or OS shortcut: Ctrl or Meta held. Not when the layout types a symbol with them (AltGr). */
 const isChord = (e) => (e.ctrlKey || e.metaKey) && !altGr(e);
 
 /**
- * What the editor does with a keydown. `yielded` is true while a menu or confirm is open over it: the key is theirs.
+ * Who gets a keydown. `yielded` is true while a menu or confirm is open over it: the key is theirs.
  * - "pass": the page's, untouched.
- * - "leave": Esc; the editor closes, and the key goes no further and does nothing else.
  * - "browser": a chord. No page handler sees it, and its default (reload, copy, ...) happens.
- * - "zoom-in", "zoom-out": + (or =) and -, without Ctrl, Alt or Meta (a character typed with AltGr counts). No page handler sees it, and its default is taken.
- * - "contain": any other key. No page handler sees it, and its default happens (Tab moves between the
- *   editor's controls, Enter and Space press the focused one); the editor acts on none of them yet.
+ * - "contain": any other key. No page handler sees it; what the editor does with it, and whether its default is
+ *   taken, is editorKey's answer (Tab moves between the editor's controls, Enter and Space press the focused one).
+ * @param {import("./keys.js").KeyLike} e
+ * @param {boolean} [yielded]
+ * @returns {"pass" | "browser" | "contain"}
  */
 export function keyRoute(e, yielded = false) {
   if (yielded) return "pass";
-  if (isChord(e)) return "browser";
-  if (e.key === "Escape") return "leave";
-  return (bare(e) && ZOOM_KEYS.get(e.key)) || "contain";
+  return isChord(e) ? "browser" : "contain";
+}
+
+/**
+ * A keydown as the reducer takes it. A character typed with AltGr has no modifiers: it is what was typed.
+ * @param {KeyboardEvent} e
+ */
+export function keyOf(e) {
+  const typed = altGr(e);
+  return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat };
+}
+
+/** @typedef {{ count: string, pending: "'" | null, help: boolean }} KeyState a count being typed, a ' waiting for its letter, the help showing */
+export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false });
+
+/** What the status line shows of a half-typed command: the count or the '. @param {KeyState} s */
+export const pendingText = (s) => s.count || s.pending || "";
+
+/** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
+const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
+const MARK = /^[a-hA-H]$/;
+
+/**
+ * One step of the editor's keys: the new state and what to do.
+ * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
+ * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", { move: "beat" | "bar" |
+ * "phrase" | "memory", dir: 1 | -1, n } or { jump: "A".."H" | "back" }. A held key repeats only moves.
+ * @param {KeyState} state
+ * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean }} k
+ * @returns {{ state: KeyState, effect: any }}
+ */
+export function editorKey(state, k) {
+  const out = step(state, k);
+  return k.repeat && !(out.effect && out.effect.move) ? { state, effect: out.effect === "none" ? "none" : "consumed" } : out;
+}
+
+function step(state, k) {
+  const none = { state, effect: "none" };
+  if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta) return none;
+  const cleared = { ...state, count: "", pending: null };
+  if (k.key === "Escape") {
+    if (state.count || state.pending) return { state: cleared, effect: "consumed" };
+    return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
+  }
+  if (state.pending) {
+    const jump = k.key === "'" ? "back" : MARK.test(k.key) ? k.key.toUpperCase() : null;
+    return { state: cleared, effect: jump ? { jump } : "consumed" };
+  }
+  if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
+  const effect = EFFECTS.get(k.key);
+  if (!effect) return { state: cleared, effect: "none" };
+  if (effect === "mark") return { state: { ...cleared, pending: "'" }, effect: "consumed" };
+  if (effect === "help") return { state: { ...cleared, help: !state.help }, effect };
+  return { state: cleared, effect: typeof effect === "string" ? effect : { ...effect, n: Number(state.count) || 1 } };
 }

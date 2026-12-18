@@ -17,13 +17,9 @@ Deno.test("no key leaks to the page while the editor is open, and none has its d
   same(keyRoute(key("G", { shiftKey: true })), "contain");
 });
 
-Deno.test("+ and = zoom in, - zooms out: also typed with Shift (a US +), never with Alt", () => {
-  same(keyRoute(key("+")), "zoom-in");
-  same(keyRoute(key("+", { shiftKey: true })), "zoom-in");
-  same(keyRoute(key("=")), "zoom-in");
-  same(keyRoute(key("-")), "zoom-out");
-  same(keyRoute(key("-", { altKey: true })), "contain");
-  same(keyRoute(key("+"), true), "pass"); // a menu over the editor keeps them
+Deno.test("+, = and - are contained like any key (the reducer zooms); a menu over the editor keeps them", () => {
+  for (const k of ["+", "=", "-"]) same([k, keyRoute(key(k)), keyRoute(key(k, { shiftKey: true })), keyRoute(key(k, { altKey: true }))], [k, "contain", "contain", "contain"]);
+  same(keyRoute(key("+"), true), "pass");
 });
 
 Deno.test("Ctrl+- and Ctrl++ stay the browser's own zoom", () => {
@@ -45,9 +41,9 @@ Deno.test("Enter and Space are contained, not taken: they still press the focuse
   same(keyRoute(key(" ")), "contain");
 });
 
-Deno.test("Esc leaves the editor, and only Esc", () => {
-  same(keyRoute(key("Escape")), "leave");
-  same(keyRoute(key("Escape", { shiftKey: true })), "leave");
+Deno.test("Esc is contained: the reducer decides whether it clears, closes the help or leaves", () => {
+  same(keyRoute(key("Escape")), "contain");
+  same(keyRoute(key("Escape", { shiftKey: true })), "contain");
 });
 
 Deno.test("a menu or confirm over the editor gets every key, Esc included", () => {

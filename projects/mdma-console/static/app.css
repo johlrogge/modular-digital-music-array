@@ -704,6 +704,10 @@ button.bc-badge{cursor:pointer}
 .ed-head{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-3)}
 .ed-head h2{flex:1 1 12ch;min-width:0;margin:0;font-size:var(--fs-lg);overflow-wrap:anywhere}
 .ed-time{font-size:var(--fs-xs);color:var(--text-3)}
+.ed-help{display:grid;grid-template-columns:max-content 1fr;gap:var(--s-1) var(--s-3);margin:0;font-size:var(--fs-xs)}
+.ed-help[hidden]{display:none}
+.ed-help dt{font-family:monospace;color:var(--text)}
+.ed-help dd{margin:0;color:var(--text-3)}
 .ed-overview{min-width:0}
 .ed-overview .tl-bar{height:160px}
 /* The editor's cursor is one colour: the overview's head (here) and the scrolling view's cursor (editorView.js reads this property).

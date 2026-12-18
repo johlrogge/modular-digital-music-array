@@ -19,6 +19,16 @@
  */
 export const altGr = (e) => (!!e.ctrlKey && !!e.altKey) || !!(e.getModifierState && e.getModifierState("AltGraph"));
 
+/** @param {KeyLike} e */
+const isLetter = (e) => e.key.length === 1 && e.key.toLowerCase() !== e.key.toUpperCase();
+
+/**
+ * The key a press types: a letter is upper case when Shift is held and lower case when not, whatever Caps Lock
+ * says (it flips what `key` reports); any other key is `key` as it is.
+ * @param {KeyLike} e
+ */
+export const typedKey = (e) => (isLetter(e) ? (e.shiftKey ? e.key.toUpperCase() : e.key.toLowerCase()) : e.key);
+
 /**
  * The chord of a key press as a name: "Shift+N", "Alt+ArrowUp", "m". A letter is upper case when Shift
  * is held and lower case when not, whatever Caps Lock says (it flips what `key` reports). Shift is
@@ -28,10 +38,9 @@ export const altGr = (e) => (!!e.ctrlKey && !!e.altKey) || !!(e.getModifierState
  * @param {KeyLike} e
  */
 export function chord(e) {
-  const isLetter = e.key.length === 1 && e.key.toLowerCase() !== e.key.toUpperCase();
-  const key = isLetter ? (e.shiftKey ? e.key.toUpperCase() : e.key.toLowerCase()) : e.key;
+  const key = typedKey(e);
   const typed = altGr(e);
-  const named = isLetter || e.key.length > 1;
+  const named = isLetter(e) || e.key.length > 1;
   return [!typed && e.ctrlKey && "Ctrl", !typed && e.altKey && "Alt", e.metaKey && "Meta", named && e.shiftKey && "Shift", key].filter(Boolean).join("+");
 }
 

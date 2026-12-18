@@ -948,6 +948,9 @@ export function isNarrowedBy(text, f) {
   return !!String(text || "").trim() || filterGroups(f) > 0;
 }
 
+/** What a step along the beat grid says on a track without one. */
+export const NO_GRID = "No beat grid for this track";
+
 /** How far past a mark still counts as "on" it when stepping back a mark (ms). */
 export const MARK_TOLERANCE_MS = 150;
 
@@ -962,13 +965,29 @@ export const MARK_TOLERANCE_MS = 150;
  * @param {number} [tol]
  */
 export function markTarget(marks, pos, dir, tol = MARK_TOLERANCE_MS) {
-  if (dir > 0) {
-    const next = marks.find((m) => m > pos);
-    return next === undefined ? null : next;
-  }
-  for (let i = marks.length - 1; i >= 0; i--) if (marks[i] < pos - tol) return marks[i];
-  return 0;
+  return dir > 0 ? motionTarget(marks, pos, 1, 1) : motionTarget(marks, pos - tol, -1, 1) ?? 0;
 }
+
+/**
+ * Where `n` marks of the ascending `marks` (ms) in direction `dir` (1 forward, -1 back) from `pos` lands. From
+ * exactly on a mark the first step goes to the next one, from between marks to the nearest one that way. Past the
+ * last mark that way a count stops on it (a larger count clamps). Null when no mark lies that way.
+ * @param {number[]} marks
+ * @param {number} pos
+ * @param {1 | -1} dir
+ * @param {number} n
+ */
+export function motionTarget(marks, pos, dir, n) {
+  const ahead = dir > 0 ? marks.filter((m) => m > pos) : marks.filter((m) => m < pos).reverse();
+  return ahead.length ? ahead[Math.min(n, ahead.length) - 1] : null;
+}
+
+/**
+ * Where the hot cue on pad `index` (counted from 0: 0 is A) is, null when there is none.
+ * @param {{ at_ms: number, kind: string, index: number | null }[]} cues
+ * @param {number} index
+ */
+export const hotCueMs = (cues, index) => cues.find((c) => c.kind === "hot" && c.index === index)?.at_ms ?? null;
 
 /**
  * Which way a key cycles the beat-step size: "," back, "." forward, anything else null. Unshifted on

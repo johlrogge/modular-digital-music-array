@@ -1,0 +1,144 @@
+// The editor's keys as a reducer (ADR-067 section 9): editorKey(state, key) gives the new state and the effect.
+// Pure: a key is a plain { key, ctrl, alt, meta, shift, repeat }.
+import { KEYMAP, editorKey, initialKeys, keyOf, pendingText } from "../static/js/editorKeys.js";
+
+function same(actual, expected) {
+  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== e) throw new Error("expected " + e + ", got " + a);
+}
+
+const k = (key, mods = {}) => ({ key, ...mods });
+
+/** Press the keys in turn (a string of single keys, or an array); the effects of each and the last state. */
+function press(keys, state = initialKeys()) {
+  const effects = [];
+  for (const key of typeof keys === "string" ? [...keys] : keys) {
+    const out = editorKey(state, typeof key === "string" ? k(key) : key);
+    state = out.state;
+    effects.push(out.effect);
+  }
+  return { state, effects, last: effects[effects.length - 1] };
+}
+
+Deno.test("each motion key moves one step, left key earlier", () => {
+  const table = { j: ["beat", -1], k: ["beat", 1], J: ["bar", -1], K: ["bar", 1], h: ["phrase", -1], l: ["phrase", 1], H: ["memory", -1], L: ["memory", 1] };
+  for (const [key, [move, dir]] of Object.entries(table)) same([key, press(key).last], [key, { move, dir, n: 1 }]);
+});
+
+Deno.test("a count repeats the next motion: 16K, 2l, 10j; 0 continues a count but does not start one", () => {
+  same(press("16K").last, { move: "bar", dir: 1, n: 16 });
+  same(press("2l").last, { move: "phrase", dir: 1, n: 2 });
+  same(press("10j").last, { move: "beat", dir: -1, n: 10 });
+  same(press("0j").last, { move: "beat", dir: -1, n: 1 });
+  same(press("0").last, "none");
+  same(press("0").state, initialKeys());
+});
+
+Deno.test("a count is used once; the next motion is a single step", () => {
+  same(press("3kk").last, { move: "beat", dir: 1, n: 1 });
+  same(press("3k").state, initialKeys());
+});
+
+Deno.test("a count shows in the status line and a key that is no motion drops it", () => {
+  same(pendingText(press("16").state), "16");
+  same(pendingText(press("16x").state), "");
+  same(press("16x").last, "none");
+});
+
+Deno.test("'a to 'h jump to the hot cue, capitals too; '' jumps back", () => {
+  for (const l of "abcdefgh") {
+    same(press("'" + l).last, { jump: l.toUpperCase() });
+    same(press("'" + l.toUpperCase()).last, { jump: l.toUpperCase() });
+  }
+  same(press("''").last, { jump: "back" });
+  same(press("'").state, { count: "", pending: "'", help: false });
+  same(pendingText(press("'").state), "'");
+});
+
+Deno.test("' followed by something that is no mark cancels, and that key does nothing", () => {
+  for (const key of ["i", "z", "j", "5", "?", "+", " "]) {
+    const out = press(["'", key]);
+    same([key, out.last, out.state], [key, "consumed", initialKeys()]);
+  }
+});
+
+Deno.test("Shift going down between ' and A is no part of the command", () => {
+  const out = press(["'", k("Shift", { shift: true }), k("A", { shift: true })]);
+  same(out.effects, ["consumed", "none", { jump: "A" }]);
+});
+
+Deno.test("a count before a jump is dropped: jumps are not counted motions", () => {
+  const out = press("3'a");
+  same(out.last, { jump: "A" });
+  same(out.state, initialKeys());
+});
+
+Deno.test("Esc clears innermost first: a count or ', then the help, then it leaves", () => {
+  const esc = k("Escape");
+  let out = press(["1", esc]);
+  same([out.last, out.state], ["consumed", initialKeys()]);
+  out = press(["'", esc]);
+  same([out.last, out.state], ["consumed", initialKeys()]);
+  out = press(["?", "3", esc]); // the count first, the help stays
+  same([out.last, out.state.help, out.state.count], ["consumed", true, ""]);
+  out = press([esc], out.state); // then the help
+  same([out.last, out.state.help], ["help", false]);
+  out = press([esc], out.state); // then the editor
+  same(out.last, "leave");
+});
+
+Deno.test("? toggles the help; the state says whether it shows", () => {
+  const open = press("?");
+  same([open.last, open.state.help], ["help", true]);
+  const shut = press("?", open.state);
+  same([shut.last, shut.state.help], ["help", false]);
+});
+
+Deno.test("+ = zoom in, - zooms out", () => {
+  same(press("+").last, "zoom-in");
+  same(press("=").last, "zoom-in");
+  same(press("-").last, "zoom-out");
+});
+
+Deno.test("a held key repeats motions only: a repeated mark, count, zoom, ? or Esc does nothing", () => {
+  same(press([k("j", { repeat: true })]).last, { move: "beat", dir: -1, n: 1 });
+  same(press([k("K", { repeat: true })]).last, { move: "bar", dir: 1, n: 1 });
+  for (const key of ["'", "5", "+", "?", "Escape"]) {
+    const out = press([k(key, { repeat: true })]);
+    same([key, out.last, out.state], [key, "consumed", initialKeys()]);
+  }
+  const held = press(["'", k("a", { repeat: true })]); // the mark letter held down: no jump
+  same(held.last, "consumed");
+  same(held.state.pending, "'");
+  same(press([k("x", { repeat: true })]).last, "none"); // a key that is not ours stays its default
+});
+
+Deno.test("Ctrl, Alt and Meta keys are not the editor's", () => {
+  for (const mods of [{ ctrl: true }, { alt: true }, { meta: true }]) same([mods, press([k("j", mods)]).last], [mods, "none"]);
+});
+
+Deno.test("AltGr symbols are typed characters: ' and ? work, [ ] { } \\ | ~ and backtick do nothing", () => {
+  const altGr = { ctrlKey: true, altKey: true, getModifierState: () => true };
+  same(editorKey(initialKeys(), keyOf({ key: "?", ...altGr })).effect, "help");
+  const typed = keyOf({ key: "'", ...altGr });
+  same([typed.ctrl, typed.alt], [false, false]);
+  for (const key of ["[", "]", "{", "}", "\\", "|", "~", "`"]) same([key, press(key).last], [key, "none"]);
+  same(keyOf({ key: "j", ctrlKey: true, altKey: false, getModifierState: () => false }).ctrl, true);
+});
+
+Deno.test("Caps Lock does not change a letter: the case follows Shift", () => {
+  same(editorKey(initialKeys(), keyOf({ key: "J", shiftKey: false })).effect, { move: "beat", dir: -1, n: 1 }); // Caps Lock: J typed as j
+  same(editorKey(initialKeys(), keyOf({ key: "j", shiftKey: true })).effect, { move: "bar", dir: -1, n: 1 });
+  same(editorKey(initialKeys(), keyOf({ key: "K", shiftKey: true })).effect, { move: "bar", dir: 1, n: 1 });
+});
+
+Deno.test("every key of the keymap, pressed, gives the effect of its row; none is an AltGr symbol of a Swedish layout", () => {
+  for (const row of KEYMAP.filter((r) => r.effect)) {
+    for (const key of row.keys) {
+      same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
+      const out = editorKey(initialKeys(), { key });
+      const expected = row.effect === "mark" ? "'" : typeof row.effect === "string" ? row.effect : { ...row.effect, n: 1 };
+      same([key, row.effect === "mark" ? out.state.pending : out.effect], [key, expected]);
+    }
+  }
+});

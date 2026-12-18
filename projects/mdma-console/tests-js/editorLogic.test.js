@@ -1,6 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
-import { DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
+import { isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -13,6 +14,107 @@ function gridOf(durationMs, bpm = 120, bars = 4, perPhrase = 16) {
   const every = (n) => Array.from({ length: Math.floor((durationMs - 100) / (beat * n)) + 1 }, (_, i) => Math.round(100 + i * beat * n));
   return { beats_ms: every(1), bars_ms: every(bars), phrases_ms: every(bars * perPhrase) };
 }
+
+const LINES = [100, 600, 1100, 1600];
+const CUES = [
+  { at_ms: 900, kind: "memory", label: null, index: null },
+  { at_ms: 300, kind: "memory", label: null, index: null },
+  { at_ms: 500, kind: "hot", label: null, index: 1 },
+  { at_ms: 700, kind: "loop", label: null, index: null },
+  { at_ms: 50, kind: "hot", label: null, index: 0 },
+];
+
+Deno.test("motion: from exactly on a line the first step goes to the next one", () => {
+  eq(motionTarget(LINES, 600, 1, 1), 1100);
+  eq(motionTarget(LINES, 600, -1, 1), 100);
+});
+
+Deno.test("motion: from between lines the first step goes to the nearest one that way", () => {
+  eq(motionTarget(LINES, 700, 1, 1), 1100);
+  eq(motionTarget(LINES, 700, -1, 1), 600);
+  eq(motionTarget(LINES, 0, 1, 1), 100);
+});
+
+Deno.test("motion: a count steps that many lines, on or between lines", () => {
+  eq(motionTarget(LINES, 100, 1, 2), 1100);
+  eq(motionTarget(LINES, 700, 1, 2), 1600);
+  eq(motionTarget(LINES, 1600, -1, 3), 100);
+  eq(motionTarget(LINES, 1000, -1, 2), 100);
+});
+
+Deno.test("motion: past the last line that way a count stops on it; none that way is null", () => {
+  eq(motionTarget(LINES, 600, 1, 99), 1600);
+  eq(motionTarget(LINES, 600, -1, 99), 100);
+  eq(motionTarget(LINES, 1600, 1, 1), null);
+  eq(motionTarget(LINES, 5000, 1, 1), null);
+  eq(motionTarget(LINES, 100, -1, 1), null);
+  eq(motionTarget(LINES, 50, -1, 4), null);
+});
+
+Deno.test("motion: no lines is null both ways", () => {
+  eq(motionTarget([], 500, 1, 1), null);
+  eq(motionTarget([], 500, -1, 3), null);
+});
+
+Deno.test("memory cues: only the memory kind, in time order; hot cues and loops are not", () => {
+  eq(memoryCues(CUES), [300, 900]);
+  eq(memoryCues([]), []);
+  eq(memoryCues(CUES.filter((c) => c.kind !== "memory")), []);
+  eq(motionTarget(memoryCues(CUES), 300, 1, 1), 900);
+  eq(motionTarget(memoryCues(CUES), 500, -1, 1), 300);
+});
+
+Deno.test("motionLines: each kind walks its own list, memory the cues, no grid nothing", () => {
+  const grid = { beats_ms: [1, 2, 3], bars_ms: [1, 3], phrases_ms: [1] };
+  const data = { grid, cues: CUES };
+  eq(motionLines(data, "beat"), [1, 2, 3]);
+  eq(motionLines(data, "bar"), [1, 3]);
+  eq(motionLines(data, "phrase"), [1]);
+  eq(motionLines(data, "memory"), [300, 900]);
+  eq(motionLines({ grid: null, cues: [] }, "beat"), []);
+  eq(motionLines({ grid: null, cues: [] }, "memory"), []);
+});
+
+Deno.test("hot cues are found by pad; no cue, or a cue without a pad, is null", () => {
+  eq(hotCueMs(CUES, 0), 50);
+  eq(hotCueMs(CUES, 1), 500);
+  eq(hotCueMs(CUES, 2), null);
+  eq(hotCueMs([{ at_ms: 5, kind: "hot", label: null, index: null }], 0), null);
+  eq(hotCueMs([{ at_ms: 5, kind: "memory", label: null, index: 0 }], 0), null);
+});
+
+Deno.test("a jump to a hot cue letter finds the cue of that pad", () => {
+  eq(["A", "B", "C"].map((l) => jumpTarget(CUES, null, l)), [50, 500, null]);
+});
+
+Deno.test("a miss says why: at the end, no memory cues, no grid, or no lines of that kind", () => {
+  const grid = { beats_ms: [], bars_ms: [], phrases_ms: [] };
+  eq(motionMiss({ grid }, "beat", [1]), "No more that way");
+  eq(motionMiss({ grid: null }, "memory", [1]), "No more that way");
+  eq(motionMiss({ grid }, "memory", []), "No memory cues");
+  eq(motionMiss({ grid: null }, "memory", []), "No memory cues");
+  eq(motionMiss({ grid: null }, "bar", []), NO_GRID);
+  eq(motionMiss({ grid }, "phrase", []), "No phrases in this grid");
+  eq(motionMiss({ grid }, "beat", []), "No beats in this grid");
+});
+
+Deno.test("memory cue moves are jumps, grid steps are not: '' returns from an H or L", () => {
+  eq(["beat", "bar", "phrase", "memory"].map(isJumpKind), [false, false, false, true]);
+  const to = motionTarget(memoryCues(CUES), 500, 1, 1);
+  eq(jumpTo(500, to), { cursorMs: 900, back: 500 });
+});
+
+Deno.test("jumps keep one place back: '' returns to it and is itself a jump", () => {
+  let at = { cursorMs: 1000, back: null };
+  eq(jumpTarget(CUES, at.back, "back"), null); // no jump yet
+  at = jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "A"));
+  eq(at, { cursorMs: 50, back: 1000 });
+  at = jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "back"));
+  eq(at, { cursorMs: 1000, back: 50 });
+  at = jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "back"));
+  eq(at, { cursorMs: 50, back: 1000 });
+  eq(jumpTarget(CUES, 7, "C"), null);
+});
 
 Deno.test("zoom: steps 4/8/16/32/64 seconds, 16 by default", () => {
   eq(ZOOMS, [4, 8, 16, 32, 64]);
