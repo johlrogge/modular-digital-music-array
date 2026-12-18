@@ -4,13 +4,14 @@
 //
 // ONE time axis. The canvas passes a single duration (seconds) to the waveform, the phrase lines and seek:
 // `durationOf(meta)` when a spectrum exists, the player's total() otherwise. x = t / duration * columns.
-// `columnsOf` maps by time: with ps = the level's per_second, column c shows the entries
-// [ceil(c * duration * ps / columns), ceil((c + 1) * duration * ps / columns)) clipped to the level. The
+// `columnsOf` maps a time window by time (the overview's is the whole track, [0, duration]; a zoomed view's is
+// a few seconds): with ps = the level's per_second and s, e the window, column c shows the entries
+// [ceil(s * ps + c * (e - s) * ps / columns), ceil(s * ps + (c + 1) * (e - s) * ps / columns)) clipped to the level. The
 // level's own entries are never used as the span, so ceil rounding at coarse levels cannot stretch the axis.
-// When that range is empty (fewer entries than columns), column c shows entry floor(c * duration * ps / columns),
-// so one entry spans several columns.
+// When that range is empty (fewer entries than columns), column c shows entry floor(s * ps + c * (e - s) * ps / columns),
+// so one entry spans several columns. A column before the track's start or at or past its end shows nothing.
 //
-// Levels are addressed by array index into `meta.levels` everywhere (pickLevel returns it, tilesFor and
+// Levels are addressed by array index into `meta.levels` everywhere (pickLevel returns it, tilesCovering and
 // columnsOf take it); `levels[i].level === i`.
 
 /**
@@ -43,50 +44,73 @@ export const codeTable = () => CODES;
 export const durationOf = (meta) => meta.frames / meta.sample_rate;
 
 /**
- * The index of the coarsest level with at least `2 * columns` entries (two entries per column avoids the
- * periodic taller-spike pattern); level 0 if none has. `columns` are device pixels.
+ * The index of the coarsest level with at least `2 * columns` entries in the window of `spanSec` seconds
+ * (two entries per column avoids the periodic taller-spike pattern); level 0 if none has. `columns` are
+ * device pixels; the whole track is the window of `durationOf(meta)`.
  * @param {SpectrumMeta} meta
  * @param {number} columns
+ * @param {number} spanSec
  */
-export function pickLevel(meta, columns) {
+export function pickLevel(meta, columns, spanSec) {
   for (let i = meta.levels.length - 1; i >= 0; i--) {
-    if (meta.levels[i].entries >= 2 * columns) return i;
+    if (meta.levels[i].per_second * spanSec >= 2 * columns) return i;
   }
   return 0;
 }
 
-/** The tile indexes of level `level` (an index), in order. @param {SpectrumMeta} meta @param {number} level @returns {number[]} */
-export function tilesFor(meta, level) {
-  const n = meta.levels[level]?.tiles ?? 0;
-  return Array.from({ length: n }, (_, i) => i);
+/**
+ * The tile indexes of level `level` (an index) that the window [startSec, endSec) reads, in order: none
+ * for a window outside the track. Covers every entry `columnsOf` reads for that window.
+ * @param {SpectrumMeta} meta
+ * @param {number} level
+ * @param {number} startSec
+ * @param {number} endSec
+ * @returns {number[]}
+ */
+export function tilesCovering(meta, level, startSec, endSec) {
+  const { entries, per_second: ps } = meta.levels[level];
+  const lo = Math.max(0, Math.floor(startSec * ps));
+  const hi = Math.min(entries, Math.ceil(endSec * ps));
+  if (hi <= lo) return [];
+  const first = Math.floor(lo / meta.tile_entries);
+  const last = Math.floor((hi - 1) / meta.tile_entries);
+  return Array.from({ length: last - first + 1 }, (_, i) => first + i);
 }
 
 /**
- * Fold the tiles of level `level` (an index; all tiles, in order) into `columns` columns spanning `durationSec`:
+ * Fold the tiles of level `level` (an index; `tiles[i]` is tile number i, so a window needs only the tiles
+ * it reads and may leave the others holes) into `columns` columns spanning the window [startSec, endSec):
  * the peak is the max peak, a band's energy the mean of its linear energies over the entries of the column.
- * A missing or short tile draws zeros.
+ * A missing or short tile draws zeros, and so does a column outside the track (a window may reach past
+ * either end). The whole track is the window [0, durationOf(meta)].
  * @param {Uint8Array[]} tiles
  * @param {SpectrumMeta} meta
  * @param {number} level
  * @param {number} columns
- * @param {number} durationSec
+ * @param {number} startSec
+ * @param {number} endSec
  * @returns {Columns}
  */
-export function columnsOf(tiles, meta, level, columns, durationSec) {
+export function columnsOf(tiles, meta, level, columns, startSec, endSec) {
   const bandCount = meta.bands;
   const stride = meta.entry_bytes;
   const perTile = meta.tile_entries;
   const { entries, per_second: ps } = meta.levels[level];
   const peak = new Float64Array(columns);
   const bands = new Float64Array(columns * bandCount);
-  const perColumn = (durationSec * ps) / columns; // entries a column spans
+  const perColumn = ((endSec - startSec) * ps) / columns; // entries a column spans
+  const first = startSec * ps; // the entry the window starts at (negative before the track)
+  const trackSec = durationOf(meta);
   for (let c = 0; c < columns; c++) {
-    let lo = Math.ceil(c * perColumn);
-    let hi = Math.min(entries, Math.ceil((c + 1) * perColumn));
+    const at = first + c * perColumn;
+    if (at + perColumn <= 0 || at / ps >= trackSec) continue; // before the start or past the end: nothing there
+    let lo = Math.ceil(at);
+    let hi = Math.min(entries, Math.ceil(first + (c + 1) * perColumn));
     if (hi <= lo) {
-      lo = Math.max(0, Math.min(entries - 1, Math.floor(c * perColumn)));
+      lo = Math.max(0, Math.min(entries - 1, Math.floor(at)));
       hi = lo + 1;
     }
+    lo = Math.max(0, lo);
     let count = 0;
     for (let i = lo; i < hi; i++) {
       const t = Math.floor(i / perTile);

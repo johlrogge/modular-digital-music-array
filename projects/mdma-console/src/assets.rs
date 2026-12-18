@@ -228,6 +228,16 @@ const ASSETS: &[Asset] = &[
         body: include_str!("../static/js/overview.js"),
     },
     Asset {
+        path: "js/editorLogic.js",
+        content_type: JS,
+        body: include_str!("../static/js/editorLogic.js"),
+    },
+    Asset {
+        path: "js/editorView.js",
+        content_type: JS,
+        body: include_str!("../static/js/editorView.js"),
+    },
+    Asset {
         path: "js/editorKeys.js",
         content_type: JS,
         body: include_str!("../static/js/editorKeys.js"),
@@ -482,7 +492,8 @@ mod tests {
     // Raised 210 to 211 KiB with the listen-along estimator (#233) merged in; measured 215693 B
     // Raised 211 to 217 KiB with the grid editor mode shell (1e-1); measured 221241 B
     // Raised 217 to 222 KiB with the shared console helpers merged in; measured 227083 B
-    const JS_BUDGET_GZ: usize = 222 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 222 to 230 KiB with the editor's scrolling zoomed view (1e-2); measured 234971 B
+    const JS_BUDGET_GZ: usize = 230 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

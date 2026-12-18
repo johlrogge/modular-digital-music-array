@@ -1,0 +1,211 @@
+// The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
+// pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
+import { DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+
+function eq(actual, expected) {
+  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== e) throw new Error("expected " + e + ", got " + a);
+}
+
+/** The lists of a 120 BPM grid in 4/4 with the first beat at 100 ms, over `durationMs` (the node's `lines`). */
+function gridOf(durationMs, bpm = 120, bars = 4, perPhrase = 16) {
+  const beat = 60000 / bpm;
+  const every = (n) => Array.from({ length: Math.floor((durationMs - 100) / (beat * n)) + 1 }, (_, i) => Math.round(100 + i * beat * n));
+  return { beats_ms: every(1), bars_ms: every(bars), phrases_ms: every(bars * perPhrase) };
+}
+
+Deno.test("zoom: steps 4/8/16/32/64 seconds, 16 by default", () => {
+  eq(ZOOMS, [4, 8, 16, 32, 64]);
+  eq(DEFAULT_ZOOM, 16);
+});
+
+Deno.test("zoom in is the next tighter step and zoom out the next wider, both stop at the ends", () => {
+  eq(zoomBy(16, 1), 8);
+  eq(zoomBy(16, -1), 32);
+  eq(zoomBy(4, 1), 4);
+  eq(zoomBy(64, -1), 64);
+  eq([4, 8, 16, 32, 64].map((z) => zoomBy(z, 1)), [4, 4, 8, 16, 32]);
+  eq([4, 8, 16, 32, 64].map((z) => zoomBy(z, -1)), [8, 16, 32, 64, 64]);
+});
+
+Deno.test("zoom: a value that is not a step counts as the nearest one", () => {
+  eq(zoomBy(15, 1), 8);
+  eq(zoomBy(100, -1), 64);
+  eq(zoomBy(0, 1), 4);
+});
+
+Deno.test("the window is the zoom wide with the cursor in the middle", () => {
+  eq(viewWindow(60000, 16), { fromMs: 52000, toMs: 68000 });
+  eq(viewWindow(0, 4), { fromMs: -2000, toMs: 2000 }); // it may reach before the start
+  eq(viewWindow(500, 16).toMs - viewWindow(500, 16).fromMs, 16000);
+});
+
+Deno.test("xOf and msAt are inverse along the view, and a click is kept within the track", () => {
+  const win = viewWindow(60000, 16);
+  eq(xOf(60000, win, 1000), 500); // the cursor is in the middle
+  eq(xOf(52000, win, 1000), 0);
+  eq(xOf(68000, win, 1000), 1000);
+  eq(msAt(500, win, 1000, 200000), 60000);
+  eq(msAt(250, win, 1000, 200000), 56000);
+  eq(msAt(0, viewWindow(1000, 16), 800, 200000), 0); // before the start of the track: the start
+  eq(msAt(800, viewWindow(199000, 16), 800, 200000), 200000); // past its end: the end
+});
+
+Deno.test("the overview marks the window, within the track", () => {
+  eq(overviewRect(viewWindow(60000, 16), 200000), { from_ms: 52000, to_ms: 68000 });
+  eq(overviewRect(viewWindow(1000, 16), 200000), { from_ms: 0, to_ms: 9000 });
+  eq(overviewRect(viewWindow(199000, 16), 200000), { from_ms: 191000, to_ms: 200000 });
+});
+
+Deno.test("hot cue index to letter: pad 0 is A, up to H, nothing else is a letter", () => {
+  eq([0, 1, 2, 3, 4, 5, 6, 7].map(hotCueLetter).join(""), "ABCDEFGH");
+  eq([hotCueLetter(8), hotCueLetter(-1), hotCueLetter(null), hotCueLetter(undefined), hotCueLetter(1.5)], [null, null, null, null, null]);
+});
+
+Deno.test("cue markers: a hot cue says its letter, a loop L, a memory cue nothing", () => {
+  eq(cueText({ at_ms: 0, kind: "hot", index: 2 }), "C");
+  eq(cueText({ at_ms: 0, kind: "hot", index: null }), "•");
+  eq(cueText({ at_ms: 0, kind: "hot", index: 9 }), "•");
+  eq(cueText({ at_ms: 0, kind: "loop", index: null }), "L");
+  eq(cueText({ at_ms: 0, kind: "memory", index: null }), "");
+});
+
+Deno.test("pages: the fixed time pages the window touches, as wide as the view, at their x", () => {
+  // 16 s window centred on 60 s: 52 s to 68 s; pages of 16 s: [48,64) and [64,80)
+  eq(pagesOf(viewWindow(60000, 16), 1000, 200000), [
+    { startSec: 48, endSec: 64, x: -250 },
+    { startSec: 64, endSec: 80, x: 750 },
+  ]);
+  // the window is exactly the page: one page, at 0
+  eq(pagesOf(viewWindow(56000, 16), 1000, 200000), [{ startSec: 48, endSec: 64, x: 0 }]);
+});
+
+Deno.test("pages: scrolling only moves x, pages are the same ones until the window leaves them", () => {
+  const at = (cursorMs) => pagesOf(viewWindow(cursorMs, 16), 1000, 200000);
+  eq(at(60000).map((p) => p.startSec), [48, 64]);
+  eq(at(64000).map((p) => p.startSec), [48, 64]);
+  eq(at(64000)[0].x - at(60000)[0].x, -250); // 4 s of 16 over 1000 px
+  eq(at(72000).map((p) => p.startSec), [64]);
+  eq(at(80000).map((p) => p.startSec), [64, 80]);
+});
+
+Deno.test("pages: none outside the track, so the start and the end of the track fetch nothing before or after it", () => {
+  eq(pagesOf(viewWindow(0, 16), 1000, 200000).map((p) => p.startSec), [0]); // -8 s..8 s: page -1 is outside
+  eq(pagesOf(viewWindow(200000, 16), 1000, 200000).map((p) => p.startSec), [192]); // 192..208 reads 192..200
+  eq(pagesOf(viewWindow(-50000, 16), 1000, 200000), []);
+  eq(pagesOf(viewWindow(500000, 16), 1000, 200000), []);
+  eq(pagesOf(viewWindow(10000, 16), 1000, 0), []); // a track of no known length
+});
+
+Deno.test("pages: a page of another zoom is another page", () => {
+  eq(pagesOf(viewWindow(60000, 4), 1000, 200000).map((p) => [p.startSec, p.endSec]), [[56, 60], [60, 64]]);
+  eq(pagesOf(viewWindow(60000, 64), 1000, 200000).map((p) => [p.startSec, p.endSec]), [[0, 64], [64, 128]]);
+});
+
+Deno.test("neighbours: the pages before and after those shown, only within the track", () => {
+  const near = (cursorMs, durationMs = 200000) => neighbourPages(pagesOf(viewWindow(cursorMs, 16), 1000, durationMs), durationMs).map((p) => p.startSec);
+  eq(near(60000), [32, 80]); // shown: 48 and 64
+  eq(near(8000), [16]); // shown: 0; nothing before the start
+  eq(near(196000), [160]); // shown: 176 and 192; nothing after the end
+  eq(near(10000, 0), []); // no pages shown, none next to them
+});
+
+Deno.test("pages: a cursor between whole ms does not move the page boundaries", () => {
+  for (const cursorMs of [60000.3, 60000.1 + 0.2, 123456.789]) {
+    for (const p of pagesOf(viewWindow(cursorMs, 16), 1000, 200000)) eq(p.startSec % 16, 0);
+  }
+});
+
+Deno.test("lines: phrase over bar over beat, each time once at its strongest kind", () => {
+  const grid = { beats_ms: [100, 600, 1100, 1600, 2100], bars_ms: [100, 2100], phrases_ms: [100] };
+  eq(visibleLines(grid, { fromMs: 0, toMs: 3000 }, 3000, 0), [
+    { ms: 100, kind: "phrase" },
+    { ms: 600, kind: "beat" },
+    { ms: 1100, kind: "beat" },
+    { ms: 1600, kind: "beat" },
+    { ms: 2100, kind: "bar" },
+  ]);
+});
+
+Deno.test("lines: only those in the window, the ends included, in time order", () => {
+  const grid = gridOf(60000);
+  const lines = visibleLines(grid, { fromMs: 5100, toMs: 7100 }, 4000, 0);
+  eq(lines.map((l) => l.ms), [5100, 5600, 6100, 6600, 7100]);
+  eq(lines.map((l) => l.kind), ["beat", "beat", "bar", "beat", "beat"]); // a bar every 2000 ms from 100: 4100, 6100
+});
+
+Deno.test("lines: beats too dense for the zoom are dropped whole, every bar is kept", () => {
+  // 64 s over 300 px: a beat (500 ms) is 2.3 px, a bar 9.4 px
+  const grid = gridOf(70000);
+  const win = { fromMs: 0, toMs: 64000 };
+  const lines = visibleLines(grid, win, 300);
+  eq(lines.some((l) => l.kind === "beat"), false); // never every second beat: that would look like another tempo
+  const inWin = (list) => list.filter((ms) => ms <= 64000);
+  eq(lines.map((l) => l.ms), inWin(grid.bars_ms));
+  eq(lines.filter((l) => l.kind === "phrase").map((l) => l.ms), inWin(grid.phrases_ms));
+});
+
+Deno.test("lines: bars too dense as well leave only the phrases", () => {
+  // 64 s over 100 px: a bar (2000 ms) is 3.1 px, a phrase 50 px
+  const grid = gridOf(70000);
+  const lines = visibleLines(grid, { fromMs: 0, toMs: 64000 }, 100);
+  eq(lines, [{ ms: 100, kind: "phrase" }, { ms: 32100, kind: "phrase" }]);
+});
+
+Deno.test("lines: far enough apart, every beat is kept; the rule is the gap in px, not the zoom", () => {
+  const grid = gridOf(70000);
+  const win = { fromMs: 0, toMs: 16000 };
+  const roomy = visibleLines(grid, win, 1000); // a beat is 31 px
+  eq(roomy.map((l) => l.ms), grid.beats_ms.filter((ms) => ms <= 16000));
+  eq(visibleLines(grid, win, 160).some((l) => l.kind === "beat"), false); // a beat is 5 px: under the default gap
+  eq(visibleLines(grid, win, 160, 4).length, roomy.length); // with a 4 px gap they all show
+  eq(MIN_BEAT_GAP_PX, 6);
+});
+
+Deno.test("lines: whole-ms rounding that alternates the gaps does not flip the verdict while scrolling", () => {
+  // beats 344 and 345 ms apart; the gap limit is 344.5 ms: 6 px at 600 px over 34.45 s
+  const beats_ms = Array.from({ length: 400 }, (_, i) => 100 + i * 344 + Math.floor(i / 2));
+  const gaps = new Set(beats_ms.slice(1).map((ms, i) => ms - beats_ms[i]));
+  eq([...gaps].sort(), [344, 345]);
+  const grid = { beats_ms, bars_ms: [], phrases_ms: [] };
+  const verdicts = new Set();
+  for (let cursorMs = 5000; cursorMs < 130000; cursorMs += 370) {
+    verdicts.add(visibleLines(grid, viewWindow(cursorMs, 34.45), 600).some((l) => l.kind === "beat"));
+  }
+  eq(verdicts.size, 1);
+});
+
+Deno.test("lines: the same grid thins the same way at any pixel ratio", () => {
+  const grid = gridOf(70000);
+  const at = (dpr) => sceneOf({ win: viewWindow(32000, 64), widthPx: 300 * dpr, dpr, durationMs: 70000, grid, cues: [] }).lines.map((l) => l.kind);
+  eq(at(2), at(1));
+  eq(at(1).includes("beat"), false);
+  const roomy = (dpr) => sceneOf({ win: viewWindow(8000, 16), widthPx: 1000 * dpr, dpr, durationMs: 70000, grid, cues: [] }).lines.length;
+  eq(roomy(2), roomy(1));
+});
+
+Deno.test("lines: scrolling does not change what is thinned", () => {
+  const grid = gridOf(70000);
+  for (const c of [1000, 20000, 20250, 35000, 50000]) {
+    const kinds = visibleLines(grid, viewWindow(c, 64), 300).map((l) => l.kind);
+    eq(kinds.includes("beat"), false);
+    eq(kinds.includes("bar"), true);
+  }
+});
+
+Deno.test("lines: a track without a grid has empty line lists", () => {
+  eq(gridLines({ grid: null }), NO_LINES);
+  eq(NO_LINES, { beats_ms: [], bars_ms: [], phrases_ms: [] });
+  eq(visibleLines(gridLines({ grid: null }), { fromMs: 0, toMs: 16000 }, 1000), []);
+  const grid = gridOf(1000);
+  eq(gridLines({ grid }), grid);
+});
+
+Deno.test("scene: the pages, lines and cues of a cursor, placed in device px, with the cursor in the middle", () => {
+  const grid = { beats_ms: [100, 600, 1100, 1600, 2100], bars_ms: [100, 2100], phrases_ms: [100] };
+  const cues = [{ at_ms: 1100, kind: "hot", index: 1 }, { at_ms: 1600, kind: "memory", index: null }, { at_ms: 30000, kind: "hot", index: 0 }];
+  const scene = sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid, cues });
+  eq(scene.pages, [{ startSec: 0, endSec: 4, x: 450 }]); // 0 s is 0.9 s into a 4 s window: 450 px of 2000
+  eq(scene.lines, [{ x: 500, kind: "phrase" }, { x: 750, kind: "beat" }, { x: 1000, kind: "beat" }, { x: 1250, kind: "beat" }, { x: 1500, kind: "bar" }]);
+  eq(scene.cues, [{ x: 1000, kind: "hot", text: "B" }, { x: 1250, kind: "memory", text: "" }]); // the cue at 30 s is out of the window
+});

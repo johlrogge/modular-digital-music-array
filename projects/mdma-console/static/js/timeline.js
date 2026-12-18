@@ -10,37 +10,25 @@
 // Shift+Left / Shift+Right go to the previous / next bar start and PageUp / PageDown to the previous /
 // next phrase start (both logic.js markTarget; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
 import { $, $$, actions, api, cachedPromise, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
-import { failure } from "./errors.js";
+import { callOr } from "./calls.js";
 import { clockText, fmt } from "./format.js";
 import { isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, transport } from "./player.js";
 import { leftAt, overview, phrasesOf, waveformRow } from "./overview.js";
+import { browserStorage, pref } from "./storage.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
 import { fracOf, nextRecheck, outcomeOf, rememberProfile, spanMs } from "./waveformDraw.js";
 
 const STEPS = [1, 4, 8, 16, 32];
-const STEP_KEY = "mdma-beat-step";
 const DEFAULT_STEP = 8;
 const NO_GRID = "No beat grid for this track";
-
-function readStep() {
-  try {
-    const n = Number(localStorage.getItem(STEP_KEY));
-    return STEPS.includes(n) ? n : DEFAULT_STEP;
-  } catch (e) {
-    return DEFAULT_STEP;
-  }
-}
+const stepPref = pref(browserStorage, "mdma-beat-step", STEPS.map(String), String(DEFAULT_STEP));
 
 let step = DEFAULT_STEP; // read from localStorage by init()
 
 function setStep(n) {
   step = n;
-  try {
-    localStorage.setItem(STEP_KEY, String(n));
-  } catch (e) {
-    /* storage is off: the choice lasts until the page reloads */
-  }
+  stepPref.write(String(n)); // without storage the choice lasts until the page reloads
   $$(".tl").forEach(paintSteps);
 }
 
@@ -118,14 +106,9 @@ function recheck(hash, attempt = 0) {
 }
 
 async function compute(hash) {
-  let state = null;
-  try {
-    state = outcomeOf(await requestWaveform(hash));
-    if (!state) toast("The node's answer to computing the waveform was not understood");
-  } catch (e) {
-    state = outcomeOf(null, e);
-    if (!state) toast(failure("compute the waveform", e));
-  }
+  // A refusal that says the node is too old is a state (outcomeOf), not an error to toast.
+  const { ok, value: state } = await callOr(toast, "compute the waveform", () => requestWaveform(hash).then(outcomeOf, (e) => outcomeOf(null, e) ?? Promise.reject(e)));
+  if (ok && !state) toast("The node's answer to computing the waveform was not understood");
   if (!state) return repaint(hash);
   computes.set(hash, state);
   if (state === "queued") recheck(hash);
@@ -258,7 +241,7 @@ export function timeline(li, t) {
  * across redraws and wire the preview keys. app.js calls it.
  */
 export function init() {
-  step = readStep();
+  step = Number(stepPref.read());
   let previewed = null; // the hash previewed at the last player event
   on("player", () => {
     const now = store.player.preview ? store.player.now : null;

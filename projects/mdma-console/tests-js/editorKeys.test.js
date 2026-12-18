@@ -17,6 +17,24 @@ Deno.test("no key leaks to the page while the editor is open, and none has its d
   same(keyRoute(key("G", { shiftKey: true })), "contain");
 });
 
+Deno.test("+ and = zoom in, - zooms out: also typed with Shift (a US +), never with Alt", () => {
+  same(keyRoute(key("+")), "zoom-in");
+  same(keyRoute(key("+", { shiftKey: true })), "zoom-in");
+  same(keyRoute(key("=")), "zoom-in");
+  same(keyRoute(key("-")), "zoom-out");
+  same(keyRoute(key("-", { altKey: true })), "contain");
+  same(keyRoute(key("+"), true), "pass"); // a menu over the editor keeps them
+});
+
+Deno.test("Ctrl+- and Ctrl++ stay the browser's own zoom", () => {
+  same(keyRoute(key("-", { ctrlKey: true })), "browser");
+  same(keyRoute(key("+", { metaKey: true })), "browser");
+});
+
+Deno.test("a key named like an object property is just a key", () => {
+  for (const k of ["constructor", "toString", "__proto__"]) same(keyRoute(key(k)), "contain");
+});
+
 Deno.test("Tab and Shift+Tab keep their default: they move between the editor's controls", () => {
   same(keyRoute(key("Tab")), "contain");
   same(keyRoute(key("Tab", { shiftKey: true })), "contain");

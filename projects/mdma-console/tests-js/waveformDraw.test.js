@@ -2,8 +2,11 @@
 // A fake 2D context records what is drawn; fetch is stubbed and counted; storage is a fake. Nothing touches a page.
 import {
   BG,
+  CUE_COLOUR,
   DIM,
+  LINE_STYLE,
   NEUTRAL_ON_DARK,
+  paintScroll,
   PROFILE_KEY,
   RECHECK_MS,
   renderColumns,
@@ -17,7 +20,8 @@ import {
   outcomeOf,
   devicePx,
 } from "../static/js/waveformDraw.js";
-import { loadSpectrum, prepareSurface, forgetSpectra, releaseSpectrum, requestWaveform, retainSpectrum, surfaceCount } from "../static/js/waveform.js";
+import { KEEP_PAGES, loadSpectrum, pageCount, preparePage, prepareSurface, forgetSpectra, releaseSpectrum, requestWaveform, retainSpectrum, surfaceCount } from "../static/js/waveform.js";
+import { safeStorage } from "../static/js/storage.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -86,6 +90,42 @@ Deno.test("paintFrame: draws the surface once, dims exactly the played part", ()
   eq(over.ops.at(-1), ["fillRect", DIM, 0, 0, 100, 40]);
 });
 
+Deno.test("paintScroll: background, pages, lines weakest to strongest as given, cue markers, the cursor last and centred", () => {
+  const ctx = fakeCtx();
+  ctx.fillText = (...a) => ctx.ops.push(["fillText", ctx.fillStyle, ...a]);
+  paintScroll(ctx, {
+    width: 200,
+    height: 100,
+    dpr: 1,
+    cursor: "#123456",
+    pages: [{ surface: "P0", x: -50 }, { surface: "P1", x: 150 }],
+    lines: [{ x: 10, kind: "beat" }, { x: 50, kind: "bar" }, { x: 90, kind: "phrase" }],
+    cues: [{ x: 120, kind: "hot", text: "B" }, { x: 160, kind: "memory", text: "" }],
+  });
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 200, 100],
+    ["drawImage", -50, 0],
+    ["drawImage", 150, 0],
+    ["fillRect", LINE_STYLE.beat.colour, 10, 0, 1, 100],
+    ["fillRect", LINE_STYLE.bar.colour, 49, 0, 2, 100],
+    ["fillRect", LINE_STYLE.phrase.colour, 89, 0, 3, 100],
+    ["fillRect", CUE_COLOUR.hot, 120, 0, 1, 100],
+    ["fillRect", CUE_COLOUR.hot, 120, 0, 16, 16],
+    ["fillText", BG, "B", 128, 8],
+    ["fillRect", CUE_COLOUR.memory, 160, 0, 1, 100],
+    ["fillRect", CUE_COLOUR.memory, 160, 84, 16, 16],
+    ["fillRect", "#123456", 99, 0, 2, 100],
+  ]);
+});
+
+Deno.test("paintScroll: a strip with no pages is the plain background with its lines; widths scale with the pixel ratio", () => {
+  const ctx = fakeCtx();
+  ctx.fillText = () => {};
+  paintScroll(ctx, { width: 400, height: 200, dpr: 2, cursor: "#fff", pages: [], lines: [{ x: 100, kind: "bar" }], cues: [] });
+  eq(ctx.ops.some((o) => o[0] === "drawImage"), false);
+  eq(ctx.ops[1], ["fillRect", LINE_STYLE.bar.colour, 98, 0, 4, 200]);
+});
+
 Deno.test("span: the spectrum's duration when there is one, the player's total otherwise", () => {
   eq(spanMs({ frames: 441000, sample_rate: 44100 }, 99999), 10000);
   eq(spanMs(null, 99999), 99999);
@@ -117,19 +157,20 @@ const memory = (init = {}) => {
   return { getItem: (k) => data[k] ?? null, setItem: (k, v) => void (data[k] = String(v)), data };
 };
 const throwing = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); } };
+const stored = (get) => safeStorage(get);
 
 Deno.test("profile choice: the remembered one, else the active one", () => {
-  eq(chosenProfile(profiles, () => memory({ [PROFILE_KEY]: "xone" })).id, "xone");
-  eq(chosenProfile(profiles, () => memory()).id, "cdj-3");
-  eq(chosenProfile(profiles, () => memory({ [PROFILE_KEY]: "gone" })).id, "cdj-3");
+  eq(chosenProfile(profiles, stored(() => memory({ [PROFILE_KEY]: "xone" }))).id, "xone");
+  eq(chosenProfile(profiles, stored(() => memory())).id, "cdj-3");
+  eq(chosenProfile(profiles, stored(() => memory({ [PROFILE_KEY]: "gone" }))).id, "cdj-3");
 });
 
 Deno.test("profile choice: works when storage throws (reading, getting it, writing)", () => {
-  eq(chosenProfile(profiles, () => throwing).id, "cdj-3");
-  eq(chosenProfile(profiles, () => { throw new Error("no storage"); }).id, "cdj-3");
-  rememberProfile("xone", () => throwing); // must not throw
+  eq(chosenProfile(profiles, stored(() => throwing)).id, "cdj-3");
+  eq(chosenProfile(profiles, stored(() => { throw new Error("no storage"); })).id, "cdj-3");
+  rememberProfile("xone", stored(() => throwing)); // must not throw
   const m = memory();
-  rememberProfile("xone", () => m);
+  rememberProfile("xone", stored(() => m));
   eq(m.data[PROFILE_KEY], "xone");
 });
 
@@ -275,6 +316,72 @@ Deno.test("a server error loading the spectrum is thrown with its status and ask
       eq(e.status, 500);
     }
     eq(calls.length, 2);
+  });
+});
+
+// ---------------------------------------------------------------- the scrolling view's pages
+
+// 20000 entries at 150/s: 133 s, five tiles at level 0 (27.3 s each); a 16 s page at 1000 px reads level 0
+const longMeta = { ...metaBody, frames: Math.round((20000 / 150) * 44100), entries: 20000, levels: Array.from({ length: 9 }, (_, i) => ({ level: i, per_second: 150 / 2 ** i, entries: Math.ceil(20000 / 2 ** i), tiles: Math.ceil(Math.ceil(20000 / 2 ** i) / TILE) })) };
+const serveLong = (url) => (url.endsWith("/meta") ? new Response(JSON.stringify(longMeta)) : new Response(new Uint8Array(TILE * (1 + BANDS)).fill(100)));
+const tileCalls = (calls) => calls.filter((u) => !u.endsWith("/meta"));
+const onePlain = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+const makeSurface = (w, h) => ({ w, h, getContext: () => fakeCtx() });
+
+Deno.test("scrolling pages: each tile is fetched once, however many pages and redraws read it", async () => {
+  await withFetch(serveLong, async (calls) => {
+    // pages of 16 s: [0,16) reads tile 0, [16,32) tiles 0 and 1, [32,48) tile 1, [48,64) tiles 1 and 2
+    for (let round = 0; round < 3; round++) {
+      for (const page of [0, 1, 2, 3]) await preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, page * 16, (page + 1) * 16);
+    }
+    const asked = tileCalls(calls);
+    eq(asked.length, new Set(asked).size); // none twice
+    eq(asked.map((u) => u.split("/").slice(-2).join("/")).sort(), ["0/0", "0/1", "0/2"]);
+  });
+});
+
+Deno.test("scrolling pages: only the tiles of the window are asked for, the other tiles of the track are not", async () => {
+  await withFetch(serveLong, async (calls) => {
+    await preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, 100, 116); // entries 15000..17400: tile 3 and 4
+    eq(tileCalls(calls).map((u) => u.split("/").slice(-2).join("/")).sort(), ["0/3", "0/4"]);
+  });
+});
+
+Deno.test("scrolling pages: the same page is the same surface, and the size and profile make another", async () => {
+  await withFetch(serveLong, async () => {
+    const a = await preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, 0, 16);
+    eq((await preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, 0, 16)).surface === a.surface, true);
+    eq((await preparePage("/spectra/v1/abc", onePlain, 800, 100, makeSurface, 0, 16)).surface === a.surface, false);
+    eq((await preparePage("/spectra/v1/abc", { ...onePlain, id: "q" }, 1000, 100, makeSurface, 0, 16)).surface === a.surface, false);
+  });
+});
+
+Deno.test("scrolling pages: a small LRU, the least recently used page goes, tiles stay with the spectrum", async () => {
+  await withFetch(serveLong, async (calls) => {
+    const page = (i) => preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, i * 16, (i + 1) * 16);
+    const first = await page(0);
+    for (let i = 1; i < KEEP_PAGES; i++) await page(i);
+    eq(pageCount(), KEEP_PAGES);
+    await page(0); // used again: now the newest
+    await page(KEEP_PAGES); // one too many: page 1 goes, not page 0
+    eq(pageCount(), KEEP_PAGES);
+    eq((await page(0)).surface === first.surface, true);
+    const before = calls.length;
+    await page(1); // rendered again, but from the tiles it already has
+    eq(calls.length, before);
+  });
+});
+
+Deno.test("scrolling pages: a track without a spectrum has none, and the overview's surface is a separate cache", async () => {
+  await withFetch(() => new Response("{}", { status: 404 }), async () => {
+    eq(await preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, 0, 16), null);
+  });
+  await withFetch(serveLong, async () => {
+    await prepareSurface("/spectra/v1/abc", onePlain, 1000, 100, makeSurface);
+    await preparePage("/spectra/v1/abc", onePlain, 1000, 100, makeSurface, 0, 16);
+    eq([surfaceCount(), pageCount()], [1, 1]);
+    forgetSpectra();
+    eq([surfaceCount(), pageCount()], [0, 0]);
   });
 });
 

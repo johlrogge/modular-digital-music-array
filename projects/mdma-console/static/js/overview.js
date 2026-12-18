@@ -7,13 +7,34 @@
 // The waveform is rendered off screen when the width or profile is new and copied to the canvas on every
 // paint (waveform.js caches the tiles and surfaces), so a redraw per player event only copies a surface.
 import { h } from "./core.js";
+import { debounce, latest } from "./flow.js";
 import { prepareSurface, releaseSpectrum, retainSpectrum } from "./waveform.js";
 import { chosenProfile, computeNote, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
 
-const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
+export const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
 
 /** A resize settles for this long before the waveform is rendered at the new size (a drag fires many). */
-const RESIZE_MS = 120;
+export const RESIZE_MS = 120;
+
+/**
+ * What every strip with a waveform holds while it is on screen: its spectrum `url` (when it has one) is retained, so
+ * other tracks' spectra do not evict it, and its size is observed, `onResize` running once the size has settled for
+ * RESIZE_MS. Returns release(), which lets go of both and can be called more than once.
+ * @param {{ el: Element, url: string | null, onResize: () => void }} strip
+ */
+export function holdStrip({ el, url, onResize }) {
+  let held = !!url;
+  if (url) retainSpectrum(url);
+  const settle = debounce(onResize, RESIZE_MS);
+  const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(settle);
+  if (ro) ro.observe(el);
+  return () => {
+    if (held) releaseSpectrum(/** @type {string} */ (url));
+    held = false;
+    settle.cancel();
+    if (ro) ro.disconnect();
+  };
+}
 
 /** The style that puts a marker at `ms` along a strip of `span` ms: the one rule for phrase lines, cues and pins. */
 export const leftAt = (ms, span) => "left:" + fracOf(ms, span) * 100 + "%";
@@ -70,11 +91,9 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
   let profile = meta ? chosenProfile(spec.profiles) : null;
   let shown = null; // { surface, w, h, id } on the canvas now
   let played = 0;
-  let renderSeq = 0; // the newest render wins: an older one finishing late must not overwrite it
+  const nextRender = latest(); // the newest render wins: an older one finishing late must not overwrite it
   let stopped = false;
-  let held = false; // the spectrum is retained (start() was called, stop() was not)
-  let ro = null; // the size observer, when there is a waveform
-  let settle = null; // the timer of the debounced render
+  let release = () => {}; // lets go of what start() holds
   const frame = () => shown && paintFrame(canvas.getContext("2d"), shown.surface, shown.w, shown.h, played);
   const render = async () => {
     const cssW = el.clientWidth;
@@ -82,7 +101,7 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
     const dpr = window.devicePixelRatio || 1;
     const [w, hh] = [devicePx(cssW, dpr), devicePx(el.clientHeight, dpr)];
     if (shown && shown.w === w && shown.h === hh && shown.id === profile.id) return;
-    const ticket = ++renderSeq;
+    const fresh = nextRender();
     const id = profile.id;
     let done;
     try {
@@ -92,7 +111,7 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
       if (!stopped && el.isConnected) onFail(e);
       return;
     }
-    if (!done || ticket !== renderSeq || stopped || !el.isConnected) return;
+    if (!done || !fresh() || stopped || !el.isConnected) return;
     canvas.width = w; // sizing clears the canvas
     canvas.height = hh;
     shown = { surface: done.surface, w, h: hh, id };
@@ -102,17 +121,7 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
   return {
     el,
     start() {
-      if (meta) {
-        retainSpectrum(spec.url); // on screen: not evicted by other tracks' spectra until stop()
-        held = true;
-      }
-      if (meta && typeof ResizeObserver !== "undefined") {
-        ro = new ResizeObserver(() => {
-          clearTimeout(settle);
-          settle = setTimeout(render, RESIZE_MS);
-        });
-        ro.observe(el);
-      }
+      release = holdStrip({ el, url: meta ? spec.url : null, onResize: render });
       render();
     },
     paint({ head: headFrac, played: playedFrac }, visible = null) {
@@ -134,10 +143,7 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
     profile: () => profile,
     stop() {
       stopped = true;
-      if (held) releaseSpectrum(spec.url);
-      held = false;
-      clearTimeout(settle);
-      if (ro) ro.disconnect();
+      release();
     },
   };
 }

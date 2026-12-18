@@ -2,9 +2,11 @@
 // Drawing the overview waveform (ADR-054 section 5, ADR-067 section 10) and the small rules around it.
 // Nothing here touches the page: the functions take a 2D context (a fake one in the tests), a storage
 // getter or plain values. The strip is always dark, like a CDJ screen, in both themes.
+import { browserStorage, pref } from "./storage.js";
 import { blend, displayEnergy, layeredHeights, parseColours, durationOf } from "./waveformLogic.js";
 
 /**
+ * @typedef {import("./storage.js").Store} Store
  * @typedef {import("./waveformLogic.js").WaveformProfile} WaveformProfile
  * @typedef {import("./waveformLogic.js").WaveformProfiles} WaveformProfiles
  * @typedef {import("./waveformLogic.js").Columns} Columns
@@ -84,6 +86,53 @@ export function paintFrame(ctx, surface, width, height, frac) {
   }
 }
 
+/** Per kind of line: its colour and its width in css px. Phrase lines are the strongest, then bars, then beats. */
+export const LINE_STYLE = {
+  phrase: { colour: "rgba(255,255,255,0.95)", width: 3 },
+  bar: { colour: "rgba(255,255,255,0.6)", width: 2 },
+  beat: { colour: "rgba(255,255,255,0.25)", width: 1 },
+};
+/** Per kind of cue: the marker's colour; a hot cue's marker sits at the top with its letter, the others at the bottom. */
+export const CUE_COLOUR = { hot: "#ffb020", memory: "#ff4d4d", loop: "#3ddc97" };
+const MARKER_PX = 16; // css px: the side of a cue marker
+
+/**
+ * One frame of the scrolling view (ADR-067 section 2) from what editorLogic.js's sceneOf placed: the strip's
+ * background, the waveform pages (`surface` at `x`), the beat, bar and phrase lines, the cue markers (hot cues
+ * with their letter) and the cursor in the middle, in the colour `cursor`. `width` and `height` are device pixels,
+ * `dpr` the ratio the css sizes (line widths, markers) scale by; every `x` is in device pixels.
+ * @param {any} ctx a 2D context
+ * @param {{ width: number, height: number, dpr: number, cursor: string, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string }[] }} frame
+ */
+export function paintScroll(ctx, { width, height, dpr, cursor, pages, lines, cues }) {
+  const px = (/** @type {number} */ css) => Math.max(1, Math.round(css * dpr));
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, width, height);
+  for (const { surface, x } of pages) ctx.drawImage(surface, x, 0);
+  for (const { x, kind } of lines) {
+    const w = px(LINE_STYLE[kind].width);
+    ctx.fillStyle = LINE_STYLE[kind].colour;
+    ctx.fillRect(x - Math.floor(w / 2), 0, w, height);
+  }
+  const box = px(MARKER_PX);
+  ctx.font = px(11) + "px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const { x, kind, text } of cues) {
+    const top = kind === "hot" ? 0 : height - box;
+    ctx.fillStyle = CUE_COLOUR[kind];
+    ctx.fillRect(x, 0, px(1), height); // the cue's own line, at the start of its marker
+    ctx.fillRect(x, top, box, box);
+    if (text) {
+      ctx.fillStyle = BG;
+      ctx.fillText(text, x + box / 2, top + box / 2);
+    }
+  }
+  ctx.fillStyle = cursor;
+  const w = px(2);
+  ctx.fillRect(Math.round(width / 2) - Math.floor(w / 2), 0, w, height);
+}
+
 /** The one duration (ms) of waveform, phrase lines and seek: the spectrum's when there is one, else the player's. @param {SpectrumMeta | null} meta @param {number} totalMs */
 export const spanMs = (meta, totalMs) => (meta ? durationOf(meta) * 1000 : totalMs);
 
@@ -93,31 +142,18 @@ export const PROFILE_KEY = "mdma-waveform-profile";
 
 /**
  * The profile to draw with: the one remembered in this browser if the node still has it, else the node's active
- * one (else the first). `storage` is a getter so a browser that throws on access still works.
+ * one (else the first). Without storage it is the node's active one.
  * @param {WaveformProfiles} profiles
- * @param {() => Pick<Storage, "getItem">} [storage]
+ * @param {Pick<Store, "get" | "set">} [store]
  * @returns {WaveformProfile}
  */
-export function chosenProfile(profiles, storage = () => localStorage) {
-  /** @type {string | null} */
-  let id = null;
-  try {
-    id = storage().getItem(PROFILE_KEY);
-  } catch (e) {
-    /* no storage: the node's active profile */
-  }
-  const by = (/** @type {string | null} */ want) => profiles.profiles.find((p) => p.id === want);
-  return by(id) || by(profiles.active) || profiles.profiles[0];
+export function chosenProfile(profiles, store = browserStorage) {
+  const id = pref(store, PROFILE_KEY, profiles.profiles.map((p) => p.id), profiles.active).read();
+  return profiles.profiles.find((p) => p.id === id) || profiles.profiles[0];
 }
 
-/** Remember the choice in this browser (until profiles are per node, ADR-054 W5); lost silently without storage. @param {string} id @param {() => Pick<Storage, "setItem">} [storage] */
-export function rememberProfile(id, storage = () => localStorage) {
-  try {
-    storage().setItem(PROFILE_KEY, id);
-  } catch (e) {
-    /* the choice lasts until the page reloads */
-  }
-}
+/** Remember the choice in this browser (until profiles are per node, ADR-054 W5); lost silently without storage. @param {string} id @param {Pick<Store, "get" | "set">} [store] */
+export const rememberProfile = (id, store = browserStorage) => pref(store, PROFILE_KEY, [id], id).write(id);
 
 /* ------------------------------------------------------------ no spectrum yet: the Compute action */
 

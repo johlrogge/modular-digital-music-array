@@ -1,0 +1,149 @@
+// @ts-check
+// The beat grid editor's scrolling view as pure rules (ADR-067 section 2, ADR-040 section 4): which window the
+// cursor shows, which zoom steps there are, which waveform pages and which lines and cues fall in the window and
+// where, and where the overview marks it. No page, no network, no timers; editor.js draws what `sceneOf` places.
+// The node says where every line and cue is (the lists of the timeline); this only chooses which to show.
+//
+// The cursor stays in the middle: the window is `zoom` seconds wide with the cursor at its centre, and may reach
+// before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
+
+/**
+ * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
+ * @typedef {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms" | "bars_ms" | "phrases_ms">} GridLines the lists of a timeline's grid
+ * @typedef {"phrase" | "bar" | "beat"} LineKind
+ * @typedef {import("../../types/api.d.ts").ApiCue} Cue
+ */
+
+/** The zoom steps: seconds visible, tightest first. */
+export const ZOOMS = [4, 8, 16, 32, 64];
+export const DEFAULT_ZOOM = 16;
+
+/** Beat or bar lines closer than this (css px) are not drawn at all. A display rule only: the grid still has every beat. */
+export const MIN_BEAT_GAP_PX = 6;
+
+/** The lines of a track without a beat grid: none. */
+export const NO_LINES = /** @type {GridLines} */ ({ beats_ms: [], bars_ms: [], phrases_ms: [] });
+
+/** The lines of a timeline body: its grid's, none without a grid. @param {{ grid: GridLines | null }} data */
+export const gridLines = (data) => data.grid || NO_LINES;
+
+/**
+ * The zoom one step in (`dir` 1, fewer seconds) or out (-1, more), kept within ZOOMS. A zoom that is not a step
+ * counts as the nearest one.
+ * @param {number} zoom
+ * @param {1 | -1} dir
+ */
+export function zoomBy(zoom, dir) {
+  const nearest = ZOOMS.reduce((best, z) => (Math.abs(z - zoom) < Math.abs(best - zoom) ? z : best));
+  const at = ZOOMS.indexOf(nearest) - dir;
+  return ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, at))];
+}
+
+/** The window of `zoomSec` seconds with the cursor at its centre. @param {number} cursorMs @param {number} zoomSec @returns {Window} */
+export const viewWindow = (cursorMs, zoomSec) => ({ fromMs: cursorMs - zoomSec * 500, toMs: cursorMs + zoomSec * 500 });
+
+/** Where `ms` is along a view `widthPx` wide showing `win`. @param {number} ms @param {Window} win @param {number} widthPx */
+export const xOf = (ms, win, widthPx) => ((ms - win.fromMs) / (win.toMs - win.fromMs)) * widthPx;
+
+/** The track time (ms) under `x` in the view, within the track: where a click moves the cursor. @param {number} x @param {Window} win @param {number} widthPx @param {number} durationMs */
+export const msAt = (x, win, widthPx, durationMs) => Math.min(Math.max(0, durationMs), Math.max(0, win.fromMs + (x / widthPx) * (win.toMs - win.fromMs)));
+
+/**
+ * The overview's marking of the window ({ from_ms, to_ms } of overview paint), kept within the track.
+ * @param {Window} win
+ * @param {number} durationMs
+ */
+export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fromMs), to_ms: Math.min(durationMs, win.toMs) });
+
+/** The letter of a hot cue pad (index 0 is A, up to H); null for anything else. @param {number | null | undefined} index */
+export const hotCueLetter = (index) => (typeof index === "number" && Number.isInteger(index) && index >= 0 && index < 8 ? String.fromCharCode(65 + index) : null);
+
+/** What a cue's marker says: a hot cue its letter (a dot when it has no pad), a loop "L", a memory cue nothing. @param {Cue} cue */
+export const cueText = (cue) => (cue.kind === "hot" ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
+
+/**
+ * The fixed time pages the window touches within the track, as wide as the view (the window's width): page p is
+ * [p * width, (p + 1) * width), at `x` along the view. A scroll only changes x, and moves into the next page one
+ * at a time. The width is whole ms, so a cursor between ms does not move the page boundaries.
+ * @param {Window} win
+ * @param {number} widthPx
+ * @param {number} durationMs
+ * @returns {{ startSec: number, endSec: number, x: number }[]}
+ */
+export function pagesOf(win, widthPx, durationMs) {
+  const pageMs = Math.round(win.toMs - win.fromMs);
+  const from = Math.max(0, win.fromMs);
+  const to = Math.min(durationMs, win.toMs);
+  if (!(to > from)) return [];
+  const first = Math.floor(from / pageMs);
+  const last = Math.ceil(to / pageMs) - 1;
+  return Array.from({ length: last - first + 1 }, (_, i) => {
+    const p = first + i;
+    return { startSec: (p * pageMs) / 1000, endSec: ((p + 1) * pageMs) / 1000, x: Math.round(xOf(p * pageMs, win, widthPx)) };
+  });
+}
+
+/**
+ * The pages just before the first and just after the last of `pages` that lie within the track: the ones a scroll
+ * reaches next, to have ready before it does.
+ * @param {{ startSec: number, endSec: number }[]} pages as pagesOf gives them
+ * @param {number} durationMs
+ * @returns {{ startSec: number, endSec: number }[]}
+ */
+export function neighbourPages(pages, durationMs) {
+  if (!pages.length) return [];
+  const [first, last] = [pages[0], pages[pages.length - 1]];
+  const width = first.endSec - first.startSec;
+  return [
+    ...(first.startSec > 0 ? [{ startSec: first.startSec - width, endSec: first.startSec }] : []),
+    ...(last.endSec * 1000 < durationMs ? [{ startSec: last.endSec, endSec: last.endSec + width }] : []),
+  ];
+}
+
+/**
+ * The lines in the window, each time once at its strongest kind (phrase over bar over beat), in time order. A
+ * kind is drawn whole or not at all: when its closest two lines in the whole grid (not just the window: whole-ms
+ * rounding makes gaps alternate, and a per-window verdict would flip while scrolling) are nearer than `minGapPx`
+ * the whole kind is dropped (bars, then beats; phrases always stay), because a grid with some beats missing looks
+ * like another tempo. `widthPx` and `minGapPx` are in the same unit (css px).
+ * @param {GridLines} grid
+ * @param {Window} win
+ * @param {number} widthPx
+ * @param {number} [minGapPx]
+ * @returns {{ ms: number, kind: LineKind }[]}
+ */
+export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
+  const within = (/** @type {number[]} */ list) => list.filter((ms) => ms >= win.fromMs && ms <= win.toMs);
+  const minGapMs = (minGapPx * (win.toMs - win.fromMs)) / widthPx;
+  const roomy = (/** @type {number[]} */ list) => list.every((ms, i) => i === 0 || ms - list[i - 1] >= minGapMs); // the node's lists are in time order
+  /** @type {{ ms: number, kind: LineKind }[]} */
+  const lines = [];
+  const seen = new Set();
+  /** @param {number[]} list @param {LineKind} kind */
+  const add = (list, kind) => {
+    for (const ms of list) {
+      if (seen.has(ms)) continue; // a phrase start is also a bar and a beat: drawn once, as the phrase
+      seen.add(ms);
+      lines.push({ ms, kind });
+    }
+  };
+  add(within(grid.phrases_ms), "phrase");
+  if (roomy(grid.bars_ms)) add(within(grid.bars_ms), "bar");
+  if (roomy(grid.beats_ms)) add(within(grid.beats_ms), "beat");
+  return lines.sort((a, b) => a.ms - b.ms);
+}
+
+/**
+ * Everything the scrolling view draws for a window, as plain placements: the pages (to fetch and blit), the lines
+ * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines, cues: Cue[] }} view
+ */
+export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues }) {
+  return {
+    pages: pagesOf(win, widthPx, durationMs),
+    lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: Math.round(xOf(l.ms, win, widthPx)), kind: l.kind })),
+    cues: cues
+      .filter((c) => c.at_ms >= win.fromMs && c.at_ms <= win.toMs)
+      .map((c) => ({ x: Math.round(xOf(c.at_ms, win, widthPx)), kind: c.kind, text: cueText(c) })),
+  };
+}
