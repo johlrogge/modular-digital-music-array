@@ -4,7 +4,8 @@
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it). A click in either moves the cursor; + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
-// It edits nothing. Opening it and moving the cursor never touch playback; only Space does: it starts the
+// It edits nothing. Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
+// restarts a preview that plays, with or without a click along the grid): it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
 // stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
 // playhead (--ed-playhead) apart from the cursor, and leaving the editor ends it, but only a preview Space started (never one started from a list). The cursor is not a playhead:
@@ -14,7 +15,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, afterStart, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, viewWindow, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, toggleClick, viewWindow, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -73,6 +74,7 @@ export function openEditor(track, returnFocus) {
   let head = null; // the preview playhead as last drawn
   let mine = false; // the editor sent a preview and no stop since (true before the node has answered): editorLogic previewDecision
   let confirmed = false; // the node has answered that start
+  let click = false; // the metronome: the previews the editor starts tick along the grid (c; editorLogic toggleClick)
   const previewing = () => isPreviewOf(track.hash, store.player);
   // The playhead runs on player.js's clock: draw the scrolling view again when it moved (or appeared, or went),
   // not on every tick of nothing.
@@ -90,11 +92,12 @@ export function openEditor(track, returnFocus) {
   const time = h("span", { class: "ed-time num" });
   const zoomNote = h("span", { class: "ed-time num", title: "Visible: + zooms in, - zooms out", text: zoomSec + " s" });
   const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key" });
+  const clickNote = h("span", { class: "ed-time num", title: "c: the metronome, a click on every beat and a higher one on each bar's first, while listening", text: "click off" });
   const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
   const body = h("div", { class: "ed-overview" }, [h("span", { class: "kicker", text: "Loading" })]);
   const title = trackTitle(track);
   const el = h("div", { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" }, [
-    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
+    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, clickNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
     help,
     body,
   ]);
@@ -115,14 +118,23 @@ export function openEditor(track, returnFocus) {
     mine = confirmed = false;
     return actions.back();
   };
-  /** Space: stop or start the preview (editorLogic previewDecision). It starts at the cursor: the node seeks before any audio. Nothing else starts one. */
-  const togglePreview = () => {
-    if (previewDecision({ mine, previewing: previewing() }, "toggle") === "stop") return stopPreview();
+  /** Start (or restart) the preview at the cursor: the node seeks before any audio, and ticks along the grid when the click is on. */
+  const startPreview = () => {
     mine = true;
-    return actions.preview(track.hash, title, cursorMs).then((ok) => {
+    return actions.preview(track.hash, title, cursorMs, click).then((ok) => {
       // Ours only while the node says it plays: refused, replaced or already over, a later stop is not ours to send.
       ({ mine, confirmed } = afterStart({ mine, ok, previewing: previewing() }));
     });
+  };
+  /** Space: stop or start the preview (editorLogic previewDecision). Nothing else starts one but `c` restarting one that plays. */
+  const togglePreview = () => (previewDecision({ mine, previewing: previewing() }, "toggle") === "stop" ? stopPreview() : startPreview());
+  /** c: the click on or off; a preview that plays starts again from the cursor with or without it (editorLogic toggleClick). */
+  const toggleMetronome = () => {
+    const next = toggleClick({ click, mine, previewing: previewing(), hasGrid: !!loaded.grid });
+    if (next.refused) return toast(NO_GRID_FOR_CLICK);
+    ({ click } = next);
+    clickNote.textContent = click ? "click on" : "click off";
+    return next.restart ? startPreview() : undefined;
   };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
   const run = (effect, repeat) => {
@@ -136,6 +148,7 @@ export function openEditor(track, returnFocus) {
       repaint();
     } else if (!loaded) return;
     else if (effect === "preview") togglePreview();
+    else if (effect === "click") toggleMetronome();
     else if (effect.move) {
       const lines = motionLines(loaded, effect.move);
       const to = motionTarget(lines, cursorMs, effect.dir, effect.n);

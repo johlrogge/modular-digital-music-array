@@ -3,7 +3,8 @@ use nng_transport::{ExchangeError, ReqSlot};
 use playback_primitives::PositionMs;
 use std::time::Duration;
 use stream_source_protocol::{
-    AudioOutputConfig, AudioSinkInfo, OutputHealth, StreamCommand, StreamResponse, StreamTrackInfo,
+    AudioOutputConfig, AudioSinkInfo, Click, OutputHealth, StreamCommand, StreamResponse,
+    StreamTrackInfo,
 };
 
 use crate::error::ServerError;
@@ -97,7 +98,20 @@ impl StreamClient {
     }
 
     pub fn load(&self, content_hash: ContentHash) -> Result<(), ServerError> {
-        self.expect_ok(&StreamCommand::Load { content_hash })
+        self.load_with_click(content_hash, None)
+    }
+
+    /// Load `content_hash`, ticking along `click` while it plays. Every load sets the click, so
+    /// one without clears an earlier one.
+    pub fn load_with_click(
+        &self,
+        content_hash: ContentHash,
+        click: Option<Click>,
+    ) -> Result<(), ServerError> {
+        self.expect_ok(&StreamCommand::Load {
+            content_hash,
+            click,
+        })
     }
 
     pub fn preload(&self, content_hash: ContentHash) -> Result<(), ServerError> {

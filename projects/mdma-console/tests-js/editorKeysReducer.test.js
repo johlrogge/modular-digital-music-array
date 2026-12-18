@@ -44,6 +44,16 @@ Deno.test("Space is the preview toggle, listed in the help as Space; a focused c
   same(editorKey(initialKeys(), { key: " ", repeat: true }).effect, "consumed"); // a held Space does not toggle again
 });
 
+Deno.test("c is the click toggle, a plain letter on a Swedish layout; a held c toggles once; it is no hot cue outside '", () => {
+  same(press("c").last, "click");
+  same(press("5c").last, "click");
+  same(press("5c").state, initialKeys());
+  same(editorKey(initialKeys(), { key: "c", repeat: true }).effect, "consumed");
+  same(editorKey(initialKeys(), { key: "c", ctrl: true }).effect, "none"); // Ctrl+C is the browser's
+  same(press("'c").last, { jump: "C" }); // after ' it still names the hot cue
+  same(KEYMAP.find((r) => r.effect === "click").keys, ["c"]);
+});
+
 Deno.test("a count is used once; the next motion is a single step", () => {
   same(press("3kk").last, { move: "beat", dir: 1, n: 1 });
   same(press("3k").state, initialKeys());

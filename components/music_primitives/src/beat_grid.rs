@@ -137,6 +137,138 @@ impl Default for BarsPerPhrase {
     }
 }
 
+/// The grid as frames of a stream at a sample rate, for whatever sounds along with it (the
+/// editor's metronome).
+impl BeatGrid {
+    /// The frame beat `n` starts on at `rate` frames per second, rounded to the nearest frame
+    /// (halfway rounds up). Negative for beats before the start of the track.
+    pub fn beat_frame(&self, n: i64, rate: u32) -> i64 {
+        let h = self.hundredths();
+        let rate = i128::from(rate);
+        let numerator =
+            i128::from(self.first_beat_ms) * rate * h + i128::from(n) * rate * BEAT_NUMERATOR;
+        let denominator = 1000 * h;
+        let frame = (2 * numerator + denominator).div_euclid(2 * denominator);
+        i64::try_from(frame).unwrap_or(if frame < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// Whether beat `n` is the first of a bar (beat 0, the anchor, is).
+    pub fn is_bar_start(&self, n: i64) -> bool {
+        n.rem_euclid(i64::from(self.beats_per_bar.get())) == 0
+    }
+
+    /// The beats whose frame lies in `frames` at `rate`, in order, as `(frame, beat number)`.
+    /// Nothing for a rate of 0 or an empty range. Does not allocate.
+    pub fn beats_in_frames(
+        &self,
+        rate: u32,
+        frames: std::ops::Range<u64>,
+    ) -> impl Iterator<Item = (u64, i64)> {
+        let grid = *self;
+        let (first, end) = if rate == 0 || frames.start >= frames.end {
+            (0, 0)
+        } else {
+            // One beat of margin each side: a frame is rounded, a beat number is not.
+            (
+                grid.beat_near(rate, frames.start).saturating_sub(1),
+                grid.beat_near(rate, frames.end).saturating_add(2),
+            )
+        };
+        let (start, stop) = (i128::from(frames.start), i128::from(frames.end));
+        (first..end).filter_map(move |n| {
+            let frame = i128::from(grid.beat_frame(n, rate));
+            (start..stop).contains(&frame).then_some((frame as u64, n))
+        })
+    }
+
+    /// The number of the last beat that starts at or before `frame`, give or take one.
+    fn beat_near(&self, rate: u32, frame: u64) -> i64 {
+        let h = self.hundredths();
+        let rate = i128::from(rate);
+        let offset = i128::from(frame) * 1000 * h - i128::from(self.first_beat_ms) * rate * h;
+        let n = offset.div_euclid(rate * BEAT_NUMERATOR);
+        i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    /// 120 BPM in 4/4, the anchor at 100 ms: a beat every 500 ms.
+    fn grid_120() -> BeatGrid {
+        BeatGrid::new(100, Bpm::from_u32(120).unwrap(), NonZeroU8::new(4).unwrap())
+    }
+
+    fn beats(grid: BeatGrid, rate: u32, range: std::ops::Range<u64>) -> Vec<(u64, i64)> {
+        grid.beats_in_frames(rate, range).collect()
+    }
+
+    #[test]
+    fn beats_fall_on_exact_frames_at_each_sample_rate() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let ms = |ms: u64| ms * u64::from(rate) / 1000;
+            assert_eq!(
+                beats(grid_120(), rate, 0..ms(2_200)),
+                vec![
+                    (ms(100), 0),
+                    (ms(600), 1),
+                    (ms(1_100), 2),
+                    (ms(1_600), 3),
+                    (ms(2_100), 4),
+                ],
+                "rate {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn bar_starts_are_every_beats_per_bar_beats_including_before_the_anchor() {
+        let g = grid_120();
+        let starts: Vec<i64> = (-5..=5).filter(|n| g.is_bar_start(*n)).collect();
+        assert_eq!(starts, vec![-4, 0, 4]);
+    }
+
+    #[test]
+    fn a_range_holds_its_start_and_not_its_end() {
+        let at = |range| beats(grid_120(), 1000, range);
+        assert_eq!(at(100..101), vec![(100, 0)]);
+        assert_eq!(at(101..600), vec![]);
+        assert_eq!(at(101..601), vec![(600, 1)]);
+        assert_eq!(at(600..600), vec![]);
+        assert_eq!(beats(grid_120(), 0, 0..1_000), vec![]);
+    }
+
+    #[test]
+    fn consecutive_buffers_neither_miss_nor_repeat_a_beat() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let end = u64::from(rate) * 10;
+            let whole = beats(grid_120(), rate, 0..end);
+            for size in [1u64, 7, 480, 1_024, 4_410, 100_000] {
+                let mut joined = Vec::new();
+                let mut at = 0;
+                while at < end {
+                    let to = (at + size).min(end);
+                    joined.extend(beats(grid_120(), rate, at..to));
+                    at = to;
+                }
+                assert_eq!(joined, whole, "rate {rate}, buffers of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fractional_tempo_rounds_each_beat_to_the_nearest_frame() {
+        // 128 BPM: 468.75 ms a beat; 22 500 frames at 48 kHz, 20 671.875 at 44.1 kHz.
+        let g = BeatGrid::new(0, Bpm::from_u32(128).unwrap(), NonZeroU8::new(4).unwrap());
+        let frames =
+            |rate, to| -> Vec<u64> { beats(g, rate, 0..to).into_iter().map(|(f, _)| f).collect() };
+        assert_eq!(frames(48_000, 70_000), vec![0, 22_500, 45_000, 67_500]);
+        assert_eq!(frames(44_100, 70_000), vec![0, 20_672, 41_344, 62_016]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

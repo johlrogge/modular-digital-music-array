@@ -1,4 +1,5 @@
 pub mod audio_config;
+mod click;
 mod error;
 mod mixer;
 mod output_watch;
@@ -24,11 +25,12 @@ use audio_output::pipewire_output::{OutputShared, DEFAULT_CHANNELS};
 pub use audio_output::{AudioOutputError, PipewireOutput};
 use audio_output::{Output, SilentOutput, StartError};
 pub use audio_types::{AudioSegment, DecodedSegment, SegmentIndex, SEGMENT_SIZE};
+use click::ClickTrack;
 pub use error::PlaybackError;
 use mixer::{Mixer, MixerSnapshot, MixerStatus, Slot};
 use output_watch::OutputWatch;
 use playback_primitives::Db;
-pub use playback_primitives::{OutputHealth, PositionMs, Volume};
+pub use playback_primitives::{Click, OutputHealth, PositionMs, Volume};
 use playhead::{Playhead, Segment};
 use ringbuf::{HeapConsumer, HeapRb};
 pub use stream_rate::Conversion;
@@ -95,6 +97,9 @@ struct TrackEntry {
     plan: StreamPlan,
     /// Layout of the source's samples, for seeking by time.
     format: SourceFormat,
+    /// The grid this track ticks along with while it plays (the editor's metronome); a track
+    /// started afresh from it (a seek, an output switch) ticks the same.
+    click: Option<Click>,
 }
 
 /// Which output plays: a speaker, or nothing (ADR-064 §6).
@@ -281,12 +286,18 @@ fn open_track(
     })
 }
 
-/// The mixer slot for `track`, whose ring `consumer` is given.
-fn make_slot(id: TrackId, consumer: HeapConsumer<f32>, track: &Track) -> Slot {
+/// The mixer slot for `track`, whose ring `consumer` is given, ticking along `click` if any.
+fn make_slot(
+    id: TrackId,
+    consumer: HeapConsumer<f32>,
+    track: &Track,
+    click: Option<ClickTrack>,
+) -> Slot {
     Slot {
         id,
         consumer,
         input_complete: track.input_complete(),
+        click,
     }
 }
 
@@ -1231,8 +1242,14 @@ impl PlaybackEngine {
     /// Open `path`, (re)create the output if its rate differs, and register
     /// the new track as the mixer's current track. Drops all previous tracks
     /// and any preload first. With `seek_to` (interleaved sample index at the
-    /// source rate) the track starts there.
-    fn start_fresh(&mut self, path: &Path, seek_to: Option<usize>) -> Result<(), PlaybackError> {
+    /// source rate) the track starts there. With `click` it ticks along that grid for as long as it
+    /// is this track (the click is the track's own, [`TrackEntry::click`]).
+    fn start_fresh(
+        &mut self,
+        path: &Path,
+        seek_to: Option<usize>,
+        click: Option<Click>,
+    ) -> Result<(), PlaybackError> {
         self.drop_everything()?;
 
         let sink = self.sink_rates();
@@ -1249,7 +1266,19 @@ impl PlaybackEngine {
         tracing::info!("Track is ready for playback");
 
         let id = self.alloc_track_id();
-        let slot = make_slot(id, consumer, &track);
+        // The click's first frame is the track's own, at the stream rate: where the seek put it.
+        let click_track = click.map(|click| {
+            let source_frame =
+                seek_to.map_or(0, |index| index as u64 / u64::from(format.channels.get()));
+            let frame = u128::from(source_frame) * u128::from(plan.rate.get())
+                / u128::from(format.rate.get());
+            ClickTrack::new(
+                click,
+                plan.rate.get(),
+                u64::try_from(frame).unwrap_or(u64::MAX),
+            )
+        });
+        let slot = make_slot(id, consumer, &track, click_track);
         // The mixer is cleared and idle, so `produced_total` is exactly where
         // this track's audio will start in the output stream.
         let start_sample = self.mixer_status.produced_total();
@@ -1260,6 +1289,7 @@ impl PlaybackEngine {
                 path: path.to_path_buf(),
                 plan,
                 format,
+                click,
             },
         );
         self.start_playhead(id, start_sample, base_ms, plan.rate.get());
@@ -1273,7 +1303,16 @@ impl PlaybackEngine {
     /// any preload are cut). If `path` is the preloaded track, its already
     /// filled buffer is reused (instant skip). The track starts paused;
     /// `play()` unpauses.
-    pub async fn load_track(&mut self, path: &Path) -> Result<(), PlaybackError> {
+    ///
+    /// With `click` the track ticks along that grid while it plays (the editor's metronome).
+    /// The click belongs to the track: it survives a seek or an output switch of this track and
+    /// nothing else (a preloaded track that takes over is plain). A track with a click is always
+    /// loaded afresh, never cut to a preload, which has none.
+    pub async fn load_track(
+        &mut self,
+        path: &Path,
+        click: Option<Click>,
+    ) -> Result<(), PlaybackError> {
         tracing::info!("Starting track load");
         self.reconcile();
 
@@ -1286,12 +1325,12 @@ impl PlaybackEngine {
             }
         }
 
-        if self.try_cut_to_preload(path)? {
+        if click.is_none() && self.try_cut_to_preload(path)? {
             tracing::info!("Loaded preloaded track {:?}", path);
             return Ok(());
         }
 
-        self.start_fresh(path, None)?;
+        self.start_fresh(path, None, click)?;
         tracing::info!("Loaded track from {:?}", path);
         Ok(())
     }
@@ -1331,7 +1370,7 @@ impl PlaybackEngine {
             let Some(entry) = self.tracks.get(&id) else {
                 return Ok(false);
             };
-            let slot = make_slot(id, consumer, &entry.track);
+            let slot = make_slot(id, consumer, &entry.track, None);
             let start = self.mixer_status.produced_total();
             self.command_sender
                 .send(MixerCommand::RegisterTrack { slot })
@@ -1398,11 +1437,12 @@ impl PlaybackEngine {
                 path: path.to_path_buf(),
                 plan,
                 format,
+                click: None,
             },
         );
 
         let slot = if preload_is_registered(self.current_output.as_ref(), plan.rate) {
-            let slot = make_slot(id, consumer, &self.tracks[&id].track);
+            let slot = make_slot(id, consumer, &self.tracks[&id].track, None);
             self.command_sender
                 .send(MixerCommand::RegisterNext { slot })
                 .map_err(|_| PlaybackError::TaskCancelled)?;
@@ -1504,17 +1544,20 @@ impl PlaybackEngine {
     /// This reduces skip latency from ~3 s (full ring drain) to ~50 ms.
     ///
     /// ClearTrack is sent even without an output; only the flush needs one.
-    fn discard_buffered_audio(&self) -> Result<(), PlaybackError> {
+    fn discard_buffered_audio(&mut self) -> Result<(), PlaybackError> {
         self.cut_and_flush(|done| MixerCommand::ClearTrack { done })
     }
 
     /// Like [`Self::discard_buffered_audio`] but keeps the pending next.
-    fn detach_current_audio(&self) -> Result<(), PlaybackError> {
+    fn detach_current_audio(&mut self) -> Result<(), PlaybackError> {
         self.cut_and_flush(|done| MixerCommand::DetachCurrent { done })
     }
 
+    /// Cut the mixer's track, then flush what was already mixed: through the output when there
+    /// is one, otherwise (a headless engine, or between outputs) from the ring the engine itself
+    /// holds, as [`Self::close_output`] does.
     fn cut_and_flush(
-        &self,
+        &mut self,
         make: impl FnOnce(mpsc::SyncSender<()>) -> MixerCommand,
     ) -> Result<(), PlaybackError> {
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
@@ -1527,8 +1570,13 @@ impl PlaybackEngine {
                 MIX_ACK_TIMEOUT
             );
         }
-        if let Some(ref output) = self.audio_output {
-            output.flush();
+        match &self.audio_output {
+            Some(output) => output.flush(),
+            None => {
+                if let Some(consumer) = self.mixer_consumer.as_mut() {
+                    discard_residue(consumer, &self.shared.consumed_total);
+                }
+            }
         }
         Ok(())
     }
@@ -1614,16 +1662,16 @@ impl PlaybackEngine {
     /// preload is dropped (re-issue `preload_track` afterwards).
     pub fn seek(&mut self, position: usize) -> Result<(), PlaybackError> {
         self.reconcile();
-        let path = self
+        let (path, click) = self
             .audible_track_id()
             .and_then(|id| self.tracks.get(&id))
-            .map(|e| e.path.clone())
+            .map(|e| (e.path.clone(), e.click))
             .ok_or_else(|| {
                 tracing::error!("No track loaded");
                 PlaybackError::NoTrackLoaded
             })?;
         tracing::info!("Seeking to position {}", position);
-        self.start_fresh(&path, Some(position))
+        self.start_fresh(&path, Some(position), click)
     }
 
     /// [`seek`](Self::seek) by time: converts `position` to an interleaved
@@ -1844,7 +1892,7 @@ mod tests {
     /// would consume it (see `pull_for_test`).
     fn headless_engine_playing_medium() -> PlaybackEngine {
         let mut engine = headless_engine();
-        block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
+        block_on(engine.load_track(&fixture("medium.flac"), None)).expect("load the fixture");
         engine.play().expect("play");
         engine
     }
@@ -1868,7 +1916,7 @@ mod tests {
     #[test]
     fn a_track_loaded_then_seeked_while_stopped_plays_from_the_target() {
         let mut engine = headless_engine();
-        block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
+        block_on(engine.load_track(&fixture("medium.flac"), None)).expect("load the fixture");
 
         engine.seek_ms(PositionMs::new(10_000)).expect("seek");
         engine.play().expect("play");
@@ -1895,6 +1943,147 @@ mod tests {
         PlaybackEngine::new_headless_with_config(AudioOutputConfig::default())
     }
 
+    fn a_click() -> Click {
+        Click::try_new(100, 12_000, 4).unwrap()
+    }
+
+    /// The stream rate and the next `seconds` of what the playing `engine` would be heard to play.
+    fn pull_seconds(engine: &mut PlaybackEngine, seconds: f64) -> (u32, Vec<f32>) {
+        let rate = engine.status().output_rate.expect("an output rate");
+        let wanted = (f64::from(rate) * seconds) as usize * 2;
+        let mut samples = Vec::new();
+        while samples.len() < wanted {
+            let got = engine.pull_samples_for_test(PULL_BLOCK_SAMPLES);
+            assert!(!got.is_empty(), "the track stopped after {}", samples.len());
+            samples.extend(got);
+        }
+        samples.truncate(wanted);
+        (rate, samples)
+    }
+
+    /// The fixture loaded with `click` into `engine`, playing from `seek` when given.
+    fn play_fixture(engine: &mut PlaybackEngine, click: Option<Click>, seek: Option<PositionMs>) {
+        block_on(engine.load_track(&fixture("medium.flac"), click)).expect("load the fixture");
+        if let Some(at) = seek {
+            engine.seek_ms(at).expect("seek");
+        }
+        engine.play().expect("play");
+    }
+
+    /// The stream rate and the first `seconds` of what the fixture plays as the output would hear
+    /// it, loaded with `click` and, with `seek`, started there.
+    fn heard(click: Option<Click>, seek: Option<PositionMs>, seconds: f64) -> (u32, Vec<f32>) {
+        let mut engine = headless_engine();
+        play_fixture(&mut engine, click, seek);
+        pull_seconds(&mut engine, seconds)
+    }
+
+    /// `plain` with the clicks of `a_click` added from frame `start_frame` of the track.
+    fn with_clicks(plain: &[f32], rate: u32, start_frame: u64) -> Vec<f32> {
+        let mut expected = plain.to_vec();
+        ClickTrack::new(a_click(), rate, start_frame).mix_into(&mut expected);
+        expected
+    }
+
+    #[test]
+    fn a_seek_after_playing_is_heard_from_the_target_not_from_audio_buffered_before_it() {
+        let at = PositionMs::new(10_000);
+        let (_, fresh) = heard(None, Some(at), 1.2);
+
+        let mut engine = headless_engine();
+        play_fixture(&mut engine, None, None);
+        pull_seconds(&mut engine, 0.5);
+        engine.seek_ms(at).expect("seek");
+        engine.play().expect("play after the seek");
+        let (_, got) = pull_seconds(&mut engine, 1.2);
+        assert!(got == fresh, "nothing from before the seek is heard");
+    }
+
+    #[test]
+    fn a_track_loaded_with_a_click_ticks_along_and_a_plain_one_does_not() {
+        let (rate, plain) = heard(None, None, 1.2);
+        let (_, clicking) = heard(Some(a_click()), None, 1.2);
+
+        assert!(
+            clicking == with_clicks(&plain, rate, 0),
+            "the track with the clicks added"
+        );
+        assert!(clicking != plain, "something was added");
+    }
+
+    #[test]
+    fn loading_plain_after_a_click_clears_it() {
+        let (_, plain) = heard(None, None, 1.2);
+        let mut engine = headless_engine();
+        play_fixture(&mut engine, Some(a_click()), None);
+        play_fixture(&mut engine, None, None);
+        let (_, got) = pull_seconds(&mut engine, 1.2);
+        assert!(
+            got == plain,
+            "the click does not outlive the load it came with"
+        );
+    }
+
+    /// What is heard after A (loaded with `click`, taken to its end) hands over gaplessly to the
+    /// preloaded B and B is then seeked to 10 s: the next 1.2 s.
+    fn seek_on_b_after_a(click_on_a: Option<Click>) -> Vec<f32> {
+        let mut engine = headless_engine();
+        block_on(engine.load_track(&fixture("medium.flac"), click_on_a)).expect("load A");
+        let duration = engine.status().duration_ms.expect("a duration");
+        engine
+            .seek_ms(PositionMs::new(duration - 300))
+            .expect("seek A near its end");
+        let b = engine
+            .preload_track(&fixture("medium.flac"))
+            .expect("preload B");
+        engine.play().expect("play");
+        engine.pull_until_for_test("B to take over", |s| s.audible == Some(b));
+
+        engine.seek_ms(PositionMs::new(10_000)).expect("seek B");
+        engine.play().expect("play B");
+        pull_seconds(&mut engine, 1.2).1
+    }
+
+    #[test]
+    fn a_click_belongs_to_its_track_not_to_the_engine() {
+        // A has a click and plays to its end; the preloaded B takes over gaplessly. A seek on B
+        // then starts B afresh, and B was never given a click: it is heard plain.
+        let (_, plain) = heard(None, Some(PositionMs::new(10_000)), 1.2);
+        assert!(
+            seek_on_b_after_a(Some(a_click())) == plain,
+            "no click left over from A in B"
+        );
+    }
+
+    #[test]
+    fn a_click_survives_a_switch_of_output() {
+        let (rate, plain) = heard(None, None, 1.2);
+        let mut engine = headless_engine();
+        play_fixture(&mut engine, Some(a_click()), None);
+        engine
+            .apply_output_for_test("dac".to_string(), SinkRates::discrete(&[rate]))
+            .expect("switch output");
+        let (_, got) = pull_seconds(&mut engine, 1.2);
+        assert!(
+            got == with_clicks(&plain, rate, 0),
+            "the restarted track clicks as before"
+        );
+    }
+
+    #[test]
+    fn a_click_follows_a_track_started_by_a_seek() {
+        let at = PositionMs::new(10_000);
+        let (rate, plain) = heard(None, Some(at), 1.2);
+        let (_, clicking) = heard(Some(a_click()), Some(at), 1.2);
+
+        let start_frame = 10_000 * u64::from(rate) / 1000;
+        assert!(
+            clicking == with_clicks(&plain, rate, start_frame),
+            "the beats of the grid, 10 s in"
+        );
+        assert!(clicking != plain, "something was added");
+    }
+
     impl PlaybackEngine {
         /// Insert a test track (never registered with the mixer).
         fn insert_test_track(&mut self) -> TrackId {
@@ -1909,6 +2098,7 @@ mod tests {
                         conversion: Conversion::Unchecked,
                     },
                     format: fmt(2, 48_000),
+                    click: None,
                 },
             );
             id
@@ -1940,6 +2130,7 @@ mod tests {
             id,
             consumer,
             input_complete: Arc::new(AtomicBool::new(complete)),
+            click: None,
         }
     }
 
@@ -2439,7 +2630,7 @@ mod tests {
         let mut engine = headless_engine();
         let t0 = Instant::now();
         // A real track, so the fall back can restart it on the silent output.
-        block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
+        block_on(engine.load_track(&fixture("medium.flac"), None)).expect("load the fixture");
         engine.play().unwrap();
         engine.start_output_watch_at(t0);
         engine.reconcile_at(t0 + Duration::from_millis(1100));
@@ -2684,7 +2875,7 @@ mod tests {
         let (stalled, _unread) = mpsc::channel();
         engine.command_sender = stalled;
 
-        block_on(engine.load_track(&short)).expect("load falls back to a normal load");
+        block_on(engine.load_track(&short, None)).expect("load falls back to a normal load");
         let audible = engine.audible_track_id().expect("a track is loaded");
         assert_ne!(audible, preloaded, "a fresh load, not the promoted preload");
     }
@@ -2751,7 +2942,7 @@ mod tests {
     }
 
     fn load_medium(engine: &mut PlaybackEngine) {
-        block_on(engine.load_track(&fixture("medium.flac"))).expect("load the fixture");
+        block_on(engine.load_track(&fixture("medium.flac"), None)).expect("load the fixture");
     }
 
     /// The boot race: PipeWire (or the USB sink) is not there when the engine
@@ -3270,7 +3461,7 @@ mod tests {
         fn a_gapless_pair_switches_at_the_exact_sample_while_silent_and_then_finishes() {
             let speaker = FakeSpeaker::broken();
             let mut engine = engine_on(&speaker);
-            block_on(engine.load_track(&fixture("short.flac"))).expect("load");
+            block_on(engine.load_track(&fixture("short.flac"), None)).expect("load");
             engine.play().expect("play");
             let second = engine
                 .preload_track(&fixture("short.flac"))
@@ -3604,6 +3795,7 @@ mod tests {
                     id: 1,
                     consumer: a_consumer,
                     input_complete: Arc::new(AtomicBool::new(false)),
+                    click: None,
                 },
             })
             .unwrap();
@@ -3693,6 +3885,7 @@ mod tests {
                     id: 1,
                     consumer: track_consumer,
                     input_complete: Arc::new(AtomicBool::new(false)),
+                    click: None,
                 },
             })
             .unwrap();
@@ -3744,6 +3937,7 @@ mod tests {
                     id: 1,
                     consumer: track_consumer,
                     input_complete: Arc::new(AtomicBool::new(false)),
+                    click: None,
                 },
             })
             .unwrap();
@@ -3837,7 +4031,7 @@ mod tests {
         fn mute_holds_across_a_new_track_and_a_seek() {
             let mut engine = headless_engine_playing_medium();
             engine.set_muted(true).expect("mute");
-            block_on(engine.load_track(&fixture("short.flac"))).expect("load");
+            block_on(engine.load_track(&fixture("short.flac"), None)).expect("load");
             engine.play().expect("play");
             assert!(silent(&heard(&mut engine)));
             engine.seek_ms(PositionMs::new(2_000)).expect("seek");
@@ -3849,7 +4043,7 @@ mod tests {
         #[test]
         fn mute_holds_across_a_gapless_switch() {
             let mut engine = headless_engine();
-            block_on(engine.load_track(&fixture("short.flac"))).expect("load");
+            block_on(engine.load_track(&fixture("short.flac"), None)).expect("load");
             engine.play().expect("play");
             let next = engine
                 .preload_track(&fixture("medium.flac"))
@@ -3906,7 +4100,7 @@ mod tests {
 
             let mut restarted = PlaybackEngine::new_headless(path).expect("engine");
             assert!(restarted.is_muted());
-            block_on(restarted.load_track(&fixture("medium.flac"))).expect("load");
+            block_on(restarted.load_track(&fixture("medium.flac"), None)).expect("load");
             restarted.play().expect("play");
             assert!(
                 silent(&heard(&mut restarted)),

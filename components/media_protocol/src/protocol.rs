@@ -1,6 +1,6 @@
 use playback_primitives::{
-    AudioOutputConfig, AudioSinkInfo, CanonicalHash, ContentHash, Deck, OutputHealth, PositionMs,
-    SourceName, Volume,
+    AudioOutputConfig, AudioSinkInfo, CanonicalHash, Click, ContentHash, Deck, OutputHealth,
+    PositionMs, SourceName, Volume,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -120,11 +120,16 @@ pub enum Command {
     /// replaces the preview and keeps the hold. A preview is not a play.
     /// `from_ms` starts it there (a seek applied before any audio; kept within
     /// the track like `Seek`); absent, it starts at the start.
+    /// `click` makes it tick along the track's beat grid (the editor's
+    /// metronome): a click on every beat, an accented one on each bar's first.
+    /// Only a preview ever clicks; absent, there is none.
     Preview {
         deck: Deck,
         hash: ContentHash,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from_ms: Option<PositionMs>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click: Option<Click>,
     },
     /// End the preview and restore what was held. A no-op when nothing is
     /// previewing. Answers `ResponseData::NowPlaying` with the track that is
@@ -499,18 +504,20 @@ mod tests {
             deck: Deck::A,
             hash: hash.clone(),
             from_ms: None,
+            click: None,
         };
         let json = serde_json::to_string(&preview).unwrap();
         // Absent start: the wire form of every older client, unchanged.
         assert_eq!(json, r#"{"preview":{"deck":"A","hash":"9fb4105e"}}"#);
         assert!(matches!(
             serde_json::from_str::<Command>(&json).unwrap(),
-            Command::Preview { deck: Deck::A, hash: h, from_ms: None } if h == hash
+            Command::Preview { deck: Deck::A, hash: h, from_ms: None, click: None } if h == hash
         ));
         let from = Command::Preview {
             deck: Deck::A,
             hash: hash.clone(),
             from_ms: Some(PositionMs::new(30_000)),
+            click: None,
         };
         let json = serde_json::to_string(&from).unwrap();
         assert_eq!(
@@ -524,6 +531,39 @@ mod tests {
         assert_eq!(preview.hashes_held(), vec![&hash]);
         assert!(preview.check_canonical().is_err(), "a prefix is refused");
         assert!(serde_json::from_str::<Command>(r#"{"preview":{"hash":"abc"}}"#).is_err());
+    }
+
+    #[test]
+    fn a_preview_with_a_click_carries_the_grid_and_an_older_one_has_none() {
+        let click = Click::try_new(250, 12_800, 4).unwrap();
+        let preview = Command::Preview {
+            deck: Deck::A,
+            hash: ContentHash::new("9fb4105e"),
+            from_ms: Some(PositionMs::new(30_000)),
+            click: Some(click),
+        };
+        let json = serde_json::to_string(&preview).unwrap();
+        assert_eq!(
+            json,
+            r#"{"preview":{"deck":"A","hash":"9fb4105e","from_ms":30000,"click":{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":4}}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::Preview { click: Some(c), .. } if c == click
+        ));
+        // The wire form of a client that predates the click.
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"preview":{"deck":"A","hash":"9fb4105e","from_ms":30000}}"#
+            )
+            .unwrap(),
+            Command::Preview { click: None, .. }
+        ));
+        // A click that is no grid is refused when read, not clamped later.
+        assert!(serde_json::from_str::<Command>(
+            r#"{"preview":{"deck":"A","hash":"9fb4105e","click":{"first_beat_ms":0,"bpm_hundredths":0,"beats_per_bar":4}}}"#
+        )
+        .is_err());
     }
 
     #[test]

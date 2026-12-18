@@ -1,7 +1,7 @@
 // Preview is in every track menu, with one key, P (ADR-031 A6). Every list built with trackRow
 // (library, album, artist, search, playlists, the workbench, Up next) gets its menu from
 // trackMenuItems, so one menu is every menu. fetch is stubbed; nothing here needs a DOM.
-import { store } from "../static/js/core.js";
+import { actions, store } from "../static/js/core.js";
 import { isPreviewOf } from "../static/js/logic.js";
 import { trackMenuItems, previewAction, PREVIEW_KEY, ROW_ACTION_KEYS } from "../static/js/lists.js";
 
@@ -54,6 +54,15 @@ Deno.test("every track menu has exactly one Preview item, with or without extra 
 Deno.test("choosing Preview sends one preview request and leaves Up next alone", async () => {
   const calls = await requests({ state: "playing", preview: null, now: "sha256:other" }, () => previewItems(trackMenuItems(null, track("sha256:a"), null))[0][2]());
   same(calls, [["/api/preview", { hash: "sha256:a" }]]);
+});
+
+Deno.test("a preview sends a position and a click only when given; click is always true when sent", async () => {
+  const body = async (...args) => (await requests({ state: "idle", preview: null }, () => actions.preview("sha256:a", "T", ...args)))[0];
+  same(await body(), ["/api/preview", { hash: "sha256:a" }]);
+  same(await body(30000.4), ["/api/preview", { hash: "sha256:a", from_ms: 30000 }]);
+  same(await body(undefined, true), ["/api/preview", { hash: "sha256:a", click: true }]);
+  same(await body(1500, true), ["/api/preview", { hash: "sha256:a", from_ms: 1500, click: true }]);
+  same(await body(1500, false), ["/api/preview", { hash: "sha256:a", from_ms: 1500 }]);
 });
 
 Deno.test("on the track that is previewing, P pauses it while it plays and resumes it while paused", async () => {

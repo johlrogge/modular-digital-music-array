@@ -51,6 +51,23 @@ export function afterStart({ mine, ok, previewing }) {
   return { mine: ours, confirmed: ours };
 }
 
+/**
+ * What `c` does: flip the metronome, and restart the preview when one plays (`mine` or `previewing`, as for Space)
+ * so it is heard with or without the click from the cursor on. With none playing only the setting changes: the click
+ * is in the next preview Space starts. The click is never sent to anything but a preview. Turning it on for a
+ * track with no beat grid (`hasGrid` false) is refused up front: nothing changes, so no setting is left that would
+ * make every Space fail. Turning it off is always allowed.
+ * @param {{ click: boolean, mine: boolean, previewing: boolean, hasGrid: boolean }} state
+ * @returns {{ click: boolean, restart: boolean, refused: boolean }}
+ */
+export function toggleClick({ click, mine, previewing, hasGrid }) {
+  if (!click && !hasGrid) return { click: false, restart: false, refused: true };
+  return { click: !click, restart: mine || previewing, refused: false };
+}
+
+/** What the editor says when `c` is pressed on a track with no beat grid. */
+export const NO_GRID_FOR_CLICK = "No beat grid to click along with";
+
 /** The zoom steps: seconds visible, tightest first. */
 export const ZOOMS = [4, 8, 16, 32, 64];
 export const DEFAULT_ZOOM = 16;

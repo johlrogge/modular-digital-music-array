@@ -2137,6 +2137,7 @@ mod tests {
                     deck: Deck::A,
                     hash: hash.clone(),
                     from_ms: None,
+                    click: None,
                 },
             },
         );
@@ -2151,7 +2152,7 @@ mod tests {
         );
         assert!(matches!(
             commands.recv().unwrap(),
-            Command::Preview { deck: Deck::A, hash: h, from_ms: None } if h == hash
+            Command::Preview { deck: Deck::A, hash: h, from_ms: None, click: None } if h == hash
         ));
 
         let end = ask(
@@ -2195,6 +2196,7 @@ mod tests {
                     deck: Deck::A,
                     hash: hash.clone(),
                     from_ms: Some(PositionMs::new(30_000)),
+                    click: None,
                 },
             },
         );
@@ -2209,8 +2211,49 @@ mod tests {
         );
         assert!(matches!(
             commands.recv().unwrap(),
-            Command::Preview { deck: Deck::A, hash: h, from_ms: Some(p) }
+            Command::Preview { deck: Deck::A, hash: h, from_ms: Some(p), click: None }
                 if h == hash && p == PositionMs::new(30_000)
+        ));
+    }
+
+    /// A preview's click crosses the gateway to playback unchanged.
+    #[test]
+    fn a_preview_click_passes_through_the_gateway() {
+        use media_protocol::{Click, Command, ContentHash, Deck, Response};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let hash = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
+        let click = Click::try_new(250, 12_800, 4).unwrap();
+
+        let preview = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::Preview {
+                    deck: Deck::A,
+                    hash: hash.clone(),
+                    from_ms: None,
+                    click: Some(click),
+                },
+            },
+        );
+        assert!(
+            matches!(
+                preview,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            commands.recv().unwrap(),
+            Command::Preview { deck: Deck::A, hash: h, click: Some(c), .. }
+                if h == hash && c == click
         ));
     }
 
