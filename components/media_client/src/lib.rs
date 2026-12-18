@@ -129,6 +129,7 @@ impl MediaClient {
             deck,
             hash,
             from_ms: None,
+            click: None,
         })
     }
 

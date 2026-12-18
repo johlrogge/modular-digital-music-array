@@ -7,7 +7,7 @@ use color_eyre::Result;
 use event_protocol::{to_topic_message, PlaybackEvent};
 use library_ipc_client::{resolve_full_hash, ClientError, LibraryClient, ResolveError, TrackInfo};
 use media_protocol::{
-    require_canonical, CanonicalHash, Command, ContentHash, Held, PreviewStatus, QueuePlace,
+    require_canonical, CanonicalHash, Click, Command, ContentHash, Held, PreviewStatus, QueuePlace,
     Response, ResponseData, SourceName, Transport, TransportStatus, UpNext,
 };
 use music_facts::{FactSource, MusicValue};
@@ -470,13 +470,19 @@ impl Server {
                 deck: _,
                 hash,
                 from_ms,
+                click,
             } => {
                 let hash = match require_canonical(hash) {
                     Ok(hash) => hash,
                     Err(refusal) => return refusal,
                 };
-                info!("Preview {} from {:?}", hash, from_ms);
-                self.preview(hash, from_ms).await
+                info!(
+                    "Preview {} from {:?}{}",
+                    hash,
+                    from_ms,
+                    if click.is_some() { " with a click" } else { "" }
+                );
+                self.preview(hash, from_ms, click).await
             }
             Command::EndPreview { deck: _ } => {
                 info!("Ending preview");
@@ -831,14 +837,24 @@ impl Server {
     /// them, and refuses the preview when they are missing or are not the
     /// track it has as audible (a gapless switch in between, an unreadable
     /// position, a source that could not be asked).
-    async fn preview(&self, hash: CanonicalHash, from: Option<PositionMs>) -> Response {
+    async fn preview(
+        &self,
+        hash: CanonicalHash,
+        from: Option<PositionMs>,
+        click: Option<Click>,
+    ) -> Response {
         let state = self.state.lock().await.state().clone();
         let observed = self
             .ask_source(&state)
             .await
             .as_ref()
             .and_then(observed_position);
-        match self.state.lock().await.preview_at(hash, observed, from) {
+        match self
+            .state
+            .lock()
+            .await
+            .preview_at(hash, observed, from, click)
+        {
             Err(refusal) => refusal_response(refusal),
             Ok(effects) => self.run_preview_effects(effects).await,
         }
@@ -937,13 +953,20 @@ async fn execute_effects(
                     warn!("Failed to play after load: {}", e);
                 })?;
             }
-            PlaybackEffect::LoadAt { hash, at, then } => {
+            PlaybackEffect::LoadAt {
+                hash,
+                at,
+                then,
+                click,
+            } => {
                 // Load, seek, then play if it was playing: the same seek as
                 // `Command::Seek`, which leaves the play state as it was.
                 let client = audio.lock().await;
-                client.load(hash.clone().into()).inspect_err(|e| {
-                    warn!("Failed to load {}: {}", hash, e);
-                })?;
+                client
+                    .load_with_click(hash.clone().into(), click)
+                    .inspect_err(|e| {
+                        warn!("Failed to load {}: {}", hash, e);
+                    })?;
                 client.seek(at).inspect_err(|e| {
                     warn!("Failed to seek {} to {}: {}", hash, at, e);
                 })?;
@@ -3116,6 +3139,7 @@ mod tests {
             deck: media_protocol::Deck::A,
             hash: full(label),
             from_ms: None,
+            click: None,
         }
     }
 
@@ -3134,6 +3158,7 @@ mod tests {
     fn load_of(label: &str) -> StreamCommand {
         StreamCommand::Load {
             content_hash: full(label),
+            click: None,
         }
     }
 
@@ -3172,7 +3197,14 @@ mod tests {
         );
         assert_eq!(
             harness.sent(),
-            vec![StreamCommand::Loaded, load_of("b"), StreamCommand::Play]
+            vec![
+                StreamCommand::Loaded,
+                load_of("b"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::START
+                },
+                StreamCommand::Play
+            ]
         );
     }
 
@@ -3190,7 +3222,16 @@ mod tests {
                 back_to: crate::playback_state::BackTo::Nothing,
             }
         );
-        assert_eq!(harness.sent(), vec![load_of("b"), StreamCommand::Play]);
+        assert_eq!(
+            harness.sent(),
+            vec![
+                load_of("b"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::START
+                },
+                StreamCommand::Play
+            ]
+        );
     }
 
     #[tokio::test]
@@ -3204,6 +3245,7 @@ mod tests {
                     deck: media_protocol::Deck::A,
                     hash: full("b"),
                     from_ms: Some(PositionMs::new(30_000)),
+                    click: None,
                 })
                 .await,
         );
@@ -3212,6 +3254,38 @@ mod tests {
             harness.sent(),
             vec![
                 load_of("b"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::new(30_000)
+                },
+                StreamCommand::Play
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_preview_with_a_click_hands_the_click_to_the_source_on_the_load() {
+        let harness = make_harness(source_playing_a);
+        let click = Click::try_new(250, 12_800, 4).unwrap();
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(Command::Preview {
+                    deck: media_protocol::Deck::A,
+                    hash: full("b"),
+                    from_ms: Some(PositionMs::new(30_000)),
+                    click: Some(click),
+                })
+                .await,
+        );
+
+        assert_eq!(
+            harness.sent(),
+            vec![
+                StreamCommand::Load {
+                    content_hash: full("b"),
+                    click: Some(click),
+                },
                 StreamCommand::Seek {
                     position_ms: PositionMs::new(30_000)
                 },
@@ -3230,6 +3304,7 @@ mod tests {
                 deck: media_protocol::Deck::A,
                 hash: short(),
                 from_ms: None,
+                click: None,
             })
             .await;
 

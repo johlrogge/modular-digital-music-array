@@ -27,6 +27,7 @@ export const KEYMAP = [
   { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", effect: "mark" },
   { keys: ["''"], text: "Jump back to where the last jump left" },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", effect: "preview" },
+  { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
   { keys: ["-"], text: "Zoom out", effect: "zoom-out" },
   { keys: ["?"], text: "This help", effect: "help" },
@@ -78,7 +79,7 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
 /**
  * One step of the editor's keys: the new state and what to do.
  * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
- * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", { move: "beat" | "bar" |
+ * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", { move: "beat" | "bar" |
  * "phrase" | "memory", dir: 1 | -1, n } or { jump: "A".."H" | "back" }. A held key repeats only moves.
  * @param {KeyState} state
  * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean }} k control: the key went to a button, link or field

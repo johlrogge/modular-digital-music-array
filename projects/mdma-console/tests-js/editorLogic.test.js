@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { afterStart, barBeat, gridReadout, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridReadout, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -400,6 +400,26 @@ Deno.test("preview intent: after the start's answer the editor owns the preview 
   eq(a(true, false, false), { mine: false, confirmed: false }); // refused
   eq(a(false, true, true), { mine: false, confirmed: false }); // stopped before the answer: unchanged
   eq(a(false, true, false), { mine: false, confirmed: false });
+});
+
+Deno.test("click: c flips the metronome, and restarts the preview only when one plays (the editor's or the node's)", () => {
+  const c = (click, mine, previewing) => toggleClick({ click, mine, previewing, hasGrid: true });
+  eq(c(false, false, false), { click: true, restart: false, refused: false }); // nothing plays: only the setting changes
+  eq(c(true, false, false), { click: false, restart: false, refused: false });
+  eq(c(false, true, false), { click: true, restart: true, refused: false }); // started, the node has not answered yet
+  eq(c(false, false, true), { click: true, restart: true, refused: false });
+  eq(c(true, true, true), { click: false, restart: true, refused: false }); // off again: restarts without the click
+});
+
+Deno.test("click: toggling twice is the setting it was", () => {
+  const once = toggleClick({ click: false, mine: false, previewing: false, hasGrid: true });
+  eq(toggleClick({ ...once, mine: false, previewing: false, hasGrid: true }).click, false);
+});
+
+Deno.test("click: on a track with no grid c is refused and changes nothing, even with a preview playing; off is always allowed", () => {
+  eq(toggleClick({ click: false, mine: true, previewing: true, hasGrid: false }), { click: false, restart: false, refused: true });
+  eq(toggleClick({ click: true, mine: true, previewing: true, hasGrid: false }), { click: false, restart: true, refused: false });
+  eq(NO_GRID_FOR_CLICK, "No beat grid to click along with");
 });
 
 Deno.test("playhead: the preview's position while this track is the one previewing, else none", () => {

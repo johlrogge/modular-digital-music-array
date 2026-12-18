@@ -107,6 +107,7 @@ impl PlaybackBackend {
                     deck,
                     hash,
                     from_ms: None,
+                    click: None,
                 },
             ),
         }
