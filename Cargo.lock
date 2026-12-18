@@ -8865,6 +8865,7 @@ dependencies = [
  "pioneer-import",
  "playlist-import",
  "pretty_assertions",
+ "proptest",
  "rekordbox-import-report",
  "rekordbox-roundtrip",
  "rekordbox-xml",

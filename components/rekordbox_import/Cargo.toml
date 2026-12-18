@@ -59,6 +59,7 @@ library-scan = { workspace = true, features = ["test-support"] }
 mdma-client = { workspace = true, features = ["test-support"] }
 nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
 # `StickFiles::with_files` for the one test of reading a stick through its files.

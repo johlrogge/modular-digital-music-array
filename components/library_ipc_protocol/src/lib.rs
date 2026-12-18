@@ -1934,8 +1934,8 @@ impl GridBy {
     }
 }
 
-/// Whether two optional grids are the same lattice (ADR-059 §7): both absent, or both present
-/// with the same anchor, tempo and bar (the method is not compared).
+/// Whether two optional grids are the same lattice, strictly (ADR-059 §7): both absent, or both
+/// present with the same tempo, bar length and beat 1 (the method is not compared).
 pub fn same_lattice(a: Option<&BeatGridInfo>, b: Option<&BeatGridInfo>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -3098,12 +3098,7 @@ mod tests {
 
     #[test]
     fn beat_grid_info_gives_the_grid_with_the_same_anchor_tempo_and_bar() {
-        let info = BeatGridInfo {
-            first_beat_ms: 250,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        };
+        let info = BeatGridInfo::new(250, Bpm::from_u32(120).unwrap(), 4);
         let grid = info.grid().expect("a grid");
         assert_eq!(grid.first_beat_ms(), 250);
         assert_eq!(grid.bpm(), info.bpm);
@@ -3113,22 +3108,12 @@ mod tests {
 
     #[test]
     fn a_grid_of_zero_beats_per_bar_is_no_grid() {
-        let info = BeatGridInfo {
-            first_beat_ms: 0,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 0,
-            method: None,
-        };
+        let info = BeatGridInfo::new(0, Bpm::from_u32(120).unwrap(), 0);
         assert_eq!(info.grid(), None);
     }
 
     fn grid_at(first_beat_ms: i32) -> BeatGridInfo {
-        BeatGridInfo {
-            first_beat_ms,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        BeatGridInfo::new(first_beat_ms, Bpm::from_u32(120).unwrap(), 4)
     }
 
     #[test]
@@ -3201,12 +3186,7 @@ mod tests {
 
     #[test]
     fn beat_grid_info_method_is_absent_on_the_wire_when_none_and_round_trips() {
-        let mut info = BeatGridInfo {
-            first_beat_ms: 250,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        };
+        let mut info = BeatGridInfo::new(250, Bpm::from_u32(120).unwrap(), 4);
         let json = serde_json::to_string(&info).unwrap();
         // The exact bytes of the IPC grid (the fact payload has the same).
         assert_eq!(
@@ -5929,12 +5909,7 @@ mod tests {
                     index: Some(0),
                 },
             ],
-            beat_grid: Some(BeatGridInfo {
-                first_beat_ms: 250,
-                bpm: Bpm::from_u32(128).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+            beat_grid: Some(BeatGridInfo::new(250, Bpm::from_u32(128).unwrap(), 4)),
             ..TrackInfo::new(ContentHash::new("sha256:cuegrid01"))
         };
 

@@ -2739,12 +2739,11 @@ mod tests {
         let hash = format!("sha256:{}", "a".repeat(64));
         let track = library_ipc_client::TrackInfo {
             bpm: library_ipc_client::Bpm::from_u32(128).ok(),
-            beat_grid: Some(library_ipc_client::BeatGridInfo {
-                first_beat_ms: 18,
-                bpm: library_ipc_client::Bpm::from_u32(128).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+            beat_grid: Some(library_ipc_client::BeatGridInfo::new(
+                18,
+                library_ipc_client::Bpm::from_u32(128).unwrap(),
+                4,
+            )),
             ..crate::test_support::track(&hash)
         };
         let xml = exported_xml(&track);

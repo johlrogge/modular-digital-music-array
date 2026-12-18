@@ -27,6 +27,9 @@ pub struct ExpectedGrid {
     first_beat_ms: i32,
     bpm_hundredths: u32,
     beats_per_bar: u8,
+    /// The lattice index of beat 1; absent is 0 (a browser that predates it).
+    #[serde(default)]
+    beat_one: i32,
 }
 
 impl ExpectedGrid {
@@ -41,6 +44,7 @@ impl ExpectedGrid {
             first_beat_ms: self.first_beat_ms,
             bpm,
             beats_per_bar: self.beats_per_bar,
+            beat_one: self.beat_one,
             method: None,
         })
     }
@@ -56,6 +60,19 @@ pub enum GridEdit {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
     },
+    /// Bar start here: the beat nearest `at_ms` becomes a bar's beat 1, moving beat 1 at most
+    /// half a bar (no beat moves).
+    Bar {
+        at_ms: u64,
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
+    /// Phrase start here: the beat nearest `at_ms` becomes beat 1 (no beat moves).
+    Phrase {
+        at_ms: u64,
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
     /// Drop the user's grid: the grid beneath shows again.
     Revert {
         #[serde(default)]
@@ -63,8 +80,18 @@ pub enum GridEdit {
     },
 }
 
-/// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}` or
-/// `{"op": "revert", "expect": <grid|null>}`, `expect` being the grid as the timeline gave it.
+/// What an edit does to the grid shown (a revert does nothing to it).
+#[derive(Debug, Clone, Copy)]
+enum Shift {
+    Nudge(i32),
+    Bar(u64),
+    Phrase(u64),
+}
+
+/// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}`,
+/// `{"op": "bar", "at_ms": 1234, "expect": ...}` (bar start here), `{"op": "phrase", "at_ms":
+/// 1234, "expect": ...}` (phrase start here) or `{"op": "revert", "expect": <grid|null>}`,
+/// `expect` being the grid as the timeline gave it.
 ///
 /// Replies:
 /// - 200 `{grid}`: the grid the track shows now, as the timeline gives it (with `by`); null when
@@ -74,7 +101,7 @@ pub enum GridEdit {
 /// - 422 `{error, reason: "no_grid"}`: there is no grid to nudge or revert;
 /// - 422 `{error, reason: "nothing_beneath"}`: a revert that would leave the track with no grid
 ///   (every grid it has is the user's);
-/// - 422 for a body that is not one of the two edits (or an `expect` with no usable tempo);
+/// - 422 for a body that is not one of the four edits (or an `expect` with no usable tempo);
 /// - 404 for a track the library does not know; otherwise the library failure's status.
 pub async fn grid(
     State(state): State<Arc<AppState>>,
@@ -89,8 +116,10 @@ pub async fn grid(
 }
 
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
-    let (expect, nudge) = match edit {
-        GridEdit::Nudge { ms, expect } => (expect, Some(*ms)),
+    let (expect, shift) = match edit {
+        GridEdit::Nudge { ms, expect } => (expect, Some(Shift::Nudge(*ms))),
+        GridEdit::Bar { at_ms, expect } => (expect, Some(Shift::Bar(*at_ms))),
+        GridEdit::Phrase { at_ms, expect } => (expect, Some(Shift::Phrase(*at_ms))),
         GridEdit::Revert { expect } => (expect, None),
     };
     let expect = match expect.map(ExpectedGrid::info).transpose() {
@@ -102,9 +131,9 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
         Err(e) => return track_path_failed(&e),
     };
     let shown = track.beat_grid;
-    let new = match nudge {
+    let new = match shift {
         None => None,
-        Some(ms) => {
+        Some(shift) => {
             // A grid with no beats per bar is not a grid to shift.
             let Some((shown, grid)) = shown.and_then(|s| Some((s, s.grid()?))) else {
                 return refused(&track, &ClientError::Protocol(ProtocolError::NoGrid));
@@ -117,15 +146,18 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                 };
                 return refused(&track, &ClientError::Protocol(changed));
             }
-            Some(BeatGridInfo {
-                first_beat_ms: grid.nudged(ms).first_beat_ms(),
-                ..shown
-            })
+            // The beat under the position is the node's to find: the same snap everywhere.
+            let edited = match shift {
+                Shift::Nudge(ms) => grid.nudged(ms),
+                Shift::Bar(at_ms) => grid.with_bar_start_at(grid.nearest_beat_number(at_ms)),
+                Shift::Phrase(at_ms) => grid.with_phrase_start_at(grid.nearest_beat_number(at_ms)),
+            };
+            Some(shown.with_lattice_of(&edited))
         }
     };
-    // A nudge names the grid it was computed from, so a write between the read and this one
+    // An edit names the grid it was computed from, so a write between the read and this one
     // is refused by the library; a revert names the browser's.
-    let expect = if nudge.is_some() { shown } else { expect };
+    let expect = if shift.is_some() { shown } else { expect };
     match backend.set_user_grid(hash, new.as_ref(), expect.as_ref()) {
         // What the library says now shows, with the lines of the track as it was read: no
         // second read that could fail after the write is made.
@@ -175,12 +207,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn grid_at(first_beat_ms: i32) -> BeatGridInfo {
-        BeatGridInfo {
-            first_beat_ms,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        BeatGridInfo::new(first_beat_ms, Bpm::from_u32(120).unwrap(), 4)
     }
 
     fn track_with(grid: Option<BeatGridInfo>, by: Option<GridBy>) -> TrackInfo {
@@ -284,6 +311,108 @@ mod tests {
         // Beat 0 now lies before the track: a negative anchor is a grid.
         assert_eq!(grid.map(|g| g.first_beat_ms), Some(-150));
         assert_eq!(expect.map(|g| g.first_beat_ms), Some(100));
+    }
+
+    /// The grid the library was asked to write, and the one it was told to expect.
+    fn written(sent: &Arc<Mutex<Vec<LibraryRequest>>>) -> (BeatGridInfo, Option<BeatGridInfo>) {
+        let sent = sent.lock().unwrap();
+        let [LibraryRequest::SetUserGrid {
+            grid: Some(grid),
+            expect,
+            ..
+        }] = sent.as_slice()
+        else {
+            panic!("one SetUserGrid with a grid, got {sent:?}");
+        };
+        (*grid, *expect)
+    }
+
+    #[tokio::test]
+    async fn a_bar_start_snaps_to_the_beat_and_moves_beat_one_at_most_half_a_bar() {
+        // Beats every 500 ms from 100: 1 620 ms is nearest beat 3 (1 600 ms), a beat before
+        // the bar start at beat 4, so beat 1 moves back one beat; no beat moves.
+        let (gw, sent) = library(Some(grid_at(100)), set_shown(100, GridBy::User));
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "bar", "at_ms": 1620, "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let (grid, expect) = written(&sent);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (100, -1));
+        assert_eq!(expect, Some(grid_at(100)));
+    }
+
+    #[tokio::test]
+    async fn a_phrase_start_makes_the_beat_under_the_cursor_beat_one() {
+        let (gw, sent) = library(Some(grid_at(100)), set_shown(100, GridBy::User));
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "phrase", "at_ms": 1620, "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let (grid, _) = written(&sent);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (100, 3));
+        assert_eq!(grid.bpm, grid_at(100).bpm);
+    }
+
+    #[tokio::test]
+    async fn an_edit_expects_beat_one_too_and_a_nudge_keeps_it() {
+        let shown = BeatGridInfo {
+            beat_one: 3,
+            ..grid_at(100)
+        };
+        let (gw, sent) = library(Some(shown), set_shown(100, GridBy::User));
+        // Beat 1 was not where the browser saw it.
+        let stale = json!({"op": "phrase", "at_ms": 0, "expect": seen(100)});
+        let res = post(&gw, "sha256:aa", stale).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(res).await["grid"]["beat_one"], 3);
+        assert!(sent.lock().unwrap().is_empty());
+        let mut saw = seen(100);
+        saw["beat_one"] = json!(3);
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": 5, "expect": saw}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let (grid, _) = written(&sent);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (105, 3));
+    }
+
+    #[tokio::test]
+    async fn a_bar_or_phrase_edit_of_a_changed_or_missing_grid_is_refused_and_writes_nothing() {
+        let (gw, sent) = library(Some(grid_at(100)), set_ok());
+        for op in ["bar", "phrase"] {
+            let res = post(
+                &gw,
+                "sha256:aa",
+                json!({"op": op, "at_ms": 600, "expect": seen(99)}),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::CONFLICT, "{op}");
+            assert_eq!(body_json(res).await["reason"], "grid_changed");
+            // No position is no edit.
+            let res = post(&gw, "sha256:aa", json!({"op": op, "expect": seen(100)})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{op}");
+        }
+        let (gw2, sent2) = library(None, set_ok());
+        for op in ["bar", "phrase"] {
+            let res = post(
+                &gw2,
+                "sha256:aa",
+                json!({"op": op, "at_ms": 600, "expect": null}),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{op}");
+            assert_eq!(body_json(res).await["reason"], "no_grid");
+        }
+        assert!(sent.lock().unwrap().is_empty() && sent2.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

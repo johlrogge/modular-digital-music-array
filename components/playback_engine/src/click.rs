@@ -176,6 +176,22 @@ mod tests {
     }
 
     #[test]
+    fn the_accent_is_on_beat_one_not_on_the_anchor() {
+        let rate = 48_000;
+        // Beat 1 on lattice index 1 (600 ms): the anchor's own click is a plain beat now.
+        let click = Click::from(click_120().grid().with_beat_one(1));
+        let out = rendered(click, rate, 0, 96_000);
+        let peak = |from_ms: usize| {
+            let from = from_ms * 48 * 2;
+            out[from..from + click_frames(rate) as usize * 2]
+                .iter()
+                .fold(0.0f32, |m, s| m.max(s.abs()))
+        };
+        assert!(peak(600) > peak(100), "{} vs {}", peak(600), peak(100));
+        assert!(peak(600) > peak(1_100));
+    }
+
+    #[test]
     fn the_cut_of_the_samples_into_buffers_changes_nothing() {
         for rate in [44_100u32, 48_000, 96_000] {
             let frames = rate as usize * 3;

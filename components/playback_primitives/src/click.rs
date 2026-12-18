@@ -20,7 +20,7 @@ pub enum ClickError {
     NoBeats,
 }
 
-/// The grid a preview ticks along with. Beat 1 of each bar is the grid's anchor and every
+/// The grid a preview ticks along with. Beat 1 of each bar is the grid's `beat_one` and every
 /// `beats_per_bar` beats from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ClickWire", into = "ClickWire")]
@@ -31,6 +31,14 @@ struct ClickWire {
     first_beat_ms: i32,
     bpm_hundredths: u32,
     beats_per_bar: u8,
+    /// The lattice index of beat 1 (ADR-059 §1). Absent is 0, so a click from a node that
+    /// predates it reads as before, and one with beat 1 on beat 0 writes as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    beat_one: i32,
+}
+
+fn is_zero(n: &i32) -> bool {
+    *n == 0
 }
 
 impl Click {
@@ -63,6 +71,7 @@ impl TryFrom<ClickWire> for Click {
 
     fn try_from(wire: ClickWire) -> Result<Self, ClickError> {
         Self::try_new(wire.first_beat_ms, wire.bpm_hundredths, wire.beats_per_bar)
+            .map(|click| Self(click.0.with_beat_one(wire.beat_one)))
     }
 }
 
@@ -72,6 +81,7 @@ impl From<Click> for ClickWire {
             first_beat_ms: click.0.first_beat_ms(),
             bpm_hundredths: click.0.bpm().as_hundredths(),
             beats_per_bar: click.0.beats_per_bar().get(),
+            beat_one: click.0.beat_one(),
         }
     }
 }
@@ -97,6 +107,33 @@ mod tests {
             r#"{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":3}"#
         );
         assert_eq!(serde_json::from_str::<Click>(&json).unwrap(), click);
+    }
+
+    #[test]
+    fn beat_one_crosses_the_wire_only_when_it_is_not_zero() {
+        let click = Click::from(
+            Click::try_new(250, 12_800, 4)
+                .unwrap()
+                .grid()
+                .with_beat_one(-3),
+        );
+        let json = serde_json::to_string(&click).unwrap();
+        assert_eq!(
+            json,
+            r#"{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":4,"beat_one":-3}"#
+        );
+        let back = serde_json::from_str::<Click>(&json).unwrap();
+        assert_eq!(back, click);
+        assert_eq!(back.grid().beat_one(), -3);
+        // An older wire (no beat_one) reads as beat 1 on beat 0.
+        let old = r#"{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":4}"#;
+        assert_eq!(
+            serde_json::from_str::<Click>(old)
+                .unwrap()
+                .grid()
+                .beat_one(),
+            0
+        );
     }
 
     #[test]

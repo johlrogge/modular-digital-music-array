@@ -120,6 +120,19 @@ Deno.test("T is grid mode until Esc: h and l shift the grid 1 ms, counts multipl
   same(press("j", grid.state).last, { move: "beat", dir: -1, n: 1 }); // other keys are as ever
 });
 
+Deno.test("b and p in grid mode set the bar start and the phrase start; outside it they do nothing", () => {
+  const grid = press("T");
+  same(press("b", grid.state).last, { grid: "bar" });
+  same(press("p", grid.state).last, { grid: "phrase" });
+  same(press("3b", grid.state).last, { grid: "bar" }); // a count means nothing to them
+  const once = press("tb");
+  same([once.last, once.state], [{ grid: "bar" }, initialKeys()]);
+  same(press("p").last, "none");
+  same(press("b").last, "none");
+  same(press("tbp").last, "none"); // the shot is spent
+  same(press(["T", k("b", { repeat: true })]).last, "consumed"); // a held key does not set it again
+});
+
 Deno.test("t is grid mode for exactly one action", () => {
   const once = press("t");
   same([once.last, once.state.grid, pendingText(once.state)], ["consumed", "once", "GRID"]);

@@ -98,7 +98,9 @@ export interface ApiGrid {
   beats_per_bar: number;
   /** The stored anchor (beat 0), signed: negative when it lies before the track. */
   first_beat_ms: number;
-  /** Where beat 1 is (today the anchor, first_beat_ms); signed. */
+  /** The lattice index of beat 1 (an edit's expect names it with the anchor). */
+  beat_one: number;
+  /** Where beat 1 is (the time of lattice index beat_one); signed. */
   beat_one_ms: number;
   /** The musical beat number of beats_ms[0] counted from beat 1 (0: it is beat 1; negative: beats precede it); null without lines. */
   first_beat_number: number | null;

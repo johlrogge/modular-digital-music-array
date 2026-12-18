@@ -2470,12 +2470,11 @@ mod tests {
             total_time: 300,
             average_bpm: Some(128.0),
             tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
-                &music_facts::BeatGrid {
+                &music_facts::BeatGrid::new(
                     first_beat_ms,
-                    bpm: library_ipc_client::Bpm::from_f32(128.0).unwrap(),
-                    beats_per_bar: 4,
-                    method: None,
-                },
+                    library_ipc_client::Bpm::from_f32(128.0).unwrap(),
+                    4,
+                ),
             )),
             ..RekordboxTrack::default()
         }

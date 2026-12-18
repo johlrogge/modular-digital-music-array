@@ -4,7 +4,7 @@
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it). A click in either moves the cursor; + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
-// It edits only the beat grid (grid mode, T or t: h and l shift it 1 ms, R reverts it; editGrid). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
+// It edits only the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
 // restarts a preview that plays, with or without a click along the grid): it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
 // stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
@@ -142,14 +142,15 @@ export function openEditor(track, returnFocus) {
     return next.restart ? startPreview() : undefined;
   };
   /**
-   * A grid-mode edit (h, l, R): ask the node, then draw the grid it answers (also the one that shows after a 409) without
+   * A grid-mode edit (h, l, b, p, R): ask the node, then draw the grid it answers (also the one that shows after a 409) without
    * fetching the timeline again; a preview that plays with the click on starts again from the cursor once a burst is done. Edits run one
    * after the other, so each names the grid the one before it left.
    */
   const editGrid = (effect) => {
     queued += 1;
+    const at = cursorMs; // a bar or phrase start is where the cursor was when the key was pressed
     const task = async () => {
-      const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid) }), {
+      const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid, at) }), {
         reasons: (e) => gridRefusal(e, effect),
       });
       const shown = sent.ok ? sent.value.grid : sent.error?.body?.grid;

@@ -325,7 +325,7 @@ Deno.test("scene: the preview playhead is placed like a line when it is in the w
 function nodeGrid({ first, bpm, perBar = 4, before = 3, count = 40, source = "rekordbox_stick" }) {
   const period = 60000 / bpm;
   const beats_ms = Array.from({ length: before + count }, (_, i) => first + Math.round((i - before) * period));
-  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths: Math.round(bpm * 100), beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
+  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths: Math.round(bpm * 100), beat_one: 0, beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
 }
 
 Deno.test("barBeat: beat 1 is 1.1, beats wrap every beats_per_bar, a beat before 1.1 is 0.4, earlier bars go negative", () => {
@@ -390,10 +390,14 @@ Deno.test("gridReadout: the user's own grid says it was edited in MDMA, whatever
 
 Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none; both carry the grid on screen as expect", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
-  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4 };
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
   eq(gridEdit({ grid: "nudge", dir: -1, n: 1 }, grid), { op: "nudge", ms: -1, expect });
   eq(gridEdit({ grid: "nudge", dir: 1, n: 10 }, grid), { op: "nudge", ms: 10, expect });
   eq(gridEdit({ grid: "revert" }, grid), { op: "revert", expect });
+  // A bar or phrase start is at the cursor; the expectation names beat 1 as well as the anchor.
+  eq(gridEdit({ grid: "bar" }, grid, 1234.4), { op: "bar", at_ms: 1234, expect });
+  eq(gridEdit({ grid: "phrase" }, { ...grid, beat_one: 3 }, 5000), { op: "phrase", at_ms: 5000, expect: { ...expect, beat_one: 3 } });
+  eq(gridEdit({ grid: "bar" }, null, 10), { op: "bar", at_ms: 10, expect: null });
   eq(gridEdit({ grid: "revert" }, null), { op: "revert", expect: null });
   eq(gridEdit({ move: "beat", dir: 1, n: 1 }, grid), null);
   eq(gridEdit("click", grid), null);
@@ -409,6 +413,14 @@ Deno.test("gridRefusal: the words for each refusal of the node, none for others"
   eq(gridRefusal({ body: { error: "boom" } }, nudge), null);
   eq(gridRefusal(null, nudge), null);
   eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
+  eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set the phrase start"]);
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { grid: "bar" }), "No beat grid to set a start on");
+});
+
+Deno.test("barBeat: with beat 1 off the anchor the node's first_beat_number counts from beat 1, so the readout is 1.1 on it", () => {
+  // Beats every 500 ms from 100; beat 1 on lattice index 3 (1600 ms): the first line (100) is 3 beats before it.
+  const grid = { bpm: 120, beats_per_bar: 4, beat_one: 3, beats_ms: [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100], first_beat_number: -3 };
+  eq([100, 1100, 1600, 2100, 3600, 4100].map((ms) => barBeat(ms, grid)), ["0.2", "0.4", "1.1", "1.2", "2.1", "2.2"]);
 });
 
 Deno.test("restartAfterEdit: a playing preview starts again after a grid edit only when the click is on", () => {

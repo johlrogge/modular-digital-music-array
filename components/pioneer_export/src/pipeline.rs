@@ -1401,12 +1401,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut t = track("aaaa1111", "One");
         t.info.energy = Some(library_ipc_protocol::EnergyLevel::new(7).unwrap());
-        t.info.beat_grid = Some(BeatGridInfo {
-            first_beat_ms: 10,
-            bpm: Bpm::from_f32(126.0).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        });
+        t.info.beat_grid = Some(BeatGridInfo::new(10, Bpm::from_f32(126.0).unwrap(), 4));
         let cue = |position_ms, kind, index| CueInfo {
             position_ms,
             kind,

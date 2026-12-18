@@ -1481,12 +1481,7 @@ mod tests {
     }
 
     fn grid() -> music_facts::BeatGrid {
-        music_facts::BeatGrid {
-            first_beat_ms: 18,
-            bpm: music_facts::Bpm::from_u32(128).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        music_facts::BeatGrid::new(18, music_facts::Bpm::from_u32(128).unwrap(), 4)
     }
 
     /// One notion of "has a grid": the read shows the stored grid exactly when the

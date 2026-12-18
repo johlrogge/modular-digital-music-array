@@ -177,44 +177,64 @@ pub struct BeatGrid {
     pub bpm: Bpm,
     /// Number of beats per bar (4 for 4/4 time)
     pub beats_per_bar: u8,
+    /// The lattice index of a bar's beat 1; bars and phrases count from it (ADR-059 §1).
+    /// Absent (0) for grids written before it existed, and skipped when 0, so those
+    /// read and write byte-identical.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub beat_one: i32,
     /// How the grid was obtained (ADR-057); absent for grids written before methods
     /// existed and for non-import writers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<GridMethod>,
 }
 
+fn is_zero(n: &i32) -> bool {
+    *n == 0
+}
+
 impl BeatGrid {
-    /// The same lattice (ADR-059 §7: the same beats, tempo and bar phase, whichever bar each
-    /// is anchored at), whatever method each was obtained by (ADR-057 decision 8: comparing
-    /// two grids ignores the method). A grid of zero beats per bar has no lattice and is
-    /// compared by its fields.
-    pub fn same_grid_as(&self, other: &Self) -> bool {
-        match (self.grid(), other.grid()) {
-            (Some(a), Some(b)) => a.same_lattice(&b),
-            _ => {
-                self.first_beat_ms == other.first_beat_ms
-                    && self.bpm == other.bpm
-                    && self.beats_per_bar == other.beats_per_bar
-            }
+    /// A grid with beat 1 on beat 0 and no method.
+    pub fn new(first_beat_ms: i32, bpm: Bpm, beats_per_bar: u8) -> Self {
+        Self {
+            first_beat_ms,
+            bpm,
+            beats_per_bar,
+            beat_one: 0,
+            method: None,
         }
     }
 
-    /// Where an export starts this grid (ADR-059 §8): the first beat at or after 0 ms and its
-    /// place in its bar. The one rule every export (XML, PQTZ) writes by; a grid of zero beats
-    /// per bar (no lattice) starts at its anchor, floored at 0, as a downbeat.
-    pub fn export_anchor(&self) -> music_primitives::ExportAnchor {
-        self.grid().map_or_else(
-            || music_primitives::ExportAnchor {
-                beat: 0,
-                ms: u32::try_from(self.first_beat_ms.max(0)).unwrap_or(0),
-                beat_in_bar: 1,
-            },
-            |g| g.export_anchor(),
-        )
+    /// The same lattice, strictly (ADR-059 §7: the same tempo and bar length and beat 1 at the
+    /// same time, so the same phrases too), whatever method each was obtained by (ADR-057
+    /// decision 8: comparing two grids ignores the method). For compare-and-set and "edited in
+    /// MDMA". A grid of zero beats per bar has no lattice and is compared by its fields.
+    pub fn same_grid_as(&self, other: &Self) -> bool {
+        match (self.grid(), other.grid()) {
+            (Some(a), Some(b)) => a.same_lattice(&b),
+            _ => self.same_fields(other),
+        }
     }
 
-    /// The first bar start at or after 0 ms (see `music_primitives::BeatGrid::first_bar_start_ms`);
-    /// a grid of zero beats per bar is at its anchor, floored at 0.
+    /// The same beats and bars, whichever bar each counts as beat 1 (ADR-059 §7): what an
+    /// import, a stick round trip or rekordbox's own copies can tell apart (they carry no
+    /// phrase phase). A grid of zero beats per bar is compared by its fields.
+    pub fn same_bar_phase_as(&self, other: &Self) -> bool {
+        match (self.grid(), other.grid()) {
+            (Some(a), Some(b)) => a.same_bar_phase(&b),
+            _ => self.same_fields(other),
+        }
+    }
+
+    fn same_fields(&self, other: &Self) -> bool {
+        self.first_beat_ms == other.first_beat_ms
+            && self.beat_one == other.beat_one
+            && self.bpm == other.bpm
+            && self.beats_per_bar == other.beats_per_bar
+    }
+
+    /// The first bar start at or after 0 ms (see `music_primitives::BeatGrid::first_bar_start_ms`):
+    /// the one rule every export (XML, PQTZ) writes by (ADR-059 §8). A grid of zero beats per
+    /// bar (no lattice) is at its anchor, floored at 0.
     pub fn first_bar_start_ms(&self) -> u32 {
         self.grid().map_or_else(
             || u32::try_from(self.first_beat_ms.max(0)).unwrap_or(0),
@@ -226,11 +246,26 @@ impl BeatGrid {
     /// `music_primitives::BeatGrid`; this is only the way from the fact form.
     /// `None` for a grid of zero beats per bar, which is not a grid.
     pub fn grid(&self) -> Option<music_primitives::BeatGrid> {
-        Some(music_primitives::BeatGrid::new(
-            self.first_beat_ms,
-            self.bpm,
-            std::num::NonZeroU8::new(self.beats_per_bar)?,
-        ))
+        Some(
+            music_primitives::BeatGrid::new(
+                self.first_beat_ms,
+                self.bpm,
+                std::num::NonZeroU8::new(self.beats_per_bar)?,
+            )
+            .with_beat_one(self.beat_one),
+        )
+    }
+
+    /// This grid as the fact form (the method is kept as given): the way back from
+    /// `music_primitives::BeatGrid` after an edit.
+    pub fn with_lattice_of(&self, grid: &music_primitives::BeatGrid) -> Self {
+        Self {
+            first_beat_ms: grid.first_beat_ms(),
+            bpm: grid.bpm(),
+            beats_per_bar: grid.beats_per_bar().get(),
+            beat_one: grid.beat_one(),
+            method: self.method,
+        }
     }
 }
 
@@ -244,6 +279,9 @@ impl fmt::Display for BeatGrid {
             self.bpm.as_f32(),
             self.beats_per_bar
         )?;
+        if self.beat_one != 0 {
+            write!(f, ", beat 1 on {}", self.beat_one)?;
+        }
         if let Some(method) = self.method {
             write!(f, " ({method})")?;
         }
@@ -864,12 +902,7 @@ mod tests {
             MusicValue::FullGenre("g".into()),
             MusicValue::Role("peak".parse().unwrap()),
             MusicValue::Energy(EnergyLevel::new(5).unwrap()),
-            MusicValue::BeatGrid(BeatGrid {
-                first_beat_ms: 0,
-                bpm: Bpm::from_u32(128).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+            MusicValue::BeatGrid(BeatGrid::new(0, Bpm::from_u32(128).unwrap(), 4)),
             MusicValue::MemoryCue {
                 position_ms: 0,
                 kind: CueKind::Memory,
@@ -1684,11 +1717,38 @@ mod tests {
     /// 128 bpm, 4/bar, first beat at `first_beat_ms`.
     fn grid_at(first_beat_ms: i32, method: Option<GridMethod>) -> BeatGrid {
         BeatGrid {
-            first_beat_ms,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
             method,
+            ..BeatGrid::new(first_beat_ms, Bpm::from_f32(128.0).unwrap(), 4)
         }
+    }
+
+    #[test]
+    fn beat_one_round_trips_and_is_skipped_when_zero() {
+        let grid = BeatGrid {
+            beat_one: -3,
+            ..grid_at(450, None)
+        };
+        let json = serde_json::to_string(&MusicValue::BeatGrid(grid)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"beat_one":-3}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MusicValue>(&json).unwrap(),
+            MusicValue::BeatGrid(grid)
+        );
+        assert_eq!(grid.grid().unwrap().beat_one(), -3);
+        assert!(!serde_json::to_string(&grid_at(450, None))
+            .unwrap()
+            .contains("beat_one"));
+        assert!(grid.to_string().contains("beat 1 on -3"));
+    }
+
+    #[test]
+    fn beat_one_makes_a_different_grid() {
+        let g = grid_at(450, None);
+        assert!(!g.same_grid_as(&BeatGrid { beat_one: 1, ..g }));
+        assert!(g.same_grid_as(&BeatGrid { beat_one: 0, ..g }));
     }
 
     #[test]

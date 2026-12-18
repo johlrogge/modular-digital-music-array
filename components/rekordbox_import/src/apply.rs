@@ -852,12 +852,11 @@ mod enrich_tests {
             total_time: 300,
             average_bpm: Some(128.0),
             tonality: Some("8A".to_string()),
-            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(&BeatGrid {
+            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(&BeatGrid::new(
                 first_beat_ms,
-                bpm: Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            })),
+                Bpm::from_f32(128.0).unwrap(),
+                4,
+            ))),
             position_marks: vec![PositionMark {
                 name: String::new(),
                 mark_type: 0,
@@ -1095,12 +1094,11 @@ mod enrich_tests {
     /// variable tempo, whose first-anchor grid at `first_beat_ms` is only a truncation.
     fn rb_variable(first_beat_ms: i32) -> RekordboxTrack {
         let mut track = rb("Someone", first_beat_ms);
-        let first = rekordbox_roundtrip::tempo_from_grid(&BeatGrid {
+        let first = rekordbox_roundtrip::tempo_from_grid(&BeatGrid::new(
             first_beat_ms,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        });
+            Bpm::from_f32(128.0).unwrap(),
+            4,
+        ));
         let mut second = first.clone();
         second.inizio_seconds += 60.1;
         track.tempo = TempoSet::new(vec![first, second]);
@@ -1452,10 +1450,8 @@ mod enrich_tests {
 
     fn grid_with(first_beat_ms: i32, method: Option<GridMethod>) -> MusicValue {
         MusicValue::BeatGrid(BeatGrid {
-            first_beat_ms,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
             method,
+            ..BeatGrid::new(first_beat_ms, Bpm::from_f32(128.0).unwrap(), 4)
         })
     }
 
@@ -1974,12 +1970,22 @@ mod enrich_tests {
             })
             .collect();
         assert!(facts.contains(&MusicValue::Bpm(Bpm::from_f32(128.0).unwrap())));
-        assert!(facts.contains(&MusicValue::BeatGrid(BeatGrid {
-            first_beat_ms: 500,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
-            method: Some(GridMethod::RekordboxStick),
-        })));
+        // The stick's first bar start is at 500 ms: the grid is anchored there, as the stick
+        // says it.
+        let grids: Vec<BeatGrid> = facts
+            .iter()
+            .filter_map(|f| match f {
+                MusicValue::BeatGrid(g) => Some(*g),
+                _ => None,
+            })
+            .collect();
+        let [grid] = grids.as_slice() else {
+            panic!("one grid, got {grids:?}");
+        };
+        assert_eq!(downbeat_ms(Some(*grid)), Some(500));
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (500, 0));
+        assert_eq!(grid.bpm, Bpm::from_f32(128.0).unwrap());
+        assert_eq!(grid.method, Some(GridMethod::RekordboxStick));
         // four stars: energy 8 (ADR-034)
         assert!(
             facts.contains(&MusicValue::Energy(
@@ -2048,12 +2054,11 @@ mod enrich_tests {
         seed(MusicValue::Isrc(Isrc::new("GBAAA1900001")));
         seed(MusicValue::Bpm(Bpm::from_f32(128.0).unwrap()));
         seed(MusicValue::Key("8A".parse().unwrap()));
-        seed(MusicValue::BeatGrid(BeatGrid {
-            first_beat_ms: 500,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }));
+        seed(MusicValue::BeatGrid(BeatGrid::new(
+            500,
+            Bpm::from_f32(128.0).unwrap(),
+            4,
+        )));
         seed(MusicValue::Energy(
             library_ipc_client::EnergyLevel::new(8).unwrap(),
         ));
@@ -2123,6 +2128,14 @@ mod enrich_tests {
     fn stick_of_library(
         lib: &FakeLibrary,
     ) -> (pioneer_import::StickCollection, HashMap<String, Bucket>) {
+        stick_of_library_with(lib, |_| {})
+    }
+
+    /// [`stick_of_library`] with the stick's track changed by `edit` (its beat grid, say).
+    fn stick_of_library_with(
+        lib: &FakeLibrary,
+        edit: impl FnOnce(&mut cdj_media::export::NewTrack),
+    ) -> (pioneer_import::StickCollection, HashMap<String, Bucket>) {
         use pioneer_export::{map_track, AiffAudio, Day, KeyNotation, StickTrack};
 
         let info = lib.backend.get_track(&hash()).expect("the track");
@@ -2143,10 +2156,141 @@ mod enrich_tests {
             KeyNotation::default(),
         )
         .expect("a track for the stick");
+        let mut track = mapped.track;
+        edit(&mut track);
         (
-            stick_of(vec![mapped.track]),
+            stick_of(vec![track]),
             HashMap::from([(path_of("Roundtrip"), same_file())]),
         )
+    }
+
+    /// What a real rekordbox stick holds: the true fractional lattice (first beat at `t0` ms,
+    /// `centi` hundredths of a BPM) with every beat rounded to whole ms on its own, the first
+    /// on bar position `position` (not a downbeat when it is 2 to 4).
+    fn real_stick_beats(
+        t0: f64,
+        centi: u32,
+        position: u16,
+        count: u16,
+    ) -> cdj_media::anlz::BeatGrid {
+        use cdj_media::anlz::Beat;
+        use cdj_media::encoding::{BeatInBar, Bpm as StickBpm, Millis};
+        let period = 6_000_000.0 / f64::from(centi);
+        cdj_media::anlz::BeatGrid::new(
+            (0..count)
+                .map(|k| {
+                    Beat::new(
+                        BeatInBar::new((position - 1 + k) % 4 + 1).unwrap(),
+                        StickBpm::from_centi(centi),
+                        Millis::new((t0 + f64::from(k) * period).round() as u32),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Imports a real-style stick over a library that holds what a pre-V3 import stored for it:
+    /// the downbeat rebuilt from the first beat (`F + round(n · beat length)`), which a stick
+    /// that rounds every beat itself can be 1 ms from. With `nudge`, the user moved that grid.
+    /// `LegacyStickRebuild`: nothing is written; without a nudge the grid is unchanged, with
+    /// one it stays, said so.
+    fn real_stick_imports_with_no_write(
+        t0: f64,
+        centi: u32,
+        position: u16,
+        nudge: Option<i32>,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let period = 6_000_000.0 / f64::from(centi);
+        let first = (t0).round();
+        let to_downbeat = f64::from((5 - u32::from(position)) % 4);
+        // The pre-V3 import's arithmetic, in seconds.
+        let legacy = ((first / 1000.0 + to_downbeat * (period / 1000.0)) * 1000.0).round() as i32;
+        let bpm = Bpm::try_from(centi).unwrap();
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        lib.seed(
+            &hash(),
+            MusicValue::Bpm(bpm),
+            library_ipc_client::user_fact_source("0"),
+        );
+        lib.seed(
+            &hash(),
+            MusicValue::BeatGrid(BeatGrid {
+                method: Some(GridMethod::RekordboxStick),
+                ..BeatGrid::new(legacy, bpm, 4)
+            }),
+            library_ipc_client::rekordbox_source("0"),
+        );
+        if let Some(by) = nudge {
+            lib.seed(
+                &hash(),
+                MusicValue::BeatGrid(BeatGrid::new(legacy + by, bpm, 4)),
+                library_ipc_client::user_fact_source("0"),
+            );
+        }
+        let (stick, states) = stick_of_library_with(&lib, |track| {
+            track.grid = cdj_media::export::Grid::Beats(real_stick_beats(t0, centi, position, 16));
+        });
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        let said = if nudge.is_some() {
+            "unchanged 0, kept local 0 (conflict), kept MDMA edit 1"
+        } else {
+            "unchanged 1, kept local 0 (conflict), kept MDMA edit 0"
+        };
+        proptest::prop_assert_eq!(
+            lib.write_count(),
+            0,
+            "t0 {} centi {} position {} nudge {:?}\n{}\n{}",
+            t0,
+            centi,
+            position,
+            nudge,
+            run.out,
+            run.err
+        );
+        proptest::prop_assert!(
+            run.out.contains(said),
+            "t0 {} centi {} position {} nudge {:?}\n{}",
+            t0,
+            centi,
+            position,
+            nudge,
+            run.out
+        );
+        Ok(())
+    }
+
+    /// The case that needs the rule: 128 BPM, the first beat on bar position 3 listed at 63 ms
+    /// (the lattice's 62.5), the downbeat the stick itself lists at 1 000 ms, where the pre-V3
+    /// rebuild is 63 + 938 = 1 001.
+    #[test]
+    fn a_real_stick_whose_downbeat_is_a_ms_from_the_old_rebuild_is_unchanged_or_keeps_the_edit() {
+        let beats = real_stick_beats(62.5, 12_800, 3, 16);
+        let listed: Vec<u32> = beats.beats().iter().map(|b| b.time().get()).collect();
+        assert_eq!(listed[..3], [63, 531, 1_000]);
+        real_stick_imports_with_no_write(62.5, 12_800, 3, None).unwrap();
+        real_stick_imports_with_no_write(62.5, 12_800, 3, Some(7)).unwrap();
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// `LegacyStickRebuild` over tempos, offsets and bar positions.
+        #[test]
+        fn a_real_stick_imports_over_a_pre_v3_grid_with_no_write(
+            t0 in 0.0f64..300.0,
+            centi in any_tempo(),
+            position in 2u16..=4,
+            nudge in proptest::option::of(1i32..60),
+        ) {
+            real_stick_imports_with_no_write(t0, centi, position, nudge)?;
+        }
     }
 
     /// The library track with rekordbox's stick grid at `first_beat_ms`, as an import wrote it.
@@ -2154,10 +2298,8 @@ mod enrich_tests {
         lib.seed(
             &hash(),
             MusicValue::BeatGrid(BeatGrid {
-                first_beat_ms,
-                bpm: Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
                 method: Some(GridMethod::RekordboxStick),
+                ..BeatGrid::new(first_beat_ms, Bpm::from_f32(128.0).unwrap(), 4)
             }),
             library_ipc_client::rekordbox_source("0"),
         );
@@ -2167,12 +2309,11 @@ mod enrich_tests {
     fn seed_user_grid(lib: &FakeLibrary, first_beat_ms: i32) {
         lib.seed(
             &hash(),
-            MusicValue::BeatGrid(BeatGrid {
+            MusicValue::BeatGrid(BeatGrid::new(
                 first_beat_ms,
-                bpm: Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+                Bpm::from_f32(128.0).unwrap(),
+                4,
+            )),
             library_ipc_client::user_fact_source("0"),
         );
     }
@@ -2228,9 +2369,9 @@ mod enrich_tests {
             data::Selection::default(),
         );
         let track = lib.backend.get_track(&hash()).unwrap();
-        let rekordbox = |t: &TrackInfo| t.rekordbox_beat_grid.map(|g| g.first_beat_ms);
+        let rekordbox = |t: &TrackInfo| downbeat_ms(t.rekordbox_beat_grid);
         assert_eq!(rekordbox(&track), Some(700), "{}\n{}", run.out, run.err);
-        assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(700));
+        assert_eq!(downbeat_ms(track.beat_grid), Some(700));
 
         let new = track.rekordbox_beat_grid.unwrap();
         let retracted = lib
@@ -2244,7 +2385,119 @@ mod enrich_tests {
             None,
             "the old rekordbox grid is not live"
         );
-        assert_eq!(after.beat_grid.map(|g| g.first_beat_ms), Some(520));
+        assert_eq!(downbeat_ms(after.beat_grid), Some(520));
+    }
+
+    /// Where the grid's beat 1 is: what a stick or an XML says of a grid (the first beat of
+    /// the stick's grid is a bar start, the import keeps the beat before it).
+    fn downbeat_ms(grid: Option<BeatGrid>) -> Option<i64> {
+        grid.and_then(|g| g.grid()).map(|g| g.beat_one_ms())
+    }
+
+    /// ADR-059 §4, §7, §8: a stick built from a grid whose beat 1 is off its anchor (a bar or phrase
+    /// start set in MDMA) writes the downbeat from `beat_one`, and importing it back writes no grid
+    /// fact.
+    #[test]
+    fn a_stick_built_from_a_grid_with_beat_one_off_the_anchor_imports_back_unchanged() {
+        for (first, beat_one) in [(520, 3), (520, -1), (-80, 2), (100, 40)] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox_grid(&lib, 500);
+            lib.seed(
+                &hash(),
+                MusicValue::BeatGrid(BeatGrid {
+                    first_beat_ms: first,
+                    bpm: Bpm::from_f32(128.0).unwrap(),
+                    beats_per_bar: 4,
+                    beat_one,
+                    method: None,
+                }),
+                library_ipc_client::user_fact_source("0"),
+            );
+            let (stick, states) = stick_of_library(&lib);
+
+            let run = crate::test_support::run_stick(
+                &lib,
+                &stick,
+                &states,
+                ladder,
+                data::Selection::default(),
+            );
+            assert_eq!(
+                lib.write_count(),
+                0,
+                "{first} {beat_one}\n{}\n{}",
+                run.out,
+                run.err
+            );
+        }
+    }
+
+    /// The writes an import of the stick built from a library whose grid is `first`, `beat_one`
+    /// and `centi` (hundredths of a BPM, 4/4) makes, as a property result.
+    fn round_trip_writes_nothing(
+        first: i32,
+        beat_one: i32,
+        centi: u32,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        let bpm = Bpm::try_from(centi).unwrap();
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        let user = library_ipc_client::user_fact_source("0");
+        lib.seed(&hash(), MusicValue::Bpm(bpm), user.clone());
+        lib.seed(
+            &hash(),
+            MusicValue::BeatGrid(BeatGrid {
+                beat_one,
+                ..BeatGrid::new(first, bpm, 4)
+            }),
+            user,
+        );
+        let (stick, states) = stick_of_library(&lib);
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        proptest::prop_assert_eq!(
+            lib.write_count(),
+            0,
+            "first {} beat_one {} bpm {}\n{}\n{}",
+            first,
+            beat_one,
+            centi,
+            run.out,
+            run.err
+        );
+        Ok(())
+    }
+
+    fn any_tempo() -> impl proptest::strategy::Strategy<Value = u32> {
+        proptest::prop_oneof![
+            proptest::strategy::Just(12_800u32),
+            proptest::strategy::Just(12_000u32),
+            6_000u32..=20_000,
+        ]
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        /// ADR-059 §7: whatever the anchor, beat 1 and tempo, the stick built from the library's
+        /// grid reads back as the same bars: nothing is written. The reader anchors at the
+        /// stick's own first downbeat, in the ms the stick gives it; rebuilding it from an
+        /// earlier beat was 1 ms off the stored lattice at half-ms beats (first 937, beat_one 0,
+        /// 128 BPM; first 1874, beat_one 10; first -470, beat_one 60; first 0, beat_one 10).
+        #[test]
+        fn a_stick_built_from_any_grid_imports_back_with_no_write(
+            first in -2_000i32..5_000,
+            beat_one in -8i32..64,
+            centi in any_tempo(),
+        ) {
+            round_trip_writes_nothing(first, beat_one, centi)?;
+        }
     }
 
     /// ADR-059 §7, §8: a stick built from a nudged grid, positive or negative, is the same

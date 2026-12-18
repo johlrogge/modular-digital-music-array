@@ -278,35 +278,62 @@ pub mod xml {
     /// All `<TEMPO>` anchors of a track, in file order. Empty means no TEMPO (on
     /// export: rekordbox analyses the track itself).
     #[derive(Clone, Debug, Default, PartialEq)]
-    pub struct TempoSet(Vec<TempoAnchor>);
+    pub struct TempoSet {
+        anchors: Vec<TempoAnchor>,
+        earlier_beat: Option<EarlierBeat>,
+    }
+
+    /// The first beat a USB stick listed, when its reader anchored the grid at the stick's first
+    /// downbeat instead (the beats before it are not anchors). Whole ms, as the stick holds it.
+    /// Pre-V3 imports rebuilt the downbeat from it (`LegacyStickRebuild`, ADR-059 §8).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct EarlierBeat {
+        /// Where it is, in seconds.
+        pub inizio_seconds: f64,
+        /// Its place in its bar, from 1.
+        pub battito: u8,
+    }
 
     impl TempoSet {
         pub fn new(anchors: Vec<TempoAnchor>) -> Self {
-            Self(anchors)
+            Self {
+                anchors,
+                earlier_beat: None,
+            }
         }
 
         pub fn single(anchor: TempoAnchor) -> Self {
-            Self(vec![anchor])
+            Self::new(vec![anchor])
+        }
+
+        /// This set, noting the first beat the stick listed before its first downbeat anchor.
+        pub fn with_earlier_beat(mut self, beat: Option<EarlierBeat>) -> Self {
+            self.earlier_beat = beat;
+            self
+        }
+
+        pub fn earlier_beat(&self) -> Option<EarlierBeat> {
+            self.earlier_beat
         }
 
         pub fn push(&mut self, anchor: TempoAnchor) {
-            self.0.push(anchor);
+            self.anchors.push(anchor);
         }
 
         pub fn anchors(&self) -> &[TempoAnchor] {
-            &self.0
+            &self.anchors
         }
 
         pub fn first(&self) -> Option<&TempoAnchor> {
-            self.0.first()
+            self.anchors.first()
         }
 
         pub fn is_empty(&self) -> bool {
-            self.0.is_empty()
+            self.anchors.is_empty()
         }
 
         pub fn is_single(&self) -> bool {
-            self.0.len() == 1
+            self.anchors.len() == 1
         }
 
         /// Classify the set. A multi-anchor set is [`TempoKind::Constant`] when every
@@ -333,7 +360,7 @@ pub mod xml {
 
             let mut worst_offset_ms = 0.0_f64;
             let mut first_break: Option<(usize, DeviationCause)> = None;
-            for (index, anchor) in self.0.iter().enumerate().skip(1) {
+            for (index, anchor) in self.anchors.iter().enumerate().skip(1) {
                 let beats = (anchor.inizio_seconds - first.inizio_seconds) / beat_seconds;
                 let nearest = beats.round();
                 let offset_ms = (beats - nearest).abs() * beat_seconds * 1000.0;

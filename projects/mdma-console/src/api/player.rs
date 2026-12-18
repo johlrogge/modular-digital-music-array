@@ -2029,12 +2029,7 @@ mod tests {
 
     /// 120 BPM: a beat every 500 ms from 100 ms.
     fn grid() -> BeatGridInfo {
-        BeatGridInfo {
-            first_beat_ms: 100,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4)
     }
 
     /// A node on which `A` plays at 1 s of 200 s (or nothing does), whose library holds `A` with

@@ -572,10 +572,10 @@ mod tests {
         let beat = |bar, centi, ms| Beat::new(bar, Bpm::from_centi(centi), Millis::new(ms));
         let t = read_one(NewTrack {
             grid: Grid::Beats(BeatGrid::new(vec![
-                beat(BeatInBar::Two, 12_805, 1),
-                beat(BeatInBar::Three, 12_805, 470),
-                beat(BeatInBar::Four, 13_333, 938),
-                beat(BeatInBar::One, 13_333, 1_389),
+                beat(BeatInBar::One, 12_805, 1),
+                beat(BeatInBar::Two, 12_805, 470),
+                beat(BeatInBar::Three, 13_333, 938),
+                beat(BeatInBar::Four, 13_333, 1_389),
             ])),
             ..track("Grid")
         });
@@ -589,7 +589,7 @@ mod tests {
                 (a.inizio_seconds, bpm.as_hundredths(), a.beat_in_bar())
             })
             .collect();
-        assert_eq!(anchors, [(0.001, 12_805, 2), (0.938, 13_333, 4)]);
+        assert_eq!(anchors, [(0.001, 12_805, 1), (0.938, 13_333, 3)]);
         assert_eq!(t.track.average_bpm, Some(128.05));
     }
 
@@ -884,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_beat_on_beat_two_rebuilds_the_downbeat_the_xml_import_finds() {
+    fn a_first_beat_on_beat_two_is_left_out_and_the_first_downbeat_is_the_anchor() {
         // 128 BPM: 468.75 ms a beat, rounded to whole ms; the first beat is beat 2.
         let beat = |bar, ms| Beat::new(bar, Bpm::from_centi(12_800), Millis::new(ms));
         let t = read_one(NewTrack {
@@ -896,20 +896,19 @@ mod tests {
             ])),
             ..track("Two")
         });
-        // What the XML would say of the same first beat.
+        // The stick's own first downbeat, at the millisecond it gives it: what the XML would
+        // say of a first beat on the downbeat.
         let xml_anchor = TempoAnchor {
-            inizio_seconds: 0.25,
+            inizio_seconds: 1.656,
             bpm: Some(128.0),
             metro_numerator: std::num::NonZeroU8::new(4),
-            battito: Some(2),
+            battito: Some(1),
         };
         assert_eq!(t.track.tempo.anchors(), std::slice::from_ref(&xml_anchor));
-        let Some(music_facts::BeatGrid { first_beat_ms, .. }) = grid_from_tempo(&xml_anchor, None)
-        else {
+        let Some(grid) = grid_from_tempo(&xml_anchor, None) else {
             panic!("a grid");
         };
-        // The stick's own first downbeat is at 1656 ms.
-        assert!(first_beat_ms.abs_diff(1_656) <= 1, "{first_beat_ms}");
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_656, 0));
     }
 
     fn constant(first_beat: u32, centi: u32, seconds: u32) -> NewTrack {
@@ -925,20 +924,21 @@ mod tests {
 
     /// A grid whose beat 0 lies before the track is exported as a constant grid from its first
     /// bar start after 0 ms (ADR-059 §8): the PQTZ has the beats back to 0 ms with their place
-    /// in the bar, and the XML anchor the reader derives is on that beat, in that place.
+    /// in the bar. The reader anchors at the first downbeat, at the ms the stick gives it.
     #[test]
-    fn a_constant_grid_from_a_later_bar_start_has_the_beats_before_it_from_zero() {
-        // 120 BPM from the bar start at 1 900 ms: the first beat from zero is 400 ms, the
-        // bar's second.
+    fn a_constant_grid_from_a_later_bar_start_is_anchored_at_its_first_downbeat() {
+        // 120 BPM from the bar start at 1 900 ms: the bar before it starts at -100 ms, so the
+        // stick's first downbeat is 1 900 ms; the beats from 400 ms before it are not described.
         let t = read_one(constant(1_900, 12_000, 5));
         let anchor = t.track.tempo.first().expect("an anchor");
-        assert_eq!((anchor.inizio_seconds, anchor.battito), (0.4, Some(2)));
+        assert_eq!(anchor.battito, Some(1));
         let grid = grid_from_tempo(anchor, None).expect("a grid");
-        assert_eq!(grid.first_beat_ms, 1_900);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_900, 0));
     }
 
     proptest! {
-        /// Through the whole reader, every beat of a constant grid is rebuilt within 1 ms.
+        /// Through the whole reader, every beat of a constant grid from its first downbeat on is
+        /// rebuilt within 1 ms.
         #[test]
         fn a_constant_grid_is_rebuilt_within_a_millisecond(
             first in 0u32..10_000,
@@ -955,11 +955,13 @@ mod tests {
             let anchors = t.track.tempo.anchors();
             for beat in BeatGrid::constant_tempo(&source).beats() {
                 let at = f64::from(beat.time().get());
-                let anchor = anchors
+                let Some(anchor) = anchors
                     .iter()
                     .rev()
                     .find(|a| (a.inizio_seconds * 1000.0).round() <= at)
-                    .unwrap();
+                else {
+                    continue; // before the first downbeat: not described
+                };
                 let start = (anchor.inizio_seconds * 1000.0).round();
                 let hundredths = (anchor.bpm.unwrap() * 100.0).round();
                 let beat_ms = 6_000_000.0 / f64::from(hundredths);
@@ -981,7 +983,7 @@ mod tests {
             let fact = grid_from_tempo(t.track.tempo.first().unwrap(), None);
             prop_assert_eq!(
                 fact,
-                Some(music_facts::BeatGrid { first_beat_ms: first as i32, bpm, beats_per_bar: 4, method: None })
+                Some(music_facts::BeatGrid::new(first as i32, bpm, 4))
             );
         }
     }

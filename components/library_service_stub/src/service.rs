@@ -2555,12 +2555,7 @@ mod tests {
     const GRID_TRACK: &str = "sha256:usergrid01";
 
     fn grid_at(first_beat_ms: i32) -> music_facts::BeatGrid {
-        music_facts::BeatGrid {
-            first_beat_ms,
-            bpm: music_facts::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_u32(120).unwrap(), 4)
     }
 
     /// A stub holding `GRID_TRACK`, with a grid at 100 ms from a source that is not the user's

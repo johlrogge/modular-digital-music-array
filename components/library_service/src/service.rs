@@ -6625,12 +6625,11 @@ mod tests {
         );
         put(
             "sha256:eq_a1",
-            MusicValue::BeatGrid(music_facts::BeatGrid {
-                first_beat_ms: 500,
-                bpm: BpmValue::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+            MusicValue::BeatGrid(music_facts::BeatGrid::new(
+                500,
+                BpmValue::from_f32(128.0).unwrap(),
+                4,
+            )),
             1,
         );
         on_album(&mut put, "sha256:eq_a2", "Two", "Zed", "Alpha");
@@ -8141,10 +8140,12 @@ mod tests {
         seed_track(&service, &hash, "Grid");
         let grid = |first_beat_ms, method| {
             MusicValue::BeatGrid(music_facts::BeatGrid {
-                first_beat_ms,
-                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
                 method,
+                ..music_facts::BeatGrid::new(
+                    first_beat_ms,
+                    music_facts::Bpm::from_f32(128.0).unwrap(),
+                    4,
+                )
             })
         };
         let grid_of =
@@ -8175,10 +8176,8 @@ mod tests {
         seed_track(&service, &hash, "Grid");
         let grid = |method| {
             MusicValue::BeatGrid(music_facts::BeatGrid {
-                first_beat_ms: 500,
-                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
                 method,
+                ..music_facts::BeatGrid::new(500, music_facts::Bpm::from_f32(128.0).unwrap(), 4)
             })
         };
         let retract = |method| {
@@ -8211,12 +8210,7 @@ mod tests {
     // ---- the user's grid edit (ADR-059 §5) --------------------------------------
 
     fn bar_grid(first_beat_ms: i32) -> music_facts::BeatGrid {
-        music_facts::BeatGrid {
-            first_beat_ms,
-            bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_f32(128.0).unwrap(), 4)
     }
 
     /// A track with rekordbox's grid at `first_beat_ms`.
@@ -12291,12 +12285,7 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid(music_facts::BeatGrid {
-                    first_beat_ms: 500,
-                    bpm: bpm_128,
-                    beats_per_bar: 4,
-                    method: None,
-                }),
+                MusicValue::BeatGrid(music_facts::BeatGrid::new(500, bpm_128, 4)),
                 ts,
                 Operation::Assert,
                 source.clone(),
@@ -12344,12 +12333,7 @@ mod tests {
         );
         assert_eq!(
             file_result.beat_grid,
-            Some(music_facts::BeatGrid {
-                first_beat_ms: 500,
-                bpm: bpm_128,
-                beats_per_bar: 4,
-                method: None,
-            }),
+            Some(music_facts::BeatGrid::new(500, bpm_128, 4)),
             "file path: beat_grid mismatch"
         );
         assert_eq!(
@@ -12436,12 +12420,7 @@ mod tests {
                 &hash,
                 &[(
                     hash.clone(),
-                    MusicValue::BeatGrid(music_facts::BeatGrid {
-                        first_beat_ms: 200,
-                        bpm,
-                        beats_per_bar: 4,
-                        method: None,
-                    }),
+                    MusicValue::BeatGrid(music_facts::BeatGrid::new(200, bpm, 4)),
                     ts,
                     Operation::Assert,
                     source.clone(),
@@ -12449,12 +12428,7 @@ mod tests {
             );
             assert_eq!(
                 track.beat_grid,
-                Some(music_facts::BeatGrid {
-                    first_beat_ms: 200,
-                    bpm,
-                    beats_per_bar: 4,
-                    method: None,
-                })
+                Some(music_facts::BeatGrid::new(200, bpm, 4))
             );
         }
 
@@ -15562,12 +15536,7 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid(music_facts::BeatGrid {
-                    first_beat_ms: 250,
-                    bpm,
-                    beats_per_bar: 4,
-                    method: None,
-                }),
+                MusicValue::BeatGrid(music_facts::BeatGrid::new(250, bpm, 4)),
             ),
             (
                 hash.clone(),

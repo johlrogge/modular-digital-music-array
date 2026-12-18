@@ -315,8 +315,8 @@ impl IndexedTrackInfo {
     /// Refused: `GridChanged` when `expect` is not what shows, `NoGrid` for a revert of a
     /// track with no grid, `NothingBeneath` for a revert that would leave it with none (every
     /// live grid is the user's: older grids were tagged User), `InvalidFact` for a grid of zero
-    /// beats per bar. `expect` is compared as `BeatGrid::same_lattice` does (the import's
-    /// `same_grid` is the same rule at its input's precision).
+    /// beats per bar. `expect` is compared as `BeatGrid::same_lattice` does (strict: the same
+    /// beat 1; the import's bar-phase rule is looser, see `rekordbox_import::grid::same_grid`).
     pub fn plan_user_grid(
         &self,
         grid: Option<music_facts::BeatGrid>,
@@ -3237,10 +3237,8 @@ mod tests {
 
     fn grid_value(first_beat_ms: i32, method: Option<music_facts::GridMethod>) -> MusicValue {
         MusicValue::BeatGrid(music_facts::BeatGrid {
-            first_beat_ms,
-            bpm: music_facts::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
             method,
+            ..music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_u32(120).unwrap(), 4)
         })
     }
 

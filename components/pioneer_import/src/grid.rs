@@ -3,7 +3,7 @@
 use std::num::NonZeroU8;
 
 use cdj_media::anlz::Beat;
-use rekordbox_xml::xml::{TempoAnchor, TempoSet};
+use rekordbox_xml::xml::{EarlierBeat, TempoAnchor, TempoSet};
 
 /// How far a rebuilt beat may sit from the stored one, in milliseconds: the stick's own
 /// resolution.
@@ -17,15 +17,31 @@ const REBUILD_TOLERANCE_MS: f64 = 1.0;
 /// is kept is rebuilt from the set within 1 ms. Beats with a tempo of 0 have no beat length
 /// and are left out (the count is the second value).
 ///
+/// The first anchor is at the stick's own first downbeat (the first beat in bar position 1),
+/// at the exact millisecond the stick gives it: the beats before it (at most three, the rest
+/// of the first bar) are not described. The stick holds every beat in whole ms, and a downbeat
+/// rebuilt from an earlier beat can be 1 ms from the one the stick has; the downbeat is what
+/// an import compares and writes (the bar phase), so it is taken as the stick says it. A stick
+/// with no downbeat at all starts at its first beat. Those beats before the first downbeat
+/// are not counted as left out.
+///
 /// A stick has beat in bar 1 to 4 and no other meter, so `Metro` is always 4/4. An anchor
 /// holds the beat's millisecond as seconds (`f64`) and its hundredths of a BPM as `f32`,
 /// without loss.
 pub(crate) fn tempo_set(beats: &[Beat]) -> (TempoSet, usize) {
     let mut anchors = Vec::new();
     let mut skipped = 0;
+    let start = beats
+        .iter()
+        .position(|b| b.tempo().centi() != 0 && b.bar_position().number() == 1)
+        .unwrap_or(0);
+    skipped += beats[..start]
+        .iter()
+        .filter(|b| b.tempo().centi() == 0)
+        .count();
     // The beat the last anchor was made at, and how many beats from it the previous beat was.
     let mut last: Option<(&Beat, u32)> = None;
-    for beat in beats {
+    for beat in &beats[start..] {
         if beat.tempo().centi() == 0 {
             skipped += 1;
             continue;
@@ -45,7 +61,15 @@ pub(crate) fn tempo_set(beats: &[Beat]) -> (TempoSet, usize) {
             }
         }
     }
-    (TempoSet::new(anchors), skipped)
+    // The first beat the stick listed, when the anchor is a later downbeat.
+    let earlier = beats[..start]
+        .iter()
+        .find(|b| b.tempo().centi() != 0)
+        .map(|b| EarlierBeat {
+            inizio_seconds: f64::from(b.time().get()) / 1000.0,
+            battito: b.bar_position().number() as u8,
+        });
+    (TempoSet::new(anchors).with_earlier_beat(earlier), skipped)
 }
 
 /// Whether `beat`, `beats_on` beats after `anchor`, is where the anchor's grid puts it. The
@@ -105,7 +129,7 @@ mod tests {
     )]
     #[case::first_beat_on_beat_two(
         &[(250, 2, 12_800), (719, 3, 12_800), (1_188, 4, 12_800), (1_656, 1, 12_800)],
-        &[(0.25, 128.0, 2)]
+        &[(1.656, 128.0, 1)]
     )]
     #[case::bar_position_break(
         &[(0, 1, 12_000), (500, 2, 12_000), (1_000, 1, 12_000)],
@@ -222,7 +246,12 @@ mod tests {
     fn assert_rebuilt(grid: &[Beat]) -> Result<(), TestCaseError> {
         let (set, skipped) = tempo_set(grid);
         prop_assert_eq!(skipped, 0);
-        for beat in grid {
+        // The beats before the first downbeat are not described (see `tempo_set`).
+        let from = grid
+            .iter()
+            .position(|b| b.bar_position().number() == 1)
+            .unwrap_or(0);
+        for beat in &grid[from..] {
             let (error, position) = rebuilt(&set, beat.time().get());
             prop_assert!(
                 error <= 1.0,
@@ -268,6 +297,8 @@ mod tests {
             sections in sections(),
         ) {
             prop_assume!(sections.windows(2).all(|pair| pair[0].0 != pair[1].0));
+            // The first section keeps a beat after the beats before its first downbeat.
+            prop_assume!(sections[0].1 >= 4);
             let count = sections.len();
             let wobble = Wobble { jitter: false, bar_breaks: false, drift: false };
             let (set, _) = tempo_set(&make_beats(start, first_bar, sections, wobble));

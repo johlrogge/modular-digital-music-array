@@ -125,8 +125,13 @@ fn matched_by_hash<'r, 'a>(
 pub enum GridChoice<'a> {
     /// No usable grid: no TEMPO. MDMA's grid stays.
     Keep,
-    /// Exactly one distinct grid among the copies.
-    Write(BeatGrid),
+    /// Exactly one distinct grid among the copies. `legacy_downbeat_ms` is, for a stick whose
+    /// first beat is not a downbeat, the downbeat a pre-V3 import stored for it
+    /// (`LegacyStickRebuild`, ADR-059 §8), which an unchanged stick still equals.
+    Write {
+        grid: BeatGrid,
+        legacy_downbeat_ms: Option<i32>,
+    },
     /// Two or more distinct grids: none is written. The rekordbox tracks that
     /// have a grid, in collection order.
     Conflict(Vec<&'a RekordboxTrack>),
@@ -151,7 +156,7 @@ enum TrackGrid<'a> {
     /// No TEMPO (or no BPM to build a grid from): no information.
     Nothing,
     /// One anchor, or several the first anchor's grid reproduces.
-    Grid(BeatGrid),
+    Grid(BeatGrid, Option<i32>),
     Variable(VariableCopy<'a>),
 }
 
@@ -163,7 +168,11 @@ fn first_anchor_grid(track: &RekordboxTrack) -> Option<BeatGrid> {
 fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
     match track.tempo.classify(track.average_bpm) {
         TempoKind::Absent => TrackGrid::Nothing,
-        TempoKind::Constant => first_anchor_grid(track).map_or(TrackGrid::Nothing, TrackGrid::Grid),
+        TempoKind::Constant => first_anchor_grid(track).map_or(TrackGrid::Nothing, |grid| {
+            let average_bpm = track.average_bpm.and_then(|b| Bpm::from_f32(b).ok());
+            let legacy = rekordbox_roundtrip::legacy_stick_downbeat_ms(&track.tempo, average_bpm);
+            TrackGrid::Grid(grid, legacy)
+        }),
         TempoKind::Variable(deviation) => TrackGrid::Variable(VariableCopy {
             track,
             deviation,
@@ -182,28 +191,34 @@ pub(crate) fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
 /// Copies without a TEMPO are ignored. A variable-tempo copy means no grid. Otherwise one
 /// distinct grid is used and several are a conflict.
 pub fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
-    let mut grids: Vec<(&'a RekordboxTrack, BeatGrid)> = Vec::new();
+    let mut grids: Vec<(&'a RekordboxTrack, BeatGrid, Option<i32>)> = Vec::new();
     let mut variable: Vec<VariableCopy<'a>> = Vec::new();
     for &t in copies {
         match track_grid(t) {
             TrackGrid::Nothing => {}
-            TrackGrid::Grid(g) => grids.push((t, g)),
+            TrackGrid::Grid(g, legacy) => grids.push((t, g, legacy)),
             TrackGrid::Variable(v) => variable.push(v),
         }
     }
     if !variable.is_empty() {
         return GridChoice::Variable(variable);
     }
-    let mut distinct: Vec<&BeatGrid> = Vec::new();
-    for (_, grid) in &grids {
-        if !distinct.iter().any(|seen| seen.same_grid_as(grid)) {
-            distinct.push(grid);
+    let mut distinct: Vec<(&BeatGrid, Option<i32>)> = Vec::new();
+    for (_, grid, legacy) in &grids {
+        if !distinct
+            .iter()
+            .any(|(seen, _)| seen.same_bar_phase_as(grid))
+        {
+            distinct.push((grid, *legacy));
         }
     }
     match distinct.as_slice() {
         [] => GridChoice::Keep,
-        [one] => GridChoice::Write(**one),
-        _ => GridChoice::Conflict(grids.into_iter().map(|(t, _)| t).collect()),
+        [(one, legacy_downbeat_ms)] => GridChoice::Write {
+            grid: **one,
+            legacy_downbeat_ms: *legacy_downbeat_ms,
+        },
+        _ => GridChoice::Conflict(grids.into_iter().map(|(t, ..)| t).collect()),
     }
 }
 
@@ -1419,12 +1434,29 @@ mod tests {
     // ── grids ───────────────────────────────────────────────────────────────────
 
     fn grid_at(ms: i32) -> BeatGrid {
-        BeatGrid {
-            first_beat_ms: ms,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
-            method: None,
+        BeatGrid::new(ms, Bpm::from_f32(128.0).unwrap(), 4)
+    }
+
+    /// The choice of one grid with no legacy stick downbeat.
+    fn write(grid: BeatGrid) -> GridChoice<'static> {
+        GridChoice::Write {
+            grid,
+            legacy_downbeat_ms: None,
         }
+    }
+
+    /// Rekordbox carries no phrase phase: copies whose downbeats are a bar apart (1 875 ms at
+    /// 128 BPM in 4/4) are the same bars, one grid, not a conflict.
+    #[test]
+    fn copies_whose_downbeats_are_a_bar_apart_are_not_a_conflict() {
+        let (a, b) = (
+            with_tempo(rb(1, "a", "a"), 0.018, 1),
+            with_tempo(rb(2, "a", "a"), 1.893, 1),
+        );
+        assert_eq!(choose_grid(&[&a, &b]), write(grid_at(18)));
+        // A beat off is another bar phase: a conflict.
+        let c = with_tempo(rb(3, "a", "a"), 0.487, 1);
+        assert!(matches!(choose_grid(&[&a, &c]), GridChoice::Conflict(_)));
     }
 
     #[test]
@@ -1434,7 +1466,7 @@ mod tests {
         let t = with_tempo(rb(7, "A", "T"), 0.0, 1);
         let results = [(&t, definitive("sha256:one"))];
         assert!(problems(&results, bare).is_empty());
-        assert_eq!(choose_grid(&[&t]), GridChoice::Write(grid_at(0)));
+        assert_eq!(choose_grid(&[&t]), write(grid_at(0)));
     }
 
     #[test]
@@ -1442,15 +1474,15 @@ mod tests {
         let t = with_tempo(rb(7, "A", "T"), 0.018, 1);
         let results = [(&t, definitive("sha256:one"))];
         assert!(problems(&results, bare).is_empty());
-        assert_eq!(choose_grid(&[&t]), GridChoice::Write(grid_at(18)));
+        assert_eq!(choose_grid(&[&t]), write(grid_at(18)));
     }
 
     #[test]
     fn a_copy_without_tempo_yields_to_the_copy_with_a_grid_whatever_the_order() {
         let real = with_tempo(rb(2, "a", "a"), 0.018, 1);
         let none = rb(3, "a", "a");
-        assert_eq!(choose_grid(&[&none, &real]), GridChoice::Write(grid_at(18)));
-        assert_eq!(choose_grid(&[&real, &none]), GridChoice::Write(grid_at(18)));
+        assert_eq!(choose_grid(&[&none, &real]), write(grid_at(18)));
+        assert_eq!(choose_grid(&[&real, &none]), write(grid_at(18)));
         assert_eq!(choose_grid(&[&none]), GridChoice::Keep);
     }
 
@@ -1470,7 +1502,7 @@ mod tests {
             with_tempo(rb(1, "a", "a"), 0.018, 1),
             with_tempo(rb(2, "a", "a"), 0.018, 1),
         );
-        assert_eq!(choose_grid(&[&a, &b]), GridChoice::Write(grid_at(18)));
+        assert_eq!(choose_grid(&[&a, &b]), write(grid_at(18)));
     }
 
     #[test]
@@ -1519,7 +1551,7 @@ mod tests {
         let t = with_two_anchors(rb(1, "a", "a"), 0.0);
         let results = [(&t, definitive("sha256:one"))];
         assert!(problems(&results, bare).is_empty());
-        assert_eq!(choose_grid(&[&t]), GridChoice::Write(grid_at(0)));
+        assert_eq!(choose_grid(&[&t]), write(grid_at(0)));
     }
 
     #[test]

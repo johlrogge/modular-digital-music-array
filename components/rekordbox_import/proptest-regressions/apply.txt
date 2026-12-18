@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4b17de69a899915168db88506711c162d109e5ba1670bf292d1a44aa75d5a8c0 # shrinks to first = 1874, beat_one = 10, centi = 12800
+cc 22e6991ed185c41338700b64d9b71e243ae4480d95c48e9026036fc1cee8127c # shrinks to first = 937, bars_on = 0, centi = 12800
+cc 60b150e47ec5c7874784e8903fe954168c5c5c8ccb1bbb0a8e69a948954a0d36 # shrinks to first = -470, beat_one = 60, centi = 12800
+cc 87c385525f71151c49af50db45312174b322f9253df51cfb1154159514ae1cab # shrinks to first = 825, beat_one = 30, centi = 14550
+cc 039e0d812177913564f166594ab299fd5f1e0ad9349152dcbec9a587c1645105 # shrinks to t0 = 148.524631140272, centi = 12800, position = 3, nudge = None

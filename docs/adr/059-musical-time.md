@@ -83,10 +83,10 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 
 ### 7. Comparing grids
 
-- **Grids compare by lattice, not by field:** the same beats at the incoming precision, the same tempo at that precision, the same bar phase.
-- **Uses:**
-  - Import "unchanged".
-  - The MDMA-stick roundtrip (0 facts).
+- **Grids compare by lattice, not by field.** There are two relations:
+  - **Strict (same lattice):** the same tempo and bar length, and beat 1 at the same time (so the same phrases). Uses: compare-and-set (§5) and "edited in MDMA".
+  - **Bar phase:** the same beats and bars at the incoming precision, whichever bar each counts as beat 1 (beat 1 of one is a bar start of the other). Uses: import "unchanged", the MDMA-stick roundtrip (0 facts), and rekordbox's own copies of a track. Rekordbox carries no phrase phase, so the roundtrip cannot tell beat 1 from beat 1 plus whole bars.
+- **Consequence:** a rekordbox beat 1 moved by whole bars reads as unchanged on import. A beat 1 moved by a part of a bar is a change.
 - Cues compare by resolved position.
 
 ### 8. Wire and exports
@@ -99,8 +99,10 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
   - **Gate:** the Mac CLI is upgraded together with prod.
   - **Click on the wire:** an older mdma-audio refuses a whole Load whose click has a negative anchor. This path only exists within one node/release.
 - **Exports** (PQTZ, XML) write the shown lattice:
-  - The first beat at or after 0 ms.
-  - Beat-in-bar from `beat_one`.
+  - PQTZ (the CDJ stick): the first bar start (counted from `beat_one`) at or after 0 ms, as the lattice has it, taken from the lattice's own beats on either side of beat 0; cdj-media fills the beats before it.
+  - XML: `Inizio` is that same bar start, with `Battito` 1.
+  - **Pre-V3 stick-form grids (`LegacyStickRebuild`).** An import before V3 rebuilt a stick's downbeat from the stick's first beat (`F + round(n · beat length)`), and stored that. A real stick rounds every beat to whole ms on its own, so its own downbeat can be 1 ms from that. The reader anchors at the stick's own downbeat and also carries the first beat it saw. An incoming stick grid equals a stored grid if either its own downbeat or the rebuilt one matches at the stick precision. One rule, for the library's grid and the last import's alike, so an unchanged old stick is "unchanged" and a user's edit is not lost. Remove it when ADR-063 compaction has dropped those stored forms.
+  - Both name the downbeat in the ms the lattice has it. Rebuilt from an earlier beat it can be 1 ms off (whole-ms rounding of half-ms beats). The stick reader anchors at the stick's first downbeat, so the import compares the very ms that was written.
   - Cues at their resolved ms.
   - cdj-media owns the formats.
 

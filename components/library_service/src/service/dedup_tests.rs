@@ -389,12 +389,11 @@ fn winner_keeps_its_newest_tags() {
 #[test]
 fn user_facts_that_exist_only_on_the_loser_are_carried() {
     let (service, _d, _acid) = make_empty_service();
-    let grid = MusicValue::BeatGrid(music_facts::BeatGrid {
-        first_beat_ms: 120,
-        bpm: Bpm::from_f32(128.0).unwrap(),
-        beats_per_bar: 4,
-        method: None,
-    });
+    let grid = MusicValue::BeatGrid(music_facts::BeatGrid::new(
+        120,
+        Bpm::from_f32(128.0).unwrap(),
+        4,
+    ));
     seed(
         &service,
         "old",

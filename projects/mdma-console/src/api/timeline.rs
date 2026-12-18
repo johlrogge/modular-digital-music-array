@@ -85,7 +85,9 @@ pub struct ApiGrid {
     /// The grid's anchor, as stored (beat 0; signed, may lie before the track). It is what an edit's
     /// `expect` sends back.
     pub first_beat_ms: i32,
-    /// Where beat 1 (the downbeat bar 1 starts on) is: today the anchor, `first_beat_ms`. May be
+    /// The lattice index of beat 1 (what an edit's `expect` sends back with the anchor).
+    pub beat_one: i32,
+    /// Where beat 1 (the downbeat bar 1 starts on) is: the time of lattice index `beat_one`. May be
     /// negative; the editor's beat-1 marker only shows it inside the track.
     pub beat_one_ms: i32,
     /// The musical beat number of `beats_ms[0]` counted from beat 1: 0 when it is beat 1, negative
@@ -118,14 +120,22 @@ impl ApiGrid {
         let beats_ms: Vec<u64> = duration_ms
             .map(|d| grid.lines(d, NonZeroU32::MIN))
             .unwrap_or_default();
-        // Beat 1 is the anchor (beat 0) until the grid has a `beat_one` (ADR-059 V3).
-        let first_beat_number = beats_ms.first().map(|&at| grid.nearest_beat_number(at));
+        // Counted from beat 1 (ADR-059 §1).
+        let first_beat_number = beats_ms
+            .first()
+            .map(|&at| grid.nearest_beat_number(at) - i64::from(grid.beat_one()));
+        let beat_one_ms = grid.beat_one_ms();
         Some(Self {
             bpm: grid.bpm().as_f32(),
             bpm_hundredths: grid.bpm().as_hundredths(),
             beats_per_bar: grid.beats_per_bar().get(),
             first_beat_ms: grid.first_beat_ms(),
-            beat_one_ms: grid.first_beat_ms(),
+            beat_one: grid.beat_one(),
+            beat_one_ms: i32::try_from(beat_one_ms).unwrap_or(if beat_one_ms < 0 {
+                i32::MIN
+            } else {
+                i32::MAX
+            }),
             first_beat_number,
             by,
             source: info.method.into(),
@@ -159,7 +169,7 @@ impl From<&TrackInfo> for ApiTimeline {
 }
 
 /// `GET /api/tracks/{hash}/timeline`: `{duration_ms, cues: [{at_ms, kind, label, index}], grid:
-/// null | {bpm, bpm_hundredths, beats_per_bar, first_beat_ms, beat_one_ms, first_beat_number, by, source, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
+/// null | {bpm, bpm_hundredths, beats_per_bar, first_beat_ms, beat_one, beat_one_ms, first_beat_number, by, source, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
 /// [`super::track_path_failed`] (a hash the library does not know is a 404).
 pub async fn timeline(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
     match lib(&state, move |backend| {
@@ -191,12 +201,7 @@ mod tests {
     fn gridded() -> TrackInfo {
         let mut t = bare_track("sha256:aa");
         t.duration = Some(DurationSeconds::new(5));
-        t.beat_grid = Some(BeatGridInfo {
-            first_beat_ms: 100,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        });
+        t.beat_grid = Some(BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4));
         t.beat_grid_by = Some(GridBy::Rekordbox);
         t.memory_cues = vec![
             CueInfo {
@@ -254,6 +259,7 @@ mod tests {
                     "bpm_hundredths": 12000,
                     "beats_per_bar": 4,
                     "first_beat_ms": 100,
+                    "beat_one": 0,
                     "beat_one_ms": 100,
                     "first_beat_number": 0,
                     "by": "rekordbox",
@@ -298,6 +304,22 @@ mod tests {
         assert_eq!(number(-400), Some(1));
         // Nudged 5 ms earlier: the first line (495) is one beat after the anchor.
         assert_eq!(number(-5), Some(1));
+    }
+
+    #[test]
+    fn bars_phrases_and_numbers_count_from_beat_one() {
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(70));
+        // Beat 3 (1600 ms) is beat 1: bars every 4 beats from it, phrases every 64.
+        t.beat_grid.as_mut().unwrap().beat_one = 3;
+        let grid = ApiTimeline::from(&t).grid.unwrap();
+        assert_eq!(grid.beat_one, 3);
+        assert_eq!(grid.beat_one_ms, 1600);
+        assert_eq!(grid.first_beat_ms, 100);
+        assert_eq!(grid.bars_ms[..3], [1600, 3600, 5600]);
+        assert_eq!(grid.phrases_ms, vec![1600, 33_600, 65_600]);
+        // The first line (100 ms, beat 0) is three beats before beat 1.
+        assert_eq!(grid.first_beat_number, Some(-3));
     }
 
     #[test]

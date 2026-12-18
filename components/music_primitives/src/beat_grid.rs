@@ -25,21 +25,55 @@ pub struct BeatGrid {
     first_beat_ms: i32,
     bpm: Bpm,
     beats_per_bar: NonZeroU8,
+    /// The lattice index of a bar's beat 1; bars and phrases are counted from it.
+    beat_one: i32,
 }
 
 impl BeatGrid {
-    /// A grid anchored at `first_beat_ms` (beat 0; may be negative, ADR-059).
-    /// A bar of zero beats has no lines, so it cannot be built.
+    /// A grid anchored at `first_beat_ms` (beat 0; may be negative, ADR-059), with beat 1 on
+    /// beat 0. A bar of zero beats has no lines, so it cannot be built.
     pub fn new(first_beat_ms: i32, bpm: Bpm, beats_per_bar: NonZeroU8) -> Self {
         Self {
             first_beat_ms,
             bpm,
             beats_per_bar,
+            beat_one: 0,
         }
     }
 
     pub fn first_beat_ms(&self) -> i32 {
         self.first_beat_ms
+    }
+
+    /// The lattice index of beat 1 of a bar (ADR-059 §1).
+    pub fn beat_one(&self) -> i32 {
+        self.beat_one
+    }
+
+    /// The same lattice with beat 1 on lattice index `beat_one`.
+    pub fn with_beat_one(&self, beat_one: i32) -> Self {
+        Self { beat_one, ..*self }
+    }
+
+    /// Bar start here (ADR-059 §4): beat 1 moves to the index congruent to `k` (mod the bar)
+    /// nearest to where it is, at most half a bar away (a tie moves forward). No beat moves.
+    pub fn with_bar_start_at(&self, k: i64) -> Self {
+        let bar = i64::from(self.beats_per_bar.get());
+        let mut shift = (k - i64::from(self.beat_one)).rem_euclid(bar);
+        if shift * 2 > bar {
+            shift -= bar;
+        }
+        self.with_beat_one(clamp_index(i64::from(self.beat_one) + shift))
+    }
+
+    /// Phrase start here (ADR-059 §4): beat 1 is lattice index `k`. No beat moves.
+    pub fn with_phrase_start_at(&self, k: i64) -> Self {
+        self.with_beat_one(clamp_index(k))
+    }
+
+    /// The time of beat 1, in milliseconds (signed).
+    pub fn beat_one_ms(&self) -> i64 {
+        self.beat_ms(i64::from(self.beat_one))
     }
 
     /// The same lattice shifted `delta_ms` later (earlier when negative):
@@ -51,51 +85,54 @@ impl BeatGrid {
         }
     }
 
-    /// Where an export starts the grid (ADR-059 §8): the first beat at or after 0 ms and its
-    /// position in its bar. That is the anchor (a downbeat) when beat 0 is in the track, else
-    /// the first beat after it that is, so beats before the first bar survive the export.
-    pub fn export_anchor(&self) -> ExportAnchor {
-        let bar = i64::from(self.beats_per_bar.get());
-        let mut beat = 0;
-        if self.first_beat_ms < 0 {
-            beat = self.nearest_beat_number(0).saturating_sub(2).max(0);
-            while self.beat_ms(beat) < 0 {
-                beat += 1;
-            }
+    /// The number of the first beat of the lattice that is in the track (at or after 0 ms),
+    /// whichever side of beat 0 it is: negative when beats precede the anchor inside the track.
+    fn first_beat_in_track(&self) -> i64 {
+        let mut beat = self.nearest_beat_number_at(0).saturating_sub(2);
+        while self.beat_ms(beat) < 0 {
+            beat += 1;
         }
-        ExportAnchor {
-            beat,
-            ms: u32::try_from(self.beat_ms(beat)).unwrap_or(u32::MAX),
-            // One-based; `beat_one` is beat 0 until V3.
-            beat_in_bar: u8::try_from(beat.rem_euclid(bar) + 1).unwrap_or(1),
-        }
+        beat
     }
 
-    /// The first bar start at or after 0 ms, in whole milliseconds: the anchor itself when
-    /// beat 0 is in the track. What a constant-tempo export names as its first beat (the
-    /// format counts beats back from it, with their place in the bar).
+    /// The first bar start (counted from beat 1) at or after 0 ms, in whole milliseconds, as
+    /// the lattice itself has it (ADR-059 §8). What an export names: the PQTZ's first beat (the
+    /// format counts the beats before it back to 0 ms) and the XML's `Inizio` with `Battito` 1.
     pub fn first_bar_start_ms(&self) -> u32 {
-        if self.first_beat_ms >= 0 {
-            return self.first_beat_ms as u32;
-        }
         let bar = i64::from(self.beats_per_bar.get());
-        let first = self.export_anchor().beat;
-        let bar_start = (first + bar - 1) / bar * bar;
+        let first = self.first_beat_in_track();
+        let bar_start = first + (i64::from(self.beat_one) - first).rem_euclid(bar);
         u32::try_from(self.beat_ms(bar_start)).unwrap_or(u32::MAX)
     }
 
     /// Whether both grids have the same lattice (ADR-059 §7): the same tempo and bar length,
-    /// and the anchor of one a bar start of the other, so the same beats and the same bar
-    /// phase whichever bar each is anchored at. (An export starts at the first beat from
-    /// zero and reads back as the same lattice.) The import compares by this rule at its
-    /// input's precision: `rekordbox_import::grid::same_grid`.
+    /// and beat 1 at the same time, so the same beats, the same bars and the same phrase
+    /// phase. A grid anchored a bar later with the same beat-1 time is the same; one whose
+    /// beat 1 is a bar away is not (it counts its phrases from elsewhere). An export names only
+    /// the first bar start, so what a read-back can carry is the bar phase:
+    /// [`same_bar_phase`](Self::same_bar_phase).
     pub fn same_lattice(&self, other: &Self) -> bool {
-        let on = |a: &Self, b: &Self| {
-            a.nearest_bar_start_ms(i64::from(b.first_beat_ms)) == i64::from(b.first_beat_ms)
-        };
         self.bpm == other.bpm
             && self.beats_per_bar == other.beats_per_bar
-            && (on(self, other) || on(other, self))
+            && self.beat_one_ms() == other.beat_one_ms()
+    }
+
+    /// Whether both grids have the same beats and bars (ADR-059 §7), whichever bar each counts
+    /// as its beat 1: the beat 1 of one is a bar start of the other. An export names the first
+    /// bar start from zero (ADR-059 §8) and reads back with this relation. The import compares
+    /// by it at its input's precision: `rekordbox_import::grid::same_grid`.
+    pub fn same_bar_phase(&self, other: &Self) -> bool {
+        self.bpm == other.bpm
+            && self.beats_per_bar == other.beats_per_bar
+            && (self.bar_phase_offset_ms(other) == 0 || other.bar_phase_offset_ms(self) == 0)
+    }
+
+    /// How far, in ms, the bar start of this grid nearest to `other`'s beat 1 is from it: 0
+    /// when `other`'s beat 1 is a bar start of this grid. The one home of the bar-phase rule
+    /// (the import applies it at its input's precision to this offset).
+    pub fn bar_phase_offset_ms(&self, other: &Self) -> i64 {
+        let one = other.beat_one_ms();
+        self.nearest_bar_start_ms(one) - one
     }
 
     pub fn bpm(&self) -> Bpm {
@@ -132,11 +169,12 @@ impl BeatGrid {
         (offset * self.hundredths() + BEAT_NUMERATOR / 2).div_euclid(BEAT_NUMERATOR) as i64
     }
 
-    /// The bar start (a beat that is a multiple of `beats_per_bar` from beat 0) nearest to `ms`,
-    /// which may lie before the start of the track.
+    /// The bar start (a beat that is a multiple of `beats_per_bar` from beat 1) nearest to
+    /// `ms`, which may lie before the start of the track.
     pub fn nearest_bar_start_ms(&self, ms: i64) -> i64 {
         let bar = i64::from(self.beats_per_bar.get());
-        let below = self.nearest_beat_number_at(ms).div_euclid(bar) * bar;
+        let one = i64::from(self.beat_one);
+        let below = (self.nearest_beat_number_at(ms) - one).div_euclid(bar) * bar + one;
         [below - bar, below, below + bar]
             .into_iter()
             .map(|beat| self.beat_ms(beat))
@@ -160,16 +198,17 @@ impl BeatGrid {
     }
 
     /// The lines within `0..=duration_ms`, in order, on every `every_beats`-th
-    /// beat counted from the anchor (beat 0), before it as well as after it.
+    /// beat counted from beat 1, before it as well as after it.
     /// Bars and phrases are this one rule with different `every_beats`.
     pub fn lines(&self, duration_ms: u64, every_beats: NonZeroU32) -> Vec<u64> {
         let every = i64::from(every_beats.get());
+        let one = i64::from(self.beat_one);
         // One line outside each end, so rounding at either end cannot lose one.
-        let first = self.nearest_beat_number(0).div_euclid(every) - 1;
-        let last = self.nearest_beat_number(duration_ms).div_euclid(every) + 1;
+        let first = (self.nearest_beat_number(0) - one).div_euclid(every) - 1;
+        let last = (self.nearest_beat_number(duration_ms) - one).div_euclid(every) + 1;
         let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
         (first..=last)
-            .map(|line| self.beat_ms(line.saturating_mul(every)))
+            .map(|line| self.beat_ms(line.saturating_mul(every).saturating_add(one)))
             .filter(|at| (0..=end).contains(at))
             .map(|at| at as u64)
             .collect()
@@ -188,15 +227,8 @@ impl BeatGrid {
     }
 }
 
-/// Where an export starts a grid ([`BeatGrid::export_anchor`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExportAnchor {
-    /// The beat number counted from beat 0 (0 when beat 0 is in the track).
-    pub beat: i64,
-    /// Its position, whole milliseconds from the start of the track.
-    pub ms: u32,
-    /// Its position in its bar, counting from 1.
-    pub beat_in_bar: u8,
+fn clamp_index(k: i64) -> i32 {
+    i32::try_from(k).unwrap_or(if k < 0 { i32::MIN } else { i32::MAX })
 }
 
 /// How many bars make a phrase. Never zero: a phrase of no bars has no lines.
@@ -237,9 +269,9 @@ impl BeatGrid {
         i64::try_from(frame).unwrap_or(if frame < 0 { i64::MIN } else { i64::MAX })
     }
 
-    /// Whether beat `n` is the first of a bar (beat 0, the anchor, is).
+    /// Whether beat `n` is the first of a bar (beat 1 is, and every bar from it).
     pub fn is_bar_start(&self, n: i64) -> bool {
-        n.rem_euclid(i64::from(self.beats_per_bar.get())) == 0
+        (n - i64::from(self.beat_one)).rem_euclid(i64::from(self.beats_per_bar.get())) == 0
     }
 
     /// The beats whose frame lies in `frames` at `rate`, in order, as `(frame, beat number)`.
@@ -568,21 +600,14 @@ mod tests {
     }
 
     #[test]
-    fn an_export_starts_at_the_anchor_or_the_first_beat_from_zero_with_its_place_in_the_bar() {
-        let at = |g: BeatGrid| {
-            let a = g.export_anchor();
-            (a.beat, a.ms, a.beat_in_bar)
-        };
-        assert_eq!(at(grid(250, 120, 4)), (0, 250, 1));
-        // Beats at -100, 400, 900, ...: the first from zero is beat 1, the bar's second.
-        assert_eq!(at(grid(-100, 120, 4)), (1, 400, 2));
-        // A beat exactly at 0 stays there; here it is the start of a bar.
-        assert_eq!(at(grid(-2_000, 120, 4)), (4, 0, 1));
-    }
-
-    #[test]
-    fn the_first_bar_start_from_zero_is_the_anchor_or_the_first_downbeat_after_it() {
+    fn the_first_bar_start_from_zero_is_the_lattices_own_on_either_side_of_the_anchor() {
         assert_eq!(grid(250, 120, 4).first_bar_start_ms(), 250);
+        // Bars every 2 000 ms: the bar starts before an anchor that is inside the track count.
+        assert_eq!(grid(2_100, 120, 4).first_bar_start_ms(), 100);
+        assert_eq!(
+            grid(2_100, 120, 4).with_beat_one(1).first_bar_start_ms(),
+            600
+        );
         // Bar starts at -100, 1 900, 3 900.
         assert_eq!(grid(-100, 120, 4).first_bar_start_ms(), 1_900);
         assert_eq!(grid(-2_000, 120, 4).first_bar_start_ms(), 0);
@@ -598,14 +623,109 @@ mod tests {
     }
 
     #[test]
-    fn the_same_lattice_anchored_at_another_bar_is_the_same_lattice() {
+    fn the_same_bars_anchored_at_another_bar_have_the_same_bar_phase() {
         let negative = grid(-100, 120, 4);
         // The export writes the first bar start from zero (1 900 ms); the beat before it
         // (1 400 ms) is the same beats but another bar phase.
-        assert!(negative.same_lattice(&grid(1_900, 120, 4)));
-        assert!(grid(1_900, 120, 4).same_lattice(&negative));
-        assert!(!negative.same_lattice(&grid(1_400, 120, 4)));
-        assert!(!negative.same_lattice(&grid(1_901, 120, 4)));
+        assert!(negative.same_bar_phase(&grid(1_900, 120, 4)));
+        assert!(grid(1_900, 120, 4).same_bar_phase(&negative));
+        assert!(!negative.same_bar_phase(&grid(1_400, 120, 4)));
+        assert!(!negative.same_bar_phase(&grid(1_901, 120, 4)));
+        // Not the same lattice: beat 1 is a bar apart, so phrases would count from elsewhere.
+        assert!(!negative.same_lattice(&grid(1_900, 120, 4)));
+    }
+
+    #[test]
+    fn beat_one_is_the_lattice_index_bars_and_phrases_count_from() {
+        // 120 BPM, 4/4, beat 0 at 100: beat 3 is at 1 600.
+        let g = grid_120().with_beat_one(3);
+        assert_eq!(g.bars(6_000), vec![1_600, 3_600, 5_600]);
+        assert_eq!(g.phrases(9_000, phrase_of(2)), vec![1_600, 5_600]);
+        assert!(g.is_bar_start(3) && g.is_bar_start(-1) && !g.is_bar_start(0));
+        // Bar starts every 4 beats from beat 3: -1 (-400 ms, before the track), 3 (1 600 ms).
+        assert_eq!(g.first_bar_start_ms(), 1_600);
+    }
+
+    #[test]
+    fn beat_one_decides_the_same_lattice() {
+        let g = grid_120();
+        assert!(g.same_lattice(&g.with_beat_one(0)));
+        assert!(!g.same_lattice(&g.with_beat_one(1)));
+        assert!(
+            !g.same_lattice(&g.with_beat_one(4)),
+            "a bar apart: other phrases"
+        );
+        assert!(g.same_bar_phase(&g.with_beat_one(4)));
+        assert!(!g.same_bar_phase(&g.with_beat_one(1)));
+        // The same beat 1 reached from a grid anchored a beat later is the same lattice.
+        assert!(g.with_beat_one(1).same_lattice(&grid(600, 120, 4)));
+    }
+
+    #[test]
+    fn a_bar_start_moves_beat_one_at_most_half_a_bar() {
+        let g = grid_120();
+        assert_eq!(g.with_bar_start_at(1).beat_one(), 1);
+        assert_eq!(g.with_bar_start_at(3).beat_one(), -1);
+        assert_eq!(g.with_bar_start_at(2).beat_one(), 2, "a tie moves forward");
+        assert_eq!(g.with_bar_start_at(-6).beat_one(), 2);
+        assert_eq!(g.with_bar_start_at(8).beat_one(), 0);
+    }
+
+    #[test]
+    fn a_phrase_start_is_beat_one() {
+        let g = grid_120().with_phrase_start_at(37);
+        assert_eq!(g.beat_one(), 37);
+        assert!(g
+            .phrases(60_000, phrase_of(2))
+            .contains(&g.beat_ms(37).try_into().unwrap()));
+    }
+
+    #[test]
+    fn nudging_keeps_beat_one() {
+        assert_eq!(grid_120().with_beat_one(5).nudged(7).beat_one(), 5);
+    }
+
+    proptest! {
+        #[test]
+        fn a_bar_start_moves_no_beat_and_beat_one_at_most_half_a_bar(
+            g in any_grid(),
+            one in -64i32..64,
+            k in -1_000i64..1_000,
+        ) {
+            let g = g.with_beat_one(one);
+            let edited = g.with_bar_start_at(k);
+            let bar = i64::from(g.beats_per_bar().get());
+            prop_assert!(i64::from(edited.beat_one() - one).abs() * 2 <= bar);
+            prop_assert_eq!((i64::from(edited.beat_one()) - k).rem_euclid(bar), 0);
+            prop_assert_eq!(edited.first_beat_ms(), g.first_beat_ms());
+            prop_assert_eq!(edited.bpm(), g.bpm());
+            prop_assert!(edited.same_bar_phase(&g.with_phrase_start_at(k)));
+        }
+
+        #[test]
+        fn a_phrase_start_puts_a_phrase_line_on_the_beat(
+            g in any_grid(),
+            k in 0i64..2_000,
+            bars in 1u8..=32,
+        ) {
+            let at = g.beat_ms(k);
+            prop_assume!(at >= 0);
+            let edited = g.with_phrase_start_at(k);
+            let lines = edited.phrases(at as u64 + 10, phrase_of(bars));
+            prop_assert!(lines.contains(&(at as u64)));
+        }
+
+        #[test]
+        fn lattices_with_beat_one_a_bar_apart_are_not_the_same_lattice(
+            g in any_grid(),
+            one in -64i32..64,
+        ) {
+            let bar = i32::from(g.beats_per_bar().get());
+            let a = g.with_beat_one(one);
+            prop_assert!(a.same_lattice(&a));
+            prop_assert!(!a.same_lattice(&a.with_beat_one(one + bar)));
+            prop_assert!(a.same_bar_phase(&a.with_beat_one(one + bar)));
+        }
     }
 
     proptest! {
