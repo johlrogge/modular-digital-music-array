@@ -726,14 +726,14 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 /** A note in place of rows while they load. */
 export const loadingNote = (text = "Loading…") => h("div", { class: "empty", text });
 
-/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given. */
-export const sectionHead = (title, { count, link } = {}) => h("div", { class: "section-head" }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
+/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given; `spaced` sets space above it (a section below others). */
+export const sectionHead = (title, { count, link, spaced = false } = {}) => h("div", { class: "section-head" + (spaced ? " spaced" : "") }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
 
 /** A button with an icon before its label. `attrs.class` is added to "btn". */
 export const btn = (iconId, label, attrs = {}) => h("button", { ...attrs, class: ["btn", attrs.class].filter(Boolean).join(" ") }, [icon(iconId, "sm"), label]);
 
-/** A row's title cell: the title and, under it, a small `sub` (text or a node). */
-export const titleCell = (title, sub) => h("span", { class: "ttl" }, [title, sub ? h("small", {}, [sub]) : null]);
+/** A row's title cell: the title and, under it, a small `sub` (text or a node). `keepSmall` keeps the sub line small on narrow screens too. */
+export const titleCell = (title, sub, { keepSmall = false } = {}) => h("span", { class: "ttl" + (keepSmall ? " keep-small" : "") }, [title, sub ? h("small", {}, [sub]) : null]);
 
 /**
  * What a region shows for a loader state ({ kind, busy }, flow.js): "keep" what is there while a value
