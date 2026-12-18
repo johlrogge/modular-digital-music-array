@@ -79,6 +79,31 @@ export interface ApiWaveformRequest {
   status: "queued" | "complete";
 }
 
+/** One cue of GET /api/tracks/{hash}/timeline (timeline.rs ApiCue). Hot cues have a pad `index` counted from 0 (0 = A). */
+export interface ApiCue {
+  at_ms: number;
+  kind: "memory" | "hot" | "loop";
+  label: string | null;
+  index: number | null;
+}
+
+/** The beat grid of a timeline with its lines worked out (timeline.rs ApiGrid); every list is in ms, within the track. */
+export interface ApiGrid {
+  bpm: number;
+  beats_per_bar: number;
+  first_beat_ms: number;
+  beats_ms: number[];
+  bars_ms: number[];
+  phrases_ms: number[];
+}
+
+/** GET /api/tracks/{hash}/timeline (timeline.rs ApiTimeline). `grid` is null without a beat grid. */
+export interface ApiTimeline {
+  duration_ms: number | null;
+  cues: ApiCue[];
+  grid: ApiGrid | null;
+}
+
 /** GET /api/player (player.rs). `output` is null when the node cannot say. */
 export interface ApiPlayer {
   state: "idle" | "playing" | "paused";

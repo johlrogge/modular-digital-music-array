@@ -11,6 +11,7 @@ use axum::{
 };
 use library_ipc_client::{BarsPerPhrase, ContentHash, CueInfo, CueKind, TrackInfo};
 use serde::Serialize;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 /// What kind of cue it is.
@@ -47,14 +48,16 @@ impl From<&CueInfo> for ApiCue {
     }
 }
 
-/// The beat grid with its lines worked out: `bars_ms` (every downbeat within the track, for the
-/// keyboard's bar jumps) and `phrases_ms` (every default-sized phrase start, what the overview draws
-/// and the phrase jumps use). The overview never shows beats or bars.
+/// The beat grid with its lines worked out: `beats_ms` (every beat, for the editor's zoomed view),
+/// `bars_ms` (every downbeat within the track, for the keyboard's bar jumps) and `phrases_ms` (every
+/// default-sized phrase start, what the overview draws and the phrase jumps use). The overview
+/// never shows beats or bars.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiGrid {
     pub bpm: f32,
     pub beats_per_bar: u8,
     pub first_beat_ms: u32,
+    pub beats_ms: Vec<u64>,
     pub bars_ms: Vec<u64>,
     pub phrases_ms: Vec<u64>,
 }
@@ -80,6 +83,9 @@ impl From<&TrackInfo> for ApiTimeline {
                 bpm: grid.bpm().as_f32(),
                 beats_per_bar: grid.beats_per_bar().get(),
                 first_beat_ms: grid.first_beat_ms(),
+                beats_ms: duration_ms
+                    .map(|d| grid.lines(d, NonZeroU32::MIN))
+                    .unwrap_or_default(),
                 bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
                 phrases_ms: duration_ms
                     .map(|d| grid.phrases(d, BarsPerPhrase::DEFAULT))
@@ -94,7 +100,7 @@ impl From<&TrackInfo> for ApiTimeline {
 }
 
 /// `GET /api/tracks/{hash}/timeline`: `{duration_ms, cues: [{at_ms, kind, label, index}], grid:
-/// null | {bpm, beats_per_bar, first_beat_ms, bars_ms, phrases_ms}}`. A library failure answers by
+/// null | {bpm, beats_per_bar, first_beat_ms, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
 /// [`super::track_path_failed`] (a hash the library does not know is a 404).
 pub async fn timeline(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
     match lib(&state, move |backend| {
@@ -187,6 +193,7 @@ mod tests {
                     "bpm": 120.0,
                     "beats_per_bar": 4,
                     "first_beat_ms": 100,
+                    "beats_ms": [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600],
                     "bars_ms": [100, 2100, 4100],
                     "phrases_ms": [100],
                 },
@@ -227,8 +234,19 @@ mod tests {
         let timeline = ApiTimeline::from(&t);
         assert_eq!(timeline.duration_ms, None);
         let grid = timeline.grid.unwrap();
+        assert_eq!(grid.beats_ms, Vec::<u64>::new());
         assert_eq!(grid.bars_ms, Vec::<u64>::new());
         assert_eq!(grid.phrases_ms, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn beat_lines_are_every_beat_from_the_anchor() {
+        // 500 ms per beat at 120 BPM, the first at 100 ms, within the 5 s track.
+        let grid = ApiTimeline::from(&gridded()).grid.unwrap();
+        assert_eq!(
+            grid.beats_ms,
+            vec![100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600]
+        );
     }
 
     #[test]
