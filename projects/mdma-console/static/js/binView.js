@@ -4,12 +4,12 @@
 // Recordings section needs the recordings source: when the node's sources do not include one, the
 // section says "Not running" and has nothing to empty; a list that fails to read is a failure like any
 // other kind's, and it blocks Empty bin.
-import { h, icon, route, api, enc, toast, confirmDlg, loadPlaylists } from "./core.js";
+import { h, route, api, enc, toast, confirmDlg, loadPlaylists } from "./core.js";
 import { runRestore, confirmIrreversible, restoreRefused } from "./destructive.js";
+import { exclusive } from "./flow.js";
 import { lifetime } from "./poll.js";
 import { formatBytes } from "./format.js";
-import { pageHead } from "./collections.js";
-import { reloadAfterBin } from "./lists.js";
+import { btn, pageHead, reloadAfterBin, titleCell } from "./lists.js";
 import { binSection, playlistBinRow, PLAYLIST_BIN_NOTE } from "./bin.js";
 import { recordingsBin } from "./recordings.js";
 import {
@@ -37,11 +37,11 @@ const at = (hash, sub) => "/api/bin/tracks/" + enc(hash) + (sub ? "/" + sub : ""
 /** A binned track's row: Restore (its audio may be purged: the node says so) and Purge. */
 function trackBinRow(row, draw) {
   const label = trackLabel(row);
-  const restoreBtn = h("button", { class: "btn", "aria-label": "Restore “" + label + "”", onclick: () => restore() }, [icon("undo", "sm"), "Restore"]);
+  const restoring = exclusive((on) => (restoreBtn.disabled = on));
+  const restoreBtn = btn("undo", "Restore", { "aria-label": "Restore “" + label + "”", onclick: () => restore() });
   async function restore() {
-    restoreBtn.disabled = true;
-    const out = await runRestore(() => api(at(row.hash, "restore"), { method: "POST" }), { reasons: TRACK_REFUSALS, own: TRACK_OWN });
-    restoreBtn.disabled = false;
+    const out = await restoring.run(() => runRestore(() => api(at(row.hash, "restore"), { method: "POST" }), { reasons: TRACK_REFUSALS, own: TRACK_OWN }));
+    if (!out) return;
     if (out.kind !== "restored") return toast(out.kind === "taken" ? restoreRefused("track") : out.text);
     toast("Restored “" + label + "”");
     await reloadAfterBin();
@@ -62,8 +62,8 @@ function trackBinRow(row, draw) {
       after: () => Promise.all([loadPlaylists(), draw(true)]),
     });
   return h("div", { class: "bin-row" }, [
-    h("div", { class: "ttl keep-small" }, [row.title || label, h("small", { text: trackBinSub(row) })]),
-    h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", "aria-label": "Purge “" + label + "”", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
+    titleCell(row.title || label, trackBinSub(row), { keepSmall: true }),
+    h("div", { class: "btn-row" }, [restoreBtn, btn("trash", "Purge", { class: "danger", "aria-label": "Purge “" + label + "”", onclick: purge })]),
   ]);
 }
 
@@ -107,7 +107,7 @@ function viewBin(root) {
   /** What "Empty bin" does now (kept for the button's click, which reads it when pressed). */
   let plan = emptyPlan({});
   /** The one Empty bin, for every kind, made once and updated in place. */
-  const emptyBtn = h("button", { class: "btn danger", hidden: "", onclick: () => ask() }, [icon("trash", "sm"), "Empty bin"]);
+  const emptyBtn = btn("trash", "Empty bin", { class: "danger", hidden: "", onclick: () => ask() });
   bar.append(emptyBtn);
 
   const ask = () => {

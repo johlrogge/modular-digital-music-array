@@ -3,10 +3,10 @@
 // library preselects the best) and merges a whole page with one click. Keeping copies records
 // nothing. Archive and bin may join here later. Everything it says is in duplicatesLogic.js; this
 // file draws and asks the node.
-import { h, icon, route, api, toast, confirmDlg } from "./core.js";
+import { h, route, api, toast, confirmDlg } from "./core.js";
+import { exclusive } from "./flow.js";
 import { lifetime } from "./poll.js";
-import { pageHead } from "./collections.js";
-import { emptyNote, failedNote } from "./lists.js";
+import { btn, emptyNote, failedNote, loadingNote, pageHead, sectionHead } from "./lists.js";
 import { confirmIrreversible } from "./destructive.js";
 import {
   sections,
@@ -117,11 +117,11 @@ function kind(title, note, groups, toggles, changed, busy) {
 /** The "Find duplicates" section: a button that asks the library, what it answered, and merging. */
 function duplicatesSection(container, life) {
   const out = h("div");
-  const btn = h("button", { class: "btn", onclick: () => busy || find() }, [icon("search", "sm"), "Find duplicates"]);
+  const findBtn = btn("search", "Find duplicates", { onclick: () => busy() || find() });
   container.append(
-    h("div", { class: "section-head", style: "margin-top:var(--s-3)" }, [h("h2", { text: "Find duplicates" })]),
+    sectionHead("Find duplicates", { spaced: true }),
     h("p", { class: "dup-note", text: "Copies of the same audio, found by their fingerprints. Nothing changes until you merge." }),
-    h("div", { class: "btn-row" }, [btn]),
+    h("div", { class: "btn-row" }, [findBtn]),
     out,
   );
   /** The kept copies a person chose, by the group's winner: they survive a scan, not a page load. */
@@ -130,7 +130,8 @@ function duplicatesSection(container, life) {
   let answer = null;
   let pageNo = 0;
   /** A page is being merged: nothing else may change the page, the toggles or the list meanwhile. */
-  let busy = false;
+  const merging = exclusive();
+  const busy = merging.busy;
   /** What the run says it is doing: one element every draw includes, updated in place per step. */
   const progress = h("p", { class: "dup-summary", role: "status", hidden: true });
   const say = (text) => {
@@ -152,7 +153,7 @@ function duplicatesSection(container, life) {
 
   /** Finish the earlier merges (the library's apply): ask first, say what happened, scan again. */
   const finish = () => {
-    if (busy) return;
+    if (busy()) return;
     const confirm = finishConfirm();
     confirmIrreversible({
       confirm: confirmDlg,
@@ -179,28 +180,29 @@ function duplicatesSection(container, life) {
 
   /** Merge the page's groups one at a time, say what happened to each, then scan once. */
   async function run(plan) {
-    if (busy) return;
-    busy = true;
-    const outcomes = [];
-    try {
-      say(progressText(1, plan.steps.length));
-      draw();
-      for (const [i, step] of plan.steps.entries()) {
-        if (life.gone) return;
-        say(progressText(i + 1, plan.steps.length));
-        let outcome;
-        try {
-          outcome = mergedOutcome(step, await api("/api/library/duplicates/merge", { body: step.request }));
-        } catch (e) {
-          outcome = failedOutcome(step, e);
+    const outcomes = await merging.run(async () => {
+      const done = [];
+      try {
+        say(progressText(1, plan.steps.length));
+        draw();
+        for (const [i, step] of plan.steps.entries()) {
+          if (life.gone) return null;
+          say(progressText(i + 1, plan.steps.length));
+          let outcome;
+          try {
+            outcome = mergedOutcome(step, await api("/api/library/duplicates/merge", { body: step.request }));
+          } catch (e) {
+            outcome = failedOutcome(step, e);
+          }
+          done.push(outcome);
+          if (stopsRun(outcome)) break;
         }
-        outcomes.push(outcome);
-        if (stopsRun(outcome)) break;
+      } finally {
+        say("");
       }
-    } finally {
-      busy = false;
-      say("");
-    }
+      return done;
+    });
+    if (!outcomes) return; // another merge is running, or the page went
     const folded = foldRun(outcomes, plan.steps.length);
     last = { text: runText(folded), lines: outcomes.map((o) => o.text), warn: runTone(folded) === "warn" };
     toast(last.text, null, undefined, { warn: last.warn });
@@ -210,42 +212,42 @@ function duplicatesSection(container, life) {
   /** The page shown: its groups and what can be done with them. */
   function draw() {
     if (life.gone) return;
-    btn.disabled = busy;
+    findBtn.disabled = busy();
     const pages = pagesOf(answer);
     pageNo = Math.min(pageNo, Math.max(pages.length - 1, 0));
     const page = pages[pageNo] || [];
     const { confirm, safe } = sections({ groups: page, unfinished: 0 });
-    const mergeBtn = h("button", { class: "btn", onclick: () => ask() }, [icon("check", "sm"), "Merge this page"]);
+    const mergeBtn = btn("check", "Merge this page", { onclick: () => ask() });
     const note = h("p", { class: "dup-note", id: "dup-page-note" });
     mergeBtn.setAttribute("aria-describedby", "dup-page-note");
-    const finishBtn = h("button", { class: "btn", "aria-describedby": "dup-finish-note", onclick: finish }, [icon("check", "sm"), FINISH_LABEL]);
+    const finishBtn = btn("check", FINISH_LABEL, { "aria-describedby": "dup-finish-note", onclick: finish });
     const finishNote = h("small", { class: "dup-note", id: "dup-finish-note" });
     /** What the toggles allow: merging the page, and finishing earlier merges (which ignores them). */
     const sync = () => {
       const plan = pagePlan(page, toggles);
-      mergeBtn.disabled = busy || !plan.groups;
+      mergeBtn.disabled = busy() || !plan.groups;
       note.textContent = pageNote(plan);
       const waiting = overridden(answer, toggles).length;
-      finishBtn.disabled = busy || waiting > 0;
+      finishBtn.disabled = busy() || waiting > 0;
       finishNote.textContent = overriddenNote(waiting);
     };
     const ask = () => {
-      if (busy) return;
+      if (busy()) return;
       const plan = pagePlan(page, toggles);
       const c = pageConfirm(plan);
       confirmDlg(c.title, c.text, c.ok, () => run(plan));
     };
     const go = (to) => () => {
-      if (busy) return;
+      if (busy()) return;
       pageNo = to;
       draw();
     };
     const nav =
       pages.length > 1
         ? h("div", { class: "btn-row" }, [
-            h("button", { class: "btn", disabled: busy || pageNo === 0, onclick: go(pageNo - 1) }, ["Previous"]),
+            h("button", { class: "btn", disabled: busy() || pageNo === 0, onclick: go(pageNo - 1) }, ["Previous"]),
             h("span", { class: "dup-note", text: "Page " + (pageNo + 1) + " of " + pages.length }),
-            h("button", { class: "btn", disabled: busy || pageNo === pages.length - 1, onclick: go(pageNo + 1) }, ["Next"]),
+            h("button", { class: "btn", disabled: busy() || pageNo === pages.length - 1, onclick: go(pageNo + 1) }, ["Next"]),
           ])
         : "";
     const unfinished = unfinishedText(answer.unfinished);
@@ -256,7 +258,6 @@ function duplicatesSection(container, life) {
       sync();
       return;
     }
-    const isBusy = () => busy;
     out.replaceChildren(
       ...status,
       h("p", { class: "dup-summary", text: summaryText(answer) }),
@@ -265,25 +266,25 @@ function duplicatesSection(container, life) {
       nav,
       h("div", { class: "btn-row" }, [mergeBtn]),
       note,
-      ...kind("Needs your decision", CONFIRM_NOTE, confirm, toggles, sync, isBusy),
-      ...kind("Safe to merge", SAFE_NOTE, safe, toggles, sync, isBusy),
+      ...kind("Needs your decision", CONFIRM_NOTE, confirm, toggles, sync, busy),
+      ...kind("Safe to merge", SAFE_NOTE, safe, toggles, sync, busy),
     );
     sync();
   }
 
   async function find() {
-    btn.disabled = true;
-    out.replaceChildren(h("p", { class: "dup-note", text: "Looking for duplicates…" }));
+    findBtn.disabled = true;
+    out.replaceChildren(loadingNote("Looking for duplicates…"));
     try {
       answer = await api("/api/library/duplicates");
     } catch (e) {
       if (life.gone) return;
-      btn.disabled = busy;
+      findBtn.disabled = busy();
       out.replaceChildren(...lastParts(), ...failedNote("Couldn't look for duplicates", e, find));
       return;
     }
     if (life.gone) return;
-    btn.lastChild.textContent = "Look again";
+    findBtn.lastChild.textContent = "Look again";
     draw();
   }
 }

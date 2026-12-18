@@ -3,11 +3,12 @@
 // `restoreBinned`). Restore answers 409 when the name is taken: the row then asks "Restore as…"
 // with an input where the user types a name (core.js askName; the console never suggests one).
 // Purge cannot be undone, so it confirms. The page that holds the sections is binView.js.
-import { h, icon, kicker, api, enc, plural, toast, confirmDlg, loadPlaylists, askName } from "./core.js";
+import { h, kicker, api, enc, plural, toast, confirmDlg, loadPlaylists, askName } from "./core.js";
 import { isGone } from "./errors.js";
 import { confirmIrreversible, runRestore } from "./destructive.js";
+import { exclusive } from "./flow.js";
 import { ago } from "./format.js";
-import { emptyNote, failedNote } from "./lists.js";
+import { btn, emptyNote, failedNote, titleCell } from "./lists.js";
 
 /** The sentence for a restore whose name is taken, said once for every place that asks for another name. */
 const taken = (name) => "There is already a playlist called “" + name + "”. Type another name.";
@@ -44,7 +45,7 @@ export async function restoreBinned(id, as) {
  * after each draw, `onLoaded(null, "absent" | "failed")` when it could not be read. Returns { draw }.
  */
 export function binSection(container, { life, kind, load, row, note, absent = () => null, onLoaded = () => {}, focus = () => {} }) {
-  const head = h("div", { class: "section-head", style: "margin-top:var(--s-3)" });
+  const head = h("div", { class: "section-head spaced" });
   const body = h("div");
   container.append(head, body);
 
@@ -85,10 +86,9 @@ export function playlistBinRow(e, draw) {
       draw(true);
       return true;
     });
+  const restoring = exclusive((on) => (restoreBtn.disabled = on));
   const restore = async () => {
-    restoreBtn.disabled = true;
-    const res = await restoreBinned(e.id);
-    restoreBtn.disabled = false;
+    const res = await restoring.run(() => restoreBinned(e.id));
     if (!res) return;
     if (res.taken) {
       toast(taken(e.name));
@@ -110,10 +110,10 @@ export function playlistBinRow(e, draw) {
       ignore: isGone,
       after: () => draw(true),
     });
-  const restoreBtn = h("button", { class: "btn", "aria-label": "Restore “" + e.name + "”", onclick: restore }, [icon("undo", "sm"), "Restore"]);
+  const restoreBtn = btn("undo", "Restore", { "aria-label": "Restore “" + e.name + "”", onclick: restore });
   return h("div", { class: "bin-row" }, [
-    h("div", { class: "ttl keep-small" }, [e.name, h("small", { text: ago(e.binned_at_ms) + " · " + plural(e.entry_count, "song") })]),
-    h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", "aria-label": "Purge “" + e.name + "”", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
+    titleCell(e.name, ago(e.binned_at_ms) + " · " + plural(e.entry_count, "song"), { keepSmall: true }),
+    h("div", { class: "btn-row" }, [restoreBtn, btn("trash", "Purge", { class: "danger", "aria-label": "Purge “" + e.name + "”", onclick: purge })]),
     ask,
   ]);
 }
