@@ -695,6 +695,14 @@ pub enum ProtocolError {
     #[error("there is no other beat grid beneath the user's to fall back to")]
     NothingBeneath,
 
+    /// A `StepUserGrid` undo with no edit left to undo. Nothing was written.
+    #[error("there is no grid edit to undo")]
+    NothingToUndo,
+
+    /// A `StepUserGrid` redo with no undone edit to redo. Nothing was written.
+    #[error("there is no undone grid edit to redo")]
+    NothingToRedo,
+
     #[error("inbox file not found: {path}")]
     InboxFileNotFound { path: String },
 
@@ -1462,6 +1470,19 @@ pub enum LibraryRequest {
         expect: Option<BeatGridInfo>,
     },
 
+    /// Undo or redo the user's last grid edit of a track (ADR-059 §6), read from the grids the
+    /// node holds in its fact log; the step is a new forward write. Compare-and-set with
+    /// `expect` like `SetUserGrid` (`GridChanged`). Refused with `NothingToUndo` or
+    /// `NothingToRedo` at an end of the history (and `NothingBeneath` for an undo back to "no
+    /// user grid" that would leave the track with none).
+    /// Answered with `LibraryResponse::UserGridSet`.
+    StepUserGrid {
+        hash: ContentHash,
+        step: GridStep,
+        #[serde(default)]
+        expect: Option<BeatGridInfo>,
+    },
+
     /// Write a single fact for a track. Used for importing metadata from external sources.
     ///
     /// `source` is the writer's own source. Absent, the fact is the user's
@@ -1918,6 +1939,15 @@ pub enum GridBy {
     Rekordbox,
     /// Any other source (an older import, a script).
     Other,
+}
+
+/// A step through the user's grid history (ADR-059 §6): `u` undoes the last edit, `U` redoes
+/// the one undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridStep {
+    Undo,
+    Redo,
 }
 
 impl GridBy {
@@ -3189,6 +3219,37 @@ mod tests {
                 LibraryResponse::Error(ProtocolError::GridChanged { .. } | ProtocolError::NoGrid)
             ));
         }
+    }
+
+    #[test]
+    fn step_user_grid_travels_and_its_refusals_decode() {
+        let json = serde_json::to_string(&LibraryRequest::StepUserGrid {
+            hash: ContentHash::new("sha256:aa"),
+            step: GridStep::Undo,
+            expect: None,
+        })
+        .unwrap();
+        assert!(json.contains(r#""step":"undo""#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::StepUserGrid {
+                step: GridStep::Undo,
+                expect: None,
+                ..
+            }
+        ));
+        let decoded = |error: ProtocolError| {
+            let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+            serde_json::from_str::<LibraryResponse>(&json).unwrap()
+        };
+        assert!(matches!(
+            decoded(ProtocolError::NothingToUndo),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        assert!(matches!(
+            decoded(ProtocolError::NothingToRedo),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
     }
 
     /// ADR-059 §3: an edit's answer carries the cues as they show; one from a library that

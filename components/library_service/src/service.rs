@@ -2476,6 +2476,15 @@ impl LibraryService {
                 }
             }
 
+            LibraryRequest::StepUserGrid { hash, step, expect } => {
+                match self.step_user_grid(&hash, step, expect) {
+                    Ok(ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::WriteFact {
                 hash,
                 fact,
@@ -8371,6 +8380,62 @@ mod tests {
                 by: Some(GridBy::Rekordbox),
                 ..
             }
+        ));
+    }
+
+    fn step_user_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+        step: crate::ipc::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step,
+            expect,
+        })
+    }
+
+    /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and
+    /// redo walk back and forth over the edits, and a new edit ends the redo.
+    #[test]
+    fn undo_and_redo_walk_the_users_grid_edits_from_the_fact_log() {
+        use crate::ipc::{
+            GridBy,
+            GridStep::{Redo, Undo},
+        };
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_g", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+
+        let undone = step_user_grid(&service, &hash, Undo, Some(bar_grid(102)));
+        assert!(
+            matches!(undone, LibraryResponse::UserGridSet { .. }),
+            "{undone:?}"
+        );
+        assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(101)));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox)),
+            "the first edit's undo is a revert"
+        );
+        assert!(matches!(
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(100)));
+        assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(5))),
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+
+        set_user_grid(&service, &hash, Some(bar_grid(110)), Some(bar_grid(101)));
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(110))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
         ));
     }
 

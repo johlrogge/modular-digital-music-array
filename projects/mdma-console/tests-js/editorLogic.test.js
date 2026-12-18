@@ -406,6 +406,18 @@ Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none
   eq(gridEdit("click", grid), null);
 });
 
+Deno.test("gridEdit: undo and redo name only the grid on screen; the node reads its history, with words for both ends", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
+  eq(gridEdit({ grid: "undo" }, grid), { op: "undo", expect });
+  eq(gridEdit({ grid: "redo" }, grid), { op: "redo", expect });
+  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null });
+  eq(gridRefusal({ body: { reason: "nothing_to_undo" } }, { grid: "undo" }), "Nothing to undo");
+  eq(gridRefusal({ body: { reason: "nothing_to_redo" } }, { grid: "redo" }), "Nothing to redo");
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, { grid: "undo" }), "The grid changed elsewhere; shown now");
+  eq([gridEditWhat({ grid: "undo" }), gridEditWhat({ grid: "redo" })], ["undo the grid edit", "redo the grid edit"]);
+});
+
 Deno.test("editShown: the grid and the cues the node says show after an edit, from a 200 or a 409", () => {
   const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
   eq(editShown({ ok: true, value: { grid: { first_beat_ms: 5 }, cues } }), { grid: { first_beat_ms: 5 }, cues });

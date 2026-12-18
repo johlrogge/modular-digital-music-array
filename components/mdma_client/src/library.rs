@@ -10,12 +10,12 @@ use library_ipc_client::{
     interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
     ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
     CoverSweepReport, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
-    FactType, FileIdentity, FileMatch, GridBy, IdentityBackfillScope, IdentityBackfillStart,
-    IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSource,
-    LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
-    MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
-    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
-    Unmark,
+    FactType, FileIdentity, FileMatch, GridBy, GridStep, IdentityBackfillScope,
+    IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem,
+    IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
+    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
+    ProtocolError, RecordingId, RecordingInfo, ResolveError, ServiceFactList, ServiceKey,
+    ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -410,6 +410,23 @@ impl LibraryBackend {
         interpret_user_grid_set(self.request(&LibraryRequest::SetUserGrid {
             hash: hash.clone(),
             grid: grid.copied(),
+            expect: expect.copied(),
+        })?)
+    }
+
+    /// Undo or redo the user's last grid edit (ADR-059 §6), if the grid shown now is the
+    /// lattice `expect`. The node reads the step from its own history; answers like
+    /// [`set_user_grid`](Self::set_user_grid). At an end of the history the refusal is
+    /// `ProtocolError::NothingToUndo` or `NothingToRedo`.
+    pub fn step_user_grid(
+        &self,
+        hash: &ContentHash,
+        step: GridStep,
+        expect: Option<&BeatGridInfo>,
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step,
             expect: expect.copied(),
         })?)
     }

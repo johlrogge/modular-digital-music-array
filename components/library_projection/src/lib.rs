@@ -147,12 +147,21 @@ pub struct ShownGrid {
     pub cues: Vec<library_ipc_protocol::CueInfo>,
 }
 
-/// What a `SetUserGrid` writes ([`IndexedTrackInfo::plan_user_grid`]): retract these user
-/// grids, then assert `assert` (none for a revert), all as the user's. Both empty is a no-op.
+/// What a `SetUserGrid` writes ([`IndexedTrackInfo::plan_user_grid`]): assert `assert` (none for
+/// a revert) first, then retract these user grids, all as the user's, so one edit is one state of
+/// the history. Both empty is a no-op.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserGridEdit {
     pub retract: Vec<music_facts::BeatGrid>,
     pub assert: Option<music_facts::BeatGrid>,
+}
+
+/// The user grids an undo and a redo would write ([`IndexedTrackInfo::grid_history_steps`]):
+/// `None` when there is no step that way, `Some(None)` for a step back to "no user grid".
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridHistorySteps {
+    pub undo: Option<Option<music_facts::BeatGrid>>,
+    pub redo: Option<Option<music_facts::BeatGrid>>,
 }
 
 /// The covers of one precedence tier: an image hash and/or a legacy path (at least one).
@@ -210,6 +219,12 @@ pub struct IndexedTrackInfo {
     pub beat_grid: Option<music_facts::BeatGrid>,
     /// Memory/hot cue and loop points stored as typed structs.
     pub memory_cues: Vec<IndexedCue>,
+    /// The user's grid history (ADR-059 §6): the user grid the fold held live after each fact
+    /// that changed it, oldest first, `None` for "no user grid" (a revert). The track starts
+    /// with none, so the first state is the first edit. Consecutive states differ; an edit
+    /// writes the new grid before retracting the old, so one edit is one state.
+    /// [`IndexedTrackInfo::plan_grid_step`] reads undo and redo out of it.
+    pub user_grid_states: Vec<Option<music_facts::BeatGrid>>,
     /// Per-source provenance: ordered list of (value, source) assertions still live.
     ///
     /// Used to correctly handle retractions: Retract(value=V, source=S) removes every
@@ -431,13 +446,7 @@ impl IndexedTrackInfo {
                 reason: "a beat grid has at least one beat per bar".to_owned(),
             });
         }
-        if !library_ipc_protocol::same_lattice(expect.as_ref(), self.beat_grid.as_ref()) {
-            return Err(ProtocolError::GridChanged {
-                shown: self.beat_grid,
-                by: self.beat_grid_by(),
-                cues: self.shown_cues(),
-            });
-        }
+        self.expect_shown(expect)?;
         if grid.is_none() {
             if self.beat_grid.is_none() {
                 return Err(ProtocolError::NoGrid);
@@ -449,10 +458,96 @@ impl IndexedTrackInfo {
                 return Err(ProtocolError::NothingBeneath);
             }
         }
+        // The new grid is written before the old ones are retracted (so one edit is one state
+        // of the history), and a grid that is already live is neither written nor retracted.
+        let new = grid.map(|g| music_facts::BeatGrid { method: None, ..g });
+        let live = self.live_grids_by(library_ipc_protocol::GridBy::User);
         Ok(UserGridEdit {
-            retract: self.live_grids_by(library_ipc_protocol::GridBy::User),
-            assert: grid.map(|g| music_facts::BeatGrid { method: None, ..g }),
+            assert: new.filter(|g| !live.contains(g)),
+            retract: live.into_iter().filter(|g| Some(*g) != new).collect(),
         })
+    }
+
+    /// The compare-and-set of every grid write: `expect` is the lattice that shows now, else
+    /// `GridChanged` with what shows now.
+    fn expect_shown(&self, expect: Option<music_facts::BeatGrid>) -> Result<(), ProtocolError> {
+        if library_ipc_protocol::same_lattice(expect.as_ref(), self.beat_grid.as_ref()) {
+            return Ok(());
+        }
+        Err(ProtocolError::GridChanged {
+            shown: self.beat_grid,
+            by: self.beat_grid_by(),
+            cues: self.shown_cues(),
+        })
+    }
+
+    /// Where `u` and `U` lead from here (ADR-059 §6): the user grid an undo writes and the one
+    /// a redo writes, each `None` when there is no step that way, and `Some(None)` for "no
+    /// user grid" (a revert).
+    ///
+    /// The fold of [`user_grid_states`](Self::user_grid_states), starting from no user grid:
+    /// a state equal to the one before the current is an undo (the current one is left to
+    /// redo), one equal to the next redo is a redo, and any other is a new edit, which
+    /// clears what could be redone. An undo is written as the forward write of the earlier
+    /// grid, so it reads as an undo from the log alone: no state is kept outside the facts,
+    /// and a reload or another device reads the same cursor.
+    pub fn grid_history_steps(&self) -> GridHistorySteps {
+        let mut done: Vec<Option<music_facts::BeatGrid>> = vec![None];
+        let mut undone: Vec<Option<music_facts::BeatGrid>> = Vec::new();
+        for state in &self.user_grid_states {
+            if done.len() >= 2 && done[done.len() - 2] == *state {
+                undone.extend(done.pop());
+            } else if undone.last() == Some(state) {
+                undone.pop();
+                done.push(*state);
+            } else {
+                done.push(*state);
+                undone.clear();
+            }
+        }
+        GridHistorySteps {
+            undo: done.len().checked_sub(2).map(|i| done[i]),
+            redo: undone.last().copied(),
+        }
+    }
+
+    /// What `u` (undo) or `U` (redo) writes (ADR-059 §6): the plan of the user grid of
+    /// [`grid_history_steps`](Self::grid_history_steps), by the same rule as any edit
+    /// ([`plan_user_grid`](Self::plan_user_grid), so the same compare-and-set against `expect`).
+    /// Refused: `GridChanged` first, then `NothingToUndo`/`NothingToRedo` at an end of the
+    /// history, and the refusals of a revert when the step leads back to "no user grid".
+    pub fn plan_grid_step(
+        &self,
+        step: library_ipc_protocol::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> Result<UserGridEdit, ProtocolError> {
+        self.expect_shown(expect)?;
+        let steps = self.grid_history_steps();
+        let (target, nothing) = match step {
+            library_ipc_protocol::GridStep::Undo => (steps.undo, ProtocolError::NothingToUndo),
+            library_ipc_protocol::GridStep::Redo => (steps.redo, ProtocolError::NothingToRedo),
+        };
+        self.plan_user_grid(target.ok_or(nothing)?, expect)
+    }
+
+    /// Record the user grid now live as the next state of the history, if `value` is a grid
+    /// and the user's grid changed (the one place [`user_grid_states`](Self::user_grid_states)
+    /// is written).
+    fn note_user_grid_state(&mut self, value: &MusicValue) {
+        if !matches!(value, MusicValue::BeatGrid(_)) {
+            return;
+        }
+        let now = self
+            .latest_grid(|by| by == library_ipc_protocol::GridBy::User)
+            // As `plan_user_grid` writes it: a user grid that came with a method is the same state.
+            .map(|(grid, _)| music_facts::BeatGrid {
+                method: None,
+                ..grid
+            });
+        // The history starts from "no user grid", so that is what an empty one last held.
+        if now != self.user_grid_states.last().copied().flatten() {
+            self.user_grid_states.push(now);
+        }
     }
 
     pub fn new_empty(entity: String) -> Self {
@@ -489,6 +584,7 @@ impl IndexedTrackInfo {
             energy: None,
             beat_grid: None,
             memory_cues: vec![],
+            user_grid_states: Vec::new(),
             provenance: Vec::new(),
             raw_file_path: None,
             retired_by: None,
@@ -764,6 +860,7 @@ pub fn apply_fact_to_track(
                 entry.provenance.push((value.clone(), source.clone()));
             }
             apply_assert_scalar(entry, value, timestamp);
+            entry.note_user_grid_state(value);
         }
         Operation::Retract => {
             // Remove every assertion with an equal value and the same source.
@@ -778,6 +875,7 @@ pub fn apply_fact_to_track(
 
             // Re-resolve scalar fields from what remains in provenance.
             apply_retract_scalar(entry, value);
+            entry.note_user_grid_state(value);
 
             // Nothing live remains: forget everything, including untracked state.
             if entry.provenance.is_empty() {
@@ -3339,6 +3437,457 @@ mod tests {
         );
         let plan = track.plan_user_grid(None, Some(plain_grid(120))).unwrap();
         assert_eq!((plan.retract, plan.assert), (vec![plain_grid(110)], None));
+    }
+
+    // ---- Undo and redo of the user's grid (ADR-059 §6) ----------------------------
+
+    /// A fact log of one track under rekordbox's grid (100 ms), as the node holds it.
+    fn history_log() -> Vec<MusicFact> {
+        track_with_grids_log(&[(100, false)])
+    }
+
+    fn track_with_grids_log(grids: &[(i32, bool)]) -> Vec<MusicFact> {
+        let ingest = src("ingest", "1.0.0");
+        let mut all = vec![
+            assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
+            assert_fact(
+                "sha256:aabbcc",
+                MusicValue::FilePath(PathBuf::from("x/y.flac")),
+                1,
+                &ingest,
+            ),
+        ];
+        for (at, (ms, user)) in grids.iter().enumerate() {
+            let source = FactSource::new("mdma", "1", if *user { "User" } else { "Rekordbox" });
+            let method = (!user).then_some(music_facts::GridMethod::RekordboxStick);
+            all.push(assert_fact(
+                "sha256:aabbcc",
+                grid_value(*ms, method),
+                2 + at as u32,
+                &source,
+            ));
+        }
+        all
+    }
+
+    /// The track as a fresh projection of the log reads it: a reload, or another device.
+    fn reloaded(log: &[MusicFact]) -> IndexedTrackInfo {
+        project(log.to_vec()).tracks.remove(0)
+    }
+
+    /// Append what a plan writes, in the order the library writes it.
+    fn write_plan(log: &mut Vec<MusicFact>, plan: UserGridEdit) {
+        let user = FactSource::new("mdma", "1", "User");
+        // Only the stream order counts; a day of the month is all `ts` can say.
+        let at = 1 + log.len() as u32 % 28;
+        if let Some(grid) = plan.assert {
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                MusicValue::BeatGrid(grid),
+                at,
+                &user,
+            ));
+        }
+        for old in plan.retract {
+            log.push(retract_fact(
+                "sha256:aabbcc",
+                MusicValue::BeatGrid(old),
+                at,
+                &user,
+            ));
+        }
+    }
+
+    fn edit_to(log: &mut Vec<MusicFact>, first_beat_ms: i32) {
+        let track = reloaded(log);
+        let plan = track
+            .plan_user_grid(Some(plain_grid(first_beat_ms)), track.beat_grid)
+            .unwrap();
+        write_plan(log, plan);
+    }
+
+    fn step_log(
+        log: &mut Vec<MusicFact>,
+        step: library_ipc_protocol::GridStep,
+    ) -> Result<(), ProtocolError> {
+        let track = reloaded(log);
+        let plan = track.plan_grid_step(step, track.beat_grid)?;
+        write_plan(log, plan);
+        Ok(())
+    }
+
+    fn shown_ms(log: &[MusicFact]) -> Option<i32> {
+        reloaded(log).beat_grid.map(|g| g.first_beat_ms)
+    }
+
+    use library_ipc_protocol::GridStep::{Redo, Undo};
+
+    #[test]
+    fn the_user_grid_history_is_every_state_the_log_held() {
+        let mut log = history_log();
+        assert_eq!(reloaded(&log).user_grid_states, vec![]);
+        edit_to(&mut log, 110);
+        edit_to(&mut log, 120);
+        edit_to(&mut log, 120);
+        assert_eq!(
+            reloaded(&log).user_grid_states,
+            vec![Some(plain_grid(110)), Some(plain_grid(120))],
+            "an edit is one state, and an edit that changes nothing writes none"
+        );
+        // A revert is a state too: no user grid.
+        let track = reloaded(&log);
+        write_plan(
+            &mut log,
+            track.plan_user_grid(None, track.beat_grid).unwrap(),
+        );
+        assert_eq!(reloaded(&log).user_grid_states.last(), Some(&None));
+    }
+
+    #[test]
+    fn undoing_the_first_edit_brings_back_the_rekordbox_grid() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        assert_eq!(shown_ms(&log), Some(110));
+        step_log(&mut log, Undo).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(100));
+        assert_eq!(
+            track.beat_grid_by(),
+            Some(library_ipc_protocol::GridBy::Rekordbox)
+        );
+        assert!(track
+            .live_grids_by(library_ipc_protocol::GridBy::User)
+            .is_empty());
+    }
+
+    #[test]
+    fn undo_goes_back_as_many_edits_as_were_made_and_then_refuses() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        edit_to(&mut log, 120);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(110));
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(100));
+        let before = log.len();
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        assert_eq!(log.len(), before, "a refusal writes nothing");
+    }
+
+    #[test]
+    fn redo_goes_forward_again_as_far_as_was_undone() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        edit_to(&mut log, 120);
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+        step_log(&mut log, Undo).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(110));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(120));
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+        // And it undoes again.
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(110));
+    }
+
+    #[test]
+    fn a_new_edit_after_an_undo_clears_what_could_be_redone() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        edit_to(&mut log, 120);
+        step_log(&mut log, Undo).unwrap();
+        edit_to(&mut log, 130);
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(
+            shown_ms(&log),
+            Some(110),
+            "the undone 120 is not in the way"
+        );
+    }
+
+    #[test]
+    fn a_revert_is_an_edit_that_undo_takes_back() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        edit_to(&mut log, 120);
+        let track = reloaded(&log);
+        write_plan(
+            &mut log,
+            track.plan_user_grid(None, track.beat_grid).unwrap(),
+        );
+        assert_eq!(shown_ms(&log), Some(100));
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(120));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(100));
+    }
+
+    /// The write of a revert of the only edit is the write of its undo: the log cannot tell
+    /// them apart, so it reads as an undo (and the edit can be redone).
+    #[test]
+    fn a_revert_of_the_first_edit_reads_as_its_undo() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        let track = reloaded(&log);
+        write_plan(
+            &mut log,
+            track.plan_user_grid(None, track.beat_grid).unwrap(),
+        );
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(110));
+    }
+
+    #[test]
+    fn history_is_the_logs_so_a_fresh_fold_and_the_incremental_one_agree() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        edit_to(&mut log, 120);
+        step_log(&mut log, Undo).unwrap();
+        // The incremental fold, fact by fact, as the service applies them.
+        let mut tracks = Vec::new();
+        let mut positions = HashMap::new();
+        let mut index = HashMap::new();
+        for fact in &log {
+            apply_fact(&mut tracks, &mut positions, &mut index, fact);
+        }
+        let fresh = reloaded(&log);
+        assert_eq!(tracks[0].user_grid_states, fresh.user_grid_states);
+        let (step, expect) = (Redo, fresh.beat_grid);
+        assert_eq!(
+            tracks[0].plan_grid_step(step, expect).unwrap(),
+            fresh.plan_grid_step(step, expect).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_step_names_the_grid_it_expects_and_is_refused_if_it_changed() {
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        let track = reloaded(&log);
+        for step in [Undo, Redo] {
+            assert!(
+                matches!(
+                    track.plan_grid_step(step, Some(plain_grid(5))),
+                    Err(ProtocolError::GridChanged { shown: Some(g), .. }) if g.first_beat_ms == 110
+                ),
+                "{step:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_nobody_edited_has_nothing_to_undo_or_redo() {
+        let log = history_log();
+        let track = reloaded(&log);
+        assert!(matches!(
+            track.plan_grid_step(Undo, track.beat_grid),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        assert!(matches!(
+            track.plan_grid_step(Redo, track.beat_grid),
+            Err(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    #[test]
+    fn undo_back_to_no_user_grid_is_refused_when_nothing_is_beneath() {
+        // Only the user's grids exist (older imports were tagged User).
+        let mut log = track_with_grids_log(&[(100, true)]);
+        edit_to(&mut log, 110);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(100));
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingBeneath)
+        ));
+    }
+
+    /// An older import tagged User carries a method; the edits write grids without one. The
+    /// history holds both as one state, so undo and redo do not toggle.
+    #[test]
+    fn a_user_grid_with_a_method_is_the_same_state_as_without_it() {
+        let user = FactSource::new("mdma", "1", "User");
+        let mut log = track_with_grids_log(&[]);
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            grid_value(100, Some(music_facts::GridMethod::RekordboxStick)),
+            5,
+            &user,
+        ));
+        edit_to(&mut log, 110);
+        let states = reloaded(&log).user_grid_states;
+        assert_eq!(states, vec![Some(plain_grid(100)), Some(plain_grid(110))]);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(100));
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingBeneath)
+        ));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(110));
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    /// Edits written before the new-grid-first order (retract the old, then assert the new)
+    /// leave a "no user grid" state between two edits. It reads as an undo, so every such edit
+    /// but the last is out of reach: states A, none, B, none, C leave only C to undo, and that
+    /// undo is a revert.
+    #[test]
+    fn edits_written_retract_first_are_out_of_reach_but_the_last() {
+        let user = FactSource::new("mdma", "1", "User");
+        let mut log = history_log();
+        let mut previous: Option<i32> = None;
+        for (at, ms) in [110, 120, 130].into_iter().enumerate() {
+            let day = 10 + 2 * at as u32;
+            if let Some(old) = previous {
+                log.push(retract_fact(
+                    "sha256:aabbcc",
+                    grid_value(old, None),
+                    day,
+                    &user,
+                ));
+            }
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                grid_value(ms, None),
+                day + 1,
+                &user,
+            ));
+            previous = Some(ms);
+        }
+        let track = reloaded(&log);
+        assert_eq!(
+            track.user_grid_states,
+            vec![
+                Some(plain_grid(110)),
+                None,
+                Some(plain_grid(120)),
+                None,
+                Some(plain_grid(130))
+            ]
+        );
+        assert_eq!(
+            track.grid_history_steps(),
+            GridHistorySteps {
+                undo: Some(None),
+                redo: None
+            }
+        );
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(100), "the undo is a revert");
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(130));
+    }
+
+    /// Editing back to the grid before the current one (`l l h`: A, A+1, A+2, A+1) writes what
+    /// an undo writes, so the log reads it as one: `u` then goes to A and `U` to A+1.
+    #[test]
+    fn an_edit_back_to_the_previous_grid_reads_as_an_undo() {
+        let mut log = history_log();
+        for ms in [110, 111, 112, 111] {
+            edit_to(&mut log, ms);
+        }
+        let steps = reloaded(&log).grid_history_steps();
+        assert_eq!(
+            (steps.undo, steps.redo),
+            (Some(Some(plain_grid(110))), Some(Some(plain_grid(112))))
+        );
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_ms(&log), Some(110));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_ms(&log), Some(111));
+    }
+
+    /// A write that stopped between its assert and its retract leaves two user grids live: the
+    /// new one shows and is one state; the next edit or undo leaves exactly one.
+    #[test]
+    fn a_half_done_write_shows_the_new_grid_and_the_next_write_cleans_up() {
+        let user = FactSource::new("mdma", "1", "User");
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            grid_value(120, None),
+            20,
+            &user,
+        ));
+        let track = reloaded(&log);
+        assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(120));
+        assert_eq!(
+            track.user_grid_states,
+            vec![Some(plain_grid(110)), Some(plain_grid(120))]
+        );
+        let live =
+            |log: &[MusicFact]| reloaded(log).live_grids_by(library_ipc_protocol::GridBy::User);
+        let mut edited = log.clone();
+        edit_to(&mut edited, 130);
+        assert_eq!(live(&edited), vec![plain_grid(130)]);
+        let mut undone = log;
+        step_log(&mut undone, Undo).unwrap();
+        assert_eq!(live(&undone), vec![plain_grid(110)]);
+        assert_eq!(shown_ms(&undone), Some(110));
+    }
+
+    /// A rekordbox import writes and retracts as the rekordbox source, which cannot cancel the
+    /// user's grid (a different source), so it never adds a state to the history, not even for
+    /// the very value the user holds.
+    #[test]
+    fn a_rekordbox_import_adds_no_state_to_the_users_history() {
+        let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
+        let mut log = history_log();
+        edit_to(&mut log, 110);
+        let before = reloaded(&log).user_grid_states;
+        let stick = Some(music_facts::GridMethod::RekordboxStick);
+        log.push(retract_fact(
+            "sha256:aabbcc",
+            grid_value(100, stick),
+            20,
+            &rekordbox,
+        ));
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            grid_value(200, stick),
+            21,
+            &rekordbox,
+        ));
+        log.push(retract_fact(
+            "sha256:aabbcc",
+            grid_value(110, None),
+            22,
+            &rekordbox,
+        ));
+        let track = reloaded(&log);
+        assert_eq!(track.user_grid_states, before);
+        assert_eq!(
+            track.live_grids_by(library_ipc_protocol::GridBy::User),
+            vec![plain_grid(110)]
+        );
     }
 
     /// A track whose rekordbox cues (at `cues` ms) sit under `grids`, oldest first, each

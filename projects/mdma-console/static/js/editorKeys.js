@@ -40,6 +40,8 @@ export const KEYMAP = [
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", effect: { grid: "bar" } },
   { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", effect: { grid: "revert" } },
+  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode", effect: { grid: "undo" } },
+  { keys: ["U"], text: "Redo the grid edit undone, until you make a new edit", effect: { grid: "redo" } },
   { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave" },
 ];
 

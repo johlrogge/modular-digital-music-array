@@ -558,7 +558,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::RecordingOutsideRecordings { .. }
             | ProtocolError::InvalidFact { .. }
             | ProtocolError::NoGrid
-            | ProtocolError::NothingBeneath,
+            | ProtocolError::NothingBeneath
+            | ProtocolError::NothingToUndo
+            | ProtocolError::NothingToRedo,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }

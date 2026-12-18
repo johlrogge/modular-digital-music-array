@@ -13,7 +13,7 @@ use axum::{
     Json,
 };
 use library_ipc_client::{
-    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, ProtocolError, TrackInfo,
+    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, GridStep, ProtocolError, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
 use serde::Deserialize;
@@ -86,6 +86,17 @@ pub enum GridEdit {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
     },
+    /// Undo the last grid edit: the node reads the user's previous grid from its history
+    /// (ADR-059 §6) and writes it forward.
+    Undo {
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
+    /// Redo the edit undone last.
+    Redo {
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+    },
 }
 
 /// What an edit does to the grid shown (a revert does nothing to it).
@@ -100,7 +111,8 @@ enum Shift {
 /// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}`,
 /// `{"op": "bar", "at_ms": 1234, "expect": ...}` (bar start here), `{"op": "phrase", "at_ms":
 /// 1234, "expect": ...}` (phrase start here), `{"op": "half_beat", "dir": 1 | -1, "expect": ...}`
-/// (half a beat later or earlier) or `{"op": "revert", "expect": <grid|null>}`, `expect` being the
+/// (half a beat later or earlier), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
+/// `{"op": "redo"}` (with `expect`; the node reads its own history, ADR-059 §6), `expect` being the
 /// grid as the timeline gave it.
 ///
 /// Replies:
@@ -112,6 +124,7 @@ enum Shift {
 /// - 422 `{error, reason: "no_grid"}`: there is no grid to nudge or revert;
 /// - 422 `{error, reason: "nothing_beneath"}`: a revert that would leave the track with no grid
 ///   (every grid it has is the user's);
+/// - 422 `{error, reason: "nothing_to_undo"}` or `"nothing_to_redo"`: an end of the grid history;
 /// - 422 for a body that is not one of the four edits (or an `expect` with no usable tempo);
 /// - 404 for a track the library does not know; otherwise the library failure's status.
 pub async fn grid(
@@ -126,19 +139,32 @@ pub async fn grid(
     }
 }
 
+/// What the node is asked to write for an edit.
+#[derive(Debug, Clone, Copy)]
+enum Write {
+    /// The grid shifted, computed here from the grid shown.
+    Shift(Shift),
+    /// Drop the user's grid.
+    Revert,
+    /// Undo or redo: the node reads its own history (ADR-059 §6).
+    Step(GridStep),
+}
+
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
-    let (expect, shift) = match edit {
-        GridEdit::Nudge { ms, expect } => (expect, Some(Shift::Nudge(*ms))),
+    let (expect, write) = match edit {
+        GridEdit::Nudge { ms, expect } => (expect, Write::Shift(Shift::Nudge(*ms))),
         GridEdit::HalfBeat { dir, .. } if !matches!(dir, -1 | 1) => {
             return super::error_reply(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("half_beat dir is 1 (later) or -1 (earlier), not {dir}"),
             )
         }
-        GridEdit::HalfBeat { dir, expect } => (expect, Some(Shift::HalfBeat(*dir))),
-        GridEdit::Bar { at_ms, expect } => (expect, Some(Shift::Bar(*at_ms))),
-        GridEdit::Phrase { at_ms, expect } => (expect, Some(Shift::Phrase(*at_ms))),
-        GridEdit::Revert { expect } => (expect, None),
+        GridEdit::HalfBeat { dir, expect } => (expect, Write::Shift(Shift::HalfBeat(*dir))),
+        GridEdit::Bar { at_ms, expect } => (expect, Write::Shift(Shift::Bar(*at_ms))),
+        GridEdit::Phrase { at_ms, expect } => (expect, Write::Shift(Shift::Phrase(*at_ms))),
+        GridEdit::Revert { expect } => (expect, Write::Revert),
+        GridEdit::Undo { expect } => (expect, Write::Step(GridStep::Undo)),
+        GridEdit::Redo { expect } => (expect, Write::Step(GridStep::Redo)),
     };
     let expect = match expect.map(ExpectedGrid::info).transpose() {
         Ok(expect) => expect,
@@ -149,9 +175,13 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
         Err(e) => return track_path_failed(&e),
     };
     let shown = track.beat_grid;
-    let new = match shift {
-        None => None,
-        Some(shift) => {
+    let (new, expect) = match write {
+        // The node decides what an undo or a redo writes, against the grid the browser saw.
+        Write::Step(step) => {
+            return grid_reply(&track, backend.step_user_grid(hash, step, expect.as_ref()));
+        }
+        Write::Revert => (None, expect),
+        Write::Shift(shift) => {
             // A grid with no beats per bar is not a grid to shift.
             let Some((shown, grid)) = shown.and_then(|s| Some((s, s.grid()?))) else {
                 return refused(&track, &ClientError::Protocol(ProtocolError::NoGrid));
@@ -172,15 +202,22 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                 Shift::Bar(at_ms) => grid.with_bar_start_at(grid.nearest_beat_number(at_ms)),
                 Shift::Phrase(at_ms) => grid.with_phrase_start_at(grid.nearest_beat_number(at_ms)),
             };
-            Some(shown.with_lattice_of(&edited))
+            // An edit names the grid it was computed from, so a write between the read and
+            // this one is refused by the library.
+            (Some(shown.with_lattice_of(&edited)), Some(shown))
         }
     };
-    // An edit names the grid it was computed from, so a write between the read and this one
-    // is refused by the library; a revert names the browser's.
-    let expect = if shift.is_some() { shown } else { expect };
-    match backend.set_user_grid(hash, new.as_ref(), expect.as_ref()) {
-        // What the library says now shows, with the lines of the track as it was read, and the
-        // cues as the library shows them with that grid (they follow their beats, ADR-059 §3).
+    grid_reply(
+        &track,
+        backend.set_user_grid(hash, new.as_ref(), expect.as_ref()),
+    )
+}
+
+/// The reply to a grid write: what the library says now shows, with the lines of the track as
+/// it was read, and the cues as the library shows them with that grid (they follow their
+/// beats, ADR-059 §3); a refusal as [`refused`] says it.
+fn grid_reply(track: &TrackInfo, written: Result<UserGrid, ClientError>) -> Reply {
+    match written {
         Ok(UserGrid { shown, by, cues }) => (
             StatusCode::OK,
             serde_json::json!({
@@ -188,7 +225,7 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                 "cues": ApiCue::of_cues(&cues),
             }),
         ),
-        Err(e) => refused(&track, &e),
+        Err(e) => refused(track, &e),
     }
 }
 
@@ -217,6 +254,8 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
         ClientError::Protocol(ProtocolError::NothingBeneath) => {
             with_reason("nothing_beneath", None)
         }
+        ClientError::Protocol(ProtocolError::NothingToUndo) => with_reason("nothing_to_undo", None),
+        ClientError::Protocol(ProtocolError::NothingToRedo) => with_reason("nothing_to_redo", None),
         _ => track_path_failed(error),
     }
 }
@@ -275,7 +314,8 @@ mod tests {
                 hash: hash.as_str().to_owned(),
             })),
             GatewayRequest::Library {
-                request: request @ LibraryRequest::SetUserGrid { .. },
+                request:
+                    request @ (LibraryRequest::SetUserGrid { .. } | LibraryRequest::StepUserGrid { .. }),
             } => {
                 record.lock().unwrap().push(request.clone());
                 library_ok(set.clone())
@@ -616,6 +656,59 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body_json(res).await["reason"], "nothing_beneath");
+    }
+
+    #[tokio::test]
+    async fn undo_and_redo_ask_the_node_for_the_step_naming_the_grid_seen() {
+        for (op, step) in [("undo", GridStep::Undo), ("redo", GridStep::Redo)] {
+            let (gw, sent) = library(Some(grid_at(100)), set_shown(40, GridBy::Rekordbox));
+            let res = post(&gw, "sha256:aa", json!({"op": op, "expect": seen(100)})).await;
+            assert_eq!(res.status(), StatusCode::OK, "{op}");
+            let body = body_json(res).await;
+            // What the node says shows now, with its cues, as for any edit.
+            assert_eq!(body["grid"]["first_beat_ms"], 40, "{op}");
+            assert_eq!(body["grid"]["by"], "rekordbox", "{op}");
+            assert_eq!(body["cues"][0]["at_ms"], 1250, "{op}");
+            let sent = sent.lock().unwrap();
+            let [LibraryRequest::StepUserGrid {
+                step: sent_step,
+                expect: Some(e),
+                ..
+            }] = sent.as_slice()
+            else {
+                panic!("one StepUserGrid, got {sent:?}");
+            };
+            assert_eq!((*sent_step, e.first_beat_ms), (step, 100), "{op}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ends_of_the_history_are_422_with_their_reason() {
+        for (op, error, reason) in [
+            ("undo", ProtocolError::NothingToUndo, "nothing_to_undo"),
+            ("redo", ProtocolError::NothingToRedo, "nothing_to_redo"),
+        ] {
+            let (gw, _) = library(Some(grid_at(100)), LibraryResponse::Error(error));
+            let res = post(&gw, "sha256:aa", json!({"op": op, "expect": seen(100)})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{op}");
+            assert_eq!(body_json(res).await["reason"], reason, "{op}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undo_of_a_grid_that_changed_is_409_with_the_grid_shown() {
+        let changed = LibraryResponse::Error(ProtocolError::GridChanged {
+            shown: Some(grid_at(100)),
+            by: Some(GridBy::User),
+            cues: vec![moved_cue()],
+        });
+        let (gw, _) = library(Some(grid_at(100)), changed);
+        let res = post(&gw, "sha256:aa", json!({"op": "undo", "expect": seen(7)})).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body = body_json(res).await;
+        assert_eq!(body["reason"], "grid_changed");
+        assert_eq!(body["grid"]["first_beat_ms"], 100);
+        assert_eq!(body["cues"][0]["at_ms"], 1250);
     }
 
     #[tokio::test]

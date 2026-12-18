@@ -258,7 +258,7 @@ export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, gr
 
 /**
  * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n }`, `{ grid: "half", dir }`,
- * `{ grid: "bar" }`, `{ grid: "phrase" }` or `{ grid: "revert" }`): the op (in ms for a nudge, a direction for half a beat,
+ * `{ grid: "bar" }`, `{ grid: "phrase" }`, `{ grid: "revert" }`, `{ grid: "undo" }` or `{ grid: "redo" }`): the op (in ms for a nudge, a direction for half a beat,
  * at the cursor `cursorMs` for a bar or phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
  * when that is no longer the grid shown). Null when the effect is no grid edit.
  * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs]
@@ -268,12 +268,12 @@ export function gridEdit(effect, grid, cursorMs = 0) {
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n, expect };
   if (effect?.grid === "half") return { op: "half_beat", dir: effect.dir, expect }; // the node knows how long half a beat is
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
-  if (effect?.grid === "revert") return { op: "revert", expect };
+  if (effect?.grid === "revert" || effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect }; // undo and redo: the node reads its own history
   return null;
 }
 
 /** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string }} effect */
-export const gridEditWhat = (effect) => (effect.grid === "revert" ? "revert the grid" : effect.grid === "bar" ? "set the bar start" : effect.grid === "phrase" ? "set the phrase start" : "shift the grid");
+export const gridEditWhat = (effect) => ({ revert: "revert the grid", undo: "undo the grid edit", redo: "redo the grid edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid";
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
@@ -284,6 +284,8 @@ export function gridRefusal(e, effect) {
     grid_changed: "The grid changed elsewhere; shown now",
     no_grid: effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
+    nothing_to_undo: "Nothing to undo",
+    nothing_to_redo: "Nothing to redo",
   };
   return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
 }
