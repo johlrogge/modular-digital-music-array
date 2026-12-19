@@ -248,6 +248,21 @@ mod tests {
         );
     }
 
+    /// The shapes esbuild prints (`--format=esm`, no bundling): double quotes, an import clause kept on
+    /// one line or split one name per line without a trailing comma, a block `export { ... };` at the end,
+    /// and a kept JSDoc comment between members (ADR-068 section 1: the scan runs on the emitted JS).
+    #[test]
+    fn import_scan_follows_what_esbuild_prints() {
+        let emitted = "import { a, b } from \"./a.js\";\nimport {\n  watch,\n  decide\n} from \"./listen.js\";\nimport \"./side.js\";\nimport * as ns from \"./ns.js\";\nimport d, { e } from \"./d.js\";\nfunction f() {\n  return \"from \\\"x\\\"\";\n}\nconst o = {\n  /** @param {string} v */\n  write: (v) => v\n};\nexport {\n  f,\n  o\n};\n";
+        assert_eq!(
+            scan_imports(emitted).unwrap(),
+            ["./a.js", "./listen.js", "./side.js", "./ns.js", "./d.js"]
+        );
+        // A closing line that esbuild never prints must still not slip through unseen.
+        assert!(scan_imports("import {\n  a\n}\nfrom \"./a.js\";").is_err());
+        assert!(scan_imports("import {\n  a\n} from './a.js';").is_err());
+    }
+
     #[test]
     fn import_scan_ignores_type_imports_in_comments() {
         let js = "/** @typedef {import(\"../../types/api.d.ts\").ApiTrack} Track */\n/**\n * @param {import(\"./x.js\").T} t\n */\n// import(\"./y.js\")\nimport { a } from \"./a.js\";";
