@@ -247,6 +247,20 @@ mod tests {
         );
     }
 
+    /// The user's cue on a beat is a library attribute here, and an unknown one to a reader
+    /// that predates it (ADR-053): `unknown` stands for that older reader.
+    #[test]
+    fn a_cue_on_a_beat_is_a_library_attribute_and_one_of_a_newer_shape_is_newer_library() {
+        let known =
+            decode(r#"{"t":"CueOnBeat","v":{"beat":4,"kind":"Hot","label":null,"index":0}}"#);
+        assert_eq!(FactTag::of(&known), FactTag::Library);
+        let newer = decode(r#"{"t":"CueOnBeat","v":{"beat":"fourth","kind":"Hot"}}"#);
+        assert_eq!(
+            FactTag::of(&newer),
+            FactTag::NewerLibrary("CueOnBeat".into())
+        );
+    }
+
     /// The dotted-tag rule only holds while no library tag has a dot. The tags are
     /// the serde tags, which serde lists when it meets one it does not know.
     #[test]

@@ -762,6 +762,18 @@ impl LibraryService {
                 }
             }
 
+            LibraryRequest::SetUserCue {
+                hash,
+                slot,
+                position_ms,
+                expect,
+            } => match self.set_user_cue(&hash, slot, position_ms, expect) {
+                Ok(library_projection::ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
+                }
+                Err(e) => LibraryResponse::Error(e),
+            },
+
             LibraryRequest::StepUserGrid { hash, step, expect } => {
                 match self.step_user_grid(&hash, step, expect) {
                     Ok(library_projection::ShownGrid { shown, by, cues }) => {
@@ -1229,7 +1241,7 @@ impl LibraryService {
         grid: Option<music_facts::BeatGrid>,
         expect: Option<music_facts::BeatGrid>,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
-        self.write_user_grid(hash, |t| t.plan_user_grid(grid, expect))
+        self.write_user_edit(hash, |t| t.plan_user_grid(grid, expect))
     }
 
     /// An undo or redo of the user's grid (ADR-059 §6): the projection's plan
@@ -1240,48 +1252,41 @@ impl LibraryService {
         step: library_ipc_protocol::GridStep,
         expect: Option<music_facts::BeatGrid>,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
-        self.write_user_grid(hash, |t| t.plan_grid_step(step, expect))
+        self.write_user_edit(hash, |t| t.plan_grid_step(step, expect, chrono::Utc::now()))
     }
 
-    fn write_user_grid(
+    /// The user's hot cue: the projection's plan (`plan_user_cue`), written like any edit.
+    fn set_user_cue(
         &self,
         hash: &ContentHash,
-        plan: impl FnOnce(&IndexedTrackInfo) -> Result<library_projection::UserGridEdit, ProtocolError>,
+        slot: music_facts::HotSlot,
+        position_ms: u32,
+        expect: Option<library_ipc_protocol::CueInfo>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_user_cue(slot, position_ms, expect))
+    }
+
+    /// Write what `plan` decides, as the real service writes it: the facts asserted, then the
+    /// ones retracted, then the mark of a step (ADR-059 §6); and answer what shows after.
+    fn write_user_edit(
+        &self,
+        hash: &ContentHash,
+        plan: impl FnOnce(&IndexedTrackInfo) -> Result<library_projection::UserEdit, ProtocolError>,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
-        let library_projection::UserGridEdit {
-            retract,
+        let library_projection::UserEdit {
             assert,
-            step,
+            retract,
+            mark,
         } = self.with_track(&full_hash, plan)??;
-        if let Some(new) = assert {
-            self.project(
-                &full_hash,
-                MusicValue::BeatGrid(new),
-                self.user_source(),
-                Operation::Assert,
-            );
-        }
-        for old in retract {
-            self.project(
-                &full_hash,
-                MusicValue::BeatGrid(old),
-                self.user_source(),
-                Operation::Retract,
-            );
-        }
-        // The mark of a step, last, as the real service writes it (ADR-059 §6).
-        if let Some(step) = step {
-            let mark = music_facts::GridStepMark {
-                step,
-                at: chrono::Utc::now(),
-            };
-            self.project(
-                &full_hash,
-                MusicValue::UserGridStep(mark),
-                self.user_source(),
-                Operation::Assert,
-            );
+        for (values, op) in [
+            (assert, Operation::Assert),
+            (retract, Operation::Retract),
+            (mark.into_iter().collect(), Operation::Assert),
+        ] {
+            for value in values {
+                self.project(&full_hash, value, self.user_source(), op);
+            }
         }
         self.with_track(&full_hash, |t| t.shown_grid_and_cues())
     }
@@ -2647,6 +2652,43 @@ mod tests {
         // Reverting what is not the user's changes nothing.
         let nothing = set_user_grid(&svc, GRID_TRACK, None, Some(grid_at(100)));
         assert_eq!(shown_by(nothing), (Some(100), Some(GridBy::Other)));
+    }
+
+    /// The stub plans and writes a user cue as the real service does: it replaces the user's
+    /// cue in the slot, follows its beat through a grid edit, and a stale view is refused.
+    #[test]
+    fn a_user_cue_is_planned_by_the_projection_and_follows_its_beat() {
+        let svc = service_with_grid_track(true);
+        let hot = |position_ms, slot| library_ipc_protocol::CueInfo {
+            position_ms,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot),
+        };
+        let set = |position_ms, expect| {
+            svc.handle_request(LibraryRequest::SetUserCue {
+                hash: ContentHash::new(GRID_TRACK),
+                slot: music_facts::HotSlot::new(0).unwrap(),
+                position_ms,
+                expect,
+            })
+        };
+        let cues = |resp| match resp {
+            LibraryResponse::UserGridSet { cues, .. } => cues,
+            other => panic!("expected UserGridSet, got {other:?}"),
+        };
+        // 120 bpm from 100 ms: beat 6 is at 3 100 ms, beat 8 at 4 100 ms.
+        assert_eq!(cues(set(3_100, None)), vec![hot(3_100, 0)]);
+        assert_eq!(cues(set(4_100, Some(hot(3_100, 0)))), vec![hot(4_100, 0)]);
+        assert!(matches!(
+            set(5_100, None),
+            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+        ));
+        let nudged = set_user_grid(&svc, GRID_TRACK, Some(grid_at(130)), Some(grid_at(100)));
+        match nudged {
+            LibraryResponse::UserGridSet { cues, .. } => assert_eq!(cues, vec![hot(4_130, 0)]),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

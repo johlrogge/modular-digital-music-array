@@ -93,6 +93,46 @@ Deno.test("a count before a jump is dropped: jumps are not counted motions", () 
   same(out.state, initialKeys());
 });
 
+Deno.test("ma to mh set the hot cue, capitals too; m is a pending prefix like '", () => {
+  for (const l of "abcdefgh") {
+    same(press("m" + l).last, { cue: l.toUpperCase() });
+    same(press("m" + l.toUpperCase()).last, { cue: l.toUpperCase() });
+  }
+  same(press("m").state, { count: "", pending: "m", help: false, grid: null });
+  same(press("m").last, "consumed");
+  same(pendingText(press("m").state), "m");
+  same(press("ma").state, initialKeys());
+});
+
+Deno.test("a count before m is ignored: the cue is set once, on the cursor's beat", () => {
+  const out = press("16ma");
+  same(out.last, { cue: "A" });
+  same(out.state, initialKeys());
+  same(pendingText(press("16m").state), "m"); // the count is gone as soon as m is typed
+});
+
+Deno.test("m followed by something that is no slot cancels, and that key does nothing; ml and mm are not built", () => {
+  for (const key of ["i", "l", "m", "z", "j", "5", "?", "+", " ", "'"]) {
+    const out = press(["m", key]);
+    same([key, out.last, out.state], [key, "consumed", initialKeys()]);
+  }
+});
+
+Deno.test("a held m or slot letter sets nothing; Esc clears a pending m; m does not touch a jump's ' prefix", () => {
+  same(press([k("m", { repeat: true })]).last, "consumed");
+  same(press([k("m", { repeat: true })]).state, initialKeys());
+  const held = press(["m", k("a", { repeat: true })]);
+  same([held.last, held.state.pending], ["consumed", "m"]);
+  same(press(["m", k("Escape")]).state, initialKeys());
+  same(press("'m").last, "consumed"); // after ' the m is no mark: the jump is cancelled
+  same(press("ma'a").effects.slice(-1), [{ jump: "A" }]);
+});
+
+Deno.test("the help lists m and says u undoes grid edits only", () => {
+  same(KEYMAP.find((r) => r.keys[0] === "m").effect, "cue");
+  same(/grid edits only/.test(KEYMAP.find((r) => r.keys[0] === "u").text), true);
+});
+
 Deno.test("Esc clears innermost first: a count or ', then the help, then it leaves", () => {
   const esc = k("Escape");
   let out = press(["1", esc]);
@@ -254,8 +294,9 @@ Deno.test("every key of the keymap, pressed, gives the effect of its row; none i
     for (const key of row.keys) {
       same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
       const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key });
-      const expected = row.effect === "mark" ? "'" : typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 };
-      same([key, row.effect === "mark" ? out.state.pending : out.effect], [key, expected]);
+      const prefix = { mark: "'", cue: "m" }[row.effect]; // a prefix key waits for its letter
+      const expected = prefix ?? (typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 });
+      same([key, prefix ? out.state.pending : out.effect], [key, expected]);
     }
   }
 });

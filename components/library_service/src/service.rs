@@ -421,6 +421,7 @@ mod spectrum_backfill_tests;
 mod track_bin;
 #[cfg(test)]
 mod track_bin_tests;
+mod user_cue;
 mod user_grid;
 
 /// The payload of `retire_gate`. It can only be made by `new_gate`, so a
@@ -2475,6 +2476,18 @@ impl LibraryService {
                     Err(e) => LibraryResponse::Error(e),
                 }
             }
+
+            LibraryRequest::SetUserCue {
+                hash,
+                slot,
+                position_ms,
+                expect,
+            } => match self.set_user_cue(&hash, slot, position_ms, expect) {
+                Ok(ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
+                }
+                Err(e) => LibraryResponse::Error(e),
+            },
 
             LibraryRequest::StepUserGrid { hash, step, expect } => {
                 match self.step_user_grid(&hash, step, expect) {
@@ -8264,6 +8277,103 @@ mod tests {
             LibraryResponse::Track(t) => (t.beat_grid.map(|g| g.first_beat_ms), t.beat_grid_by),
             other => panic!("{other:?}"),
         }
+    }
+
+    fn set_user_cue(
+        service: &LibraryService,
+        hash: &ContentHash,
+        slot: u8,
+        position_ms: u32,
+        expect: Option<crate::ipc::CueInfo>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::SetUserCue {
+            hash: hash.clone(),
+            slot: music_facts::HotSlot::new(slot).unwrap(),
+            position_ms,
+            expect,
+        })
+    }
+
+    fn hot_cue_info(position_ms: u32, slot: u8) -> crate::ipc::CueInfo {
+        crate::ipc::CueInfo {
+            position_ms,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot),
+        }
+    }
+
+    /// The cues `GetTrack` shows.
+    fn shown_cues(service: &LibraryService, hash: &ContentHash) -> Vec<crate::ipc::CueInfo> {
+        match service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() }) {
+            LibraryResponse::Track(t) => t.memory_cues,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// ADR-059 §3: the user's hot cue is one ACID batch, replaces the one it follows, hides
+    /// rekordbox's claim of the slot and leaves it in the log; a stale expectation writes nothing.
+    #[test]
+    fn a_user_hot_cue_replaces_rekordboxs_and_its_own_in_one_slot() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_a", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        let rekordbox_a = hot_cue_info(beat(2), 0);
+        let wrote = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::MemoryCue {
+                position_ms: rekordbox_a.position_ms,
+                kind: music_facts::CueKind::Hot,
+                label: None,
+                index: Some(0),
+            }
+            .into(),
+            source: Some(crate::ipc::rekordbox_source("1")),
+            layer: LayerName::Library,
+        });
+        assert!(matches!(wrote, LibraryResponse::FactWritten));
+        assert_eq!(shown_cues(&service, &hash), vec![rekordbox_a.clone()]);
+
+        let set = set_user_cue(&service, &hash, 0, beat(5), Some(rekordbox_a.clone()));
+        assert!(matches!(
+            &set,
+            LibraryResponse::UserGridSet { cues, .. } if *cues == vec![hot_cue_info(beat(5), 0)]
+        ));
+        assert_eq!(shown_cues(&service, &hash), vec![hot_cue_info(beat(5), 0)]);
+
+        // A stale view of the slot (rekordbox's cue is no longer what shows): refused.
+        let stale = set_user_cue(&service, &hash, 0, beat(7), Some(rekordbox_a));
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
+                if cues == vec![hot_cue_info(beat(5), 0)]
+        ));
+
+        // Replaced, not added: still one cue in the slot, on the new beat.
+        set_user_cue(&service, &hash, 0, beat(7), Some(hot_cue_info(beat(5), 0)));
+        assert_eq!(shown_cues(&service, &hash), vec![hot_cue_info(beat(7), 0)]);
+
+        // The cue follows its beat through a grid edit.
+        set_user_grid(&service, &hash, Some(bar_grid(130)), Some(bar_grid(100)));
+        assert_eq!(
+            shown_cues(&service, &hash),
+            vec![hot_cue_info(beat(7) + 30, 0)]
+        );
+    }
+
+    #[test]
+    fn a_user_cue_needs_a_grid_and_a_known_track() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let bare = ContentHash::new("sha256:user_cue_b");
+        seed_track(&service, &bare, "Bare");
+        assert!(matches!(
+            set_user_cue(&service, &bare, 0, 1_000, None),
+            LibraryResponse::Error(ProtocolError::NoGrid)
+        ));
+        assert!(matches!(
+            set_user_cue(&service, &ContentHash::new("sha256:nope"), 0, 1_000, None),
+            LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+        ));
     }
 
     #[test]

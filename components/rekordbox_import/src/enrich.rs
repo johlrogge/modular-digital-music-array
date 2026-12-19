@@ -296,13 +296,21 @@ fn states_claim(
 /// (ADR-059 §3). An incoming cue is current where the library shows it (a stick made from the
 /// library), or where rekordbox claimed the cue shown: the stick that gave the cues, after the
 /// grid was shifted in MDMA.
+///
+/// An incoming cue that states a live rekordbox claim not being `retired` is current even when
+/// the library does not show that claim: a user's cue in its slot hides it (ADR-059 §3), and the
+/// claim is still there to be stated, so a re-import writes nothing.
 fn is_current_cue(
     precision: Precision,
     track: &TrackInfo,
     incoming: &CueInfo,
     shown: &[CueInfo],
+    retired: &[ClaimedCue],
+    rewrites_grid: bool,
 ) -> bool {
-    shown.iter().any(|c| {
+    track.rekordbox_cues.iter().any(|claim| {
+        !retired.contains(claim) && states_claim(precision, incoming, claim, rewrites_grid)
+    }) || shown.iter().any(|c| {
         same_cue_but_position(precision, incoming, c)
             && (precision.same_ms(incoming.position_ms, c.position_ms)
                 || track.rekordbox_cues.iter().any(|claim| {
@@ -520,6 +528,7 @@ impl Enricher<'_> {
         report: &mut EnrichReport,
     ) {
         let who = track_ref(rb_track);
+        let rewrites_grid = matches!(grid_action, GridAction::Write { .. });
 
         // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
         if let Some(bpm_f32) = rb_track.average_bpm.filter(|b| *b != 0.0) {
@@ -589,9 +598,14 @@ impl Enricher<'_> {
         };
         for cue in cues {
             let already_current = match (incoming_cue(&cue), existing, &shown_now) {
-                (Some(incoming), Some(t), Some(shown)) => {
-                    is_current_cue(self.input.precision, t, &incoming, shown)
-                }
+                (Some(incoming), Some(t), Some(shown)) => is_current_cue(
+                    self.input.precision,
+                    t,
+                    &incoming,
+                    shown,
+                    retired,
+                    rewrites_grid,
+                ),
                 _ => false,
             };
             if already_current {
