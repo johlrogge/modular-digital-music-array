@@ -25,6 +25,7 @@ import {
   NO_RECORDINGS,
   EMPTY_BIN,
   choosePreset,
+  chooseLevel,
   exportStartText,
   exportView,
   importView,
@@ -413,15 +414,24 @@ function viewRecordings(root) {
     const select = h("select", { "aria-label": "Preset" });
     const say = h("div", { class: "idle-note", role: "status" });
     const go = btn("download", "Export", { disabled: "" });
-    panel.replaceChildren(h("div", { class: "rec-export" }, [h("label", { class: "field" }, ["Preset", select]), h("div", { class: "btn-row" }, [go]), say]));
+    const level = h("select", { "aria-label": "Level" });
+    const advanced = h("details", { class: "rec-advanced" }, [h("summary", {}, ["Advanced"]), h("label", { class: "field" }, ["Level", level])]);
+    panel.replaceChildren(h("div", { class: "rec-export" }, [h("label", { class: "field" }, ["Preset", select]), advanced, h("div", { class: "btn-row" }, [go]), say]));
     let offered;
     try {
       offered = await loadPresets();
     } catch (e) {
       return say.replaceChildren(failure("load the presets", e));
     }
-    fill(select, ...offered.map((p) => h("option", { value: p.key, text: p.label })));
-    select.value = choosePreset(offered) || "";
+    fill(select, ...offered.presets.map((p) => h("option", { value: p.key, text: p.label })));
+    fill(level, ...offered.levels.map((c) => h("option", { value: c.value, text: c.label })));
+    select.value = choosePreset(offered.presets) || "";
+    // The level follows the preset until the user picks one in Advanced.
+    let picked = null;
+    const follows = () => (level.value = chooseLevel(offered.presets, select.value, picked));
+    select.onchange = follows;
+    level.onchange = () => (picked = level.value);
+    follows();
     go.disabled = false;
 
     /** Show a job's line; a finished export offers its file. */
@@ -430,16 +440,16 @@ function viewRecordings(root) {
       fill(say, view.text, view.download ? h("a", { class: "btn", href: view.download.href, download: view.download.name }, [icon("download", "sm"), "Download " + view.download.name]) : null);
     };
     go.onclick = async () => {
-      const asked = select.value;
       go.disabled = true;
       let status;
       try {
-        status = await api(at(rec.id, "export"), { method: "POST", body: { preset: asked } });
+        status = await api(at(rec.id, "export"), { method: "POST", body: { preset: select.value, normalize: level.value } });
       } catch (e) {
         go.disabled = false;
         return show({ kind: "failed", text: exportStartText(e) });
       }
-      const read = (s) => exportView(s, asked);
+      // What the node says it started is what later statuses are compared with.
+      const read = (s) => exportView(s, { preset: status.preset, normalize: status.normalize });
       show(read(status));
       if (read(status).kind === "progress") stops.push(follow({ fetch: () => api(status.status_url), read, what: "export", show }).stop);
     };

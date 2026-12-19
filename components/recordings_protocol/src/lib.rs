@@ -13,7 +13,7 @@ pub use audio_transcoder::ExportFormat;
 pub use capture_protocol::SessionId;
 use chrono::{DateTime, Utc};
 use music_primitives::{CanonicalHash, CoverHash, RecordingId};
-pub use playback_primitives::{Gain, Normalize};
+pub use playback_primitives::{Dbfs, Gain, Normalize};
 pub use recordings_facts::{ExportKey, RecordingMetadata, StoredAs, TakeName};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -401,6 +401,29 @@ impl RenderStatus {
     pub fn is_running(&self) -> bool {
         matches!(self, RenderStatus::Running(_))
     }
+
+    /// What the render is of; `None` for no render yet, and for one that failed before it made
+    /// progress (nothing says whose it was).
+    pub fn asked(&self) -> Option<RenderAsk> {
+        match self {
+            RenderStatus::Idle => None,
+            RenderStatus::Running(p) | RenderStatus::Stopped(p) => Some(p.asked()),
+            RenderStatus::Finished(done) => Some(RenderAsk {
+                recording: done.recording,
+                format: done.format,
+                normalize: done.normalize,
+            }),
+            RenderStatus::Failed { progress, .. } => progress.as_ref().map(RenderProgress::asked),
+        }
+    }
+}
+
+/// What a render was asked to make: the recording, the format and the level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderAsk {
+    pub recording: RecordingId,
+    pub format: ExportFormat,
+    pub normalize: Normalize,
 }
 
 /// What a running render is doing.
@@ -434,6 +457,16 @@ pub struct RenderProgress {
     /// through all of them).
     pub frames_total: u64,
     pub started_at: DateTime<Utc>,
+}
+
+impl RenderProgress {
+    fn asked(&self) -> RenderAsk {
+        RenderAsk {
+            recording: self.recording,
+            format: self.format,
+            normalize: self.normalize,
+        }
+    }
 }
 
 /// A render that ended well.
@@ -1510,6 +1543,32 @@ mod tests {
         assert!(RenderStatus::Running(render_progress()).is_running());
         assert!(!RenderStatus::Idle.is_running());
         assert!(!RenderStatus::Stopped(render_progress()).is_running());
+    }
+
+    #[test]
+    fn a_status_says_what_the_render_was_asked_to_make_when_it_says_anything() {
+        let progress = render_progress();
+        let ask = RenderAsk {
+            recording: progress.recording,
+            format: progress.format,
+            normalize: progress.normalize,
+        };
+        let done = render_done();
+        let finished = RenderAsk {
+            recording: done.recording,
+            format: done.format,
+            normalize: done.normalize,
+        };
+        assert_eq!(RenderStatus::Idle.asked(), None);
+        assert_eq!(RenderStatus::Running(progress.clone()).asked(), Some(ask));
+        assert_eq!(RenderStatus::Stopped(progress.clone()).asked(), Some(ask));
+        assert_eq!(RenderStatus::Finished(done).asked(), Some(finished));
+        let failed = |progress| RenderStatus::Failed {
+            error: RenderError::NoParts,
+            progress,
+        };
+        assert_eq!(failed(Some(progress)).asked(), Some(ask));
+        assert_eq!(failed(None).asked(), None);
     }
 
     #[test]

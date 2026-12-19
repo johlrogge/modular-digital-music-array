@@ -1,9 +1,10 @@
 //! Starting an export of a recording and following it (ADR-039 §9): the same render job that
 //! `mdma recordings export` starts on the node, asked through the console.
 //!
-//! - `POST /api/recordings/:id/export` `{preset}`: starts the render the preset names (one of
-//!   `GET /api/recordings/presets`, with the preset's own normalization, as the CLI's defaults
-//!   make it) and answers 202 with the [`ExportStatus`] of the job;
+//! - `POST /api/recordings/:id/export` `{preset, normalize?}`: starts the render the preset names
+//!   (one of `GET /api/recordings/presets`) at `normalize` (`none`, `peak`, `peak:<dBFS>`, as the
+//!   CLI's `--normalize` reads it; absent: the preset's own level, as the CLI's defaults make it)
+//!   and answers 202 with the [`ExportStatus`] of the job;
 //! - `GET /api/recordings/:id/export`: how the node's render job goes, if it is of this recording.
 //!   The node has one job slot and keeps the status of the last render until the next starts, so
 //!   there is no key to ask by until a render has finished: the status is the key. Once it has
@@ -17,7 +18,8 @@
 //! - 409 `reason: "job_running"`: an import, a render or a purge holds the node's one job slot;
 //! - 404: no such recording (a purged or binned one is not found either), or, for the status, no
 //!   render of this recording (`reason: "no_render"`);
-//! - 422: an unknown preset (`reason: "unknown_preset"`), or a recording that cannot be rendered
+//! - 422: an unknown preset (`reason: "unknown_preset"`), a level that is not one
+//!   (`reason: "invalid_normalize"`), or a recording that cannot be rendered
 //!   in that format (no parts, a part not stored as FLAC, a cover the format cannot carry, too
 //!   large); 502: the node's machine failed, or a cover the recording names is not held; 503: the
 //!   library, the node's recordings source, or its gateway, cannot be reached (the statuses are
@@ -33,7 +35,7 @@ use axum::{
 };
 use library_ipc_client::RecordingId;
 use recordings_protocol::{RecordingsRequest, RenderError, RenderStatus, RENDER_TIMEOUT};
-use recordings_view::{preset, presets, RenderView};
+use recordings_view::{parse_normalize, preset, presets, RenderView};
 use serde::{Deserialize, Serialize};
 use source_protocol::{RecordingsResponse, SourceResponse};
 use std::sync::Arc;
@@ -43,6 +45,10 @@ use std::sync::Arc;
 #[serde(deny_unknown_fields)]
 pub struct ExportBody {
     preset: String,
+    /// The level, as `mdma recordings export --normalize` writes it (`none`, `peak`,
+    /// `peak:-0.5`); absent: the preset's own.
+    #[serde(default)]
+    normalize: Option<String>,
 }
 
 /// The render as the console shows it, and where to follow it and fetch its file.
@@ -54,6 +60,9 @@ struct ExportStatus {
     /// the export it asked for. `null` for a render only the CLI asks for, and for a status that
     /// does not say what it was asked for.
     preset: Option<&'static str>,
+    /// The level the render is of, as the export body writes it (`none`, `peak:-1`): with the
+    /// preset, what a page compares to what it asked for. `null` when the status does not say.
+    normalize: Option<String>,
     /// `GET` this to see how the render goes.
     status_url: String,
     /// The file's route, once the render has finished.
@@ -96,19 +105,6 @@ fn refused(error: &RenderError) -> Response {
     reply_response((status, body))
 }
 
-/// The recording a render status is of; `None` when it does not say (a render that failed before
-/// it made progress).
-fn recording_of(status: &RenderStatus) -> Option<RecordingId> {
-    match status {
-        RenderStatus::Idle => None,
-        RenderStatus::Running(progress) | RenderStatus::Stopped(progress) => {
-            Some(progress.recording)
-        }
-        RenderStatus::Finished(done) => Some(done.recording),
-        RenderStatus::Failed { progress, .. } => progress.as_ref().map(|p| p.recording),
-    }
-}
-
 /// The status as [`ExportStatus`]: a finished render is named after the recording as the library
 /// has it now (the file's own extension; no name when the library cannot say).
 async fn export_status(
@@ -123,16 +119,11 @@ async fn export_status(
             .and_then(Result::ok),
         _ => None,
     };
-    let asked = match status {
-        RenderStatus::Idle => None,
-        RenderStatus::Running(p) | RenderStatus::Stopped(p) => Some((p.format, p.normalize)),
-        RenderStatus::Finished(done) => Some((done.format, done.normalize)),
-        RenderStatus::Failed { progress, .. } => progress.as_ref().map(|p| (p.format, p.normalize)),
-    };
+    let asked = status.asked();
     ExportStatus {
         render: RenderView::new(status, recording.as_ref(), None),
-        preset: asked
-            .and_then(|(format, normalize)| recordings_view::preset_for(&format, &normalize)),
+        preset: asked.and_then(|ask| recordings_view::preset_for(&ask.format)),
+        normalize: asked.map(|ask| recordings_view::normalize_wire(&ask.normalize)),
         status_url: status_url(id),
         download_url: match status {
             RenderStatus::Finished(done) => {
@@ -168,10 +159,26 @@ pub async fn start(
             }),
         ));
     };
+    let normalize = match body.normalize.as_deref() {
+        None => wanted.normalize,
+        Some(text) => match parse_normalize(text) {
+            Ok(normalize) => normalize,
+            Err(reason) => {
+                return reply_response((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    serde_json::json!({
+                        "error": format!("{text:?} is not an export level: {reason}"),
+                        "reason": "invalid_normalize",
+                        "normalize": text,
+                    }),
+                ));
+            }
+        },
+    };
     let request = RecordingsRequest::StartRender {
         recording: id,
         format: wanted.format,
-        normalize: wanted.normalize,
+        normalize,
     };
     match ask_recordings(&state, Some(RENDER_TIMEOUT), request, render_answer).await {
         Ok(Ok(status)) => (
@@ -202,7 +209,7 @@ pub async fn status(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
         Ok(Ok(status)) => {
             // A render that failed before it made progress does not say whose it was: ours, then.
             let ours = !matches!(status, RenderStatus::Idle)
-                && recording_of(&status).is_none_or(|of| of == id);
+                && status.asked().is_none_or(|ask| ask.recording == id);
             if !ours {
                 return reply_response((
                     StatusCode::NOT_FOUND,
@@ -336,6 +343,7 @@ mod tests {
                 "failed": null,
                 "download_name": null,
                 "preset": "share",
+                "normalize": "peak:-1",
                 "status_url": format!("/api/recordings/{}/export", recording_id(1)),
                 "download_url": null,
             })
@@ -349,7 +357,7 @@ mod tests {
                 normalize: share.normalize,
             }]
         );
-        // The share export is the CLI's default: a FLAC, peak up to -1 dBFS.
+        // The share export is the CLI's default: a FLAC, raise peak to -1 dBFS.
         assert_eq!(share.format, ExportFormat::RECORDING_DEFAULT);
         assert_eq!(share.normalize, Normalize::default());
     }
@@ -519,19 +527,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_status_says_which_preset_it_is_of_and_none_for_a_custom_render() {
+    async fn the_status_says_which_preset_and_level_it_is_of_and_no_preset_for_a_custom_format() {
         let mp3 = recordings_view::preset("mp3").unwrap();
         let cdj = recordings_view::preset("cdj").unwrap();
         for (format, normalize, wanted) in [
             (mp3.format, mp3.normalize, json!("mp3")),
             (cdj.format, cdj.normalize, json!("cdj")),
-            // The same recording in a format no preset asks for, or at another level.
+            // The same recording in a format no preset asks for.
             (
                 ExportFormat::Wav(audio_transcoder::PcmQuality::MASTER),
                 Normalize::default(),
                 json!(null),
             ),
-            (mp3.format, Normalize::None, json!(null)),
+            // A preset at a level of its own is still that preset.
+            (mp3.format, Normalize::None, json!("mp3")),
+            (mp3.format, Normalize::peak(-0.5).unwrap(), json!("mp3")),
         ] {
             let mut running = progress(RenderPhase::Mastering, 1, 100);
             running.format = format;
@@ -539,6 +549,8 @@ mod tests {
             let gw = node(status_answer(RenderStatus::Running(running)), library());
             let body = body_json(status(&gw).await).await;
             assert_eq!(body["preset"], wanted, "{format:?} {normalize:?}");
+            let level = json!(recordings_view::normalize_wire(&normalize));
+            assert_eq!(body["normalize"], level, "{format:?} {normalize:?}");
 
             let mut finished = done();
             finished.format = format;
@@ -546,6 +558,44 @@ mod tests {
             let gw = node(status_answer(RenderStatus::Finished(finished)), library());
             let body = body_json(status(&gw).await).await;
             assert_eq!(body["preset"], wanted, "{format:?} {normalize:?}");
+            assert_eq!(body["normalize"], level, "{format:?} {normalize:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_level_next_to_the_preset_is_the_level_the_render_is_asked_for() {
+        let share = recordings_view::preset("share").unwrap();
+        for (text, expected) in [
+            ("none", Normalize::None),
+            ("peak", Normalize::default()),
+            ("peak:-0.5", Normalize::peak(-0.5).unwrap()),
+        ] {
+            let gw = node(status_answer(RenderStatus::Idle), library());
+            let res = start(&gw, json!({"preset": "share", "normalize": text})).await;
+            assert_eq!(res.status(), StatusCode::ACCEPTED, "{text}");
+            assert_eq!(
+                asked(&gw),
+                vec![RecordingsRequest::StartRender {
+                    recording: recording_id(1),
+                    format: share.format,
+                    normalize: expected,
+                }],
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_level_that_is_not_one_is_422_and_nothing_is_started() {
+        for text in ["loud", "peak:0", "peak:-97", ""] {
+            let gw = node(status_answer(RenderStatus::Idle), library());
+            let res = start(&gw, json!({"preset": "share", "normalize": text})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+            let body = body_json(res).await;
+            assert_eq!(body["reason"], "invalid_normalize", "{text}");
+            assert_eq!(body["normalize"], text, "{text}");
+            assert!(body["error"].is_string(), "{text}");
+            assert_eq!(asked(&gw), vec![], "{text}");
         }
     }
 
