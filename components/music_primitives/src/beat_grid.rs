@@ -85,15 +85,6 @@ impl BeatGrid {
         }
     }
 
-    /// Half a beat, in whole milliseconds, rounded to the nearest (a half millisecond rounds
-    /// up): what a "shift half a beat" nudges by (ADR-059 §4). The node's, so the browser does
-    /// no beat maths.
-    pub fn half_beat_ms(&self) -> i32 {
-        let h = self.hundredths();
-        let half = (BEAT_NUMERATOR + h) / (2 * h);
-        i32::try_from(half).unwrap_or(i32::MAX)
-    }
-
     /// Where a cue at `ms` in this grid's terms (its claimant's, ADR-059 §3) shows on the
     /// `shown` grid: on the same beat index `k` (the nearest one of this grid), at the same
     /// offset `o` from it, so `shown.beat_ms(k) + o`. Exact when `shown` is this lattice.
@@ -637,16 +628,6 @@ mod tests {
             g.nudged(i32::MIN).nudged(i32::MIN).first_beat_ms(),
             i32::MIN
         );
-    }
-
-    #[test]
-    fn half_a_beat_is_half_the_period_rounded_to_a_whole_ms() {
-        assert_eq!(grid_120().half_beat_ms(), 250);
-        // 128 BPM: a beat is 468.75 ms, half is 234.375.
-        assert_eq!(grid(0, 128, 4).half_beat_ms(), 234);
-        // 127 BPM: 472.44 ms a beat, half 236.22.
-        assert_eq!(grid(0, 127, 4).half_beat_ms(), 236);
-        assert_eq!(grid_120().nudged(grid_120().half_beat_ms()).beat_ms(0), 350);
     }
 
     #[test]

@@ -56,18 +56,38 @@ export function smoothPlayhead(prev, target, dtMs) {
 }
 
 /**
- * What the editor does about its preview on Space ("toggle") or when it closes ("close"): "start", "stop" or
- * "none". `mine`: the editor sent a start and no stop since (true before the node has answered); `previewing`:
- * the node says this track is the preview. Space stops either (a stop is never lost to a reply still on its way;
- * a preview started from a list is stopped by the deliberate Space). Closing stops only `mine`: the editor never
- * touches playback but by Space, so a preview the user started elsewhere plays on.
- * @param {{ mine: boolean, previewing: boolean }} state
+ * What the editor does about its preview on Space ("toggle") or when it closes ("close"): "start", "pause",
+ * "resume", "stop" or "none". `mine`: the editor sent a start and no stop since (true before the node has
+ * answered); `previewing`: the node says this track is the preview; `paused`: the node says it is paused;
+ * `pending`: a Space request (start, pause or resume) is still out. Space does nothing while one is (a quick
+ * second Space must not decide from what the node has not yet said); else it pauses a preview that plays
+ * (afterPause moves the cursor where it paused), resumes one that is paused and starts when nothing previews.
+ * A preview started from a list is paused by the deliberate Space too. Closing stops only `mine`: the editor
+ * never touches playback but by Space, so a preview the user started elsewhere plays on.
+ * @param {{ mine: boolean, previewing: boolean, paused: boolean, pending: boolean }} state
  * @param {"toggle" | "close"} event
- * @returns {"start" | "stop" | "none"}
+ * @returns {"start" | "pause" | "resume" | "stop" | "none"}
  */
-export function previewDecision({ mine, previewing }, event) {
+export function previewDecision({ mine, previewing, paused, pending }, event) {
   if (event === "close") return mine ? "stop" : "none";
-  return mine || previewing ? "stop" : "start";
+  if (pending) return "none";
+  if (previewing) return paused ? "resume" : "pause";
+  return "start";
+}
+
+/**
+ * The cursor and the place `''` returns to after a pause was answered: the cursor moves to where the node says
+ * the preview paused (a jump, so the cursor's old place is kept) only when that answer (`player`, the store's own
+ * state and position, not the derived clock) says this track's preview is paused at a position of this track.
+ * An answer that still plays (the pause was replaced by a newer request, or refused) changes nothing.
+ * @param {{ cursorMs: number, back: number | null }} at
+ * @param {{ state?: string, now?: string | null, preview?: unknown, position?: { hash?: string | null, position_ms: number } | null }} player
+ * @param {string} hash
+ */
+export function afterPause(at, player, hash) {
+  const position = player.position;
+  if (player.state !== "paused" || !isPreviewOf(hash, player) || !position || position.hash !== hash) return at;
+  return jumpTo(at.cursorMs, position.position_ms);
 }
 
 /**
@@ -310,16 +330,15 @@ const originText = (grid) => (grid.by === "user" ? "edited in MDMA" : SOURCE_TEX
 export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, grid), bpmText(grid, " BPM", 2), originText(grid)].filter(Boolean).join(" · ") : NO_GRID);
 
 /**
- * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n }`, `{ grid: "half", dir }`,
- * `{ grid: "bar" }`, `{ grid: "phrase" }`, `{ grid: "revert" }`, `{ grid: "undo" }` or `{ grid: "redo" }`): the op (in ms for a nudge, a direction for half a beat,
+ * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n, step }`,
+ * `{ grid: "bar" }`, `{ grid: "phrase" }`, `{ grid: "revert" }`, `{ grid: "undo" }` or `{ grid: "redo" }`): the op (in ms for a nudge: `dir * n * step`,
  * at the cursor `cursorMs` for a bar or phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
  * when that is no longer the grid shown). Null when the effect is no grid edit.
  * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs]
  */
 export function gridEdit(effect, grid, cursorMs = 0) {
   const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
-  if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n, expect };
-  if (effect?.grid === "half") return { op: "half_beat", dir: effect.dir, expect }; // the node knows how long half a beat is
+  if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n * effect.step, expect }; // the key's step (1 or 10 ms) times the count
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
   if (effect?.grid === "revert" || effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect }; // undo and redo: the node reads its own history
   return null;

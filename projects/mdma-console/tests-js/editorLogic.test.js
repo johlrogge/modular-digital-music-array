@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -391,15 +391,16 @@ Deno.test("gridReadout: the user's own grid says it was edited in MDMA, whatever
 Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none; both carry the grid on screen as expect", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
-  eq(gridEdit({ grid: "nudge", dir: -1, n: 1 }, grid), { op: "nudge", ms: -1, expect });
-  eq(gridEdit({ grid: "nudge", dir: 1, n: 10 }, grid), { op: "nudge", ms: 10, expect });
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 1, step: 1 }, grid), { op: "nudge", ms: -1, expect });
+  eq(gridEdit({ grid: "nudge", dir: 1, n: 10, step: 1 }, grid), { op: "nudge", ms: 10, expect });
   eq(gridEdit({ grid: "revert" }, grid), { op: "revert", expect });
   // A bar or phrase start is at the cursor; the expectation names beat 1 as well as the anchor.
   eq(gridEdit({ grid: "bar" }, grid, 1234.4), { op: "bar", at_ms: 1234, expect });
   eq(gridEdit({ grid: "phrase" }, { ...grid, beat_one: 3 }, 5000), { op: "phrase", at_ms: 5000, expect: { ...expect, beat_one: 3 } });
-  // Half a beat is a direction: the node knows how long it is (no beat maths here).
-  eq(gridEdit({ grid: "half", dir: -1, n: 3 }, grid), { op: "half_beat", dir: -1, expect });
-  eq(gridEdit({ grid: "half", dir: 1, n: 1 }, grid), { op: "half_beat", dir: 1, expect });
+  // A nudge key's step (1 ms, or 10 for the coarse one) multiplies the count: 5L is 50 ms.
+  eq(gridEdit({ grid: "nudge", dir: 1, n: 5, step: 10 }, grid), { op: "nudge", ms: 50, expect });
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 1, step: 10 }, grid), { op: "nudge", ms: -10, expect });
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 3, step: 1 }, grid), { op: "nudge", ms: -3, expect });
   eq(gridEdit({ grid: "bar" }, null, 10), { op: "bar", at_ms: 10, expect: null });
   eq(gridEdit({ grid: "revert" }, null), { op: "revert", expect: null });
   eq(gridEdit({ move: "beat", dir: 1, n: 1 }, grid), null);
@@ -422,7 +423,7 @@ Deno.test("editRequest: a grid key goes to the grid route, ma to mh to the cue r
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: "Drop", index: 0 }, { at_ms: 900, kind: "memory", label: null, index: null }, { at_ms: 2000, kind: "hot", label: null, index: 2 }];
-  eq(editRequest({ grid: "nudge", dir: 1, n: 2 }, { grid, cues }, 10), { path: "grid", body: { op: "nudge", ms: 2, expect } });
+  eq(editRequest({ grid: "nudge", dir: 1, n: 2, step: 1 }, { grid, cues }, 10), { path: "grid", body: { op: "nudge", ms: 2, expect } });
   // The slot's cue as it shows (the browser's copy of what is in the slot), at the cursor; the node finds the beat.
   eq(editRequest({ cue: "A" }, { grid, cues }, 3100.4), { path: "cue", body: { slot: 0, at_ms: 3100, expect: { at_ms: 1234, label: "Drop" } } });
   eq(editRequest({ cue: "C" }, { grid, cues }, 5), { path: "cue", body: { slot: 2, at_ms: 5, expect: { at_ms: 2000, label: null } } });
@@ -488,15 +489,38 @@ Deno.test("scene: beat 1 is placed when it is in the window, else not at all", (
   eq(at(undefined), null);
 });
 
-Deno.test("preview intent: Space starts when nothing is the editor's, stops when it sent a start or the node says it previews", () => {
-  const d = (mine, previewing, event) => previewDecision({ mine, previewing }, event);
-  eq([d(false, false, "toggle"), d(true, false, "toggle"), d(false, true, "toggle"), d(true, true, "toggle")], ["start", "stop", "stop", "stop"]);
-  // Two quick Spaces: the start was sent (mine) before the node answered, so the second is a stop.
-  eq(d(true, false, "toggle"), "stop");
+Deno.test("preview intent: Space starts when nothing previews, pauses a preview that plays and resumes one that is paused", () => {
+  const d = (mine, previewing, paused) => previewDecision({ mine, previewing, paused, pending: false }, "toggle");
+  eq([d(false, false, false), d(true, true, false), d(false, true, false)], ["start", "pause", "pause"]); // a preview from a list is paused too
+  eq([d(true, true, true), d(false, true, true)], ["resume", "resume"]);
+  eq(d(true, false, false), "start"); // ours once, but the node says nothing previews now: start again
+});
+
+Deno.test("preview intent: while a Space request is out (start, pause or resume) another Space does nothing", () => {
+  for (const mine of [false, true]) for (const previewing of [false, true]) for (const paused of [false, true]) eq(previewDecision({ mine, previewing, paused, pending: true }, "toggle"), "none");
+  eq(previewDecision({ mine: true, previewing: false, paused: false, pending: true }, "close"), "stop"); // leaving is not a Space
+});
+
+Deno.test("afterPause: the node's paused answer moves the cursor there and keeps where it was for ''", () => {
+  const paused = { state: "paused", now: "h1", preview: { back_to: null }, position: { hash: "h1", position_ms: 52000 } };
+  const at = afterPause({ cursorMs: 1000, back: null }, paused, "h1");
+  eq(at, { cursorMs: 52000, back: 1000 });
+  eq(jumpTarget(CUES, at.back, "back"), 1000);
+  eq(jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "back")), { cursorMs: 1000, back: 52000 });
+});
+
+Deno.test("afterPause: an answer that is still playing (the pause was replaced or refused), or a position of another track, changes nothing", () => {
+  const before = { cursorMs: 1000, back: 7 };
+  const playing = { state: "playing", now: "h1", preview: { back_to: null }, position: { hash: "h1", position_ms: 52000 } };
+  eq(afterPause(before, playing, "h1"), before);
+  const other = { ...playing, state: "paused", position: { hash: "h2", position_ms: 52000 } };
+  eq(afterPause(before, other, "h1"), before);
+  eq(afterPause(before, { ...other, position: null }, "h1"), before);
+  eq(afterPause(before, { ...playing, state: "paused", now: "h2", position: { hash: "h1", position_ms: 5 } }, "h1"), before); // not this track's preview
 });
 
 Deno.test("preview intent: leaving stops only what the editor started (even before the node has answered); a preview from a list plays on", () => {
-  const d = (mine, previewing) => previewDecision({ mine, previewing }, "close");
+  const d = (mine, previewing) => previewDecision({ mine, previewing, paused: false }, "close");
   eq([d(false, false), d(true, false), d(false, true), d(true, true)], ["none", "stop", "none", "stop"]);
 });
 

@@ -9,7 +9,7 @@
 // and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
 // restarts a preview that plays, with or without a click along the grid): it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
-// stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
+// pauses it in place (the cursor moves to where it paused, '' goes back) and resumes it. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
 // playhead (--ed-playhead) apart from the cursor, and leaving the editor ends it, but only a preview Space started (never one started from a list). The cursor is not a playhead:
 // nothing is dimmed behind it.
 //
@@ -17,7 +17,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -123,8 +123,6 @@ export function openEditor(track, returnFocus) {
   const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key" });
   const clickNote = h("span", { class: "ed-time num", title: "c: the metronome, a click on every beat and a higher one on each bar's first, while listening", text: "click off" });
   const readout = h("span", { class: "ed-time num", title: "Bar.beat at the cursor, the grid's tempo and where it came from" });
-  // Shift the grid half a beat (H and L in grid mode): there while grid mode is on. The node works out how long that is.
-  const halfButtons = [-1, 1].map((dir) => h("button", { class: "btn ghost", hidden: true, title: "Shift the grid half a beat " + (dir < 0 ? "earlier (H" : "later (L") + " in grid mode); the cues move with their beats", onclick: () => loaded && editGrid({ grid: "half", dir }) }, [dir < 0 ? "½ beat earlier" : "½ beat later"]));
   const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
   const body = h("div", { class: "ed-overview" }, [h("span", { class: "kicker", text: "Loading" })]);
   // The keymap under the waveform: the keys of the current mode, from the same KEYMAP as the help.
@@ -137,7 +135,7 @@ export function openEditor(track, returnFocus) {
   };
   const title = trackTitle(track);
   const el = h("div", { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" }, [
-    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, readout, ...halfButtons, clickNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
+    h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, readout, clickNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
     help,
     body,
     keymap,
@@ -155,6 +153,13 @@ export function openEditor(track, returnFocus) {
     repaint();
     followCursor();
   };
+  /** Pause where the preview is: once the node's answer says it is paused the cursor moves there (a place back for '' like any jump; editorLogic afterPause). It already is there, so no seek. */
+  const pausePreview = () =>
+    actions.pause().then(() => {
+      if (!open()) return;
+      ({ cursorMs, back } = afterPause({ cursorMs, back }, store.player, track.hash));
+      repaint();
+    });
   /** Stop the preview (the editor's intent ends at once, not when the node answers). */
   const stopPreview = () => {
     mine = confirmed = false;
@@ -168,8 +173,16 @@ export function openEditor(track, returnFocus) {
       ({ mine, confirmed } = afterStart({ mine, ok, previewing: previewing() }));
     });
   };
-  /** Space: stop or start the preview (editorLogic previewDecision). Nothing else starts one but `c` restarting one that plays. */
-  const togglePreview = () => (previewDecision({ mine, previewing: previewing() }, "toggle") === "stop" ? stopPreview() : startPreview());
+  const paused = () => store.player.state === "paused";
+  let spacing = false; // a Space request (start, pause or resume) is out
+  /** Space: start, pause or resume the preview (editorLogic previewDecision). Nothing else starts one but `c` restarting one that plays. */
+  const togglePreview = () => {
+    const todo = previewDecision({ mine, previewing: previewing(), paused: paused(), pending: spacing }, "toggle");
+    const request = { start: startPreview, pause: pausePreview, resume: actions.resume }[todo];
+    if (!request) return;
+    spacing = true; // until the node has answered: another Space does nothing meanwhile
+    return Promise.resolve(request()).finally(() => (spacing = false));
+  };
   /** c: the click on or off; a preview that plays starts again from the cursor with or without it (editorLogic toggleClick). */
   const toggleMetronome = () => {
     const next = toggleClick({ click, mine, previewing: previewing(), hasGrid: !!loaded.grid });
@@ -243,7 +256,6 @@ export function openEditor(track, returnFocus) {
     const out = editorKey(keys, keyOf(e));
     keys = out.state;
     status.textContent = pendingText(keys);
-    for (const b of halfButtons) b.hidden = !keys.grid;
     help.hidden = !keys.help;
     drawKeymap();
     if (out.effect === "none") return; // not ours: its default stays
@@ -258,7 +270,7 @@ export function openEditor(track, returnFocus) {
     if (raf) cancelAnimationFrame(raf);
     stopProgress();
     stopPlayer();
-    if (previewDecision({ mine, previewing: previewing() }, "close") === "stop") stopPreview(); // leaving ends only a preview the editor started
+    if (previewDecision({ mine, previewing: previewing(), paused: paused(), pending: spacing }, "close") === "stop") stopPreview(); // leaving ends only a preview the editor started
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("hashchange", onPage);
     for (const view of [ov, sv]) if (view) view.stop();

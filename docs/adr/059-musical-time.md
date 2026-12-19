@@ -136,7 +136,7 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 - **Keys (editor):**
   - c toggles the metronome (normal mode).
   - T is grid mode until Esc; t is grid mode for one action.
-  - In grid mode: h/l shift 1 ms (counts work, e.g. `10l`), b bar start, p phrase start, R revert.
+  - In grid mode: h/l shift 1 ms and H/L 10 ms (counts multiply, e.g. `10l`, `5L` = 50 ms), b bar start, p phrase start, R revert.
   - u/U undo and redo.
   - +/- stay zoom.
 
@@ -148,7 +148,7 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 | V1b | Metronome. |
 | V2 | Shift the grid in ms and keep it; revert. |
 | V3 | b / p. |
-| V4 | Cues follow their beat; a ½-beat shift button. |
+| V4 | Cues follow their beat; a ½-beat shift button (dropped again: ADR-067 §9, editor slice 1; H/L nudge 10 ms instead). |
 | V5 | Undo and redo from the node. |
 | V6 | ×2 / ÷2 buttons, after ADR-067 slice 4. |
 
