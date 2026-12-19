@@ -38,8 +38,8 @@ use recordings_protocol::{
     RENDER_TIMEOUT,
 };
 use recordings_view::{
-    clamped_warning, format_text, found_note, level_text, normalize_text, phase_word,
-    progress_text, short_id, PhaseEta,
+    clamped_warning, format_text, found_note, level_text, normalize_text, normalize_wire,
+    parse_normalize, phase_word, progress_text, short_id, PhaseEta,
 };
 use reqwest::StatusCode;
 use source_protocol::Capability;
@@ -252,22 +252,10 @@ impl Arg for ExportShape {
 pub(crate) struct NormalizeMode(pub Normalize);
 
 impl FromStr for NormalizeMode {
-    type Err = &'static str;
+    type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "none" => Ok(Self(Normalize::None)),
-            "peak" => Ok(Self(Normalize::default())),
-            other => {
-                let target = other
-                    .strip_prefix("peak:")
-                    .and_then(|dbfs| dbfs.parse::<f32>().ok())
-                    .ok_or("expected `none`, `peak` or `peak:<dBFS>`, such as `peak:-1`")?;
-                Normalize::peak(target)
-                    .map(Self)
-                    .map_err(|_| "the peak target must be from -96 to -0.1 dBFS")
-            }
-        }
+        parse_normalize(text).map(Self)
     }
 }
 
@@ -347,11 +335,7 @@ fn flags_text(format: &ExportFormat, normalize: &Normalize) -> String {
             )
         }
     };
-    let normalize = match normalize {
-        Normalize::None => "none".to_string(),
-        Normalize::Peak { target } => format!("peak:{}", target.db()),
-    };
-    format!("{formatted} --normalize {normalize}")
+    format!("{formatted} --normalize {}", normalize_wire(normalize))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -533,20 +517,14 @@ impl Wanted {
     /// Whether `status` is of the render this command asked for. The status of the last render
     /// stays until the next starts, and another client may have started one since.
     fn is_for(&self, status: &RenderStatus) -> bool {
-        let of = |recording: RecordingId, format: &ExportFormat, normalize: &Normalize| {
-            recording == self.recording && *format == self.format && *normalize == self.normalize
-        };
-        match status {
-            RenderStatus::Idle => false,
-            RenderStatus::Running(p) | RenderStatus::Stopped(p) => {
-                of(p.recording, &p.format, &p.normalize)
+        match status.asked() {
+            Some(ask) => {
+                ask.recording == self.recording
+                    && ask.format == self.format
+                    && ask.normalize == self.normalize
             }
-            RenderStatus::Finished(d) => of(d.recording, &d.format, &d.normalize),
-            RenderStatus::Failed {
-                progress: Some(p), ..
-            } => of(p.recording, &p.format, &p.normalize),
             // Failed before it made progress: nothing says whose it was, and ours was running.
-            RenderStatus::Failed { progress: None, .. } => true,
+            None => !matches!(status, RenderStatus::Idle),
         }
     }
 }
@@ -1032,7 +1010,7 @@ mod tests {
                 dir: PathBuf::from("."),
             }
         );
-        // 48 kHz and 24 bits, peak up to -1 dBFS: what the ADR names.
+        // 48 kHz and 24 bits, raise peak to -1 dBFS: what the ADR names.
         assert_eq!(
             request.format,
             flac(limit(SampleRate::HZ_48000), max(PcmBits::B24))
@@ -1336,7 +1314,7 @@ mod tests {
                 &ExportFormat::RECORDING_DEFAULT,
                 &Normalize::default()
             ),
-            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, peak up to -1 dBFS"
+            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, raise peak to -1 dBFS"
         );
         assert_eq!(
             header_line(
@@ -1355,7 +1333,7 @@ mod tests {
                 &ExportFormat::Wav(PcmQuality::MASTER),
                 &Normalize::peak(-1.5).unwrap()
             ),
-            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, peak up to -1.5 dBFS"
+            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, raise peak to -1.5 dBFS"
         );
     }
 
@@ -1843,7 +1821,7 @@ mod tests {
         let lines = ran.lines();
         assert_eq!(
             lines[0],
-            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, peak up to -1 dBFS"
+            "Exporting 1b2c3d4e as FLAC, at most 48 kHz, at most 24 bits, raise peak to -1 dBFS"
         );
         // The live line shows the phase and the percent; once there are two looks, the time left.
         assert_eq!(lines[1], "mastering 10%");
@@ -1926,7 +1904,7 @@ mod tests {
         let lines = ran.lines();
         assert_eq!(
             lines[0],
-            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, peak up to -1 dBFS"
+            "Exporting 1b2c3d4e as WAV, at the recorded rate, at the recorded depth, raise peak to -1 dBFS"
         );
         assert!(
             lines[1].starts_with("Warning: the wav file will be about 4.1 GB"),

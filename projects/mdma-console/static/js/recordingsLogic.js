@@ -74,15 +74,29 @@ export const exportStartText = (e) => REFUSALS(e) || failure("start the export",
 export const EXPORT_REPLACED = "Another export took the slot, so this one is gone. Export again to get its file.";
 
 /**
- * How an export's status reads against the preset `asked`: "lost" when the slot holds another
- * preset's render (or one the CLI asked for); "done" with the download once it is finished;
- * "failed" for a render that failed or was stopped; else "progress" with the node's line.
+ * The level to have chosen: the one the user picked in Advanced (`picked`), else the level of the
+ * preset `key` (the node says it).
+ * @param {ExportPreset[]} presets
+ * @param {string | null} key
+ * @param {string | null} picked
+ * @returns {string}
+ */
+export function chooseLevel(presets, key, picked) {
+  const preset = presets.find((p) => p.key === key);
+  return picked || (preset ? preset.normalize : "");
+}
+
+/**
+ * How an export's status reads against what was `asked` (the preset and the level): "lost" when
+ * the slot holds another preset's or level's render (or one the CLI asked for); "done" with the
+ * download once it is finished; "failed" for a render that failed or was stopped; else
+ * "progress" with the node's line.
  * @param {ExportStatus | null | undefined} status
- * @param {string} asked
+ * @param {{ preset: string, normalize: string }} asked
  * @returns {JobView}
  */
 export function exportView(status, asked) {
-  if (!status || status.preset !== asked) return { kind: "lost", text: EXPORT_REPLACED };
+  if (!status || status.preset !== asked.preset || status.normalize !== asked.normalize) return { kind: "lost", text: EXPORT_REPLACED };
   if (status.state === "finished") {
     const text = status.finished || "The export is ready.";
     return status.download_url ? { kind: "done", text, download: { href: status.download_url, name: status.download_name || "" } } : { kind: "done", text };

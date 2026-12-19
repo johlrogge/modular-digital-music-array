@@ -1,6 +1,7 @@
 // The recordings pages' decisions and words: no page, no network, no timers.
 import {
   REFUSALS,
+  chooseLevel,
   choosePreset,
   exportStartText,
   exportView,
@@ -46,10 +47,10 @@ Deno.test("the list is given up on after the allowed time, not before", () => {
 });
 
 const apiError = (status, body) => Object.assign(new Error("api"), { status, body });
-const preset = (key) => ({ key, label: key.toUpperCase(), format: {}, normalize: "none" });
+const preset = (key) => ({ key, label: key.toUpperCase(), format: {}, normalize: "peak:-1" });
 const part = { name: "a.flac", duration: "1:02:06", format: "FLAC", size: "1.4 GB" };
 const row = (o = {}) => ({ id: "abc", short_id: "ab", title: "Set", artist: "DJ", genre: null, description: null, recorded: "2026-03-14 23:11 (recorder clock)", length: "2h04m", parts: [part], device: "DR-40X", cut_short: false, state: "active", cover_url: null, ...o });
-const render = (o = {}) => ({ state: "running", phase: null, percent: null, eta_seconds: null, text: null, finished: null, failed: null, download_name: null, preset: "share", status_url: "/s", download_url: null, ...o });
+const render = (o = {}) => ({ state: "running", phase: null, percent: null, eta_seconds: null, text: null, finished: null, failed: null, download_name: null, preset: "share", normalize: "peak:-1", status_url: "/s", download_url: null, ...o });
 const importing = (o = {}) => ({ state: "running", restoring: true, phase: null, percent: null, takes_done: null, takes_total: null, bytes_done: null, bytes_total: null, eta_seconds: null, text: null, finished: null, stopped: null, failed: null, failures: [], ...o });
 
 Deno.test("preset: the current one stays while offered, else share, else the first, else none", () => {
@@ -80,35 +81,58 @@ Deno.test("export start: a busy node is explained, anything else is the standard
   same(exportStartText(apiError(422, { error: "unknown preset" })), "Couldn't start the export: unknown preset");
 });
 
-Deno.test("export view: running shows the node's line", () => {
-  same(exportView(render({ text: "mastering 41%" }), "share"), { kind: "progress", text: "mastering 41%" });
-  same(exportView(render(), "share").text, "Exporting…");
+const asked = { preset: "share", normalize: "peak:-1" };
+
+Deno.test("level: the preset's own while the user has not picked one, else the picked", () => {
+  const offered = [{ ...preset("share"), normalize: "peak:-1" }, { ...preset("mp3"), normalize: "none" }];
+  same(chooseLevel(offered, "share", null), "peak:-1");
+  same(chooseLevel(offered, "mp3", null), "none");
+  same(chooseLevel(offered, "mp3", "peak:-0.5"), "peak:-0.5");
+  same(chooseLevel(offered, "gone", null), "");
 });
 
-Deno.test("export view: finished with the asked preset offers the download", () => {
-  const v = exportView(render({ state: "finished", finished: "Done", download_url: "/d", download_name: "set.flac" }), "share");
+Deno.test("export view: running shows the node's line", () => {
+  same(exportView(render({ text: "mastering 41%" }), asked), { kind: "progress", text: "mastering 41%" });
+  same(exportView(render(), asked).text, "Exporting…");
+});
+
+Deno.test("export view: finished with the asked preset and level offers the download", () => {
+  const v = exportView(render({ state: "finished", finished: "Done", download_url: "/d", download_name: "set.flac" }), asked);
   same(v, { kind: "done", text: "Done", download: { href: "/d", name: "set.flac" } });
 });
 
+Deno.test("export view: a custom level that is the one asked for is done, not lost", () => {
+  for (const normalize of ["none", "peak:-0.5"]) {
+    const v = exportView(render({ state: "finished", normalize, finished: "Done", download_url: "/d", download_name: "set.flac" }), { preset: "share", normalize });
+    same(v.kind, "done");
+    same(v.download, { href: "/d", name: "set.flac" });
+  }
+});
+
 Deno.test("export view: finished of another preset says the slot was taken and offers nothing", () => {
-  const v = exportView(render({ state: "finished", preset: "mp3", download_url: "/d", download_name: "set.mp3" }), "share");
+  const v = exportView(render({ state: "finished", preset: "mp3", download_url: "/d", download_name: "set.mp3" }), asked);
   same(v.kind, "lost");
   same(v.download, undefined);
   same(v.text.includes("Another export took the slot"), true);
 });
 
+Deno.test("export view: the same preset at another level than asked is not ours", () => {
+  same(exportView(render({ state: "finished", normalize: "none", download_url: "/d" }), asked).kind, "lost");
+  same(exportView(render({ state: "finished", normalize: "peak:-1", download_url: "/d" }), { preset: "share", normalize: "none" }).kind, "lost");
+});
+
 Deno.test("export view: a render the CLI asked for (no preset) is not ours", () => {
-  same(exportView(render({ preset: null }), "share").kind, "lost");
-  same(exportView(null, "share").kind, "lost");
+  same(exportView(render({ preset: null }), asked).kind, "lost");
+  same(exportView(null, asked).kind, "lost");
 });
 
 Deno.test("export view: failed and stopped end it with the node's reason or ours", () => {
-  same(exportView(render({ state: "failed", failed: "disk full" }), "share"), { kind: "failed", text: "disk full" });
-  same(exportView(render({ state: "stopped" }), "share"), { kind: "failed", text: "The export was stopped." });
+  same(exportView(render({ state: "failed", failed: "disk full" }), asked), { kind: "failed", text: "disk full" });
+  same(exportView(render({ state: "stopped" }), asked), { kind: "failed", text: "The export was stopped." });
 });
 
 Deno.test("export view: finished without a download url is done with no link", () => {
-  same(exportView(render({ state: "finished" }), "share"), { kind: "done", text: "The export is ready." });
+  same(exportView(render({ state: "finished" }), asked), { kind: "done", text: "The export is ready." });
 });
 
 Deno.test("import view: a restore job reads progress, done and failed; another job is lost", () => {
@@ -161,7 +185,7 @@ Deno.test("a purge answer says the node's words for what was freed", () => {
 });
 
 Deno.test("export view: an idle node has no such export (lost, missing)", () => {
-  same(exportView(render({ state: "idle" }), "share"), { kind: "lost", text: lostText("missing", "export") });
+  same(exportView(render({ state: "idle" }), asked), { kind: "lost", text: lostText("missing", "export") });
 });
 
 Deno.test("import view: an idle node has no such restore (lost, missing)", () => {

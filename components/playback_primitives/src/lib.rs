@@ -240,8 +240,10 @@ impl Measurements {
 pub struct Dbfs(f32);
 
 impl Dbfs {
-    const MIN: f32 = -96.0;
-    const MAX: f32 = -0.1;
+    /// The lowest target.
+    pub const MIN: f32 = -96.0;
+    /// The highest target.
+    pub const MAX: f32 = -0.1;
 
     /// The node default's built-in peak target, -1 dBFS (ADR-039 section 7.3). A peak above it
     /// is not lowered: normalization only raises the level.

@@ -458,8 +458,23 @@ export interface ExportPreset {
   label: string;
   /** The audio_transcoder format as the node reads it, e.g. { flac: { rate, depth } }. */
   format: Record<string, unknown>;
-  /** The level, e.g. { peak: { target: -1 } } or "none". */
-  normalize: Record<string, unknown> | string;
+  /** The level, as a request's `normalize` names it: "peak:-1" or "none". */
+  normalize: string;
+}
+
+/** One level the export can be made at (recordings_view LevelChoice). */
+export interface LevelChoice {
+  /** What a request's `normalize` names it by. */
+  value: string;
+  label: string;
+}
+
+/** The answer of GET /api/recordings/presets (recordings_view ExportOptions). */
+export interface ExportOptions {
+  /** The presets, the default first. */
+  presets: ExportPreset[];
+  /** The levels, "as recorded" last. */
+  levels: LevelChoice[];
 }
 
 export type RenderState = "idle" | "running" | "finished" | "stopped" | "failed";
@@ -485,6 +500,8 @@ export interface RenderView {
 /** The body of POST /api/recordings/:id/export: the key of one of GET /api/recordings/presets. */
 export interface ExportBody {
   preset: string;
+  /** The level: "none", "peak" or "peak:<dBFS>" from -96 to -0.1 (as the CLI's --normalize); absent: the preset's own. */
+  normalize?: string;
 }
 
 /**
@@ -501,6 +518,8 @@ export type ExportStatus = RenderView & {
    * offering download_url.
    */
   preset: string | null;
+  /** The level the render is of, as the body writes it ("none", "peak:-1"); compare it too. */
+  normalize: string | null;
   /** GET this to follow the render. */
   status_url: string;
   /** The file's route (it takes Range and If-Range), once the render has finished. */
