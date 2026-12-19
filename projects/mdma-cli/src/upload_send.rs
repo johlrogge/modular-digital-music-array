@@ -830,6 +830,49 @@ mod tests {
         );
     }
 
+    /// The node holds the body to the hash it is sent (the browser sends none): the CLI always
+    /// sends it, so a body changed on the way is a refusal and not a file in the inbox.
+    #[test]
+    fn every_put_carries_the_sha256_of_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let put_seen = Arc::clone(&seen);
+        let console = Console::start(move |_, request| {
+            put_seen
+                .lock()
+                .unwrap()
+                .push((request.sha256.clone(), request.body.clone()));
+            let path = request.target.strip_prefix("/api/inbox/files/").unwrap();
+            (201, format!(r#"{{"path": "{path}"}}"#))
+        });
+        let files = vec![
+            to_send(dir.path(), "F/one.flac", b"fLaC 1"),
+            to_send(dir.path(), "F/two.mp3", b"ID3 2"),
+            to_send(dir.path(), "F/three.flac", b"fLaC 33"),
+        ];
+        let (node, _) = library(|_| ingested(1));
+        let (reporter, _) = reporter(&files);
+
+        send_all(
+            &files,
+            &console.putter(),
+            &node.library,
+            &reporter,
+            &no_pause,
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for (header, body) in seen.iter() {
+            assert_eq!(
+                *header,
+                Some(sha(body)),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
     #[test]
     fn files_go_in_order_and_each_is_ingested_as_it_lands() {
         let dir = tempfile::tempdir().unwrap();

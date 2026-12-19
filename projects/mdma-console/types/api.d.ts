@@ -153,6 +153,19 @@ export interface InboxView {
   files: InboxFileView[];
   done: InboxDoneView[];
   accept: string[];
+  /** The most bytes one uploaded file may have. */
+  max_bytes: number;
+}
+
+/**
+ * The answer of PUT /api/inbox/files/<name>: 201 for a new file, 200 for one that was there
+ * already. For a .zip, `path` is the folder its audio went into (`<folders>/<zip name>`) and
+ * `files` the inbox path of each file there; for an audio file, `path` is the file (named as
+ * the node placed it, which may differ from the one sent) and there is no `files`.
+ */
+export interface PutAnswer {
+  path: string;
+  files?: string[];
 }
 
 /** A playlist of GET /api/playlists, as logic.js reads it (full hashes). */
@@ -223,12 +236,6 @@ export interface AudioOutput {
 /** GET /player/audio-output. */
 export interface AudioOutputConfig {
   device_name?: string | null;
-}
-
-/** A file of POST /upload's answer. */
-export interface UploadedFile {
-  file: string;
-  error?: string | null;
 }
 
 /** An entry of POST /ingest-all's answer. */
