@@ -120,6 +120,18 @@ Deno.test("T is grid mode until Esc: h and l shift the grid 1 ms, counts multipl
   same(press("j", grid.state).last, { move: "beat", dir: -1, n: 1 }); // other keys are as ever
 });
 
+Deno.test("u undoes and U redoes the grid edit, in grid mode and out of it; a count means nothing to them", () => {
+  const grid = press("T");
+  same(press("u").last, { grid: "undo" });
+  same(press("U").last, { grid: "redo" });
+  same(press("u", grid.state).last, { grid: "undo" });
+  same(press("U", grid.state).last, { grid: "redo" });
+  same(press("3u").last, { grid: "undo" });
+  same(press("tu").last, { grid: "undo" });
+  same(press(["u", k("u", { repeat: true })]).last, "consumed"); // a held key does not undo again
+  same(press("x").last, "none");
+});
+
 Deno.test("b and p in grid mode set the bar start and the phrase start; outside it they do nothing", () => {
   const grid = press("T");
   same(press("b", grid.state).last, { grid: "bar" });

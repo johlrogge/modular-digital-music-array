@@ -69,7 +69,7 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 ### 5. Writing an edit
 
 - **An edit writes the whole new grid as the User claim.** No delta facts.
-  - Legacy logs: retract the previous user grid and assert `BeatGrid` with origin User, in one batch.
+  - Legacy logs: assert `BeatGrid` with origin User, then retract the previous user grid (two ACID writes projected together, not atomic; see §6 for a write cut between them).
   - Claim logs: `BeatGridByUser`.
 - **Compare-and-set.** The write names the grid it expects. A mismatch is `GridChanged`, 409 (never 200).
 - **Revert** (R) retracts the User claim, and the view falls back to the next grid.
@@ -85,7 +85,17 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 - Every edit is a fact on the node at once.
 - **u/U undo and redo** by reading the user's previous grids from the node, so undo survives a reload and works across devices.
 - **An undo is a new forward write.** The history stays in the log.
-- Fact-log compaction will limit undo depth later (#178, "gone gone" purge).
+- **The history is the user grids the log held, in order.** The node folds it with the track (`user_grid_states`): the user grid live after each fact that changed it, `None` for "no user grid". An edit writes the new grid first and then retracts the old one, so one edit is one state.
+- **An undo or a redo is marked in the log.** After the grid facts of the step, the node writes one `UserGridStep { step, at }` event on the track (`step` is `undo` or `redo`; as the user's source; never retracted by an edit, and a merge retires it with the loser's other facts; only an assert of a mark counts for the history). It is written last: a write cut before the mark reads as an edit, which fails safe. Nothing is marked when the step writes no grid fact. An older reader sees an unknown attribute (ADR-053).
+- **The cursor is read from the marks, never guessed from the grids.** Each state of the history is an edit unless the mark that follows it says otherwise. Start from "no user grid". An edit is a new state and clears what could be redone. A marked undo leaves the current state redoable. A marked redo takes the next redoable state back. So `u` writes the earlier grid (a revert when it is "no user grid") and `U` writes the redoable one, and a reload or another device reads the same cursor.
+- **Compare-and-set as for any edit.** `StepUserGrid { step, expect }` answers `GridChanged` first, then `NothingToUndo` or `NothingToRedo` at an end. The console maps them to 422 `nothing_to_undo` and `nothing_to_redo`.
+- **States are compared without the grid's method**, as an edit writes it, so an older User-tagged import that carries a method is the same state as the grid written from it.
+- **A rekordbox import adds no state and takes no mark.** It writes and retracts as the rekordbox source, which cannot cancel a user grid, so it never pushes a "no user grid" state.
+- **A write cut between its assert and its retract** leaves two user grids live. The new one shows and is one state; the next edit or undo retracts the other.
+- **A history written before the marks reads as edits.** No inference is kept for it: each state is an edit, so `u` walks back through them one by one (including the "no user grid" states that logs written retract-first show between two edits).
+- **Editing back is an edit.** States A, A+1, A+2, A+1 (`l l h`) are four edits: `u` goes to A+2 and then A+1, and `U` goes forward again. A revert is an edit too, and `u` takes it back.
+- **The mark is an event on the track, not a field of the grid.** A step that only retracts (a revert's undo) has no grid to carry it, and the grid also goes out over IPC and in exports. The log has no fact ids to refer to, so the mark follows the facts it marks.
+- Fact-log compaction will limit undo depth later (#178, "gone gone" purge). It drops the `UserGridStep` lines (ADR-063 §7.3), so the undo history restarts at the live grid.
 
 ### 7. Comparing grids
 

@@ -2476,6 +2476,15 @@ impl LibraryService {
                 }
             }
 
+            LibraryRequest::StepUserGrid { hash, step, expect } => {
+                match self.step_user_grid(&hash, step, expect) {
+                    Ok(ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::WriteFact {
                 hash,
                 fact,
@@ -8372,6 +8381,180 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn step_user_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+        step: crate::ipc::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step,
+            expect,
+        })
+    }
+
+    /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and
+    /// redo walk back and forth over the edits, and a new edit ends the redo.
+    #[test]
+    fn undo_and_redo_walk_the_users_grid_edits_from_the_fact_log() {
+        use crate::ipc::{
+            GridBy,
+            GridStep::{Redo, Undo},
+        };
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_g", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+
+        let undone = step_user_grid(&service, &hash, Undo, Some(bar_grid(102)));
+        assert!(
+            matches!(undone, LibraryResponse::UserGridSet { .. }),
+            "{undone:?}"
+        );
+        assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(101)));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox)),
+            "the first edit's undo is a revert"
+        );
+        assert!(matches!(
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(100)));
+        assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(5))),
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+
+        set_user_grid(&service, &hash, Some(bar_grid(110)), Some(bar_grid(101)));
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(110))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    /// The grid facts (and step marks) written since the log had `before` lines, in order, as
+    /// their operation and a name.
+    fn grid_writes_since(
+        addrs: &AcidAddrs,
+        before: usize,
+    ) -> Vec<(stainless_facts::Operation, &'static str)> {
+        let (lines, _, _) = owned_stream(addrs);
+        let (facts, _) = parse_lines(lines[before..].iter().map(String::as_str));
+        facts
+            .iter()
+            .filter_map(|f| match f.value() {
+                MusicValue::BeatGrid(_) => Some((f.operation(), "BeatGrid")),
+                MusicValue::UserGridStep(mark) => Some((
+                    f.operation(),
+                    match mark.step {
+                        crate::ipc::GridStep::Undo => "undo",
+                        crate::ipc::GridStep::Redo => "redo",
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An undo or a redo writes the grid facts, then exactly one mark, last (ADR-059 §6); an
+    /// edit and a revert write no mark.
+    #[test]
+    fn a_step_writes_its_grid_facts_then_one_mark_and_an_edit_writes_none() {
+        use crate::ipc::GridStep::{Redo, Undo};
+        use stainless_facts::Operation::{Assert, Retract};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_h", 100);
+        let len = |addrs: &AcidAddrs| owned_stream(addrs).0.len();
+
+        let before = len(&addrs);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![
+                (Assert, "BeatGrid"),
+                (Assert, "BeatGrid"),
+                (Retract, "BeatGrid")
+            ],
+            "edits are marked by nothing"
+        );
+
+        let before = len(&addrs);
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(102)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![
+                (Assert, "BeatGrid"),
+                (Retract, "BeatGrid"),
+                (Assert, "undo")
+            ]
+        );
+
+        let before = len(&addrs);
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(101)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![
+                (Assert, "BeatGrid"),
+                (Retract, "BeatGrid"),
+                (Assert, "redo")
+            ]
+        );
+
+        let before = len(&addrs);
+        set_user_grid(&service, &hash, None, Some(bar_grid(102)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![(Retract, "BeatGrid")],
+            "a revert is no step"
+        );
+    }
+
+    /// A step that is refused writes nothing, no mark either.
+    #[test]
+    fn a_refused_step_writes_nothing() {
+        use crate::ipc::GridStep::{Redo, Undo};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_i", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        let before = owned_stream(&addrs).0.len();
+        for (step, expect) in [
+            (Undo, Some(bar_grid(5))),
+            (Redo, Some(bar_grid(101))),
+            (Redo, Some(bar_grid(5))),
+        ] {
+            let refused = step_user_grid(&service, &hash, step, expect);
+            assert!(matches!(refused, LibraryResponse::Error(_)), "{refused:?}");
+        }
+        assert_eq!(owned_stream(&addrs).0.len(), before);
+    }
+
+    /// `l l h u` through the real write path: the `h` is an edit though it writes the grid an
+    /// undo would, so `u` goes back to the `l` (not past it) and `U` forward again.
+    #[test]
+    fn editing_back_to_the_previous_grid_is_an_edit_not_an_undo() {
+        use crate::ipc::{
+            GridBy,
+            GridStep::{Redo, Undo},
+        };
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_j", 100);
+        for (to, from) in [(110, 100), (111, 110), (112, 111), (111, 112)] {
+            set_user_grid(&service, &hash, Some(bar_grid(to)), Some(bar_grid(from)));
+        }
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(111)));
+        assert_eq!(shown_grid(&service, &hash), (Some(112), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(112)));
+        assert_eq!(shown_grid(&service, &hash), (Some(111), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(111)));
+        assert_eq!(shown_grid(&service, &hash), (Some(112), Some(GridBy::User)));
     }
 
     // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------

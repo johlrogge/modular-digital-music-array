@@ -232,6 +232,21 @@ mod tests {
         assert_eq!(FactTag::of(&attr), FactTag::NewerLibrary("Title".into()));
     }
 
+    /// A reader that does not know the undo mark (or a mark of a newer shape) sees an unknown
+    /// attribute of the library's vocabulary, not a failure (ADR-053).
+    #[test]
+    fn a_grid_step_mark_this_build_cannot_decode_is_newer_library() {
+        let known =
+            decode(r#"{"t":"UserGridStep","v":{"step":"undo","at":"2026-12-19T10:00:00Z"}}"#);
+        assert_eq!(FactTag::of(&known), FactTag::Library);
+        let newer =
+            decode(r#"{"t":"UserGridStep","v":{"step":"sideways","at":"2026-12-19T10:00:00Z"}}"#);
+        assert_eq!(
+            FactTag::of(&newer),
+            FactTag::NewerLibrary("UserGridStep".into())
+        );
+    }
+
     /// The dotted-tag rule only holds while no library tag has a dot. The tags are
     /// the serde tags, which serde lists when it meets one it does not know.
     #[test]

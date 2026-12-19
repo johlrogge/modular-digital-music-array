@@ -163,6 +163,25 @@ impl fmt::Display for GridMethod {
     }
 }
 
+/// A step through the user's grid history (ADR-059 §6): `u` undoes the last edit, `U` redoes
+/// the one undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridStep {
+    Undo,
+    Redo,
+}
+
+/// The mark an undo or a redo of the user's grid leaves in the log (ADR-059 §6), written
+/// after the grid facts of the step: a reader takes the cursor of the history from the marks,
+/// it does not guess it from the grids. `at` makes each mark a distinct value, so two steps
+/// of the same kind are two facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridStepMark {
+    pub step: GridStep,
+    pub at: DateTime<Utc>,
+}
+
 /// A fixed-tempo beat-grid anchor: first beat position, tempo, and beats per bar.
 ///
 /// Variable-tempo grids (multiple anchors) are out of scope. The one grid type: the
@@ -363,6 +382,11 @@ music_value_enum! {
 
     /// Beat-grid anchor: first beat position, tempo, beats per bar, and how it was obtained.
     BeatGrid(BeatGrid),
+
+    /// The user stepped through their grid history (undo or redo, ADR-059 §6): an event on
+    /// the track, written after the grid facts of the step and as the user's. It carries
+    /// no grid; the history reads its cursor from it.
+    UserGridStep(GridStepMark),
 
     // ========================================================================
     // Cue Points
@@ -628,6 +652,7 @@ impl MusicValue {
         "Role",
         "Energy",
         "BeatGrid",
+        "UserGridStep",
         "MemoryCue",
     ];
 
@@ -685,6 +710,7 @@ impl MusicValue {
             MusicValue::Role(_) => "Role",
             MusicValue::Energy(_) => "Energy",
             MusicValue::BeatGrid(_) => "BeatGrid",
+            MusicValue::UserGridStep(_) => "UserGridStep",
             MusicValue::MemoryCue { .. } => "MemoryCue",
         }
     }
@@ -807,6 +833,15 @@ impl fmt::Display for MusicValue {
                 }
                 write!(f, ")")
             }
+            MusicValue::UserGridStep(mark) => write!(
+                f,
+                "{} at {}",
+                match mark.step {
+                    GridStep::Undo => "Undo",
+                    GridStep::Redo => "Redo",
+                },
+                mark.at
+            ),
             MusicValue::MemoryCue {
                 position_ms,
                 kind,
@@ -854,6 +889,7 @@ mod tests {
             | MusicValue::Role(_)
             | MusicValue::Energy(_)
             | MusicValue::BeatGrid(_)
+            | MusicValue::UserGridStep(_)
             | MusicValue::MemoryCue { .. }
             | MusicValue::Isrc(_)
             | MusicValue::Label(_)
@@ -913,6 +949,10 @@ mod tests {
             MusicValue::Role("peak".parse().unwrap()),
             MusicValue::Energy(EnergyLevel::new(5).unwrap()),
             MusicValue::BeatGrid(BeatGrid::new(0, Bpm::from_u32(128).unwrap(), 4)),
+            MusicValue::UserGridStep(GridStepMark {
+                step: GridStep::Undo,
+                at: now,
+            }),
             MusicValue::MemoryCue {
                 position_ms: 0,
                 kind: CueKind::Memory,
@@ -1254,6 +1294,35 @@ mod tests {
             assert_eq!(serde_json::to_string(&v).unwrap(), json);
             assert_eq!(serde_json::from_str::<MusicValue>(json).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn a_grid_step_is_undo_or_redo_on_the_wire() {
+        assert_eq!(serde_json::to_string(&GridStep::Undo).unwrap(), r#""undo""#);
+        assert_eq!(serde_json::to_string(&GridStep::Redo).unwrap(), r#""redo""#);
+        assert_eq!(
+            serde_json::from_str::<GridStep>(r#""redo""#).unwrap(),
+            GridStep::Redo
+        );
+    }
+
+    #[rstest]
+    #[case(GridStep::Undo)]
+    #[case(GridStep::Redo)]
+    fn a_user_grid_step_mark_roundtrips_and_names_its_attribute(#[case] step: GridStep) {
+        let at = DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let v = MusicValue::UserGridStep(GridStepMark { step, at });
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(
+            json.starts_with(r#"{"t":"UserGridStep","v":{"step":""#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<MusicValue>(&json).unwrap(), v);
+        assert_eq!(v.display_name(), "UserGridStep");
+        assert_eq!("usergridstep".parse::<FactKind>().unwrap(), v.kind());
+        assert_fact_value_format!(v);
     }
 
     #[test]

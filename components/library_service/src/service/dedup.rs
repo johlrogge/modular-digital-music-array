@@ -138,6 +138,8 @@ pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
         V::TrackStarted(_) | V::TrackStopped(_) => CarryRule::Skip,
         // `Replaces` is written by the merge; a soft-delete belongs to the copy it hid.
         V::Replaces(_) | V::Deleted { .. } | V::Purged { .. } => CarryRule::Skip,
+        // The undo history belongs to the copy whose grids it walked (ADR-059 §6).
+        V::UserGridStep(_) => CarryRule::Skip,
         V::AddedAt(_) => CarryRule::AddedAt,
         // Every purchase the group stands for stays known to the source: a source's
         // `has_facts("ItemId")` must not report a retired copy's purchase as new.

@@ -762,6 +762,15 @@ impl LibraryService {
                 }
             }
 
+            LibraryRequest::StepUserGrid { hash, step, expect } => {
+                match self.step_user_grid(&hash, step, expect) {
+                    Ok(library_projection::ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
             LibraryRequest::WriteSubjectFacts {
                 layer,
                 subject,
@@ -1213,17 +1222,46 @@ impl LibraryService {
     }
 
     /// The user's grid edit: the projection's plan (`plan_user_grid`), written as the real
-    /// service writes it (retract the user's grids, then assert the new one).
-    #[allow(clippy::type_complexity)]
+    /// service writes it (assert the new grid, then retract the user's old ones).
     fn set_user_grid(
         &self,
         hash: &ContentHash,
         grid: Option<music_facts::BeatGrid>,
         expect: Option<music_facts::BeatGrid>,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_grid(hash, |t| t.plan_user_grid(grid, expect))
+    }
+
+    /// An undo or redo of the user's grid (ADR-059 §6): the projection's plan
+    /// (`plan_grid_step`), written like any edit.
+    fn step_user_grid(
+        &self,
+        hash: &ContentHash,
+        step: library_ipc_protocol::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_grid(hash, |t| t.plan_grid_step(step, expect))
+    }
+
+    fn write_user_grid(
+        &self,
+        hash: &ContentHash,
+        plan: impl FnOnce(&IndexedTrackInfo) -> Result<library_projection::UserGridEdit, ProtocolError>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
-        let library_projection::UserGridEdit { retract, assert } =
-            self.with_track(&full_hash, |t| t.plan_user_grid(grid, expect))??;
+        let library_projection::UserGridEdit {
+            retract,
+            assert,
+            step,
+        } = self.with_track(&full_hash, plan)??;
+        if let Some(new) = assert {
+            self.project(
+                &full_hash,
+                MusicValue::BeatGrid(new),
+                self.user_source(),
+                Operation::Assert,
+            );
+        }
         for old in retract {
             self.project(
                 &full_hash,
@@ -1232,10 +1270,15 @@ impl LibraryService {
                 Operation::Retract,
             );
         }
-        if let Some(new) = assert {
+        // The mark of a step, last, as the real service writes it (ADR-059 §6).
+        if let Some(step) = step {
+            let mark = music_facts::GridStepMark {
+                step,
+                at: chrono::Utc::now(),
+            };
             self.project(
                 &full_hash,
-                MusicValue::BeatGrid(new),
+                MusicValue::UserGridStep(mark),
                 self.user_source(),
                 Operation::Assert,
             );
@@ -2636,6 +2679,89 @@ mod tests {
             set_user_grid(&bare, GRID_TRACK, None, Some(grid_at(7))),
             LibraryResponse::Error(ProtocolError::NothingBeneath)
         ));
+    }
+
+    fn step_user_grid(
+        svc: &LibraryService,
+        step: library_ipc_protocol::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        svc.handle_request(LibraryRequest::StepUserGrid {
+            hash: ContentHash::new(GRID_TRACK),
+            step,
+            expect,
+        })
+    }
+
+    /// The same walk the real service makes (ADR-059 §6): undo and redo over the edits, a
+    /// first edit's undo a revert, a new edit ending the redo.
+    #[test]
+    fn undo_and_redo_walk_the_users_grid_edits_as_the_real_service_does() {
+        use library_ipc_protocol::GridBy;
+        use library_ipc_protocol::GridStep::{Redo, Undo};
+        let svc = service_with_grid_track(true);
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(101)), Some(grid_at(100)));
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(102)), Some(grid_at(101)));
+
+        let undone = step_user_grid(&svc, Undo, Some(grid_at(102)));
+        assert_eq!(shown_by(undone), (Some(101), Some(GridBy::User)));
+        let undone = step_user_grid(&svc, Undo, Some(grid_at(101)));
+        assert_eq!(shown_by(undone), (Some(100), Some(GridBy::Other)));
+        assert!(matches!(
+            step_user_grid(&svc, Undo, Some(grid_at(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        let redone = step_user_grid(&svc, Redo, Some(grid_at(100)));
+        assert_eq!(shown_by(redone), (Some(101), Some(GridBy::User)));
+        assert!(matches!(
+            step_user_grid(&svc, Redo, Some(grid_at(5))),
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(110)), Some(grid_at(101)));
+        assert!(matches!(
+            step_user_grid(&svc, Redo, Some(grid_at(110))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    /// Parity with the real service on `l l h u u U` (an edit back to the previous grid is an
+    /// edit, not an undo): the stub marks its steps as the real service does.
+    #[test]
+    fn editing_back_then_undoing_and_redoing_matches_the_real_service() {
+        use library_ipc_protocol::GridBy;
+        use library_ipc_protocol::GridStep::{Redo, Undo};
+        let svc = service_with_grid_track(true);
+        for (to, from) in [(110, 100), (111, 110), (112, 111), (111, 112)] {
+            set_user_grid(&svc, GRID_TRACK, Some(grid_at(to)), Some(grid_at(from)));
+        }
+        let user = |ms| (Some(ms), Some(GridBy::User));
+        assert_eq!(
+            shown_by(step_user_grid(&svc, Undo, Some(grid_at(111)))),
+            user(112)
+        );
+        assert_eq!(
+            shown_by(step_user_grid(&svc, Undo, Some(grid_at(112)))),
+            user(111)
+        );
+        assert_eq!(
+            shown_by(step_user_grid(&svc, Redo, Some(grid_at(111)))),
+            user(112)
+        );
+        // The marks are in the log the stub folds: one per step, the user's.
+        let tracks = svc.tracks.lock().unwrap();
+        let track = tracks
+            .iter()
+            .find(|t| t.content_hash.as_str() == GRID_TRACK)
+            .unwrap();
+        let steps: Vec<_> = track
+            .user_grid_states
+            .iter()
+            .filter_map(|s| match s.by {
+                library_projection::GridMove::Step(step) => Some(step),
+                library_projection::GridMove::Edit => None,
+            })
+            .collect();
+        assert_eq!(steps, vec![Undo, Undo, Redo]);
     }
 
     #[test]
