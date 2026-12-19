@@ -2,8 +2,8 @@
 //! level are called in words (the CLI says them too).
 
 use audio_transcoder::{BitDepth, ExportFormat, Mp3Rate, Mp3Settings, PcmQuality, RateTarget};
-use recordings_protocol::{Normalize, RenderDone};
-use serde::Serialize;
+use recordings_protocol::{Dbfs, Normalize, RenderDone};
+use serde::{Serialize, Serializer};
 
 /// `48 kHz`, `44.1 kHz`.
 fn khz_text(hz: u32) -> String {
@@ -34,12 +34,53 @@ pub fn format_text(format: &ExportFormat) -> String {
     }
 }
 
+/// What a peak target does to the level, in words: the one sentence the level's text and the
+/// console's choice of level both start from.
+fn raise_peak_to(target: Dbfs) -> String {
+    format!("raise peak to {} dBFS", target.db())
+}
+
 /// How the level of the file is set, in words.
 pub fn normalize_text(normalize: &Normalize) -> String {
     match normalize {
         Normalize::None => "level as recorded".to_string(),
-        Normalize::Peak { target } => format!("peak up to {} dBFS", target.db()),
+        Normalize::Peak { target } => raise_peak_to(*target),
     }
+}
+
+/// One level the console offers: what a request names it by, and what the choice shows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LevelChoice {
+    /// The `normalize` of the export request (see [`normalize_wire`]).
+    pub value: String,
+    pub label: String,
+}
+
+/// The peak targets the console offers, in dBFS.
+const LEVEL_TARGETS: [f32; 6] = [-0.1, -0.3, -0.5, -1.0, -2.0, -3.0];
+
+/// The levels the console offers, with "as recorded" last.
+pub fn level_choices() -> Vec<LevelChoice> {
+    let peaks = LEVEL_TARGETS
+        .into_iter()
+        .filter_map(|db| Normalize::peak(db).ok());
+    peaks
+        .chain([Normalize::None])
+        .map(|normalize| {
+            let label = match normalize {
+                Normalize::None => "As recorded".to_string(),
+                Normalize::Peak { target } => {
+                    let text = raise_peak_to(target);
+                    let (first, rest) = text.split_at(1);
+                    format!("{}{rest}", first.to_uppercase())
+                }
+            };
+            LevelChoice {
+                value: normalize_wire(&normalize),
+                label,
+            }
+        })
+        .collect()
 }
 
 /// What a finished render did to the level, in words.
@@ -88,7 +129,28 @@ pub struct ExportPreset {
     /// What the console shows on the choice.
     pub label: &'static str,
     pub format: ExportFormat,
+    /// Goes over the wire as the text a request names the level by ([`normalize_wire`]).
+    #[serde(serialize_with = "serialize_wire")]
     pub normalize: Normalize,
+}
+
+fn serialize_wire<S: Serializer>(normalize: &Normalize, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&normalize_wire(normalize))
+}
+
+/// What the console offers to export with: the presets, the default first, and the levels.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExportOptions {
+    pub presets: [ExportPreset; 3],
+    pub levels: Vec<LevelChoice>,
+}
+
+/// The presets and levels on offer.
+pub fn export_options() -> ExportOptions {
+    ExportOptions {
+        presets: presets(),
+        levels: level_choices(),
+    }
 }
 
 impl ExportPreset {
@@ -134,13 +196,45 @@ pub fn preset(key: &str) -> Option<ExportPreset> {
     presets().into_iter().find(|preset| preset.key == key)
 }
 
-/// The key of the preset that asks for exactly `format` at `normalize`; `None` for a render only
-/// the CLI can ask for (another rate, a bit rate, a level of its own).
-pub fn preset_for(format: &ExportFormat, normalize: &Normalize) -> Option<&'static str> {
+/// The key of the preset that asks for exactly `format`; `None` for a render only the CLI can ask
+/// for (another rate, a bit rate). The level is not part of the preset: it is asked next to it
+/// (see [`normalize_wire`]).
+pub fn preset_for(format: &ExportFormat) -> Option<&'static str> {
     presets()
         .into_iter()
-        .find(|preset| preset.format == *format && preset.normalize == *normalize)
+        .find(|preset| preset.format == *format)
         .map(|preset| preset.key)
+}
+
+/// A level as the CLI's `--normalize` and the console's export body write it: `none` or
+/// `peak:<dBFS>`.
+pub fn normalize_wire(normalize: &Normalize) -> String {
+    match normalize {
+        Normalize::None => "none".to_string(),
+        Normalize::Peak { target } => format!("peak:{}", target.db()),
+    }
+}
+
+/// Reads a level as the CLI's `--normalize` writes it: `none`, `peak` (the default target) or
+/// `peak:<dBFS>` from -96 to -0.1.
+pub fn parse_normalize(text: &str) -> Result<Normalize, String> {
+    match text {
+        "none" => Ok(Normalize::None),
+        "peak" => Ok(Normalize::default()),
+        other => {
+            let target = other
+                .strip_prefix("peak:")
+                .and_then(|dbfs| dbfs.parse::<f32>().ok())
+                .ok_or("expected `none`, `peak` or `peak:<dBFS>`, such as `peak:-1`")?;
+            Normalize::peak(target).map_err(|_| {
+                format!(
+                    "the peak target must be from {} to {} dBFS",
+                    Dbfs::MIN,
+                    Dbfs::MAX
+                )
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,10 +268,13 @@ mod tests {
     #[test]
     fn a_level_is_said_in_words() {
         assert_eq!(normalize_text(&Normalize::None), "level as recorded");
-        assert_eq!(normalize_text(&Normalize::default()), "peak up to -1 dBFS");
+        assert_eq!(
+            normalize_text(&Normalize::default()),
+            "raise peak to -1 dBFS"
+        );
         assert_eq!(
             normalize_text(&Normalize::peak(-1.5).unwrap()),
-            "peak up to -1.5 dBFS"
+            "raise peak to -1.5 dBFS"
         );
     }
 
@@ -277,27 +374,84 @@ mod tests {
     }
 
     #[test]
-    fn a_format_and_level_name_the_preset_that_asks_for_them_and_a_custom_one_none() {
+    fn a_format_names_the_preset_that_asks_for_it_whatever_the_level_and_a_custom_one_none() {
         for wanted in presets() {
-            assert_eq!(
-                preset_for(&wanted.format, &wanted.normalize),
-                Some(wanted.key)
-            );
+            assert_eq!(preset_for(&wanted.format), Some(wanted.key));
         }
-        // Another level, another rate, another bit rate: not a preset.
-        assert_eq!(
-            preset_for(&ExportFormat::RECORDING_DEFAULT, &Normalize::None),
-            None
-        );
-        assert_eq!(
-            preset_for(&ExportFormat::Wav(PcmQuality::SHARE), &Normalize::default()),
-            None
-        );
+        // Another rate, another bit rate: not a preset.
+        assert_eq!(preset_for(&ExportFormat::Wav(PcmQuality::SHARE)), None);
         let k128 = ExportFormat::Mp3(Mp3Settings {
             bitrate: Mp3Bitrate::K128,
             rate: Mp3Rate::Auto,
         });
-        assert_eq!(preset_for(&k128, &Normalize::default()), None);
+        assert_eq!(preset_for(&k128), None);
+    }
+
+    #[test]
+    fn a_level_is_written_as_the_cli_flag_reads_it_and_reads_back() {
+        let table: &[(&str, Normalize, &str)] = &[
+            ("none", Normalize::None, "none"),
+            ("peak", Normalize::default(), "peak:-1"),
+            ("peak:-1", Normalize::default(), "peak:-1"),
+            ("peak:-0.5", Normalize::peak(-0.5).unwrap(), "peak:-0.5"),
+            ("peak:-96", Normalize::peak(-96.0).unwrap(), "peak:-96"),
+        ];
+        for (text, expected, written) in table {
+            assert_eq!(parse_normalize(text), Ok(*expected), "{text}");
+            assert_eq!(normalize_wire(expected), *written, "{text}");
+            assert_eq!(parse_normalize(written), Ok(*expected), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_level_that_is_not_one_is_refused_with_a_sentence() {
+        for text in [
+            "", "loud", "peak:", "peak:abc", "peak:0", "peak:-97", "peak:nan",
+        ] {
+            assert!(parse_normalize(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            parse_normalize("peak:0"),
+            Err("the peak target must be from -96 to -0.1 dBFS".to_string())
+        );
+    }
+
+    #[test]
+    fn the_levels_on_offer_are_a_few_peak_targets_and_as_recorded_and_each_reads_back() {
+        let choices = level_choices();
+        let values: Vec<_> = choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "peak:-0.1",
+                "peak:-0.3",
+                "peak:-0.5",
+                "peak:-1",
+                "peak:-2",
+                "peak:-3",
+                "none"
+            ]
+        );
+        assert_eq!(choices[2].label, "Raise peak to -0.5 dBFS");
+        assert_eq!(choices[6].label, "As recorded");
+        for choice in &choices {
+            assert!(parse_normalize(&choice.value).is_ok(), "{}", choice.value);
+        }
+        // The default is on offer, under the text the presets name it by.
+        assert!(values.contains(&normalize_wire(&Normalize::default()).as_str()));
+    }
+
+    #[test]
+    fn the_options_are_the_presets_and_the_levels() {
+        let options = export_options();
+        assert_eq!(options.presets, presets());
+        assert_eq!(options.levels, level_choices());
+        let json = serde_json::to_value(&options).unwrap();
+        assert_eq!(json["presets"][0]["key"], "share");
+        assert_eq!(
+            json["levels"][3],
+            json!({"value": "peak:-1", "label": "Raise peak to -1 dBFS"})
+        );
     }
 
     #[test]
@@ -306,9 +460,9 @@ mod tests {
         assert_eq!(
             descriptions,
             [
-                "FLAC, at most 48 kHz, at most 24 bits, peak up to -1 dBFS",
-                "AIFF, at most 48 kHz, at the recorded depth, peak up to -1 dBFS",
-                "MP3, 320 kbit/s, at most 48 kHz, peak up to -1 dBFS",
+                "FLAC, at most 48 kHz, at most 24 bits, raise peak to -1 dBFS",
+                "AIFF, at most 48 kHz, at the recorded depth, raise peak to -1 dBFS",
+                "MP3, 320 kbit/s, at most 48 kHz, raise peak to -1 dBFS",
             ]
         );
     }
@@ -321,7 +475,7 @@ mod tests {
                 "key": "share",
                 "label": "Share (FLAC, 48 kHz, 24-bit)",
                 "format": serde_json::to_value(ExportFormat::RECORDING_DEFAULT).unwrap(),
-                "normalize": serde_json::to_value(Normalize::default()).unwrap(),
+                "normalize": "peak:-1",
             })
         );
         // The format and the level are what the render request carries, so they keep their

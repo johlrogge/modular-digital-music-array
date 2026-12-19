@@ -56,9 +56,10 @@ pub async fn bin(State(state): State<Arc<AppState>>) -> Response {
     rows(&state, LibraryBackend::list_binned_recordings).await
 }
 
-/// `GET /api/recordings/presets`: the exports on offer, the default first.
+/// `GET /api/recordings/presets`: the exports on offer, `{presets, levels}`: the presets with the
+/// default first, and the levels to export them at.
 pub async fn presets() -> Response {
-    Json(recordings_view::presets()).into_response()
+    Json(recordings_view::export_options()).into_response()
 }
 
 #[cfg(test)]
@@ -177,22 +178,29 @@ mod tests {
         let res = send_get(test_app(), "/api/recordings/presets", None).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_json(res).await;
-        let keys: Vec<&str> = body
+        let keys: Vec<&str> = body["presets"]
             .as_array()
             .unwrap()
             .iter()
             .map(|p| p["key"].as_str().unwrap())
             .collect();
         assert_eq!(keys, ["share", "cdj", "mp3"]);
-        assert_eq!(body[0]["label"], "Share (FLAC, 48 kHz, 24-bit)");
+        assert_eq!(body["presets"][0]["label"], "Share (FLAC, 48 kHz, 24-bit)");
         assert_eq!(
-            body[0],
+            body["presets"][0],
             json!({
                 "key": "share",
                 "label": "Share (FLAC, 48 kHz, 24-bit)",
                 "format": {"flac": {"rate": {"limit": 48000}, "depth": {"max": 24}}},
-                "normalize": {"peak": {"target": -1.0}},
+                "normalize": "peak:-1",
             })
+        );
+        // The levels to export at, with the one a preset names among them and "as recorded" last.
+        let levels = body["levels"].as_array().unwrap();
+        assert!(levels.contains(&json!({"value": "peak:-1", "label": "Raise peak to -1 dBFS"})));
+        assert_eq!(
+            levels.last().unwrap(),
+            &json!({"value": "none", "label": "As recorded"})
         );
     }
 
