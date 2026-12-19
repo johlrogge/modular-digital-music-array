@@ -90,7 +90,7 @@ Deno.test("paintFrame: draws the surface once, dims exactly the played part", ()
   eq(over.ops.at(-1), ["fillRect", DIM, 0, 0, 100, 40]);
 });
 
-Deno.test("paintScroll: background, pages, lines weakest to strongest as given, cue markers, the cursor last and centred", () => {
+Deno.test("paintScroll: background, pages, lines weakest to strongest as given, cue markers, the cursor last, at cursorX", () => {
   const ctx = fakeCtx();
   ctx.fillText = (...a) => ctx.ops.push(["fillText", ctx.fillStyle, ...a]);
   paintScroll(ctx, {
@@ -98,6 +98,7 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
     height: 100,
     dpr: 1,
     cursor: "#123456",
+    cursorX: 100,
     pages: [{ surface: "P0", x: -50 }, { surface: "P1", x: 150 }],
     lines: [{ x: 10, kind: "beat" }, { x: 50, kind: "bar" }, { x: 90, kind: "phrase" }],
     cues: [{ x: 120, kind: "hot", text: "B" }, { x: 160, kind: "memory", text: "" }],
@@ -121,31 +122,43 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
 Deno.test("paintScroll: a preview playhead is a line in its own colour under the cursor; none without one", () => {
   const ctx = fakeCtx();
   ctx.fillText = () => {};
-  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", head: { x: 150, colour: "#abcdef" }, pages: [], lines: [], cues: [] });
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, head: { x: 150, colour: "#abcdef" }, pages: [], lines: [], cues: [] });
   eq(ctx.ops.slice(-2), [["fillRect", "#abcdef", 149, 0, 2, 100], ["fillRect", "#123456", 99, 0, 2, 100]]);
   const plain = fakeCtx();
   plain.fillText = () => {};
-  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", pages: [], lines: [], cues: [] });
+  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, pages: [], lines: [], cues: [] });
   eq(plain.ops.length, 2);
+});
+
+Deno.test("paintScroll: the cursor is drawn at cursorX when the view follows a playhead; null (out of the window) draws none", () => {
+  const off = fakeCtx();
+  off.fillText = () => {};
+  paintScroll(off, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 40, head: { x: 100, colour: "#abcdef" }, pages: [], lines: [], cues: [] });
+  eq(off.ops.slice(-2), [["fillRect", "#abcdef", 99, 0, 2, 100], ["fillRect", "#123456", 39, 0, 2, 100]]);
+  const none = fakeCtx();
+  none.fillText = () => {};
+  paintScroll(none, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: null, head: { x: 100, colour: "#abcdef" }, pages: [], lines: [], cues: [] });
+  eq(none.ops.some((o) => o[1] === "#123456"), false);
+  eq(none.ops.at(-1), ["fillRect", "#abcdef", 99, 0, 2, 100]);
 });
 
 Deno.test("paintScroll: beat 1 is a line of its own colour over the grid lines, under the cues and the cursor; none without one", () => {
   const ctx = fakeCtx();
   ctx.fillText = () => {};
-  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", beatOne: { x: 50, colour: "#fedcba" }, pages: [], lines: [{ x: 50, kind: "phrase" }], cues: [{ x: 120, kind: "memory", text: "" }] });
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, beatOne: { x: 50, colour: "#fedcba" }, pages: [], lines: [{ x: 50, kind: "phrase" }], cues: [{ x: 120, kind: "memory", text: "" }] });
   eq(ctx.ops[1], ["fillRect", LINE_STYLE.phrase.colour, 49, 0, 3, 100]);
   eq(ctx.ops[2], ["fillRect", "#fedcba", 48, 0, 4, 100]); // wider than the phrase line: distinct from every grid line
   eq(ctx.ops[3], ["fillRect", CUE_COLOUR.memory, 120, 0, 1, 100]);
   const plain = fakeCtx();
   plain.fillText = () => {};
-  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", pages: [], lines: [], cues: [] });
+  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, pages: [], lines: [], cues: [] });
   eq(plain.ops.length, 2);
 });
 
 Deno.test("paintScroll: a strip with no pages is the plain background with its lines; widths scale with the pixel ratio", () => {
   const ctx = fakeCtx();
   ctx.fillText = () => {};
-  paintScroll(ctx, { width: 400, height: 200, dpr: 2, cursor: "#fff", pages: [], lines: [{ x: 100, kind: "bar" }], cues: [] });
+  paintScroll(ctx, { width: 400, height: 200, dpr: 2, cursor: "#fff", cursorX: 200, pages: [], lines: [{ x: 100, kind: "bar" }], cues: [] });
   eq(ctx.ops.some((o) => o[0] === "drawImage"), false);
   eq(ctx.ops[1], ["fillRect", LINE_STYLE.bar.colour, 98, 0, 4, 200]);
 });

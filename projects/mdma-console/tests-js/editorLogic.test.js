@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, viewWindow, visibleLines, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -497,4 +497,60 @@ Deno.test("playhead: the preview's position while this track is the one previewi
   eq(playheadMs(player("a", null), "a", 4200), null); // playing, not previewing
   eq(playheadMs(player("b", { back_to: null }), "a", 4200), null); // another track previews
   eq(playheadMs(null, "a", 4200), null);
+});
+
+Deno.test("smoothPlayhead: the first frame is the prediction; no target draws nothing", () => {
+  eq(smoothPlayhead(null, 5000, 16), { shown: 5000, target: 5000 });
+  eq(smoothPlayhead({ shown: 5000, target: 5000 }, null, 16), null);
+});
+
+Deno.test("smoothPlayhead: follows a target that advances at the clock's pace exactly", () => {
+  let s = { shown: 5000, target: 5000 };
+  for (let i = 1; i <= 50; i++) s = smoothPlayhead(s, 5000 + i * 16, 16);
+  eq(s, { shown: 5800, target: 5800 });
+});
+
+Deno.test("smoothPlayhead: a correction from a new node position eases in, never a jump, and converges", () => {
+  let s = { shown: 5016, target: 5016 };
+  const before = s.shown;
+  let target = 4932; // the node says we are 100 ms ahead (the clock was 84 behind after its own 16 ms)
+  s = smoothPlayhead(s, target, 16);
+  eq(Math.abs(s.shown - before) < 20, true); // moved a frame's worth, not by the 84 ms
+  for (let i = 0; i < 100; i++) {
+    target += 16;
+    s = smoothPlayhead(s, target, 16);
+  }
+  eq(Math.abs(s.shown - target) < 1, true);
+  let ahead = { shown: 5000, target: 5000 }; // and a clock that is behind: the head moves on at most the frame's time plus its share
+  ahead = smoothPlayhead(ahead, 5116, 16);
+  eq(ahead.shown > 5016 && ahead.shown < 5116, true);
+});
+
+Deno.test("smoothPlayhead: a frozen target (paused or stalled) stops the head on it within about a time constant", () => {
+  let s = { shown: 5100, target: 5000 }; // the head was 100 ms ahead of where the clock froze
+  for (let i = 0; i < 10; i++) s = smoothPlayhead(s, 5000, 16);
+  eq(s.shown - 5000 < 100 * Math.exp(-0.8) + 1, true); // 160 ms: about one tau
+  for (let i = 0; i < 50; i++) s = smoothPlayhead(s, 5000, 16);
+  eq(Math.abs(s.shown - 5000) < 1, true);
+});
+
+Deno.test("smoothPlayhead: a big difference (seek, restart) snaps, and so does a long gap between frames", () => {
+  eq(smoothPlayhead({ shown: 5000, target: 5000 }, 60000, 16).shown, 60000);
+  eq(smoothPlayhead({ shown: 60000, target: 60000 }, 0, 16).shown, 0);
+  eq(smoothPlayhead({ shown: 5100, target: 5000 }, 5000, 100000).shown, 5000); // a hidden tab
+});
+
+Deno.test("windowOf: centred on the playhead while previewing, else on the cursor", () => {
+  const w = (cursorMs, playheadMs) => windowOf({ cursorMs, playheadMs, zoomSec: 4 });
+  eq(w(1000, 9000), viewWindow(9000, 4));
+  eq(w(1000, null), viewWindow(1000, 4));
+  eq(w(1000, undefined), viewWindow(1000, 4));
+  eq(w(1000, 0), viewWindow(0, 4));
+});
+
+Deno.test("scene: the cursor is placed where it is in the window, and not when the view follows a playhead away from it", () => {
+  const at = (centre, cursorMs) => sceneOf({ win: viewWindow(centre, 4), widthPx: 2000, dpr: 2, durationMs: 50000, grid: NO_LINES, cues: [], cursorMs }).cursor;
+  eq(at(1100, 1100), { x: 1000 }); // not previewing: the middle, as before
+  eq(at(9000, 1100), null); // the view follows the playhead far from the cursor
+  eq(at(1500, 1100)?.x < 1000, true);
 });
