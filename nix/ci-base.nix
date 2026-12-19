@@ -13,6 +13,7 @@
     git
     just
     deno              # console JS tests (projects/mdma-console/tests-js), run in CI
+    esbuild           # TypeScript to JS for the console, per file (ADR-068 S0)
 
     # Rust build dependencies (bindgen)
     clang
