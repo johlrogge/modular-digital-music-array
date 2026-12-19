@@ -1,16 +1,20 @@
 //! The recordings view's reads: the list, the bin, the export presets, and the row a recording is
 //! sent as (also the answer of the writes).
 
+use super::ask_recordings;
 use crate::api::library::cover_url_for;
-use crate::api::{json_or_failure, lib};
+use crate::api::{json_or_failure, lib, refusal_reply, refusal_status, reply_response};
 use crate::AppState;
 use axum::{
     extract::State,
+    http::StatusCode,
     response::{IntoResponse, Json, Response},
 };
 use library_ipc_client::{ClientError, RecordingInfo};
 use mdma_client::LibraryBackend;
+use recordings_protocol::{AdoptError, PendingCapture, RecordingsRequest, RecordingsResponse};
 use recordings_view::RecordingRow;
+use source_protocol::SourceResponse;
 use std::sync::Arc;
 
 /// A recording as the console sends it: the shared row, and where the browser gets its cover.
@@ -50,6 +54,49 @@ pub async fn list(State(state): State<Arc<AppState>>) -> Response {
     rows(&state, LibraryBackend::list_recordings).await
 }
 
+/// The sessions in the answer of the node's recordings source to a `ListPendingCaptures`, or its
+/// refusal; `None` for any other answer.
+fn pending_answer(answer: SourceResponse) -> Option<Result<Vec<PendingCapture>, AdoptError>> {
+    match answer {
+        SourceResponse::Recordings(RecordingsResponse::PendingCaptures { sessions }) => {
+            Some(Ok(sessions))
+        }
+        SourceResponse::Recordings(RecordingsResponse::AdoptRefused { error }) => Some(Err(error)),
+        _ => None,
+    }
+}
+
+/// The reply for a refused listing: the shared contract's status for the kind `source_protocol`
+/// classifies the error as (the library not answering is a 503).
+fn refused(error: &AdoptError) -> Response {
+    let status = SourceResponse::Recordings(RecordingsResponse::AdoptRefused {
+        error: error.clone(),
+    })
+    .refusal()
+    .map_or(StatusCode::BAD_GATEWAY, |refusal| {
+        refusal_status(refusal.kind)
+    });
+    reply_response(refusal_reply(status, error))
+}
+
+/// `GET /api/recordings/pending`: the captures that have ended and are not recordings yet (being
+/// saved, or waiting to be), as an array of `{session, state, started_at}`. A node that cannot
+/// say is an error status, never an empty list: the page keeps asking while any are listed.
+pub async fn pending(State(state): State<Arc<AppState>>) -> Response {
+    match ask_recordings(
+        &state,
+        None,
+        RecordingsRequest::ListPendingCaptures,
+        pending_answer,
+    )
+    .await
+    {
+        Ok(Ok(sessions)) => Json(sessions).into_response(),
+        Ok(Err(error)) => refused(&error),
+        Err(response) => response,
+    }
+}
+
 /// `GET /api/recordings/bin`: the binned and purged recordings, as an array of rows (`state`
 /// says which).
 pub async fn bin(State(state): State<Arc<AppState>>) -> Response {
@@ -64,7 +111,7 @@ pub async fn presets() -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_data::recording;
+    use super::super::test_data::{node, recording, recording_id};
     use crate::test_support::{
         body_json, library_ok, send_get, test_app, test_app_with, FakeGateway,
     };
@@ -72,6 +119,7 @@ mod tests {
     use gateway_client::{GatewayRequest, LibraryRequest, LibraryResponse};
     use library_ipc_client::RecordingInfo;
     use pretty_assertions::assert_eq;
+    use recordings_protocol::{AdoptError, PendingCapture, PendingState, RecordingsResponse};
     use serde_json::json;
 
     fn cover_hex() -> String {
@@ -171,6 +219,85 @@ mod tests {
         assert_eq!(body[1]["state"], "purged");
         assert_eq!(body[1]["short_id"], "00000000");
         assert_eq!(body.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_pending_captures_are_the_sessions_the_node_is_saving() {
+        let gw = node(
+            RecordingsResponse::PendingCaptures {
+                sessions: vec![PendingCapture {
+                    session: "20261205T101500Z".parse().unwrap(),
+                    state: PendingState::Saving,
+                    started_at: Some("2026-12-05T10:15:00Z".parse().unwrap()),
+                }],
+            },
+            Ok(recording(1, json!({}))),
+        );
+        let res = send_get(test_app_with(gw.addr()), "/api/recordings/pending", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(res).await,
+            json!([{
+                "session": "20261205T101500Z",
+                "state": "saving",
+                "started_at": "2026-12-05T10:15:00Z",
+            }])
+        );
+
+        // A session that keeps failing says why, beside its state.
+        let gw = node(
+            RecordingsResponse::PendingCaptures {
+                sessions: vec![PendingCapture {
+                    session: "20261205T101500Z".parse().unwrap(),
+                    state: PendingState::Failed {
+                        reason: "not enough space".into(),
+                    },
+                    started_at: None,
+                }],
+            },
+            Ok(recording(1, json!({}))),
+        );
+        let res = send_get(test_app_with(gw.addr()), "/api/recordings/pending", None).await;
+        assert_eq!(
+            body_json(res).await,
+            json!([{
+                "session": "20261205T101500Z",
+                "state": "failed",
+                "reason": "not enough space",
+                "started_at": null,
+            }])
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_captures_that_cannot_be_listed_are_an_error_status_never_an_empty_list() {
+        // No node to ask.
+        let res = send_get(test_app(), "/api/recordings/pending", None).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_json(res).await["error"].is_string());
+
+        // The source refuses: the library cannot be reached, which is the node being unavailable.
+        let gw = node(
+            RecordingsResponse::AdoptRefused {
+                error: AdoptError::LibraryUnavailable {
+                    message: "the library: timed out".into(),
+                },
+            },
+            Ok(recording(1, json!({}))),
+        );
+        let res = send_get(test_app_with(gw.addr()), "/api/recordings/pending", None).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body_json(res).await["error"].is_string());
+
+        // An answer of another kind is the gateway's 502.
+        let gw = node(
+            RecordingsResponse::Binned {
+                id: recording_id(1),
+            },
+            Ok(recording(1, json!({}))),
+        );
+        let res = send_get(test_app_with(gw.addr()), "/api/recordings/pending", None).await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]

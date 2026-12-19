@@ -1133,6 +1133,16 @@ mod tests {
     }
 
     #[test]
+    fn listing_the_pending_captures_is_answered_over_the_wire_and_an_empty_spool_has_none() {
+        let rig = rig();
+        assert_eq!(
+            recordings(&rig, RecordingsRequest::ListPendingCaptures),
+            RecordingsResponse::PendingCaptures { sessions: vec![] }
+        );
+        assert_eq!(rig.library.writes(), vec![]);
+    }
+
+    #[test]
     fn bin_and_restore_are_answered_over_the_wire_and_write_the_users_facts() {
         use crate::import::library::RecordingsLibrary as _;
         use recordings_facts::{RecordingParts, RecordingsFact};

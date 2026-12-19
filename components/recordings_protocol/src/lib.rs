@@ -183,6 +183,14 @@ pub enum RecordingsRequest {
     ///
     /// A request of its own: a node that predates it refuses it as unsupported.
     AdoptCapture { session: SessionId },
+    /// The capture sessions of the spool that are ended but not yet recordings (still being taken
+    /// in, or waiting their turn), so that a client can show them while the adoption runs (it takes
+    /// minutes to hours). A session whose recording is stated is not listed: the recording is.
+    /// Answered with `RecordingsResponse::PendingCaptures`, or refused as `AdoptRefused` (`Failed`)
+    /// when the library cannot be asked.
+    ///
+    /// A request of its own: a node that predates it refuses it as unsupported.
+    ListPendingCaptures,
 }
 
 impl RecordingsRequest {
@@ -203,7 +211,8 @@ impl RecordingsRequest {
             | RecordingsRequest::Restore { .. }
             | RecordingsRequest::Purge { .. }
             | RecordingsRequest::EmptyBin
-            | RecordingsRequest::AdoptCapture { .. } => false,
+            | RecordingsRequest::AdoptCapture { .. }
+            | RecordingsRequest::ListPendingCaptures => false,
         }
     }
 }
@@ -267,10 +276,39 @@ pub enum RecordingsResponse {
     CaptureAdopting {
         session: SessionId,
     },
-    /// An `AdoptCapture` that did not start.
+    /// An `AdoptCapture` that did not start, or a `ListPendingCaptures` that could not be answered.
     AdoptRefused {
         error: AdoptError,
     },
+    /// The sessions not yet adopted, ordered by session id (to a `ListPendingCaptures`).
+    PendingCaptures {
+        sessions: Vec<PendingCapture>,
+    },
+}
+
+/// A capture session that ended and is not a recording yet. On the wire its state sits flat:
+/// `{"session", "state": "saving", "started_at"}`, and a failed one adds its `reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCapture {
+    pub session: SessionId,
+    #[serde(flatten)]
+    pub state: PendingState,
+    /// When the capture began (UTC), if the session says: the manifest's time, else the one the
+    /// session's id carries.
+    pub started_at: Option<DateTime<Utc>>,
+}
+
+/// Where a pending capture is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PendingState {
+    /// Ended, and not being taken in yet (another adoption runs, or the next look at the spool
+    /// has not come).
+    Waiting,
+    /// Being taken in now: staged, encoded, verified, stated.
+    Saving,
+    /// The last try failed and the next look at the spool tries again; `reason` is why.
+    Failed { reason: String },
 }
 
 /// Why a capture session was not adopted.
@@ -297,6 +335,10 @@ pub enum AdoptError {
     /// registry cannot be written, the library cannot be reached): asking again may work.
     #[error("{message}")]
     Failed { message: String },
+    /// The library cannot be asked (not up, timed out): asking again later may work. A client
+    /// treats it as the node being unavailable, not as the session being at fault.
+    #[error("{message}")]
+    LibraryUnavailable { message: String },
 }
 
 /// What a purge took off the node's disk.
@@ -2137,12 +2179,76 @@ mod tests {
             AdoptError::Failed {
                 message: "no manifest".into(),
             },
+            AdoptError::LibraryUnavailable {
+                message: "the library: timed out".into(),
+            },
         ] {
             round_trip(&RecordingsResponse::AdoptRefused {
                 error: error.clone(),
             });
             assert!(!error.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn listing_the_pending_captures_is_a_request_of_its_own_and_its_answer_says_the_state() {
+        let request = RecordingsRequest::ListPendingCaptures;
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"op": "ListPendingCaptures"})
+        );
+        round_trip(&request);
+        assert!(!request.is_render());
+        // A node from before it cannot parse it, and refuses it instead of reading another.
+        let error = serde_json::from_value::<PrePurgeRecordingsRequest>(
+            serde_json::to_value(&request).unwrap(),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unknown variant `ListPendingCaptures`"));
+
+        let answer = RecordingsResponse::PendingCaptures {
+            sessions: vec![
+                PendingCapture {
+                    session: "20261205T101500Z".parse().unwrap(),
+                    state: PendingState::Saving,
+                    started_at: Some("2026-12-05T10:15:00Z".parse().unwrap()),
+                },
+                PendingCapture {
+                    session: "20261205T120000Z".parse().unwrap(),
+                    state: PendingState::Waiting,
+                    started_at: None,
+                },
+            ],
+        };
+        round_trip(&answer);
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            json!({"op": "PendingCaptures", "sessions": [
+                {"session": "20261205T101500Z", "state": "saving",
+                 "started_at": "2026-12-05T10:15:00Z"},
+                {"session": "20261205T120000Z", "state": "waiting", "started_at": null},
+            ]})
+        );
+        // A session that failed says why, flat beside its state.
+        let failed = RecordingsResponse::PendingCaptures {
+            sessions: vec![PendingCapture {
+                session: "20261205T101500Z".parse().unwrap(),
+                state: PendingState::Failed {
+                    reason: "not enough space".into(),
+                },
+                started_at: None,
+            }],
+        };
+        round_trip(&failed);
+        assert_eq!(
+            serde_json::to_value(&failed).unwrap(),
+            json!({"op": "PendingCaptures", "sessions": [
+                {"session": "20261205T101500Z", "state": "failed",
+                 "reason": "not enough space", "started_at": null},
+            ]})
+        );
     }
 
     #[test]

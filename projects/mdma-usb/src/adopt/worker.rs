@@ -15,7 +15,7 @@ use super::{Adopter, Failure, Prepared};
 use crate::exclusion::{spawn_job, Job, JobSlot, Lease};
 use capture_protocol::SessionId;
 use music_primitives::RecordingId;
-use recordings_protocol::{AdoptError, RecordingsResponse};
+use recordings_protocol::{AdoptError, PendingCapture, PendingState, RecordingsResponse};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,7 +31,46 @@ pub struct AdoptSupervisor {
     /// What the adoption thread does first: lower its own priority.
     lower_priority: fn(),
     /// Why each session failed at the last look, so that a failure is said once, not per look.
-    failures: Mutex<HashMap<SessionId, String>>,
+    failures: Failures,
+    /// The session being taken in now (the slot holds one adoption at a time), for the list of
+    /// what is pending.
+    saving: Arc<Mutex<Option<SessionId>>>,
+}
+
+/// Why each session failed at its last try; shared with the adoption threads that settle.
+type Failures = Arc<Mutex<HashMap<SessionId, String>>>;
+
+/// Marks a session as being saved for as long as it lives. It clears only its own mark: the slot
+/// is freed before a job's guard drops, so the next adoption may have marked its session already.
+pub(super) struct Saving {
+    mark: Arc<Mutex<Option<SessionId>>>,
+    session: SessionId,
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let mut mark = self.mark.lock().unwrap_or_else(|p| p.into_inner());
+        if mark.as_ref() == Some(&self.session) {
+            *mark = None;
+        }
+    }
+}
+
+/// Say why `session` failed, unless it failed the same way at the try before: whether it is new.
+fn remember_failure(failures: &Failures, session: &SessionId, said: String) -> bool {
+    let mut failures = failures.lock().unwrap_or_else(|p| p.into_inner());
+    if failures.get(session) == Some(&said) {
+        return false;
+    }
+    failures.insert(session.clone(), said);
+    true
+}
+
+fn forget_failure(failures: &Failures, session: &SessionId) {
+    failures
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(session);
 }
 
 impl AdoptSupervisor {
@@ -40,8 +79,50 @@ impl AdoptSupervisor {
             adopter,
             slot,
             lower_priority: background_priority::lower_this_thread,
-            failures: Mutex::default(),
+            failures: Arc::default(),
+            saving: Arc::default(),
         }
+    }
+
+    pub(super) fn mark_saving(&self, session: &SessionId) -> Saving {
+        *self.saving.lock().unwrap_or_else(|p| p.into_inner()) = Some(session.clone());
+        Saving {
+            mark: Arc::clone(&self.saving),
+            session: session.clone(),
+        }
+    }
+
+    /// The answer to a `ListPendingCaptures`: the sessions that are ended and not recordings yet,
+    /// the one being taken in `Saving`, one whose last try failed `Failed` with why, the others
+    /// `Waiting`; or the refusal when the library cannot be asked.
+    pub fn handle_list(&self) -> RecordingsResponse {
+        match self.pending() {
+            Ok(sessions) => RecordingsResponse::PendingCaptures { sessions },
+            Err(error) => RecordingsResponse::AdoptRefused { error },
+        }
+    }
+
+    /// The pending captures, ordered by session id.
+    pub fn pending(&self) -> Result<Vec<PendingCapture>, AdoptError> {
+        // Read the running session first: one that finishes in between is not in the spool's
+        // answer (its recording is stated), and one that starts is `Waiting` at worst.
+        let saving = self
+            .saving
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let mut pending = self.adopter.unadopted()?;
+        let failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
+        for capture in &mut pending {
+            if saving.as_ref() == Some(&capture.session) {
+                capture.state = PendingState::Saving;
+            } else if let Some(reason) = failures.get(&capture.session) {
+                capture.state = PendingState::Failed {
+                    reason: reason.clone(),
+                };
+            }
+        }
+        Ok(pending)
     }
 
     /// The answer to an `AdoptCapture` of `session`: refused, or started and running on.
@@ -69,14 +150,23 @@ impl AdoptSupervisor {
             Prepared::Pending(pending) => pending,
         };
         let adopter = Arc::clone(&self.adopter);
+        let saving = self.mark_saving(session);
         let session = session.clone();
+        let failures = Arc::clone(&self.failures);
+        // `spawn_job` frees the slot, then drops its guard: a mark held as the guard would outlive
+        // the slot, and a look in between would find the session still `Saving` after it failed.
+        // So the mark goes in `settle`, after the failure is kept and before the slot is freed:
+        // whoever sees the slot free finds the session `Failed` (or gone), never `Saving`.
         let spawned = spawn_job(
             lease,
             (),
             "usb-adopt",
             self.lower_priority,
             move || adopter.run(&pending),
-            move |result| report(&session, result),
+            move |result| {
+                report(&failures, &session, result);
+                drop(saving);
+            },
         );
         spawned.map_err(|e| AdoptError::Failed {
             message: format!("cannot start the adoption thread: {e}"),
@@ -96,12 +186,15 @@ impl AdoptSupervisor {
             let outcome = self.adopter.prepare(&session);
             let result = match outcome {
                 Ok(Prepared::Adopted(recording)) => Ok(recording),
-                Ok(Prepared::Pending(pending)) => self.adopter.run(&pending).map_err(|f| match f {
-                    Failure::Error(error) => error,
-                    Failure::Aborted => AdoptError::Failed {
-                        message: "aborted".to_string(),
-                    },
-                }),
+                Ok(Prepared::Pending(pending)) => {
+                    let _saving = self.mark_saving(&session);
+                    self.adopter.run(&pending).map_err(|f| match f {
+                        Failure::Error(error) => error,
+                        Failure::Aborted => AdoptError::Failed {
+                            message: "aborted".to_string(),
+                        },
+                    })
+                }
                 Err(error) => Err(error),
             };
             drop(lease);
@@ -120,19 +213,14 @@ impl AdoptSupervisor {
     }
 
     fn forget(&self, session: &SessionId) {
-        self.failures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(session);
+        forget_failure(&self.failures, session);
     }
 
     /// Say why `session` failed, unless it failed the same way at the look before.
     fn note_failure(&self, session: &SessionId, error: &AdoptError) {
         let said = error.to_string();
-        let mut failures = self.failures.lock().unwrap_or_else(|p| p.into_inner());
-        if failures.get(session) != Some(&said) {
+        if remember_failure(&self.failures, session, said.clone()) {
             tracing::warn!(%session, error = %said, "cannot adopt a capture session; will look again");
-            failures.insert(session.clone(), said);
         }
     }
 
@@ -156,11 +244,16 @@ enum Started {
     Already(RecordingId),
 }
 
-/// How an adoption that ran on its own thread ended.
-fn report(session: &SessionId, result: Option<Result<RecordingId, Failure>>) {
+/// How an adoption that ran on its own thread ended: said, and kept for the list of what is
+/// pending (a failure stays until a try succeeds).
+fn report(failures: &Failures, session: &SessionId, result: Option<Result<RecordingId, Failure>>) {
     match result {
-        Some(Ok(recording)) => tracing::info!(%session, %recording, "adopted a capture session"),
+        Some(Ok(recording)) => {
+            forget_failure(failures, session);
+            tracing::info!(%session, %recording, "adopted a capture session")
+        }
         Some(Err(Failure::Error(error))) => {
+            remember_failure(failures, session, error.to_string());
             tracing::error!(%session, %error, "cannot adopt a capture session")
         }
         Some(Err(Failure::Aborted)) => tracing::warn!(%session, "adoption aborted by a test"),
