@@ -50,6 +50,9 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
   - It is shown at `shown.beat_ms(k) + o`.
   - This is exact when the shown grid equals the claimant's grid.
   - A cue whose claimant has no grid stays at its ms.
+- **The claimant** of a cue is its first asserter: the source of the first live assertion of that exact cue value. A later source stating the same value does not take it over. The claimant's grid is the latest live grid asserted by that same source (same tool and origin kind, any version), not any grid of the same author kind.
+- **Index alignment (invariant).** Beats are matched by lattice index k, not by time or bar phase. A shown grid made from the claimant's by a nudge or by moving beat 1 keeps the index base, so k names the same musical beat. A grid re-based onto another anchor (the same lattice, anchor n beats later) moves every cue by n whole beats. Every grid edit of §4 must keep the index base.
+- **Clamping.** A resolved position is clamped at 0 ms. It is not clamped at the end of the track. A loop's start is clamped like any cue and its length is kept. Cues may collapse onto 0.
 - JS never resolves positions.
 
 ### 4. Edits
@@ -73,6 +76,9 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 - **Until ADR-063 R1:**
   - The shown grid is the latest surviving one.
   - A rekordbox import does a 3-way merge and keeps an MDMA edit unless rekordbox changed too. If both changed (`EditedInBoth`), rekordbox wins and the import reports it.
+- **An import restates rekordbox's cue claims.** A rekordbox cue (raw, as claimed) that the import no longer states is retracted, as the rekordbox source, and listed. Without it, a new rekordbox grid would become the claimant grid of the old cues and slide them back to their raw positions. Cues of other sources (user, MDMA) are never touched, and neither are cues the input cannot express (a stick holds hot cues A to C only).
+  - A claim is stated by an incoming cue of the same kind, slot and label (an unlabelled incoming cue matches any label). It is at the same raw position when the import writes the grid, else at the same place where the library shows it, or where it would show as rekordbox's own claim.
+  - A library track can have several rekordbox copies. A cue any copy states stays. A copy whose cues could not be read (a stick track with a missing or unreadable analysis file) states nothing, not even that there are none; with no copy stating its cues, nothing is retracted.
 
 ### 6. Undo and history
 

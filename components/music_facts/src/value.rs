@@ -242,6 +242,16 @@ impl BeatGrid {
         )
     }
 
+    /// Where a cue at `ms` in this grid's terms shows on the `shown` grid (ADR-059 §3; the
+    /// rule is `music_primitives::BeatGrid::resolve_cue_ms`). A grid of zero beats per bar has
+    /// no lattice: the cue stays at its `ms`.
+    pub fn resolve_cue_ms(&self, shown: &Self, ms: u32) -> u32 {
+        match (self.grid(), shown.grid()) {
+            (Some(claimant), Some(shown)) => claimant.resolve_cue_ms(&shown, ms),
+            _ => ms,
+        }
+    }
+
     /// The grid to snap and step with. The beat arithmetic lives in
     /// `music_primitives::BeatGrid`; this is only the way from the fact form.
     /// `None` for a grid of zero beats per bar, which is not a grid.

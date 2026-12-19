@@ -465,10 +465,54 @@ pub mod xml {
         pub rating: u32,
         /// The `<TEMPO>` anchors. Empty writes no `<TEMPO>`.
         pub tempo: TempoSet,
-        /// Cue points and loops. Empty vec produces no `<POSITION_MARK>` output.
-        pub position_marks: Vec<PositionMark>,
+        /// Cue points and loops, as rekordbox states them or not read. No marks produce no
+        /// `<POSITION_MARK>` output.
+        pub cues: Cues,
         /// The My Tags, in rekordbox's order. Stick only (`exportExt.pdb`); the XML has none.
         pub my_tags: Vec<MyTag>,
+    }
+
+    /// What a copy of a track says about rekordbox's cues. Not being able to read them is not
+    /// rekordbox saying there are none: an import restating rekordbox's cues leaves a copy that
+    /// is `Unread` out of the restating.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Cues {
+        /// The cues and loops rekordbox states (maybe none).
+        Stated(Vec<PositionMark>),
+        /// The cues could not be read (a stick track whose analysis file is missing or
+        /// unreadable): it says nothing, not even that there are none.
+        Unread,
+    }
+
+    impl Default for Cues {
+        /// No cues stated.
+        fn default() -> Self {
+            Self::Stated(Vec::new())
+        }
+    }
+
+    impl Cues {
+        /// The marks listed: none for cues that were not read.
+        pub fn marks(&self) -> &[PositionMark] {
+            match self {
+                Self::Stated(marks) => marks,
+                Self::Unread => &[],
+            }
+        }
+
+        /// The marks rekordbox states, to change; none for cues that were not read (they stay
+        /// unread: a mark can not be added to what was not read).
+        pub fn stated_mut(&mut self) -> Option<&mut Vec<PositionMark>> {
+            match self {
+                Self::Stated(marks) => Some(marks),
+                Self::Unread => None,
+            }
+        }
+
+        /// Does this say what rekordbox's cues are, even when there are none?
+        pub fn is_stated(&self) -> bool {
+            matches!(self, Self::Stated(_))
+        }
     }
 
     /// A rekordbox My Tag: a tag `name` in a `category`, such as "Genre" / "Techno".
@@ -801,7 +845,7 @@ pub mod xml {
             .iter()
             .filter_map(|a| Some((a, a.bpm.or(track.average_bpm)?)))
             .collect();
-        let has_children = !tempo.is_empty() || !track.position_marks.is_empty();
+        let has_children = !tempo.is_empty() || !track.cues.marks().is_empty();
         if has_children {
             out.push_str(">\n");
             for (a, bpm) in tempo {
@@ -813,7 +857,7 @@ pub mod xml {
                     a.beat_in_bar()
                 ));
             }
-            for mark in &track.position_marks {
+            for mark in track.cues.marks() {
                 write_position_mark(out, mark);
             }
             out.push_str("    </TRACK>\n");
@@ -862,7 +906,7 @@ pub mod xml {
                     location: "file://localhost/music/Test%20Track.aiff".to_string(),
                     tempo: TempoSet::default(),
                     rating: 0,
-                    position_marks: vec![],
+                    cues: Default::default(),
                     ..Default::default()
                 }],
                 playlists: vec![RekordboxPlaylist {
@@ -1098,7 +1142,7 @@ pub mod xml {
                     location: "file://localhost/music/nobpm.mp3".to_string(),
                     tempo: TempoSet::default(),
                     rating: 0,
-                    position_marks: vec![],
+                    cues: Default::default(),
                     ..Default::default()
                 }],
                 playlists: vec![],
@@ -1166,7 +1210,7 @@ pub mod xml {
                     location: "file://localhost/music/track.mp3".to_string(),
                     tempo: TempoSet::default(),
                     rating: 0,
-                    position_marks: vec![],
+                    cues: Default::default(),
                     ..Default::default()
                 }],
                 playlists: vec![],
@@ -1220,7 +1264,7 @@ pub mod xml {
                         ..Default::default()
                     }),
                     rating: 0,
-                    position_marks: vec![],
+                    cues: Default::default(),
                     ..Default::default()
                 }],
                 playlists: vec![],
@@ -1257,13 +1301,13 @@ pub mod xml {
                     location: "file://localhost/music/t.aiff".to_string(),
                     tempo: TempoSet::default(),
                     rating: 0,
-                    position_marks: vec![PositionMark {
+                    cues: Cues::Stated(vec![PositionMark {
                         name: "Loop".to_string(),
                         mark_type: 4,
                         start_seconds: 10.0,
                         end_seconds: Some(12.0),
                         num: 0,
-                    }],
+                    }]),
                     ..Default::default()
                 }],
                 playlists: vec![],
@@ -1305,13 +1349,13 @@ pub mod xml {
                     location: "file://localhost/music/t.aiff".to_string(),
                     tempo: TempoSet::default(),
                     rating: 0,
-                    position_marks: vec![PositionMark {
+                    cues: Cues::Stated(vec![PositionMark {
                         name: "Intro".to_string(),
                         mark_type: 0,
                         start_seconds: 5.5,
                         end_seconds: None,
                         num: -1,
-                    }],
+                    }]),
                     ..Default::default()
                 }],
                 playlists: vec![],
@@ -1543,13 +1587,15 @@ pub mod parse {
                                 let num = attr_str(&attrs, b"Num")
                                     .and_then(|s| s.parse::<i32>().ok())
                                     .unwrap_or(0);
-                                track.position_marks.push(PositionMark {
-                                    name,
-                                    mark_type,
-                                    start_seconds,
-                                    end_seconds,
-                                    num,
-                                });
+                                if let Some(marks) = track.cues.stated_mut() {
+                                    marks.push(PositionMark {
+                                        name,
+                                        mark_type,
+                                        start_seconds,
+                                        end_seconds,
+                                        num,
+                                    });
+                                }
                             }
                         }
                         _ => {}
@@ -1696,7 +1742,7 @@ pub mod parse {
             location,
             tempo: TempoSet::default(),
             rating,
-            position_marks: vec![],
+            cues: Default::default(),
             ..Default::default()
         });
         Ok(())
@@ -1969,7 +2015,7 @@ pub mod parse {
                     location: "file://localhost/music/Round%20Trip.flac".to_string(),
                     tempo: TempoSet::default(),
                     rating: 0,
-                    position_marks: vec![],
+                    cues: Default::default(),
                     ..Default::default()
                 }],
                 playlists: vec![RekordboxPlaylist {
@@ -2112,8 +2158,9 @@ pub mod parse {
 </DJ_PLAYLISTS>"#;
             let lib = parse_xml(xml).unwrap();
             let t = &lib.tracks[0];
-            assert_eq!(t.position_marks.len(), 2, "expected 2 position marks");
-            let mem_cue = &t.position_marks[0];
+            let marks = t.cues.marks();
+            assert_eq!(marks.len(), 2, "expected 2 position marks");
+            let mem_cue = &marks[0];
             assert_eq!(mem_cue.name, "Intro");
             assert_eq!(mem_cue.mark_type, 0);
             assert_eq!(mem_cue.num, -1);
@@ -2122,7 +2169,7 @@ pub mod parse {
                 "start should be 5.5"
             );
             assert!(mem_cue.end_seconds.is_none(), "memory cue has no end");
-            let hot_cue = &t.position_marks[1];
+            let hot_cue = &marks[1];
             assert_eq!(hot_cue.name, "Drop");
             assert_eq!(hot_cue.num, 0);
             assert!((hot_cue.start_seconds - 62.0).abs() < 1e-9);
@@ -2131,7 +2178,7 @@ pub mod parse {
         #[test]
         fn roundtrip_with_tempo_anchor_and_position_marks() {
             use super::super::xml::{
-                PositionMark, RekordboxLibrary, RekordboxTrack, TempoAnchor, TempoSet,
+                Cues, PositionMark, RekordboxLibrary, RekordboxTrack, TempoAnchor, TempoSet,
             };
 
             let original = RekordboxLibrary {
@@ -2170,7 +2217,7 @@ pub mod parse {
                         },
                     ]),
                     rating: 153,
-                    position_marks: vec![
+                    cues: Cues::Stated(vec![
                         // memory cue: Num=-1
                         PositionMark {
                             name: "Intro".to_string(),
@@ -2195,7 +2242,7 @@ pub mod parse {
                             end_seconds: Some(124.0),
                             num: 1,
                         },
-                    ],
+                    ]),
                     ..Default::default()
                 }],
                 playlists: vec![],
@@ -2228,23 +2275,24 @@ pub mod parse {
             assert_eq!(anchor.battito, Some(2));
 
             assert_eq!(t.rating, 153, "the rating survives the round-trip");
-            assert_eq!(t.position_marks.len(), 3, "all 3 marks survive round-trip");
+            let marks = t.cues.marks();
+            assert_eq!(marks.len(), 3, "all 3 marks survive round-trip");
 
-            let mem = &t.position_marks[0];
+            let mem = &marks[0];
             assert_eq!(mem.name, "Intro");
             assert_eq!(mem.mark_type, 0);
             assert_eq!(mem.num, -1);
             assert!((mem.start_seconds - 5.5).abs() < 1e-9);
             assert!(mem.end_seconds.is_none());
 
-            let hot = &t.position_marks[1];
+            let hot = &marks[1];
             assert_eq!(hot.name, "Drop");
             assert_eq!(hot.mark_type, 0);
             assert_eq!(hot.num, 0);
             assert!((hot.start_seconds - 62.0).abs() < 1e-9);
             assert!(hot.end_seconds.is_none());
 
-            let lp = &t.position_marks[2];
+            let lp = &marks[2];
             assert_eq!(lp.name, "Loop");
             assert_eq!(lp.mark_type, 4);
             assert_eq!(lp.num, 1);
@@ -2270,13 +2318,14 @@ pub mod parse {
   <PLAYLISTS><NODE Type="0" Name="ROOT" Count="0"/></PLAYLISTS>
 </DJ_PLAYLISTS>"#;
             let lib = parse_xml(xml).unwrap();
+            let marks = lib.tracks[0].cues.marks();
             assert_eq!(
-                lib.tracks[0].position_marks.len(),
+                marks.len(),
                 1,
                 "mark should be parsed despite unknown attrs"
             );
-            assert_eq!(lib.tracks[0].position_marks[0].name, "Hot");
-            assert_eq!(lib.tracks[0].position_marks[0].num, 0);
+            assert_eq!(marks[0].name, "Hot");
+            assert_eq!(marks[0].num, 0);
         }
 
         #[test]
@@ -2320,7 +2369,7 @@ pub mod parse {
   <PLAYLISTS><NODE Type="0" Name="ROOT" Count="0"/></PLAYLISTS>
 </DJ_PLAYLISTS>"#;
             let lib = parse_xml(xml).unwrap();
-            let mark = &lib.tracks[0].position_marks[0];
+            let mark = &lib.tracks[0].cues.marks()[0];
             assert_eq!(mark.name, "MyLoop");
             assert_eq!(mark.mark_type, 4);
             assert_eq!(mark.num, 2);
@@ -2330,11 +2379,32 @@ pub mod parse {
         }
 
         #[test]
+        fn marks_can_be_added_to_stated_cues_and_never_to_unread_ones() {
+            use super::super::xml::{Cues, PositionMark};
+            let mark = || PositionMark {
+                name: String::new(),
+                mark_type: 0,
+                start_seconds: 1.0,
+                end_seconds: None,
+                num: -1,
+            };
+            let mut stated = Cues::default();
+            stated.stated_mut().expect("stated").push(mark());
+            assert_eq!(stated, Cues::Stated(vec![mark()]));
+            assert_eq!(stated.marks().len(), 1);
+
+            let mut unread = Cues::Unread;
+            assert!(unread.stated_mut().is_none());
+            assert_eq!(unread, Cues::Unread, "still unread");
+            assert!(unread.marks().is_empty() && !unread.is_stated());
+        }
+
+        #[test]
         fn parse_self_closing_track_has_empty_position_marks() {
             // Self-closing TRACK (no children, no BPM) must have empty position_marks.
             let lib = parse_xml(SAMPLE_XML).unwrap();
             let t2 = &lib.tracks[1]; // the self-closing track in SAMPLE_XML
-            assert!(t2.position_marks.is_empty());
+            assert!(t2.cues.marks().is_empty());
             assert!(t2.tempo.is_empty());
         }
 
@@ -2654,7 +2724,7 @@ pub mod merge {
                         location: r.location,
                         tempo,
                         rating: r.rating,
-                        position_marks: r.position_marks,
+                        cues: crate::Cues::Stated(r.position_marks),
                         ..Default::default()
                     }
                 } else if let Some(mut existing_track) = existing_tracks_by_location.remove(loc) {
@@ -2761,7 +2831,7 @@ pub mod merge {
                 location: location.to_string(),
                 tempo: TempoSet::default(),
                 rating: 0,
-                position_marks: vec![],
+                cues: Default::default(),
                 ..Default::default()
             }
         }
@@ -3324,4 +3394,4 @@ pub use merge::{
 pub use parse::{parse_location, parse_xml, ParseError};
 pub use path_uri::path_to_file_uri;
 pub use tonality::key_to_tonality;
-pub use xml::{MyTag, RekordboxLibrary, RekordboxPlaylist, RekordboxTrack};
+pub use xml::{Cues, MyTag, RekordboxLibrary, RekordboxPlaylist, RekordboxTrack};

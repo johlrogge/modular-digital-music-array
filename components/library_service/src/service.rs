@@ -18,7 +18,7 @@ use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
     is_provenance_tracked, parse_lines, project, resolve_prefix, resolve_visible, retain_live,
     retract_matches, search, track_info, unresolved_error, visible, AlbumCovers, IndexedTrackInfo,
-    LineageLog, MusicFact, SkippedLines, Unresolved,
+    LineageLog, MusicFact, ShownGrid, SkippedLines, Unresolved,
 };
 #[cfg(test)]
 use library_projection::{apply_fact_to_track, blob_path_for, parse_fact_line, IndexedCue};
@@ -2469,7 +2469,9 @@ impl LibraryService {
 
             LibraryRequest::SetUserGrid { hash, grid, expect } => {
                 match self.set_user_grid(&hash, grid, expect) {
-                    Ok((shown, by)) => LibraryResponse::UserGridSet { shown, by },
+                    Ok(ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
                     Err(e) => LibraryResponse::Error(e),
                 }
             }
@@ -8268,7 +8270,7 @@ mod tests {
         let set = set_user_grid(&service, &hash, Some(bar_grid(-20)), Some(bar_grid(100)));
         assert!(matches!(
             set,
-            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::User) }
+            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::User), .. }
                 if g.first_beat_ms == -20
         ));
         assert_eq!(shown_grid(&service, &hash), (Some(-20), Some(GridBy::User)));
@@ -8276,7 +8278,7 @@ mod tests {
         let revert = set_user_grid(&service, &hash, None, Some(bar_grid(-20)));
         assert!(matches!(
             revert,
-            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::Rekordbox) }
+            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::Rekordbox), .. }
                 if g.first_beat_ms == 100
         ));
         assert_eq!(
@@ -8311,7 +8313,7 @@ mod tests {
         let stale = set_user_grid(&service, &hash, Some(bar_grid(5)), Some(bar_grid(99)));
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), by: Some(crate::ipc::GridBy::Rekordbox) })
+            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), by: Some(crate::ipc::GridBy::Rekordbox), .. })
                 if g.first_beat_ms == 100
         ));
         // Expecting no grid when there is one is as stale.

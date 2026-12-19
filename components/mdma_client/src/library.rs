@@ -9,8 +9,8 @@ use library_ipc_client::{
     interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
     interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
     ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
-    CoverSweepReport, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType,
-    FileIdentity, FileMatch, GridBy, IdentityBackfillScope, IdentityBackfillStart,
+    CoverSweepReport, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
+    FactType, FileIdentity, FileMatch, GridBy, IdentityBackfillScope, IdentityBackfillStart,
     IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSource,
     LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
     MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
@@ -833,16 +833,18 @@ fn interpret_track_unmarked(response: LibraryResponse) -> Result<Unmark, ClientE
     }
 }
 
-/// The grid a `SetUserGrid` leaves showing, and who it is by.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The grid a `SetUserGrid` leaves showing, who it is by, and the cues as they show with it
+/// (they follow their beats, ADR-059 §3).
+#[derive(Debug, Clone, PartialEq)]
 pub struct UserGrid {
     pub shown: Option<BeatGridInfo>,
     pub by: Option<GridBy>,
+    pub cues: Vec<CueInfo>,
 }
 
 fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, ClientError> {
     match response {
-        LibraryResponse::UserGridSet { shown, by } => Ok(UserGrid { shown, by }),
+        LibraryResponse::UserGridSet { shown, by, cues } => Ok(UserGrid { shown, by, cues }),
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(unexpected("SetUserGrid")),
     }
@@ -1049,18 +1051,21 @@ mod tests {
         let got = interpret_user_grid_set(LibraryResponse::UserGridSet {
             shown: None,
             by: None,
+            cues: vec![],
         });
         assert_eq!(
             got.unwrap(),
             UserGrid {
                 shown: None,
-                by: None
+                by: None,
+                cues: vec![]
             }
         );
         assert!(matches!(
             interpret_user_grid_set(LibraryResponse::Error(ProtocolError::GridChanged {
                 shown: None,
-                by: None
+                by: None,
+                cues: vec![]
             })),
             Err(ClientError::Protocol(ProtocolError::GridChanged { .. }))
         ));

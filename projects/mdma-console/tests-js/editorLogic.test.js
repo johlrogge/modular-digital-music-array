@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -397,10 +397,22 @@ Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none
   // A bar or phrase start is at the cursor; the expectation names beat 1 as well as the anchor.
   eq(gridEdit({ grid: "bar" }, grid, 1234.4), { op: "bar", at_ms: 1234, expect });
   eq(gridEdit({ grid: "phrase" }, { ...grid, beat_one: 3 }, 5000), { op: "phrase", at_ms: 5000, expect: { ...expect, beat_one: 3 } });
+  // Half a beat is a direction: the node knows how long it is (no beat maths here).
+  eq(gridEdit({ grid: "half", dir: -1, n: 3 }, grid), { op: "half_beat", dir: -1, expect });
+  eq(gridEdit({ grid: "half", dir: 1, n: 1 }, grid), { op: "half_beat", dir: 1, expect });
   eq(gridEdit({ grid: "bar" }, null, 10), { op: "bar", at_ms: 10, expect: null });
   eq(gridEdit({ grid: "revert" }, null), { op: "revert", expect: null });
   eq(gridEdit({ move: "beat", dir: 1, n: 1 }, grid), null);
   eq(gridEdit("click", grid), null);
+});
+
+Deno.test("editShown: the grid and the cues the node says show after an edit, from a 200 or a 409", () => {
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  eq(editShown({ ok: true, value: { grid: { first_beat_ms: 5 }, cues } }), { grid: { first_beat_ms: 5 }, cues });
+  eq(editShown({ ok: false, error: { body: { reason: "grid_changed", grid: { first_beat_ms: 7 }, cues } } }), { grid: { first_beat_ms: 7 }, cues });
+  eq(editShown({ ok: true, value: { grid: null, cues: [] } }), { grid: null, cues: [] }); // no grid is a grid to draw
+  eq(editShown({ ok: false, error: { body: { error: "boom" } } }).grid, undefined); // nothing to redraw
+  eq(editShown({ ok: false, error: null }).grid, undefined);
 });
 
 Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {

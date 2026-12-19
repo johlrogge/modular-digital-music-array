@@ -2999,7 +2999,7 @@ mod tests {
                 location: loc_mixed.clone(),
                 tempo: TempoSet::default(),
                 rating: 0,
-                position_marks: vec![],
+                cues: Default::default(),
                 ..Default::default()
             }],
             playlists: vec![],

@@ -3,7 +3,7 @@
 //! back, the way the real one does.
 
 use library_ipc_client::{
-    user_fact_source, ContentHash, CueInfo, EnergyLevel, FactSource, GridBy, LibraryRequest,
+    user_fact_source, ContentHash, EnergyLevel, FactSource, GridBy, LibraryRequest,
     LibraryResponse, MusicValue, OpaqueValue, OpenMusicValue, ProtocolError, ServiceFactList,
     ServiceKey, TrackInfo,
 };
@@ -67,25 +67,26 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
                 }
             }
             MusicValue::Energy(energy) => t.energy = Some(energy),
-            MusicValue::MemoryCue {
-                position_ms,
-                kind,
-                label,
-                index,
-            } => {
-                let cue = CueInfo {
-                    position_ms,
-                    kind,
-                    label,
-                    index,
-                };
-                if !t.memory_cues.contains(&cue) {
-                    t.memory_cues.push(cue);
-                }
-            }
             _ => {}
         }
     }
+    // The view shows each cue on its beat through its claimant's grid (ADR-059 §3), by the
+    // projection's own rule (`resolve_cues`) over the same (value, source) assertions.
+    let held: Vec<(MusicValue, FactSource)> = facts
+        .iter()
+        .filter_map(|(fact, source)| match fact {
+            OpenMusicValue::Known(value) => Some((value.clone(), source.clone())),
+            OpenMusicValue::Unknown(_) => None,
+        })
+        .collect();
+    let claimed =
+        library_projection::live_cues_of(&held, &library_ipc_client::rekordbox_source(""));
+    t.rekordbox_cues = library_projection::claimed_with_shown(claimed, &held, t.beat_grid.as_ref());
+    let raw = library_projection::live_cues(&held);
+    t.memory_cues = library_projection::resolve_cues(&raw, &held, t.beat_grid.as_ref())
+        .into_iter()
+        .map(Into::into)
+        .collect();
     t
 }
 

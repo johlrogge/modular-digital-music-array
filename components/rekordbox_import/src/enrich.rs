@@ -8,9 +8,9 @@
 
 use crate::grid::{describe, last_import_grid, plan_grid_action, GridAction};
 use crate::metadata::{self, Fact};
-use crate::precision::ImportInput;
+use crate::precision::{ImportInput, Precision};
 use crate::report::track_ref;
-use library_ipc_client::{Bpm, ContentHash, Key, LayerName, TrackInfo};
+use library_ipc_client::{Bpm, ClaimedCue, ContentHash, CueInfo, Key, LayerName, TrackInfo};
 use music_facts::{BeatGrid, MusicValue};
 use rekordbox_import_report::{
     Change, ChangeAction, ChangeWhy, FactKind, FactTallies, Kinds, Section, TrackRef, Warning,
@@ -249,6 +249,81 @@ fn value(
     }
 }
 
+/// `cue` as the cue it states, when it is one.
+fn incoming_cue(cue: &MusicValue) -> Option<CueInfo> {
+    match cue {
+        MusicValue::MemoryCue {
+            position_ms,
+            kind,
+            label,
+            index,
+        } => Some(CueInfo {
+            position_ms: *position_ms,
+            kind: kind.clone(),
+            label: label.clone(),
+            index: *index,
+        }),
+        _ => None,
+    }
+}
+
+/// Are `incoming` and `held` the same cue but for the position: the same kind, slot and label?
+/// An incoming cue without a label matches whatever label the held one has (USB sticks carry no
+/// cue names).
+fn same_cue_but_position(precision: Precision, incoming: &CueInfo, held: &CueInfo) -> bool {
+    precision.same_cue_kind(&incoming.kind, &held.kind)
+        && (incoming.label.is_none() || held.label == incoming.label)
+        && held.index == incoming.index
+}
+
+/// Does `incoming` state `claim`, rekordbox's cue: the same kind, label and slot at the place
+/// rekordbox claimed it, or (unless the grid is rewritten, when claims and incoming cues are both
+/// in the new grid's terms and meet raw) at the place the library shows it (a stick made from
+/// the library)?
+fn states_claim(
+    precision: Precision,
+    incoming: &CueInfo,
+    claim: &ClaimedCue,
+    rewrites_grid: bool,
+) -> bool {
+    let stated_at = |ms: u32| precision.same_ms(incoming.position_ms, ms);
+    same_cue_but_position(precision, incoming, &claim.claimed)
+        && (stated_at(claim.claimed.position_ms)
+            || (!rewrites_grid && stated_at(claim.shown.position_ms)))
+}
+
+/// Is `incoming` a cue the library shows, among `shown`? The library shows its cues on its beats
+/// (ADR-059 §3). An incoming cue is current where the library shows it (a stick made from the
+/// library), or where rekordbox claimed the cue shown: the stick that gave the cues, after the
+/// grid was shifted in MDMA.
+fn is_current_cue(
+    precision: Precision,
+    track: &TrackInfo,
+    incoming: &CueInfo,
+    shown: &[CueInfo],
+) -> bool {
+    shown.iter().any(|c| {
+        same_cue_but_position(precision, incoming, c)
+            && (precision.same_ms(incoming.position_ms, c.position_ms)
+                || track.rekordbox_cues.iter().any(|claim| {
+                    claim.shown == *c
+                        && precision.same_ms(incoming.position_ms, claim.claimed.position_ms)
+                }))
+    })
+}
+
+/// The cues the library shows, but for the ones whose rekordbox claim is `retired` (and still
+/// live: a claim already retracted is not shown any more).
+fn shown_without(track: &TrackInfo, retired: &[ClaimedCue]) -> Vec<CueInfo> {
+    let mut shown = track.memory_cues.clone();
+    for claim in retired.iter().filter(|c| track.rekordbox_cues.contains(c)) {
+        if let Some(at) = shown.iter().position(|c| *c == claim.shown) {
+            shown.remove(at);
+        }
+    }
+    shown
+}
+
 /// The failing write of `change`, as a warning.
 fn write_failed(change: &Change, error: String) -> Warning {
     Warning {
@@ -384,6 +459,7 @@ impl Enricher<'_> {
             return;
         };
         let group = track_ref(first);
+        let mut retired: Vec<ClaimedCue> = Vec::new();
         if let Some(energy) = energy.as_deref_mut() {
             energy.note_copies(copies.iter().map(|track| (*track, entity)));
         }
@@ -400,7 +476,20 @@ impl Enricher<'_> {
                 existing.and_then(|t| t.beat_grid.as_ref()),
                 self.input.precision,
             );
-            self.track(rb_track, entity, existing, grid_action, &group, report);
+            // Rekordbox's cues are restated once per library track, by its first fresh copy,
+            // against the cues of all copies; the later copies see them as retracted.
+            if at == settled {
+                retired = self.retire_cues(report, entity, &group, existing, &grid_action, copies);
+            }
+            self.track(
+                rb_track,
+                entity,
+                existing,
+                grid_action,
+                &retired,
+                &group,
+                report,
+            );
             if at == settled && self.kinds.includes(Section::Metadata) {
                 self.metadata(copies, entity, &fetched, &group, report);
             }
@@ -419,12 +508,14 @@ impl Enricher<'_> {
 
     /// The facts of one matched rekordbox track. `existing` is the library track as it is
     /// now (none when it could not be fetched: everything is then written).
+    #[allow(clippy::too_many_arguments)]
     fn track(
         &self,
         rb_track: &RekordboxTrack,
         hash: &ContentHash,
         existing: Option<&TrackInfo>,
         grid_action: GridAction,
+        retired: &[ClaimedCue],
         group: &TrackRef,
         report: &mut EnrichReport,
     ) {
@@ -489,29 +580,18 @@ impl Enricher<'_> {
 
         // Guard: a cue that already exists in the projection is not written. An incoming
         // cue without a label matches whatever label the existing cue has (USB sticks
-        // carry no cue names).
-        let precision = self.input.precision;
+        // carry no cue names). The cues about to be retracted do not count as existing.
+        let shown_now = existing.map(|t| shown_without(t, retired));
         let cues = if self.kinds.includes(Section::Cue) {
-            rekordbox_roundtrip::cues_from_position_marks(&rb_track.position_marks)
+            rekordbox_roundtrip::cues_from_position_marks(rb_track.cues.marks())
         } else {
             Vec::new()
         };
         for cue in cues {
-            let already_current = match (&cue, existing) {
-                (
-                    MusicValue::MemoryCue {
-                        position_ms,
-                        kind,
-                        label,
-                        index,
-                    },
-                    Some(t),
-                ) => t.memory_cues.iter().any(|c| {
-                    precision.same_ms(*position_ms, c.position_ms)
-                        && precision.same_cue_kind(kind, &c.kind)
-                        && (label.is_none() || c.label == *label)
-                        && c.index == *index
-                }),
+            let already_current = match (incoming_cue(&cue), existing, &shown_now) {
+                (Some(incoming), Some(t), Some(shown)) => {
+                    is_current_cue(self.input.precision, t, &incoming, shown)
+                }
                 _ => false,
             };
             if already_current {
@@ -519,6 +599,110 @@ impl Enricher<'_> {
             } else {
                 let change = value(&who, hash, FactKind::Cue, None, cue.to_string());
                 self.put(report, hash, change, cue);
+            }
+        }
+    }
+
+    /// The cues rekordbox claimed that rekordbox no longer states, and so are retracted: an
+    /// import restates rekordbox's cues (ADR-059 §3), so a cue it dropped or moved goes, and the
+    /// moved one is written as the new claim. Only rekordbox's claims are looked at: a cue of
+    /// another source stays, and a cue the input cannot express (a stick has hot cues A to C
+    /// only) is not one rekordbox dropped. `copies` are all the rekordbox copies of the library
+    /// track: a cue any of them states stays. A copy whose cues could not be read
+    /// ([`Cues::Unread`]) states nothing and says nothing: when no copy stated its cues,
+    /// nothing is retracted. Retracted first, as a superseded grid is, and listed.
+    ///
+    /// A claim is stated by an incoming cue of the same kind, label and slot at the same place
+    /// ([`states_claim`]); when the grid is rewritten by this import, claims and incoming cues
+    /// are both in the new grid's terms and meet raw.
+    fn retire_cues(
+        &self,
+        report: &mut EnrichReport,
+        hash: &ContentHash,
+        who: &TrackRef,
+        existing: Option<&TrackInfo>,
+        grid_action: &GridAction,
+        copies: &[&RekordboxTrack],
+    ) -> Vec<ClaimedCue> {
+        let Some(t) = existing.filter(|_| self.kinds.includes(Section::Cue)) else {
+            return Vec::new();
+        };
+        let precision = self.input.precision;
+        let rewrites_grid = matches!(grid_action, GridAction::Write { .. });
+        let stated: Vec<&&RekordboxTrack> =
+            copies.iter().filter(|copy| copy.cues.is_stated()).collect();
+        if stated.is_empty() {
+            return Vec::new();
+        }
+        let incoming: Vec<CueInfo> = stated
+            .iter()
+            .flat_map(|copy| rekordbox_roundtrip::cues_from_position_marks(copy.cues.marks()))
+            .filter_map(|cue| incoming_cue(&cue))
+            .collect();
+        let stale: Vec<ClaimedCue> = t
+            .rekordbox_cues
+            .iter()
+            .filter(|claim| self.input.states_slot(claim.claimed.index))
+            .filter(|claim| {
+                !incoming
+                    .iter()
+                    .any(|q| states_claim(precision, q, claim, rewrites_grid))
+            })
+            .cloned()
+            .collect();
+        for claim in &stale {
+            self.retract_cue(report, hash, who, &claim.claimed);
+        }
+        stale
+    }
+
+    /// Retract `claim`, rekordbox's cue, and list it; a dry run lists it once.
+    fn retract_cue(
+        &self,
+        report: &mut EnrichReport,
+        hash: &ContentHash,
+        who: &TrackRef,
+        claim: &CueInfo,
+    ) {
+        let cue = MusicValue::MemoryCue {
+            position_ms: claim.position_ms,
+            kind: claim.kind.clone(),
+            label: claim.label.clone(),
+            index: claim.index,
+        };
+        let change = Change::Value {
+            track: who.clone(),
+            entity: hash.as_str().to_string(),
+            kind: FactKind::Cue,
+            action: ChangeAction::Retract,
+            old: Some(cue.to_string()),
+            new: None,
+            why: None,
+        };
+        let retracted = if self.dry_run {
+            let planned = (hash.clone(), FactKind::Cue, Some(format!("retract {cue}")));
+            Ok(self.planned.borrow_mut().insert(planned))
+        } else {
+            self.library.retract_fact_as(hash, cue, &self.input.source)
+        };
+        match retracted {
+            Ok(true) => {
+                report.facts.cues.applied += 1;
+                report.changes.push(change);
+            }
+            // Nothing to retract: already gone, or a duplicate of a dry run's plan.
+            Ok(false) => {}
+            Err(e) => {
+                report.note_failure(&e);
+                report.warnings.push(Warning {
+                    track: Some(who.clone()),
+                    kind: WarningKind::FactRetractFailed {
+                        fact: FactKind::Cue,
+                        error: e.to_string(),
+                        before_write: false,
+                    },
+                });
+                report.facts.cues.failed += 1;
             }
         }
     }

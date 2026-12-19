@@ -10,8 +10,8 @@ use crate::{
 };
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
-    Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier, TrackInfo,
-    TrackQuery, TrackState,
+    Bpm, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier, TrackInfo, TrackQuery,
+    TrackState,
 };
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
@@ -139,19 +139,11 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         added: t.added_at.map(|dt| dt.to_rfc3339()),
         started: t.last_started.map(|dt| dt.to_rfc3339()),
         stopped: t.last_stopped.map(|dt| dt.to_rfc3339()),
-        memory_cues: t
-            .memory_cues
-            .iter()
-            .map(|c| CueInfo {
-                position_ms: c.position_ms,
-                kind: c.kind.clone(),
-                label: c.label.clone(),
-                index: c.index,
-            })
-            .collect(),
+        memory_cues: t.shown_cues(),
         beat_grid: t.beat_grid,
         beat_grid_by: t.beat_grid.and(t.beat_grid_by()),
         rekordbox_beat_grid: t.latest_grid_by(library_ipc_protocol::GridBy::Rekordbox),
+        rekordbox_cues: t.claimed_cues_of(&library_ipc_protocol::rekordbox_source("")),
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),

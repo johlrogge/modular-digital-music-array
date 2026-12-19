@@ -857,13 +857,13 @@ mod enrich_tests {
                 Bpm::from_f32(128.0).unwrap(),
                 4,
             ))),
-            position_marks: vec![PositionMark {
+            cues: rekordbox_xml::Cues::Stated(vec![PositionMark {
                 name: String::new(),
                 mark_type: 0,
                 start_seconds: 1.0,
                 end_seconds: None,
                 num: -1,
-            }],
+            }]),
             ..RekordboxTrack::default()
         }
     }
@@ -983,13 +983,13 @@ mod enrich_tests {
     /// `rb` with its one cue replaced by a memory cue named `name` at 32000 ms.
     fn rb_cue(name: &str) -> RekordboxTrack {
         let mut track = rb("Someone", 500);
-        track.position_marks = vec![PositionMark {
+        track.cues = rekordbox_xml::Cues::Stated(vec![PositionMark {
             name: name.to_string(),
             mark_type: 0,
             start_seconds: 32.0,
             end_seconds: None,
             num: -1,
-        }];
+        }]);
         track
     }
 
@@ -1005,14 +1005,31 @@ mod enrich_tests {
         assert_eq!(cue_writes_of_second("Drop", ""), 0);
     }
 
+    /// A relabelled cue is a new claim: the old one is retracted (an import restates rekordbox's
+    /// cues), so one retract and one write.
     #[test]
     fn two_different_labels_at_one_position_are_still_a_write() {
-        assert_eq!(cue_writes_of_second("Drop", "Break"), 1);
+        assert_eq!(cue_writes_of_second("Drop", "Break"), 2);
+    }
+
+    /// A dry run predicts the real run's retract, lists it, and writes nothing.
+    #[test]
+    fn a_dry_run_predicts_the_cue_retract_and_lists_it() {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb_cue("Drop")], false);
+        let before = lib.write_count();
+        let dry = lib.enrich(&[rb_cue("Break")], true);
+        assert_eq!(lib.write_count(), before, "a dry run writes nothing");
+        assert_eq!(dry.facts.cues.applied, 2);
+        let said = said(&dry, true).out.join("\n");
+        assert!(said.contains("[dry-run] Would retract"), "{said}");
+        let real = lib.enrich(&[rb_cue("Break")], false);
+        assert_eq!(real.facts.cues, dry.facts.cues);
     }
 
     #[test]
     fn a_labelled_cue_over_an_unlabelled_one_is_a_write() {
-        assert_eq!(cue_writes_of_second("", "Drop"), 1);
+        assert_eq!(cue_writes_of_second("", "Drop"), 2);
     }
 
     #[test]
@@ -1543,7 +1560,10 @@ mod enrich_tests {
     fn a_cue_that_agrees_within_the_incoming_precision_writes_nothing() {
         let at = |start_seconds: f64| {
             let mut track = rb("Someone", 500);
-            track.position_marks[0].start_seconds = start_seconds;
+            track.cues = rekordbox_xml::Cues::Stated(vec![PositionMark {
+                start_seconds,
+                ..track.cues.marks()[0].clone()
+            }]);
             track
         };
         let lib = FakeLibrary::new();
@@ -1554,7 +1574,8 @@ mod enrich_tests {
         let agrees = lib.enrich_from(&[at(32.000)], false, coarse.clone());
         assert_eq!(agrees.facts.cues, tally(0, 1));
         let differs = lib.enrich_from(&[at(32.020)], false, coarse);
-        assert_eq!(differs.facts.cues, tally(1, 0));
+        // The old cue is no longer stated: retracted, and the new one written.
+        assert_eq!(differs.facts.cues, tally(2, 0));
     }
 
     #[test]
@@ -1790,7 +1811,7 @@ mod enrich_tests {
     // ── the stick input (ADR-057): a stick built in memory, the node's answers faked ─────
 
     use crate::ladder::Bucket;
-    use crate::stick::{resolve, stick_of, Skip};
+    use crate::stick::{resolve, stick_keeping, stick_of, Skip};
 
     /// The node has this very file.
     fn same_file() -> Bucket {
@@ -2136,6 +2157,18 @@ mod enrich_tests {
         lib: &FakeLibrary,
         edit: impl FnOnce(&mut cdj_media::export::NewTrack),
     ) -> (pioneer_import::StickCollection, HashMap<String, Bucket>) {
+        (
+            stick_of(vec![stick_track_of_library(lib, edit)]),
+            HashMap::from([(path_of("Roundtrip"), same_file())]),
+        )
+    }
+
+    /// The stick's track `pioneer_export` makes of the library track as it shows now, changed by
+    /// `edit`.
+    fn stick_track_of_library(
+        lib: &FakeLibrary,
+        edit: impl FnOnce(&mut cdj_media::export::NewTrack),
+    ) -> cdj_media::export::NewTrack {
         use pioneer_export::{map_track, AiffAudio, Day, KeyNotation, StickTrack};
 
         let info = lib.backend.get_track(&hash()).expect("the track");
@@ -2158,10 +2191,7 @@ mod enrich_tests {
         .expect("a track for the stick");
         let mut track = mapped.track;
         edit(&mut track);
-        (
-            stick_of(vec![track]),
-            HashMap::from([(path_of("Roundtrip"), same_file())]),
-        )
+        track
     }
 
     /// What a real rekordbox stick holds: the true fractional lattice (first beat at `t0` ms,
@@ -2545,6 +2575,418 @@ mod enrich_tests {
         }
     }
 
+    /// rekordbox's cues, in rekordbox's terms (ADR-059 §3), under the rekordbox grid.
+    fn seed_rekordbox_cues(lib: &FakeLibrary) {
+        for (position_ms, kind, index) in [
+            (2_000, CueKind::Hot, Some(1)),
+            (3_001, CueKind::Memory, None),
+        ] {
+            lib.seed(
+                &hash(),
+                MusicValue::MemoryCue {
+                    position_ms,
+                    kind,
+                    label: None,
+                    index,
+                },
+                rekordbox_source("0"),
+            );
+        }
+    }
+
+    /// ADR-059 §3, §7, §8: the cues of a nudged grid follow their beats; a stick made
+    /// afterwards names them where they now show, and importing it back writes nothing
+    /// (not a second shift, not a cue fact).
+    #[test]
+    fn a_stick_of_a_shifted_grid_names_the_cues_where_they_show_and_reads_back_as_nothing() {
+        for nudged in [520, 420] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox_grid(&lib, 500);
+            seed_rekordbox_cues(&lib);
+            seed_user_grid(&lib, nudged);
+            let shown: Vec<u32> = lib
+                .backend
+                .get_track(&hash())
+                .unwrap()
+                .memory_cues
+                .iter()
+                .map(|c| c.position_ms)
+                .collect();
+            let by = nudged - 500;
+            let moved = |ms: u32| u32::try_from(i64::from(ms) + i64::from(by)).unwrap();
+            assert!(
+                shown.contains(&moved(2_000)) && shown.contains(&moved(3_001)),
+                "{nudged} {shown:?}"
+            );
+            let (stick, states) = stick_of_library(&lib);
+            let before = shown_cues(&lib);
+
+            let run = crate::test_support::run_stick(
+                &lib,
+                &stick,
+                &states,
+                ladder,
+                data::Selection::default(),
+            );
+            assert_eq!(lib.write_count(), 0, "{nudged}\n{}\n{}", run.out, run.err);
+            assert_eq!(
+                shown_cues(&lib),
+                before,
+                "{nudged}: the cues show as before"
+            );
+            assert!(
+                run.out.contains(
+                    "Memory cues  applied 0, unchanged 4, kept local 0 (conflict), \
+                     kept MDMA edit 0, failed 0"
+                ),
+                "{nudged}\n{}",
+                run.out
+            );
+        }
+    }
+
+    /// The stick of the grid as rekordbox gave it, imported after the user shifted the grid:
+    /// the grid edit stays and so do the cues, which show shifted; nothing is written.
+    #[test]
+    fn the_stick_that_gave_the_cues_reads_back_as_nothing_after_a_shift() {
+        for nudged in [520, 420] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox_grid(&lib, 500);
+            seed_rekordbox_cues(&lib);
+            let (stick, states) = stick_of_library(&lib);
+            seed_user_grid(&lib, nudged);
+            let before = shown_cues(&lib);
+
+            let run = crate::test_support::run_stick(
+                &lib,
+                &stick,
+                &states,
+                ladder,
+                data::Selection::default(),
+            );
+            assert_eq!(lib.write_count(), 0, "{nudged}\n{}\n{}", run.out, run.err);
+            assert_eq!(
+                shown_cues(&lib),
+                before,
+                "{nudged}: the cues show as before"
+            );
+            assert!(
+                run.out.contains(
+                    "Beat grid    applied 0, unchanged 0, kept local 0 (conflict), \
+                     kept MDMA edit 1, failed 0"
+                ),
+                "{nudged}\n{}",
+                run.out
+            );
+        }
+    }
+
+    /// The cues the library shows now, in its order.
+    fn shown_cues(lib: &FakeLibrary) -> Vec<library_ipc_client::CueInfo> {
+        lib.backend.get_track(&hash()).unwrap().memory_cues
+    }
+
+    /// The positions the library shows its cues at now, sorted.
+    fn shown_positions(lib: &FakeLibrary) -> Vec<u32> {
+        let mut shown: Vec<u32> = shown_cues(lib).iter().map(|c| c.position_ms).collect();
+        shown.sort_unstable();
+        shown
+    }
+
+    /// Imports the stick of `other` into `lib`.
+    fn import_stick_of(lib: &FakeLibrary, other: &FakeLibrary) -> crate::test_support::StickRun {
+        let (stick, states) = stick_of_library(other);
+        crate::test_support::run_stick(lib, &stick, &states, ladder, data::Selection::default())
+    }
+
+    /// A library with the track, rekordbox's grid at `first_beat_ms` and no cue of rekordbox's.
+    fn library_with_rekordbox_grid(first_beat_ms: i32) -> FakeLibrary {
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        seed_rekordbox_grid(&lib, first_beat_ms);
+        lib
+    }
+
+    /// V4 finding 1: the rekordbox grid and rekordbox's cues change in one import. The old cues
+    /// were claimed under the old grid; resolved against the new one they would slide back to
+    /// their raw positions. An import restates rekordbox's cues: the ones it no longer states go.
+    #[test]
+    fn a_changed_rekordbox_grid_and_cues_in_one_import_do_not_unshift_the_old_cues() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib); // rekordbox cues 2000 (hot 1) and 3001 (memory)
+        seed_user_grid(&lib, 520); // they show at 2020 and 3021
+                                   // The stick of a library whose rekordbox grid is 530 and cues 2020 / 3021.
+        let other = library_with_rekordbox_grid(530);
+        for (position_ms, kind, index) in [
+            (2_020, CueKind::Hot, Some(1)),
+            (3_021, CueKind::Memory, None),
+        ] {
+            other.seed(
+                &hash(),
+                MusicValue::MemoryCue {
+                    position_ms,
+                    kind,
+                    label: None,
+                    index,
+                },
+                rekordbox_source("0"),
+            );
+        }
+        let run = import_stick_of(&lib, &other);
+        let shown = shown_positions(&lib);
+        assert!(
+            shown.contains(&2_020) && shown.contains(&3_021),
+            "{shown:?}\n{}\n{}",
+            run.out,
+            run.err
+        );
+        // The old cues were at 2020 / 3021 before the import; they must not fall back to raw
+        // 2000 / 3001.
+        assert!(
+            !shown.contains(&2_000) && !shown.contains(&3_001),
+            "{shown:?}"
+        );
+    }
+
+    /// A rekordbox cue the stick does not have is retracted, as the rekordbox source.
+    #[test]
+    fn a_rekordbox_cue_absent_from_the_stick_is_retracted() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let other = library_with_rekordbox_grid(500);
+        other.seed(
+            &hash(),
+            MusicValue::MemoryCue {
+                position_ms: 3_001,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            rekordbox_source("0"),
+        );
+
+        let run = import_stick_of(&lib, &other);
+        assert_eq!(
+            shown_positions(&lib),
+            vec![777, 1_234, 3_001],
+            "{}",
+            run.out
+        );
+        let writes = lib.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}\n{}", run.out);
+        assert!(
+            matches!(
+                &writes[0],
+                LibraryRequest::RetractFact {
+                    fact: library_ipc_client::OpenMusicValue::Known(MusicValue::MemoryCue {
+                        position_ms: 2_000,
+                        ..
+                    }),
+                    source: Some(source),
+                    ..
+                } if source.same_source(&rekordbox_source("0"))
+            ),
+            "{writes:?}"
+        );
+        assert!(
+            run.out.contains("Memory cues  applied 1,"),
+            "the retract is reported with the cue changes\n{}",
+            run.out
+        );
+    }
+
+    /// Only rekordbox's claims are restated: the user's cues (and any other source's) stay,
+    /// whatever the stick holds.
+    #[test]
+    fn a_cue_of_another_source_survives_an_import_that_retracts_rekordboxs() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let before_user: Vec<u32> = vec![777, 1_234];
+        // The stick's library has the user's cues and none of rekordbox's.
+        let other = library_with_rekordbox_grid(500);
+
+        import_stick_of(&lib, &other);
+        let shown = shown_positions(&lib);
+        assert_eq!(shown, before_user, "only the user's cues are left");
+        assert!(
+            lib.writes().iter().all(|request| matches!(
+                request,
+                LibraryRequest::RetractFact { source: Some(source), .. }
+                    if source.same_source(&rekordbox_source("0"))
+            )),
+            "only rekordbox's claims are retracted: {:?}",
+            lib.writes()
+        );
+        assert_eq!(lib.write_count(), 2);
+    }
+
+    /// An import is idempotent: the stick the library's cues came from retracts nothing, and
+    /// after the import of a changed stick, the same stick again writes nothing.
+    #[test]
+    fn an_unchanged_stick_reimported_retracts_nothing() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let run = import_stick_of(&lib, &lib);
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+
+        let other = library_with_rekordbox_grid(530);
+        other.seed(
+            &hash(),
+            MusicValue::MemoryCue {
+                position_ms: 2_020,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            rekordbox_source("0"),
+        );
+        import_stick_of(&lib, &other);
+        let written = lib.write_count();
+        let shown = shown_cues(&lib);
+        let again = import_stick_of(&lib, &other);
+        assert_eq!(lib.write_count(), written, "{}\n{}", again.out, again.err);
+        assert_eq!(shown_cues(&lib), shown);
+    }
+
+    /// How many cues the library was sent a retract of.
+    fn cue_retracts(lib: &FakeLibrary) -> usize {
+        use library_ipc_client::OpenMusicValue;
+        lib.writes()
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    LibraryRequest::RetractFact {
+                        fact: OpenMusicValue::Known(MusicValue::MemoryCue { .. }),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// A copy of the one library track at rekordbox grid `first_beat_ms`, stating `marks`.
+    fn copy_stating(first_beat_ms: i32, marks: Vec<PositionMark>) -> RekordboxTrack {
+        RekordboxTrack {
+            cues: rekordbox_xml::Cues::Stated(marks),
+            ..rb("Someone", first_beat_ms)
+        }
+    }
+
+    /// A hot cue (`num` is its slot) or, with `num` -1, a memory cue, at `start_seconds`.
+    fn cue_mark(num: i32, start_seconds: f64) -> PositionMark {
+        PositionMark {
+            name: String::new(),
+            mark_type: 0,
+            start_seconds,
+            end_seconds: None,
+            num,
+        }
+    }
+
+    /// Not being able to read a stick track's cues is not rekordbox saying it has none: a stick
+    /// track whose analysis file is missing retracts none of rekordbox's cues, and the warning
+    /// is still there.
+    #[test]
+    fn a_stick_track_whose_analysis_file_is_missing_retracts_no_rekordbox_cue() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let track = stick_track_of_library(&lib, |_| {});
+        let stick = stick_keeping(vec![track], |path| !path.as_str().ends_with(".DAT"));
+        assert!(
+            matches!(
+                stick.warnings.as_slice(),
+                [pioneer_import::StickWarning::MissingAnalysis { .. }]
+            ),
+            "{:?}",
+            stick.warnings
+        );
+        let states = HashMap::from([(path_of("Roundtrip"), same_file())]);
+
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(
+            run.summary.counts.applied, 1,
+            "the track is imported all the same\n{}\n{}",
+            run.out, run.err
+        );
+        assert_eq!(cue_retracts(&lib), 0, "{}\n{}", run.out, run.err);
+        assert_eq!(shown_positions(&lib), vec![777, 1_234, 2_000, 3_001]);
+    }
+
+    /// A copy whose cues could not be read, next to copies that state theirs.
+    fn copy_unread(first_beat_ms: i32) -> RekordboxTrack {
+        RekordboxTrack {
+            cues: rekordbox_xml::Cues::Unread,
+            ..rb("Someone", first_beat_ms)
+        }
+    }
+
+    /// An unread copy does not block the restating by the others: the stated copy that has no
+    /// cues says rekordbox has none, so both claims go.
+    #[test]
+    fn an_unread_copy_next_to_a_copy_stating_no_cues_retracts_the_claims() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let copies = [copy_unread(500), copy_stating(500, vec![])];
+        lib.enrich_from(&copies, false, stick_input());
+        assert_eq!(cue_retracts(&lib), 2, "{:?}", lib.writes());
+    }
+
+    /// An unread copy takes nothing away from what the others state.
+    #[test]
+    fn an_unread_copy_next_to_a_copy_stating_the_cues_retracts_nothing() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let copies = [
+            copy_unread(500),
+            copy_stating(500, vec![cue_mark(1, 2.0), cue_mark(-1, 3.001)]),
+        ];
+        lib.enrich_from(&copies, false, stick_input());
+        assert_eq!(cue_retracts(&lib), 0, "{:?}", lib.writes());
+    }
+
+    /// The library track has two copies on the stick and only one states the cues: a cue any
+    /// copy states stays (the cues shown on the user's grid).
+    #[test]
+    fn a_cue_one_of_two_copies_states_is_not_retracted_where_it_shows() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib); // claimed 2000 (hot 1) and 3001 (memory)
+        seed_user_grid(&lib, 520); // shown 2020 and 3021
+        let copies = [
+            copy_stating(500, vec![]),
+            copy_stating(500, vec![cue_mark(1, 2.02), cue_mark(-1, 3.021)]),
+        ];
+        let report = lib.enrich_from(&copies, false, stick_input());
+        assert_eq!(cue_retracts(&lib), 0, "{:?}", lib.writes());
+        assert_eq!(report.facts.cues, tally(0, 2));
+    }
+
+    /// The same where this import rewrites the grid: the cues meet the claims raw.
+    #[test]
+    fn a_cue_one_of_two_copies_states_is_not_retracted_when_the_grid_is_rewritten() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let copies = [
+            copy_stating(530, vec![]),
+            copy_stating(530, vec![cue_mark(1, 2.0), cue_mark(-1, 3.001)]),
+        ];
+        lib.enrich_from(&copies, false, stick_input());
+        assert!(
+            writes_of(&lib, |v| matches!(v, MusicValue::BeatGrid(_))) > 0,
+            "the grid is rewritten: {:?}",
+            lib.writes()
+        );
+        assert_eq!(cue_retracts(&lib), 0, "{:?}", lib.writes());
+    }
+
     /// The same, one field stated differently on the stick: exactly that tag is written.
     #[test]
     fn a_tag_changed_on_the_stick_is_the_only_write_of_the_round_trip() {
@@ -2653,7 +3095,8 @@ mod enrich_tests {
     }
 
     /// A stick holds hot cues A to C only (ADR-057): importing it must not take away the cues
-    /// D to H an XML import gave the track. The import never retracts a cue.
+    /// D to H an XML import gave the track. The cues it can express are restated: A, moved,
+    /// replaces the old A, and that is the only retract.
     #[test]
     fn a_stick_import_never_retracts_the_cues_it_cannot_express() {
         let hot = |num: i32, start_seconds: f64| PositionMark {
@@ -2664,7 +3107,7 @@ mod enrich_tests {
             num,
         };
         let with_cues = |marks: Vec<PositionMark>| RekordboxTrack {
-            position_marks: marks,
+            cues: rekordbox_xml::Cues::Stated(marks),
             ..rb("Someone", 500)
         };
         let lib = FakeLibrary::new();
@@ -2678,16 +3121,27 @@ mod enrich_tests {
             false,
             ImportInput::stick(env!("CARGO_PKG_VERSION")),
         );
-        assert_eq!(report.facts.cues, tally(1, 0), "the moved cue is written");
-        let requests = lib.writes();
-        assert!(
-            requests[before..].iter().all(|request| !matches!(
-                request,
-                LibraryRequest::RetractFact { fact, .. }
-                    if matches!(fact, library_ipc_client::OpenMusicValue::Known(MusicValue::MemoryCue { .. }))
-            )),
-            "no cue is retracted: {requests:?}"
+        assert_eq!(
+            report.facts.cues,
+            tally(2, 0),
+            "the old A is retracted and the moved one written"
         );
+        let requests = lib.writes();
+        let retracted: Vec<u32> = requests[before..]
+            .iter()
+            .filter_map(|request| match request {
+                LibraryRequest::RetractFact {
+                    fact:
+                        library_ipc_client::OpenMusicValue::Known(MusicValue::MemoryCue {
+                            position_ms,
+                            ..
+                        }),
+                    ..
+                } => Some(*position_ms),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retracted, vec![1_000], "only A; D (2000 ms) stays");
     }
 
     // ── progress, canonical hashes, the stick's warnings ─────────────────────────

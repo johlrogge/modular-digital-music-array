@@ -20,7 +20,7 @@ use cdj_media::{DecodeError, ReadErrorKind};
 use rekordbox_xml::xml::{
     flatten_playlists, PlaylistNode, PositionMark, TempoSet, RATING_PER_STAR,
 };
-use rekordbox_xml::{ext_to_kind, MyTag, RekordboxTrack};
+use rekordbox_xml::{ext_to_kind, Cues, MyTag, RekordboxTrack};
 
 use crate::grid::tempo_set;
 use crate::model::{StickCollection, StickTrack, StickWarning};
@@ -100,7 +100,7 @@ fn read_track(
     } else {
         u32::from(info.rating) * RATING_PER_STAR
     };
-    let (tempo, position_marks) = analysis(stick, info.id, warnings);
+    let (tempo, cues) = analysis(stick, info.id, warnings);
     let audio_path = info
         .audio
         .path
@@ -148,7 +148,7 @@ fn read_track(
             play_count: positive(u32::from(info.play_count)),
             rating,
             tempo,
-            position_marks,
+            cues,
             my_tags: info
                 .my_tags
                 .into_iter()
@@ -162,19 +162,20 @@ fn read_track(
     }
 }
 
-/// The grid and cues of track `id`; empty, with a warning, when it has no analysis file or
-/// the file can not be read.
+/// The grid and cues of track `id`; an empty grid and [`Cues::Unread`], with a warning, when it
+/// has no analysis file or the file can not be read.
 fn analysis(
     stick: &Stick<impl StickSource>,
     id: TrackId,
     warnings: &mut Vec<StickWarning>,
-) -> (TempoSet, Vec<PositionMark>) {
+) -> (TempoSet, Cues) {
     let track_id = id.get();
+    let unread = (TempoSet::default(), Cues::Unread);
     let found = match stick.analysis(id) {
         Ok(Some(found)) => found,
         Ok(None) => {
             warnings.push(StickWarning::NoAnalysisPath { track_id });
-            return Default::default();
+            return unread;
         }
         Err(cdj_media::ReadError { path, kind, .. }) => {
             warnings.push(match kind {
@@ -185,7 +186,7 @@ fn analysis(
                     error: error_text(&kind),
                 },
             });
-            return Default::default();
+            return unread;
         }
     };
     let (tempo, skipped) = tempo_set(&found.beat_grid);
@@ -197,7 +198,7 @@ fn analysis(
     }
     let mut marks = hot_marks(&found.hot_cues, track_id, warnings);
     marks.extend(memory_marks(&found.memory_cues, track_id, warnings));
-    (tempo, marks)
+    (tempo, Cues::Stated(marks))
 }
 
 /// What went wrong, with its cause: `does not decode: <where and why>`.
@@ -424,7 +425,12 @@ mod tests {
         assert_eq!(t.track.kind, "AIFF File");
         // Without a grid the row's tempo is all there is.
         assert_eq!(t.track.average_bpm, Some(128.05));
-        assert!(t.track.tempo.is_empty() && t.track.position_marks.is_empty());
+        assert!(t.track.tempo.is_empty());
+        assert_eq!(
+            t.track.cues,
+            Cues::Stated(vec![]),
+            "an analysis file read with no cues states none"
+        );
     }
 
     /// Each of these is written on its own, then read back alone: no other field fills it.
@@ -643,7 +649,8 @@ mod tests {
         });
         let marks: Vec<_> = t
             .track
-            .position_marks
+            .cues
+            .marks()
             .iter()
             .map(|m| {
                 (
@@ -665,7 +672,7 @@ mod tests {
             ]
         );
         // The existing conversion gets the same milliseconds back.
-        let positions: Vec<_> = cues_from_position_marks(&t.track.position_marks)
+        let positions: Vec<_> = cues_from_position_marks(t.track.cues.marks())
             .iter()
             .map(|f| match f {
                 MusicValue::MemoryCue { position_ms, .. } => *position_ms,
@@ -821,7 +828,12 @@ mod tests {
         let stick = read_stick(&files).unwrap();
         assert_eq!(stick.tracks.len(), 1);
         let t = &stick.tracks[0].track;
-        assert!(t.tempo.is_empty() && t.position_marks.is_empty());
+        assert!(t.tempo.is_empty());
+        assert_eq!(
+            t.cues,
+            Cues::Unread,
+            "no cues read is not rekordbox stating none"
+        );
         assert_eq!(t.name, "Lost");
         assert_eq!(
             stick.warnings,
@@ -841,6 +853,7 @@ mod tests {
         files.insert(dat.clone(), vec![1, 2, 3]);
         let stick = read_stick(&files).unwrap();
         assert_eq!(stick.tracks.len(), 1);
+        assert_eq!(stick.tracks[0].track.cues, Cues::Unread);
         let cause = AnlzFile::from_bytes(&[1, 2, 3]).unwrap_err();
         assert_eq!(
             stick.warnings,
