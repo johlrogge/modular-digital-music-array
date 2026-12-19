@@ -322,13 +322,31 @@ mod tests {
     use super::*;
     use std::thread::JoinHandle;
 
-    /// A node on an in-process address that answers one request with `response`;
-    /// the handle yields the request it got, as JSON.
-    fn node_answering(response: Response) -> (MediaClient, JoinHandle<String>) {
+    /// The fake node of a test. It keeps its socket open until the test is done
+    /// with it (`request` or drop): `send` on a Rep0 socket returns once the reply
+    /// is queued, not once the client has it, and closing the socket in between
+    /// resets the pipe under the client's pending request (`Nng(ConnectionReset)`).
+    struct Node {
+        release: std::sync::mpsc::Sender<()>,
+        handle: JoinHandle<String>,
+    }
+
+    impl Node {
+        /// The request the node got, as JSON. Call it after the client has its answer.
+        fn request(self) -> String {
+            drop(self.release);
+            self.handle.join().unwrap()
+        }
+    }
+
+    /// A node on an in-process address that answers one request with `response`.
+    /// Keep the returned [`Node`] alive until the client's call has returned.
+    fn node_answering(response: Response) -> (MediaClient, Node) {
         let address = nng_transport::unique_inproc("media-client");
         let server = nng::Socket::new(nng::Protocol::Rep0).expect("server socket");
         server.listen(&address).expect("listen");
         let client = MediaClient::connect(&address).expect("connect");
+        let (release, released) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             let request = server.recv().expect("request");
             let request = String::from_utf8(request.to_vec()).expect("utf8 request");
@@ -337,27 +355,29 @@ mod tests {
                 .send(nng::Message::from(&reply[..]))
                 .map_err(|(_, e)| e)
                 .expect("reply");
+            // Only the sender's drop wakes this: the client is done by then.
+            let _ = released.recv();
             request
         });
-        (client, handle)
+        (client, Node { release, handle })
     }
 
     #[test]
     fn set_mute_sends_the_mute_and_answers_the_nodes_mute() {
-        let (client, request) = node_answering(Response::Ok {
+        let (client, node) = node_answering(Response::Ok {
             data: Some(ResponseData::Muted(Some(true))),
         });
         assert!(client.set_mute(true).unwrap());
-        assert_eq!(request.join().unwrap(), r#"{"set_mute":{"muted":true}}"#);
+        assert_eq!(node.request(), r#"{"set_mute":{"muted":true}}"#);
     }
 
     #[test]
     fn set_mute_off_answers_false() {
-        let (client, request) = node_answering(Response::Ok {
+        let (client, node) = node_answering(Response::Ok {
             data: Some(ResponseData::Muted(Some(false))),
         });
         assert!(!client.set_mute(false).unwrap());
-        assert_eq!(request.join().unwrap(), r#"{"set_mute":{"muted":false}}"#);
+        assert_eq!(node.request(), r#"{"set_mute":{"muted":false}}"#);
     }
 
     #[test]
