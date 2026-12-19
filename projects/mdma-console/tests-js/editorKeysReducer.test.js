@@ -207,9 +207,12 @@ Deno.test("a held m or slot letter sets nothing; Esc clears a pending m; m does 
   same(press("ma'a").effects.slice(-1), [{ jump: "A" }]);
 });
 
-Deno.test("the help lists m and says u undoes grid edits only", () => {
+Deno.test("the help lists m and says u and U undo and redo grid and cue edits in one history", () => {
   same(KEYMAP.find((r) => r.keys[0] === "m").effect, "cue");
-  same(/grid edits only/.test(KEYMAP.find((r) => r.keys[0] === "u").text), true);
+  const text = (/** @type {string} */ key) => /** @type {string} */ (KEYMAP.find((r) => r.keys[0] === key)?.text);
+  same(/grid and cue edits/.test(text("u")) && /grid and cue edits/.test(text("U")), true);
+  same(/grid edits only|not cues/.test(text("u")), false);
+  same(/cue undo comes later/.test(text("d")), false);
   same(KEYMAP.some((r) => r.keys[0] === "mm") && KEYMAP.some((r) => r.keys[0] === "d"), true);
 });
 

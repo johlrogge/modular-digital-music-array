@@ -208,8 +208,8 @@ impl fmt::Display for GridMethod {
     }
 }
 
-/// A step through the user's grid history (ADR-059 §6): `u` undoes the last edit, `U` redoes
-/// the one undone.
+/// A step through the user's editor history, over grid and cue edits (ADR-059 §6, ADR-067
+/// C3a): `u` undoes the last edit, `U` redoes the one undone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GridStep {
@@ -217,10 +217,10 @@ pub enum GridStep {
     Redo,
 }
 
-/// The mark an undo or a redo of the user's grid leaves in the log (ADR-059 §6), written
-/// after the grid facts of the step: a reader takes the cursor of the history from the marks,
-/// it does not guess it from the grids. `at` makes each mark a distinct value, so two steps
-/// of the same kind are two facts.
+/// The mark an undo or a redo of the user's editor leaves in the log (ADR-059 §6), written
+/// after the facts (grid and cues) of the step: a reader takes the cursor of the editor
+/// history from the marks, it does not guess it from the states. `at` makes each mark a
+/// distinct value, so two steps of the same kind are two facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GridStepMark {
     pub step: GridStep,

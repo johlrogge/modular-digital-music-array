@@ -5972,6 +5972,7 @@ dependencies = [
 name = "library-service-stub"
 version = "0.4.1"
 dependencies = [
+ "acid-protocol",
  "chrono",
  "library-ipc-protocol",
  "library-projection",

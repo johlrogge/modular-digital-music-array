@@ -1506,17 +1506,22 @@ pub enum LibraryRequest {
         seen: Vec<CueInfo>,
     },
 
-    /// Undo or redo the user's last grid edit of a track (ADR-059 §6), read from the grids the
-    /// node holds in its fact log; the step is a new forward write. Compare-and-set with
-    /// `expect` like `SetUserGrid` (`GridChanged`). Refused with `NothingToUndo` or
-    /// `NothingToRedo` at an end of the history (and `NothingBeneath` for an undo back to "no
-    /// user grid" that would leave the track with none).
+    /// Undo or redo the user's last edit of a track, a grid edit or a cue edit (ADR-059 §6,
+    /// ADR-067 C3a), read from the editor history the node folds from its fact log; the step is
+    /// a new forward write. A write compares what it was computed from with what the node shows
+    /// now, and a step is computed from both: `expect` is the grid the client shows
+    /// (`GridChanged`, as for `SetUserGrid`) and `seen` the cues it shows (`CueChanged`, as for
+    /// `EditUserCue`), checked in that order, and nothing is written on a mismatch. Then
+    /// `NothingToUndo` or `NothingToRedo` at an end of the history (and `NothingBeneath` for an
+    /// undo back to "no user grid" that would leave the track with none).
     /// Answered with `LibraryResponse::UserGridSet`.
     StepUserGrid {
         hash: ContentHash,
         step: GridStep,
         #[serde(default)]
         expect: Option<BeatGridInfo>,
+        #[serde(default)]
+        seen: Vec<CueInfo>,
     },
 
     /// Write a single fact for a track. Used for importing metadata from external sources.
@@ -3298,6 +3303,12 @@ mod tests {
             hash: ContentHash::new("sha256:aa"),
             step: GridStep::Undo,
             expect: None,
+            seen: vec![CueInfo {
+                position_ms: 1_100,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+            }],
         })
         .unwrap();
         assert!(json.contains(r#""step":"undo""#), "{json}");
@@ -3306,9 +3317,19 @@ mod tests {
             LibraryRequest::StepUserGrid {
                 step: GridStep::Undo,
                 expect: None,
+                seen,
                 ..
-            }
+            } if seen.len() == 1
         ));
+        // A client from before `seen` sends none: it says it shows no cues.
+        let old = r#"{"type":"StepUserGrid","hash":"sha256:aa","step":"undo"}"#;
+        assert!(
+            matches!(
+                serde_json::from_str::<LibraryRequest>(old),
+                Ok(LibraryRequest::StepUserGrid { seen, .. }) if seen.is_empty()
+            ),
+            "{old}"
+        );
         let decoded = |error: ProtocolError| {
             let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
             serde_json::from_str::<LibraryResponse>(&json).unwrap()

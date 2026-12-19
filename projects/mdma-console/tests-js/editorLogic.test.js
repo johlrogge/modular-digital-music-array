@@ -514,16 +514,18 @@ Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none
   eq(gridEdit("click", grid), null);
 });
 
-Deno.test("gridEdit: undo and redo name only the grid on screen; the node reads its history, with words for both ends", () => {
+Deno.test("gridEdit: undo and redo name the grid and the cues on screen; the node reads its history, with words for both ends", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
-  eq(gridEdit({ grid: "undo" }, grid), { op: "undo", expect });
-  eq(gridEdit({ grid: "redo" }, grid), { op: "redo", expect });
-  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null });
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  eq(gridEdit({ grid: "undo" }, grid, 0, cues), { op: "undo", expect, seen: cues });
+  eq(gridEdit({ grid: "redo" }, grid, 0, cues), { op: "redo", expect, seen: cues });
+  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null, seen: [] });
+  eq(editRequest({ grid: "undo" }, { grid, cues }, 10), { path: "grid", body: { op: "undo", expect, seen: cues } });
   eq(gridRefusal({ body: { reason: "nothing_to_undo" } }, { grid: "undo" }), "Nothing to undo");
   eq(gridRefusal({ body: { reason: "nothing_to_redo" } }, { grid: "redo" }), "Nothing to redo");
   eq(gridRefusal({ body: { reason: "grid_changed" } }, { grid: "undo" }), "The grid changed elsewhere; shown now");
-  eq([gridEditWhat({ grid: "undo" }), gridEditWhat({ grid: "redo" })], ["undo the grid edit", "redo the grid edit"]);
+  eq([gridEditWhat({ grid: "undo" }), gridEditWhat({ grid: "redo" })], ["undo the edit", "redo the edit"]);
 });
 
 Deno.test("editRequest: a grid key goes to the grid route, every cue key to the cue route echoing the cues shown", () => {
