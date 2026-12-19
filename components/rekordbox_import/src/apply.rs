@@ -2683,6 +2683,49 @@ mod enrich_tests {
         }
     }
 
+    /// ADR-059 §3: a user's hot cue in slot B hides rekordbox's claim of it, but the claim is
+    /// still live. Importing the stick that gave it again writes nothing and counts the cue
+    /// unchanged, not rewritten on every import.
+    #[test]
+    fn a_rekordbox_cue_hidden_by_a_user_cue_is_current_on_reimport() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib); // hot 1 at 2000 (slot B) and a memory cue at 3001
+        let (stick, states) = stick_of_library(&lib);
+        lib.seed(
+            &hash(),
+            MusicValue::CueOnBeat {
+                beat: 4,
+                kind: CueKind::Hot,
+                label: None,
+                index: Some(1),
+            },
+            library_ipc_client::user_fact_source("0"),
+        );
+        let before = shown_cues(&lib);
+        assert!(
+            before.iter().all(|c| c.position_ms != 2_000),
+            "rekordbox's B is hidden: {before:?}"
+        );
+
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert_eq!(shown_cues(&lib), before);
+        assert!(
+            run.out.contains(
+                "Memory cues  applied 0, unchanged 4, kept local 0 (conflict), \
+                 kept MDMA edit 0, failed 0"
+            ),
+            "{}",
+            run.out
+        );
+    }
+
     /// The cues the library shows now, in its order.
     fn shown_cues(lib: &FakeLibrary) -> Vec<library_ipc_client::CueInfo> {
         lib.backend.get_track(&hash()).unwrap().memory_cues

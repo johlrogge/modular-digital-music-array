@@ -52,6 +52,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
         .route("/api/tracks/:hash/grid", post(grid::grid))
+        .route("/api/tracks/:hash/cue", post(grid::cue))
         .route(
             "/api/tracks/:hash/waveform",
             post(track_waveform::prioritise),
@@ -526,6 +527,7 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 /// The one policy for a library call that failed, shared by every route:
 /// - transport (the gateway or library cannot be reached): 503;
 /// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
+/// - a grid or a cue that changed under the edit (`GridChanged`, `CueChanged`): 409;
 /// - a playlist that already exists, a track holding a fact from a newer mdma that a merge
 ///   cannot retire, or a fact of a kind from a newer mdma that the library cannot take (the
 ///   node is older than the data, or the state of the node conflicts with the request): 409;
@@ -565,6 +567,7 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }
             | ProtocolError::GridChanged { .. }
+            | ProtocolError::CueChanged { .. }
             | ProtocolError::FactKindTooNew { .. }
             | ProtocolError::UnknownFactKind { .. }
             | ProtocolError::TrackNotBinned { .. }

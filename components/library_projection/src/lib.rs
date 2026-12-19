@@ -128,6 +128,25 @@ pub fn resolve_cues(
         .collect()
 }
 
+/// The cues as the view shows them (ADR-059 §3): `cues` resolved by [`resolve_cues`], and the
+/// user's own (`CueOnBeat`) at their beat of the `shown` grid. A user cue in a hot slot is the
+/// only one shown there, whoever else claims the slot (user wins by tier); memory cues and the
+/// cues of other slots all show. The one place the shown cues are made.
+pub fn show_cues(
+    cues: &[IndexedCue],
+    provenance: &[(MusicValue, music_facts::FactSource)],
+    shown: Option<&music_facts::BeatGrid>,
+) -> Vec<IndexedCue> {
+    let mut cues = resolve_cues(cues, provenance, shown);
+    let Some(grid) = shown.and_then(|g| g.grid()) else {
+        return cues;
+    };
+    let user = user_cues_on(provenance, &grid);
+    cues.retain(|c| hot_slot(c).is_none_or(|slot| !user.iter().any(|u| hot_slot(u) == Some(slot))));
+    cues.extend(user);
+    cues
+}
+
 impl IndexedCue {
     /// The cue `value` states; none for a fact that is no cue.
     pub fn of(value: &MusicValue) -> Option<Self> {
@@ -210,22 +229,73 @@ pub struct ShownGrid {
     pub cues: Vec<library_ipc_protocol::CueInfo>,
 }
 
-/// What a `SetUserGrid` writes ([`IndexedTrackInfo::plan_user_grid`]): assert `assert` (none for
-/// a revert) first, then retract these user grids, all as the user's, so one edit is one state of
-/// the history. Both empty is a no-op. An undo or a redo ([`IndexedTrackInfo::plan_grid_step`])
-/// names its `step`: the writer marks it after the grid facts (ADR-059 §6), once something was
-/// written.
-#[derive(Debug, Clone, PartialEq)]
-pub struct UserGridEdit {
-    pub retract: Vec<music_facts::BeatGrid>,
-    pub assert: Option<music_facts::BeatGrid>,
-    pub step: Option<music_facts::GridStep>,
+/// The hot slot a cue of `kind` and `index` is in, if it is in one: the unit of the user's tier
+/// (ADR-059 §3).
+fn slot_of(kind: &music_facts::CueKind, index: Option<u8>) -> Option<music_facts::HotSlot> {
+    match kind {
+        music_facts::CueKind::Hot => index.and_then(music_facts::HotSlot::new),
+        _ => None,
+    }
 }
 
-impl UserGridEdit {
-    /// Whether the edit writes no grid fact.
+/// [`slot_of`] a cue.
+fn hot_slot(cue: &IndexedCue) -> Option<music_facts::HotSlot> {
+    slot_of(&cue.kind, cue.index)
+}
+
+/// The user's cues among the live assertions, as `grid` (the shown one) shows them, oldest
+/// first: a `CueOnBeat` of a user source is at that beat's time, clamped at 0 ms. A hot slot
+/// holds one: a later assertion replaces an earlier one in the same slot.
+fn user_cues_on(
+    provenance: &[(MusicValue, music_facts::FactSource)],
+    grid: &music_primitives::BeatGrid,
+) -> Vec<IndexedCue> {
+    let mut cues: Vec<IndexedCue> = Vec::new();
+    for (value, source) in provenance {
+        let MusicValue::CueOnBeat {
+            beat,
+            kind,
+            label,
+            index,
+        } = value
+        else {
+            continue;
+        };
+        if !library_ipc_protocol::is_user_source(source) {
+            continue;
+        }
+        let cue = IndexedCue {
+            position_ms: u32::try_from(grid.beat_ms(i64::from(*beat)).max(0)).unwrap_or(u32::MAX),
+            kind: kind.clone(),
+            label: label.clone(),
+            index: *index,
+        };
+        if let Some(slot) = hot_slot(&cue) {
+            cues.retain(|c| hot_slot(c) != Some(slot));
+        }
+        push_unique(&mut cues, cue);
+    }
+    cues
+}
+
+/// What a user's edit writes ([`IndexedTrackInfo::plan_user_grid`], [`plan_grid_step`], and
+/// [`plan_user_cue`](IndexedTrackInfo::plan_user_cue)), all as the user's and in write order: the
+/// facts to assert first, then the ones to retract (so one edit is one state of the history), and
+/// `mark` last, named only when something was written (an undo or a redo marks its step,
+/// ADR-059 §6). Both lists empty is a no-op. The one thing each library service writes by.
+///
+/// [`plan_grid_step`]: IndexedTrackInfo::plan_grid_step
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UserEdit {
+    pub assert: Vec<MusicValue>,
+    pub retract: Vec<MusicValue>,
+    pub mark: Option<MusicValue>,
+}
+
+impl UserEdit {
+    /// Whether the edit writes no fact (a mark follows a write, it is no write of its own).
     pub fn is_empty(&self) -> bool {
-        self.assert.is_none() && self.retract.is_empty()
+        self.assert.is_empty() && self.retract.is_empty()
     }
 }
 
@@ -461,8 +531,12 @@ impl IndexedTrackInfo {
 
     /// The cues as the view shows them (ADR-059 §3), by [`resolve_cues`]: every read of cues
     /// (the editor, the overview, the CDJ export, the import's comparison) goes through it.
+    ///
+    /// The user's cues (`CueOnBeat`) show at their beat of the shown grid, and a user cue in a
+    /// hot slot is the only one shown there, whoever else claims the slot (user wins by tier,
+    /// ADR-059 §3). Memory cues and the other sources' cues of other slots all show.
     pub fn resolved_cues(&self) -> Vec<IndexedCue> {
-        resolve_cues(&self.memory_cues, &self.provenance, self.beat_grid.as_ref())
+        show_cues(&self.memory_cues, &self.provenance, self.beat_grid.as_ref())
     }
 
     /// [`resolved_cues`](Self::resolved_cues) as the wire's `CueInfo`.
@@ -543,7 +617,7 @@ impl IndexedTrackInfo {
         &self,
         grid: Option<music_facts::BeatGrid>,
         expect: Option<music_facts::BeatGrid>,
-    ) -> Result<UserGridEdit, ProtocolError> {
+    ) -> Result<UserEdit, ProtocolError> {
         if grid.is_some_and(|g| g.grid().is_none()) {
             return Err(ProtocolError::InvalidFact {
                 reason: "a beat grid has at least one beat per bar".to_owned(),
@@ -565,10 +639,18 @@ impl IndexedTrackInfo {
         // of the history), and a grid that is already live is neither written nor retracted.
         let new = grid.map(|g| music_facts::BeatGrid { method: None, ..g });
         let live = self.live_grids_by(library_ipc_protocol::GridBy::User);
-        Ok(UserGridEdit {
-            assert: new.filter(|g| !live.contains(g)),
-            retract: live.into_iter().filter(|g| Some(*g) != new).collect(),
-            step: None,
+        Ok(UserEdit {
+            assert: new
+                .filter(|g| !live.contains(g))
+                .map(MusicValue::BeatGrid)
+                .into_iter()
+                .collect(),
+            retract: live
+                .into_iter()
+                .filter(|g| Some(*g) != new)
+                .map(MusicValue::BeatGrid)
+                .collect(),
+            mark: None,
         })
     }
 
@@ -626,12 +708,14 @@ impl IndexedTrackInfo {
     /// [`grid_history_steps`](Self::grid_history_steps), by the same rule as any edit
     /// ([`plan_user_grid`](Self::plan_user_grid), so the same compare-and-set against `expect`).
     /// Refused: `GridChanged` first, then `NothingToUndo`/`NothingToRedo` at an end of the
-    /// history, and the refusals of a revert when the step leads back to "no user grid".
+    /// history, and the refusals of a revert when the step leads back to "no user grid". `at`
+    /// stamps the step's mark (the projection reads no clock).
     pub fn plan_grid_step(
         &self,
         step: music_facts::GridStep,
         expect: Option<music_facts::BeatGrid>,
-    ) -> Result<UserGridEdit, ProtocolError> {
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<UserEdit, ProtocolError> {
         self.expect_shown(expect)?;
         let steps = self.grid_history_steps();
         let (target, nothing) = match step {
@@ -640,10 +724,83 @@ impl IndexedTrackInfo {
         };
         let edit = self.plan_user_grid(target.ok_or(nothing)?, expect)?;
         // The step is marked only when it writes something: there is no state to mark otherwise.
-        Ok(UserGridEdit {
-            step: (!edit.is_empty()).then_some(step),
-            ..edit
+        // `at` (the caller's clock) makes two steps of one kind two facts.
+        let mark =
+            (!edit.is_empty()).then_some(MusicValue::UserGridStep(music_facts::GridStepMark {
+                step,
+                at,
+            }));
+        Ok(UserEdit { mark, ..edit })
+    }
+
+    /// What a `SetUserCue` does to this track (ADR-059 §3): the one decision both library
+    /// services write by. The cue is hot cue `slot` on the beat of the grid shown now that is
+    /// nearest `position_ms` and not before the track
+    /// (`music_primitives::BeatGrid::nearest_beat_on_track`): a cue is placed by audio time and
+    /// snapped to the grid shown at the write. `expect` is the cue shown in that slot now (none:
+    /// nothing shown there), compared as shown.
+    ///
+    /// Asserts the user's cue on that beat and retracts the user's other cues of the slot; a
+    /// cue that is already there writes nothing. Refused: `CueChanged` when `expect` is not what
+    /// shows in the slot, `NoGrid` for a track with no grid (a cue sits on a beat of it),
+    /// `InvalidFact` for a grid of zero beats per bar.
+    pub fn plan_user_cue(
+        &self,
+        slot: music_facts::HotSlot,
+        position_ms: u32,
+        expect: Option<library_ipc_protocol::CueInfo>,
+    ) -> Result<UserEdit, ProtocolError> {
+        let shown = self.beat_grid.ok_or(ProtocolError::NoGrid)?;
+        let grid = shown.grid().ok_or_else(|| ProtocolError::InvalidFact {
+            reason: "a beat grid has at least one beat per bar".to_owned(),
+        })?;
+        let in_slot: Option<library_ipc_protocol::CueInfo> = self
+            .resolved_cues()
+            .into_iter()
+            .find(|c| hot_slot(c) == Some(slot))
+            .map(Into::into);
+        if in_slot != expect {
+            return Err(ProtocolError::CueChanged {
+                shown: self.beat_grid,
+                by: self.beat_grid_by(),
+                cues: self.shown_cues(),
+            });
+        }
+        let beat = grid.nearest_beat_on_track(u64::from(position_ms));
+        let new = MusicValue::CueOnBeat {
+            beat: i32::try_from(beat).unwrap_or(if beat < 0 { i32::MIN } else { i32::MAX }),
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot.get()),
+        };
+        // The new cue is written before the old ones are retracted, and one that is already
+        // live is neither written nor retracted.
+        let live = self.live_user_cues_in(slot);
+        Ok(UserEdit {
+            assert: (!live.contains(&new))
+                .then(|| new.clone())
+                .into_iter()
+                .collect(),
+            retract: live.into_iter().filter(|v| *v != new).collect(),
+            mark: None,
         })
+    }
+
+    /// The distinct `CueOnBeat` facts the user has live in hot slot `slot`, as stored (what a
+    /// retract names), oldest first.
+    fn live_user_cues_in(&self, slot: music_facts::HotSlot) -> Vec<MusicValue> {
+        let mut live: Vec<MusicValue> = Vec::new();
+        for (value, source) in &self.provenance {
+            if let MusicValue::CueOnBeat { kind, index, .. } = value {
+                if library_ipc_protocol::is_user_source(source)
+                    && slot_of(kind, *index) == Some(slot)
+                    && !live.contains(value)
+                {
+                    live.push(value.clone());
+                }
+            }
+        }
+        live
     }
 
     /// Record what a grid fact (assert or retract) does to the user's grid history: if it
@@ -2833,6 +2990,7 @@ pub(crate) fn with_attribute(line: &str, attribute: serde_json::Value) -> String
 mod tests {
     use super::*;
     use chrono::{DateTime, TimeZone, Utc};
+    use library_ipc_protocol::CueInfo;
     use music_facts::{FactSource, StartReason, StopReason, Title};
     use pretty_assertions::assert_eq;
 
@@ -3426,6 +3584,11 @@ mod tests {
         project(all).tracks.remove(0)
     }
 
+    /// The fact a plan writes for the user's grid at `first_beat_ms`.
+    fn bg(first_beat_ms: i32) -> MusicValue {
+        MusicValue::BeatGrid(plain_grid(first_beat_ms))
+    }
+
     fn plain_grid(first_beat_ms: i32) -> music_facts::BeatGrid {
         match grid_value(first_beat_ms, None) {
             MusicValue::BeatGrid(g) => g,
@@ -3443,8 +3606,8 @@ mod tests {
         let plan = track
             .plan_user_grid(Some(stick), Some(plain_grid(120)))
             .unwrap();
-        assert_eq!(plan.retract, vec![plain_grid(110), plain_grid(120)]);
-        assert_eq!(plan.assert, Some(plain_grid(130)), "the method is stripped");
+        assert_eq!(plan.retract, vec![bg(110), bg(120)]);
+        assert_eq!(plan.assert, vec![bg(130)], "the method is stripped");
     }
 
     #[test]
@@ -3516,7 +3679,7 @@ mod tests {
     fn a_user_grid_plan_for_a_track_with_no_grid_sets_one_and_refuses_a_revert() {
         let bare = track_with_grids(&[]);
         let plan = bare.plan_user_grid(Some(plain_grid(7)), None).unwrap();
-        assert_eq!((plan.retract, plan.assert), (vec![], Some(plain_grid(7))));
+        assert_eq!((plan.retract, plan.assert), (vec![], vec![bg(7)]));
         assert!(matches!(
             bare.plan_user_grid(None, None),
             Err(ProtocolError::NoGrid)
@@ -3527,7 +3690,7 @@ mod tests {
     fn a_revert_is_the_retract_alone_and_is_refused_when_nothing_is_beneath() {
         let edited = track_with_grids(&[(100, false), (110, true)]);
         let plan = edited.plan_user_grid(None, Some(plain_grid(110))).unwrap();
-        assert_eq!((plan.retract, plan.assert), (vec![plain_grid(110)], None));
+        assert_eq!((plan.retract, plan.assert), (vec![bg(110)], vec![]));
 
         // Older grids were tagged User: reverting would leave the track with none.
         let only_user = track_with_grids(&[(100, true), (110, true)]);
@@ -3557,7 +3720,7 @@ mod tests {
             "the latest, not the first"
         );
         let plan = track.plan_user_grid(None, Some(plain_grid(120))).unwrap();
-        assert_eq!((plan.retract, plan.assert), (vec![plain_grid(110)], None));
+        assert_eq!((plan.retract, plan.assert), (vec![bg(110)], vec![]));
     }
 
     // ---- Undo and redo of the user's grid (ADR-059 §6) ----------------------------
@@ -3597,28 +3760,19 @@ mod tests {
     }
 
     /// Append what a plan writes, in the order the library writes it.
-    fn write_plan(log: &mut Vec<MusicFact>, plan: UserGridEdit) {
+    fn write_plan(log: &mut Vec<MusicFact>, plan: UserEdit) {
         let user = FactSource::new("mdma", "1", "User");
-        // Only the stream order counts; a day of the month is all `ts` can say.
-        let at = 1 + log.len() as u32 % 28;
-        if let Some(grid) = plan.assert {
-            log.push(assert_fact(
-                "sha256:aabbcc",
-                MusicValue::BeatGrid(grid),
-                at,
-                &user,
-            ));
+        // A day of the month is all `ts` can say: one per fact written so far, so strictly
+        // increasing (a log is never longer than a month).
+        let at = log.len() as u32 + 1;
+        for value in plan.assert {
+            log.push(assert_fact("sha256:aabbcc", value, at, &user));
         }
-        for old in plan.retract {
-            log.push(retract_fact(
-                "sha256:aabbcc",
-                MusicValue::BeatGrid(old),
-                at,
-                &user,
-            ));
+        for value in plan.retract {
+            log.push(retract_fact("sha256:aabbcc", value, at, &user));
         }
-        if let Some(step) = plan.step {
-            log.push(assert_fact("sha256:aabbcc", step_mark(step, at), at, &user));
+        if let Some(mark) = plan.mark {
+            log.push(assert_fact("sha256:aabbcc", mark, at, &user));
         }
     }
 
@@ -3639,7 +3793,7 @@ mod tests {
         step: library_ipc_protocol::GridStep,
     ) -> Result<(), ProtocolError> {
         let track = reloaded(log);
-        let plan = track.plan_grid_step(step, track.beat_grid)?;
+        let plan = track.plan_grid_step(step, track.beat_grid, ts(20))?;
         write_plan(log, plan);
         Ok(())
     }
@@ -3866,8 +4020,8 @@ mod tests {
         assert_eq!(tracks[0].user_grid_states, fresh.user_grid_states);
         let (step, expect) = (Redo, fresh.beat_grid);
         assert_eq!(
-            tracks[0].plan_grid_step(step, expect).unwrap(),
-            fresh.plan_grid_step(step, expect).unwrap()
+            tracks[0].plan_grid_step(step, expect, ts(20)).unwrap(),
+            fresh.plan_grid_step(step, expect, ts(20)).unwrap()
         );
     }
 
@@ -3879,7 +4033,7 @@ mod tests {
         for step in [Undo, Redo] {
             assert!(
                 matches!(
-                    track.plan_grid_step(step, Some(plain_grid(5))),
+                    track.plan_grid_step(step, Some(plain_grid(5)), ts(20)),
                     Err(ProtocolError::GridChanged { shown: Some(g), .. }) if g.first_beat_ms == 110
                 ),
                 "{step:?}"
@@ -3892,11 +4046,11 @@ mod tests {
         let log = history_log();
         let track = reloaded(&log);
         assert!(matches!(
-            track.plan_grid_step(Undo, track.beat_grid),
+            track.plan_grid_step(Undo, track.beat_grid, ts(20)),
             Err(ProtocolError::NothingToUndo)
         ));
         assert!(matches!(
-            track.plan_grid_step(Redo, track.beat_grid),
+            track.plan_grid_step(Redo, track.beat_grid, ts(20)),
             Err(ProtocolError::NothingToRedo)
         ));
     }
@@ -4026,12 +4180,12 @@ mod tests {
         edit_to(&mut log, 110);
         edit_to(&mut log, 111);
         let track = reloaded(&log);
-        let plan = track.plan_grid_step(Undo, track.beat_grid).unwrap();
+        let plan = track.plan_grid_step(Undo, track.beat_grid, ts(20)).unwrap();
         let mut cut = log.clone();
         write_plan(
             &mut cut,
-            UserGridEdit {
-                step: None,
+            UserEdit {
+                mark: None,
                 ..plan.clone()
             },
         );
@@ -4362,6 +4516,259 @@ mod tests {
             panic!("a stale edit is refused");
         };
         assert_eq!(cues[0].position_ms, 1_100);
+    }
+
+    // ---- The user's hot cues (ADR-059 §3, ADR-067 C1) -----------------------------
+
+    fn rekordbox() -> FactSource {
+        FactSource::new("mdma", "1", "Rekordbox")
+    }
+
+    fn cue_info(position_ms: u32, kind: music_facts::CueKind, index: Option<u8>) -> CueInfo {
+        CueInfo {
+            position_ms,
+            kind,
+            label: None,
+            index,
+        }
+    }
+
+    fn hot(position_ms: u32, slot: u8) -> CueInfo {
+        cue_info(position_ms, music_facts::CueKind::Hot, Some(slot))
+    }
+
+    /// A log of one track under rekordbox's grid (100 ms, 120 bpm: a beat is 500 ms) with
+    /// rekordbox's hot cue A on beat 2 (1_100 ms).
+    fn hot_cue_log() -> Vec<MusicFact> {
+        let mut log = track_with_grids_log(&[(100, false)]);
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            hot_cue_at(1_100, 0),
+            3,
+            &rekordbox(),
+        ));
+        log
+    }
+
+    fn hot_cue_at(position_ms: u32, slot: u8) -> MusicValue {
+        MusicValue::MemoryCue {
+            position_ms,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot),
+        }
+    }
+
+    fn shown_of(log: &[MusicFact]) -> Vec<CueInfo> {
+        reloaded(log).shown_cues()
+    }
+
+    /// Set hot cue `slot` at `position_ms` the way the console does: expecting what shows there.
+    fn set_cue(log: &mut Vec<MusicFact>, slot: u8, position_ms: u32) -> Result<(), ProtocolError> {
+        let track = reloaded(log);
+        let expect = track
+            .shown_cues()
+            .into_iter()
+            .find(|c| c.kind == music_facts::CueKind::Hot && c.index == Some(slot));
+        let plan = track.plan_user_cue(slot_of_n(slot), position_ms, expect)?;
+        write_plan(log, plan);
+        Ok(())
+    }
+
+    fn slot_of_n(n: u8) -> music_facts::HotSlot {
+        music_facts::HotSlot::new(n).unwrap()
+    }
+
+    /// The scenario of the slice: a hot cue A set on a beat hides rekordbox's, follows its beat
+    /// through grid edits and undo, and is still there after a reload.
+    #[test]
+    fn a_user_hot_cue_hides_rekordboxs_follows_its_beat_and_survives_a_reload() {
+        let mut log = hot_cue_log();
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0)]);
+        set_cue(&mut log, 0, 3_100).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(3_100, 0)],
+            "the user's A shows on its beat and rekordbox's A no longer shows"
+        );
+        edit_to(&mut log, 130);
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(3_130, 0)],
+            "a nudge moves the cue with its beat"
+        );
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(3_100, 0)],
+            "and so does an undo of the grid"
+        );
+        let again = reloaded(&log);
+        assert_eq!(again.shown_cues(), vec![hot(3_100, 0)]);
+    }
+
+    #[test]
+    fn a_cue_sits_on_the_beat_nearest_the_position_and_follows_a_bar_start() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 1, 3_240).unwrap();
+        assert_eq!(shown_of(&log).last(), Some(&hot(3_100, 1)));
+        let track = reloaded(&log);
+        let moved = music_facts::BeatGrid {
+            beat_one: 3,
+            ..plain_grid(100)
+        };
+        let plan = track.plan_user_grid(Some(moved), track.beat_grid).unwrap();
+        write_plan(&mut log, plan);
+        assert_eq!(
+            shown_of(&log).last(),
+            Some(&hot(3_100, 1)),
+            "bar starts move no cue"
+        );
+    }
+
+    #[test]
+    fn setting_a_slot_replaces_the_users_cue_in_it_and_leaves_the_other_slots() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 1, 2_100).unwrap();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        set_cue(&mut log, 0, 4_100).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(track.shown_cues(), vec![hot(2_100, 1), hot(4_100, 0)]);
+        let live: Vec<_> = track
+            .provenance
+            .iter()
+            .filter(|(v, _)| matches!(v, MusicValue::CueOnBeat { .. }))
+            .collect();
+        assert_eq!(live.len(), 2, "the replaced cue is retracted, not kept");
+    }
+
+    #[test]
+    fn setting_the_cue_that_is_already_there_writes_nothing() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        let track = reloaded(&log);
+        let plan = track
+            .plan_user_cue(slot_of_n(0), 3_080, Some(hot(3_100, 0)))
+            .unwrap();
+        assert_eq!((plan.assert, plan.retract), (vec![], vec![]));
+    }
+
+    /// S6: the slot looked empty when the browser saw it, and the grid was nudged before the set
+    /// arrived: the cue is placed on the nearest beat of the grid shown now.
+    #[test]
+    fn a_cue_set_after_the_grid_moved_lands_on_the_nearest_beat_of_the_grid_shown_now() {
+        let mut log = history_log(); // rekordbox grid at 100 ms, 500 ms a beat, no cues
+        assert_eq!(shown_of(&log), vec![]);
+        edit_to(&mut log, 330); // the user's nudge: beats at 330, 830, 1 330, ...
+        set_cue(&mut log, 2, 1_100).unwrap();
+        // 1 100 ms is nearest to beat 2 of the grid now (1 330 ms), not to beat 2 of the old
+        // one (1 100 ms): a cue is placed by audio time and snapped to the grid shown.
+        assert_eq!(shown_of(&log), vec![hot(1_330, 2)]);
+    }
+
+    /// S2: a cue is never placed on a beat before the track: `ma` at 0 ms with beat 0 at 300 ms
+    /// lands on beat 0 (not on beat -1, which the nearest beat to 0 ms would be).
+    #[test]
+    fn a_cue_at_the_start_lands_on_the_first_beat_of_the_track() {
+        let mut log = track_with_grids_log(&[(300, false)]);
+        set_cue(&mut log, 0, 0).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(300, 0)]);
+        let track = reloaded(&log);
+        assert!(track
+            .provenance
+            .iter()
+            .any(|(v, _)| matches!(v, MusicValue::CueOnBeat { beat: 0, .. })));
+    }
+
+    #[test]
+    fn memory_cues_and_other_slots_of_other_sources_all_show() {
+        let mut log = hot_cue_log();
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            hot_cue_at(1_600, 1),
+            4,
+            &rekordbox(),
+        ));
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::MemoryCue {
+                position_ms: 600,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            5,
+            &rekordbox(),
+        ));
+        set_cue(&mut log, 0, 3_100).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![
+                hot(1_600, 1),
+                cue_info(600, music_facts::CueKind::Memory, None),
+                hot(3_100, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cue_set_against_a_stale_view_of_its_slot_is_refused_with_what_shows() {
+        let track = reloaded(&hot_cue_log());
+        for stale in [
+            None,
+            Some(hot(1_000, 0)),
+            Some(cue_info(1_100, music_facts::CueKind::Hot, Some(1))),
+        ] {
+            let Err(ProtocolError::CueChanged { shown, cues, .. }) =
+                track.plan_user_cue(slot_of_n(0), 3_100, stale)
+            else {
+                panic!("a stale expectation is refused");
+            };
+            assert_eq!(shown.map(|g| g.first_beat_ms), Some(100));
+            assert_eq!(cues, vec![hot(1_100, 0)]);
+        }
+        // An empty slot is expected as none.
+        assert!(track.plan_user_cue(slot_of_n(5), 3_100, None).is_ok());
+        assert!(matches!(
+            track.plan_user_cue(slot_of_n(5), 3_100, Some(hot(1_100, 5))),
+            Err(ProtocolError::CueChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn a_cue_needs_a_grid_and_a_slot_from_a_to_h() {
+        let bare = track_of(&[]);
+        assert!(matches!(
+            bare.plan_user_cue(slot_of_n(0), 1_000, None),
+            Err(ProtocolError::NoGrid)
+        ));
+        let track = reloaded(&hot_cue_log());
+        assert!(track.plan_user_cue(slot_of_n(7), 1_000, None).is_ok());
+        // There is no slot past H to ask for: it does not parse (music_facts::HotSlot).
+        assert!(music_facts::HotSlot::new(8).is_none());
+    }
+
+    /// An import restates rekordbox's cues (ADR-059 §5): its claim stays in the log, and the
+    /// user's cue is neither among the claims it restates nor hidden by the restatement.
+    #[test]
+    fn a_reimport_of_rekordboxs_cues_leaves_the_users_cue_showing() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        let rb = rekordbox();
+        log.push(retract_fact("sha256:aabbcc", hot_cue_at(1_100, 0), 20, &rb));
+        log.push(assert_fact("sha256:aabbcc", hot_cue_at(1_600, 0), 21, &rb));
+        let track = reloaded(&log);
+        assert_eq!(track.shown_cues(), vec![hot(3_100, 0)]);
+        let claims: Vec<u32> = track
+            .claimed_cues_of(&library_ipc_protocol::rekordbox_source("1"))
+            .iter()
+            .map(|c| c.claimed.position_ms)
+            .collect();
+        assert_eq!(claims, vec![1_600], "only rekordbox's own claims");
+        assert_eq!(
+            track.live_cues_of(&FactSource::new("mdma", "1", "User")),
+            vec![]
+        );
     }
 
     /// A track of exactly these assertions, in this order.

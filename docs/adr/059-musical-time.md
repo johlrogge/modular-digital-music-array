@@ -43,7 +43,11 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
 
 ### 3. Positions
 
-- **Positions MDMA writes are lattice indices:** user cues, phrase starts, the load cue.
+- **Positions MDMA writes are lattice indices:** user cues, phrase starts, the load cue. A user cue is one `CueOnBeat { beat, kind, label, index }` fact written as the user's (C1: hot cues A to H; older readers skip the unknown attribute, ADR-053). It is shown at the shown grid's time for that beat, so it follows its beat through every grid edit and undo.
+- **A cue is placed by audio time and snapped to the grid shown at the write.** `SetUserCue` carries the cursor's ms; the node picks the nearest beat of the shown grid that is not before the track and writes that beat's lattice index. The slot is a `HotSlot` (A to H), refused past H when the request is read (HTTP 422).
+- **User wins per hot slot.** A user cue in a hot slot is the only cue shown there: another source's claim of the slot stays in the log and is hidden by the projection, so each slot shows one cue. Memory cues are never hidden. An import's restatement (§5) still states the hidden claim: a re-import of the stick that gave it finds the claim live and current and writes nothing.
+- **Setting a slot** that already holds a user cue asserts the new cue and then retracts the old one, as two ACID writes projected together (not atomic), compare-and-set on the cue shown in the slot (`CueChanged`, HTTP 409 `cue_changed`). A cut between them leaves two live user cues in the slot; the newer one shows, and the next set retracts both, so it fails safe.
+- **A merge does not carry user cues.** A beat indexes the grid of the copy it was set on, so a cue carried to a survivor with another grid would land at the wrong time (and, stamped at the merge, would win the slot over the survivor's own). `CueOnBeat` is skipped by dedup; translating cues across copies is issue #242.
 - **Imported positions stay in their claimant's terms.** A rekordbox cue stays in ms, so the claim remains what rekordbox said.
 - **The view resolves them,** in `library_projection` only. An ms cue resolves through its claimant's grid:
   - k = the nearest beat, o = the offset from it.

@@ -140,6 +140,10 @@ pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
         V::Replaces(_) | V::Deleted { .. } | V::Purged { .. } => CarryRule::Skip,
         // The undo history belongs to the copy whose grids it walked (ADR-059 §6).
         V::UserGridStep(_) => CarryRule::Skip,
+        // A user cue's beat indexes the grid of the copy it was set on: carried to a survivor
+        // with another grid it would land at the wrong time, and stamped "now" it would win
+        // the slot over the survivor's own. Translating cues across is issue #242.
+        V::CueOnBeat { .. } => CarryRule::Skip,
         V::AddedAt(_) => CarryRule::AddedAt,
         // Every purchase the group stands for stays known to the source: a source's
         // `has_facts("ItemId")` must not report a retired copy's purchase as new.

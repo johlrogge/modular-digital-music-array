@@ -5,7 +5,8 @@
 // scrolls under it, or under the playhead while a preview plays: the view is then centred on the playhead, which is
 // the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor; + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
-// It edits only the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
+// It edits the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid)
+// and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
 // restarts a preview that plays, with or without a click along the grid): it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
 // stops it again. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its
@@ -16,7 +17,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -174,17 +175,18 @@ export function openEditor(track, returnFocus) {
    */
   const editGrid = (effect) => {
     queued += 1;
-    const at = cursorMs; // a bar or phrase start is where the cursor was when the key was pressed
+    const at = cursorMs; // a bar, phrase or cue is where the cursor was when the key was pressed
     const task = async () => {
-      const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/grid", { body: gridEdit(effect, loaded.grid, at) }), {
+      const { path, body } = editRequest(effect, loaded, at); // against what the edit before it left on screen
+      const sent = await call(gridEditWhat(effect), () => api("/api/tracks/" + enc(track.hash) + "/" + path, { body }), {
         reasons: (e) => gridRefusal(e, effect),
       });
       const { grid: shown, cues } = editShown(sent);
       if (!open() || shown === undefined) return;
       loaded.grid = shown; // the cached timeline is this object: it shows the edit when the editor opens again
-      loaded.cues = cues; // the cues moved with their beats: the node resolves them, with the grid
+      loaded.cues = cues; // the cues moved with their beats (or a hot cue was set): the node resolves them, with the grid
       show(loaded, loadedSpec);
-      heard ||= sent.ok;
+      heard ||= sent.ok && changesGrid(effect); // a hot cue changes nothing a click along the grid can hear
     };
     // A failure inside one edit must not stop the chain; only the last of a burst restarts the preview.
     editing = editing
@@ -211,7 +213,7 @@ export function openEditor(track, returnFocus) {
     } else if (!loaded) return;
     else if (effect === "preview") togglePreview();
     else if (effect === "click") toggleMetronome();
-    else if (effect.grid) editGrid(effect);
+    else if (effect.grid || effect.cue) editGrid(effect);
     else if (effect.move) {
       const lines = motionLines(loaded, effect.move);
       const to = motionTarget(lines, cursorMs, effect.dir, effect.n);
