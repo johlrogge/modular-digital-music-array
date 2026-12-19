@@ -3,7 +3,7 @@
 //! back, the way the real one does.
 
 use library_ipc_client::{
-    user_fact_source, ContentHash, CueInfo, EnergyLevel, FactSource, GridBy, LibraryRequest,
+    user_fact_source, ContentHash, EnergyLevel, FactSource, GridBy, LibraryRequest,
     LibraryResponse, MusicValue, OpaqueValue, OpenMusicValue, ProtocolError, ServiceFactList,
     ServiceKey, TrackInfo,
 };
@@ -67,22 +67,6 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
                 }
             }
             MusicValue::Energy(energy) => t.energy = Some(energy),
-            MusicValue::MemoryCue {
-                position_ms,
-                kind,
-                label,
-                index,
-            } => {
-                let cue = CueInfo {
-                    position_ms,
-                    kind,
-                    label,
-                    index,
-                };
-                if !t.memory_cues.contains(&cue) {
-                    t.memory_cues.push(cue);
-                }
-            }
             _ => {}
         }
     }
@@ -95,24 +79,13 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
             OpenMusicValue::Unknown(_) => None,
         })
         .collect();
-    let raw: Vec<library_projection::IndexedCue> = t
-        .memory_cues
-        .iter()
-        .map(|c| library_projection::IndexedCue {
-            position_ms: c.position_ms,
-            kind: c.kind.clone(),
-            label: c.label.clone(),
-            index: c.index,
-        })
-        .collect();
+    let claimed =
+        library_projection::live_cues_of(&held, &library_ipc_client::rekordbox_source(""));
+    t.rekordbox_cues = library_projection::claimed_with_shown(claimed, &held, t.beat_grid.as_ref());
+    let raw = library_projection::live_cues(&held);
     t.memory_cues = library_projection::resolve_cues(&raw, &held, t.beat_grid.as_ref())
         .into_iter()
-        .map(|c| CueInfo {
-            position_ms: c.position_ms,
-            kind: c.kind,
-            label: c.label,
-            index: c.index,
-        })
+        .map(Into::into)
         .collect();
     t
 }

@@ -630,12 +630,19 @@ fn dry_run_line(change: &Change) -> String {
             track,
             kind,
             action,
+            old,
             new,
             ..
         } => {
             let who = &track.who;
             let new = new.as_deref().unwrap_or_default();
             match (kind, action) {
+                (FactKind::Cue, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
+                    let old = old.as_deref().unwrap_or_default();
+                    format!(
+                        "[dry-run] Would retract {old} for {who}: rekordbox no longer states it"
+                    )
+                }
                 (FactKind::Energy, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
                     format!("[dry-run] Would clear energy for {who}")
                 }

@@ -1901,6 +1901,16 @@ pub struct CueInfo {
     pub index: Option<u8>,
 }
 
+/// A cue a source claimed, as it claimed it and as the library shows it (ADR-059 §3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimedCue {
+    /// The cue as claimed: raw, in the claimant's own terms.
+    pub claimed: CueInfo,
+    /// The cue as the library shows it on its beat grid: the projection's own resolution
+    /// (`library_projection::resolve_cues`), so no reader re-derives it.
+    pub shown: CueInfo,
+}
+
 /// Projected beat-grid anchor for a track: the one grid type of the fact
 /// (`music_facts::BeatGrid`), with the same wire bytes. `.grid()` gives the
 /// `music_primitives::BeatGrid` to snap and step with.
@@ -2001,6 +2011,7 @@ impl TrackInfo {
             beat_grid: None,
             beat_grid_by: None,
             rekordbox_beat_grid: None,
+            rekordbox_cues: Vec::new(),
             role: None,
             energy: None,
             genre: None,
@@ -2079,6 +2090,12 @@ pub struct TrackInfo {
     /// predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rekordbox_beat_grid: Option<BeatGridInfo>,
+    /// The cues a rekordbox import claimed, each as it claimed it (raw, in rekordbox's terms)
+    /// and as it shows on the beat grid: what an import restates, retracting the ones rekordbox
+    /// no longer states (ADR-059 §3). Cues of other sources are not in it. Absent when there
+    /// are none, and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rekordbox_cues: Vec<ClaimedCue>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
