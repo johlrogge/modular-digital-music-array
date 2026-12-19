@@ -94,6 +94,14 @@ export const LINE_STYLE = {
 };
 /** Per kind of cue: the marker's colour; a hot cue's marker sits at the top with its letter, the others at the bottom. */
 export const CUE_COLOUR = { hot: "#ffb020", memory: "#ff4d4d", loop: "#3ddc97" };
+/**
+ * The left edge (device px) of a line `w` px wide whose true centre is at `x` (not rounded). Every line, whatever its
+ * width, is snapped by its centre, so the centre never strays more than half a pixel from where it belongs and lines
+ * of different widths on one scroll position agree. Snapping the x first and then hanging the width off it (x - w/2
+ * with an odd/even w) puts a 1 px beat's centre half a pixel right of a 2 px bar's, and they jump at different scroll offsets.
+ * @param {number} x @param {number} w
+ */
+export const lineLeft = (x, w) => Math.round(x - w / 2);
 const MARKER_PX = 16; // css px: the side of a cue marker
 const BEAT_ONE_PX = 4; // css px: the width of the beat 1 marker, wider than any grid line
 
@@ -112,7 +120,7 @@ export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = n
   const stripe = (x, colour, cssWidth) => {
     const w = px(cssWidth);
     ctx.fillStyle = colour;
-    ctx.fillRect(x - Math.floor(w / 2), 0, w, height);
+    ctx.fillRect(lineLeft(x, w), 0, w, height);
   };
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
@@ -126,11 +134,12 @@ export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = n
   for (const { x, kind, text } of cues) {
     const top = kind === "hot" ? 0 : height - box;
     ctx.fillStyle = CUE_COLOUR[kind];
-    ctx.fillRect(x, 0, px(1), height); // the cue's own line, at the start of its marker
-    ctx.fillRect(x, top, box, box);
+    const left = lineLeft(x, px(1)); // the cue's own line is snapped like every line; its marker hangs from the line's left edge
+    ctx.fillRect(left, 0, px(1), height);
+    ctx.fillRect(left, top, box, box);
     if (text) {
       ctx.fillStyle = BG;
-      ctx.fillText(text, x + box / 2, top + box / 2);
+      ctx.fillText(text, left + box / 2, top + box / 2);
     }
   }
   if (head) stripe(head.x, head.colour, 2);

@@ -12,39 +12,69 @@ import { altGr, typedKey } from "./keys.js";
  * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
  * documented (its keys are handled by the reducer's own rules). A row with `mode: "grid"` only acts in grid mode.
  * `label` names the keys in the help when they do not show (Space).
- * @type {{ keys: string[], label?: string, mode?: "grid", text: string, effect?: string | { move: string, dir: number } | { grid: string, dir?: number } }[]}
+ * The keymap shown under the editor (keymapOf) is drawn from the same rows: `group` (Move, Cues, Play, Grid, Edit, View)
+ * and `short` (a few words) name a row in it. `always` rows show in every mode.
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { grid: string, dir?: number } }[]}
  */
 export const KEYMAP = [
-  { keys: ["j"], text: "Beat back", effect: { move: "beat", dir: -1 } },
-  { keys: ["k"], text: "Beat forward", effect: { move: "beat", dir: 1 } },
-  { keys: ["J"], text: "Bar back", effect: { move: "bar", dir: -1 } },
-  { keys: ["K"], text: "Bar forward", effect: { move: "bar", dir: 1 } },
-  { keys: ["h"], text: "Phrase back", effect: { move: "phrase", dir: -1 } },
-  { keys: ["l"], text: "Phrase forward", effect: { move: "phrase", dir: 1 } },
-  { keys: ["H"], text: "Previous memory cue", effect: { move: "memory", dir: -1 } },
-  { keys: ["L"], text: "Next memory cue", effect: { move: "memory", dir: 1 } },
-  { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars" },
-  { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", effect: "mark" },
-  { keys: ["''"], text: "Jump back to where the last jump left" },
-  { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", effect: "cue" },
-  { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", effect: "preview" },
-  { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", effect: "click" },
-  { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
-  { keys: ["-"], text: "Zoom out", effect: "zoom-out" },
-  { keys: ["?"], text: "This help", effect: "help" },
-  { keys: ["T"], text: "Grid mode until Esc (status GRID); a count before it carries on: 10T then l is 10 ms" },
-  { keys: ["t"], text: "Grid mode for the next key only (10tl is 10 ms)" },
-  { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", effect: { grid: "nudge", dir: -1 } },
-  { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", effect: { grid: "nudge", dir: 1 } },
-  { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid half a beat earlier; the cues move with their beats", effect: { grid: "half", dir: -1 } },
-  { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid half a beat later (a double kick: the cues follow)", effect: { grid: "half", dir: 1 } },
-  { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", effect: { grid: "bar" } },
-  { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", effect: { grid: "phrase" } },
-  { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", effect: { grid: "revert" } },
-  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode; u undoes grid edits only, not hot cues you set", effect: { grid: "undo" } },
-  { keys: ["U"], text: "Redo the grid edit undone, until you make a new edit", effect: { grid: "redo" } },
-  { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave" },
+  { keys: ["j"], text: "Beat back", group: "Move", short: "beat back", effect: { move: "beat", dir: -1 } },
+  { keys: ["k"], text: "Beat forward", group: "Move", short: "beat fwd", effect: { move: "beat", dir: 1 } },
+  { keys: ["J"], text: "Bar back", group: "Move", short: "bar back", effect: { move: "bar", dir: -1 } },
+  { keys: ["K"], text: "Bar forward", group: "Move", short: "bar fwd", effect: { move: "bar", dir: 1 } },
+  { keys: ["h"], text: "Phrase back", group: "Move", short: "phrase back", effect: { move: "phrase", dir: -1 } },
+  { keys: ["l"], text: "Phrase forward", group: "Move", short: "phrase fwd", effect: { move: "phrase", dir: 1 } },
+  { keys: ["H"], text: "Previous memory cue", group: "Move", short: "prev memory", effect: { move: "memory", dir: -1 } },
+  { keys: ["L"], text: "Next memory cue", group: "Move", short: "next memory", effect: { move: "memory", dir: 1 } },
+  { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars", group: "Move", short: "count" },
+  { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
+  { keys: ["''"], text: "Jump back to where the last jump left", group: "Cues", short: "jump back" },
+  { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", group: "Cues", short: "set cue", effect: "cue" },
+  { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", group: "Play", short: "listen", effect: "preview" },
+  { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
+  { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
+  { keys: ["-"], text: "Zoom out", group: "View", short: "zoom out", effect: "zoom-out" },
+  { keys: ["?"], text: "This help", group: "View", short: "help", effect: "help" },
+  { keys: ["T"], text: "Grid mode until Esc (status GRID); a count before it carries on: 10T then l is 10 ms", group: "Grid", short: "grid mode" },
+  { keys: ["t"], text: "Grid mode for the next key only (10tl is 10 ms)", group: "Grid", short: "grid once" },
+  { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", group: "Grid", short: "1 ms earlier", effect: { grid: "nudge", dir: -1 } },
+  { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", group: "Grid", short: "1 ms later", effect: { grid: "nudge", dir: 1 } },
+  { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid half a beat earlier; the cues move with their beats", group: "Grid", short: "½ beat earlier", effect: { grid: "half", dir: -1 } },
+  { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid half a beat later (a double kick: the cues follow)", group: "Grid", short: "½ beat later", effect: { grid: "half", dir: 1 } },
+  { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", group: "Grid", short: "bar start", effect: { grid: "bar" } },
+  { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", group: "Grid", short: "phrase start", effect: { grid: "phrase" } },
+  { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", group: "Grid", short: "revert", effect: { grid: "revert" } },
+  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode; u undoes grid edits only, not hot cues you set", group: "Edit", short: "undo", effect: { grid: "undo" } },
+  { keys: ["U"], text: "Redo the grid edit undone, until you make a new edit", group: "Edit", short: "redo", effect: { grid: "redo" } },
+  { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
 ];
+
+/** The hot cue letters a ' or m waits for: the one source of the keymap's "a-h" and of MARK (either case). */
+const SLOT_RANGE = "a-h";
+const MARK = new RegExp(`^[${SLOT_RANGE}${SLOT_RANGE.toUpperCase()}]$`);
+
+/** Which keymap shows for a key state: grid mode, a pending ' or m, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m"} */
+export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
+
+/**
+ * What the keymap under the editor shows for a key state, from KEYMAP: groups of { keys, label } in the table's order.
+ * Normal mode: every row outside grid mode. Grid mode (T or t): the grid-mode keys, and every other row whose key grid
+ * mode does not take over (GRID_EFFECTS), since those still work. After ' or m: the letters that finish it. Esc shows in every mode.
+ * @param {KeyState} state
+ * @returns {{ mode: "normal" | "grid" | "'" | "m", groups: { name: string, items: { keys: string, label: string }[] }[] }}
+ */
+export function keymapOf(state) {
+  const mode = keymapMode(state);
+  const item = (/** @type {typeof KEYMAP[number]} */ r) => ({ keys: r.mode ? r.keys.join("/") : (r.label ?? r.keys.join("/")), label: r.short });
+  const shortOf = (/** @type {(r: typeof KEYMAP[number]) => boolean} */ is) => /** @type {typeof KEYMAP[number]} */ (KEYMAP.find(is)).short;
+  /** @param {{ name: string, items: { keys: string, label: string }[] }[]} groups */
+  const withAlways = (groups) => ({ mode, groups: [...groups, { name: "Out", items: KEYMAP.filter((r) => r.always).map(item) }] });
+  if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "mark") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
+  if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }] }]);
+  const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
+  const rows = KEYMAP.filter((r) => !r.always && (mode === "grid" ? r.mode === "grid" || (!r.mode && !taken(r)) : !r.mode));
+  const names = [...new Set(rows.map((r) => r.group))];
+  return withAlways(names.map((name) => ({ name, items: rows.filter((r) => r.group === name).map(item) })));
+}
 
 /** The effect of each single key of the table, outside grid mode (`mode` unset) and in it (`mode: "grid"`, over the other). */
 const effectsOf = (mode) => new Map(KEYMAP.filter((r) => r.effect && r.mode === mode).flatMap((r) => r.keys.map((k) => [k, r.effect])));
@@ -86,7 +116,6 @@ export const pendingText = (s) => [s.grid && "GRID", s.count || s.pending].filte
 
 /** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
 const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
-const MARK = /^[a-hA-H]$/;
 /** The keys that press a button, link or field the key went to (its activation keys): that control's, not the editor's. */
 const CONTROL_KEYS = new Set([" ", "Enter"]);
 

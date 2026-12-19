@@ -5,6 +5,7 @@ import {
   CUE_COLOUR,
   DIM,
   LINE_STYLE,
+  lineLeft,
   NEUTRAL_ON_DARK,
   paintScroll,
   PROFILE_KEY,
@@ -20,6 +21,7 @@ import {
   outcomeOf,
   devicePx,
 } from "../static/js/waveformDraw.js";
+import { sceneOf, scrollOf } from "../static/js/editorLogic.js";
 import { KEEP_PAGES, loadSpectrum, pageCount, preparePage, prepareSurface, forgetSpectra, releaseSpectrum, requestWaveform, retainSpectrum, surfaceCount } from "../static/js/waveform.js";
 import { safeStorage } from "../static/js/storage.js";
 
@@ -117,6 +119,60 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
     ["fillRect", CUE_COLOUR.memory, 160, 84, 16, 16],
     ["fillRect", "#123456", 99, 0, 2, 100],
   ]);
+});
+
+Deno.test("lineLeft: a line is snapped by its centre, within half a pixel of its place, and a whole x keeps its old edge", () => {
+  const centre = (x, w) => lineLeft(x, w) + w / 2;
+  for (let x = 100; x < 101; x += 0.07) for (const w of [1, 2, 3, 4]) eq(Math.abs(centre(x, w) - x) <= 0.5, true);
+  eq([lineLeft(100, 1), lineLeft(100, 2), lineLeft(100, 3), lineLeft(100, 4)], [100, 99, 99, 98]);
+});
+
+Deno.test("scroll: sweeping the scroll through fractional offsets never changes where a line sits against a page or against its neighbours", () => {
+  const widthPx = 1999; // not a whole number of px per ms
+  const beats = Array.from({ length: 80 }, (_, i) => i * 469);
+  const grid = { beats_ms: beats, bars_ms: beats.filter((_, i) => i % 4 === 0), phrases_ms: beats.filter((_, i) => i % 16 === 0) };
+  const width = (kind) => LINE_STYLE[kind].width; // dpr 1: css px are device px
+  const toPage = new Map(); // line ms -> left edge - its page's x, from the first scroll it was seen at
+  const gaps = new Map(); // "a-b" -> distance between the left edges of two neighbouring lines
+  let seen = 0;
+  for (let centre = 20000; centre < 20120; centre += 0.37) {
+    const scene = sceneOf({ win: { fromMs: centre - 8000, toMs: centre + 8000 }, widthPx, dpr: 1, durationMs: 40000, grid, cues: [] });
+    const first = beats.findIndex((b) => b >= centre - 8000);
+    const ms = scene.lines.map((_, i) => beats[first + i]); // every beat of the window is a line, in time order
+    const lefts = scene.lines.map((l) => lineLeft(l.x, width(l.kind)));
+    scene.lines.forEach((l, i) => {
+      const page = scene.pages.find((p) => p.startSec * 1000 <= ms[i] && ms[i] < p.endSec * 1000);
+      const against = lefts[i] - page.x;
+      const key = ms[i];
+      if (toPage.has(key)) eq([key, against], [key, toPage.get(key)]);
+      else toPage.set(key, against);
+      seen += 1;
+      if (i + 1 < lefts.length) {
+        const pair = ms[i] + "-" + ms[i + 1];
+        if (gaps.has(pair)) eq([pair, lefts[i + 1] - lefts[i]], [pair, gaps.get(pair)]);
+        else gaps.set(pair, lefts[i + 1] - lefts[i]);
+      }
+    });
+  }
+  eq(seen > 1000 && toPage.size > 20 && gaps.size > 20, true); // it looked at lines of every kind, over many scroll offsets
+});
+
+Deno.test("scroll: cues, the cursor and beat 1 are placed exact, relative to the same snapped scroll as the pages", () => {
+  const win = { fromMs: 1100.4 - 2000, toMs: 1100.4 + 2000 }; // fractional centre
+  const scene = sceneOf({ win, widthPx: 2001, dpr: 1, durationMs: 5000, grid: { beats_ms: [], bars_ms: [], phrases_ms: [], beat_one_ms: 600 }, cues: [{ at_ms: 1601, kind: "memory", index: null }], cursorMs: 1100.4 });
+  const scroll = scrollOf(win, 2001);
+  eq(scene.cues[0].x, scroll.at(1601));
+  eq(scene.cursor.x, scroll.at(1100.4));
+  eq(scene.beatOne.x, scroll.at(600));
+  eq(scene.pages[0].x, scroll.snapped(0));
+  eq(Number.isInteger(scene.pages[0].x), true);
+});
+
+Deno.test("paintScroll: a line at a fractional x is placed by its centre, whatever its kind", () => {
+  const ctx = fakeCtx();
+  paintScroll(ctx, { width: 400, height: 50, dpr: 1, cursor: "#fff", cursorX: null, pages: [], lines: [{ x: 100.4, kind: "beat" }, { x: 100.4, kind: "bar" }], cues: [] });
+  const rects = ctx.ops.filter((c) => c[0] === "fillRect").slice(1); // after the background
+  eq(rects.map((c) => [c[2], c[4]]), [[100, 1], [99, 2]]);
 });
 
 Deno.test("paintScroll: a preview playhead is a line in its own colour under the cursor; none without one", () => {

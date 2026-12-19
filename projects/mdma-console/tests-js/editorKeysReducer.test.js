@@ -1,6 +1,6 @@
 // The editor's keys as a reducer (ADR-067 section 9): editorKey(state, key) gives the new state and the effect.
 // Pure: a key is a plain { key, ctrl, alt, meta, shift, repeat }.
-import { KEYMAP, editorKey, initialKeys, keyOf, pendingText } from "../static/js/editorKeys.js";
+import { KEYMAP, editorKey, initialKeys, keyOf, keymapOf, pendingText } from "../static/js/editorKeys.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -19,6 +19,57 @@ function press(keys, state = initialKeys()) {
   }
   return { state, effects, last: effects[effects.length - 1] };
 }
+
+const flat = (shown) => shown.groups.flatMap((g) => g.items.map((i) => g.name + ":" + i.keys));
+
+Deno.test("keymap view: normal mode shows Move, Cues, Play, Grid entry, Edit and View from the keymap, none of the grid-mode keys", () => {
+  const shown = keymapOf(press("").state);
+  same(shown.mode, "normal");
+  same(shown.groups.map((g) => g.name), ["Move", "Cues", "Play", "View", "Grid", "Edit", "Out"]);
+  const keys = flat(shown);
+  for (const want of ["Move:j", "Move:K", "Cues:'", "Cues:m", "Play:Space", "View:+/=", "Grid:T", "Grid:t", "Edit:u"]) same([want, keys.includes(want)], [want, true]);
+  same(keys.includes("Grid:b"), false); // b is a grid-mode key
+  same(keys.includes("Grid:h"), false);
+});
+
+Deno.test("keymap view: grid mode (T or t) shows the grid keys and every other key it leaves working; Esc is always there", () => {
+  const normal = flat(keymapOf(initialKeys()));
+  for (const typed of ["T", "t"]) {
+    const shown = keymapOf(press(typed).state);
+    same(shown.mode, "grid");
+    const keys = flat(shown);
+    // The keys grid mode takes over (h l H L) are the grid's, in the Grid group; the moves j k J K, Space, c and the rest still work and show.
+    for (const still of ["Move:j", "Move:k", "Move:J", "Move:K", "Move:1-9", "Play:Space", "Play:c", "Cues:m", "View:+/=", "Edit:u", "Edit:U", "Out:Esc"]) same([still, keys.includes(still)], [still, true]);
+    for (const grid of ["Grid:h", "Grid:l", "Grid:H", "Grid:L", "Grid:b", "Grid:p", "Grid:R"]) same([grid, keys.includes(grid)], [grid, true]);
+    for (const taken of ["Move:h", "Move:l", "Move:H", "Move:L"]) same([taken, keys.includes(taken)], [taken, false]); // the phrase and memory moves are not what h l H L do here
+    // Derived, not listed: every normal-mode key whose reducer effect is not overridden in grid mode is still shown.
+    const overridden = new Set(["h", "l", "H", "L"]);
+    for (const entry of normal) if (!overridden.has(entry.split(":")[1])) same([entry, keys.includes(entry)], [entry, true]);
+  }
+  same(keymapOf(press("Tt").state).mode, "grid");
+  same(keymapOf(press("T", initialKeys()).state), keymapOf(press("t").state)); // sticky and once look alike
+});
+
+Deno.test("keymap view: after ' or m only the letters that finish it, and it follows the mode back", () => {
+  const jump = keymapOf(press("'").state);
+  same([jump.mode, flat(jump)], ["'", ["Then:a-h", "Then:'", "Out:Esc"]]);
+  same(jump.groups[0].items[0].label, "jump to cue");
+  const set = keymapOf(press("m").state);
+  same([set.mode, flat(set)], ["m", ["Then:a-h", "Out:Esc"]]);
+  same(set.groups[0].items[0].label, "set cue");
+  same(keymapOf(press("'a").state).mode, "normal"); // the jump is done
+  same(keymapOf(press("T'").state).mode, "'"); // a pending prefix wins over grid mode
+  same(keymapOf(press("Ta", press("T").state).state).mode, "grid"); // a sticky grid mode stays
+  same(keymapOf(press([k("Escape")], press("T").state).state).mode, "normal");
+});
+
+Deno.test("keymap view: every item has a label and it uses only keymap rows", () => {
+  for (const state of ["", "T", "'", "m"].map((s) => press(s).state)) {
+    for (const g of keymapOf(state).groups) for (const i of g.items) same([i.keys, typeof i.label, i.label.length > 0], [i.keys, "string", true]);
+  }
+  const shorts = new Set(KEYMAP.map((r) => r.short));
+  same(keymapOf(initialKeys()).groups.flatMap((g) => g.items).every((i) => shorts.has(i.label)), true);
+});
 
 Deno.test("each motion key moves one step, left key earlier", () => {
   const table = { j: ["beat", -1], k: ["beat", 1], J: ["bar", -1], K: ["bar", 1], h: ["phrase", -1], l: ["phrase", 1], H: ["memory", -1], L: ["memory", 1] };

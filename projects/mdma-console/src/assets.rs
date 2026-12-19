@@ -504,8 +504,8 @@ mod tests {
     // Raised 245 to 247 KiB with the editor's follow-the-playhead (smooth predicted playhead, centred scroll); measured 252273 B
     // Both on their own branches; merged together: measured 252806 B, so 247 KiB holds
     // Raised 247 to 248 KiB with the editor's undo and redo (V5 u/U); measured 252971 B
-    // Raised 248 to 252 KiB with the export level, streamed uploads, hot cues by hand, the Saving rows and the row focus fix, merged together; measured 257050 B
-    const JS_BUDGET_GZ: usize = 252 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 248 to 254 KiB with the export level, streamed uploads, hot cues by hand, the Saving rows, the row focus fix and the editor's keymap, colour legend and profile picker, merged together; measured 259547 B
+    const JS_BUDGET_GZ: usize = 254 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

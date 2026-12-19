@@ -17,7 +17,7 @@
 /**
  * @typedef {import("../../types/api.d.ts").SpectrumMeta} SpectrumMeta
  * @typedef {{ centre_hz: number, low_hz: number, high_hz: number }} ProfileBand
- * @typedef {{ name: string, colour: string }} DisplayBand
+ * @typedef {{ name: string, colour: string, range: string }} DisplayBand
  * One display profile of GET /api/waveform/profiles. `weights` has a row of `bands` entries per display band.
  * @typedef {{ id: string, name: string, builtin: boolean, style: "blended" | "layered",
  *   normalise: "partition" | "independent", bands: DisplayBand[], weights: number[][] }} WaveformProfile

@@ -8,7 +8,7 @@
 use axum::response::Json;
 use serde::Serialize;
 use waveform::spectrum::{Band, BAND_COUNT};
-use waveform_profile::{builtins, Normalise, Profile, Style, DEFAULT_ID};
+use waveform_profile::{builtins, Hz, Normalise, Profile, Shape, Style, DEFAULT_ID};
 
 /// One narrow band of the spectrum: its exact centre and the span the weights sample.
 #[derive(Debug, Serialize)]
@@ -24,6 +24,43 @@ pub struct ApiDisplayBand {
     pub name: String,
     /// `#rrggbb`
     pub colour: String,
+    /// Where the band sits, for a colour legend: `< 265 Hz`, `265–760 Hz`, `> 5 kHz`, `bell ~320 Hz`.
+    pub range: String,
+}
+
+/// A frequency as a number and the unit that reads best: (`265`, `Hz`), (`1.2`, `kHz`), (`5`, `kHz`).
+/// Whole Hz below 1 kHz, up to one decimal above.
+fn hz_text(hz: f64) -> (String, &'static str) {
+    let whole = hz.round(); // round first, then pick the unit: 999.6 Hz is 1 kHz, not "1000 Hz"
+    if whole >= 1000.0 {
+        let khz = (whole / 100.0).round() / 10.0;
+        (format!("{khz}"), "kHz")
+    } else {
+        (format!("{whole}"), "Hz")
+    }
+}
+
+fn hz_label(hz: Hz) -> String {
+    let (value, unit) = hz_text(hz.get());
+    format!("{value} {unit}")
+}
+
+/// What a shape covers, in words a DJ reads: a low pass `< corner`, a high pass `> corner`, a band
+/// pass `low–high` (one unit when both share it), a bell `bell ~centre`.
+fn range_label(shape: &Shape) -> String {
+    match *shape {
+        Shape::LowPass { corner, .. } => format!("< {}", hz_label(corner)),
+        Shape::HighPass { corner, .. } => format!("> {}", hz_label(corner)),
+        Shape::BandPass { low, high, .. } => {
+            let ((lv, lu), (hv, hu)) = (hz_text(low.get()), hz_text(high.get()));
+            if lu == hu {
+                format!("{lv}–{hv} {hu}")
+            } else {
+                format!("{lv} {lu}–{hv} {hu}")
+            }
+        }
+        Shape::Bell { centre, .. } => format!("bell ~{}", hz_label(centre)),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +112,7 @@ impl ApiProfile {
                 .map(|band| ApiDisplayBand {
                     name: band.name.clone(),
                     colour: band.colour.to_string(),
+                    range: range_label(&band.shape),
                 })
                 .collect(),
             weights: profile.weights().rows().to_vec(),
@@ -216,6 +254,71 @@ mod tests {
         assert_eq!(cdj["id"], "cdj-3");
         assert_eq!(cdj["style"], "blended");
         assert_eq!(cdj["normalise"], "independent");
+    }
+
+    #[test]
+    fn hz_text_rounds_before_choosing_the_unit() {
+        let text = |hz| {
+            let (value, unit) = hz_text(hz);
+            format!("{value} {unit}")
+        };
+        assert_eq!(text(264.6), "265 Hz");
+        assert_eq!(text(999.4), "999 Hz");
+        assert_eq!(text(999.6), "1 kHz");
+        assert_eq!(text(2100.0), "2.1 kHz");
+        assert_eq!(text(5000.0), "5 kHz");
+    }
+
+    fn ranges(body: &serde_json::Value, id: &str) -> Vec<String> {
+        let profile = body["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap();
+        profile["bands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["range"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The legend reads the range as a finished label: the server words the edges, the browser does not.
+    #[tokio::test]
+    async fn every_band_says_where_it_sits() {
+        let (_, body) = fetch().await;
+        assert_eq!(
+            ranges(&body, "cdj-3"),
+            ["< 200 Hz", "200 Hz–2.5 kHz", "> 2.5 kHz"]
+        );
+        assert_eq!(
+            ranges(&body, "xone-92"),
+            ["< 265 Hz", "265–760 Hz", "760 Hz–2.1 kHz", "> 2.1 kHz"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_range_follows_the_shape_of_each_band() {
+        let (_, body) = fetch().await;
+        for (json, profile) in body["profiles"].as_array().unwrap().iter().zip(builtins()) {
+            for (band, shape) in json["bands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(profile.bands().iter().map(|b| b.shape))
+            {
+                let range = band["range"].as_str().unwrap();
+                let want = match shape {
+                    Shape::LowPass { .. } => range.starts_with("< "),
+                    Shape::HighPass { .. } => range.starts_with("> "),
+                    Shape::BandPass { .. } => range.contains('–'),
+                    Shape::Bell { .. } => range.starts_with("bell ~"),
+                };
+                assert!(want, "{}: {range}", json["id"]);
+                assert!(range.ends_with("Hz"), "{range}");
+            }
+        }
     }
 
     /// W5 makes the answer mutable, so it must never be cached for good.

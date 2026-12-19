@@ -14,10 +14,10 @@ import { clockText, fmtMs } from "./format.js";
 import { noModifiers } from "./keys.js";
 import { NO_GRID, hotCueMs, isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
-import { leftAt, overview, phrasesOf, waveformRow } from "./overview.js";
+import { leftAt, overview, phrasesOf, profilePicker, waveformRow } from "./overview.js";
 import { browserStorage, pref } from "./storage.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
-import { fracOf, nextRecheck, outcomeOf, rememberProfile, spanMs } from "./waveformDraw.js";
+import { fracOf, nextRecheck, outcomeOf, spanMs } from "./waveformDraw.js";
 
 const STEPS = [1, 4, 8, 16, 32];
 const DEFAULT_STEP = 8;
@@ -174,22 +174,7 @@ function draw(el, data, hash, spec) {
   const nSeg = h("div", { class: "seg", role: "group", "aria-label": "Beats per step" }, STEPS.map((n) => h("button", { "data-n": n, onclick: () => setStep(n) }, [n])));
   const stepBtn = (dir) => h("button", { class: "btn", "data-beats": dir, onclick: () => beats(hash, dir) });
   // Under the bar: the profile picker, or what is the matter with the waveform.
-  const picker = meta
-    ? h(
-        "select",
-        {
-          class: "tl-profile",
-          "data-profile": "1",
-          "aria-label": "Waveform profile",
-          onchange: (e) => {
-            const profile = spec.profiles.profiles.find((p) => p.id === e.target.value) || ov.profile();
-            rememberProfile(profile.id);
-            ov.setProfile(profile);
-          },
-        },
-        spec.profiles.profiles.map((p) => h("option", { value: p.id, selected: p.id === ov.profile().id, text: p.name })),
-      )
-    : null;
+  const picker = profilePicker(spec, ov.profile(), (profile) => ov.setProfile(profile));
   const aside = waveformRow(spec, { state: computes.get(hash), picker, onCompute: () => compute(hash) });
   el.replaceChildren(pins, bar, ...aside, h("div", { class: "tl-ctl" }, [stepBtn(-1), nSeg, stepBtn(1), time]));
   paintSteps(el);

@@ -10,7 +10,7 @@ import { h } from "./core.js";
 import { reason } from "./errors.js";
 import { debounce, latest } from "./flow.js";
 import { prepareSurface, releaseSpectrum, retainSpectrum } from "./waveform.js";
-import { chosenProfile, computeNote, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
+import { chosenProfile, computeNote, devicePx, fracOf, paintFrame, rememberProfile } from "./waveformDraw.js";
 
 export const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
 
@@ -44,14 +44,50 @@ export const leftAt = (ms, span) => "left:" + fracOf(ms, span) * 100 + "%";
 export const phrasesOf = (data) => (data.grid ? data.grid.phrases_ms : []);
 
 /**
+ * The profile picker of a track with a waveform (null without one): a select of the node's profiles with `current`
+ * chosen. A choice is remembered in this browser (ADR-054 W6) and handed to `onPick(profile)`. The preview timeline
+ * and the editor both use it.
+ * @param {{ meta?: any, profiles?: any }} spec @param {any} current @param {(profile: any) => void} onPick
+ */
+export function profilePicker(spec, current, onPick) {
+  if (!spec.meta) return null;
+  return h(
+    "select",
+    {
+      class: "tl-profile",
+      "data-profile": "1",
+      "aria-label": "Waveform profile",
+      onchange: (e) => {
+        const profile = spec.profiles.profiles.find((p) => p.id === e.target.value); // the select lists exactly these
+        rememberProfile(profile.id);
+        onPick(profile);
+      },
+    },
+    spec.profiles.profiles.map((p) => h("option", { value: p.id, selected: p.id === current.id, text: p.name })),
+  );
+}
+
+/**
+ * The colour legend of the profile shown: a swatch, the band's name and its range for each band. `show(profile)`
+ * draws another profile's. Generated from the profile; no colours are listed here.
+ * @param {any} profile
+ */
+export function colourLegend(profile) {
+  const el = h("span", { class: "ed-colours", role: "group", "aria-label": "Waveform colours" });
+  const show = (/** @type {any} */ p) => el.replaceChildren(...p.bands.map((b) => h("span", { class: "ed-col" }, [h("i", { class: "ed-col-swatch", style: "background:" + b.colour }), b.name + " " + b.range])));
+  show(profile);
+  return { el, show };
+}
+
+/**
  * The row under a strip that says what is the matter with the waveform: an error, or for a track without a
  * spectrum what the compute `state` allows (computeNote) with a "Compute waveform" button when `onCompute` is
- * given. For a track with a waveform it holds `picker` (the profile picker), if any. [] when it has nothing to say.
+ * given. For a track with a waveform it holds `picker` (the profile picker) and `colours` (the colour legend), if any. [] when it has nothing to say.
  */
-export function waveformRow(spec, { state, picker, onCompute }) {
+export function waveformRow(spec, { state, picker, colours = null, onCompute }) {
   let kids;
   if (spec.error) kids = [h("span", { class: "kicker", role: "alert", text: "Waveform unavailable (" + reason(spec.error) + ")" })];
-  else if (spec.meta) kids = [picker];
+  else if (spec.meta) kids = [picker, colours];
   else {
     const { note, action } = computeNote(state);
     kids = [note ? h("span", { class: "kicker", role: "status", text: note }) : null, action && onCompute ? h("button", { class: "btn ghost", onclick: (e) => ((e.currentTarget.disabled = true), onCompute()) }, ["Compute waveform"]) : null];

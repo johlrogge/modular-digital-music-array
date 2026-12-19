@@ -9,18 +9,18 @@ import { h } from "./core.js";
 import { gridLines, msAt, neighbourPages, sceneOf, windowOf } from "./editorLogic.js";
 import { holdStrip, makeSurface } from "./overview.js";
 import { preparePage } from "./waveform.js";
-import { chosenProfile, devicePx, paintScroll } from "./waveformDraw.js";
+import { devicePx, paintScroll } from "./waveformDraw.js";
 
 /**
  * Build the view of a timeline body `data` and its `spec` ({ meta, url, profiles } or { meta: null } or { error }).
  * `span()` is the one duration (ms); `view` is { cursorMs, zoomSec } to begin with; `onPick(ms)` is called for a
- * click (a track time within the track); `onFail(e)` when a page fails to load. Returns { el, start, paint, stop }:
+ * click (a track time within the track); `onFail(e)` when a page fails to load. Returns { el, start, paint, setProfile, stop }:
  * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec, playheadMs }) whenever one
  * changes (playheadMs: the preview's position, null or absent when none runs; its colour is --ed-playhead).
  */
-export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
+export function scrollView({ data, spec, span, profile: chosen, view: first, onPick, onFail }) {
   const meta = spec.meta || null;
-  const profile = meta ? chosenProfile(spec.profiles) : null;
+  let profile = chosen; // the display profile (null without a spectrum); the editor chooses it, setProfile changes it
   const grid = gridLines(data);
   const canvas = h("canvas", { class: "ed-canvas" });
   const el = h("div", { class: "ed-scroll", title: "Click to move the cursor" }, [canvas]);
@@ -99,6 +99,11 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
     },
     paint(next) {
       view = next;
+      draw();
+    },
+    /** Draw with another profile: the page keys carry the profile id, so draw() lets go of the old one's pages itself. */
+    setProfile(next) {
+      profile = next;
       draw();
     },
     stop() {
