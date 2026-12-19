@@ -43,7 +43,7 @@ Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). The n
 - **Outside devenv,** `build.rs` fails with a message that names the missing esbuild and says to enter `devenv shell`. It never falls back to shipping unbuilt sources.
 - **Packaging is unaffected.** The Void template for mdma-console is metadata only; CI builds in the devenv shell.
 - **Specifiers.** Sources import `./x.js`, and Deno resolves them to `x.ts` with sloppy imports (D3). Browser paths and the import scanner stay unchanged.
-- **`.ts` and `.js` coexist.** A file converts when it is touched (S5). Existing `.js` also passes through esbuild, which strips comments and saves about 100 KB (D2).
+- **`.ts` and `.js` coexist.** A file converts when it is touched (S5). Existing `.js` also passes through esbuild, which drops most comments (the JSDoc blocks; some one-line comments remain) and saves about 100 KB (D2).
 
 ### 2. The view layer (Decided: our own, no JSX)
 
@@ -100,7 +100,8 @@ ADR-067 §9 holds: no frequent action on `[ ] { } \ | ~` or backtick. A key bind
 - **S0 (done, pending merge; D1–D3 still proposed):** the TS build step (§1), plus one leaf module converted. Pick a pure, already-typed, tested leaf that is not an editor file.
   - `projects/mdma-console/build.rs` runs one esbuild process over every script in `static/` (`--format=esm --target=es2022`, no bundling, `--charset=utf8`, `--legal-comments=none`) and generates the asset table that `assets.rs` includes. The stylesheet is listed in the same table; one walk of `static/` is the only list.
   - Converted leaf: `storage.js` became `storage.ts` with real types. Importers still write `./storage.js`; Deno resolves it with sloppy imports (`deno.json`).
-  - Measured JS gzip (each file on its own): 259547 B before, 149759 B after esbuild (comments stripped). `JS_BUDGET_GZ` is lowered 254 to 147 KiB.
+  - Measured JS gzip (each file on its own): 259547 B before, 149759 B after esbuild (most comments dropped). `JS_BUDGET_GZ` is lowered 254 to 147 KiB.
+  - No minification, not even of whitespace. esbuild keeps some short comments and adds `/* @__PURE__ */` markers, and whitespace minification would gain little under gzip. Readable output is worth keeping. Decided by Joakim, 2026-12-19.
   - `scan_imports` needed no change: it accepts what esbuild prints.
 - **S1:** the view layer core (§2, §3), tested with the in-memory shim, plus one small first consumer that is not part of the editor.
 - **S3:** menus and dialogs move onto the overlay stack, behind a shim compatible with today's callers.
@@ -143,7 +144,7 @@ Plugin `console/` directories stay `.js`. The ADR-049 §5 validator and plugin s
 
 - **A new build-time tool.** esbuild joins `nix/ci-base.nix`. Agents and Joakim restart their devenv shell once, and a console build outside devenv fails with a clear message.
 - **The asset table is generated,** and `assets.rs` stops listing files by hand.
-- **The gzipped budget drops** by about the size of the stripped comments, and is re-baselined to the measured size.
+- **The gzipped budget drops** by about the size of the dropped comments, and is re-baselined to the measured size.
 - **Two kinds of source during the migration.** `deno check` covers both `.ts` and `@ts-check` `.js`.
 - **Focus, Esc and redraw behaviour get one owner** (§3) instead of one per module.
 - **The editor is not touched until its first usable release.**
