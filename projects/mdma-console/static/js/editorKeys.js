@@ -14,7 +14,7 @@ import { altGr, typedKey } from "./keys.js";
  * `label` names the keys in the help when they do not show (Space).
  * The keymap shown under the editor (keymapOf) is drawn from the same rows: `group` (Move, Cues, Play, Grid, Edit, View)
  * and `short` (a few words) name a row in it. `always` rows show in every mode.
- * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { grid: string, dir?: number } }[]}
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { grid: string, dir?: number, step?: number } }[]}
  */
 export const KEYMAP = [
   { keys: ["j"], text: "Beat back", group: "Move", short: "beat back", effect: { move: "beat", dir: -1 } },
@@ -27,19 +27,19 @@ export const KEYMAP = [
   { keys: ["L"], text: "Next memory cue", group: "Move", short: "next memory", effect: { move: "memory", dir: 1 } },
   { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars", group: "Move", short: "count" },
   { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
-  { keys: ["''"], text: "Jump back to where the last jump left", group: "Cues", short: "jump back" },
+  { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
   { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", group: "Cues", short: "set cue", effect: "cue" },
-  { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", group: "Play", short: "listen", effect: "preview" },
+  { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and ma to mh act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
   { keys: ["-"], text: "Zoom out", group: "View", short: "zoom out", effect: "zoom-out" },
   { keys: ["?"], text: "This help", group: "View", short: "help", effect: "help" },
   { keys: ["T"], text: "Grid mode until Esc (status GRID); a count before it carries on: 10T then l is 10 ms", group: "Grid", short: "grid mode" },
   { keys: ["t"], text: "Grid mode for the next key only (10tl is 10 ms)", group: "Grid", short: "grid once" },
-  { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", group: "Grid", short: "1 ms earlier", effect: { grid: "nudge", dir: -1 } },
-  { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", group: "Grid", short: "1 ms later", effect: { grid: "nudge", dir: 1 } },
-  { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid half a beat earlier; the cues move with their beats", group: "Grid", short: "½ beat earlier", effect: { grid: "half", dir: -1 } },
-  { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid half a beat later (a double kick: the cues follow)", group: "Grid", short: "½ beat later", effect: { grid: "half", dir: 1 } },
+  { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", group: "Grid", short: "1 ms earlier", effect: { grid: "nudge", dir: -1, step: 1 } },
+  { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", group: "Grid", short: "1 ms later", effect: { grid: "nudge", dir: 1, step: 1 } },
+  { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid 10 ms earlier (a count multiplies: 5H is 50 ms); the cues move with their beats", group: "Grid", short: "10 ms earlier", effect: { grid: "nudge", dir: -1, step: 10 } },
+  { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid 10 ms later (a count multiplies: 5L is 50 ms); the cues follow", group: "Grid", short: "10 ms later", effect: { grid: "nudge", dir: 1, step: 10 } },
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", group: "Grid", short: "bar start", effect: { grid: "bar" } },
   { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", group: "Grid", short: "phrase start", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", group: "Grid", short: "revert", effect: { grid: "revert" } },

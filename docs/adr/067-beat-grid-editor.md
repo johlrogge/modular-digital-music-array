@@ -110,12 +110,13 @@ A toggle in the editor. The click is mixed in on the node at the grid's beats, s
 
 Editor mode only. Nothing leaks to the page; outside the editor nothing changes (1–8 still jump to hot cues, m still likes).
 
-- **Moving: an inside-out ruler on the home row**, left key = earlier. j/k beat back/forward, J/K bar, h/l phrase, H/L section.
+- **Moving: an inside-out ruler on the home row**, left key = earlier. j/k beat back/forward, J/K bar, h/l phrase back/forward, H/L previous/next memory cue.
 - **Counts** are digits (`16k` = 16 beats). A count starts with 1–9.
-- **Hot cues as vim marks with CDJ letters.** `ma`–`mh` set hot cue A–H, `'a`–`'h` jump (uppercase accepted), `''` jumps back to before the last jump, `ml` likes.
+- **Hot cues as vim marks with CDJ letters.** `ma`–`mh` set hot cue A–H, `'a`–`'h` jump (uppercase accepted), `''` jumps back to where the cursor was before the last jump or pause (one place back for both), `ml` likes.
+- **Listening.** Space starts the preview at the cursor, pauses it in place (the cursor moves to where it paused, so `b`, `p` and `ma`–`mh` act there) and resumes it. Keydown only; no hold behaviour.
 - **Structure.** `r` + letter names a block: i Intro, u Buildup, k Breakdown, d Drop, m Main, b Break, o Outro. `<` / `>` pull or push the block tail one bar (counts work).
 - **Other.** `d` delete, u/U undo/redo, +/- zoom, `?` help.
-- **Grid mode.** `t` is grid mode for one action, `T` until Esc. In it: b = this beat is a bar start, p = phrase start, h/l nudge phase (H/L coarse), +/- double/halve, c metronome. j/k/J/K still move.
+- **Grid mode.** `t` is grid mode for one action, `T` until Esc. In it: b = this beat is a bar start, p = phrase start, h/l nudge phase 1 ms (H/L 10 ms; counts multiply, `5L` = 50 ms). +/- double/halve, c metronome. j/k/J/K still move. The half-beat shift (and its node op) was removed: you fine-tune in ms, not beats.
 - **Keyboard rule.** No frequent action on `[ ] { } \ | ~` or backtick (inaccessible on Swedish/Nordic layouts). Match on `e.key`, and do not drop symbols typed with Alt/Option.
 - **Page-level change.** The `[ ]` step-size cycle moves to `,` and `.` (unshifted on Swedish and US layouts).
 

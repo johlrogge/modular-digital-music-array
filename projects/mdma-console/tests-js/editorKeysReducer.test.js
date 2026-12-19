@@ -95,6 +95,16 @@ Deno.test("Space is the preview toggle, listed in the help as Space; a focused c
   same(editorKey(initialKeys(), { key: " ", repeat: true }).effect, "consumed"); // a held Space does not toggle again
 });
 
+Deno.test("the keymap and the help say what Space and H/L now do, from KEYMAP", () => {
+  const space = KEYMAP.find((r) => r.effect === "preview");
+  same([space.short, /paus/i.test(space.text)], ["listen / pause", true]);
+  const coarse = KEYMAP.filter((r) => r.mode === "grid" && (r.keys[0] === "H" || r.keys[0] === "L"));
+  same(coarse.map((r) => r.short), ["10 ms earlier", "10 ms later"]);
+  same(KEYMAP.some((r) => JSON.stringify(r).includes("half")), false);
+  const grid = flat(keymapOf(press("T").state));
+  same(grid.includes("Grid:H"), true);
+});
+
 Deno.test("c is the click toggle, a plain letter on a Swedish layout; a held c toggles once; it is no hot cue outside '", () => {
   same(press("c").last, "click");
   same(press("5c").last, "click");
@@ -201,12 +211,12 @@ Deno.test("Esc clears innermost first: a count or ', then the help, then it leav
 Deno.test("T is grid mode until Esc: h and l shift the grid 1 ms, counts multiply, R reverts, the cursor does not move", () => {
   const grid = press("T");
   same([grid.last, grid.state.grid, pendingText(grid.state)], ["consumed", "sticky", "GRID"]);
-  same(press("h", grid.state).last, { grid: "nudge", dir: -1, n: 1 });
-  same(press("l", grid.state).last, { grid: "nudge", dir: 1, n: 1 });
-  same(press("10l", grid.state).last, { grid: "nudge", dir: 1, n: 10 });
+  same(press("h", grid.state).last, { grid: "nudge", dir: -1, step: 1, n: 1 });
+  same(press("l", grid.state).last, { grid: "nudge", dir: 1, step: 1, n: 1 });
+  same(press("10l", grid.state).last, { grid: "nudge", dir: 1, step: 1, n: 10 });
   same(press("R", grid.state).last, { grid: "revert" });
   const again = press("ll", grid.state); // sticky: still in grid mode after an action
-  same([again.last, again.state.grid], [{ grid: "nudge", dir: 1, n: 1 }, "sticky"]);
+  same([again.last, again.state.grid], [{ grid: "nudge", dir: 1, step: 1, n: 1 }, "sticky"]);
   same(pendingText(press("1", grid.state).state), "GRID 1");
   same(press("j", grid.state).last, { move: "beat", dir: -1, n: 1 }); // other keys are as ever
 });
@@ -236,14 +246,14 @@ Deno.test("b and p in grid mode set the bar start and the phrase start; outside 
   same(press(["T", k("b", { repeat: true })]).last, "consumed"); // a held key does not set it again
 });
 
-Deno.test("H and L in grid mode shift the grid half a beat; outside it they are the memory cue jumps still", () => {
+Deno.test("H and L in grid mode nudge the grid 10 ms (a count multiplies); outside it they are the memory cue jumps still", () => {
   const grid = press("T");
-  const shifts = (key, state) => press(key, state).last.grid + " " + press(key, state).last.dir;
-  same(shifts("H", grid.state), "half -1");
-  same(shifts("L", grid.state), "half 1");
+  same(press("H", grid.state).last, { grid: "nudge", dir: -1, step: 10, n: 1 });
+  same(press("L", grid.state).last, { grid: "nudge", dir: 1, step: 10, n: 1 });
+  same(press("5L", grid.state).last, { grid: "nudge", dir: 1, step: 10, n: 5 }); // 50 ms
   same(press("L").last, { move: "memory", dir: 1, n: 1 });
   same(press("H").last, { move: "memory", dir: -1, n: 1 });
-  same(press("tL").last.grid, "half"); // one action, then the jump is back
+  same(press("tL").last.grid, "nudge"); // one action, then the jump is back
   same(press("tLL").last, { move: "memory", dir: 1, n: 1 });
 });
 
@@ -251,14 +261,14 @@ Deno.test("t is grid mode for exactly one action", () => {
   const once = press("t");
   same([once.last, once.state.grid, pendingText(once.state)], ["consumed", "once", "GRID"]);
   const done = press("5h", once.state);
-  same([done.last, done.state], [{ grid: "nudge", dir: -1, n: 5 }, initialKeys()]);
+  same([done.last, done.state], [{ grid: "nudge", dir: -1, step: 1, n: 5 }, initialKeys()]);
   same(press("lh", once.state).last, { move: "phrase", dir: -1, n: 1 }); // the second is no longer a grid key
 });
 
 Deno.test("a count typed before t or T carries into grid mode, like one typed after", () => {
-  same(press("10tl").last, { grid: "nudge", dir: 1, n: 10 });
-  same(press("t10l").last, { grid: "nudge", dir: 1, n: 10 });
-  same(press("10Th").last, { grid: "nudge", dir: -1, n: 10 });
+  same(press("10tl").last, { grid: "nudge", dir: 1, step: 1, n: 10 });
+  same(press("t10l").last, { grid: "nudge", dir: 1, step: 1, n: 10 });
+  same(press("10Th").last, { grid: "nudge", dir: -1, step: 1, n: 10 });
   same(pendingText(press("10t").state), "GRID 10");
 });
 

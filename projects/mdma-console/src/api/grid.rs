@@ -74,14 +74,6 @@ pub enum GridEdit {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
     },
-    /// Shift the grid half a beat later (`dir` 1) or earlier (`dir` -1): the node works out
-    /// the milliseconds, the browser does no beat maths.
-    #[serde(rename = "half_beat")]
-    HalfBeat {
-        dir: i32,
-        #[serde(default)]
-        expect: Option<ExpectedGrid>,
-    },
     /// Drop the user's grid: the grid beneath shows again.
     Revert {
         #[serde(default)]
@@ -104,15 +96,13 @@ pub enum GridEdit {
 #[derive(Debug, Clone, Copy)]
 enum Shift {
     Nudge(i32),
-    HalfBeat(i32),
     Bar(u64),
     Phrase(u64),
 }
 
 /// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}`,
 /// `{"op": "bar", "at_ms": 1234, "expect": ...}` (bar start here), `{"op": "phrase", "at_ms":
-/// 1234, "expect": ...}` (phrase start here), `{"op": "half_beat", "dir": 1 | -1, "expect": ...}`
-/// (half a beat later or earlier), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
+/// 1234, "expect": ...}` (phrase start here), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
 /// `{"op": "redo"}` (with `expect`; the node reads its own history, ADR-059 §6), `expect` being the
 /// grid as the timeline gave it.
 ///
@@ -126,7 +116,7 @@ enum Shift {
 /// - 422 `{error, reason: "nothing_beneath"}`: a revert that would leave the track with no grid
 ///   (every grid it has is the user's);
 /// - 422 `{error, reason: "nothing_to_undo"}` or `"nothing_to_redo"`: an end of the grid history;
-/// - 422 for a body that is not one of the four edits (or an `expect` with no usable tempo);
+/// - 422 for a body that is not one of the edits (or an `expect` with no usable tempo);
 /// - 404 for a track the library does not know; otherwise the library failure's status.
 pub async fn grid(
     State(state): State<Arc<AppState>>,
@@ -211,13 +201,6 @@ enum Write {
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
     let (expect, write) = match edit {
         GridEdit::Nudge { ms, expect } => (expect, Write::Shift(Shift::Nudge(*ms))),
-        GridEdit::HalfBeat { dir, .. } if !matches!(dir, -1 | 1) => {
-            return super::error_reply(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("half_beat dir is 1 (later) or -1 (earlier), not {dir}"),
-            )
-        }
-        GridEdit::HalfBeat { dir, expect } => (expect, Write::Shift(Shift::HalfBeat(*dir))),
         GridEdit::Bar { at_ms, expect } => (expect, Write::Shift(Shift::Bar(*at_ms))),
         GridEdit::Phrase { at_ms, expect } => (expect, Write::Shift(Shift::Phrase(*at_ms))),
         GridEdit::Revert { expect } => (expect, Write::Revert),
@@ -256,7 +239,6 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
             // The beat under the position is the node's to find: the same snap everywhere.
             let edited = match shift {
                 Shift::Nudge(ms) => grid.nudged(ms),
-                Shift::HalfBeat(dir) => grid.nudged(dir * grid.half_beat_ms()),
                 Shift::Bar(at_ms) => grid.with_bar_start_at(grid.nearest_beat_number(at_ms)),
                 Shift::Phrase(at_ms) => grid.with_phrase_start_at(grid.nearest_beat_number(at_ms)),
             };
@@ -594,48 +576,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn half_a_beat_is_the_nodes_to_compute_either_way() {
-        // 120 BPM: a beat is 500 ms, half is 250. The browser sends only the direction.
-        for (dir, first) in [(1, 350), (-1, -150)] {
-            let (gw, sent) = library(Some(grid_at(100)), set_shown(first, GridBy::User));
-            let res = post(
-                &gw,
-                "sha256:aa",
-                json!({"op": "half_beat", "dir": dir, "expect": seen(100)}),
-            )
-            .await;
-            assert_eq!(res.status(), StatusCode::OK, "{dir}");
-            let (grid, expect) = written(&sent);
-            assert_eq!(grid.first_beat_ms, first, "{dir}");
-            assert_eq!(expect, Some(grid_at(100)));
-        }
-    }
-
-    #[tokio::test]
-    async fn half_a_beat_needs_a_direction_and_a_grid() {
-        let (gw, sent) = library(Some(grid_at(100)), set_ok());
-        for dir in [0, 2, -3] {
-            let res = post(
-                &gw,
-                "sha256:aa",
-                json!({"op": "half_beat", "dir": dir, "expect": seen(100)}),
-            )
-            .await;
-            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{dir}");
-        }
-        let (bare, none_sent) = library(None, set_ok());
-        let res = post(
-            &bare,
-            "sha256:aa",
-            json!({"op": "half_beat", "dir": 1, "expect": null}),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(body_json(res).await["reason"], "no_grid");
-        assert!(sent.lock().unwrap().is_empty() && none_sent.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn a_refused_edit_carries_the_cues_as_they_show_now() {
         let (gw, _) = library(Some(grid_at(100)), set_ok());
         let res = post(
@@ -907,6 +847,7 @@ mod tests {
             json!({"op": "nudge"}),
             json!({"op": "nudge", "ms": "a lot"}),
             json!({"op": "nudge", "ms": 1, "expect": {"first_beat_ms": 1}}),
+            json!({"op": "half_beat", "dir": 1}), // gone: the editor nudges in ms
         ] {
             let res = post(&gw, "sha256:aa", body.clone()).await;
             assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
