@@ -7,7 +7,7 @@
 // Rust (text search included: the browser never matches text); this file only sorts, pages and groups.
 
 import { bpmText, plural } from "./format.js";
-import { classify, reason } from "./errors.js";
+import { classify, nodeWords, reason } from "./errors.js";
 import { insertOps } from "./cursorLogic.js";
 import { noModifiers, typedKey } from "./keys.js";
 
@@ -20,7 +20,6 @@ import { noModifiers, typedKey } from "./keys.js";
 /** @typedef {import("../../types/api.d.ts").BandcampStatus} BandcampStatus */
 /** @typedef {import("../../types/api.d.ts").AudioOutput} AudioOutput */
 /** @typedef {import("../../types/api.d.ts").AudioOutputConfig} AudioOutputConfig */
-/** @typedef {import("../../types/api.d.ts").UploadedFile} UploadedFile */
 /** @typedef {import("../../types/api.d.ts").IngestResult} IngestResult */
 /** @typedef {import("../../types/api.d.ts").ApiPackage} ApiPackage */
 /** @typedef {import("../../types/api.d.ts").AvailablePlugin} AvailablePlugin */
@@ -150,11 +149,38 @@ export function outputWarning(player) {
 export const shown = (kids) => (kids || []).filter((c) => c != null && c !== false);
 
 /**
- * Rows for the upload results of POST /upload: [{ name, ok, text }].
- * @param {{ files?: UploadedFile[] } | null | undefined} data
+ * What a file is called in the inbox: its folder path when the browser gave one (a dropped
+ * folder), else its name.
+ * @param {{ name: string, webkitRelativePath?: string }} file
  */
-export function uploadRows(data) {
-  return (data && Array.isArray(data.files) ? data.files : []).map((f) => ({ name: f.file, ok: !f.error, text: f.error || "Added to the inbox" }));
+export const uploadName = (file) => file.webkitRelativePath || file.name;
+
+/**
+ * The route one file is PUT to, the one the CLI uses; each part of its name encoded.
+ * @param {{ name: string, webkitRelativePath?: string }} file
+ */
+export const uploadPath = (file) => "/api/inbox/files/" + uploadName(file).split("/").map(encodeURIComponent).join("/");
+
+/**
+ * What the node would say of a file over what it takes (413), or null when it fits (or the node
+ * has not said): said before a byte is sent, because a browser sees a refusal sent while it is
+ * still sending as a reset connection.
+ * @param {{ size: number }} file
+ * @param {number | null | undefined} maxBytes
+ */
+export const tooLarge = (file, maxBytes) => (typeof maxBytes === "number" && file.size > maxBytes ? "a file may have at most " + maxBytes + " bytes, this one has " + file.size : null);
+
+/**
+ * The row for one uploaded file: { name, ok, text }. `outcome` is the node's answer (`body`: the
+ * file, or a ZIP's folder and the `files` in it) or the failure it was refused with (`error`),
+ * whose reason is the node's own words.
+ * @param {string} name
+ * @param {{ body?: import("../../types/api.d.ts").PutAnswer, error?: import("./errors.js").Failure }} outcome
+ */
+export function uploadRow(name, outcome) {
+  if (outcome.error) return { name, ok: false, text: nodeWords(outcome.error) };
+  const files = outcome.body && outcome.body.files;
+  return { name, ok: true, text: files ? "Added " + plural(files.length, "file") + " to the inbox" : "Added to the inbox" };
 }
 
 /**

@@ -17,6 +17,7 @@ tracing = "0.1"
 # and its sniffer the one that identifies uploads.
 audio-format = { workspace = true }
 zip = "2"
+thiserror = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = "1"
