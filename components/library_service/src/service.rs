@@ -54,11 +54,12 @@ pub enum ServiceError {
     #[error("ACID client error: {0}")]
     Acid(#[from] acid_client::ClientError),
 
-    /// An AIFF is converted in the background, so there is no hash to answer yet. It
-    /// was queued; only the callers that need the track at once (`track replace`) see
-    /// this.
+    /// An AIFF or WAV is converted by the background worker, so there is no hash to
+    /// answer at once. Nothing was queued: only the callers that need the track at once
+    /// (`track replace`) see this (#244).
     #[error(
-        "the file is an AIFF or WAV, converted in the background: it was queued, not stored yet"
+        "the file is an AIFF or WAV, which is converted in the background; replacing a track \
+         takes a FLAC, MP3 or M4A file (nothing was queued or stored)"
     )]
     ConversionPending,
 }
@@ -3891,23 +3892,28 @@ impl LibraryService {
             Err(message) => return IngestResult::Failure { message },
         };
 
-        match self.ingest_file_reporting(&path, writer, facts) {
-            Ok(IngestOutcome::Stored { hash, warnings }) => {
-                let warnings = conversion::wire_warnings(&warnings);
-                IngestResult::Success {
-                    hash: Some(hash),
-                    message: ingest_success_message(&warnings),
-                    warnings,
-                }
-            }
-            Ok(IngestOutcome::Pending) => IngestResult::Pending {
-                message: "Converting to FLAC in the background; the file stays in the inbox \
+        // The request reads none of the file (not even to hash it: that is a whole-file
+        // read, and this runs on the one IPC thread). It says what the name refuses, and
+        // queues the rest, whatever its format and whether or not the library has it:
+        // the worker hashes, dedups and stores, and its end is in the inbox listing
+        // (`conversion_status`).
+        let queued = InboxFile::new(path)
+            .classify()
+            .map_err(|e| e.to_string())
+            .and_then(|classified| {
+                self.enqueue_conversion(conversion::Job::new(
+                    classified.path,
+                    writer.cloned(),
+                    facts.to_vec(),
+                ))
+            });
+        match queued {
+            Ok(()) => IngestResult::Pending {
+                message: "Ingesting in the background; the file stays in the inbox \
                           until it is done"
                     .to_string(),
             },
-            Err(e) => IngestResult::Failure {
-                message: e.to_string(),
-            },
+            Err(message) => IngestResult::Failure { message },
         }
     }
 
@@ -3922,7 +3928,7 @@ impl LibraryService {
         };
         if self.conversions.holds(&path) {
             return failure(format!(
-                "Cannot delete {name} while it is waiting to be converted or converting"
+                "Cannot delete {name} while it is waiting to be ingested or ingesting"
             ));
         }
 
@@ -3960,75 +3966,55 @@ impl LibraryService {
     /// identity hashes) carries the library's own sources. The tags and the
     /// client's own `facts` carry `writer`; with no writer, the library states the
     /// tags itself as it reads them from the file.
+    ///
+    /// This one stores on the calling thread, for a caller that needs the track now (a
+    /// replacement). An ingest request does not: it hands the file to the worker.
+    /// An AIFF or WAV is refused here (`ConversionPending`): the encoder is the worker's,
+    /// and nothing is queued (#244: track replace as an ingest job).
     fn ingest_file_internal(
         &self,
         path: &Path,
         writer: Option<&music_facts::FactSource>,
         facts: &[music_facts::OpenMusicValue],
     ) -> Result<ContentHash, ServiceError> {
-        match self.ingest_file_reporting(path, writer, facts)? {
-            IngestOutcome::Stored { hash, .. } => Ok(hash),
-            IngestOutcome::Pending => Err(ServiceError::ConversionPending),
+        let classified = InboxFile::new(path.to_path_buf()).classify()?;
+        if classified.format.stores_as_flac() {
+            return Err(ServiceError::ConversionPending);
+        }
+        let validated = classified.hash()?;
+        match self.settle(&self.acid_client, validated, writer, facts) {
+            Settled::Duplicate(hash) => Ok(hash),
+            Settled::New(validated) => {
+                let (hash, _) =
+                    self.store_validated(&self.acid_client, validated, writer, facts)?;
+                // AudioHash and ItemId are durable together now. Never fails the ingest.
+                Ok(self.self_heal_after_ingest(&hash))
+            }
         }
     }
 
-    /// [`Self::ingest_file_internal`], with the warnings for the ingest result: what
-    /// the ingest went on without (the tags of an AIFF blob that could not be read).
-    ///
-    /// One path per outcome: validate and hash, answer a duplicate (the file's own
-    /// hash, or an `EncodedFrom` alias of a track), and otherwise store, except that
-    /// an AIFF is queued for the conversion worker, which ends in the same stores.
-    fn ingest_file_reporting(
+    /// The one dedup point of an ingest, before any store: by content hash, then by
+    /// `EncodedFrom` alias. A duplicate is dealt with (its inbox file removed, new facts
+    /// appended to the track) and answers the track it is; a new file is handed back.
+    fn settle(
         &self,
-        path: &Path,
+        client: &AcidClient,
+        validated: crate::pipeline::ValidatedAudio,
         writer: Option<&music_facts::FactSource>,
         facts: &[music_facts::OpenMusicValue],
-    ) -> Result<IngestOutcome, ServiceError> {
-        if !path.exists() {
-            return Err(ServiceError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("File not found: {}", path.display()),
-            )));
-        }
-
-        // Stage 1 and 2: the inbox file, validated, with its hash
-        let validated = InboxFile::new(path.to_path_buf()).validate()?;
+    ) -> Settled {
+        let Some(entity) = self.known_entity(&validated.content_hash) else {
+            return Settled::New(validated);
+        };
         let provenance = self.client_provenance(writer, facts);
-
-        // Dedup before any work: by content hash, then by `EncodedFrom` alias.
-        if let Some(entity) = self.known_entity(&validated.content_hash) {
-            let (entity, gained_item_id) =
-                self.ingest_duplicate(&self.acid_client, validated, &entity, writer, provenance);
-            // A new ItemId may be the last piece the self-heal was waiting for.
-            // (The gate is let go of by now: the self-heal takes it itself.)
-            let hash = if gained_item_id {
-                self.self_heal_after_ingest(&entity)
-            } else {
-                entity
-            };
-            return Ok(IngestOutcome::Stored {
-                hash,
-                warnings: Vec::new(),
-            });
-        }
-
-        // The format decision: a lossless file (AIFF, WAV) converts in the background.
-        // Two requests for the same new file may both get here, which is fine: the job
-        // dedups itself before it encodes, and the queue holds a path once.
-        if validated.format.stores_as_flac() {
-            self.enqueue_conversion(conversion::Job::new(
-                path.to_path_buf(),
-                writer.cloned(),
-                facts.to_vec(),
-            ));
-            return Ok(IngestOutcome::Pending);
-        }
-
-        let (hash, warnings) = self.store_validated(&self.acid_client, validated, writer, facts)?;
-        // AudioHash and ItemId are durable together now. Never fails the ingest.
-        Ok(IngestOutcome::Stored {
-            hash: self.self_heal_after_ingest(&hash),
-            warnings,
+        let (entity, gained_item_id) =
+            self.ingest_duplicate(client, validated, &entity, writer, provenance);
+        // A new ItemId may be the last piece the self-heal was waiting for.
+        // (The gate is let go of by now: the self-heal takes it itself.)
+        Settled::Duplicate(if gained_item_id {
+            self.self_heal_after_ingest_with(client, &entity)
+        } else {
+            entity
         })
     }
 
@@ -4336,26 +4322,12 @@ fn is_ingestible_name(path: &Path) -> bool {
         .is_some_and(|f| f.is_ingestible())
 }
 
-/// How an ingest of one file ended.
-enum IngestOutcome {
-    /// In the library (or a duplicate of what is), with what it went on without.
-    Stored {
-        hash: ContentHash,
-        warnings: Vec<library_ingestion::IngestWarning>,
-    },
-    /// Queued for the conversion worker (an AIFF): the file stays in the inbox.
-    Pending,
-}
-
-/// The message of a successful ingest, with the warnings the ingest went on
-/// with, for clients that do not read the typed warnings of the result.
-fn ingest_success_message(warnings: &[crate::ipc::IngestWarning]) -> String {
-    if warnings.is_empty() {
-        "File ingested successfully".to_string()
-    } else {
-        let texts: Vec<String> = warnings.iter().map(ToString::to_string).collect();
-        format!("File ingested with warnings: {}", texts.join("; "))
-    }
+/// What the dedup of an ingest decides before any store.
+enum Settled {
+    /// A duplicate of this track, already dealt with.
+    Duplicate(ContentHash),
+    /// A new file, validated and hashed, not stored yet.
+    New(crate::pipeline::ValidatedAudio),
 }
 
 // =========================================================================
@@ -9148,25 +9120,6 @@ mod tests {
             layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
-    }
-
-    #[test]
-    fn ingest_message_carries_the_warnings() {
-        use crate::ipc::IngestWarning;
-        assert_eq!(ingest_success_message(&[]), "File ingested successfully");
-        let warnings = [
-            IngestWarning::TagsUnreadable {
-                detail: "no SSND".into(),
-            },
-            IngestWarning::TagsUnreadable {
-                detail: "other".into(),
-            },
-        ];
-        assert_eq!(
-            ingest_success_message(&warnings),
-            "File ingested with warnings: tags unreadable, stored without them (no SSND); \
-             tags unreadable, stored without them (other)"
-        );
     }
 
     /// Facts without a writer have no source to state them: the ingest is refused.

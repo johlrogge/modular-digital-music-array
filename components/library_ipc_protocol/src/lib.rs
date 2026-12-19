@@ -2252,6 +2252,11 @@ pub enum ConversionState {
         hash: ContentHash,
         #[serde(default)]
         warnings: Vec<IngestWarning>,
+        /// The library had the file already: nothing new was stored, and the inbox
+        /// copy was removed. Absent (false) from nodes that predate it, and on the
+        /// wire when false, so an older client reads the same JSON as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        already_in_library: bool,
     },
     /// A state a newer node reports that this client does not know.
     #[serde(other)]
@@ -2262,6 +2267,10 @@ impl std::fmt::Display for ConversionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown => write!(f, "unknown state (upgrade the CLI)"),
+            Self::Done {
+                already_in_library: true,
+                ..
+            } => write!(f, "done, already in the library (inbox copy removed)"),
             Self::Done { warnings, .. } if warnings.is_empty() => write!(f, "done"),
             Self::Done { warnings, .. } => {
                 let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
@@ -2326,8 +2335,9 @@ pub enum IngestResult {
     Failure {
         message: String,
     },
-    /// Accepted, and finishing in the background (an AIFF being converted to
-    /// FLAC, ADR-037): the file stays in the inbox until the conversion is done.
+    /// Accepted, and finishing in the background (every new file, whatever its
+    /// format: stored, or converted to FLAC first, ADR-037): the file stays in the
+    /// inbox until the worker is done.
     /// Progress is in `ServiceStatus::conversions`. A client that predates this
     /// state cannot read it (ADR-004: the services redeploy together).
     Pending {
@@ -5855,6 +5865,7 @@ mod tests {
                     state: ConversionState::Done {
                         hash: ContentHash::new("sha256:abc"),
                         warnings: vec![IngestWarning::StoredAsAiff { reason: "r".into() }],
+                        already_in_library: false,
                     },
                 },
             ],
@@ -5896,13 +5907,30 @@ mod tests {
             done,
             ConversionState::Done {
                 hash: ContentHash::new("sha256:abc"),
-                warnings: Vec::new()
+                warnings: Vec::new(),
+                already_in_library: false,
             }
         );
         assert_eq!(done.to_string(), "done");
+        // A duplicate says so; the flag is on the wire only when set, and a node that
+        // predates it reads as not a duplicate.
+        let known = ConversionState::Done {
+            hash: ContentHash::new("sha256:abc"),
+            warnings: Vec::new(),
+            already_in_library: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&known).unwrap(),
+            r#"{"state":"done","hash":"sha256:abc","warnings":[],"already_in_library":true}"#
+        );
+        assert_eq!(
+            known.to_string(),
+            "done, already in the library (inbox copy removed)"
+        );
         let warned = ConversionState::Done {
             hash: ContentHash::new("sha256:abc"),
             warnings: vec![IngestWarning::StoredAsAiff { reason: "r".into() }],
+            already_in_library: false,
         };
         assert_eq!(
             warned.to_string(),

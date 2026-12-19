@@ -12,7 +12,7 @@ use crate::ctx::Ctx;
 use crate::import_view::{LiveKey, LiveLine};
 use crate::output::success_unless;
 use crate::transfer::UploadInput;
-use crate::upload_send::{send_all, HttpPutter, Reporter, ToSend};
+use crate::upload_send::{follow_ingests, send_all, HttpPutter, Reporter, ToSend};
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
 use hicli::Success;
@@ -439,7 +439,36 @@ pub(crate) fn upload_on(
     }
     let bytes = files.iter().map(|f| f.file.size).sum();
     let reporter = reporter(files.len(), bytes);
-    let sent = send_all(&files, putter, library, &reporter, pause);
+    let mut sent = send_all(&files, putter, library, &reporter, pause);
+    // A file the node took for the background is not ingested until its worker says so:
+    // follow each to its end, so a file that fails there is a failure of the upload.
+    follow_ingests(
+        &mut sent,
+        &|| {
+            library
+                .status()
+                .map(|status| status.conversions)
+                .map_err(|e| e.to_string())
+        },
+        &|content| {
+            let identity = library_ipc_client::FileIdentity {
+                content: library_ipc_client::ContentHash::from(content.clone()),
+                audio: None,
+                pcm: None,
+            };
+            library
+                .known_files(&[identity])
+                .map(|found| {
+                    matches!(
+                        found.first(),
+                        Some(library_ipc_client::FileMatch::Known { .. })
+                    )
+                })
+                .map_err(|e| e.to_string())
+        },
+        &reporter,
+        pause,
+    );
     for line in sent.lines() {
         writeln!(out, "{line}")?;
     }

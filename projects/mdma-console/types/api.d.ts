@@ -141,11 +141,13 @@ export interface InboxFileView {
   error?: string;
 }
 
-/** A recent conversion of GET /api/inbox (system.rs InboxDoneView). */
+/** A recent ingest of GET /api/inbox (system.rs InboxDoneView). */
 export interface InboxDoneView {
   path: string;
   hash: string;
   warnings: string[];
+  /** The library had the file already: nothing new was stored, the inbox copy was removed. */
+  already_in_library?: boolean;
 }
 
 /** GET /api/inbox (system.rs InboxView). */

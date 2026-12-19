@@ -89,6 +89,14 @@ impl Rig {
         self.ingest_with(name, Vec::new())
     }
 
+    /// Ingest `name`, which the worker takes (every new file), and wait until it is stored.
+    fn ingest_stored(&self, name: &str) {
+        assert!(matches!(self.ingest(name), IngestResult::Pending { .. }));
+        wait_for("the outcome to be recorded", || {
+            done_hash(self, name).is_some()
+        });
+    }
+
     fn ingest_with(&self, name: &str, facts: Vec<OpenMusicValue>) -> IngestResult {
         match self.service.handle_request(LibraryRequest::IngestFile {
             path: InboxPath::new(name).unwrap(),
@@ -255,7 +263,8 @@ fn a_verified_conversion_stores_the_flac_with_the_facts_of_the_aiff_and_removes_
             "Whatever Name.aiff".to_string(),
             ConversionState::Done {
                 hash: track.content_hash.clone(),
-                warnings: Vec::new()
+                warnings: Vec::new(),
+                already_in_library: false,
             }
         )]
     );
@@ -376,16 +385,14 @@ fn reingesting_a_converted_aiff_is_a_duplicate_through_the_encoded_from_index() 
     });
     let track = only_track(&rig.service);
 
-    // The same bytes again: answered at once as a duplicate of the FLAC track, not
-    // queued (so nothing is decoded), and the inbox file goes.
+    // The same bytes again: accepted like any file, and the worker ends it as a duplicate
+    // of the FLAC track before any encode (so nothing is decoded); the inbox file goes.
     let again = rig.put("b.aiff", &bytes);
-    match rig.ingest("b.aiff") {
-        IngestResult::Success { hash, .. } => assert_eq!(hash, Some(track.content_hash.clone())),
-        other => panic!("expected a duplicate, got {other:?}"),
-    }
+    rig.ingest_stored("b.aiff");
+    assert_eq!(done_hash(&rig, "b.aiff"), Some(track.content_hash.clone()));
     assert!(!again.exists());
-    // Only the first file's outcome: the duplicate was never queued.
-    assert_eq!(rig.conversions().len(), 1);
+    // Both outcomes are remembered, the second one as already in the library.
+    assert_eq!(rig.conversions().len(), 2);
     assert_eq!(rig.service.tracks_count(), 1);
     assert_eq!(staged(&rig), Vec::<String>::new());
 }
@@ -446,6 +453,12 @@ fn an_aiff_in_the_inbox_at_startup_is_deduped_before_any_encode() {
     wait_for("the source to be removed", || !first.exists());
 
     let again = rig.put("a.aiff", &bytes);
+    // The crash left the job's sidecar too (it goes when the job ends): the restart
+    // resumes from it, as it does for every format.
+    let jobs = rig.staging().join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let context = serde_json::json!({"path": again, "writer": null, "facts": []});
+    std::fs::write(jobs.join("crashed.json"), context.to_string()).unwrap();
     let restarted = service_over(rig.music.path(), &rig.addrs, broken_flac());
     wait_for("the duplicate to be removed", || !again.exists());
     // The file goes while its job is still the one in hand, a moment before the
@@ -521,7 +534,7 @@ fn a_stored_as_aiff_outcome_is_remembered_with_its_warning() {
     rig.ingest("o.aiff");
     wait_for("the outcome", || done_hash(&rig, "o.aiff").is_some());
     match rig.conversions().as_slice() {
-        [(path, ConversionState::Done { hash, warnings })] => {
+        [(path, ConversionState::Done { hash, warnings, .. })] => {
             assert_eq!(path, "o.aiff");
             assert_eq!(*hash, hash_of(&bytes));
             assert!(
@@ -649,7 +662,7 @@ fn an_item_id_gained_by_a_duplicate_job_completes_the_merge() {
         vec![MusicValue::ItemId("p1".into()).into()],
     ));
     match again {
-        JobEnd::Stored { hash, .. } => assert_eq!(hash, second),
+        JobEnd::Duplicate { hash } => assert_eq!(hash, second),
         other => panic!("{other:?}"),
     }
     assert_eq!(rig.service.tracks_count(), 1);
@@ -844,21 +857,6 @@ fn a_float_wav_is_stored_as_a_wav_with_the_refusal_reason() {
     );
 }
 
-#[test]
-fn a_wav_left_in_the_inbox_is_converted_after_a_restart() {
-    let music = tempfile::tempdir().unwrap();
-    let inbox = music.path().join("inbox");
-    std::fs::create_dir_all(&inbox).unwrap();
-    let source = inbox.join("left.wav");
-    std::fs::write(&source, WavBuilder::new().frames(10_000).build()).unwrap();
-
-    let (_acid, addrs) = new_acid();
-    let service = service_over(music.path(), &addrs, config());
-    wait_for("the source to be removed", || !source.exists());
-    assert_eq!(service.tracks_count(), 1);
-    assert_eq!(only_track(&service).blob_path.extension().unwrap(), "flac");
-}
-
 // --- the worker ----------------------------------------------------------------
 
 #[test]
@@ -990,7 +988,7 @@ fn a_duplicate_job_does_not_resurrect_an_entity_a_merge_retired() {
         vec![MusicValue::ItemId("p9".into()).into()],
     ));
     match end {
-        JobEnd::Stored { hash, .. } => assert_eq!(hash, winner),
+        JobEnd::Duplicate { hash } => assert_eq!(hash, winner),
         other => panic!("{other:?}"),
     }
 
@@ -1055,7 +1053,7 @@ fn a_duplicate_of_a_retired_track_writes_to_its_winner() {
         vec![MusicValue::ItemId("p9".into()).into()],
     ));
     match end {
-        JobEnd::Stored { hash, .. } => assert_eq!(hash, winner),
+        JobEnd::Duplicate { hash } => assert_eq!(hash, winner),
         other => panic!("{other:?}"),
     }
     let holds = |h: &ContentHash| {
@@ -1197,7 +1195,7 @@ fn a_duplicate_job_does_not_restate_tags_the_track_already_has_for_its_writer() 
     let end = rig
         .service
         .convert_job(&Job::new(again.clone(), Some(other.clone()), Vec::new()));
-    assert!(matches!(end, JobEnd::Stored { .. }), "{end:?}");
+    assert!(matches!(end, JobEnd::Duplicate { .. }), "{end:?}");
     assert!(!again.exists());
 
     // The tags only fill the attributes that have no live value from any source
@@ -1347,7 +1345,10 @@ fn deleting_refuses_a_file_waiting_to_convert_or_retrying() {
         )
     });
     let message = refusal(rig.delete("r.aiff"));
-    assert!(message.contains("converting"), "{message}");
+    assert!(
+        message.contains("waiting to be ingested or ingesting"),
+        "{message}"
+    );
     assert!(retrying.exists());
 
     // Queued: the worker is stopped, so the job is never taken.
@@ -1355,7 +1356,7 @@ fn deleting_refuses_a_file_waiting_to_convert_or_retrying() {
     let queued = rig.put("q.aiff", &AiffBuilder::new().frames(2_100).build());
     rig.ingest("q.aiff");
     let message = refusal(rig.delete("q.aiff"));
-    assert!(message.contains("converting"), "{message}");
+    assert!(message.contains("ingesting"), "{message}");
     assert!(queued.exists());
 }
 
@@ -1439,10 +1440,7 @@ fn the_listing_skips_hidden_appledouble_links_and_what_is_not_audio() {
 fn ingesting_a_nested_file_removes_its_emptied_folders_but_not_the_inbox() {
     let rig = Rig::new(config());
     let file = rig.put_flac("Artist/Album/a.flac", 3);
-    assert!(matches!(
-        rig.ingest("Artist/Album/a.flac"),
-        IngestResult::Success { .. }
-    ));
+    rig.ingest_stored("Artist/Album/a.flac");
     assert!(!file.exists());
     assert!(!rig.inbox().join("Artist").exists());
     assert!(rig.inbox().is_dir());
@@ -1454,10 +1452,7 @@ fn ingesting_a_nested_file_keeps_a_folder_that_still_holds_something() {
     let rig = Rig::new(config());
     rig.put_flac("Artist/Album/a.flac", 3);
     let cover = rig.put("Artist/Album/cover.jpg", b"jpg");
-    assert!(matches!(
-        rig.ingest("Artist/Album/a.flac"),
-        IngestResult::Success { .. }
-    ));
+    rig.ingest_stored("Artist/Album/a.flac");
     assert!(cover.exists());
 }
 
@@ -1465,12 +1460,9 @@ fn ingesting_a_nested_file_keeps_a_folder_that_still_holds_something() {
 fn a_nested_duplicate_is_removed_with_its_emptied_folder() {
     let rig = Rig::new(config());
     rig.put_flac("a.flac", 3);
-    rig.ingest("a.flac");
+    rig.ingest_stored("a.flac");
     let dup = rig.put_flac("Album/same.flac", 3);
-    assert!(matches!(
-        rig.ingest("Album/same.flac"),
-        IngestResult::Success { .. }
-    ));
+    rig.ingest_stored("Album/same.flac");
     assert!(!dup.exists());
     assert!(!rig.inbox().join("Album").exists());
     assert_eq!(rig.service.tracks_count(), 1);
@@ -1489,9 +1481,14 @@ fn files_of_the_same_name_in_different_folders_are_both_ingested() {
     assert_eq!(items.len(), 2);
     for item in &items {
         assert!(
-            matches!(item.result, IngestResult::Success { .. }),
+            matches!(item.result, IngestResult::Pending { .. }),
             "{item:?}"
         );
+    }
+    for item in &items {
+        wait_for("the outcome to be recorded", || {
+            done_hash(&rig, item.path.as_str()).is_some()
+        });
     }
     assert_eq!(rig.service.tracks_count(), 2);
     assert_eq!(rig.listed(), Vec::<String>::new());
@@ -1568,6 +1565,167 @@ fn a_nested_aiff_is_converted_and_its_folders_go() {
     assert_eq!(rig.service.tracks_count(), 1);
 }
 
+// --- every format is stored in the background (#241) -------------------------------
+
+/// A config whose worker stops in front of each store: it says so on `reached` and goes on
+/// when `go` is sent. No clock: the test decides when the store may finish.
+fn gated_store() -> (
+    ConversionConfig,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let reached_tx = std::sync::Mutex::new(reached_tx);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let mut config = config();
+    config.before_store = Some(Box::new(move |_| {
+        reached_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+    }));
+    (config, reached_rx, go_tx)
+}
+
+#[test]
+fn a_flac_is_accepted_at_once_and_its_outcome_appears_in_the_listing_when_the_store_ends() {
+    let (config, reached, go) = gated_store();
+    let rig = Rig::new(config);
+    let file = rig.put_flac("long recording.flac", 3);
+
+    // The request answers while the store has not even begun.
+    assert!(matches!(
+        rig.ingest("long recording.flac"),
+        IngestResult::Pending { .. }
+    ));
+    reached.recv().unwrap();
+    assert!(
+        file.exists(),
+        "the file stays in the inbox until it is stored"
+    );
+    assert_eq!(rig.service.tracks_count(), 0);
+    assert_eq!(
+        rig.conversions(),
+        vec![(
+            "long recording.flac".to_string(),
+            ConversionState::Converting
+        )]
+    );
+
+    go.send(()).unwrap();
+    wait_for("the outcome to be recorded", || {
+        done_hash(&rig, "long recording.flac").is_some()
+    });
+    assert!(!file.exists());
+    assert_eq!(rig.service.tracks_count(), 1);
+    assert_eq!(
+        done_hash(&rig, "long recording.flac"),
+        Some(only_track(&rig.service).content_hash)
+    );
+}
+
+#[test]
+fn a_flac_that_cannot_be_stored_fails_in_the_listing_with_its_reason() {
+    let rig = Rig::new(config());
+    let file = rig.put("broken.flac", b"this is not audio");
+
+    assert!(matches!(
+        rig.ingest("broken.flac"),
+        IngestResult::Pending { .. }
+    ));
+    wait_for("the job to fail", || {
+        matches!(
+            rig.conversions().as_slice(),
+            [(_, ConversionState::Failed { .. })]
+        )
+    });
+    match rig.conversions().as_slice() {
+        [(name, ConversionState::Failed { message })] => {
+            assert_eq!(name, "broken.flac");
+            // The file's own fault, in the library's words: not the machine's.
+            assert!(message.starts_with("Ingest error: "), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(file.exists(), "it stays in the inbox");
+    assert_eq!(rig.service.tracks_count(), 0);
+}
+
+/// A file that is not audio is the file's fault: the job ends `Failed` at once, never
+/// `Retry` (which would show as retrying, attempt 1, and wait for the machine to mend).
+#[test]
+fn a_file_that_is_not_audio_ends_its_job_failed_and_never_retries() {
+    let rig = Rig::new(config());
+    let file = rig.put("broken.flac", b"this is not audio");
+    let end = rig
+        .service
+        .convert_job(&Job::new(file.clone(), Some(client()), Vec::new()));
+    match end {
+        JobEnd::Failed(message) => assert!(message.starts_with("Ingest error: "), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(file.exists());
+}
+
+/// The request does not hash or dedup (that is a whole-file read, and the request runs on
+/// the one IPC thread): a file the library has already is answered `Pending` like any
+/// other, and the worker ends it as `Done`, `already_in_library`, with the inbox copy gone.
+#[test]
+fn a_duplicate_is_accepted_like_any_file_and_ends_done_as_already_in_the_library() {
+    let rig = Rig::new(config());
+    rig.put_flac("a.flac", 3);
+    rig.ingest_stored("a.flac");
+    let copy = rig.put_flac("copy.flac", 3);
+
+    assert!(matches!(
+        rig.ingest("copy.flac"),
+        IngestResult::Pending { .. }
+    ));
+    wait_for("the outcome to be recorded", || {
+        done_hash(&rig, "copy.flac").is_some()
+    });
+
+    assert!(!copy.exists());
+    assert_eq!(rig.service.tracks_count(), 1);
+    let known = rig
+        .service
+        .conversion_status()
+        .into_iter()
+        .find_map(|c| match c.state {
+            ConversionState::Done {
+                already_in_library, ..
+            } if c.path.as_str() == "copy.flac" => Some(already_in_library),
+            _ => None,
+        });
+    assert_eq!(known, Some(true));
+}
+
+/// A request whose job cannot be recorded for a restart (the sidecar cannot be written) is
+/// refused, so nothing accepted is lost by a restart.
+#[test]
+fn an_ingest_whose_sidecar_cannot_be_kept_is_refused_not_queued() {
+    let rig = Rig::new(config());
+    rig.put_flac("a.flac", 3);
+    // `staging/jobs` is a file, so no sidecar can be made in it
+    std::fs::create_dir_all(rig.staging()).unwrap();
+    std::fs::write(rig.staging().join("jobs"), b"in the way").unwrap();
+
+    let message = refusal(rig.ingest("a.flac"));
+
+    assert!(message.contains("Cannot record"), "{message}");
+    assert_eq!(rig.conversions(), Vec::new());
+    assert!(!rig.service.conversions.holds(&rig.inbox().join("a.flac")));
+}
+
+#[test]
+fn what_is_refused_up_front_is_still_answered_at_once_with_its_reason() {
+    let (config, _reached, _go) = gated_store();
+    let rig = Rig::new(config);
+    rig.put("notes.txt", b"words");
+    let message = refusal(rig.ingest("notes.txt"));
+    assert!(!message.is_empty());
+    assert_eq!(rig.conversions(), Vec::new());
+}
+
 // --- startup ---------------------------------------------------------------------
 
 #[test]
@@ -1601,18 +1759,34 @@ fn the_startup_sweep_removes_leftovers_and_never_promotes_them() {
     assert!(!music.path().join("blobs").exists(), "nothing was imported");
 }
 
+/// One rule for every format: a file the library was asked to ingest (it has a sidecar)
+/// resumes after a restart; a file that only sits in the inbox does not, AIFF or not.
 #[test]
-fn aiffs_left_in_the_inbox_are_converted_after_a_restart() {
+fn files_asked_to_ingest_resume_after_a_restart_and_the_rest_are_left_alone() {
     let music = tempfile::tempdir().unwrap();
     let inbox = music.path().join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let source = inbox.join("left.aiff");
-    std::fs::write(&source, tagged_aiff()).unwrap();
+    let asked_aiff = inbox.join("asked.aiff");
+    std::fs::write(&asked_aiff, tagged_aiff()).unwrap();
+    let asked_flac = inbox.join("asked.flac");
+    super::tests::write_test_flac(&asked_flac, 3);
+    let idle_aiff = inbox.join("idle.aiff");
+    std::fs::write(&idle_aiff, AiffBuilder::new().frames(2_000).build()).unwrap();
     std::fs::write(inbox.join("song.mp3"), b"not touched by the worker").unwrap();
+    // The sidecars a request leaves (`JobContext`), written by hand.
+    let jobs = music.path().join("staging/jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    for (n, file) in [&asked_aiff, &asked_flac].into_iter().enumerate() {
+        let context = serde_json::json!({"path": file, "writer": null, "facts": []});
+        std::fs::write(jobs.join(format!("{n}.json")), context.to_string()).unwrap();
+    }
 
     let (_acid, addrs) = new_acid();
     let service = service_over(music.path(), &addrs, config());
-    wait_for("the source to be removed", || !source.exists());
-    assert_eq!(service.tracks_count(), 1);
+    wait_for("both sources to be removed", || {
+        !asked_aiff.exists() && !asked_flac.exists()
+    });
+    wait_for("both to be tracks", || service.tracks_count() == 2);
+    assert!(idle_aiff.exists(), "an AIFF nobody asked for is left");
     assert!(inbox.join("song.mp3").exists());
 }

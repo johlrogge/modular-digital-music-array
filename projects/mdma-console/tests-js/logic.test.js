@@ -267,11 +267,11 @@ Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {
   eq(ingestSummary(null), "Nothing to ingest");
 });
 
-Deno.test("ingest summary: files still converting are counted apart from the ingested and the failed", () => {
+Deno.test("ingest summary: files still being ingested are counted apart from the ingested and the failed", () => {
   const ok = { success: true, pending: false };
   const converting = { success: true, pending: true };
-  eq(ingestSummary([ok, ok, converting, converting, converting, { success: false }]), "Ingested 2 files, converting 3, 1 failed");
-  eq(ingestSummary([converting]), "Ingested 0 files, converting 1");
+  eq(ingestSummary([ok, ok, converting, converting, converting, { success: false }]), "Ingested 2 files, ingesting 3, 1 failed");
+  eq(ingestSummary([converting]), "Ingested 0 files, ingesting 1");
   eq(ingestSummary([ok, ok]), "Ingested 2 files");
 });
 
@@ -290,8 +290,8 @@ Deno.test("inbox: the page polls only while a file is queued, converting or retr
 });
 
 Deno.test("inbox: a row says where the conversion of its file is, and nothing for a file the converter does not hold", () => {
-  eq(fileNote({ state: "queued" }), "Waiting to convert");
-  eq(fileNote({ state: "converting" }), "Converting to FLAC…");
+  eq(fileNote({ state: "queued" }), "Waiting to be ingested");
+  eq(fileNote({ state: "converting" }), "Ingesting…");
   eq(fileNote({ state: "retrying", attempt: 2, error: "no flac" }), "Retrying after attempt 2: no flac");
   eq(fileNote({ state: "failed", error: "gave up" }), "Failed: gave up");
   eq(fileNote({ state: "idle" }), "");
@@ -306,7 +306,8 @@ Deno.test("inbox: ingesting one file says whether it is stored or converting", (
   eq(ingestedOne({ path: "a.flac", success: true, pending: false }), "Ingested a.flac");
   eq(ingestedOne({ path: "a.flac", success: true, pending: false, message: "File ingested successfully" }), "Ingested a.flac");
   eq(ingestedOne({ path: "a.flac", success: true, pending: false, message: "File ingested with warnings: tags unreadable" }), "File ingested with warnings: tags unreadable");
-  eq(ingestedOne({ path: "a.aiff", success: true, pending: true }), "Converting a.aiff to FLAC");
+  eq(ingestedOne({ path: "a.aiff", success: true, pending: true }), "Ingesting a.aiff");
+  eq(ingestedOne({ path: "a.flac", success: true, pending: true }), "Ingesting a.flac");
 });
 
 Deno.test("inbox: recent outcomes show their warnings, or that the file was added", () => {
@@ -315,6 +316,8 @@ Deno.test("inbox: recent outcomes show their warnings, or that the file was adde
   // The row of a file stored as an AIFF says so, as the server words it.
   const aiff = doneRows({ done: [{ path: "c.aiff", hash: "sha256:abc", warnings: ["not converted to FLAC, stored as AIFF (float or compressed)"] }] });
   eq(aiff[0].text, "not converted to FLAC, stored as AIFF (float or compressed)");
+  // A file the library had already says so (and that its inbox copy went), not that it was added.
+  eq(doneRows({ done: [{ path: "d.flac", hash: "sha256:abc", warnings: [], already_in_library: true }] })[0].text, "Already in the library, removed from the inbox");
   eq(doneRows(null).length, 0);
   eq(doneRows({ files: [] }).length, 0);
 });
@@ -323,7 +326,7 @@ Deno.test("inbox: a file in a subfolder is shown and named by its relative path,
   const nested = "Artist/Album/01 Track & more.flac";
   eq(inboxFiles({ files: [{ path: nested, state: "idle" }] })[0].path, nested);
   eq(ingestedOne({ path: nested, success: true, pending: false }), "Ingested " + nested);
-  eq(ingestedOne({ path: "A/b.aiff", success: true, pending: true }), "Converting A/b.aiff to FLAC");
+  eq(ingestedOne({ path: "A/b.aiff", success: true, pending: true }), "Ingesting A/b.aiff");
   eq(doneRows({ done: [{ path: "A/b.aiff", warnings: [] }] })[0].name, "A/b.aiff");
   // The request carries the path in a JSON body, where "/" needs no encoding.
   eq(JSON.parse(JSON.stringify({ path: nested })).path, nested);
