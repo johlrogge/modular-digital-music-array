@@ -121,16 +121,17 @@ fn isolator4(id: &str, name: &str, edges: [f64; 3], slope: Slope) -> Profile {
 /// Every built-in profile, the default (`cdj-3`) first.
 pub fn builtins() -> Vec<Profile> {
     vec![
-        // The envelope's own filters (200 Hz, 2.5 kHz); the CDJ look is blended.
+        // The rekordbox look: unblended bands with sharp cutoffs (layered, Lr24, a partition so the
+        // kick does not leak into the mid). Edges 200 Hz / 2.5 kHz are not measured yet (cdj-media#13).
         profile(
             "cdj-3",
             "3-band (CDJ-like)",
-            Style::Blended,
-            Normalise::Independent,
+            Style::Layered,
+            Normalise::Partition,
             vec![
-                low_pass("Low", CDJ_BLUE, 200.0, Slope::Bw12),
-                band_pass("Mid", CDJ_AMBER, 200.0, 2500.0, Slope::Bw12),
-                high_pass("High", CDJ_WHITE, 2500.0, Slope::Bw12),
+                low_pass("Low", CDJ_BLUE, 200.0, Slope::Lr24),
+                band_pass("Mid", CDJ_AMBER, 200.0, 2500.0, Slope::Lr24),
+                high_pass("High", CDJ_WHITE, 2500.0, Slope::Lr24),
             ],
         ),
         // Edges are geometric midpoints of the A&H shelf/bell frequencies (inferred).
@@ -285,13 +286,13 @@ mod tests {
     fn adr_table() -> Vec<(&'static str, Normalise, Style, Vec<Shape>)> {
         use Normalise::{Independent, Partition};
         use Slope::{Bw12, Lr24};
-        use Style::{Blended, Layered};
+        use Style::Layered;
         vec![
             (
                 "cdj-3",
-                Independent,
-                Blended,
-                vec![lp(200.0, Bw12), bp(200.0, 2500.0, Bw12), hp(2500.0, Bw12)],
+                Partition,
+                Layered,
+                vec![lp(200.0, Lr24), bp(200.0, 2500.0, Lr24), hp(2500.0, Lr24)],
             ),
             (
                 "xone-92",

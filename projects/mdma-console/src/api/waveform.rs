@@ -245,15 +245,15 @@ mod tests {
         let field = |name: &str| -> BTreeSet<&str> {
             profiles.iter().map(|p| p[name].as_str().unwrap()).collect()
         };
-        assert_eq!(field("style"), BTreeSet::from(["blended", "layered"]));
+        assert_eq!(field("style"), BTreeSet::from(["layered"]));
         assert_eq!(
             field("normalise"),
             BTreeSet::from(["independent", "partition"])
         );
         let cdj = &body["profiles"][0];
         assert_eq!(cdj["id"], "cdj-3");
-        assert_eq!(cdj["style"], "blended");
-        assert_eq!(cdj["normalise"], "independent");
+        assert_eq!(cdj["style"], "layered");
+        assert_eq!(cdj["normalise"], "partition");
     }
 
     #[test]
