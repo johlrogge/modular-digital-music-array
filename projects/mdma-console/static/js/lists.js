@@ -4,7 +4,7 @@
 // exception is a preview row (opts.previews, the playlist workbench), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, albumHref, artistHref, goToItems, paintToggle, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { restoreTarget, setFocusHome, $$, albumHref, artistHref, goToItems, paintToggle, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { conflictCurrent, reason } from "./errors.js";
 import { exclusive, loader } from "./flow.js";
 import { noModifiers } from "./keys.js";
@@ -108,14 +108,10 @@ export const EDIT_KEY = "E";
  */
 function editFrom(anchor, track) {
   const row = anchor && anchor.closest(".trow");
-  const region = row && (row.closest("main") || document.body);
-  const place = rowPlace(region, row);
-  const returnTo = (follow) => {
-    if (!row) return anchor && anchor.isConnected ? anchor : null;
-    return row.isConnected ? row : follow && place ? rowsOfKey(region, place.key)[place.nth] : null;
-  };
+  const home = rowHome(anchor); // the same home a closing menu goes back to
   openEditor(track, (follow) => {
-    const back = returnTo(follow);
+    // Not `follow`: the page changed, so a row of the same place there is not this one; only this row, still here, is.
+    const back = !row || follow || row.isConnected ? restoreTarget(anchor, home) : null;
     if (back) back.focus({ preventScroll: true });
   });
 }
@@ -294,6 +290,17 @@ export function playlistMenu(anchor, tracks, label) {
 
 /** What Enter does on a focused row: Shift+Enter plays it now (deliberate); plain Enter only opens the menu. */
 export const enterAction = (shiftKey) => (shiftKey ? "play-now" : "open");
+
+/**
+ * Whether a keydown is the row's: it was pressed on the row, or on a button inside it (a click on the heart, a
+ * quick button or the more button leaves the focus there, and rowNav already counts that as being on the row).
+ * Enter and Space on a button press that button, so they stay its own.
+ */
+export function rowOwnsKey(e, row) {
+  if (e.target === row) return true;
+  const control = e.target.closest && e.target.closest("button");
+  return !!control && row.contains(control) && e.key !== "Enter" && e.key !== " ";
+}
 
 /**
  * What a key does to a focused row's queue: "next" for Shift+N, "last" for Shift+L, else null. A bare
@@ -498,7 +505,7 @@ function resolvedRow(t, opts, index) {
     else open(e);
   });
   row.addEventListener("keydown", (e) => {
-    if (e.target !== row || !noModifiers(e)) return;
+    if (!rowOwnsKey(e, row) || !noModifiers(e)) return;
     const queueKey = queueKeyAction(e);
     // Shift+Enter is the one key that plays: a deliberate Play now. Enter only opens the menu.
     if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") {
@@ -836,7 +843,7 @@ function rowNav(e) {
   const cur = a && a.closest(NAV);
   if (a && a !== document.body && !cur) return; // a button, link or other control has the keys
   if (e.key === "Escape") {
-    if (cur) cur.blur();
+    if (cur) a.blur(); // whatever in the row has the focus (a button too), not only the row
     return;
   }
   const vi = e.key.toLowerCase();
@@ -860,6 +867,7 @@ function rowNav(e) {
 /** Repaint hearts and chips on every mark change, and wire row keyboard navigation. app.js calls it. */
 export function init() {
   on("marks", () => $$("[data-mid]").forEach((e) => e._msync && e._msync()));
+  setFocusHome(rowHome);
   document.addEventListener("keydown", rowNav);
   document.addEventListener("focusin", (e) => {
     const r = e.target.closest && e.target.closest(NAV);
@@ -886,6 +894,27 @@ function rowPlace(region, row) {
   const key = rowKey(row);
   return { key, nth: rowsOfKey(region, key).indexOf(row) };
 }
+
+/**
+ * The home of `row` in `region`: a function giving the row itself while it is on the page, else the row now in
+ * its place (same key, same nth, as narrowedTracks follows it), else null. A null row has no home.
+ */
+export function rowHomeIn(row, region) {
+  const place = row && region ? rowPlace(region, row) : null;
+  return () => (row && row.isConnected ? row : place ? rowsOfKey(region, place.key)[place.nth] || null : null);
+}
+
+/**
+ * Where the focus goes back to for an `opener` (a row's more button, the row itself, or something that is not
+ * in a row): the row it is in, the keyboard focus unit. Menus (core.js closeMenu) and the editor share it.
+ */
+export function rowHome(opener) {
+  const row = opener && opener.closest && opener.closest(".trow");
+  return rowHomeIn(row, row && (row.closest("main") || document.body));
+}
+
+/** The row of `region` that has the focus or a control in it (the heart, the more button), or null: what a redraw gives the focus back to. */
+export const focusedRow = (region) => region.querySelector(".trow:focus-within");
 
 /** Which row of `region` has the focus, or null. */
 export const rowFocus = (region) => rowPlace(region, document.activeElement && document.activeElement.closest(NAV));

@@ -9,7 +9,7 @@ import { art } from "./art.js";
 import { $$, actions, api, confirmDlg, h, on, onView, plural, route, store } from "./core.js";
 import { reason } from "./errors.js";
 import { trackList } from "./trackList.js";
-import { btn, emptyNote, rowAt } from "./lists.js";
+import { btn, emptyNote, focusedRow, rowAt } from "./lists.js";
 import { historyLoader, historyRows, playedText, startedAPlay } from "./historyLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
@@ -92,7 +92,7 @@ function renderRows(box, opts = {}) {
   const snap = p.queue.slice();
   // A row that has the focus gets it back once the rows are drawn anew: the same index, or after a
   // keyboard move (Alt+Up / Down) the index it moved to.
-  const had = box.querySelector(".trow:focus");
+  const had = focusedRow(box);
   let focusAt = had ? Number(had.closest("li").dataset.at) : null;
   const key = snap.join("\n");
   if (focusAt !== null && moved && moved.from === focusAt && box._key !== key) {
