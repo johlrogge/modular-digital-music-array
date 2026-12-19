@@ -4748,6 +4748,105 @@ mod tests {
         assert!(music_facts::HotSlot::new(8).is_none());
     }
 
+    fn user_cue_on_beat(
+        beat: i32,
+        kind: music_facts::CueKind,
+        label: Option<&str>,
+        index: Option<u8>,
+    ) -> MusicValue {
+        MusicValue::CueOnBeat {
+            beat,
+            kind,
+            label: label.map(str::to_owned),
+            index,
+        }
+    }
+
+    #[test]
+    fn a_user_memory_cue_shows_with_its_label_on_its_beat_and_is_no_slot() {
+        let mut log = hot_cue_log();
+        let user = FactSource::new("mdma", "1", "User");
+        // A memory cue carrying a hot index is still no slot's: it replaces nothing, and
+        // neither does a second memory cue on another beat.
+        for (at, value) in [
+            user_cue_on_beat(2, music_facts::CueKind::Memory, Some("drop"), Some(0)),
+            user_cue_on_beat(4, music_facts::CueKind::Memory, None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            log.push(assert_fact("sha256:aabbcc", value, 10 + at as u32, &user));
+        }
+        let shown = shown_of(&log);
+        assert_eq!(
+            shown,
+            vec![
+                hot(1_100, 0),
+                CueInfo {
+                    label: Some("drop".to_owned()),
+                    ..cue_info(1_100, music_facts::CueKind::Memory, Some(0))
+                },
+                cue_info(2_100, music_facts::CueKind::Memory, None),
+            ],
+            "rekordbox's A stays: a user memory cue is not in its slot"
+        );
+        // Setting hot cue A afterwards retracts no memory cue.
+        set_cue(&mut log, 0, 3_100).unwrap();
+        assert_eq!(shown_of(&log).len(), 3);
+    }
+
+    #[test]
+    fn a_cue_on_beat_of_another_source_is_no_cue_of_the_user() {
+        let mut log = hot_cue_log();
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            user_cue_on_beat(4, music_facts::CueKind::Hot, None, Some(0)),
+            10,
+            &rekordbox(),
+        ));
+        let track = reloaded(&log);
+        assert_eq!(track.shown_cues(), vec![hot(1_100, 0)]);
+        let plan = track.plan_user_cue(slot_of_n(0), 3_100, Some(hot(1_100, 0)));
+        assert_eq!(
+            plan.unwrap().retract,
+            vec![],
+            "another source's cue is not the user's to retract"
+        );
+    }
+
+    #[test]
+    fn a_user_cue_whose_beat_a_later_grid_edit_puts_before_the_track_shows_at_0() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 3, 500).unwrap(); // beat 1 of the grid at 100 ms (600 ms)
+        edit_to(&mut log, -900); // beat 1 is now at -400 ms
+        assert_eq!(shown_of(&log).last(), Some(&hot(0, 3)));
+    }
+
+    #[test]
+    fn a_grid_without_beats_per_bar_shows_cues_as_claimed_and_takes_no_cue() {
+        let mut log = hot_cue_log();
+        let user = FactSource::new("mdma", "1", "User");
+        let broken = music_facts::BeatGrid::new(100, music_facts::Bpm::from_u32(120).unwrap(), 0);
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::BeatGrid(broken),
+            10,
+            &user,
+        ));
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            user_cue_on_beat(4, music_facts::CueKind::Hot, None, Some(0)),
+            11,
+            &user,
+        ));
+        let track = reloaded(&log);
+        assert_eq!(track.shown_cues(), vec![hot(1_100, 0)]);
+        assert!(matches!(
+            track.plan_user_cue(slot_of_n(0), 3_100, Some(hot(1_100, 0))),
+            Err(ProtocolError::InvalidFact { .. })
+        ));
+    }
+
     /// An import restates rekordbox's cues (ADR-059 §5): its claim stays in the log, and the
     /// user's cue is neither among the claims it restates nor hidden by the restatement.
     #[test]
