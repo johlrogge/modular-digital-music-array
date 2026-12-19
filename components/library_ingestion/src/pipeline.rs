@@ -4,7 +4,7 @@
 //! Files are processed path-based (not loaded into memory).
 //!
 //! ```text
-//! InboxFile → ValidatedAudio → ExtractedTrack → IndexedTrack
+//! InboxFile → ClassifiedFile → ValidatedAudio → ExtractedTrack → IndexedTrack
 //! ```
 
 use music_facts::{ContentHash, FactSource, MusicValue};
@@ -81,9 +81,9 @@ impl InboxFile {
         Self { path }
     }
 
-    /// Validate the file and compute its hash
-    /// Consumes self, transferring ownership to ValidatedAudio
-    pub fn validate(self) -> Result<ValidatedAudio, IngestError> {
+    /// Say what the file is by its name, reading none of it: it exists, and its extension
+    /// is an audio format the library ingests. Quick, so a request may do it.
+    pub fn classify(self) -> Result<ClassifiedFile, IngestError> {
         // Check file exists
         if !self.path.exists() {
             return Err(IngestError::FileNotFound(self.path));
@@ -99,12 +99,32 @@ impl InboxFile {
             return Err(IngestError::NonIngestibleFormat);
         }
 
-        // Compute content hash (streams file, doesn't load into memory)
-        let content_hash = compute_hash(&self.path)?;
-
-        Ok(ValidatedAudio {
+        Ok(ClassifiedFile {
             path: self.path,
             format,
+        })
+    }
+
+    /// [`classify`](Self::classify) and [`ClassifiedFile::hash`] in one go.
+    pub fn validate(self) -> Result<ValidatedAudio, IngestError> {
+        self.classify()?.hash()
+    }
+}
+
+/// A file whose name says it is audio the library ingests, not read yet.
+pub struct ClassifiedFile {
+    pub path: PathBuf,
+    pub format: AudioFormat,
+}
+
+impl ClassifiedFile {
+    /// Compute the content hash (reads the whole file: not for a request thread).
+    pub fn hash(self) -> Result<ValidatedAudio, IngestError> {
+        // Streams the file, doesn't load it into memory
+        let content_hash = compute_hash(&self.path)?;
+        Ok(ValidatedAudio {
+            path: self.path,
+            format: self.format,
             content_hash,
         })
     }
@@ -357,6 +377,33 @@ mod tests {
         let indexed = extracted.import(&music).unwrap();
         assert_eq!(std::fs::read(&indexed.blob_path).unwrap(), bytes);
         assert_eq!(indexed.blob_path.extension().unwrap(), "aiff");
+    }
+
+    /// `classify` says what the name says and reads none of the file: an unreadable one
+    /// (no permission to read it) is still classified, and only `hash` fails.
+    #[test]
+    fn classify_reads_no_file_and_hash_does() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.flac");
+        std::fs::write(&path, b"not audio").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::File::open(&path).is_ok(); // root reads anything
+
+        let classified = InboxFile::new(path.clone()).classify().unwrap();
+        assert_eq!(classified.format, AudioFormat::Flac);
+        if !readable {
+            assert!(classified.hash().is_err());
+        }
+        assert!(matches!(
+            InboxFile::new(dir.path().join("gone.flac")).classify(),
+            Err(IngestError::FileNotFound(_))
+        ));
+        std::fs::write(dir.path().join("n.txt"), b"x").unwrap();
+        assert!(matches!(
+            InboxFile::new(dir.path().join("n.txt")).classify(),
+            Err(IngestError::UnsupportedFormat(_))
+        ));
     }
 
     #[test]

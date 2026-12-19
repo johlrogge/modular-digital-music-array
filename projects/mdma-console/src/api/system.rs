@@ -36,6 +36,8 @@ pub struct InboxDoneView {
     /// The track it is in the library.
     hash: String,
     warnings: Vec<String>,
+    /// The library had the file already: nothing new was stored, the inbox copy was removed.
+    already_in_library: bool,
 }
 
 /// What `GET /api/inbox` answers.
@@ -89,10 +91,15 @@ fn inbox_view(
     let done = conversions
         .into_iter()
         .filter_map(|c| match c.state {
-            ConversionState::Done { hash, warnings } => Some(InboxDoneView {
+            ConversionState::Done {
+                hash,
+                warnings,
+                already_in_library,
+            } => Some(InboxDoneView {
                 path: c.path.into(),
                 hash: hash.to_string(),
                 warnings: warnings.iter().map(|w| w.to_string()).collect(),
+                already_in_library,
             }),
             _ => None,
         })
@@ -331,6 +338,7 @@ mod tests {
                     ConversionState::Done {
                         hash: ContentHash::new("sha256:abc"),
                         warnings: vec![IngestWarning::StoredAsAiff { reason: "r".into() }],
+                        already_in_library: false,
                     },
                 ),
                 held(
@@ -338,6 +346,7 @@ mod tests {
                     ConversionState::Done {
                         hash: ContentHash::new("sha256:def"),
                         warnings: Vec::new(),
+                        already_in_library: true,
                     },
                 ),
             ],
@@ -356,8 +365,10 @@ mod tests {
                 ],
                 "done": [
                     {"path": "f.aiff", "hash": "sha256:abc",
-                     "warnings": ["not converted to FLAC, kept in its original format (r)"]},
-                    {"path": "g.aiff", "hash": "sha256:def", "warnings": []},
+                     "warnings": ["not converted to FLAC, kept in its original format (r)"],
+                     "already_in_library": false},
+                    {"path": "g.aiff", "hash": "sha256:def", "warnings": [],
+                     "already_in_library": true},
                 ],
                 "accept": inbox_utils::upload_accept(),
                 "max_bytes": inbox_utils::UPLOAD_MAX_BYTES,
@@ -376,6 +387,7 @@ mod tests {
                 ConversionState::Done {
                     hash: ContentHash::new("sha256:abc"),
                     warnings: Vec::new(),
+                    already_in_library: false,
                 },
             )],
         );

@@ -184,7 +184,7 @@ export function uploadRow(name, outcome) {
 }
 
 /**
- * One line for POST /ingest-all's answer; a pending file is still converting.
+ * One line for POST /ingest-all's answer; a pending file is still being ingested.
  * @param {IngestResult[] | null | undefined} results
  */
 export function ingestSummary(results) {
@@ -192,7 +192,7 @@ export function ingestSummary(results) {
   if (!all.length) return "Nothing to ingest";
   const failed = all.filter((r) => !r.success).length;
   const converting = all.filter((r) => r.success && r.pending).length;
-  return "Ingested " + plural(all.length - failed - converting, "file") + (converting ? ", converting " + converting : "") + (failed ? ", " + failed + " failed" : "");
+  return "Ingested " + plural(all.length - failed - converting, "file") + (converting ? ", ingesting " + converting : "") + (failed ? ", " + failed + " failed" : "");
 }
 
 /**
@@ -213,7 +213,7 @@ export const isConverting = (data) => inboxFiles(data).some((f) => ["queued", "c
  */
 export function fileNote(f) {
   /** @type {Record<string, string>} */
-  const notes = { queued: "Waiting to convert", converting: "Converting to FLAC…", retrying: "Retrying after attempt " + f.attempt + ": " + f.error, failed: "Failed: " + f.error };
+  const notes = { queued: "Waiting to be ingested", converting: "Ingesting…", retrying: "Retrying after attempt " + f.attempt + ": " + f.error, failed: "Failed: " + f.error };
   return notes[f.state] || "";
 }
 
@@ -227,14 +227,14 @@ export const canActOn = (f) => ["idle", "failed"].includes(f.state);
  * One line for an ingested file: the library's words when it said more than success.
  * @param {IngestResult} r
  */
-export const ingestedOne = (r) => (r.pending ? "Converting " + r.path + " to FLAC" : r.message && r.message !== "File ingested successfully" ? r.message : "Ingested " + r.path);
+export const ingestedOne = (r) => (r.pending ? "Ingesting " + r.path : r.message && r.message !== "File ingested successfully" ? r.message : "Ingested " + r.path);
 
 /**
- * Rows for the recently converted files: [{ name, text }].
+ * Rows for the recently ingested files: [{ name, text }].
  * @param {Partial<InboxView> | null | undefined} data
  */
 export function doneRows(data) {
-  return (data && Array.isArray(data.done) ? data.done : []).map((d) => ({ name: d.path, text: (d.warnings || []).join("; ") || "Added to the library" }));
+  return (data && Array.isArray(data.done) ? data.done : []).map((d) => ({ name: d.path, text: d.already_in_library ? "Already in the library, removed from the inbox" : (d.warnings || []).join("; ") || "Added to the library" }));
 }
 
 /**

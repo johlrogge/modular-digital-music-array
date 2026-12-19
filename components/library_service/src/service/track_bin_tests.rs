@@ -369,19 +369,34 @@ fn a_purge_or_an_emptying_that_finds_the_gate_taken_is_busy_and_does_nothing() {
     ));
 }
 
+/// Ask the library to ingest inbox file `name`, and wait until the worker has let go of it
+/// (a new file is stored in the background; a duplicate is dealt with at once).
+fn ingest_and_wait(service: &Arc<LibraryService>, name: &str) {
+    let resp = service.handle_request(LibraryRequest::IngestFile {
+        path: InboxPath::new(name).unwrap(),
+        source: None,
+        writer: None,
+        facts: Vec::new(),
+    });
+    assert!(matches!(resp, LibraryResponse::IngestResult(_)), "{resp:?}");
+    let path = service.music_dir.join("inbox").join(name);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while service.conversions.holds(&path) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker did not finish {name}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A track whose bytes are `seed`'s test FLAC, ingested, binned and purged; the service, the
 /// inbox, the track's hash and where its file is.
 fn purged_flac(service: &Arc<LibraryService>) -> (PathBuf, ContentHash, PathBuf) {
     let inbox = service.music_dir.join("inbox");
     std::fs::create_dir_all(&inbox).unwrap();
     super::tests::write_test_flac(&inbox.join("a.flac"), 1);
-    let resp = service.handle_request(LibraryRequest::IngestFile {
-        path: InboxPath::new("a.flac").unwrap(),
-        source: None,
-        writer: None,
-        facts: Vec::new(),
-    });
-    assert!(matches!(resp, LibraryResponse::IngestResult(_)), "{resp:?}");
+    ingest_and_wait(service, "a.flac");
     let (hash, blob) = {
         let tracks = service.tracks.lock().unwrap();
         (
@@ -397,13 +412,7 @@ fn purged_flac(service: &Arc<LibraryService>) -> (PathBuf, ContentHash, PathBuf)
 fn add_again(service: &Arc<LibraryService>, inbox: &Path, name: &str) -> PathBuf {
     let path = inbox.join(name);
     super::tests::write_test_flac(&path, 1);
-    let resp = service.handle_request(LibraryRequest::IngestFile {
-        path: InboxPath::new(name).unwrap(),
-        source: None,
-        writer: None,
-        facts: Vec::new(),
-    });
-    assert!(matches!(resp, LibraryResponse::IngestResult(_)), "{resp:?}");
+    ingest_and_wait(service, name);
     path
 }
 
@@ -481,13 +490,7 @@ fn adding_the_same_file_again_brings_a_purged_track_back() {
     std::fs::create_dir_all(&inbox).unwrap();
     let ingest = |name: &str| {
         super::tests::write_test_flac(&inbox.join(name), 1);
-        let resp = service.handle_request(LibraryRequest::IngestFile {
-            path: InboxPath::new(name).unwrap(),
-            source: None,
-            writer: None,
-            facts: Vec::new(),
-        });
-        assert!(matches!(resp, LibraryResponse::IngestResult(_)), "{resp:?}");
+        ingest_and_wait(&service, name);
     };
     ingest("a.flac");
     let (hash, blob) = {

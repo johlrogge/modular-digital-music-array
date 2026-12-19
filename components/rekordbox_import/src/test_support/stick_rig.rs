@@ -284,6 +284,7 @@ impl TestNode {
                     conversion.state = ConversionState::Done {
                         hash: listed.clone(),
                         warnings: Vec::new(),
+                        already_in_library: false,
                     };
                     if let Some((content, entity)) =
                         becomes.lock().unwrap().get(conversion.path.as_str())

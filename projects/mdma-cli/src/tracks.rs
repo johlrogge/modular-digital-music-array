@@ -665,6 +665,7 @@ mod tests {
             state: ConversionState::Done {
                 hash: ContentHash::new("sha256:abc"),
                 warnings: vec![IngestWarning::StoredAsAiff { reason: "r".into() }],
+                already_in_library: false,
             },
         }];
         let text = format_status(&status);

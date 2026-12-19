@@ -374,6 +374,14 @@ pub(crate) struct ToSend {
     pub(crate) content: CanonicalHash,
 }
 
+/// A file the node took for the background: its name, and the SHA-256 the plan gave it (what
+/// the library is asked about when its worker no longer lists the file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waiter {
+    pub(crate) name: String,
+    pub(crate) content: CanonicalHash,
+}
+
 /// How the sending went.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Sent {
@@ -381,7 +389,12 @@ pub(crate) struct Sent {
     pub(crate) uploaded: usize,
     pub(crate) bytes: u64,
     pub(crate) ingested: usize,
-    pub(crate) converting: usize,
+    /// Accepted by the node and stored in the background (`Pending`); the outcome is in
+    /// `mdma inbox list`.
+    pub(crate) ingesting: usize,
+    /// The files counted in `ingesting`: what each is, and where the node has it in its
+    /// inbox. [`follow_ingests`] takes them.
+    pub(crate) waiting: Vec<(Waiter, InboxPath)>,
     pub(crate) not_ingested: usize,
     pub(crate) failed: usize,
     /// Files left unsent because the node ran out of space.
@@ -404,8 +417,8 @@ impl Sent {
                 ByteSize::new(self.bytes)
             ),
             format!(
-                "{} ingested, {} converting (AIFF queued for conversion), {} not ingested (left in the inbox)",
-                self.ingested, self.converting, self.not_ingested
+                "{} ingested, {} ingesting (stored by the node in the background), {} not ingested (left in the inbox)",
+                self.ingested, self.ingesting, self.not_ingested
             ),
             format!("{} failed to upload", self.failed),
         ];
@@ -519,8 +532,9 @@ pub(crate) fn send_all(
         } else {
             " (already in the inbox)"
         };
-        let ingested = InboxPath::new(&put.path)
-            .map_err(|e| e.to_string())
+        let at = InboxPath::new(&put.path).map_err(|e| e.to_string());
+        let ingested = at
+            .clone()
             .and_then(|path| ingest_upload(library, &path).map_err(|e| e.to_string()));
         match ingested {
             Ok(mdma_client::IngestResult::Success { hash, .. }) => {
@@ -535,9 +549,18 @@ pub(crate) fn send_all(
             }
             Ok(mdma_client::IngestResult::Pending { message }) => {
                 reporter.line(&format!(
-                    "uploaded  {name}  ({size}){there}  converting: {message}"
+                    "uploaded  {name}  ({size}){there}  ingesting: {message}"
                 ));
-                sent.converting += 1;
+                sent.ingesting += 1;
+                if let Ok(at) = at {
+                    sent.waiting.push((
+                        Waiter {
+                            name: name.clone(),
+                            content: file.content.clone(),
+                        },
+                        at,
+                    ));
+                }
             }
             Ok(mdma_client::IngestResult::Failure { message }) | Err(message) => {
                 reporter.line(&format!(
@@ -549,6 +572,93 @@ pub(crate) fn send_all(
     }
     reporter.finish();
     sent
+}
+
+/// How many polls in a row may pass without one more file ending before the wait is given
+/// up (`pause(1)` between polls is 2 s: about 15 minutes). A long queue of AIFFs ends a
+/// file every few minutes, so it keeps being followed; a node that stopped answering does
+/// not hold the command for ever.
+const STALL_POLLS: u32 = 450;
+
+/// Follow the files the node accepted for ingest in the background (`sent.waiting`) to
+/// their ends: poll `conversions` (the worker's status) until each is stored or has failed,
+/// say how each ended, and count it (a failed one is a `not_ingested`, so the exit status
+/// is 1). The worker lists only its last 100 outcomes, so a file it no longer lists is
+/// looked up by the SHA-256 of the plan (`known`: does the library have that file?). It
+/// never claims a file was ingested that is not: a file neither listed nor known stays
+/// counted as ingesting, and so does the rest when the wait is given up (see
+/// [`STALL_POLLS`]); both are said.
+pub(crate) fn follow_ingests(
+    sent: &mut Sent,
+    conversions: &dyn Fn() -> std::result::Result<Vec<library_ipc_client::InboxConversion>, String>,
+    known: &dyn Fn(&CanonicalHash) -> std::result::Result<bool, String>,
+    reporter: &Reporter,
+    pause: &dyn Fn(u32),
+) {
+    use crate::inbox::{wait_for_conversions, Progress};
+    use library_ipc_client::ConversionState;
+
+    let waiting = std::mem::take(&mut sent.waiting);
+    if waiting.is_empty() {
+        return;
+    }
+    reporter.line(&format!(
+        "waiting for the node to ingest {} file(s) (Ctrl-C stops waiting; the node carries on)",
+        waiting.len()
+    ));
+    let left = wait_for_conversions(
+        waiting,
+        conversions,
+        &|| pause(1),
+        Some(STALL_POLLS),
+        |Waiter { name, content }, end| match end {
+            Progress::Ended(ConversionState::Done {
+                hash,
+                already_in_library,
+                ..
+            }) => {
+                let known = if *already_in_library {
+                    "  (already in the library; the inbox copy was removed)"
+                } else {
+                    ""
+                };
+                reporter.line(&format!("ingested  {name}  {}{known}", short_hash(hash)));
+                sent.ingesting -= 1;
+                sent.ingested += 1;
+            }
+            Progress::Ended(ConversionState::Failed { message }) => {
+                reporter.line(&format!(
+                    "NOT ingested  {name}: {message} (it stays in the inbox)"
+                ));
+                sent.ingesting -= 1;
+                sent.not_ingested += 1;
+            }
+            // No longer listed (an outcome pushed out by newer ones, or a restart): the
+            // library knows the file, or it is not confirmed and stays counted as ingesting.
+            _ => match known(content) {
+                Ok(true) => {
+                    reporter.line(&format!(
+                        "ingested  {name}  (no longer listed; the library has the file)"
+                    ));
+                    sent.ingesting -= 1;
+                    sent.ingested += 1;
+                }
+                _ => reporter.line(&format!(
+                    "{name}  the node no longer reports it; see `mdma inbox list`"
+                )),
+            },
+        },
+    );
+    match left.error {
+        Some(e) => reporter.line(&format!(
+            "could not ask the node how the ingest goes: {e}; see `mdma inbox list`"
+        )),
+        None if !left.files.is_empty() => reporter.line(&format!(
+            "{} file(s) still ingesting; not waiting longer, see `mdma inbox list`",
+            left.files.len()
+        )),
+        None => {}
+    }
 }
 
 #[cfg(test)]
@@ -1072,7 +1182,14 @@ mod tests {
                 uploaded: 3,
                 bytes: 18,
                 ingested: 1,
-                converting: 1,
+                ingesting: 1,
+                waiting: vec![(
+                    Waiter {
+                        name: "F/b.aiff".to_string(),
+                        content: CanonicalHash::from_sha256(Sha256::digest(b"FORM b").into()),
+                    },
+                    InboxPath::new("F/b.aiff").unwrap()
+                )],
                 not_ingested: 1,
                 ..Sent::default()
             }
@@ -1083,18 +1200,212 @@ mod tests {
             lines[0],
             "uploaded  F/a.flac  (6 bytes)  NOT ingested: not audio (it stays in the inbox)"
         );
-        assert_eq!(
-            lines[1],
-            "uploaded  F/b.aiff  (6 bytes)  converting: queued"
-        );
+        assert_eq!(lines[1], "uploaded  F/b.aiff  (6 bytes)  ingesting: queued");
         assert_eq!(
             sent.lines(),
             vec![
                 "3 of 3 new files uploaded (18 bytes)".to_string(),
-                "1 ingested, 1 converting (AIFF queued for conversion), 1 not ingested (left in the inbox)".to_string(),
+                "1 ingested, 1 ingesting (stored by the node in the background), 1 not ingested (left in the inbox)".to_string(),
                 "0 failed to upload".to_string(),
             ]
         );
+    }
+
+    // ---- following the ingests the node took for the background ------------------------------
+
+    fn held(
+        name: &str,
+        state: library_ipc_client::ConversionState,
+    ) -> library_ipc_client::InboxConversion {
+        library_ipc_client::InboxConversion {
+            path: InboxPath::new(name).unwrap(),
+            state,
+        }
+    }
+
+    fn done(already_in_library: bool) -> library_ipc_client::ConversionState {
+        library_ipc_client::ConversionState::Done {
+            hash: ContentHash::from(CanonicalHash::from_sha256([7; 32])),
+            warnings: Vec::new(),
+            already_in_library,
+        }
+    }
+
+    fn waiting_sent(names: &[&str]) -> Sent {
+        Sent {
+            ingesting: names.len(),
+            waiting: names
+                .iter()
+                .map(|n| {
+                    (
+                        Waiter {
+                            name: n.to_string(),
+                            content: CanonicalHash::from_sha256(
+                                Sha256::digest(n.as_bytes()).into(),
+                            ),
+                        },
+                        InboxPath::new(n).unwrap(),
+                    )
+                })
+                .collect(),
+            ..Sent::default()
+        }
+    }
+
+    #[test]
+    fn a_file_the_node_fails_to_ingest_after_accepting_it_is_reported_and_fails_the_upload() {
+        use library_ipc_client::ConversionState::{Converting, Failed};
+        let mut sent = waiting_sent(&["a.flac", "b.flac", "c.flac"]);
+        let polls = Mutex::new(VecDeque::from(vec![
+            vec![
+                held("a.flac", Converting),
+                held("b.flac", Converting),
+                held("c.flac", Converting),
+            ],
+            vec![
+                held("a.flac", done(false)),
+                held(
+                    "b.flac",
+                    Failed {
+                        message: "not audio".into(),
+                    },
+                ),
+                held("c.flac", Converting),
+            ],
+            vec![
+                held("a.flac", done(false)),
+                held("c.flac", done(true)),
+                held(
+                    "b.flac",
+                    Failed {
+                        message: "not audio".into(),
+                    },
+                ),
+            ],
+        ]));
+        let (reporter, said) = reporter(&[]);
+
+        follow_ingests(
+            &mut sent,
+            &|| Ok(polls.lock().unwrap().pop_front().unwrap()),
+            &|_| Ok(false),
+            &reporter,
+            &no_pause,
+        );
+
+        assert_eq!(
+            (sent.ingested, sent.ingesting, sent.not_ingested),
+            (2, 0, 1)
+        );
+        assert!(sent.any_failed());
+        let lines = said.lines();
+        let hash = ContentHash::from(CanonicalHash::from_sha256([7; 32]));
+        let short = short_hash(&hash).to_string();
+        assert!(lines[0].starts_with("waiting for the node to ingest 3 file(s)"));
+        assert_eq!(
+            lines[1..],
+            [
+                format!("ingested  a.flac  {short}"),
+                "NOT ingested  b.flac: not audio (it stays in the inbox)".to_string(),
+                format!(
+                    "ingested  c.flac  {short}  (already in the library; the inbox copy was removed)"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn following_gives_up_on_a_node_that_ends_nothing_and_does_not_call_that_a_failure() {
+        use library_ipc_client::ConversionState::Converting;
+        let mut sent = waiting_sent(&["a.aiff"]);
+        let polls = std::cell::Cell::new(0u32);
+        let (reporter, said) = reporter(&[]);
+
+        follow_ingests(
+            &mut sent,
+            &|| {
+                polls.set(polls.get() + 1);
+                Ok(vec![held("a.aiff", Converting)])
+            },
+            &|_| Ok(false),
+            &reporter,
+            &no_pause,
+        );
+
+        assert_eq!(polls.get(), STALL_POLLS + 1);
+        assert_eq!(
+            (sent.ingested, sent.ingesting, sent.not_ingested),
+            (0, 1, 0)
+        );
+        assert!(!sent.any_failed());
+        assert!(said.lines().last().unwrap().contains("still ingesting"));
+    }
+
+    #[test]
+    fn a_status_that_cannot_be_read_is_said_and_confirms_nothing() {
+        let mut sent = waiting_sent(&["a.flac"]);
+        let (reporter, said) = reporter(&[]);
+        let asks = std::cell::Cell::new(0u32);
+        follow_ingests(
+            &mut sent,
+            &|| {
+                asks.set(asks.get() + 1);
+                Err("no answer".into())
+            },
+            &|_| Ok(false),
+            &reporter,
+            &no_pause,
+        );
+        assert_eq!((sent.ingested, sent.ingesting), (0, 1));
+        assert_eq!(asks.get(), 3, "one failed poll is not the end");
+        assert!(said.lines().last().unwrap().contains("no answer"));
+    }
+
+    #[test]
+    fn a_failed_poll_in_between_does_not_stop_the_following() {
+        let mut sent = waiting_sent(&["a.flac"]);
+        let (reporter, _said) = reporter(&[]);
+        let polls = Mutex::new(VecDeque::from(vec![
+            Err("busy".to_string()),
+            Ok(vec![held("a.flac", done(false))]),
+        ]));
+        follow_ingests(
+            &mut sent,
+            &|| polls.lock().unwrap().pop_front().unwrap(),
+            &|_| Ok(false),
+            &reporter,
+            &no_pause,
+        );
+        assert_eq!((sent.ingested, sent.ingesting), (1, 0));
+    }
+
+    /// The worker lists only its last 100 outcomes: a file it no longer lists is ingested
+    /// when the library knows its hash, and unconfirmed (never a failure) when it does not.
+    #[test]
+    fn a_file_the_worker_no_longer_lists_is_ingested_when_the_library_knows_it() {
+        let mut sent = waiting_sent(&["a.flac", "b.flac"]);
+        let known_hash = sent.waiting[0].0.content.clone();
+        let (reporter, said) = reporter(&[]);
+
+        follow_ingests(
+            &mut sent,
+            &|| Ok(Vec::new()),
+            &|content| Ok(*content == known_hash),
+            &reporter,
+            &no_pause,
+        );
+
+        assert_eq!(
+            (sent.ingested, sent.ingesting, sent.not_ingested),
+            (1, 1, 0)
+        );
+        assert!(!sent.any_failed());
+        let lines = said.lines();
+        assert_eq!(
+            lines[1],
+            "ingested  a.flac  (no longer listed; the library has the file)"
+        );
+        assert!(lines[2].starts_with("b.flac  the node no longer reports it"));
     }
 
     #[test]
@@ -1346,7 +1657,7 @@ mod tests {
                 "1 the same file as an earlier one here (counted once; see --list)".to_string(),
                 "0 unreadable or unsupported (skipped)".to_string(),
                 "1 of 1 new files uploaded (12 bytes)".to_string(),
-                "1 ingested, 0 converting (AIFF queued for conversion), 0 not ingested (left in the inbox)".to_string(),
+                "1 ingested, 0 ingesting (stored by the node in the background), 0 not ingested (left in the inbox)".to_string(),
                 "0 failed to upload".to_string(),
             ]
         );

@@ -2,9 +2,10 @@
 //! console decides nothing: it parses the path, forwards the request through the gateway, and
 //! answers with what the library answered.
 //!
-//! - 200: `{path, success, pending, message, hash}` for one file (`pending`: an AIFF queued for
-//!   conversion, accepted and not stored yet), or a list of those for ingest-all (a refused file
-//!   is `success: false` there);
+//! - 200: `{path, success, pending, message, hash}` for one file (`pending`: a new file queued
+//!   for the library's background worker, accepted and not stored yet, whatever its format; the
+//!   inbox listing follows it), or a list of those for ingest-all (a refused file is
+//!   `success: false` there);
 //! - 400: a path that cannot be an inbox path; the library is not asked;
 //! - 422: the library refused the file, `{error}` with its message;
 //! - 503: no gateway; every other failure is classified by `library_failure_status`.
@@ -31,7 +32,7 @@ pub struct PathBody {
 struct IngestResultJson {
     path: String,
     success: bool,
-    /// An AIFF queued for conversion to FLAC (ADR-037): accepted, not stored yet.
+    /// A new file queued for the background worker (ADR-037): accepted, not stored yet.
     /// `success` is true for it too (the page's summary counts it as ingested).
     pending: bool,
     message: String,
