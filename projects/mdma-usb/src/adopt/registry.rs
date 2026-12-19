@@ -62,6 +62,13 @@ impl InputRegistry {
         Ok(device)
     }
 
+    /// The devices minted so far, by input name: nothing is minted or written. Read once for
+    /// many looks.
+    pub fn known_devices(&self) -> Result<BTreeMap<String, SourceDevice>, RegistryError> {
+        let _held = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(self.load()?.inputs)
+    }
+
     fn load(&self) -> Result<Stored, RegistryError> {
         match std::fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| self.error("cannot parse", e)),
