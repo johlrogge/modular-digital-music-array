@@ -21,7 +21,7 @@
 // `update --coverage-from <that file>` raises each mark it beats. Without the flag,
 // update leaves coverage alone and skips the instrumented run.
 //
-// Uses only tools already in the CI devenv shell (deno, cargo, git, sh), plus
+// Uses only tools already in the CI devenv shell (deno, cargo, git, sh, just), plus
 // cargo-llvm-cov for coverage. The tests run once, instrumented (show-env flow),
 // so a single run yields both counts and coverage; doc tests run but are not
 // instrumented (that needs nightly). The run includes the cucumber (acceptance)
@@ -48,7 +48,6 @@ import { type CheckFindings, fatalFindings, leakFindings } from "./tmp-leaks.ts"
 const BASELINE_PATH = "quality/test-baseline.json";
 const MEASURED_PATH = "target/test-baseline-measured.json";
 const RUN_LOG = "target/test-baseline-run.log";
-const CONSOLE_JS_DIR = "projects/mdma-console/tests-js/";
 const PROFILE = ["polylith", "cargo", "--profile", "dev"];
 
 interface Measurement {
@@ -351,8 +350,10 @@ async function measureCoverage(
 }
 
 async function measureConsoleJs(): Promise<number> {
-  const r = await new Deno.Command(Deno.execPath(), {
-    args: ["test", "--no-check", CONSOLE_JS_DIR], // types are checked by `just console-js-check`
+  // The recipe is the one definition of how the console's Deno tests run (config with sloppy imports,
+  // permissions, plugin tests); types are checked by `just console-js-check`.
+  const r = await new Deno.Command("just", {
+    args: ["console-js-test"],
     env: { NO_COLOR: "1" },
     stdout: "piped",
     stderr: "piped",

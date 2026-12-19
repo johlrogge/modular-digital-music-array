@@ -64,15 +64,17 @@ console-js-test:
     set -euo pipefail
     shopt -s nullglob
     # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
-    deno test --no-check --allow-read=projects/mdma-console/static projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
+    # The console's deno.json turns on sloppy imports, so `./x.js` finds `x.ts` (ADR-068 D3). tests-js/ is
+    # scanned for .js and .ts tests alike.
+    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
-# Type-check the console JS (JSDoc types; only files with `// @ts-check` report, via deno check)
+# Type-check the console JS and TS (JSDoc types in `// @ts-check` files, real types in .ts; via deno check)
 [group('test')]
 console-js-check:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/*/console/*.js
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/*/console/*.js
 
 # Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
 [group('test')]
