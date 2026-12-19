@@ -294,13 +294,31 @@ impl Resolution<'_> {
 /// A stick of `tracks`, built in memory and read back as if mounted at `/mnt/stick`.
 #[cfg(test)]
 pub(crate) fn stick_of(tracks: Vec<cdj_media::export::NewTrack>) -> StickCollection {
+    stick_keeping(tracks, |_| true)
+}
+
+/// [`stick_of`] with only the files `keep` says are on the stick (a stick whose analysis files
+/// went missing, say).
+#[cfg(test)]
+pub(crate) fn stick_keeping(
+    tracks: Vec<cdj_media::export::NewTrack>,
+    keep: impl Fn(&SourcePath) -> bool,
+) -> StickCollection {
     use cdj_media::export::{ExportBuilder, ExportDate};
+    use std::collections::BTreeMap;
 
     let mut builder = ExportBuilder::new(ExportDate::new(2026, 12, 10).unwrap());
     for track in tracks {
         builder.add_track(track).unwrap();
     }
-    read_collection(builder.build().unwrap(), Path::new("/mnt/stick")).expect("reads")
+    let files: BTreeMap<SourcePath, Vec<u8>> = builder
+        .build()
+        .unwrap()
+        .files()
+        .filter(|(path, _)| keep(path))
+        .map(|(path, bytes)| (path.clone(), bytes.to_vec()))
+        .collect();
+    read_collection(&files, Path::new("/mnt/stick")).expect("reads")
 }
 
 #[cfg(test)]

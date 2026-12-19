@@ -76,6 +76,9 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 - **Until ADR-063 R1:**
   - The shown grid is the latest surviving one.
   - A rekordbox import does a 3-way merge and keeps an MDMA edit unless rekordbox changed too. If both changed (`EditedInBoth`), rekordbox wins and the import reports it.
+- **An import restates rekordbox's cue claims.** A rekordbox cue (raw, as claimed) that the import no longer states is retracted, as the rekordbox source, and listed. Without it, a new rekordbox grid would become the claimant grid of the old cues and slide them back to their raw positions. Cues of other sources (user, MDMA) are never touched, and neither are cues the input cannot express (a stick holds hot cues A to C only).
+  - A claim is stated by an incoming cue of the same kind, slot and label (an unlabelled incoming cue matches any label). It is at the same raw position when the import writes the grid, else at the same place where the library shows it, or where it would show as rekordbox's own claim.
+  - A library track can have several rekordbox copies. A cue any copy states stays. A copy whose cues could not be read (a stick track with a missing or unreadable analysis file) states nothing, not even that there are none; with no copy stating its cues, nothing is retracted.
 
 ### 6. Undo and history
 
@@ -115,7 +118,7 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 - **Exports** (PQTZ, XML) write the shown lattice:
   - PQTZ (the CDJ stick): the first bar start (counted from `beat_one`) at or after 0 ms, as the lattice has it, taken from the lattice's own beats on either side of beat 0; cdj-media fills the beats before it.
   - XML: `Inizio` is that same bar start, with `Battito` 1.
-  - **Pre-V3 stick-form grids (`LegacyStickRebuild`).** An import before V3 rebuilt a stick's downbeat from the stick's first beat (`F + round(n · beat length)`), and stored that. A real stick rounds every beat to whole ms on its own, so its own downbeat can be 1 ms from that. The reader anchors at the stick's own downbeat and also carries the first beat it saw. An incoming stick grid equals a stored grid if either its own downbeat or the rebuilt one matches at the stick precision. One rule, for the library's grid and the last import's alike, so an unchanged old stick is "unchanged" and a user's edit is not lost. Remove it when ADR-063 compaction has dropped those stored forms.
+  - **Pre-V3 stick-form grids (`LegacyStickRebuild`).** An import before V3 rebuilt a stick's downbeat from the stick's first beat (`F + round(n · beat length)`), and stored that. A real stick rounds every beat to whole ms on its own, so its own downbeat can be 1 ms from that. The reader anchors at the stick's own downbeat and also carries the first beat it saw. An incoming stick grid equals a stored grid if either its own downbeat or the rebuilt one matches at the stick precision. One rule, for the library's grid and the last import's alike, so an unchanged old stick is "unchanged" and a user's edit is not lost. A user grid that lands exactly on the stick's own downbeat (a nudge of the 1 ms the rebuild is off by) is the stick's grid, so it reads as "unchanged". Remove it when ADR-063 compaction has dropped those stored forms.
   - Both name the downbeat in the ms the lattice has it. Rebuilt from an earlier beat it can be 1 ms off (whole-ms rounding of half-ms beats). The stick reader anchors at the stick's first downbeat, so the import compares the very ms that was written.
   - Cues at their resolved ms.
   - cdj-media owns the formats.

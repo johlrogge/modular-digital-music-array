@@ -126,6 +126,7 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
       render();
     },
     paint({ head: headFrac, played: playedFrac }, visible = null) {
+      const dim = playedFrac !== played; // the blit is only for a changed dimming: the head and the window are DOM
       played = playedFrac;
       head.style.left = headFrac * 100 + "%";
       if (fill) fill.style.width = played * 100 + "%";
@@ -135,7 +136,7 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
         win.style.left = from * 100 + "%";
         win.style.width = (fracOf(visible.to_ms, span()) - from) * 100 + "%";
       }
-      if (meta) frame();
+      if (meta && dim) frame();
     },
     setProfile(p) {
       profile = p;

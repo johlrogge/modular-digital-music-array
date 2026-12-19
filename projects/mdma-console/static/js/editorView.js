@@ -1,12 +1,12 @@
 // The editor's scrolling zoomed view (ADR-067 section 2): one canvas with the waveform, the beat, bar and phrase
-// lines and the cue markers, the cursor in the middle and the track scrolling under it. Read-only. editorLogic.js
+// lines and the cue markers, the track scrolling under the middle of the view: the cursor there, or the preview playhead while one plays (the cursor is then drawn where it is, when in the window). Read-only. editorLogic.js
 // decides what is where (sceneOf) and waveformDraw.js draws it (paintScroll); this holds the canvas, asks
 // waveform.js for the pages of the window (fixed time pages, a small LRU there) and blits what is ready.
 // A track without a spectrum draws the plain strip with its lines and cues.
 // The cursor has the colour of the overview's head (the css property --ed-cursor of .editor). The cue colours
 // are not shared: the overview draws them as DOM ticks, this canvas in waveformDraw.js CUE_COLOUR.
 import { h } from "./core.js";
-import { gridLines, msAt, neighbourPages, sceneOf, viewWindow } from "./editorLogic.js";
+import { gridLines, msAt, neighbourPages, sceneOf, windowOf } from "./editorLogic.js";
 import { holdStrip, makeSurface } from "./overview.js";
 import { preparePage } from "./waveform.js";
 import { chosenProfile, devicePx, paintScroll } from "./waveformDraw.js";
@@ -35,7 +35,7 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
   let release = () => {}; // lets go of what start() holds
 
   const keyOf = (page) => [profile?.id, size.width, size.height, page.startSec, page.endSec].join("|");
-  const winOf = () => viewWindow(view.cursorMs, view.zoomSec);
+  const winOf = () => windowOf(view); // the playhead centres the view while a preview plays
 
   const ask = (page, key) => {
     asked.add(key);
@@ -57,13 +57,13 @@ export function scrollView({ data, spec, span, view: first, onPick, onFail }) {
 
   const draw = () => {
     if (!size) return;
-    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: view.playheadMs });
+    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: view.playheadMs, cursorMs: view.cursorMs });
     const visible = new Map(now.pages.map((p) => [keyOf(p), p]));
     const near = new Map([...visible, ...neighbourPages(now.pages, span() || 0).map((p) => [keyOf(p), p])]);
     ready = new Map([...ready].filter(([key]) => near.has(key))); // the pages scrolled past are the cache's, not ours
     asked = new Set([...asked].filter((key) => near.has(key)));
     const pages = [...visible].filter(([key]) => ready.has(key)).map(([key, p]) => ({ surface: ready.get(key), x: p.x }));
-    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, head: now.head && { x: now.head.x, colour: playhead }, beatOne: now.beatOne && { x: now.beatOne.x, colour: beatOne }, pages, lines: now.lines, cues: now.cues });
+    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, cursorX: now.cursor ? now.cursor.x : null, head: now.head && { x: now.head.x, colour: playhead }, beatOne: now.beatOne && { x: now.beatOne.x, colour: beatOne }, pages, lines: now.lines, cues: now.cues });
     if (!meta) return;
     const wanted = pages.length === visible.size ? near : visible; // the neighbours once what is in view is there
     for (const [key, p] of wanted) if (!ready.has(key) && !asked.has(key)) ask(p, key);

@@ -102,23 +102,13 @@ pub fn resolve_cues(
                     None => grids.push((source, grid)),
                 }
             }
-            MusicValue::MemoryCue {
-                position_ms,
-                kind,
-                label,
-                index,
-            } => {
-                let cue = IndexedCue {
-                    position_ms: *position_ms,
-                    kind: kind.clone(),
-                    label: label.clone(),
-                    index: *index,
-                };
-                if !claimants.iter().any(|(c, _)| *c == cue) {
-                    claimants.push((cue, source));
+            other => {
+                if let Some(cue) = IndexedCue::of(other) {
+                    if !claimants.iter().any(|(c, _)| *c == cue) {
+                        claimants.push((cue, source));
+                    }
                 }
             }
-            _ => {}
         }
     }
     cues.iter()
@@ -134,6 +124,79 @@ pub fn resolve_cues(
                 }),
                 ..cue.clone()
             }
+        })
+        .collect()
+}
+
+impl IndexedCue {
+    /// The cue `value` states; none for a fact that is no cue.
+    pub fn of(value: &MusicValue) -> Option<Self> {
+        match value {
+            MusicValue::MemoryCue {
+                position_ms,
+                kind,
+                label,
+                index,
+            } => Some(Self {
+                position_ms: *position_ms,
+                kind: kind.clone(),
+                label: label.clone(),
+                index: *index,
+            }),
+            _ => None,
+        }
+    }
+}
+
+impl From<IndexedCue> for library_ipc_protocol::CueInfo {
+    fn from(cue: IndexedCue) -> Self {
+        Self {
+            position_ms: cue.position_ms,
+            kind: cue.kind,
+            label: cue.label,
+            index: cue.index,
+        }
+    }
+}
+
+/// The distinct cues of `source` among the live `(value, source)` assertions, oldest first, each
+/// as it was claimed (raw). A source is the same by `FactSource::same_source`: the rule a retract
+/// cancels by.
+pub fn live_cues_of(
+    provenance: &[(MusicValue, music_facts::FactSource)],
+    source: &music_facts::FactSource,
+) -> Vec<IndexedCue> {
+    unique(
+        provenance
+            .iter()
+            .filter(|(_, asserted_by)| asserted_by.same_source(source))
+            .filter_map(|(value, _)| IndexedCue::of(value)),
+    )
+}
+
+/// The distinct cues among the live `(value, source)` assertions, whoever asserted them, oldest
+/// first, each as it was claimed (raw).
+pub fn live_cues(provenance: &[(MusicValue, music_facts::FactSource)]) -> Vec<IndexedCue> {
+    unique(
+        provenance
+            .iter()
+            .filter_map(|(value, _)| IndexedCue::of(value)),
+    )
+}
+
+/// `claimed` cues, each with where [`resolve_cues`] shows it: the one place a claim's shown form
+/// is derived, over the live `(value, source)` assertions of the track.
+pub fn claimed_with_shown(
+    claimed: Vec<IndexedCue>,
+    provenance: &[(MusicValue, music_facts::FactSource)],
+    shown: Option<&music_facts::BeatGrid>,
+) -> Vec<library_ipc_protocol::ClaimedCue> {
+    resolve_cues(&claimed, provenance, shown)
+        .into_iter()
+        .zip(claimed)
+        .map(|(shown, claimed)| library_ipc_protocol::ClaimedCue {
+            claimed: claimed.into(),
+            shown: shown.into(),
         })
         .collect()
 }
@@ -377,15 +440,7 @@ impl IndexedTrackInfo {
 
     /// [`resolved_cues`](Self::resolved_cues) as the wire's `CueInfo`.
     pub fn shown_cues(&self) -> Vec<library_ipc_protocol::CueInfo> {
-        self.resolved_cues()
-            .into_iter()
-            .map(|c| library_ipc_protocol::CueInfo {
-                position_ms: c.position_ms,
-                kind: c.kind,
-                label: c.label,
-                index: c.index,
-            })
-            .collect()
+        self.resolved_cues().into_iter().map(Into::into).collect()
     }
 
     /// The distinct live grids `by` asserted, each as it is stored (method included, so a
@@ -400,6 +455,27 @@ impl IndexedTrackInfo {
             }
         }
         grids
+    }
+
+    /// The distinct live cues of `source` (`FactSource::same_source`: the rule a retract
+    /// cancels by), each as it was claimed (raw, not on the beat grid: what a retract names),
+    /// oldest first.
+    pub fn live_cues_of(&self, source: &music_facts::FactSource) -> Vec<IndexedCue> {
+        live_cues_of(&self.provenance, source)
+    }
+
+    /// The live cues of `source` ([`live_cues_of`](Self::live_cues_of)), each with where the
+    /// view shows it ([`resolve_cues`]). An import restates the ones of the rekordbox source
+    /// (ADR-059 §3).
+    pub fn claimed_cues_of(
+        &self,
+        source: &music_facts::FactSource,
+    ) -> Vec<library_ipc_protocol::ClaimedCue> {
+        claimed_with_shown(
+            self.live_cues_of(source),
+            &self.provenance,
+            self.beat_grid.as_ref(),
+        )
     }
 
     /// The grid shown and who it is by, together.
@@ -1204,21 +1280,10 @@ fn apply_assert_scalar(
         MusicValue::BeatGrid(grid) => {
             entry.beat_grid = Some(*grid);
         }
-        MusicValue::MemoryCue {
-            position_ms,
-            kind,
-            label,
-            index,
-        } => {
-            push_unique(
-                &mut entry.memory_cues,
-                IndexedCue {
-                    position_ms: *position_ms,
-                    kind: kind.clone(),
-                    label: label.clone(),
-                    index: *index,
-                },
-            );
+        MusicValue::MemoryCue { .. } => {
+            if let Some(cue) = IndexedCue::of(value) {
+                push_unique(&mut entry.memory_cues, cue);
+            }
         }
         _ => {}
     }
@@ -1431,24 +1496,12 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
         MusicValue::MemoryCue { .. } => {
             // Rebuild the full memory_cues Vec from surviving provenance,
             // mirroring the StyleDescriptor retraction pattern.
-            entry.memory_cues = unique(entry.provenance.iter().filter_map(|(v, _)| {
-                if let MusicValue::MemoryCue {
-                    position_ms,
-                    kind,
-                    label,
-                    index,
-                } = v
-                {
-                    Some(IndexedCue {
-                        position_ms: *position_ms,
-                        kind: kind.clone(),
-                        label: label.clone(),
-                        index: *index,
-                    })
-                } else {
-                    None
-                }
-            }));
+            entry.memory_cues = unique(
+                entry
+                    .provenance
+                    .iter()
+                    .filter_map(|(v, _)| IndexedCue::of(v)),
+            );
         }
         // A retract of the current path clears it (a merge retracts the loser's), so a
         // track that outlives its retract holds no file. A retract of another path
@@ -3945,6 +3998,58 @@ mod tests {
     fn cues_are_exact_where_the_shown_grid_is_the_claimants() {
         let track = track_with_cues(&[(plain_grid(100), false)], &[1_070, 40, 1_100]);
         assert_eq!(shown_cue_ms(&track), vec![1_070, 40, 1_100]);
+    }
+
+    /// What an import restates: rekordbox's cues as claimed (raw, whatever the shown grid does
+    /// to them) together with where they show, distinct; a cue of another source is not among
+    /// them.
+    #[test]
+    fn the_track_info_carries_rekordboxs_cues_as_claimed_and_shown_and_no_one_elses() {
+        let track = track_with_cues(
+            &[(plain_grid(100), false), (plain_grid(130), true)],
+            &[1_070, 2_000],
+        );
+        let info = track_info(&track, &AlbumCovers::build(std::slice::from_ref(&track)));
+        assert_eq!(
+            info.rekordbox_cues
+                .iter()
+                .map(|c| (c.claimed.position_ms, c.shown.position_ms))
+                .collect::<Vec<_>>(),
+            vec![(1_070, 1_100), (2_000, 2_030)],
+            "raw as claimed, and as shown on the user's grid"
+        );
+        assert_eq!(shown_cue_ms(&track), vec![1_100, 2_030]);
+        assert_eq!(
+            track.live_cues_of(&library_ipc_protocol::user_fact_source("1")),
+            vec![]
+        );
+        let bare = track_with_cues(&[], &[]);
+        let info = track_info(&bare, &AlbumCovers::build(std::slice::from_ref(&bare)));
+        assert!(info.rekordbox_cues.is_empty());
+    }
+
+    /// The claims an import restates are selected by the rule its retract cancels by: the same
+    /// source (tool and origin), not just a rekordbox origin.
+    #[test]
+    fn a_cue_of_another_tool_with_the_rekordbox_origin_is_not_rekordboxs_claim() {
+        let script = FactSource::new("script", "1", "Rekordbox");
+        let track = project(vec![assert_fact(
+            "sha256:aabbcc",
+            MusicValue::MemoryCue {
+                position_ms: 1_000,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            2,
+            &script,
+        )])
+        .tracks
+        .remove(0);
+        let rekordbox = library_ipc_protocol::rekordbox_source("1");
+        assert_eq!(track.live_cues_of(&rekordbox), vec![]);
+        assert_eq!(track.claimed_cues_of(&rekordbox), vec![]);
+        assert_eq!(track.live_cues_of(&script).len(), 1);
     }
 
     #[test]

@@ -4,7 +4,9 @@
 // where, and where the overview marks it. No page, no network, no timers; editor.js draws what `sceneOf` places.
 // The node says where every line and cue is (the lists of the timeline); this only chooses which to show.
 //
-// The cursor stays in the middle: the window is `zoom` seconds wide with the cursor at its centre, and may reach
+// The view is centred on the cursor, or on the preview playhead while one plays (windowOf; the playhead is
+// smoothPlayhead's, so it moves smoothly and the track scrolls continuously): the window is `zoom` seconds wide
+// with that time at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
@@ -24,6 +26,34 @@ import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
  * @param {number} posMs
  */
 export const playheadMs = (player, hash, posMs) => (isPreviewOf(hash, player) ? posMs : null);
+
+/** A difference between the drawn playhead and the predicted position this big (ms) is a seek, a restart or a stop: the drawn one snaps. */
+export const SNAP_MS = 400;
+/** The time constant (ms) in which a small drift between the drawn playhead and the predicted position closes. */
+export const SMOOTH_TAU_MS = 150;
+
+/**
+ * The playhead to draw this frame. The position itself is predicted by player.js's node clock (the last position the
+ * node reported and when it arrived, run on from there, logic.js clockMs); `target` is that prediction now (null: no
+ * preview, nothing is drawn, the result is null). `prev` is what this returned the frame before ({ shown, target }, null
+ * before the first frame). No rate is needed: of the target's own motion since the last frame only what a clock running
+ * at the playback rate would have made (at most `dtMs`, never backwards) is followed at once; the rest is a correction
+ * (a new node position) or a stop, and shows as an error between the drawn head and the target that closes within
+ * SMOOTH_TAU_MS, so a new node position never makes a visible jump and a frozen target stops the head on it. An error
+ * over SNAP_MS (a seek, a restart) snaps. No clock inside: the caller passes the time that passed.
+ * @param {{ shown: number, target: number } | null} prev
+ * @param {number | null} target
+ * @param {number} dtMs
+ * @returns {{ shown: number, target: number } | null}
+ */
+export function smoothPlayhead(prev, target, dtMs) {
+  if (target === null) return null;
+  if (prev === null) return { shown: target, target };
+  const dt = Math.max(0, dtMs);
+  const advanced = prev.shown + Math.min(dt, Math.max(0, target - prev.target));
+  const error = advanced - target;
+  return { shown: Math.abs(error) > SNAP_MS ? target : target + error * Math.max(0, 1 - dt / SMOOTH_TAU_MS), target };
+}
 
 /**
  * What the editor does about its preview on Space ("toggle") or when it closes ("close"): "start", "stop" or
@@ -96,6 +126,14 @@ export function zoomBy(zoom, dir) {
 
 /** The window of `zoomSec` seconds with the cursor at its centre. @param {number} cursorMs @param {number} zoomSec @returns {Window} */
 export const viewWindow = (cursorMs, zoomSec) => ({ fromMs: cursorMs - zoomSec * 500, toMs: cursorMs + zoomSec * 500 });
+
+/**
+ * The window the scrolling view shows: centred on the preview playhead while one plays (the track scrolls under it so it
+ * stays in view, continuously), else on the cursor. The cursor is then drawn where it is, in the window or not.
+ * @param {{ cursorMs: number, playheadMs?: number | null, zoomSec: number }} view
+ * @returns {Window}
+ */
+export const windowOf = ({ cursorMs, playheadMs: head, zoomSec }) => viewWindow(head ?? cursorMs, zoomSec);
 
 /** Where `ms` is along a view `widthPx` wide showing `win`. @param {number} ms @param {Window} win @param {number} widthPx */
 export const xOf = (ms, win, widthPx) => ((ms - win.fromMs) / (win.toMs - win.fromMs)) * widthPx;
@@ -313,12 +351,14 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * Everything the scrolling view draws for a window, as plain placements: the pages (to fetch and blit), the lines
  * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
  * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window;
- * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one).
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null }} view
+ * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one), and the cursor (`cursor`, from the
+ * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead).
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null }} view
  */
-export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null }) {
+export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null }) {
   return {
     head: placed(head, win, widthPx),
+    cursor: placed(cursorMs, win, widthPx),
     beatOne: placed(grid.beat_one_ms, win, widthPx),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: Math.round(xOf(l.ms, win, widthPx)), kind: l.kind })),
