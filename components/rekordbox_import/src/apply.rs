@@ -2726,6 +2726,42 @@ mod enrich_tests {
         );
     }
 
+    /// ADR-059 §3, ADR-067 C2: a user's memory cue is no claim of rekordbox's: importing a stick
+    /// again neither retires it nor rewrites rekordbox's cues, and it shows as before.
+    #[test]
+    fn a_reimport_leaves_a_user_memory_cue_alone() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        let (stick, states) = stick_of_library(&lib);
+        lib.seed(
+            &hash(),
+            MusicValue::CueOnBeat {
+                beat: 6,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            library_ipc_client::user_fact_source("0"),
+        );
+        let before = shown_cues(&lib);
+        assert!(
+            before
+                .iter()
+                .any(|c| c.position_ms == 3_313 && c.kind == CueKind::Memory),
+            "the user's memory cue shows on its beat: {before:?}"
+        );
+
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert_eq!(shown_cues(&lib), before);
+    }
+
     /// The cues the library shows now, in its order.
     fn shown_cues(lib: &FakeLibrary) -> Vec<library_ipc_client::CueInfo> {
         lib.backend.get_track(&hash()).unwrap().memory_cues

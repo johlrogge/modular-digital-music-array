@@ -9,8 +9,8 @@ use library_ipc_client::{
     interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
     interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
     ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
-    CoverSweepReport, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
-    FactType, FileIdentity, FileMatch, GridBy, GridStep, HotSlot, IdentityBackfillScope,
+    CoverSweepReport, CueEdit, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
+    FactType, FileIdentity, FileMatch, GridBy, GridStep, IdentityBackfillScope,
     IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem,
     IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
     MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
@@ -414,22 +414,23 @@ impl LibraryBackend {
         })?)
     }
 
-    /// Set hot cue `slot` (0 is A) on the beat of the shown grid nearest `position_ms` as the
-    /// user's (ADR-059 §3), if the cue shown in that slot now is `expect` (none: nothing is).
-    /// Answers like [`set_user_grid`](Self::set_user_grid); a stale `expect` is
-    /// `ProtocolError::CueChanged`, a track with no grid `ProtocolError::NoGrid`.
-    pub fn set_user_cue(
+    /// Set a hot cue or a memory cue on, or delete the user's cues from, the beat of the shown
+    /// grid nearest `position_ms` (ADR-059 §3), if `seen` is the cues shown now. Answers like
+    /// [`set_user_grid`](Self::set_user_grid); stale cues are `ProtocolError::CueChanged`, a
+    /// delete with nothing of the user's there `ProtocolError::NoCueHere`, a track with no grid
+    /// `ProtocolError::NoGrid`.
+    pub fn edit_user_cue(
         &self,
         hash: &ContentHash,
-        slot: HotSlot,
+        edit: CueEdit,
         position_ms: u32,
-        expect: Option<&CueInfo>,
+        seen: &[CueInfo],
     ) -> Result<UserGrid, ClientError> {
-        interpret_user_grid_set(self.request(&LibraryRequest::SetUserCue {
+        interpret_user_grid_set(self.request(&LibraryRequest::EditUserCue {
             hash: hash.clone(),
-            slot,
+            edit,
             position_ms,
-            expect: expect.cloned(),
+            seen: seen.to_vec(),
         })?)
     }
 

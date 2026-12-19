@@ -419,17 +419,26 @@ Deno.test("gridEdit: undo and redo name only the grid on screen; the node reads 
   eq([gridEditWhat({ grid: "undo" }), gridEditWhat({ grid: "redo" })], ["undo the grid edit", "redo the grid edit"]);
 });
 
-Deno.test("editRequest: a grid key goes to the grid route, ma to mh to the cue route naming the cue shown in the slot", () => {
+Deno.test("editRequest: a grid key goes to the grid route, every cue key to the cue route echoing the cues shown", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: "Drop", index: 0 }, { at_ms: 900, kind: "memory", label: null, index: null }, { at_ms: 2000, kind: "hot", label: null, index: 2 }];
   eq(editRequest({ grid: "nudge", dir: 1, n: 2, step: 1 }, { grid, cues }, 10), { path: "grid", body: { op: "nudge", ms: 2, expect } });
-  // The slot's cue as it shows (the browser's copy of what is in the slot), at the cursor; the node finds the beat.
-  eq(editRequest({ cue: "A" }, { grid, cues }, 3100.4), { path: "cue", body: { slot: 0, at_ms: 3100, expect: { at_ms: 1234, label: "Drop" } } });
-  eq(editRequest({ cue: "C" }, { grid, cues }, 5), { path: "cue", body: { slot: 2, at_ms: 5, expect: { at_ms: 2000, label: null } } });
-  eq(editRequest({ cue: "B" }, { grid, cues }, 5), { path: "cue", body: { slot: 1, at_ms: 5, expect: null } }); // an empty slot is expected empty
-  eq(editRequest({ cue: "H" }, { grid, cues: [] }, 5).body.slot, 7); // a memory cue never fills a slot
+  // Every cue edit is one request: the op, the cursor (the node finds the beat) and the cues shown, echoed.
+  eq(editRequest({ cue: "A" }, { grid, cues }, 3100.4), { path: "cue", body: { op: "hot", slot: 0, at_ms: 3100, seen: cues } });
+  eq(editRequest({ cue: "C" }, { grid, cues }, 5), { path: "cue", body: { op: "hot", slot: 2, at_ms: 5, seen: cues } });
+  eq(editRequest({ cue: "H" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "hot", slot: 7, at_ms: 5, seen: [] } });
   eq(editRequest({ move: "beat", dir: 1, n: 1 }, { grid, cues }, 0), null);
+  eq(editRequest({ cueEdit: "memory" }, { grid, cues }, 3100.4), { path: "cue", body: { op: "memory", at_ms: 3100, seen: cues } });
+  eq(editRequest({ cueEdit: "delete" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "delete", at_ms: 5, seen: [] } });
+});
+
+Deno.test("the words of mm and d: what they are called and why they were refused", () => {
+  eq([gridEditWhat({ cueEdit: "memory" }), gridEditWhat({ cueEdit: "delete" })], ["set the memory cue", "delete your cue"]);
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, { cueEdit: "delete" }), "No cue of yours here");
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, { cueEdit: "delete" }), "The cue changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { cueEdit: "memory" }), "No beat grid to set a cue on");
+  eq(changesGrid({ cueEdit: "memory" }), false);
 });
 
 Deno.test("a cue's words: what it is called, why it was refused, and a hot cue set does not restart a preview", () => {

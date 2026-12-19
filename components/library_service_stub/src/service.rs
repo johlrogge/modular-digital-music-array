@@ -762,12 +762,12 @@ impl LibraryService {
                 }
             }
 
-            LibraryRequest::SetUserCue {
+            LibraryRequest::EditUserCue {
                 hash,
-                slot,
+                edit,
                 position_ms,
-                expect,
-            } => match self.set_user_cue(&hash, slot, position_ms, expect) {
+                seen,
+            } => match self.edit_user_cue(&hash, edit, position_ms, seen) {
                 Ok(library_projection::ShownGrid { shown, by, cues }) => {
                     LibraryResponse::UserGridSet { shown, by, cues }
                 }
@@ -1255,15 +1255,16 @@ impl LibraryService {
         self.write_user_edit(hash, |t| t.plan_grid_step(step, expect, chrono::Utc::now()))
     }
 
-    /// The user's hot cue: the projection's plan (`plan_user_cue`), written like any edit.
-    fn set_user_cue(
+    /// The user's cue edit (a hot or memory cue, or a delete) on a beat: the projection's plan
+    /// (`plan_user_cue`), written like any edit.
+    fn edit_user_cue(
         &self,
         hash: &ContentHash,
-        slot: music_facts::HotSlot,
+        edit: library_ipc_protocol::CueEdit,
         position_ms: u32,
-        expect: Option<library_ipc_protocol::CueInfo>,
+        seen: Vec<library_ipc_protocol::CueInfo>,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
-        self.write_user_edit(hash, |t| t.plan_user_cue(slot, position_ms, expect))
+        self.write_user_edit(hash, |t| t.plan_user_cue(edit, position_ms, seen))
     }
 
     /// Write what `plan` decides, as the real service writes it: the facts asserted, then the
@@ -2665,25 +2666,57 @@ mod tests {
             label: None,
             index: Some(slot),
         };
-        let set = |position_ms, expect| {
-            svc.handle_request(LibraryRequest::SetUserCue {
+        let edit = |edit, position_ms, seen| {
+            svc.handle_request(LibraryRequest::EditUserCue {
                 hash: ContentHash::new(GRID_TRACK),
-                slot: music_facts::HotSlot::new(0).unwrap(),
+                edit,
                 position_ms,
-                expect,
+                seen,
             })
+        };
+        let set = |position_ms, seen| {
+            edit(
+                library_ipc_protocol::CueEdit::Hot(music_facts::HotSlot::new(0).unwrap()),
+                position_ms,
+                seen,
+            )
         };
         let cues = |resp| match resp {
             LibraryResponse::UserGridSet { cues, .. } => cues,
             other => panic!("expected UserGridSet, got {other:?}"),
         };
         // 120 bpm from 100 ms: beat 6 is at 3 100 ms, beat 8 at 4 100 ms.
-        assert_eq!(cues(set(3_100, None)), vec![hot(3_100, 0)]);
-        assert_eq!(cues(set(4_100, Some(hot(3_100, 0)))), vec![hot(4_100, 0)]);
+        assert_eq!(cues(set(3_100, vec![])), vec![hot(3_100, 0)]);
+        assert_eq!(cues(set(4_100, vec![hot(3_100, 0)])), vec![hot(4_100, 0)]);
         assert!(matches!(
-            set(5_100, None),
+            set(5_100, vec![]),
             LibraryResponse::Error(ProtocolError::CueChanged { .. })
         ));
+        // A memory cue and a delete go the same way.
+        let memory = library_ipc_protocol::CueInfo {
+            position_ms: 2_100,
+            kind: music_facts::CueKind::Memory,
+            label: None,
+            index: None,
+        };
+        let mem = library_ipc_protocol::CueEdit::Memory;
+        let del = library_ipc_protocol::CueEdit::Delete;
+        assert_eq!(
+            cues(edit(mem, 2_100, vec![hot(4_100, 0)])),
+            vec![hot(4_100, 0), memory.clone()]
+        );
+        assert_eq!(
+            cues(edit(del, 4_100, vec![hot(4_100, 0), memory.clone()])),
+            vec![memory.clone()]
+        );
+        assert!(matches!(
+            edit(del, 4_100, vec![]),
+            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+        ));
+        // Put the hot cue back, and delete the memory cue: the hot cue alone follows its beat.
+        assert_eq!(cues(set(4_100, vec![memory.clone()])).len(), 2);
+        let both = vec![memory.clone(), hot(4_100, 0)];
+        assert_eq!(cues(edit(del, 2_100, both)), vec![hot(4_100, 0)]);
         let nudged = set_user_grid(&svc, GRID_TRACK, Some(grid_at(130)), Some(grid_at(100)));
         match nudged {
             LibraryResponse::UserGridSet { cues, .. } => assert_eq!(cues, vec![hot(4_130, 0)]),

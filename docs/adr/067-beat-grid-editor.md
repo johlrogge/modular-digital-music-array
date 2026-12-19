@@ -143,7 +143,8 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 | 4 | Cues, patterns and export flags. | 2, 3; CDJ memory-cue limit measured |
 | 5 | Metronome. Moved into slice 1 by ADR-059. | — |
 | C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done, pending merge.** `u` still undoes grid edits only. | 2 |
-| C2, C3 | `ml`, `mm`, `d`; undo of cue edits. | C1 |
+| C2 | `mm` sets a memory cue on the cursor's beat (the cursor is the semi cue point; with a loop set, `mm` will make a memory loop later) and `d` deletes your cues (hot and memory) on it; imported cues stay (C4). `EditUserCue`, ADR-059 §3. A deleted cue is put back by setting it again until C3. **Done, pending merge.** `u` still undoes grid edits only. | C1 |
+| C3 | Loops (`<n>o`; `ml` stays "like", §9) and undo of cue edits. | C2 |
 
 ## Alternatives considered
 
@@ -160,3 +161,4 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 1. Where patterns live: per node, as there is no per-DJ identity yet.
 2. The memory-cue limit per player (to be measured).
 3. The exact position encoding (ADR-059).
+4. Once MDMA exports user memory cues to a stick, re-importing that stick would add rekordbox `MemoryCue` duplicates of them: a rule is needed before export ships.
