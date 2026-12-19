@@ -228,26 +228,71 @@ export const globalPosition = (lengths, index, offset) => lengths.slice(0, index
  */
 export const clock = (ms) => formatDuration(Math.floor(Math.max(0, ms) / 1000));
 
-/* ------------------------------------------------------------ a recording just stopped */
+/* ------------------------------------------------------------ a recording being saved */
 
-/** How often the list is read while a stopped recording is awaited (ms). */
+/** How often the captures being saved are asked for (ms). */
 export const LIST_POLL_MS = 5000;
 
-/** How long the list is awaited before the page stops asking (ms). */
-export const LIST_GIVE_UP_MS = 180000;
+/**
+ * A capture that has ended and is not a recording yet, as the node lists it. A `failed` one says why.
+ * @typedef {{ session: string, state: "waiting" | "saving" | "failed", started_at: string | null, reason?: string }} PendingCapture
+ */
+
+/** @param {number} n */
+const two = (n) => String(n).padStart(2, "0");
 
 /**
- * Whether the list has taken the recording in: it is longer than it was when the session ended.
- * @param {number} before how many recordings the list had then
- * @param {unknown[]} list
+ * The row of a capture the node is still saving: no buttons, only what it is and since when (the
+ * local time the capture began); one that failed says why.
+ * @param {PendingCapture} pending
+ * @returns {{ title: string, sub: string }}
  */
-export const hasAppeared = (before, list) => list.length > before;
+export function pendingRow({ state, started_at, reason }) {
+  const at = started_at ? new Date(started_at) : null;
+  const when = at && !Number.isNaN(at.getTime()) ? " from " + two(at.getHours()) + ":" + two(at.getMinutes()) : "";
+  if (state === "failed") return { title: "Not saved yet", sub: "Couldn't save recording" + when + ": " + reason + " — it is tried again" };
+  const verb = state === "waiting" ? "Waiting to save" : "Saving";
+  return { title: "Saving…", sub: verb + " recording" + when + " — this can take several minutes" };
+}
 
 /**
- * Whether to stop asking for the list.
- * @param {{ elapsed: number }} t
+ * The sessions a list names.
+ * @param {PendingCapture[]} list
+ * @returns {Set<string>}
  */
-export const listGiveUp = ({ elapsed }) => elapsed >= LIST_GIVE_UP_MS;
+export const pendingIds = (list) => new Set(list.map((p) => p.session));
+
+/**
+ * `shown` and the session that has just ended, if the source named it: a session expected to be
+ * pending, so that an answer without it (it was saved before the first look) still reloads the list.
+ * @param {Set<string>} shown
+ * @param {string | undefined} session
+ * @returns {Set<string>}
+ */
+export const expectSession = (shown, session) => new Set(session ? [...shown, session] : shown);
+
+/**
+ * The verdict on the pending list: still progress while anything is listed, done when nothing is.
+ * There is no time limit: a save takes as long as the recording is long.
+ * @param {PendingCapture[]} list
+ * @returns {"progress" | "done"}
+ */
+export const pendingVerdict = (list) => (list.length ? "progress" : "done");
+
+/**
+ * Whether the recordings list should be read again: a session that was shown (or expected) is not
+ * in the pending list any more, so it became a recording (or was taken away). A set, not a count:
+ * one save can finish while another appears in the same poll.
+ * @param {Set<string>} shown the sessions shown or expected
+ * @param {PendingCapture[]} list the pending list now
+ */
+export function pendingResolved(shown, list) {
+  const now = pendingIds(list);
+  return [...shown].some((session) => !now.has(session));
+}
+
+/** What the page says when it cannot ask which captures are being saved. */
+export const SAVING_UNKNOWN = "Couldn't check whether a recording is still being saved.";
 
 /** How long before a part ends the next one starts loading (ms). */
 export const PRELOAD_MS = 15000;

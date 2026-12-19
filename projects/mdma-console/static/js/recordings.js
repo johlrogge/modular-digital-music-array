@@ -13,8 +13,12 @@ import { mountPanels } from "./extensionsUi.js";
 import { claimLocal, releaseLocal } from "./localSound.js";
 import {
   LIST_POLL_MS,
-  hasAppeared,
-  listGiveUp,
+  pendingRow,
+  pendingVerdict,
+  pendingResolved,
+  pendingIds,
+  expectSession,
+  SAVING_UNKNOWN,
   RECORDING_RESTORE_OWN,
   BIN_REFUSALS,
   RESTORE_REFUSED,
@@ -79,27 +83,41 @@ function viewRecordings(root) {
   const stops = []; // the exports being followed; a redraw drops them
   const body = h("div");
   const bin = h("a", { class: "btn ghost", href: "#/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
-  let listed = 0; // how many recordings the list showed last
-  let awaiting = null; // reads the list until it has the recording that was just stopped
-  const awaitRecording = () => {
-    if (awaiting) awaiting.stop();
-    const before = listed;
-    awaiting = followJob({
-      fetch: () => api(BASE),
-      classify: (list) => (hasAppeared(before, list) ? "done" : "progress"),
+  // The captures that have ended and are not recordings yet (the node is still saving them): rows of
+  // their own above the list, so that asking again every few seconds does not redraw the list (and
+  // close the player or an open edit). Watched for as long as any are listed, however long the save
+  // takes; when one has gone it became a recording, and the list is read again.
+  const saving = h("div", { class: "list" });
+  let shown = new Set(); // the sessions drawn as pending, and the one that has just ended
+  let watching = null;
+  const show = (list) => {
+    const resolved = pendingResolved(shown, list);
+    shown = pendingIds(list);
+    fill(saving, ...list.map(pendingView));
+    if (resolved) draw();
+  };
+  /** Watch the pending captures; `session` is the one that has just ended, if the page was told. */
+  const watch = (session) => {
+    shown = expectSession(shown, session);
+    if (watching) watching.stop();
+    watching = followJob({
+      fetch: () => api(BASE + "/pending"),
+      classify: pendingVerdict,
       intervalMs: LIST_POLL_MS,
-      giveUp: listGiveUp,
-      onDone: () => ((awaiting = null), draw()),
-      onLost: () => (awaiting = null),
+      maxFails: MAX_FAILS,
+      onProgress: show,
+      onDone: show,
+      onLost: () => fill(saving, h("div", { class: "idle-note", text: SAVING_UNKNOWN })),
     });
   };
   // `recordings.top` (ADR-049): the panels extensions bring (the Record panel of mdma-capture). The page
-  // documents one event for them: `recordingEnded()`, after which the list is read until it has the recording.
+  // documents one event for them: `recordingEnded(session)`, after which the pending captures are watched
+  // until each is a recording in the list (the page also watches when it opens, for saves under way).
   const top = h("div", { class: "ext-panels" });
-  root.append(topbar("Recordings", "", bin), top, body);
-  mountPanels("recordings.top", top, { recordingEnded: awaitRecording }, life);
+  root.append(topbar("Recordings", "", bin), top, saving, body);
+  mountPanels("recordings.top", top, { recordingEnded: watch }, life);
   life.onEnd(() => stops.splice(0).forEach((stop) => stop()));
-  life.onEnd(() => awaiting && awaiting.stop());
+  life.onEnd(() => watching && watching.stop());
 
   const presets = new Map(); // the node's presets, read once the first export panel opens
   const loadPresets = () => cachedPromise(presets, "presets", () => api(BASE + "/presets"));
@@ -110,7 +128,6 @@ function viewRecordings(root) {
     // Try again goes through draw: it also stops the followed exports and the local player
     failed: (e) => failedNote("Couldn't load the recordings", e, draw),
     render: (list) => {
-      listed = list.length;
       return list.length ? [sectionHead("Recordings", { count: list.length }), h("div", { class: "list" }, list.map(row))] : [emptyNote(...NO_RECORDINGS)];
     },
   });
@@ -312,6 +329,12 @@ function viewRecordings(root) {
   const localHead = (kids) =>
     h("div", { class: "ls-head" }, [icon("headphones", "ls-icon"), h("div", { class: "info" }, [h("div", { class: "k", text: ON_THIS_DEVICE }), ...kids])]);
 
+  /** The row of a capture that is being saved: what it is, no buttons. */
+  function pendingView(pending) {
+    const { title, sub } = pendingRow(pending);
+    return h("div", { class: "bin-row rec-row", role: "status" }, [art(title, {}), titleCell(title, sub, { keepSmall: true })]);
+  }
+
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });
     const player = h("div", { class: "rec-player" });
@@ -423,6 +446,7 @@ function viewRecordings(root) {
   }
 
   draw();
+  watch(undefined); // saves already under way when the page opens
   return life.end;
 }
 

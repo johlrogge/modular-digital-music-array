@@ -15,7 +15,7 @@ mod test_data;
 pub use binning::{bin_recording, empty as empty_bin, import_status, purge, restore};
 pub use cover::{put_cover, put_recording_cover, COVER_MAX_BYTES};
 pub use export::{start as start_export, status as export_status};
-pub use list::{bin, list, presets};
+pub use list::{bin, list, pending, presets};
 pub use listen::{listen, part};
 pub use metadata::patch;
 pub use render::download_render;

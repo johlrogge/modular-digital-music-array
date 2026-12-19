@@ -3,8 +3,8 @@
 // input, record, watch the meters, stop. The node's capture source does the recording and goes on
 // without the page; this file only draws and calls it. What it decides is captureLogic.js, the requests
 // are captureApi.js, and the words about a session are the source's own (`lines`). The console gives it
-// an empty slot (class `ext-panel`) and `ctx`: `recordingEnded()` tells the page to look for the new
-// recording in its list, `life` ends when the panel is taken off the page.
+// an empty slot (class `ext-panel`) and `ctx`: `recordingEnded(session)` tells the page which session
+// ended, so it shows the recording as "Saving…" until it is in its list, `life` ends when the panel is taken off the page.
 import { LOST_NOTE, STOP_CONFIRM, chooseInput, depthChoices, followKind, inputText, keepChoice, rateChoices, recordingView, stoppedLines } from "./captureLogic.js";
 import { loadInputs, loadStatus, startSession, startText, stopSession, stopText } from "./captureApi.js";
 
@@ -141,7 +141,7 @@ export function capturePanel(host, el, ctx) {
       // Over without our stop: the disk filled, the input was lost, or another client stopped it.
       onDone: (/** @type {StatusAnswer} */ answer) => {
         follower = null;
-        over(answer.lines);
+        over(answer.lines, answer.status.state === "idle" ? answer.status.last?.session : undefined);
       },
       onLost: () => {
         follower = null;
@@ -156,7 +156,8 @@ export function capturePanel(host, el, ctx) {
       follower.stop();
       follower = null;
       try {
-        over((await stopSession(host)).lines);
+        const stopped = await stopSession(host);
+        over(stopped.lines, stopped.summary.session);
       } catch (e) {
         host.toast(stopText(host, e));
         void load(); // what the node says it is doing now
@@ -169,11 +170,12 @@ export function capturePanel(host, el, ctx) {
   /**
    * A session is over: say how it went (in the source's words), offer another, and tell the page.
    * @param {string[]} lines
+   * @param {string} [session] the id of the session that ended, when the answer says
    */
-  function over(lines) {
+  function over(lines, session) {
     if (life.gone) return;
     void idle(stoppedLines(lines));
-    ctx.recordingEnded();
+    ctx.recordingEnded(session);
   }
 
   void load();

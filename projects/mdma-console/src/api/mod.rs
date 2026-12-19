@@ -136,6 +136,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/recordings/bin/:id", delete(recordings::purge))
         .route("/api/recordings/import", get(recordings::import_status))
         .route("/api/recordings/presets", get(recordings::presets))
+        .route("/api/recordings/pending", get(recordings::pending))
         // The recordings view's writes, which state facts about one recording through the node's
         // recordings source: its words, and its cover (the image is held, then its hash stated).
         .route(

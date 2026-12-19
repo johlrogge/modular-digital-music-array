@@ -38,6 +38,7 @@ impl<H: Hardware + 'static> RecordingsHandlers<H> {
             RecordingsRequest::Purge { id } => self.bin.purge(id),
             RecordingsRequest::EmptyBin => self.bin.empty(),
             RecordingsRequest::AdoptCapture { session } => self.adopts.handle(session),
+            RecordingsRequest::ListPendingCaptures => self.adopts.handle_list(),
             request if request.is_render() => self.renders.handle(request),
             other => self.imports.handle(other),
         }

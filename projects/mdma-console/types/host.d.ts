@@ -144,8 +144,12 @@ export type PanelClasses = "ext-panel" | "panel-fields" | "panel-big" | "panel-c
 
 /** What a `panel` at `recordings.top` is given as `ctx`: the page's documented events, and the panel's own life. */
 export interface RecordingsPanelContext {
-  /** Tell the page a recording session has ended, so it looks for the new recording in its list. */
-  recordingEnded(): void;
+  /**
+   * Tell the page a recording session has ended, so it shows the recording as "Saving…" until it is
+   * in its list. `session` is the id of the session that ended, when the source's answer names it:
+   * the page then reloads its list once that session is no longer pending, even if it was never seen.
+   */
+  recordingEnded(session?: string): void;
   /** Ended when the panel is taken off the page (the page was left, or the extension changed). */
   life: Lifetime;
 }
