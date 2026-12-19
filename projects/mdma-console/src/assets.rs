@@ -174,8 +174,9 @@ mod tests {
     // Both on their own branches; merged together: measured 252806 B, so 247 KiB holds
     // Raised 247 to 248 KiB with the editor's undo and redo (V5 u/U); measured 252971 B
     // Raised 248 to 254 KiB with the export level, streamed uploads, hot cues by hand, the Saving rows, the row focus fix and the editor's keymap, colour legend and profile picker, merged together; measured 259547 B
-    // Lowered 254 to 147 KiB: JS is now emitted by esbuild per file (comments stripped, ADR-068 S0); measured 149759 B
-    const JS_BUDGET_GZ: usize = 147 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Lowered 254 to 147 KiB: JS is now emitted by esbuild per file (most comments dropped, ADR-068 S0); measured 149759 B
+    // Raised 147 to 148 KiB with the editor's drag-to-scrub, wheel scrolling and cue markers in the overview; measured 150737 B
+    const JS_BUDGET_GZ: usize = 148 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

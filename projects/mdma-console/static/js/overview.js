@@ -1,5 +1,5 @@
 // The overview strip of a track (ADR-054 section 5, ADR-067 section 2): the waveform when the track has a
-// spectrum, else a plain bar, with phrase lines, cue markers and a head (the playhead of a preview, the
+// spectrum, else a plain bar, with phrase lines, cue markers (coloured and lettered like the scrolling view's) and a head (the playhead of a preview, the
 // cursor of the editor), and the visible window when one is given. Never beats or bars: those belong to
 // a zoomed-in view. The node says where everything is; this only draws it. The preview timeline
 // (timeline.js) and the editor (editor.js) both use it.
@@ -10,7 +10,7 @@ import { h } from "./core.js";
 import { reason } from "./errors.js";
 import { debounce, latest } from "./flow.js";
 import { prepareSurface, releaseSpectrum, retainSpectrum } from "./waveform.js";
-import { chosenProfile, computeNote, devicePx, fracOf, paintFrame, rememberProfile } from "./waveformDraw.js";
+import { CUE_COLOUR, chosenProfile, computeNote, cueText, devicePx, fracOf, paintFrame, rememberProfile } from "./waveformDraw.js";
 
 export const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
 
@@ -96,7 +96,7 @@ export function waveformRow(spec, { state, picker, colours = null, onCompute }) 
 }
 
 /**
- * Build the strip. `phrases_ms` and `cues` ({ at_ms }) are drawn as given; `span()` is the one duration (ms)
+ * Build the strip. `phrases_ms` and `cues` (ApiCue) are drawn as given; `span()` is the one duration (ms)
  * of waveform, lines and click; `spec` is { meta, url, profiles } or { meta: null } or { error }.
  * `onPick(frac, e)` is called for a click on the strip (0..1 along it); `onFail(e)` when a tile fails to load.
  * Returns { el, start, paint, setProfile, profile, stop }: put `el` on the page, then call start() (it
@@ -108,14 +108,15 @@ export function overview({ phrases_ms, cues, span, spec, title, onPick, onFail }
   const meta = spec.meta || null;
   const at = (ms) => leftAt(ms, span());
   const fill = meta ? null : h("div", { class: "tl-fill" });
-  const head = h("i", { class: "tl-head" });
+  const head = h("i", { class: "tl-head", "aria-hidden": "true" });
   const canvas = meta ? h("canvas", { class: "tl-canvas" }) : null;
-  const win = h("i", { class: "tl-win", hidden: true });
+  const win = h("i", { class: "tl-win", "aria-hidden": "true", hidden: true });
   const el = h("div", { class: meta ? "tl-bar wf" : "tl-bar", title }, [
     canvas,
     fill,
-    ...phrases_ms.map((ms) => h("i", { class: "tl-phrase", style: at(ms) })),
-    ...cues.map((c) => h("i", { class: "tl-tick", style: at(c.at_ms) })),
+    ...phrases_ms.map((ms) => h("i", { class: "tl-phrase", "aria-hidden": "true", style: at(ms) })),
+    // The scrolling view's cues, in its colours and with its letters (CUE_COLOUR, cueText): a hot cue's marker sits at the top, the others' at the bottom.
+    ...cues.map((c) => h("i", { class: "tl-cue tl-cue-" + (c.kind === "hot" ? "top" : "bottom"), style: at(c.at_ms) + ";--cue:" + CUE_COLOUR[c.kind], "aria-hidden": "true", "data-text": cueText(c) })),
     win,
     head,
   ]);

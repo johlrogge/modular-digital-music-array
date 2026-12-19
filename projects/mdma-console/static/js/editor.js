@@ -3,7 +3,7 @@
 // (phrases and cues, never beats or bars; it marks the window of the zoomed view) and under it the scrolling
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it, or under the playhead while a preview plays: the view is then centred on the playhead, which is
-// the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor; + and - zoom (4 to 64 s, remembered per device).
+// the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in editorView.js, which owns the input to the zoomed view); + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
 // It edits the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid)
 // and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route), memory cues (mm) and deletes yours (d) on it (the cues route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
@@ -311,7 +311,7 @@ export function openEditor(track, returnFocus) {
       onPick: (frac) => jump(frac * span()),
       onFail,
     });
-    sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec }, onPick: jump, onFail });
+    sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec }, onPick: jump, onScrub: moveTo, onFail });
     // The profile picker and the colour legend under the waveform: a choice redraws the overview, the scrolling view and the legend.
     const colours = spec.meta ? colourLegend(ov.profile()) : null;
     const picker = profilePicker(spec, ov.profile(), (profile) => {
