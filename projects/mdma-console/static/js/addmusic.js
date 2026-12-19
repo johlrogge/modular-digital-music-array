@@ -1,11 +1,10 @@
 // Settings > Add music: upload tracks to the inbox and ingest what waits there.
-import { api, call, confirmDlg, fill, h, icon, plural, toast } from "./core.js";
+import { api, call, confirmDlg, fill, h, icon, toast } from "./core.js";
 import { btn, emptyNote, failedNote, holding, loadingNote, sectionHead, settingsPage, titleCell } from "./lists.js";
 import { exclusive } from "./flow.js";
-import { reason } from "./errors.js";
 import { createPoller, lifetime } from "./poll.js";
 import { attempt, confirmIrreversible } from "./destructive.js";
-import { canActOn, doneRows, fileNote, inboxFiles, ingestSummary, ingestedOne, isConverting, uploadRows } from "./logic.js";
+import { canActOn, doneRows, fileNote, inboxFiles, ingestSummary, ingestedOne, isConverting, shown, tooLarge, uploadName, uploadPath, uploadRow } from "./logic.js";
 
 const MAX_ROWS = 200; // the inbox list shows this many; the rest is a count
 const POLL_MS = 2000; // how often the list is read again while a conversion runs
@@ -32,6 +31,7 @@ export function viewAddMusic(root) {
   settingsPage(root, "Add music", [uploadBox, h("div", { class: "section" }, [head, inbox, ingestRow])]);
   const life = lifetime();
   const busy = new Set(); // files with an Ingest or Remove in flight
+  let maxBytes = null; // the most bytes a file may have, as the node last said
 
   // Polls only while a conversion runs and the tab shows; quiet, retrying up to MAX_FAILS. loadInbox says Loading and fails fast.
   const poller = createPoller({
@@ -56,6 +56,7 @@ export function viewAddMusic(root) {
   /** Draw the inbox from the answer. False when no conversion runs, so the polling rests. */
   function draw(data) {
     if (data.accept) input.accept = data.accept.join(","); // the server's ingest policy
+    if (typeof data.max_bytes === "number") maxBytes = data.max_bytes; // and the most a file may have
     const files = inboxFiles(data);
     const done = doneRows(data);
     heading(files.length);
@@ -77,16 +78,29 @@ export function viewAddMusic(root) {
     const files = Array.from(input.files);
     if (!files.length) return;
     input.disabled = true;
-    results.replaceChildren(loadingNote("Uploading " + plural(files.length, "file") + "…"));
-    const form = new FormData();
-    for (const f of files) form.append("files", f); // the field name `/upload` reads
+    const rows = [];
+    const show = (note) => {
+      if (!life.gone) results.replaceChildren(...shown([rows.length ? list("Upload results", rows.map((r) => row(r.ok ? "check" : "close", r.name, r.text))) : null, note]));
+    };
     try {
-      const rows = uploadRows(await api("/upload", { body: form }));
-      if (!life.gone) {
-        results.replaceChildren(list("Upload results", rows.map((r) => row(r.ok ? "check" : "close", r.name, r.text))));
+      // One file at a time, streamed as the file is (the CLI's route: no copy of it in memory), so a refusal is that file's row.
+      for (const [i, f] of files.entries()) {
+        const name = uploadName(f);
+        const over = tooLarge(f, maxBytes);
+        let outcome;
+        if (over) {
+          outcome = { error: { status: 413, body: { error: over } } }; // refused here, in the node's words: it would see a reset connection, not the 413
+        } else {
+          show(loadingNote("Uploading " + (i + 1) + " of " + files.length + ": " + name + "…"));
+          try {
+            outcome = { body: await api(uploadPath(f), { method: "PUT", body: f, contentType: "application/octet-stream" }) };
+          } catch (e) {
+            outcome = { error: e };
+          }
+        }
+        rows.push(uploadRow(name, outcome));
       }
-    } catch (e) {
-      if (!life.gone) results.replaceChildren(emptyNote("Upload failed", reason(e)));
+      show(null);
     } finally {
       input.disabled = false;
       input.value = "";

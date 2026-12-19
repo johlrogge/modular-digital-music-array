@@ -5406,6 +5406,7 @@ dependencies = [
  "pretty_assertions",
  "rstest",
  "tempfile",
+ "thiserror 1.0.69",
  "tracing",
  "zip",
 ]
@@ -6553,6 +6554,7 @@ dependencies = [
  "tracing-subscriber",
  "waveform",
  "waveform-profile",
+ "zip",
 ]
 
 [[package]]

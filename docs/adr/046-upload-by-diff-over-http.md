@@ -22,7 +22,7 @@ Accepted, 2026-12-08 (proposed 2026-12-07). Points marked **Decided** are Joakim
 ### 1. Command
 
 - `mdma upload <PATH>`. PATH is an audio file, a ZIP or a folder.
-  - A ZIP is extracted locally to a temporary folder beside the cache (not on a tmpfs), flat: only the audio, by file name, as the console unpacks it. Entry-count and unpacked-size limits keep a ZIP bomb out.
+  - A ZIP is extracted locally to a temporary folder beside the cache (not on a tmpfs), flat: only the audio, by file name, in a folder named for the ZIP (`inbox_utils::zip_folder_name`, the rule the console's inbox uses too, S6). Entry-count and unpacked-size limits keep a ZIP bomb out.
   - A single file is a folder of one. Every input takes the same pipeline: scan → hash → KnownFiles → plan → upload new files → ingest → send retag facts.
 - **Decided:** no options for the storage path, the SSH user or the SSH key, and no SSH at all; HTTP to the node. The node comes from `MDMA_NODE`/`--node` as for every command.
 - `--dry-run` stops after the plan.
@@ -84,20 +84,20 @@ Accepted, 2026-12-08 (proposed 2026-12-07). Points marked **Decided** are Joakim
 
 ### 5. Console route `PUT /api/inbox/files/<rel>`
 
-- **Path:** `<rel>` must parse as `InboxPath` (400 otherwise). Its first bytes must sniff as ingestible audio through `audio_format::sniff` (415 otherwise). The route takes no ZIPs: the client extracts them.
-- **Required headers:**
-  - `Content-Length` (411 without it);
-  - `X-Content-Sha256` (lowercase hex; 400 without it).
+- **Path:** `<rel>` must parse as `InboxPath` (400 otherwise). Its first bytes must sniff as ingestible audio through `audio_format::sniff` (415 otherwise). *Amended by S6: the route also takes a `.zip` and unpacks it; the CLI still extracts locally.*
+- **Headers:**
+  - `Content-Length` is required (411 without it);
+  - `X-Content-Sha256` (lowercase hex; 400 if malformed) is *optional since S6* and held to when sent (422 on a mismatch).
 - **Limits:**
   - a file larger than `UPLOAD_MAX_BYTES` (4 GiB) is refused with 413;
   - a `Content-Length` that would leave less than 1 GiB free on `/music` is refused with 507.
 - **Streaming:** the body streams to `<dir>/.<name>.part` and is hashed as it arrives, never buffered. The leading dot hides the file from the inbox scan and from `InboxPath`.
   - A second PUT to the same `<rel>` while one is in flight gets 409.
-- **Finish:** the received length must equal `Content-Length` and the SHA-256 must equal the header. Then the server fsyncs the file and does an atomic `rename` to the final name, and answers `201 {path}` with the final `InboxPath`.
+- **Finish:** the received length must equal `Content-Length` and, when it was sent, the SHA-256 must equal the header (S6: it may be absent). Then the server fsyncs the file and places it under the final name (S3: a hard link, not a `rename`), and answers `201 {path}` with the final `InboxPath`.
   - A final name that holds the same bytes answers 200 with that path (an idempotent retry).
   - A different file under that name gets the next `unique_path` name, and the 201 names it.
   - Nothing is ever overwritten.
-- **SHA mismatch:** the `.part` is deleted and the server answers `422 {error, expected, actual}`. The client restarts that file from byte 0, up to 2 retries, then reports it as failed. A mismatched file is never renamed and never ingested.
+- **SHA mismatch** (header sent): the `.part` is deleted and the server answers `422 {error, expected, actual}`. The client restarts that file from byte 0, up to 2 retries, then reports it as failed. A mismatched file is never renamed and never ingested.
 - **Resume (S4):**
   - `HEAD` answers 200 with `Content-Length` and `X-Content-Sha256` for a finished file, 200 with `X-Part-Length: n` for a partial, and 404 for nothing.
   - The client resumes with `PUT` and `Content-Range: bytes n-(N-1)/N`.
@@ -134,7 +134,7 @@ The following are removed:
 - `--ssh-user`, `--inbox-dir` and the variables `MDMA_SSH_KEY`, `MDMA_SSH_USER` and `MDMA_INBOX_DIR`;
 - `scp_file`, `upload_host`, their tests and the help-row test.
 
-The console's `POST /upload` stays for the browser until S6, then moves onto the PUT route, which closes #139's 500 MiB limit.
+The console's `POST /upload` stayed for the browser until S6, which moved it onto the PUT route and retired `POST /upload` (closing #139's 500 MiB limit and #240).
 
 ## Why
 
@@ -184,9 +184,15 @@ The console's `POST /upload` stays for the browser until S6, then moves onto the
 - **S3b:** retag facts (§4): extract `tag_facts`, send values the node has never held, with the User guard and the ambiguity rule, `WriteFact` with the upload source.
 - **S4:** resume (`HEAD`, `Content-Range`, sidecar, sweep) and `--jobs N`. With `--jobs` the free-space check must reserve the bytes of the uploads in flight (S3 checks each file alone against the volume, so concurrent uploads can overcommit it).
 - **S5:** `--pcm`: local PcmHash, so retagged AIFFs stored as FLAC match.
-- **S6:** "Upload a folder" in the console on the PUT route. `POST /upload` is retired.
+- **S6:** the console's Add music page uploads on the PUT route. `POST /upload` is retired. **Done** (2026-12-19, #240: a file over 500 MiB was refused with a misleading "Error parsing `multipart/form-data` request", answered with a 200). Decided while implementing:
+  - **The hash header is optional, and held to when sent.** A browser would have to read a file twice to send it (once to hash, once to send), which is slow for a big file on a phone; SubtleCrypto does not stream, so it needs the whole file in memory too (incremental hashing in JS is possible, and could be added later without a change to the route). The node hashes the body as it arrives either way and records its own hash, so a missing header costs only the end-to-end check, not the inbox's integrity. The CLI still sends it.
+  - **The route takes ZIPs from the browser.** A `.zip` streams like a file (length, optional hash, `.part`), then each audio entry is streamed on from it by `inbox_utils::for_each_audio_entry`, and placed by the rule of a file (S3): its own `.part`, hashed as written, sniffed (not audio is passed by, so are dot-files such as `__MACOSX/._x.flac`), placed by hard link: never overwritten, never written through a link, the same bytes again are the same file (200 if nothing is new, else 201). **Placement rule (one, shared):** `<folders of the ZIP>/<ZIP name without .zip>/<file name>`, flat; `inbox_utils::zip_folder_name` is what the CLI's report and the node's inbox both use. The answer is `{path: <that folder>, files: [<inbox path>...]}`.
+  - **Limits for a ZIP:** at most what `/music` has free beyond the 1 GiB reserve is unpacked, asked again before the unpacking (507, `no_space`), and at most the entry and byte limits of `ZipLimits` (413, `too_large`); bytes are counted as they are read. A ZIP that is none or has a bad entry is 415, one with no audio is 415, a corrupt entry too. Whatever fails removes every file and folder this request made; the typed `inbox_utils::ZipError` gives each its own words. Bandcamp's ZIP unpacking uses the same entry iterator (through `extract_zip`) but still names files with `unique_path`; it does not place by hash.
+  - **`POST /upload` is retired** (multipart, buffered whole, 500 MiB, errors answered with a 200). The page sends one `PUT` per file, one after the other, so a refusal is that file's row with the node's own words and a non-2xx status. `GET /api/inbox` says `max_bytes`, and the page refuses a larger file before it sends a byte (a browser sees a refusal sent while it is still sending as a reset connection); the node's 413 stays.
+  - **Not done: the folder picker.** The page has no "upload a folder" control. `webkitRelativePath` is mapped to the inbox path (`uploadName`), so the plumbing is there when the control is added.
+  - **Not here:** a big file's ingest can outlast the 5 s and 10 s waits on the library request (the CLI's "NOT ingested: Timed out", though the node finishes): #241.
 
 ## Open questions
 
-1. **Hashing in the browser.** S6 needs a streaming SHA-256 in the browser (SubtleCrypto does not stream).
+1. **Hashing in the browser.** *Answered by S6:* it is not needed for correctness. The header is optional, so the browser sends none; an incremental SHA-256 in JS stays possible as a later end-to-end check for those who want it.
 2. **Batched writes.** Should retag facts move to a batched, validated `PushFacts` (ADR-016 §2.3) once its whitelist grows past marks?

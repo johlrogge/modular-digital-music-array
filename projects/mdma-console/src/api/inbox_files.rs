@@ -7,7 +7,18 @@
 //! nothing is ever overwritten.
 //!
 //! - `<rel>` is an `InboxPath` (400), with the name of an audio file (415);
-//! - `Content-Length` is required (411) and `X-Content-Sha256` is 64 lowercase hex digits (400);
+//! - `Content-Length` is required (411); `X-Content-Sha256`, when sent, is 64 lowercase hex digits
+//!   (400) and the body must have it (422). A browser cannot hash a whole 600 MB file, so it
+//!   sends none; the node hashes what arrives either way;
+//! - a `.zip` is streamed the same way, then each audio entry is streamed on from the archive
+//!   into `<folders>/<zip name without .zip>/<file name>` (flat, as the CLI's report names them:
+//!   `inbox_utils::zip_folder_name`), by the one rule of a file: a `.part`, hashed as it is
+//!   written, checked to be audio, placed without overwriting (see below). What is no audio, or a
+//!   dot-file (`__MACOSX/._x.flac`), is passed by. At most what the volume has free beyond the
+//!   reserve is unpacked (507; more than the archive limits 413), a ZIP that is none or holds no
+//!   audio is 415, and whatever fails removes every file this request made. The answer is `{path:
+//!   <the folder>, files: [<inbox paths>]}`: 201 if any file is new, else 200. A body that is a
+//!   ZIP under an audio name, or the other way, is 415;
 //! - a file over [`UPLOAD_MAX_BYTES`] is 413, one that would leave under [`inbox_utils::FREE_RESERVE_BYTES`]
 //!   free on the music volume is 507; both before a byte is read;
 //! - a second PUT of a path while one is in flight is 409;
@@ -62,7 +73,7 @@ pub enum PutRefusal {
     NotAudioName,
     #[error("Content-Length is required")]
     LengthRequired,
-    #[error("X-Content-Sha256 is required: 64 lowercase hex digits")]
+    #[error("X-Content-Sha256 must be 64 lowercase hex digits")]
     BadHashHeader,
     #[error("a file may have at most {max} bytes, this one has {length}")]
     TooLarge { length: u64, max: u64 },
@@ -76,6 +87,14 @@ pub enum PutRefusal {
     HashMismatch { expected: String, actual: String },
     #[error("the body is not an audio file the library takes")]
     NotAudio,
+    #[error("the ZIP cannot be read: {0}")]
+    BadZip(String),
+    #[error("the ZIP holds no audio file the library takes")]
+    ZipNoAudio,
+    #[error("{0}")]
+    ZipTooBig(String),
+    #[error("not enough free space to unpack the ZIP: at most {room} bytes may be used")]
+    ZipNoSpace { room: u64 },
     #[error("the upload was interrupted: {0}")]
     Interrupted(String),
     #[error("no data arrived for {} seconds", UPLOAD_IDLE.as_secs())]
@@ -95,9 +114,11 @@ impl PutRefusal {
             | Self::WrongLength { .. }
             | Self::HashMismatch { .. }
             | Self::NotAudio
+            | Self::BadZip(_)
+            | Self::ZipNoAudio
             | Self::Interrupted(_) => RefusalKind::Invalid,
-            Self::TooLarge { .. } => RefusalKind::TooLarge,
-            Self::NoSpace { .. } => RefusalKind::NoSpace,
+            Self::TooLarge { .. } | Self::ZipTooBig(_) => RefusalKind::TooLarge,
+            Self::NoSpace { .. } | Self::ZipNoSpace { .. } => RefusalKind::NoSpace,
             Self::InProgress => RefusalKind::Busy,
             Self::Io(_) | Self::Stalled => RefusalKind::Failed,
         }
@@ -112,9 +133,11 @@ impl PutRefusal {
             Self::Interrupted(_) => StatusCode::BAD_REQUEST,
             Self::Stalled => StatusCode::REQUEST_TIMEOUT,
             Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
-            Self::NotAudioName | Self::NotAudio => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::NoSpace { .. } => StatusCode::INSUFFICIENT_STORAGE,
+            Self::NotAudioName | Self::NotAudio | Self::BadZip(_) | Self::ZipNoAudio => {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
+            Self::TooLarge { .. } | Self::ZipTooBig(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::NoSpace { .. } | Self::ZipNoSpace { .. } => StatusCode::INSUFFICIENT_STORAGE,
             Self::InProgress => StatusCode::CONFLICT,
             Self::HashMismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -131,6 +154,7 @@ impl PutRefusal {
             }
             Self::TooLarge { length, max } => serde_json::json!({"length": length, "max": max}),
             Self::NoSpace { length, free } => serde_json::json!({"length": length, "free": free}),
+            Self::ZipNoSpace { room } => serde_json::json!({"room": room}),
             _ => serde_json::json!({}),
         }
     }
@@ -209,12 +233,25 @@ fn content_length(headers: &HeaderMap) -> Result<u64, PutRefusal> {
 }
 
 /// The SHA-256 the client says the file has: 64 lowercase hex digits.
-fn declared_sha256(headers: &HeaderMap) -> Result<CanonicalHash, PutRefusal> {
-    headers
-        .get(SHA256_HEADER)
-        .and_then(|v| v.to_str().ok())
+/// `None` when the client sent none (a browser cannot hash 600 MB without holding it); the node
+/// hashes the body as it arrives either way, and holds a hash that was sent to it.
+fn declared_sha256(headers: &HeaderMap) -> Result<Option<CanonicalHash>, PutRefusal> {
+    let Some(value) = headers.get(SHA256_HEADER) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
         .and_then(|v| CanonicalHash::try_from(ContentHash::new(format!("sha256:{v}"))).ok())
+        .map(Some)
         .ok_or(PutRefusal::BadHashHeader)
+}
+
+/// Whether `name` is that of a ZIP of audio files.
+fn is_zip_name(name: &str) -> bool {
+    FsPath::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
 fn io_refusal(e: std::io::Error) -> PutRefusal {
@@ -293,7 +330,24 @@ fn sync_dir(dir: &FsPath) {
 
 /// What the PUT stored.
 struct Stored {
+    /// The file, or for a ZIP the folder its files went to.
     path: String,
+    created: bool,
+    /// The inbox paths of the files a ZIP was unpacked to (`None` for an audio file).
+    unpacked: Option<Vec<String>>,
+}
+
+/// What a body that was stored turned out to be.
+enum Placed {
+    Audio { name: String, created: bool },
+    Unpacked(Unpacked),
+}
+
+/// The files of a ZIP, placed in `folder`.
+#[derive(Debug)]
+struct Unpacked {
+    folder: String,
+    files: Vec<String>,
     created: bool,
 }
 
@@ -301,7 +355,7 @@ struct Stored {
 struct Admitted {
     path: InboxPath,
     length: u64,
-    expected: CanonicalHash,
+    expected: Option<CanonicalHash>,
     dir: PathBuf,
     name: String,
     file: tokio::fs::File,
@@ -346,7 +400,8 @@ fn safe_dir(canon_inbox: &FsPath, folders: Option<&str>) -> Result<PathBuf, PutR
 /// file is created exclusively, so nothing is ever written through a link).
 async fn admit(state: &AppState, rel: &str, headers: &HeaderMap) -> Result<Admitted, PutRefusal> {
     let path = InboxPath::new(rel).map_err(|e| PutRefusal::BadPath(e.to_string()))?;
-    if !inbox_utils::is_ingestible_audio(FsPath::new(path.as_str())) {
+    if !inbox_utils::is_ingestible_audio(FsPath::new(path.as_str())) && !is_zip_name(path.as_str())
+    {
         return Err(PutRefusal::NotAudioName);
     }
     let (folders, name) = match path.as_str().rsplit_once('/') {
@@ -401,7 +456,7 @@ async fn admit(state: &AppState, rel: &str, headers: &HeaderMap) -> Result<Admit
 const MAX_NAME_BYTES: usize = 255;
 
 /// Take the body into the `.part`, check it, and put it in place.
-async fn store(admitted: Admitted, body: Body) -> Result<Stored, PutRefusal> {
+async fn store(state: &AppState, admitted: Admitted, body: Body) -> Result<Stored, PutRefusal> {
     let Admitted {
         path,
         length,
@@ -440,32 +495,206 @@ async fn store(admitted: Admitted, body: Body) -> Result<Stored, PutRefusal> {
     drop(file);
 
     let actual = CanonicalHash::from_sha256(hasher.finalize().into());
-    if actual != expected {
+    // A hash that was sent is a claim to hold the body to; one that was not is not one to make up.
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
         return Err(PutRefusal::HashMismatch {
             expected: expected.hex().to_owned(),
             actual: actual.hex().to_owned(),
         });
     }
 
-    let (final_name, created) = tokio::task::spawn_blocking(move || {
+    let zip_name = is_zip_name(&name);
+    let zip_rel = path.as_str().to_owned();
+    // (what the archive may unpack to is what the volume can spare, asked now: the archive's own
+    // length was counted at the start, and the disk is not what it was)
+    let room = storage_primitives::fs::available_bytes(&state.music_root)
+        .map_err(io_refusal)?
+        .bytes()
+        .saturating_sub(inbox_utils::FREE_RESERVE_BYTES);
+    let uploads = Arc::clone(&state.uploads);
+    let placed = tokio::task::spawn_blocking(move || {
         // (the whole claim moves in: it frees the path, and removes the part, when this ends)
         let slot = slot;
-        let is_audio = matches!(
-            inbox_utils::detect_file_type(&slot.part),
-            Some(inbox_utils::Upload::Audio(_))
-        );
-        if !is_audio {
-            return Err(PutRefusal::NotAudio);
+        match inbox_utils::detect_file_type(&slot.part) {
+            Some(inbox_utils::Upload::Audio(_)) if !zip_name => {
+                let (name, created) =
+                    place(&slot.part, &dir, &name, length, &actual).map_err(io_refusal)?;
+                Ok(Placed::Audio { name, created })
+            }
+            Some(inbox_utils::Upload::Zip) if zip_name => {
+                unpack(&slot.part, &dir, &zip_rel, room, &uploads).map(Placed::Unpacked)
+            }
+            _ if zip_name => Err(PutRefusal::BadZip("it is not a ZIP archive".to_owned())),
+            _ => Err(PutRefusal::NotAudio),
         }
-        place(&slot.part, &dir, &name, length, &actual).map_err(io_refusal)
     })
     .await
     .map_err(|e| PutRefusal::Io(e.to_string()))??;
-    let path = match path.as_str().rsplit_once('/') {
-        Some((folders, _)) => format!("{folders}/{final_name}"),
-        None => final_name,
+    let beside = |name: &str| match path.as_str().rsplit_once('/') {
+        Some((folders, _)) => format!("{folders}/{name}"),
+        None => name.to_owned(),
     };
-    Ok(Stored { path, created })
+    Ok(match placed {
+        Placed::Audio { name, created } => Stored {
+            path: beside(&name),
+            created,
+            unpacked: None,
+        },
+        Placed::Unpacked(Unpacked {
+            folder,
+            files,
+            created,
+        }) => Stored {
+            path: beside(&folder),
+            created,
+            unpacked: Some(
+                files
+                    .iter()
+                    .map(|f| beside(&format!("{folder}/{f}")))
+                    .collect(),
+            ),
+        },
+    })
+}
+
+/// The files that one request made new, removed again when it fails, as is the folder it made.
+struct Made {
+    files: Vec<PathBuf>,
+    folder: Option<PathBuf>,
+}
+
+impl Made {
+    fn undo(&self) {
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+        if let Some(folder) = &self.folder {
+            // (only if it is empty: it is not removed with what others put in it meanwhile)
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// The refusal for what went wrong unpacking a ZIP, given what the unpacking was allowed:
+/// `room` bytes, because that is what the volume has free beyond the reserve (when it is less
+/// than the limit of an archive, going over it is a lack of space and not an archive too big).
+fn zip_refusal(error: inbox_utils::ZipError, room: u64) -> PutRefusal {
+    use inbox_utils::ZipError;
+    match error {
+        ZipError::Corrupt(why) => PutRefusal::BadZip(why),
+        ZipError::TooLarge { .. } if room < inbox_utils::ZipLimits::DEFAULT.max_bytes => {
+            PutRefusal::ZipNoSpace { room }
+        }
+        error @ (ZipError::TooLarge { .. } | ZipError::TooManyEntries { .. }) => {
+            PutRefusal::ZipTooBig(error.to_string())
+        }
+        ZipError::Io(e) => io_refusal(e),
+    }
+}
+
+/// Unpack the ZIP at `zip` (named `zip_name`) into the folder of its name in `dir`, using at most
+/// `room` bytes (what the volume can spare beyond the reserve): each audio
+/// entry is streamed into a new `.part`, hashed as it is written, checked, and placed by [`place`],
+/// so what is there already is never overwritten (the same bytes are what they were). What the
+/// request made is removed again if it fails or the ZIP held no audio.
+fn unpack(
+    zip: &FsPath,
+    dir: &FsPath,
+    zip_rel: &str,
+    room: u64,
+    uploads: &Arc<InFlight>,
+) -> Result<Unpacked, PutRefusal> {
+    use std::io::Write;
+
+    let limits = inbox_utils::ZipLimits {
+        max_bytes: inbox_utils::ZipLimits::DEFAULT.max_bytes.min(room),
+        ..inbox_utils::ZipLimits::DEFAULT
+    };
+
+    // (the inbox scan reads folders only so deep: the folder, and each file in it, must be an
+    // inbox path as a whole, checked before anything is made)
+    let (folders, zip_name) = zip_rel.rsplit_once('/').unwrap_or(("", zip_rel));
+    let stem = inbox_utils::zip_folder_name(FsPath::new(zip_name))
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| PutRefusal::BadPath("the ZIP has no name".to_owned()))?;
+    let folder_rel = if folders.is_empty() {
+        stem.to_owned()
+    } else {
+        format!("{folders}/{stem}")
+    };
+    // (a folder no file could be in, as it is too deep, is refused here, not after an empty run)
+    InboxPath::new(&format!("{folder_rel}/a")).map_err(|e| PutRefusal::BadPath(e.to_string()))?;
+    let made_folder = std::fs::symlink_metadata(dir.join(stem)).is_err();
+    let folder = safe_dir(dir, Some(stem))?;
+    let mut made = Made {
+        files: Vec::new(),
+        folder: made_folder.then(|| folder.clone()),
+    };
+    let mut files = Vec::new();
+    let mut created = false;
+
+    let result = inbox_utils::for_each_audio_entry(zip, limits, |name, reader| {
+        // (a name the inbox would not take, or too long to have a part, is passed by)
+        if InboxPath::new(&format!("{folder_rel}/{name}")).is_err()
+            || name.len() + ".".len() + ".part".len() > MAX_NAME_BYTES
+        {
+            return Ok(());
+        }
+        let part = folder.join(format!(".{name}.part"));
+        let slot = uploads
+            .claim(folder.join(name), part.clone())
+            .ok_or(PutRefusal::InProgress)?;
+        let _ = std::fs::remove_file(&part);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .map_err(io_refusal)?;
+        let mut hasher = Sha256::new();
+        let mut length = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buffer).map_err(io_refusal)?;
+            if n == 0 {
+                break;
+            }
+            length += n as u64;
+            hasher.update(&buffer[..n]);
+            file.write_all(&buffer[..n]).map_err(io_refusal)?;
+        }
+        file.sync_all().map_err(io_refusal)?;
+        drop(file);
+        if !matches!(
+            inbox_utils::detect_file_type(&part),
+            Some(inbox_utils::Upload::Audio(_))
+        ) {
+            return Ok(()); // (the slot removes the part)
+        }
+        let hash = CanonicalHash::from_sha256(hasher.finalize().into());
+        let (placed, new) = place(&part, &folder, name, length, &hash).map_err(io_refusal)?;
+        drop(slot);
+        if new {
+            made.files.push(folder.join(&placed));
+            created = true;
+        }
+        files.push(placed);
+        Ok(())
+    });
+    let outcome = match result {
+        Ok(()) if files.is_empty() => Err(PutRefusal::ZipNoAudio),
+        Ok(()) => Ok(()),
+        Err(inbox_utils::UnpackStop::Stopped(refusal)) => Err(refusal),
+        Err(inbox_utils::UnpackStop::Zip(error)) => Err(zip_refusal(error, room)),
+    };
+    if let Err(refusal) = outcome {
+        made.undo();
+        return Err(refusal);
+    }
+    Ok(Unpacked {
+        folder: stem.to_owned(),
+        files,
+        created,
+    })
 }
 
 /// Read and throw away what is left of the body of a request that was refused before it was
@@ -515,14 +744,22 @@ pub async fn put_file(
         Ok(admitted) => admitted,
         Err(refusal) => return refuse(refusal, &headers, max, body).await,
     };
-    match store(admitted, body).await {
-        Ok(Stored { path, created }) => {
+    match store(&state, admitted, body).await {
+        Ok(Stored {
+            path,
+            created,
+            unpacked,
+        }) => {
             let status = if created {
                 StatusCode::CREATED
             } else {
                 StatusCode::OK
             };
-            (status, Json(serde_json::json!({ "path": path }))).into_response()
+            let body = match unpacked {
+                Some(files) => serde_json::json!({ "path": path, "files": files }),
+                None => serde_json::json!({ "path": path }),
+            };
+            (status, Json(body)).into_response()
         }
         Err(refusal) => {
             if matches!(refusal, PutRefusal::Io(_)) {
@@ -679,11 +916,308 @@ mod tests {
     #[tokio::test]
     async fn a_name_that_is_no_audio_is_415_before_the_body_is_read() {
         let root = tempfile::tempdir().unwrap();
-        for name in ["notes.txt", "a.zip", "cover.jpg"] {
+        for name in ["notes.txt", "cover.jpg"] {
             let (status, _) = send(test_app_in(root.path()), put(name, b"data")).await;
             assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{name}");
         }
         assert_eq!(files(&root), Vec::<String>::new());
+    }
+
+    /// A ZIP of `(name, bytes)` entries.
+    fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut cursor);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        cursor.into_inner()
+    }
+
+    fn sorted_files(json: &Value) -> Vec<String> {
+        let mut names: Vec<String> = json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn a_zip_is_unpacked_into_the_folder_of_its_name_in_the_zips_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_of(&[
+            ("Album/01 One.flac", &flac(b"one")),
+            ("Album/cover.jpg", b"not audio"),
+            ("Album/02 Two.flac", &flac(b"two")),
+        ]);
+        let (status, json) = send(test_app_in(root.path()), put("Album.zip", &archive)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json["path"], json!("Album"));
+        assert_eq!(
+            sorted_files(&json),
+            vec!["Album/01 One.flac", "Album/02 Two.flac"]
+        );
+        assert_eq!(
+            files(&root),
+            vec!["Album/01 One.flac", "Album/02 Two.flac"],
+            "no .part and no ZIP is left"
+        );
+
+        // in a subfolder: below that folder
+        let (status, json) = send(test_app_in(root.path()), put("Fri/Mix.zip", &archive)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(json["path"], json!("Fri/Mix"));
+        assert_eq!(
+            sorted_files(&json),
+            vec!["Fri/Mix/01 One.flac", "Fri/Mix/02 Two.flac"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_zip_at_the_deepest_folder_is_refused_when_its_files_would_be_too_deep() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_of(&[("a.flac", &flac(b"one"))]);
+        let deep = |n: usize| format!("{}A.zip", "d/".repeat(n));
+
+        // the ZIP itself may stand at MAX_DEPTH folders; its folder is one deeper, so nothing
+        // could be read from there: 400, and nothing is made
+        let max = InboxPath::MAX_DEPTH;
+        let (status, json) = send(test_app_in(root.path()), put(&deep(max), &archive)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["kind"], json!("invalid"));
+        assert_eq!(
+            files(&root),
+            Vec::<String>::new(),
+            "no file and no ZIP is left"
+        );
+        assert!(!inbox(&root)
+            .join(deep(max).trim_end_matches("A.zip"))
+            .join("A")
+            .exists());
+
+        // one level up, the files are at MAX_DEPTH folders: fine
+        let (status, json) = send(test_app_in(root.path()), put(&deep(max - 1), &archive)).await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        assert_eq!(files(&root).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_zip_twice_is_200_and_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_of(&[("a.flac", &flac(b"one")), ("b.flac", &flac(b"two"))]);
+        let (status, _) = send(test_app_in(root.path()), put("A.zip", &archive)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, json) = send(test_app_in(root.path()), put("A.zip", &archive)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sorted_files(&json), vec!["A/a.flac", "A/b.flac"]);
+        assert_eq!(files(&root), vec!["A/a.flac", "A/b.flac"]);
+
+        // one new file in it: 201, and the others are as they were
+        let more = zip_of(&[("a.flac", &flac(b"one")), ("c.flac", &flac(b"three"))]);
+        let (status, _) = send(test_app_in(root.path()), put("A.zip", &more)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(files(&root), vec!["A/a.flac", "A/b.flac", "A/c.flac"]);
+    }
+
+    #[tokio::test]
+    async fn a_zip_never_overwrites_and_never_goes_through_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(inbox(&root).join("A")).unwrap();
+        std::fs::write(inbox(&root).join("A/a.flac"), flac(b"mine")).unwrap();
+        let outside = root.path().join("outside.flac");
+        std::os::unix::fs::symlink(&outside, inbox(&root).join("A/b.flac")).unwrap();
+        let archive = zip_of(&[("a.flac", &flac(b"theirs")), ("b.flac", &flac(b"theirs"))]);
+        let (status, json) = send(test_app_in(root.path()), put("A.zip", &archive)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(sorted_files(&json), vec!["A/a_1.flac", "A/b_1.flac"]);
+        assert_eq!(
+            std::fs::read(inbox(&root).join("A/a.flac")).unwrap(),
+            flac(b"mine")
+        );
+        assert!(!outside.exists(), "nothing is written through a link");
+    }
+
+    #[tokio::test]
+    async fn a_zip_leaves_out_dot_files_and_what_is_no_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_of(&[
+            ("Album/01.flac", &flac(b"one")),
+            ("__MACOSX/Album/._01.flac", b"resource fork"),
+            ("Album/._02.flac", b"resource fork"),
+            ("Album/fake.flac", b"this is just text"),
+        ]);
+        let (status, json) = send(test_app_in(root.path()), put("Album.zip", &archive)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(sorted_files(&json), vec!["Album/01.flac"]);
+        assert_eq!(files(&root), vec!["Album/01.flac"]);
+    }
+
+    #[tokio::test]
+    async fn a_zip_with_no_audio_is_415_and_leaves_nothing_not_even_its_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_of(&[("cover.jpg", b"img"), ("notes.txt", b"text")]);
+        let (status, json) = send(test_app_in(root.path()), put("Empty.zip", &archive)).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(json["kind"], json!("invalid"));
+        assert_eq!(
+            json["error"],
+            json!("the ZIP holds no audio file the library takes")
+        );
+        assert_eq!(files(&root), Vec::<String>::new());
+        assert!(!inbox(&root).join("Empty").exists());
+    }
+
+    #[tokio::test]
+    async fn a_zip_that_is_none_is_415_and_nothing_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (status, json) =
+            send(test_app_in(root.path()), put("a.zip", b"this is just text")).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(json["error"].is_string());
+        assert_eq!(files(&root), Vec::<String>::new());
+
+        // a ZIP under an audio name is no audio
+        let archive = zip_of(&[("a.flac", &flac(b"one"))]);
+        let (status, _) = send(test_app_in(root.path()), put("a.flac", &archive)).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(files(&root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unpacking_into_less_room_than_the_files_need_is_507_and_removes_what_it_made() {
+        let root = tempfile::tempdir().unwrap();
+        let first = flac(b"one");
+        let second = flac(&[0u8; 5000]);
+        let zip = root.path().join("Big.zip");
+        std::fs::write(&zip, zip_of(&[("a.flac", &first), ("b.flac", &second)])).unwrap();
+        let inbox = root.path().join("inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let uploads = Arc::new(InFlight::default());
+        let left = || std::fs::read_dir(&inbox).unwrap().count();
+
+        // no room at all, and room for the first file only: the second goes over, and the first
+        // (and the folder) are removed again
+        for room in [0, first.len() as u64] {
+            let refusal = unpack(&zip, &inbox, "Big.zip", room, &uploads).unwrap_err();
+            assert_eq!(refusal, PutRefusal::ZipNoSpace { room });
+            assert_eq!(refusal.status(), StatusCode::INSUFFICIENT_STORAGE);
+            assert_eq!(refusal.kind(), RefusalKind::NoSpace);
+            assert_eq!(left(), 0, "room {room}: nothing is left, not the folder");
+        }
+
+        // room for both
+        let room = (first.len() + second.len()) as u64;
+        let unpacked = unpack(&zip, &inbox, "Big.zip", room, &uploads).unwrap();
+        assert_eq!(unpacked.files, vec!["a.flac", "b.flac"]);
+    }
+
+    #[test]
+    fn what_goes_wrong_unpacking_has_its_kind_status_and_own_words() {
+        use inbox_utils::ZipError;
+        let cases = [
+            (
+                ZipError::Corrupt("bad crc".into()),
+                415,
+                "invalid",
+                u64::MAX,
+            ),
+            (
+                ZipError::TooManyEntries { max: 3 },
+                413,
+                "too_large",
+                u64::MAX,
+            ),
+            (
+                ZipError::TooLarge { max_bytes: 9 },
+                413,
+                "too_large",
+                u64::MAX,
+            ),
+            (ZipError::TooLarge { max_bytes: 9 }, 507, "no_space", 9),
+        ];
+        for (error, status, kind, room) in cases {
+            let refusal = zip_refusal(error, room);
+            assert_eq!(refusal.status().as_u16(), status, "{refusal:?}");
+            assert_eq!(serde_json::to_value(refusal.kind()).unwrap(), json!(kind));
+        }
+        assert!(zip_refusal(ZipError::TooManyEntries { max: 3 }, u64::MAX)
+            .to_string()
+            .contains("more than 3 entries"));
+        assert!(zip_refusal(ZipError::Corrupt("bad crc".into()), 0)
+            .to_string()
+            .contains("bad crc"));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_hash_on_a_zip_is_422_and_nothing_is_unpacked() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_of(&[("a.flac", &flac(b"one"))]);
+        let mut request = put("A.zip", &archive);
+        request.hash = Some(sha(b"something else"));
+        let (status, json) = send(test_app_in(root.path()), request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json["detail"]["actual"], json!(sha(&archive)));
+        assert_eq!(files(&root), Vec::<String>::new());
+
+        // none sent, or the right one: it is unpacked
+        let mut none = put("A.zip", &archive);
+        none.hash = None;
+        let (status, _) = send(test_app_in(root.path()), none).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    /// A corrupt entry (a bad checksum) is 415, not a 200 with part of the files.
+    #[tokio::test]
+    async fn a_zip_with_a_corrupt_entry_is_415_and_removes_what_it_unpacked() {
+        let root = tempfile::tempdir().unwrap();
+        let mut archive = zip_of(&[("a.flac", &flac(b"one")), ("b.flac", &flac(b"twotwotwo"))]);
+        // flip a byte of the second file's data (stored, so the bytes are there as they are)
+        let needle = flac(b"twotwotwo");
+        let at = archive
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+            .unwrap();
+        archive[at + 6] ^= 0xFF;
+        let (status, json) = send(test_app_in(root.path()), put("C.zip", &archive)).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{json}");
+        assert_eq!(files(&root), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_default_body_limit_streams_in() {
+        // axum's default cap (2 MiB) is for extractors that buffer; this route never buffers.
+        let root = tempfile::tempdir().unwrap();
+        let body = flac(&vec![7u8; 3 * 1024 * 1024]);
+        let (status, json) = send(test_app_in(root.path()), put("big.flac", &body)).await;
+        assert_eq!(
+            (status, json),
+            (StatusCode::CREATED, json!({"path": "big.flac"}))
+        );
+        assert_eq!(
+            std::fs::metadata(inbox(&root).join("big.flac"))
+                .unwrap()
+                .len(),
+            body.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn the_hash_header_is_optional_but_checked_when_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let mut without = put("a.flac", &flac(b"x"));
+        without.hash = None;
+        let (status, json) = send(test_app_in(root.path()), without).await;
+        assert_eq!(
+            (status, json),
+            (StatusCode::CREATED, json!({"path": "a.flac"}))
+        );
     }
 
     #[tokio::test]
@@ -700,18 +1234,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_length_and_hash_headers_are_required() {
+    async fn the_length_is_required_and_a_hash_sent_must_be_well_formed() {
         let root = tempfile::tempdir().unwrap();
         let mut no_length = put("a.flac", &flac(b"x"));
         no_length.length = None;
         let (status, _) = send(test_app_in(root.path()), no_length).await;
         assert_eq!(status, StatusCode::LENGTH_REQUIRED);
 
-        for hash in [
-            None,
-            Some("ABC".to_string()),
-            Some(sha(b"x").to_uppercase()),
-        ] {
+        for hash in [Some("ABC".to_string()), Some(sha(b"x").to_uppercase())] {
             let mut request = put("a.flac", &flac(b"x"));
             request.hash = hash.clone();
             let (status, _) = send(test_app_in(root.path()), request).await;

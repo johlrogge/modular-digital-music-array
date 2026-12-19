@@ -47,11 +47,18 @@ pub struct InboxView {
     /// What an upload takes (`.flac`, `.aiff`, ..., `.zip`), for the file input's
     /// `accept`: derived from the ingest policy, so the page cannot drift from it.
     accept: Vec<String>,
+    /// The most bytes one uploaded file may have: the page refuses a larger one before it sends
+    /// a byte (a browser sees a refusal sent while it is still sending as a reset connection).
+    max_bytes: u64,
 }
 
 /// The files waiting in the inbox with the state the worker reports for each, and the
 /// outcomes it remembers.
-fn inbox_view(paths: Vec<InboxPath>, conversions: Vec<InboxConversion>) -> InboxView {
+fn inbox_view(
+    paths: Vec<InboxPath>,
+    conversions: Vec<InboxConversion>,
+    max_bytes: u64,
+) -> InboxView {
     let files = paths
         .into_iter()
         .map(|path| {
@@ -94,6 +101,7 @@ fn inbox_view(paths: Vec<InboxPath>, conversions: Vec<InboxConversion>) -> Inbox
         files,
         done,
         accept: inbox_utils::upload_accept(),
+        max_bytes,
     }
 }
 
@@ -101,8 +109,9 @@ fn inbox_view(paths: Vec<InboxPath>, conversions: Vec<InboxConversion>) -> Inbox
 /// conversion state, and the conversions that ended recently. A library that cannot report
 /// conversions (an older one) reports none: the list is still the list.
 pub async fn inbox(State(state): State<Arc<AppState>>) -> Response {
+    let max_bytes = state.upload_max_bytes;
     json_or_failure(
-        gw(&state, |client| {
+        gw(&state, move |client| {
             let paths = match library(client, &LibraryRequest::GetInboxQueue)? {
                 LibraryResponse::InboxQueue(paths) => paths,
                 _ => return Err(unexpected_library_response()),
@@ -111,7 +120,7 @@ pub async fn inbox(State(state): State<Arc<AppState>>) -> Response {
                 Ok(LibraryResponse::Status(status)) => status.conversions,
                 _ => Vec::new(),
             };
-            Ok(inbox_view(paths, conversions))
+            Ok(inbox_view(paths, conversions, max_bytes))
         })
         .await,
     )
@@ -252,6 +261,7 @@ mod tests {
                 ],
                 "done": [],
                 "accept": inbox_utils::upload_accept(),
+                "max_bytes": inbox_utils::UPLOAD_MAX_BYTES,
             })
         );
     }
@@ -350,6 +360,7 @@ mod tests {
                     {"path": "g.aiff", "hash": "sha256:def", "warnings": []},
                 ],
                 "accept": inbox_utils::upload_accept(),
+                "max_bytes": inbox_utils::UPLOAD_MAX_BYTES,
             })
         );
     }
