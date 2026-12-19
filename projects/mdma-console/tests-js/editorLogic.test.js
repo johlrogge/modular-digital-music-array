@@ -1,7 +1,10 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+
+import { DRAG_PX, NO_GRAB, NO_WHEEL, dragTarget, grabStep, isDrag, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
+import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -128,6 +131,110 @@ Deno.test("zoom in is the next tighter step and zoom out the next wider, both st
   eq(zoomBy(64, -1), 64);
   eq([4, 8, 16, 32, 64].map((z) => zoomBy(z, 1)), [4, 4, 8, 16, 32]);
   eq([4, 8, 16, 32, 64].map((z) => zoomBy(z, -1)), [8, 16, 32, 64, 64]);
+});
+
+const WHEEL = { deltaX: 0, deltaY: 0, deltaMode: 0 };
+
+Deno.test("wheel: a vertical or horizontal delta moves the cursor by its pixels at the zoom (16 s over 1000 px is 16 ms a px)", () => {
+  eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 16, 1000, 60000), 11600);
+  eq(wheelTarget({ ...WHEEL, deltaX: -50 }, 10000, 16, 1000, 60000), 9200);
+  eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 4, 1000, 60000), 10400); // zoomed in, the same swipe goes less far
+});
+
+Deno.test("wheel: the larger axis wins, so a diagonal swipe does not add up", () => {
+  eq(wheelTarget({ ...WHEEL, deltaX: 10, deltaY: -100 }, 10000, 16, 1000, 60000), 8400);
+});
+
+Deno.test("wheel: lines and pages count as 16 px and a view's width", () => {
+  eq(wheelTarget({ ...WHEEL, deltaY: 1, deltaMode: 1 }, 10000, 16, 1000, 60000), 10256);
+  eq(wheelTarget({ ...WHEEL, deltaY: 1, deltaMode: 2 }, 10000, 16, 1000, 60000), 26000);
+});
+
+Deno.test("wheel: the cursor stays within the track", () => {
+  eq(wheelTarget({ ...WHEEL, deltaY: -9999 }, 500, 16, 1000, 60000), 0);
+  eq(wheelTarget({ ...WHEEL, deltaY: 9999 }, 59000, 16, 1000, 60000), 60000);
+});
+
+Deno.test("wheel: no delta or no room leaves the cursor where it is", () => {
+  eq(wheelTarget(WHEEL, 1234, 16, 1000, 60000), 1234);
+  eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 1234, 16, 0, 60000), 1234);
+});
+
+Deno.test("drag: the track slides with the pointer: dragging left goes later, right earlier (16 ms a px)", () => {
+  eq(dragTarget(10000, -100, 16, 1000, 60000), 11600);
+  eq(dragTarget(10000, 100, 16, 1000, 60000), 8400);
+  eq(dragTarget(10000, -100, 4, 1000, 60000), 10400);
+});
+
+Deno.test("drag: stays within the track and does nothing without room", () => {
+  eq(dragTarget(500, 9999, 16, 1000, 60000), 0);
+  eq(dragTarget(59000, -9999, 16, 1000, 60000), 60000);
+  eq(dragTarget(1234, -50, 16, 0, 60000), 1234);
+});
+
+/** Feed events to grabStep, keeping its state; returns what each produced. */
+function gesture(events, state = NO_GRAB) {
+  return events.map((event) => {
+    const out = grabStep(state, event);
+    state = out.state;
+    return { scrubTo: out.scrubTo, pick: out.pick };
+  });
+}
+const DOWN = { type: "down", x: 500, baseMs: 10000 };
+const move = (x) => ({ type: "move", x, zoomSec: 16, widthPx: 1000, durationMs: 60000 });
+
+Deno.test("grab: a pointer that stays put is a click and picks the clicked time", () => {
+  eq(gesture([DOWN, move(502), { type: "up" }, { type: "click", ms: 4321 }]), [{}, {}, {}, { pick: 4321 }]);
+});
+
+Deno.test("grab: past the threshold the pointer drags from where the view was, and the click that ends it picks nothing", () => {
+  eq(gesture([DOWN, move(450), move(400), { type: "up" }, { type: "click", ms: 4321 }]), [{}, { scrubTo: 10800 }, { scrubTo: 11600 }, {}, {}]);
+});
+
+Deno.test("grab: a drag that comes back to where it began still drags (no pick on its click)", () => {
+  eq(gesture([DOWN, move(450), move(500), { type: "up" }, { type: "click", ms: 4321 }]).map((o) => o.pick), [undefined, undefined, undefined, undefined, undefined]);
+});
+
+Deno.test("grab: a cancelled drag does not swallow the next click", () => {
+  eq(gesture([DOWN, move(400), { type: "cancel" }, { type: "click", ms: 777 }]).map((o) => o.pick), [undefined, undefined, undefined, 777]);
+});
+
+Deno.test("grab: a drag whose click never came does not swallow the click after the next pointerdown", () => {
+  eq(gesture([DOWN, move(400), { type: "up" }, DOWN, { type: "up" }, { type: "click", ms: 5 }]).map((o) => o.pick), [undefined, undefined, undefined, undefined, undefined, 5]);
+});
+
+const TICK = { type: "wheel", deltaX: 0, deltaY: 100, deltaMode: 0, baseMs: 10000, zoomSec: 16, widthPx: 1000, durationMs: 60000 };
+
+/** Feed events to wheelStep, keeping its state; returns where each scrolled to. */
+function wheeling(events) {
+  let state = NO_WHEEL;
+  return events.map((event) => {
+    const out = wheelStep(state, event);
+    state = out.state;
+    return out.scrubTo;
+  });
+}
+
+Deno.test("wheel gesture: events add up from where the last one went, not from the (stale) base each carries", () => {
+  eq(wheeling([TICK, TICK, TICK]), [11600, 13200, 14800]); // the playhead still says 10000 until the seek answers
+});
+
+Deno.test("wheel gesture: after idle the next event starts from its base again", () => {
+  eq(wheeling([TICK, TICK, { type: "idle" }, { ...TICK, baseMs: 20000 }]), [11600, 13200, undefined, 21600]);
+});
+
+Deno.test("wheel gesture: it stays within the track and idle with nothing going on is nothing", () => {
+  eq(wheeling([{ ...TICK, deltaY: -9999 }, { ...TICK, deltaY: -9999 }]), [0, 0]);
+  eq(wheeling([{ type: "idle" }]), [undefined]);
+});
+
+Deno.test("grab: moves with no pointer down do nothing", () => {
+  eq(gesture([move(100)]), [{}]);
+});
+
+Deno.test("drag: a click moves less than a few px, a drag at least that", () => {
+  eq([0, 1, -3, 3.9].map(isDrag), [false, false, false, false]);
+  eq([DRAG_PX, -DRAG_PX, 40].map(isDrag), [true, true, true]);
 });
 
 Deno.test("zoom: a value that is not a step counts as the nearest one", () => {
