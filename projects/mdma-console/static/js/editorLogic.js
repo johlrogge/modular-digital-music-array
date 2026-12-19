@@ -10,6 +10,7 @@
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
+import { cueText } from "./waveformDraw.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -144,6 +145,98 @@ export function zoomBy(zoom, dir) {
   return ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, at))];
 }
 
+const WHEEL_LINE_PX = 16; // css px a wheel "line" is worth (deltaMode 1)
+
+/** How long (ms) the wheel must be quiet for a scroll to be over: the next event starts from what the view shows again. */
+export const WHEEL_IDLE_MS = 150;
+
+/** No wheel gesture going on. @type {{ ms: number | null }} */
+export const NO_WHEEL = { ms: null };
+
+/**
+ * The wheel gesture as a reducer, like grabStep: events come faster than the node answers a seek, so the playhead the view is
+ * centred on is stale for most of them. The first event of a gesture takes its `baseMs` (the view's centre); the ones after it add
+ * up from where the gesture has got to (`scrubTo`); "idle" ends it.
+ * @param {{ ms: number | null }} state
+ * @param {{ type: "wheel", deltaX: number, deltaY: number, deltaMode: number, baseMs: number, zoomSec: number, widthPx: number, durationMs: number } | { type: "idle" }} event
+ * @returns {{ state: { ms: number | null }, scrubTo?: number }}
+ */
+export function wheelStep(state, event) {
+  if (event.type === "idle") return { state: NO_WHEEL };
+  const ms = wheelTarget(event, state.ms ?? event.baseMs, event.zoomSec, event.widthPx, event.durationMs);
+  return { state: { ms }, scrubTo: ms };
+}
+
+/**
+ * Where the cursor goes when the wheel or trackpad scrolls: `cursorMs` moved by the scroll's pixels at the zoom (a view
+ * `widthPx` wide shows `zoomSec` seconds), within the track. Vertical and horizontal deltas both scroll time (the larger
+ * axis counts, so a diagonal swipe does not add up; Shift+wheel arrives as a horizontal delta); a line delta counts
+ * `WHEEL_LINE_PX` and a page delta the view's width. No snapping: it is a scroll, not a beat step.
+ * @param {{ deltaX: number, deltaY: number, deltaMode: number }} wheel @param {number} cursorMs @param {number} zoomSec @param {number} widthPx @param {number} durationMs
+ */
+export function wheelTarget({ deltaX, deltaY, deltaMode }, cursorMs, zoomSec, widthPx, durationMs) {
+  const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
+  return scrubTarget(cursorMs, delta * (deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? widthPx : 1), zoomSec, widthPx, durationMs);
+}
+
+/**
+ * `cursorMs` moved `px` css px later (earlier when negative) in a view `widthPx` wide showing `zoomSec` seconds, within the
+ * track: the one conversion of the wheel and of a drag (which passes the pointer's -dx: dragging left slides the track left, later in time).
+ * @param {number} cursorMs @param {number} px @param {number} zoomSec @param {number} widthPx @param {number} durationMs
+ */
+function scrubTarget(cursorMs, px, zoomSec, widthPx, durationMs) {
+  if (!(widthPx > 0)) return cursorMs;
+  return Math.min(durationMs, Math.max(0, cursorMs + (px * zoomSec * 1000) / widthPx));
+}
+
+/** How far (css px) a pointer must move from where it went down before it is a drag and not a click. */
+export const DRAG_PX = 4;
+
+/** Whether a pointer that went down `dx` px (horizontally) from where it is now is dragging: a click moves less than DRAG_PX. @param {number} dx */
+export const isDrag = (dx) => Math.abs(dx) >= DRAG_PX;
+
+/**
+ * Where a drag of `dx` css px (the pointer's move since it went down, right positive) takes the view that was centred on `startMs`:
+ * the track slides with the pointer, so dragging left goes later in time.
+ * @param {number} startMs @param {number} dx @param {number} zoomSec @param {number} widthPx @param {number} durationMs
+ */
+export const dragTarget = (startMs, dx, zoomSec, widthPx, durationMs) => scrubTarget(startMs, -dx, zoomSec, widthPx, durationMs);
+
+/**
+ * @typedef {{ down: boolean, x: number, baseMs: number, dragging: boolean, dragged: boolean }} Grab
+ * @typedef {{ type: "down", x: number, baseMs: number } | { type: "move", x: number, zoomSec: number, widthPx: number, durationMs: number } | { type: "up" } | { type: "cancel" } | { type: "click", ms: number }} GrabEvent
+ */
+
+/** A pointer that is not down and owes no click. @type {Grab} */
+export const NO_GRAB = { down: false, x: 0, baseMs: 0, dragging: false, dragged: false };
+
+/**
+ * The gesture on the zoomed view as one reducer: a pointer goes down (`baseMs`: the time at the view's centre then, what you
+ * see: the playhead while one plays), moves (past DRAG_PX it is a drag, and `scrubTo` is where the cursor goes), goes up or is
+ * cancelled, and a click may follow. The click that ends a drag picks nothing; a click after no drag picks its time (`pick`).
+ * Every pointerdown and every cancel start over, so a drag whose click never came (or a cancelled one) never swallows a later click.
+ * @param {Grab} state @param {GrabEvent} event
+ * @returns {{ state: Grab, scrubTo?: number, pick?: number }}
+ */
+export function grabStep(state, event) {
+  switch (event.type) {
+    case "down":
+      return { state: { down: true, x: event.x, baseMs: event.baseMs, dragging: false, dragged: false } };
+    case "move": {
+      if (!state.down) return { state };
+      const dx = event.x - state.x;
+      if (!state.dragging && !isDrag(dx)) return { state };
+      return { state: { ...state, dragging: true, dragged: true }, scrubTo: dragTarget(state.baseMs, dx, event.zoomSec, event.widthPx, event.durationMs) };
+    }
+    case "up":
+      return { state: { ...state, down: false, dragging: false } };
+    case "cancel":
+      return { state: NO_GRAB };
+    case "click":
+      return state.dragged ? { state: NO_GRAB } : { state: NO_GRAB, pick: event.ms };
+  }
+}
+
 /** The window of `zoomSec` seconds with the cursor at its centre. @param {number} cursorMs @param {number} zoomSec @returns {Window} */
 export const viewWindow = (cursorMs, zoomSec) => ({ fromMs: cursorMs - zoomSec * 500, toMs: cursorMs + zoomSec * 500 });
 
@@ -168,11 +261,6 @@ export const msAt = (x, win, widthPx, durationMs) => Math.min(Math.max(0, durati
  */
 export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fromMs), to_ms: Math.min(durationMs, win.toMs) });
 
-/** The letter of a hot cue pad (index 0 is A, up to H); null for anything else. @param {number | null | undefined} index */
-export const hotCueLetter = (index) => (typeof index === "number" && Number.isInteger(index) && index >= 0 && index < 8 ? String.fromCharCode(65 + index) : null);
-
-/** What a cue's marker says: a hot cue its letter (a dot when it has no pad), a loop "L", a memory cue nothing. @param {Cue} cue */
-export const cueText = (cue) => (cue.kind === "hot" ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
 
 /** The memory cues' times, in time order: the ones a CDJ's memory prev/next walks (hot cues and loops are not). @param {Cue[]} cues */
 export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory").map((c) => c.at_ms).sort((a, b) => a - b);

@@ -4,9 +4,10 @@
 // waveform.js for the pages of the window (fixed time pages, a small LRU there) and blits what is ready.
 // A track without a spectrum draws the plain strip with its lines and cues.
 // The cursor has the colour of the overview's head (the css property --ed-cursor of .editor). The cue colours
-// are not shared: the overview draws them as DOM ticks, this canvas in waveformDraw.js CUE_COLOUR.
+// are one table, waveformDraw.js CUE_COLOUR, which the overview's DOM markers use too.
 import { h } from "./core.js";
-import { gridLines, msAt, neighbourPages, sceneOf, windowOf } from "./editorLogic.js";
+import { NO_GRAB, NO_WHEEL, WHEEL_IDLE_MS, gridLines, grabStep, msAt, neighbourPages, sceneOf, wheelStep, windowOf } from "./editorLogic.js";
+import { debounce } from "./flow.js";
 import { holdStrip, makeSurface } from "./overview.js";
 import { preparePage } from "./waveform.js";
 import { devicePx, paintScroll } from "./waveformDraw.js";
@@ -14,16 +15,16 @@ import { devicePx, paintScroll } from "./waveformDraw.js";
 /**
  * Build the view of a timeline body `data` and its `spec` ({ meta, url, profiles } or { meta: null } or { error }).
  * `span()` is the one duration (ms); `view` is { cursorMs, zoomSec } to begin with; `onPick(ms)` is called for a
- * click (a track time within the track); `onFail(e)` when a page fails to load. Returns { el, start, paint, setProfile, stop }:
+ * click (a track time within the track); `onScrub(ms)` for every step of a drag (where the cursor goes); `onFail(e)` when a page fails to load. Returns { el, start, paint, setProfile, stop }:
  * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec, playheadMs }) whenever one
  * changes (playheadMs: the preview's position, null or absent when none runs; its colour is --ed-playhead).
  */
-export function scrollView({ data, spec, span, profile: chosen, view: first, onPick, onFail }) {
+export function scrollView({ data, spec, span, profile: chosen, view: first, onPick, onScrub, onFail }) {
   const meta = spec.meta || null;
   let profile = chosen; // the display profile (null without a spectrum); the editor chooses it, setProfile changes it
   const grid = gridLines(data);
   const canvas = h("canvas", { class: "ed-canvas" });
-  const el = h("div", { class: "ed-scroll", title: "Click to move the cursor" }, [canvas]);
+  const el = h("div", { class: "ed-scroll", title: "Click to move the cursor, drag to scrub" }, [canvas]);
   let view = first;
   let size = null; // { width, height, dpr } in device pixels, once there is room
   let cursor = ""; // the css colour of the editor's cursor, read once the view is on the page
@@ -35,7 +36,9 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
   let release = () => {}; // lets go of what start() holds
 
   const keyOf = (page) => [profile?.id, size.width, size.height, page.startSec, page.endSec].join("|");
-  const winOf = () => windowOf(view); // the playhead centres the view while a preview plays
+  let dragMs = null; // where a drag has the cursor: the view is drawn there, centred on it, whatever plays
+  const shown = () => (dragMs === null ? view : { ...view, cursorMs: dragMs, playheadMs: null });
+  const winOf = () => windowOf(shown()); // the playhead centres the view while a preview plays
 
   const ask = (page, key) => {
     asked.add(key);
@@ -57,7 +60,7 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
 
   const draw = () => {
     if (!size) return;
-    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: view.playheadMs, cursorMs: view.cursorMs });
+    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: shown().playheadMs, cursorMs: shown().cursorMs });
     const visible = new Map(now.pages.map((p) => [keyOf(p), p]));
     const near = new Map([...visible, ...neighbourPages(now.pages, span() || 0).map((p) => [keyOf(p), p])]);
     ready = new Map([...ready].filter(([key]) => near.has(key))); // the pages scrolled past are the cache's, not ours
@@ -80,11 +83,62 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
     draw();
   };
 
+  // All input to the zoomed view. Grab the waveform and drag: it slides with the pointer, from what is at the view's centre when the
+  // pointer goes down (the playhead while one plays), and the cursor follows (editorLogic grabStep: DRAG_PX tells a click from a drag).
+  // While dragging the view is drawn at the drag's position, not the lagging seek answers. The wheel and trackpad scroll the same way.
+  let grab = NO_GRAB;
+  const centre = () => view.playheadMs ?? view.cursorMs; // what the view is centred on
+  const step = (event) => {
+    const out = grabStep(grab, event);
+    grab = out.state;
+    scrubbed(out.scrubTo);
+    if (out.pick !== undefined) onPick(out.pick);
+  };
+  // The view is drawn at where a drag or a wheel gesture has the cursor (at once; the editor's paint follows it) until neither goes on.
+  const scrubbed = (to) => {
+    if (to !== undefined) {
+      dragMs = to;
+      onScrub(to);
+    } else if (!grab.dragging && wheel.ms === null) dragMs = null;
+  };
+  // The wheel: events come faster than the node answers a seek, so a gesture adds up from where it got to (wheelStep) until the wheel
+  // has been quiet for WHEEL_IDLE_MS; then the view settles on what plays again. A pointerdown ends it too.
+  let wheel = NO_WHEEL;
+  const endWheel = () => {
+    wheel = NO_WHEEL;
+    idle.cancel();
+    scrubbed(undefined);
+    draw();
+  };
+  const idle = debounce(endWheel, WHEEL_IDLE_MS);
+  el.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !size) return;
+    endWheel();
+    step({ type: "down", x: e.clientX, baseMs: centre() });
+    el.setPointerCapture(e.pointerId);
+  });
+  el.addEventListener("pointermove", (e) => step({ type: "move", x: e.clientX, zoomSec: view.zoomSec, widthPx: el.clientWidth, durationMs: span() || 0 }));
+  el.addEventListener("pointerup", () => step({ type: "up" }));
+  el.addEventListener("pointercancel", () => step({ type: "cancel" }));
   el.addEventListener("click", (e) => {
     const r = canvas.getBoundingClientRect();
-    if (!size || !r.width || !span()) return;
-    onPick(msAt(((e.clientX - r.left) / r.width) * size.width, winOf(), size.width, span()));
+    if (!size || !r.width || !span()) return step({ type: "cancel" });
+    step({ type: "click", ms: msAt(((e.clientX - r.left) / r.width) * size.width, winOf(), size.width, span()) });
   });
+  // Ctrl+wheel is the browser's zoom: left alone.
+  el.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.ctrlKey) return;
+      e.preventDefault();
+      if (!el.clientWidth || !span()) return;
+      const out = wheelStep(wheel, { type: "wheel", deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode, baseMs: centre(), zoomSec: view.zoomSec, widthPx: el.clientWidth, durationMs: span() });
+      wheel = out.state;
+      scrubbed(out.scrubTo);
+      idle();
+    },
+    { passive: false },
+  );
 
   return {
     el,
@@ -108,6 +162,7 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
     },
     stop() {
       stopped = true;
+      idle.cancel();
       release();
     },
   };
