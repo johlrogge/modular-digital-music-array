@@ -33,7 +33,7 @@
 import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { isPreviewOf, trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
-import { addKeys, emptyNote, markBusy, pressOnly, rowAt, rowStep, setRove } from "./lists.js";
+import { addKeys, emptyNote, focusedRow, markBusy, pressOnly, rowAt, rowOwnsKey, rowStep, setRove } from "./lists.js";
 import { exclusive } from "./flow.js";
 import { noModifiers } from "./keys.js";
 import { narrowedTracks } from "./trackList.js";
@@ -159,7 +159,7 @@ function viewWorkbench(root, params) {
 
   /** The position of the playlist row that has the focus, or null. */
   const focusedAt = () => {
-    const row = $(".trow:focus", plPane.el);
+    const row = focusedRow(plPane.el);
     return row ? Number(row.closest("li").dataset.at) : null;
   };
 
@@ -285,7 +285,7 @@ function viewWorkbench(root, params) {
   function editable(li, row, t) {
     addKeys(row, "Delete");
     row.addEventListener("keydown", (e) => {
-      if (e.target !== row) return;
+      if (!rowOwnsKey(e, row)) return;
       if (noModifiers(e) && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace")) {
         e.preventDefault();
         remove(t);
@@ -324,7 +324,8 @@ function viewWorkbench(root, params) {
       if (at !== null && at !== undefined) setCursor(followFocus(cursor, at));
     });
     pane.el.addEventListener("keydown", (e) => {
-      if (e.defaultPrevented || !noModifiers(e) || e.shiftKey || e.target !== rowOf(e.target)) return;
+      const own = rowOf(e.target);
+      if (e.defaultPrevented || !noModifiers(e) || e.shiftKey || !own || !rowOwnsKey(e, own)) return;
       if (e.key === "Escape") {
         setCursor(escapeCursor(cursor), true);
         return;

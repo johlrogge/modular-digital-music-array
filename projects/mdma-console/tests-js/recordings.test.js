@@ -25,9 +25,11 @@ import {
   nextPart,
   preloadPart,
   handoffDelay,
-  hasAppeared,
-  listGiveUp,
-  LIST_GIVE_UP_MS,
+  pendingRow,
+  pendingVerdict,
+  pendingResolved,
+  pendingIds,
+  expectSession,
 } from "../static/js/recordingsLogic.js";
 
 function same(actual, expected) {
@@ -35,15 +37,66 @@ function same(actual, expected) {
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
 
-Deno.test("the list has the recording once it is longer than it was at the stop", () => {
-  same(hasAppeared(3, [1, 2, 3]), false);
-  same(hasAppeared(3, [1, 2, 3, 4]), true);
-  same(hasAppeared(0, []), false);
+// A capture start as the node sends it (UTC), made from a local clock time so the test holds in any zone.
+const startedAt = (h, m) => new Date(2026, 11, 5, h, m).toISOString();
+
+Deno.test("a saving row says when the capture began, in local time, and that it takes minutes", () => {
+  same(pendingRow({ session: "s", state: "saving", started_at: startedAt(21, 4) }), {
+    title: "Saving…",
+    sub: "Saving recording from 21:04 — this can take several minutes",
+  });
+  same(pendingRow({ session: "s", state: "saving", started_at: startedAt(9, 5) }).sub, "Saving recording from 09:05 — this can take several minutes");
 });
 
-Deno.test("the list is given up on after the allowed time, not before", () => {
-  same(listGiveUp({ elapsed: LIST_GIVE_UP_MS - 1 }), false);
-  same(listGiveUp({ elapsed: LIST_GIVE_UP_MS }), true);
+Deno.test("a waiting row is a saving row that has not begun, and a missing start is left out", () => {
+  same(pendingRow({ session: "s", state: "waiting", started_at: startedAt(21, 4) }), {
+    title: "Saving…",
+    sub: "Waiting to save recording from 21:04 — this can take several minutes",
+  });
+  same(pendingRow({ session: "s", state: "saving", started_at: null }).sub, "Saving recording — this can take several minutes");
+});
+
+Deno.test("pending rows are watched for as long as there are any, never for a fixed time", () => {
+  same(pendingVerdict([]), "done");
+  same(pendingVerdict([{ session: "a" }]), "progress");
+  same(pendingVerdict(Array(50).fill({ session: "a" })), "progress");
+});
+
+Deno.test("a row that failed says why and that it is tried again", () => {
+  same(pendingRow({ session: "s", state: "failed", reason: "not enough space", started_at: startedAt(21, 4) }), {
+    title: "Not saved yet",
+    sub: "Couldn't save recording from 21:04: not enough space — it is tried again",
+  });
+  same(pendingRow({ session: "s", state: "failed", reason: "x", started_at: null }).sub, "Couldn't save recording: x — it is tried again");
+});
+
+const rows = (...ids) => ids.map((session) => ({ session, state: "saving", started_at: null }));
+
+Deno.test("the list is read again when a session that was pending is not any more, whichever it was", () => {
+  same(pendingResolved(new Set(["a"]), rows()), true);
+  same(pendingResolved(new Set(["a", "b"]), rows("b")), true);
+  // One finished while another came in the same poll: the count is the same, the set is not.
+  same(pendingResolved(new Set(["a"]), rows("b")), true);
+  same(pendingResolved(new Set(["a"]), rows("a")), false);
+  same(pendingResolved(new Set(["a"]), rows("a", "b")), false);
+  same(pendingResolved(new Set(), rows("a")), false);
+  same(pendingResolved(new Set(), rows()), false);
+});
+
+Deno.test("a session that ended is expected: absent from the first answer it is already a recording", () => {
+  // Seeded by the stop (`recordingEnded(session)`), then the first answer is empty: it resolved.
+  const shown = expectSession(new Set(), "20261205T101500Z");
+  same([...shown], ["20261205T101500Z"]);
+  same(pendingResolved(shown, rows()), true);
+  // Still being saved: still expected.
+  same(pendingResolved(shown, rows("20261205T101500Z")), false);
+  // No session given (a source that does not say): nothing more is expected.
+  same([...expectSession(new Set(["a"]), undefined)], ["a"]);
+});
+
+Deno.test("what is shown after an answer is what the answer lists", () => {
+  same([...pendingIds(rows("b", "c"))], ["b", "c"]);
+  same([...pendingIds(rows())], []);
 });
 
 const apiError = (status, body) => Object.assign(new Error("api"), { status, body });

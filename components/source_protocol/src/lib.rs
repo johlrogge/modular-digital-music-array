@@ -1275,7 +1275,8 @@ impl SourceResponse {
                 | RecordingsResponse::Purged { .. }
                 | RecordingsResponse::BinEmptied { .. }
                 | RecordingsResponse::RenderStatus { .. }
-                | RecordingsResponse::CaptureAdopting { .. } => None,
+                | RecordingsResponse::CaptureAdopting { .. }
+                | RecordingsResponse::PendingCaptures { .. } => None,
             },
             SourceResponse::Pong
             | SourceResponse::QueueStatus(_)
@@ -1451,6 +1452,7 @@ fn adopt_kind(error: &recordings_protocol::AdoptError) -> RefusalKind {
         E::StillRecording { .. } | E::AlreadyAdopted { .. } => K::Conflict,
         E::JobRunning => K::Busy,
         E::Failed { .. } => K::Failed,
+        E::LibraryUnavailable { .. } => K::Unavailable,
     }
 }
 
@@ -1763,6 +1765,10 @@ mod refusal_tests {
                 ),
                 (json!({"error": "job_running"}), Busy),
                 (json!({"error": "failed", "message": "x"}), Failed),
+                (
+                    json!({"error": "library_unavailable", "message": "x"}),
+                    Unavailable,
+                ),
             ],
         );
         rows
@@ -1772,8 +1778,8 @@ mod refusal_tests {
     fn every_error_variant_of_every_protocol_has_its_kind() {
         let rows = table();
         // 13 source + 10 devices + 9 import (one per cause kind it forwards) + 9 capture + 19 + 4
-        // + 7 + 12 + 5 recordings.
-        assert_eq!(rows.len(), 88);
+        // + 7 + 12 + 6 recordings.
+        assert_eq!(rows.len(), 89);
         for (value, kind) in rows {
             let refusal = answer(value.clone())
                 .refusal()

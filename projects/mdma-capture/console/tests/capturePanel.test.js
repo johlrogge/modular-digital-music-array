@@ -130,7 +130,7 @@ function panel({ answers, confirms = [] }) {
   const el = slot();
   const life = lifetime();
   const ended = [];
-  capturePanel(host, el, { recordingEnded: () => ended.push("ended"), life });
+  capturePanel(host, el, { recordingEnded: (session) => ended.push(session === undefined ? "ended" : "ended " + session), life });
   return { host, el, ended, cleanup: () => life.end(), clock };
 }
 
@@ -272,7 +272,7 @@ Deno.test("Stop asks first; on yes it stops, tells how the session went in the s
   await tick();
   same(host.confirmed.map((c) => [c.title, c.confirmLabel]), [["Stop recording?", "Stop"]]);
   same(asked(host).map((r) => r.op), ["Status", "Stop", "Inputs"]);
-  same(ended, ["ended"]);
+  same(ended, ["ended s1"]); // the page is told which session ended
   const said = flat(el).join("\n");
   same(said.includes(stoppedAnswerJson.data.lines.join("\n")), true);
   same(said.includes(APPEARS_NOTE), true);
@@ -297,11 +297,11 @@ Deno.test("a Stop confirmed after the session already ended sends nothing", asyn
   button(el, "■ Stop").onclick();
   status = statusAnswer(idle(summary({ end: "disk_full" })), idleLastAnswerJson.data.lines);
   await clock.fire(); // the poll finds the session over
-  same(ended, ["ended"]);
+  same(ended, ["ended s1"]);
   answer(true);
   await tick();
   same(asked(host).map((r) => r.op).includes("Stop"), false);
-  same(ended, ["ended"]);
+  same(ended, ["ended s1"]);
 });
 
 Deno.test("a stop that is refused is told, and the panel looks at what the node says it is doing", async () => {
@@ -323,7 +323,7 @@ Deno.test("a session that ends without our stop (the disk filled) is told, once,
   await tick();
   status = statusAnswer(idle(summary({ end: "disk_full" })), idleLastAnswerJson.data.lines);
   await clock.fire();
-  same(ended, ["ended"]);
+  same(ended, ["ended s1"]);
   const said = flat(el).join("\n");
   same(said.includes(idleLastAnswerJson.data.lines.join("\n")), true);
   same(said.includes(APPEARS_NOTE), true);
