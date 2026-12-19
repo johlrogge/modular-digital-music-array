@@ -72,7 +72,7 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
 
    | id | Name | Bands | Source and notes |
    |---|---|---|---|
-   | `cdj-3` | 3-band (CDJ-like) | `low_pass 200 bw12`, `band_pass 200–2500 bw12`, `high_pass 2500 bw12`; `independent` | The envelope's own filters. **The default active profile.** |
+   | `cdj-3` | 3-band (CDJ-like) | `low_pass 200 lr24`, `band_pass 200–2500 lr24`, `high_pass 2500 lr24`; `partition` | The envelope's edges, drawn as unblended layers with steep cutoffs like rekordbox. Edges unmeasured (cdj-media#13). **The default active profile.** |
    | `xone-92` | Xone:92 4-band | LO `low_pass 265 bw12`, LM `band_pass 265–760 bw12`, HM `band_pass 760–2100 bw12`, HI `high_pass 2100 bw12`; `partition` | A&H: LO shelf 220 Hz, LM bell 320 Hz, HM bell 1.8 kHz, HI shelf 2.4 kHz; LO/HI +6/−∞ (12 dB/oct kill), mids +6/−30. Edges = geometric midpoints (inferred). Mk1, Mk2, LE identical. |
    | `xone-92-eq` | Xone:92 EQ (bells) | LO `low_pass 220 bw12`, LM `bell 320 q=Q_LM`, HM `bell 1800 q=Q_HM`, HI `high_pass 2400 bw12`; `independent` | The EQ itself. **Q not published**: placeholder about 0.7 (the cut's wide Q), to be measured or tuned by eye. |
    | `xone-24` | Xone:24 / 24C 3-band | `low_pass 500 lr24`, `band_pass 500–3500 lr24`, `high_pass 3500 lr24`; `partition` | A&H: isolator, LF < 500 Hz, MF 1.1 kHz, HF > 3.5 kHz, +6/total kill (−75 dB). Slope not stated; 24 dB/oct from A&H's DB-series isolator (inferred). |
@@ -85,7 +85,8 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
    On file, not shipped in v1: Xone:96 (LO 180, LO MID 350, HI MID 1.1k, HI 3k), Xone:43 isolator (310 Hz / 1 kHz / 3.8 kHz), Xone:3D isolator (120 Hz / 1.2 kHz / 10 kHz), Xone:62 and Xone:32 (asymmetric EQs, not isolators).
    **As built (W2, 2026-12-17):**
    - **Colours.** The ADR gave none. `cdj-3` uses the rekordbox/CDJ look: blue low (`#286ff0`), amber mid (`#f2a91c`), white high (`#f5f5f5`). The other eight use red `#e53935` (low), orange `#fb8c00` (low mid), green `#43a047` (mid, or high mid) and blue `#1e88e5` (high).
-   - **Style.** `cdj-3` is `blended` (the CDJ look); the other eight are `layered`.
+   - **Style.** All nine are `layered` (`cdj-3` was `blended` until 2026-12-19, below).
+   - **2026-12-19:** `cdj-3` changed to `layered`, `lr24`, `partition` after Joakim compared it with rekordbox (unblended bands with cutoffs); the blended bw12 version leaked the kick into the mid and looked too orange. Edges stay unmeasured until cdj-media#13.
    - **Sampling.** The open outer bands (0 and 27) are sampled over the same third-octave width around their centre as the inner ones (`Band::nominal_span_hz`, `fc · 10^(±1/20)`).
    - **"Ascending"** (§3.2) means: a band-pass's low is strictly below its high, and a band may start at the previous band's end (`cdj-3`'s mid starts where its low ends).
    - **Unique ids** are checked across profiles (`ensure_unique_ids`), e.g. a custom profile against the built-ins.
