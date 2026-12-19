@@ -506,7 +506,8 @@ mod tests {
     // Raised 247 to 248 KiB with the editor's undo and redo (V5 u/U); measured 252971 B
     // Raised 248 to 249 KiB with hot cues by hand in the editor (C1 ma–mh); measured 254028 B
     // Raised 248 to 249 KiB with streamed browser uploads (#240) merged onto the export level choice; measured 254126 B
-    const JS_BUDGET_GZ: usize = 249 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 249 to 250 KiB with E and the row keys working from a control in the row, and the focus going back to the row when a menu closes; measured 255889 B
+    const JS_BUDGET_GZ: usize = 250 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

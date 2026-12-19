@@ -336,6 +336,22 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
 /* ============================================================ action menu */
 
 let menuOnClose = null;
+let menuBack = null; // where the focus goes when the open menu closes: { opener, home }
+let homeOf = () => () => null; // lists.js: the row an opener is in is the keyboard focus unit, and its home
+
+/** lists.js says what an opener's home is: `fn(opener)` returns a function giving the row the opener is in (or the one that replaced it), or null. */
+export const setFocusHome = (fn) => {
+  homeOf = fn;
+};
+
+/** Where a closing menu puts the focus: the opener's home (its row, the keyboard focus unit), else the opener if it is still on the page, else nowhere. */
+export const restoreTarget = (opener, home) => (home && home()) || (opener && opener.isConnected ? opener : null);
+
+/** Whether the focus is lost to the menu: nowhere, on the page itself, or inside the menu being closed. Anything else took it and keeps it. */
+export const focusIsLost = (active, body) => !active || active === body || !!(active.closest && active.closest("#menu"));
+
+/** What a closing menu focuses: `back` ({ opener, home }) when the menu still had the focus, else null (an action moved it itself). */
+export const closeFocus = (back, active, body) => (back && focusIsLost(active, body) ? restoreTarget(back.opener, back.home) : null);
 
 /**
  * Open the action menu (#menu): a bottom sheet on phones, a popover anchored to `anchor` from
@@ -347,8 +363,10 @@ let menuOnClose = null;
  * it closes.
  */
 export function openMenu(anchor, items, head, opts = {}) {
-  if (menuOnClose) closeMenu(); // a menu opened over a menu: finish the first one's cleanup
+  if (menuIsOpen() || menuOnClose) closeMenu(); // a menu opened over a menu: finish the first one's cleanup
   menuOnClose = opts.onClose || null;
+  const opener = anchor || document.activeElement;
+  menuBack = opener ? { opener, home: homeOf(opener) } : null;
   const m = $("#menu");
   m.innerHTML = "";
   if (head) {
@@ -401,7 +419,12 @@ export function closeMenu() {
   $("#menu").classList.remove("open");
   $("#menu-scrim").classList.remove("on");
   const fn = menuOnClose;
+  const back = menuBack;
   menuOnClose = null;
+  menuBack = null;
+  // Focus goes back before the chosen item runs (it is called after closeMenu), so an action that moves focus itself wins.
+  const to = closeFocus(back, document.activeElement, document.body);
+  if (to) to.focus({ preventScroll: true });
   if (fn) fn();
 }
 
