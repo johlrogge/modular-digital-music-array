@@ -153,13 +153,20 @@ impl AdoptSupervisor {
         let saving = self.mark_saving(session);
         let session = session.clone();
         let failures = Arc::clone(&self.failures);
+        // `spawn_job` frees the slot, then drops its guard: a mark held as the guard would outlive
+        // the slot, and a look in between would find the session still `Saving` after it failed.
+        // So the mark goes in `settle`, after the failure is kept and before the slot is freed:
+        // whoever sees the slot free finds the session `Failed` (or gone), never `Saving`.
         let spawned = spawn_job(
             lease,
-            saving,
+            (),
             "usb-adopt",
             self.lower_priority,
             move || adopter.run(&pending),
-            move |result| report(&failures, &session, result),
+            move |result| {
+                report(&failures, &session, result);
+                drop(saving);
+            },
         );
         spawned.map_err(|e| AdoptError::Failed {
             message: format!("cannot start the adoption thread: {e}"),
