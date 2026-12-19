@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, cueText, gridLines, hotCueLetter, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -416,6 +416,32 @@ Deno.test("gridEdit: undo and redo name only the grid on screen; the node reads 
   eq(gridRefusal({ body: { reason: "nothing_to_redo" } }, { grid: "redo" }), "Nothing to redo");
   eq(gridRefusal({ body: { reason: "grid_changed" } }, { grid: "undo" }), "The grid changed elsewhere; shown now");
   eq([gridEditWhat({ grid: "undo" }), gridEditWhat({ grid: "redo" })], ["undo the grid edit", "redo the grid edit"]);
+});
+
+Deno.test("editRequest: a grid key goes to the grid route, ma to mh to the cue route naming the cue shown in the slot", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
+  const cues = [{ at_ms: 1234, kind: "hot", label: "Drop", index: 0 }, { at_ms: 900, kind: "memory", label: null, index: null }, { at_ms: 2000, kind: "hot", label: null, index: 2 }];
+  eq(editRequest({ grid: "nudge", dir: 1, n: 2 }, { grid, cues }, 10), { path: "grid", body: { op: "nudge", ms: 2, expect } });
+  // The slot's cue as it shows (the browser's copy of what is in the slot), at the cursor; the node finds the beat.
+  eq(editRequest({ cue: "A" }, { grid, cues }, 3100.4), { path: "cue", body: { slot: 0, at_ms: 3100, expect: { at_ms: 1234, label: "Drop" } } });
+  eq(editRequest({ cue: "C" }, { grid, cues }, 5), { path: "cue", body: { slot: 2, at_ms: 5, expect: { at_ms: 2000, label: null } } });
+  eq(editRequest({ cue: "B" }, { grid, cues }, 5), { path: "cue", body: { slot: 1, at_ms: 5, expect: null } }); // an empty slot is expected empty
+  eq(editRequest({ cue: "H" }, { grid, cues: [] }, 5).body.slot, 7); // a memory cue never fills a slot
+  eq(editRequest({ move: "beat", dir: 1, n: 1 }, { grid, cues }, 0), null);
+});
+
+Deno.test("a cue's words: what it is called, why it was refused, and a hot cue set does not restart a preview", () => {
+  const cue = { cue: "A" };
+  eq(gridEditWhat(cue), "set the hot cue");
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, cue), "The cue changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, cue), "No beat grid to set a cue on");
+  eq(gridRefusal({ body: { error: "boom" } }, cue), null);
+  // The 409 carries the grid and the cues that show now, like a grid edit's.
+  const cues = [{ at_ms: 3100, kind: "hot", label: null, index: 0 }];
+  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: { first_beat_ms: 7 }, cues } } }), { grid: { first_beat_ms: 7 }, cues });
+  eq(changesGrid(cue), false);
+  eq(changesGrid({ grid: "nudge", dir: 1, n: 1 }), true);
 });
 
 Deno.test("editShown: the grid and the cues the node says show after an edit, from a 200 or a 409", () => {

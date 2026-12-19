@@ -112,6 +112,12 @@ impl BeatGrid {
         u32::try_from(at.max(0)).unwrap_or(u32::MAX)
     }
 
+    /// The number of the beat nearest to `ms` among the beats that are in the track (at or after
+    /// 0 ms): where a cue set at `ms` is placed, so its beat is never before the track.
+    pub fn nearest_beat_on_track(&self, ms: u64) -> i64 {
+        self.nearest_beat_number(ms).max(self.first_beat_in_track())
+    }
+
     /// The number of the first beat of the lattice that is in the track (at or after 0 ms),
     /// whichever side of beat 0 it is: negative when beats precede the anchor inside the track.
     fn first_beat_in_track(&self) -> i64 {
@@ -448,6 +454,21 @@ mod tests {
     /// 120 BPM: one beat every 500 ms, easy to reason about.
     fn grid_120() -> BeatGrid {
         grid(100, 120, 4)
+    }
+
+    /// A cue is placed on a beat inside the track: the nearest beat that is not before 0 ms.
+    #[test]
+    fn the_nearest_beat_on_the_track_is_never_before_the_start() {
+        // Beat 0 at 300 ms: 0 ms is nearest to beat -1 (-200 ms), which is not on the track.
+        assert_eq!(grid(300, 120, 4).nearest_beat_on_track(0), 0);
+        // Beat 0 before the track (-300 ms): the first beat on it is beat 1, at 200 ms.
+        assert_eq!(grid(-300, 120, 4).nearest_beat_on_track(0), 1);
+        // Elsewhere it is the nearest beat: 3 240 ms is nearest to beat 6 (3 100 ms).
+        assert_eq!(grid_120().nearest_beat_on_track(3_240), 6);
+        assert_eq!(
+            grid_120().nearest_beat_on_track(3_240),
+            grid_120().nearest_beat_number(3_240)
+        );
     }
 
     #[test]

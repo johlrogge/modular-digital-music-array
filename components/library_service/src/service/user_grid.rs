@@ -1,16 +1,18 @@
-//! `SetUserGrid`: the user's edit of a track's beat grid (ADR-059 §5). What is written is the
-//! projection's decision (`IndexedTrackInfo::plan_user_grid`): the new grid is asserted and the
-//! user's previous grids retracted, as two ACID writes projected together (not atomic: a
-//! crash between them leaves both grids live, and the next edit or undo cleans up). A revert is
-//! the retract alone, so the grid beneath (a rekordbox import's) shows again.
+//! The user's edits of a track: the grid (`SetUserGrid`, ADR-059 §5) and its history
+//! (`StepUserGrid`, §6), and hot cues (`SetUserCue`, see `user_cue.rs`). What is written is the
+//! projection's decision (`IndexedTrackInfo::plan_user_grid`, `plan_grid_step`, `plan_user_cue`):
+//! a `UserEdit`, written by the one [`LibraryService::write_user_edit`].
 //!
-//! An undo or a redo (ADR-059 §6) writes the same way and then one `UserGridStep` mark, last,
-//! so the history reads its cursor from the log. A write cut before the mark reads as an edit,
-//! which fails safe.
+//! The new facts are asserted and the old ones retracted, as two ACID writes projected together
+//! (not atomic: a crash between them leaves both live, and the next edit or undo cleans up). A
+//! grid revert is the retract alone, so the grid beneath (a rekordbox import's) shows again.
+//!
+//! An undo or a redo writes the same way and then one `UserGridStep` mark, last, so the history
+//! reads its cursor from the log. A write cut before the mark reads as an edit, which fails safe.
 
 use super::*;
 use library_ipc_protocol::GridStep;
-use library_projection::{IndexedTrackInfo, ShownGrid, UserGridEdit};
+use library_projection::{IndexedTrackInfo, ShownGrid, UserEdit};
 use music_facts::BeatGrid;
 
 impl LibraryService {
@@ -22,7 +24,7 @@ impl LibraryService {
         grid: Option<BeatGrid>,
         expect: Option<BeatGrid>,
     ) -> Result<ShownGrid, ProtocolError> {
-        self.write_user_grid(hash, |t| t.plan_user_grid(grid, expect))
+        self.write_user_edit(hash, |t| t.plan_user_grid(grid, expect))
     }
 
     /// Undo or redo the user's last grid edit (ADR-059 §6): the projection reads the step out
@@ -33,15 +35,15 @@ impl LibraryService {
         step: GridStep,
         expect: Option<BeatGrid>,
     ) -> Result<ShownGrid, ProtocolError> {
-        self.write_user_grid(hash, |t| t.plan_grid_step(step, expect))
+        self.write_user_edit(hash, |t| t.plan_grid_step(step, expect, chrono::Utc::now()))
     }
 
-    /// Write what `plan` decides for the track (an edit, a revert or a history step), and answer
-    /// the grid shown afterwards.
-    fn write_user_grid(
+    /// Write what `plan` decides for the track (a grid edit, a revert, a history step or a hot
+    /// cue), and answer the grid shown afterwards with the cues as they show.
+    pub(super) fn write_user_edit(
         &self,
         hash: &ContentHash,
-        plan: impl FnOnce(&IndexedTrackInfo) -> Result<UserGridEdit, ProtocolError>,
+        plan: impl FnOnce(&IndexedTrackInfo) -> Result<UserEdit, ProtocolError>,
     ) -> Result<ShownGrid, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
         // The compare-and-set covers writers that go through this library's IPC loop (which is
@@ -49,27 +51,23 @@ impl LibraryService {
         // writer of the fact log behind its back is not covered.
         let edit = self.with_track(&full_hash, plan)??;
         if !edit.is_empty() {
-            let UserGridEdit {
-                retract,
+            let UserEdit {
                 assert,
-                step,
+                retract,
+                mark,
             } = edit;
             let user = &self.sources.user_default;
-            let with_source = |grid: BeatGrid| (MusicValue::BeatGrid(grid), user.clone());
-            let retracts: Vec<_> = retract.into_iter().map(with_source).collect();
-            let asserts: Vec<_> = assert.into_iter().map(with_source).collect();
-            // The mark of a step, after the grid facts (the plan names a step only when it
-            // writes something).
-            let marks: Vec<_> = step
-                .map(|step| {
-                    let at = chrono::Utc::now();
-                    let mark = music_facts::GridStepMark { step, at };
-                    (MusicValue::UserGridStep(mark), user.clone())
-                })
-                .into_iter()
-                .collect();
+            let as_user = |values: Vec<MusicValue>| -> Vec<_> {
+                values.into_iter().map(|v| (v, user.clone())).collect()
+            };
+            let (asserts, retracts, marks) = (
+                as_user(assert),
+                as_user(retract),
+                as_user(mark.into_iter().collect()),
+            );
             self.write_batch_and_project_with(&self.acid_client, |batch| {
-                // The new grid first, so one edit is one state of the history (ADR-059 §6).
+                // The new facts first, so one edit is one state of the history (ADR-059 §6),
+                // and the mark of a step last.
                 if !asserts.is_empty() {
                     batch.write_music_facts(&full_hash, &asserts)?;
                 }
@@ -86,7 +84,7 @@ impl LibraryService {
         self.with_track(&full_hash, |t| t.shown_grid_and_cues())
     }
 
-    fn with_track<R>(
+    pub(super) fn with_track<R>(
         &self,
         hash: &ContentHash,
         read: impl FnOnce(&IndexedTrackInfo) -> R,

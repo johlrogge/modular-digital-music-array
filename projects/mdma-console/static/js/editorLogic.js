@@ -9,7 +9,7 @@
 // with that time at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
-import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
+import { NO_GRID, hotCue, hotCueMs, isPreviewOf } from "./logic.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -310,17 +310,38 @@ export function gridEdit(effect, grid, cursorMs = 0) {
   return null;
 }
 
-/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string }} effect */
-export const gridEditWhat = (effect) => ({ revert: "revert the grid", undo: "undo the grid edit", redo: "redo the grid edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid";
+/**
+ * The request of an edit key: where it goes and what it says. A grid effect is a grid edit (`gridEdit`); `{ cue: "A".."H" }`
+ * (ma to mh) sets that hot cue at the cursor: the slot, the cursor (the node finds the beat) and `expect`, the cue the
+ * browser shows in that slot (null: none; the node refuses with 409 when that is no longer what shows there). Null when the
+ * effect is no edit.
+ * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
+ */
+export function editRequest(effect, { grid, cues }, cursorMs) {
+  if (typeof effect?.cue === "string") {
+    const slot = effect.cue.charCodeAt(0) - 65;
+    const there = hotCue(cues, slot);
+    return { path: "cue", body: { slot, at_ms: Math.round(cursorMs), expect: there && { at_ms: there.at_ms, label: there.label ?? null } } };
+  }
+  const body = gridEdit(effect, grid, cursorMs);
+  return body && { path: "grid", body };
+}
+
+/** Whether an edit key changes the grid (a preview with the click on is then restarted): a hot cue moves no beat. @param {{ grid?: string }} effect */
+export const changesGrid = (effect) => !!effect.grid;
+
+/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string }} effect */
+export const gridEditWhat = (effect) => (effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the grid edit", redo: "redo the grid edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
- * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string }} effect the edit that was refused
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string }} effect the edit that was refused
  */
 export function gridRefusal(e, effect) {
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
-    no_grid: effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
+    cue_changed: "The cue changed elsewhere; shown now",
+    no_grid: effect.cue ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",

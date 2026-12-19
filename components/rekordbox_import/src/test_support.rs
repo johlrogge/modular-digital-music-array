@@ -70,8 +70,9 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
             _ => {}
         }
     }
-    // The view shows each cue on its beat through its claimant's grid (ADR-059 §3), by the
-    // projection's own rule (`resolve_cues`) over the same (value, source) assertions.
+    // The view shows each cue on its beat through its claimant's grid, and the user's own cues
+    // over the other sources' in their slots (ADR-059 §3), by the projection's own rule
+    // (`show_cues`) over the same (value, source) assertions.
     let held: Vec<(MusicValue, FactSource)> = facts
         .iter()
         .filter_map(|(fact, source)| match fact {
@@ -83,7 +84,7 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
         library_projection::live_cues_of(&held, &library_ipc_client::rekordbox_source(""));
     t.rekordbox_cues = library_projection::claimed_with_shown(claimed, &held, t.beat_grid.as_ref());
     let raw = library_projection::live_cues(&held);
-    t.memory_cues = library_projection::resolve_cues(&raw, &held, t.beat_grid.as_ref())
+    t.memory_cues = library_projection::show_cues(&raw, &held, t.beat_grid.as_ref())
         .into_iter()
         .map(Into::into)
         .collect();

@@ -26,6 +26,7 @@ export const KEYMAP = [
   { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars" },
   { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", effect: "mark" },
   { keys: ["''"], text: "Jump back to where the last jump left" },
+  { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", effect: "cue" },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again stops. The cursor then moves the preview too", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", effect: "zoom-in" },
@@ -40,7 +41,7 @@ export const KEYMAP = [
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", effect: { grid: "bar" } },
   { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", effect: { grid: "revert" } },
-  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode", effect: { grid: "undo" } },
+  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode; u undoes grid edits only, not hot cues you set", effect: { grid: "undo" } },
   { keys: ["U"], text: "Redo the grid edit undone, until you make a new edit", effect: { grid: "redo" } },
   { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave" },
 ];
@@ -77,7 +78,7 @@ export function keyOf(e) {
   return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
 }
 
-/** @typedef {{ count: string, pending: "'" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ' waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
+/** @typedef {{ count: string, pending: "'" | "m" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ' or m waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
 export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false, grid: null });
 
 /** What the status line shows: GRID in grid mode, then the half-typed command, the count or the '. @param {KeyState} s */
@@ -93,7 +94,7 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
  * One step of the editor's keys: the new state and what to do.
  * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
  * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", { move: "beat" | "bar" |
- * "phrase" | "memory", dir: 1 | -1, n } or { jump: "A".."H" | "back" }. A held key repeats only moves.
+ * "phrase" | "memory", dir: 1 | -1, n }, { jump: "A".."H" | "back" } or { cue: "A".."H" } (m then the letter). A held key repeats only moves.
  * @param {KeyState} state
  * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean }} k control: the key went to a button, link or field
  * @returns {{ state: KeyState, effect: any }}
@@ -115,7 +116,9 @@ function step(state, k) {
     return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
   }
   if (state.pending) {
-    const jump = k.key === "'" ? "back" : MARK.test(k.key) ? k.key.toUpperCase() : null;
+    const slot = MARK.test(k.key) ? k.key.toUpperCase() : null;
+    if (state.pending === "m") return { state: after, effect: slot ? { cue: slot } : "consumed" };
+    const jump = k.key === "'" ? "back" : slot;
     return { state: after, effect: jump ? { jump } : "consumed" };
   }
   if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
@@ -123,6 +126,7 @@ function step(state, k) {
   const effect = (state.grid && GRID_EFFECTS.get(k.key)) || EFFECTS.get(k.key);
   if (!effect) return { state: after, effect: "none" };
   if (effect === "mark") return { state: { ...after, pending: "'" }, effect: "consumed" };
+  if (effect === "cue") return { state: { ...after, pending: "m" }, effect: "consumed" }; // `after` has no count: one typed before m is ignored
   if (effect === "help") return { state: { ...after, help: !state.help }, effect };
   return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: Number(state.count) || 1 } };
 }

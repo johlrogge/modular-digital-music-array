@@ -570,6 +570,54 @@ fn multi_valued_facts_are_united_without_duplicates() {
     assert_eq!(cues, vec![1000, 2000]);
 }
 
+/// A user cue's beat indexes the grid of the copy it was set on (ADR-059 §3): it is not carried
+/// to a survivor with another grid, and the survivor's own cue keeps its slot (#242 translates).
+#[test]
+fn a_user_cue_of_the_loser_is_not_carried_to_a_survivor_with_another_grid() {
+    let (service, _d, _acid) = make_empty_service();
+    let grid = |first_beat_ms| {
+        MusicValue::BeatGrid(music_facts::BeatGrid::new(
+            first_beat_ms,
+            music_facts::Bpm::from_u32(120).unwrap(),
+            4,
+        ))
+    };
+    let cue_a = |beat| MusicValue::CueOnBeat {
+        beat,
+        kind: CueKind::Hot,
+        label: None,
+        index: Some(0),
+    };
+    seed(
+        &service,
+        "old",
+        [base(1, Some("p1"), 1), vec![usr(grid(100)), usr(cue_a(4))]].concat(),
+    );
+    let new = seed(
+        &service,
+        "new",
+        [base(1, Some("p1"), 2), vec![usr(grid(300)), usr(cue_a(2))]].concat(),
+    );
+
+    apply(&service);
+
+    let tracks = service.tracks.lock().unwrap();
+    let t = tracks.iter().find(|t| t.content_hash == new).unwrap();
+    // Beat 2 of the survivor's grid (300 + 2 * 500 ms): its own cue, not the loser's beat 4.
+    assert_eq!(
+        t.shown_cues()
+            .iter()
+            .map(|c| c.position_ms)
+            .collect::<Vec<_>>(),
+        vec![1_300]
+    );
+    assert_eq!(
+        count_in_acid(&service, &new, &cue_a(4)),
+        0,
+        "the loser's cue was not written to the survivor"
+    );
+}
+
 #[test]
 fn file_derived_facts_are_never_copied_from_the_loser() {
     let (service, _d, _acid) = make_empty_service();

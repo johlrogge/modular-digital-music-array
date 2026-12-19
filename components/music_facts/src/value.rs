@@ -121,6 +121,51 @@ impl fmt::Display for CueKind {
     }
 }
 
+/// A hot cue slot, A to H: 0 to 7. The one source of truth for how many there are; it is
+/// checked when read, so a slot past H is refused at the boundary (IPC and HTTP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct HotSlot(u8);
+
+/// A number that is no hot slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a hot cue slot is 0 (A) to 7 (H), not {0}")]
+pub struct NoSuchHotSlot(u8);
+
+impl HotSlot {
+    /// How many hot slots there are: A to H.
+    pub const COUNT: u8 = 8;
+
+    /// The slot numbered `n` (0 is A); none past H.
+    pub fn new(n: u8) -> Option<Self> {
+        (n < Self::COUNT).then_some(Self(n))
+    }
+
+    /// The slot's number, from 0.
+    pub fn get(self) -> u8 {
+        self.0
+    }
+
+    /// The slot's letter, `A` to `H`.
+    pub fn letter(self) -> char {
+        char::from(b'A' + self.0)
+    }
+}
+
+impl TryFrom<u8> for HotSlot {
+    type Error = NoSuchHotSlot;
+
+    fn try_from(n: u8) -> Result<Self, Self::Error> {
+        Self::new(n).ok_or(NoSuchHotSlot(n))
+    }
+}
+
+impl From<HotSlot> for u8 {
+    fn from(slot: HotSlot) -> Self {
+        slot.0
+    }
+}
+
 /// All possible metadata values for a music track
 ///
 /// Each variant represents a single fact that can be asserted or retracted
@@ -407,6 +452,21 @@ music_value_enum! {
         index: Option<u8>,
     },
 
+    /// A cue the user set on a beat of the grid (ADR-059 §3): `beat` is the lattice index, so
+    /// the cue follows its beat when the grid is edited. One fact per cue, written as the
+    /// user's; it is shown at the shown grid's time for that beat, and a user cue in a hot slot
+    /// is the only one shown there. Older readers see an unknown attribute (ADR-053).
+    CueOnBeat {
+        /// Lattice index of the beat (`music_primitives::BeatGrid::beat_ms`)
+        beat: i32,
+        /// Type of cue point
+        kind: CueKind,
+        /// Optional human-readable label for this cue
+        label: Option<String>,
+        /// Optional pad/slot index (0-based)
+        index: Option<u8>,
+    },
+
     // ========================================================================
     // Catalog & Publishing
     // ========================================================================
@@ -654,6 +714,7 @@ impl MusicValue {
         "BeatGrid",
         "UserGridStep",
         "MemoryCue",
+        "CueOnBeat",
     ];
 
     /// Returns the display name for this value (e.g., "Title", "BPM", "Duration")
@@ -712,6 +773,7 @@ impl MusicValue {
             MusicValue::BeatGrid(_) => "BeatGrid",
             MusicValue::UserGridStep(_) => "UserGridStep",
             MusicValue::MemoryCue { .. } => "MemoryCue",
+            MusicValue::CueOnBeat { .. } => "CueOnBeat",
         }
     }
 
@@ -855,6 +917,22 @@ impl fmt::Display for MusicValue {
                 (None, Some(i)) => write!(f, "Cue #{} {} @{}ms", i, kind, position_ms),
                 (None, None) => write!(f, "Cue {} @{}ms", kind, position_ms),
             },
+            MusicValue::CueOnBeat {
+                beat,
+                kind,
+                label,
+                index,
+            } => {
+                write!(f, "Cue")?;
+                if let Some(i) = index {
+                    write!(f, " #{i}")?;
+                }
+                write!(f, " {kind} on beat {beat}")?;
+                if let Some(l) = label {
+                    write!(f, ": {l}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -891,6 +969,7 @@ mod tests {
             | MusicValue::BeatGrid(_)
             | MusicValue::UserGridStep(_)
             | MusicValue::MemoryCue { .. }
+            | MusicValue::CueOnBeat { .. }
             | MusicValue::Isrc(_)
             | MusicValue::Label(_)
             | MusicValue::RecordingYear(_)
@@ -958,6 +1037,12 @@ mod tests {
                 kind: CueKind::Memory,
                 label: None,
                 index: None,
+            },
+            MusicValue::CueOnBeat {
+                beat: 0,
+                kind: CueKind::Hot,
+                label: None,
+                index: Some(0),
             },
             MusicValue::Isrc(Isrc::new("x")),
             MusicValue::Label("l".into()),
@@ -1322,6 +1407,48 @@ mod tests {
         assert_eq!(serde_json::from_str::<MusicValue>(&json).unwrap(), v);
         assert_eq!(v.display_name(), "UserGridStep");
         assert_eq!("usergridstep".parse::<FactKind>().unwrap(), v.kind());
+        assert_fact_value_format!(v);
+    }
+
+    #[test]
+    fn a_hot_slot_is_a_to_h_and_nothing_else_parses() {
+        for n in 0..8u8 {
+            let slot = HotSlot::new(n).unwrap();
+            assert_eq!(slot.get(), n);
+            assert_eq!(serde_json::to_string(&slot).unwrap(), n.to_string());
+            assert_eq!(
+                serde_json::from_str::<HotSlot>(&n.to_string()).unwrap(),
+                slot
+            );
+        }
+        assert_eq!(HotSlot::new(0).unwrap().letter(), 'A');
+        assert_eq!(HotSlot::new(7).unwrap().letter(), 'H');
+        assert!(HotSlot::new(8).is_none());
+        assert!(serde_json::from_str::<HotSlot>("8").is_err());
+        assert!(serde_json::from_str::<HotSlot>("-1").is_err());
+    }
+
+    /// A user's cue on a beat of the grid (ADR-059 §3): its own attribute, its own wire name, and
+    /// the `MemoryCue` lines are untouched.
+    #[test]
+    fn a_cue_on_a_beat_roundtrips_and_names_its_attribute() {
+        let v = MusicValue::CueOnBeat {
+            beat: -3,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        assert_eq!(
+            serde_json::to_string(&v).unwrap(),
+            r#"{"t":"CueOnBeat","v":{"beat":-3,"kind":"Hot","label":null,"index":0}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MusicValue>(&serde_json::to_string(&v).unwrap()).unwrap(),
+            v
+        );
+        assert_eq!(v.display_name(), "CueOnBeat");
+        assert_eq!("cueonbeat".parse::<FactKind>().unwrap(), v.kind());
+        assert_eq!(v.to_string(), "Cue #0 Hot on beat -3");
         assert_fact_value_format!(v);
     }
 

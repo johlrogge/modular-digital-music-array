@@ -686,7 +686,17 @@ pub enum ProtocolError {
         cues: Vec<CueInfo>,
     },
 
-    /// A `SetUserGrid` revert of a track that has no grid at all. Nothing was written.
+    /// A `SetUserCue` whose `expect` is not the cue shown in that slot now: someone else
+    /// changed it. Nothing was written; the rest is what shows now, as in `GridChanged`.
+    #[error("the cue changed under the edit")]
+    CueChanged {
+        shown: Option<BeatGridInfo>,
+        by: Option<GridBy>,
+        cues: Vec<CueInfo>,
+    },
+
+    /// A `SetUserGrid` revert of a track that has no grid at all, or a `SetUserCue` on one (a
+    /// cue sits on a beat of the grid). Nothing was written.
     #[error("the track has no beat grid")]
     NoGrid,
 
@@ -1200,6 +1210,12 @@ pub fn user_fact_source(version: impl Into<String>) -> FactSource {
     FactSource::new(USER_TOOL, version, USER_ORIGIN)
 }
 
+/// Whether `source` is the user's (its origin kind is [`USER_ORIGIN`], whatever tool or version):
+/// the tier a user's own facts are in (ADR-059 §3).
+pub fn is_user_source(source: &FactSource) -> bool {
+    source.origin.kind.as_str() == USER_ORIGIN
+}
+
 /// Origin kind of facts imported from Rekordbox.
 pub const REKORDBOX_ORIGIN: &str = "Rekordbox";
 
@@ -1468,6 +1484,20 @@ pub enum LibraryRequest {
         grid: Option<BeatGridInfo>,
         #[serde(default)]
         expect: Option<BeatGridInfo>,
+    },
+
+    /// Set hot cue `slot` (0 is A; a slot past H does not parse) on the beat of the shown grid
+    /// nearest `position_ms` (and not before the track starts), as the user's (ADR-059 §3): it
+    /// replaces the user's cue in that slot, and hides any other source's claim there. Written
+    /// only if the cue shown in that slot now is `expect` (absent: none); else refused with
+    /// `CueChanged`. Refused with `NoGrid` on a track with no grid.
+    /// Answered with `LibraryResponse::UserGridSet`: the grid and the cues as they show.
+    SetUserCue {
+        hash: ContentHash,
+        slot: HotSlot,
+        position_ms: u32,
+        #[serde(default)]
+        expect: Option<CueInfo>,
     },
 
     /// Undo or redo the user's last grid edit of a track (ADR-059 §6), read from the grids the
@@ -1954,6 +1984,9 @@ pub enum GridBy {
 /// A step through the user's grid history (ADR-059 §6): defined with the fact that marks it
 /// (`music_facts::GridStepMark`), the wire form unchanged.
 pub use music_facts::GridStep;
+
+/// A hot cue slot, A to H (`music_facts::HotSlot`): rejected past H when a request is read.
+pub use music_facts::HotSlot;
 
 impl GridBy {
     /// The grid's author, by the source that asserted it.
@@ -3261,6 +3294,52 @@ mod tests {
         assert!(matches!(
             decoded(ProtocolError::NothingToRedo),
             LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    #[test]
+    fn set_user_cue_travels_and_its_refusal_decodes() {
+        let cue = CueInfo {
+            position_ms: 1_000,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        let json = serde_json::to_string(&LibraryRequest::SetUserCue {
+            hash: ContentHash::new("sha256:aa"),
+            slot: HotSlot::new(2).unwrap(),
+            position_ms: 1_500,
+            expect: Some(cue.clone()),
+        })
+        .unwrap();
+        assert!(json.contains(r#""slot":2"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::SetUserCue { slot, position_ms: 1_500, expect: Some(e), .. }
+                if slot.get() == 2 && e == cue
+        ));
+        // A slot past H is refused when the request is read.
+        assert!(serde_json::from_str::<LibraryRequest>(
+            r#"{"type":"SetUserCue","hash":"sha256:aa","slot":8,"position_ms":0}"#
+        )
+        .is_err());
+        // `expect` may be left out: no cue shown in the slot.
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(
+                r#"{"type":"SetUserCue","hash":"sha256:aa","slot":0,"position_ms":0}"#
+            )
+            .unwrap(),
+            LibraryRequest::SetUserCue { expect: None, .. }
+        ));
+        let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged {
+            shown: Some(grid_at(7)),
+            by: Some(GridBy::User),
+            cues: vec![cue],
+        }))
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. }) if cues.len() == 1
         ));
     }
 
