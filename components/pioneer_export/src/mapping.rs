@@ -156,8 +156,9 @@ struct MappedCues {
     dropped: usize,
 }
 
-/// Hot cues 0 to 2 go to slots A to C; hot cues from 3 up become memory cues; loops become
-/// loops; a cue at or past the end is dropped.
+/// Hot cues 0 to 2 go to slots A to C; hot cues from 3 up become memory cues (cdj-media 0.5.0
+/// cannot write the PCO2 section D to H need: johlrogge/cdj-media#12); loops become loops; a
+/// cue at or past the end is dropped.
 fn map_cues(cues: &[CueInfo], duration_ms: u32) -> MappedCues {
     let mut out = MappedCues::default();
     for cue in cues {

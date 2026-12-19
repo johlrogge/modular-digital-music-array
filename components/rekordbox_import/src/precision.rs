@@ -81,9 +81,6 @@ impl Precision {
     }
 }
 
-/// How many hot cues a rekordbox stick holds (A to C).
-const STICK_HOT_CUES: u8 = 3;
-
 /// What the input stage tells the apply stage about its input: the source its facts
 /// are written as (ADR-057 decision 3) and how precisely it states them (decision 8).
 #[derive(Debug, Clone)]
@@ -102,16 +99,6 @@ impl ImportInput {
             source: library_ipc_client::rekordbox_source(writer_version),
             method,
             precision: Precision::of(method),
-        }
-    }
-
-    /// Can this input state a cue in `slot` (a hot cue's index, none for a memory cue)? A stick
-    /// holds hot cues A to C only (ADR-057), so a cue it does not carry in D to H is one it
-    /// cannot say, not one it dropped: an import restating rekordbox's cues leaves it alone.
-    pub(crate) fn states_slot(&self, slot: Option<u8>) -> bool {
-        match self.method {
-            GridMethod::RekordboxStick => !slot.is_some_and(|slot| slot >= STICK_HOT_CUES),
-            GridMethod::RekordboxXml => true,
         }
     }
 
@@ -139,19 +126,6 @@ mod input_tests {
         assert!(xml
             .source
             .same_source(&library_ipc_client::rekordbox_source("0")));
-    }
-
-    #[test]
-    fn a_stick_states_hot_cues_a_to_c_and_memory_cues_and_the_xml_every_slot() {
-        let stick = ImportInput::stick("1");
-        let xml = ImportInput::xml("1");
-        for slot in [None, Some(0), Some(2)] {
-            assert!(stick.states_slot(slot), "{slot:?}");
-        }
-        for slot in [Some(3), Some(7)] {
-            assert!(!stick.states_slot(slot), "{slot:?}");
-            assert!(xml.states_slot(slot), "{slot:?}");
-        }
     }
 
     #[test]

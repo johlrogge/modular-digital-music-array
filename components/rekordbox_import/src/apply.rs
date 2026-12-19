@@ -3094,11 +3094,10 @@ mod enrich_tests {
         }
     }
 
-    /// A stick holds hot cues A to C only (ADR-057): importing it must not take away the cues
-    /// D to H an XML import gave the track. The cues it can express are restated: A, moved,
-    /// replaces the old A, and that is the only retract.
+    /// Hot cues A to H are all editable, so a stick states every slot (ADR-059 §5): a rekordbox
+    /// hot cue in D to H that the stick no longer carries is retracted, as A to C are.
     #[test]
-    fn a_stick_import_never_retracts_the_cues_it_cannot_express() {
+    fn a_stick_import_retracts_a_rekordbox_hot_cue_in_slot_d_to_h_the_stick_dropped() {
         let hot = |num: i32, start_seconds: f64| PositionMark {
             name: String::new(),
             mark_type: 0,
@@ -3123,8 +3122,8 @@ mod enrich_tests {
         );
         assert_eq!(
             report.facts.cues,
-            tally(2, 0),
-            "the old A is retracted and the moved one written"
+            tally(3, 0),
+            "the old A and the dropped D are retracted and the moved A written"
         );
         let requests = lib.writes();
         let retracted: Vec<u32> = requests[before..]
@@ -3141,7 +3140,7 @@ mod enrich_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(retracted, vec![1_000], "only A; D (2000 ms) stays");
+        assert_eq!(retracted, vec![1_000, 2_000], "the old A and the dropped D");
     }
 
     // ── progress, canonical hashes, the stick's warnings ─────────────────────────

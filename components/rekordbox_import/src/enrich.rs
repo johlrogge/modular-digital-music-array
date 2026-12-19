@@ -606,11 +606,11 @@ impl Enricher<'_> {
     /// The cues rekordbox claimed that rekordbox no longer states, and so are retracted: an
     /// import restates rekordbox's cues (ADR-059 §3), so a cue it dropped or moved goes, and the
     /// moved one is written as the new claim. Only rekordbox's claims are looked at: a cue of
-    /// another source stays, and a cue the input cannot express (a stick has hot cues A to C
-    /// only) is not one rekordbox dropped. `copies` are all the rekordbox copies of the library
-    /// track: a cue any of them states stays. A copy whose cues could not be read
-    /// ([`Cues::Unread`]) states nothing and says nothing: when no copy stated its cues,
-    /// nothing is retracted. Retracted first, as a superseded grid is, and listed.
+    /// another source stays. Every slot is stated (hot cues A to H are all editable). `copies`
+    /// are all the rekordbox copies of the library track: a cue any of them states stays. A copy
+    /// whose cues could not be read ([`Cues::Unread`]) states nothing and says nothing: when no
+    /// copy stated its cues, nothing is retracted. Retracted first, as a superseded grid is, and
+    /// listed.
     ///
     /// A claim is stated by an incoming cue of the same kind, label and slot at the same place
     /// ([`states_claim`]); when the grid is rewritten by this import, claims and incoming cues
@@ -642,7 +642,6 @@ impl Enricher<'_> {
         let stale: Vec<ClaimedCue> = t
             .rekordbox_cues
             .iter()
-            .filter(|claim| self.input.states_slot(claim.claimed.index))
             .filter(|claim| {
                 !incoming
                     .iter()
