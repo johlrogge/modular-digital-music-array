@@ -55,7 +55,7 @@ Deno.test("keymap view: after ' or m only the letters that finish it, and it fol
   same([jump.mode, flat(jump)], ["'", ["Then:a-h", "Then:'", "Out:Esc"]]);
   same(jump.groups[0].items[0].label, "jump to cue");
   const set = keymapOf(press("m").state);
-  same([set.mode, flat(set)], ["m", ["Then:a-h", "Out:Esc"]]);
+  same([set.mode, flat(set)], ["m", ["Then:a-h", "Then:m", "Out:Esc"]]);
   same(set.groups[0].items[0].label, "set cue");
   same(keymapOf(press("'a").state).mode, "normal"); // the jump is done
   same(keymapOf(press("T'").state).mode, "'"); // a pending prefix wins over grid mode
@@ -172,11 +172,29 @@ Deno.test("a count before m is ignored: the cue is set once, on the cursor's bea
   same(pendingText(press("16m").state), "m"); // the count is gone as soon as m is typed
 });
 
-Deno.test("m followed by something that is no slot cancels, and that key does nothing; ml and mm are not built", () => {
-  for (const key of ["i", "l", "m", "z", "j", "5", "?", "+", " ", "'"]) {
+Deno.test("m followed by something that is no slot cancels, and that key does nothing; ml is not built", () => {
+  for (const key of ["i", "l", "z", "j", "5", "?", "+", " ", "'"]) {
     const out = press(["m", key]);
     same([key, out.last, out.state], [key, "consumed", initialKeys()]);
   }
+});
+
+Deno.test("mm sets a memory cue on the cursor's beat and d deletes your cues on it; a held key does neither", () => {
+  same(press("mm").last, { cueEdit: "memory" });
+  same(press("mm").state, initialKeys());
+  same(press("d").last, { cueEdit: "delete" });
+  same(press("d").state, initialKeys());
+  same(press("16d").last, { cueEdit: "delete" }); // a count is ignored
+  same(press(["m", k("m", { repeat: true })]).last, "consumed");
+  same(press([k("d", { repeat: true })]).last, "consumed");
+  same(press("md").last, { cue: "D" }); // after m, d is slot D's letter, not a delete
+  same(press("'d").last, { jump: "D" });
+  same(press("Td").last, { cueEdit: "delete" }); // grid mode leaves d working
+  const then = keymapOf(press("m").state);
+  same(flat(then), ["Then:a-h", "Then:m", "Out:Esc"]);
+  same(then.groups[0].items[1].label, "memory cue");
+  const keys = flat(keymapOf(initialKeys()));
+  for (const want of ["Cues:mm", "Cues:d"]) same([want, keys.includes(want)], [want, true]);
 });
 
 Deno.test("a held m or slot letter sets nothing; Esc clears a pending m; m does not touch a jump's ' prefix", () => {
@@ -192,6 +210,7 @@ Deno.test("a held m or slot letter sets nothing; Esc clears a pending m; m does 
 Deno.test("the help lists m and says u undoes grid edits only", () => {
   same(KEYMAP.find((r) => r.keys[0] === "m").effect, "cue");
   same(/grid edits only/.test(KEYMAP.find((r) => r.keys[0] === "u").text), true);
+  same(KEYMAP.some((r) => r.keys[0] === "mm") && KEYMAP.some((r) => r.keys[0] === "d"), true);
 });
 
 Deno.test("Esc clears innermost first: a count or ', then the help, then it leaves", () => {

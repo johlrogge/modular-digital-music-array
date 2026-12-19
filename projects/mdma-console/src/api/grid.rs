@@ -13,8 +13,8 @@ use axum::{
     Json,
 };
 use library_ipc_client::{
-    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueInfo, CueKind, GridBy, GridStep,
-    HotSlot, ProtocolError, TrackInfo,
+    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind, GridBy,
+    GridStep, HotSlot, ProtocolError, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
 use serde::Deserialize;
@@ -130,61 +130,108 @@ pub async fn grid(
     }
 }
 
-/// The cue the browser saw in the slot it sets: where it showed and its label (the slot is the
-/// request's, and it is a hot cue). Absent or null: the slot showed none.
+/// A cue the browser shows, as the timeline gives it (`ApiCue`). A loop's length is not in it.
 #[derive(Debug, Deserialize)]
-pub struct ExpectedCue {
+pub struct SeenCue {
     at_ms: u32,
+    kind: SeenKind,
     #[serde(default)]
     label: Option<String>,
-}
-
-/// The body of `POST /api/tracks/{hash}/cue`.
-#[derive(Debug, Deserialize)]
-pub struct CueSet {
-    /// Hot cue 0 (A) to 7 (H); a slot past H does not parse (422).
-    slot: HotSlot,
-    /// Where the cursor is; the node finds the beat nearest to it.
-    at_ms: u32,
     #[serde(default)]
-    expect: Option<ExpectedCue>,
+    index: Option<u8>,
 }
 
-/// `POST /api/tracks/{hash}/cue` with `{"slot": 0, "at_ms": 3100, "expect": {"at_ms": 1100,
-/// "label": null} | null}` (`ma`: hot cue A on the beat nearest the cursor, ADR-059 §3, expecting
-/// the cue the browser saw in that slot).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SeenKind {
+    Memory,
+    Hot,
+    Loop,
+}
+
+impl From<SeenCue> for CueInfo {
+    fn from(cue: SeenCue) -> Self {
+        Self {
+            position_ms: cue.at_ms,
+            kind: match cue.kind {
+                SeenKind::Memory => CueKind::Memory,
+                SeenKind::Hot => CueKind::Hot,
+                SeenKind::Loop => CueKind::Loop { length_ms: 0 },
+            },
+            label: cue.label,
+            index: cue.index,
+        }
+    }
+}
+
+/// The body of `POST /api/tracks/{hash}/cue`. Each edit says where the cursor is (`at_ms`; the
+/// node finds the beat nearest to it) and the cues the browser shows (`seen`; the node writes
+/// only if they are what shows now).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum CueBody {
+    /// Hot cue 0 (A) to 7 (H) on the cursor's beat; a slot past H does not parse (422).
+    Hot {
+        slot: HotSlot,
+        at_ms: u32,
+        #[serde(default)]
+        seen: Vec<SeenCue>,
+    },
+    /// A memory cue on the cursor's beat.
+    Memory {
+        at_ms: u32,
+        #[serde(default)]
+        seen: Vec<SeenCue>,
+    },
+    /// Delete the user's cues on the cursor's beat.
+    Delete {
+        at_ms: u32,
+        #[serde(default)]
+        seen: Vec<SeenCue>,
+    },
+}
+
+impl CueBody {
+    /// The edit, where it is and the cues the browser showed.
+    fn parts(self) -> (CueEdit, u32, Vec<CueInfo>) {
+        let (edit, at_ms, seen) = match self {
+            Self::Hot { slot, at_ms, seen } => (CueEdit::Hot(slot), at_ms, seen),
+            Self::Memory { at_ms, seen } => (CueEdit::Memory, at_ms, seen),
+            Self::Delete { at_ms, seen } => (CueEdit::Delete, at_ms, seen),
+        };
+        (edit, at_ms, seen.into_iter().map(Into::into).collect())
+    }
+}
+
+/// `POST /api/tracks/{hash}/cue` with `{"op": "hot", "slot": 0, "at_ms": 3100, "seen": [<the cues
+/// shown, as the timeline gives them>]}` (`ma`: hot cue A on the beat nearest the cursor),
+/// `{"op": "memory", "at_ms": ..., "seen": ...}` (`mm`) or `{"op": "delete", ...}` (`d`: delete
+/// the user's cues on it), ADR-059 §3.
 ///
 /// Replies as the grid edit does: 200 `{grid, cues}` (what shows now); 409 `{error, reason:
-/// "cue_changed", grid, cues}` when the cue shown in the slot is not the one `expect` names
-/// (nothing was written); 422 `{error, reason: "no_grid"}` for a track with no grid; 404 for a
-/// track the library does not know; otherwise the library failure's status.
+/// "cue_changed", grid, cues}` when `seen` is not what shows (nothing was written); 422 `{error,
+/// reason: "no_grid"}` for a track with no grid, `"no_cue_here"` for a delete of a beat with no
+/// cue of the user's; 404 for a track the library does not know; otherwise the library
+/// failure's status.
 pub async fn cue(
     State(state): State<Arc<AppState>>,
     Path(hash): Path<String>,
-    Json(set): Json<CueSet>,
+    Json(body): Json<CueBody>,
 ) -> Response {
     let hash = ContentHash::new(hash);
-    match lib(&state, move |backend| set_cue(backend, &hash, set)).await {
+    match lib(&state, move |backend| edit_cue(backend, &hash, body)).await {
         Ok(reply) => reply_response(reply),
         Err(response) => response,
     }
 }
 
-fn set_cue(backend: &LibraryBackend, hash: &ContentHash, set: CueSet) -> Reply {
+fn edit_cue(backend: &LibraryBackend, hash: &ContentHash, body: CueBody) -> Reply {
     let track = match backend.get_track(hash) {
         Ok(track) => track,
         Err(e) => return track_path_failed(&e),
     };
-    let expect = set.expect.map(|e| CueInfo {
-        position_ms: e.at_ms,
-        kind: CueKind::Hot,
-        label: e.label,
-        index: Some(set.slot.get()),
-    });
-    grid_reply(
-        &track,
-        backend.set_user_cue(hash, set.slot, set.at_ms, expect.as_ref()),
-    )
+    let (edit, at_ms, seen) = body.parts();
+    grid_reply(&track, backend.edit_user_cue(hash, edit, at_ms, &seen))
 }
 
 /// What the node is asked to write for an edit.
@@ -299,6 +346,7 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
             changed("cue_changed", shown, by, cues)
         }
         ClientError::Protocol(ProtocolError::NoGrid) => with_reason("no_grid", None),
+        ClientError::Protocol(ProtocolError::NoCueHere) => with_reason("no_cue_here", None),
         ClientError::Protocol(ProtocolError::NothingBeneath) => {
             with_reason("nothing_beneath", None)
         }
@@ -315,7 +363,7 @@ mod tests {
         bare_track, body_json, library_ok, send_post_json, test_app_with, FakeGateway,
     };
     use gateway_client::{GatewayRequest, GatewayResponse, LibraryRequest, LibraryResponse};
-    use library_ipc_client::{CueInfo, CueKind, DurationSeconds, GridBy, TrackInfo};
+    use library_ipc_client::{CueEdit, CueInfo, CueKind, DurationSeconds, GridBy, TrackInfo};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -365,7 +413,7 @@ mod tests {
                 request:
                     request @ (LibraryRequest::SetUserGrid { .. }
                     | LibraryRequest::StepUserGrid { .. }
-                    | LibraryRequest::SetUserCue { .. }),
+                    | LibraryRequest::EditUserCue { .. }),
             } => {
                 record.lock().unwrap().push(request.clone());
                 library_ok(set.clone())
@@ -427,93 +475,115 @@ mod tests {
         }
     }
 
-    /// `ma`: the browser says the slot, where the cursor is and the cue it saw in that slot; the
-    /// node finds the beat and answers the grid and the cues as they show, like a grid edit.
-    #[tokio::test]
-    async fn a_cue_is_set_expecting_the_cue_the_browser_saw_in_the_slot() {
-        let (gw, sent) = library(Some(grid_at(100)), user_cue_set());
-        let res = post_cue(
-            &gw,
-            json!({"slot": 0, "at_ms": 3100, "expect": {"at_ms": 1200, "label": "Drop"}}),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::OK);
-        let body = body_json(res).await;
-        assert_eq!(body["grid"]["first_beat_ms"], 100);
-        assert_eq!(body["cues"][0]["at_ms"], 3100);
-        assert_eq!(body["cues"][0]["index"], 0);
-        let sent = sent.lock().unwrap();
-        let [LibraryRequest::SetUserCue {
-            slot,
-            position_ms,
-            expect,
-            ..
-        }] = sent.as_slice()
-        else {
-            panic!("one SetUserCue, got {sent:?}");
-        };
-        assert_eq!((slot.get(), *position_ms), (0, 3100));
-        assert_eq!(
-            *expect,
-            Some(CueInfo {
-                position_ms: 1200,
-                kind: CueKind::Hot,
-                label: Some("Drop".to_owned()),
-                index: Some(0),
-            })
-        );
+    /// The cues the browser shows, as the timeline gives them (what every cue edit echoes).
+    fn shown_json() -> serde_json::Value {
+        json!([
+            {"at_ms": 3100, "kind": "memory", "label": null, "index": null},
+            {"at_ms": 1100, "kind": "hot", "label": "Drop", "index": 0},
+            {"at_ms": 900, "kind": "loop", "label": null, "index": null},
+        ])
     }
 
+    /// `ma`, `mm` and `d`: the browser says what it wants, where the cursor is and the cues it
+    /// shows; the node finds the beat and answers the grid and the cues as they show, like a
+    /// grid edit. A loop's length is not in the timeline, so it goes as 0.
     #[tokio::test]
-    async fn an_empty_slot_is_expected_as_none() {
+    async fn a_cue_edit_says_the_cursor_and_the_cues_the_browser_shows() {
         let (gw, sent) = library(Some(grid_at(100)), user_cue_set());
-        for body in [
-            json!({"slot": 3, "at_ms": 3100, "expect": null}),
-            json!({"slot": 3, "at_ms": 3100}),
+        for (body, edit) in [
+            (
+                json!({"op": "hot", "slot": 2}),
+                CueEdit::Hot(HotSlot::new(2).unwrap()),
+            ),
+            (json!({"op": "memory"}), CueEdit::Memory),
+            (json!({"op": "delete"}), CueEdit::Delete),
         ] {
-            assert_eq!(post_cue(&gw, body).await.status(), StatusCode::OK);
+            let mut body = body;
+            body["at_ms"] = json!(3100);
+            body["seen"] = shown_json();
+            let res = post_cue(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{body}");
+            let reply = body_json(res).await;
+            assert_eq!(reply["grid"]["first_beat_ms"], 100, "{body}");
+            assert_eq!(reply["cues"][0]["at_ms"], 3100, "{body}");
+            assert_eq!(reply["cues"][0]["index"], 0, "{body}");
+            let sent = sent.lock().unwrap();
+            let Some(LibraryRequest::EditUserCue {
+                edit: sent_edit,
+                position_ms,
+                seen,
+                ..
+            }) = sent.last()
+            else {
+                panic!("an EditUserCue, got {sent:?}");
+            };
+            assert_eq!((*sent_edit, *position_ms), (edit, 3100), "{body}");
+            assert_eq!(seen.len(), 3, "{body}");
+            assert_eq!(seen[1].label.as_deref(), Some("Drop"));
+            assert_eq!(seen[1].kind, CueKind::Hot);
+            assert_eq!(seen[2].kind, CueKind::Loop { length_ms: 0 });
         }
-        let sent = sent.lock().unwrap();
-        assert!(sent.iter().all(|r| matches!(
-            r,
-            LibraryRequest::SetUserCue { slot, expect: None, .. } if slot.get() == 3
-        )));
-        assert_eq!(sent.len(), 2);
     }
 
-    /// There is no slot past H: the body does not parse (422), and nothing reaches the node.
+    /// The cues the browser shows may be left out (none shown); a body that is not an edit is a
+    /// 422, and nothing reaches the node. There is no slot past H.
     #[tokio::test]
-    async fn a_slot_past_h_is_a_422_and_reaches_no_one() {
+    async fn the_cues_shown_may_be_left_out_and_a_bad_edit_is_a_422() {
         let (gw, sent) = library(Some(grid_at(100)), user_cue_set());
+        let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [LibraryRequest::EditUserCue { seen, .. }] if seen.is_empty()
+        ));
+        let mut bad = vec![
+            json!({"op": "shrug", "at_ms": 3100}),
+            json!({"op": "memory"}),
+            json!({"op": "hot", "at_ms": 3100}),
+            json!({"slot": 0, "at_ms": 3100}), // the old shape: no op
+            json!({"op": "delete", "at_ms": 1, "seen": [{"at_ms": 1, "kind": "wild"}]}),
+        ];
         for slot in [json!(8), json!(-1), json!("A"), json!(256)] {
-            let res = post_cue(&gw, json!({"slot": slot, "at_ms": 3100})).await;
-            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{slot}");
+            bad.push(json!({"op": "hot", "slot": slot, "at_ms": 3100}));
         }
-        assert!(sent.lock().unwrap().is_empty());
+        for body in bad {
+            let res = post_cue(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 
-    /// A cue that changed under the edit is a 409 with what shows now, never a 200.
+    /// Cues that changed under the edit are a 409 with what shows now, a delete of nothing a
+    /// 422, never a 200.
     #[tokio::test]
-    async fn a_changed_cue_is_a_409_with_what_shows_now() {
+    async fn changed_cues_are_a_409_and_nothing_to_delete_a_422_never_a_200() {
         let changed = LibraryResponse::Error(ProtocolError::CueChanged {
             shown: Some(grid_at(100)),
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
-        let res = post_cue(&gw, json!({"slot": 0, "at_ms": 3100})).await;
-        assert_eq!(res.status(), StatusCode::CONFLICT);
-        let body = body_json(res).await;
-        assert_eq!(body["reason"], "cue_changed");
-        assert_eq!(body["grid"]["first_beat_ms"], 100);
-        assert_eq!(body["cues"][0]["at_ms"], 1250);
-        assert!(body["error"].is_string());
-    }
-
-    #[tokio::test]
-    async fn a_cue_on_a_track_without_a_grid_is_a_422() {
+        for body in [
+            json!({"op": "hot", "slot": 0, "at_ms": 3100}),
+            json!({"op": "delete", "at_ms": 3100}),
+        ] {
+            let res = post_cue(&gw, body).await;
+            assert_eq!(res.status(), StatusCode::CONFLICT);
+            let reply = body_json(res).await;
+            assert_eq!(reply["reason"], "cue_changed");
+            assert_eq!(reply["grid"]["first_beat_ms"], 100);
+            assert_eq!(reply["cues"][0]["at_ms"], 1250);
+            assert!(reply["error"].is_string());
+        }
+        let (gw, _) = library(
+            Some(grid_at(100)),
+            LibraryResponse::Error(ProtocolError::NoCueHere),
+        );
+        let res = post_cue(&gw, json!({"op": "delete", "at_ms": 3100})).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body_json(res).await["reason"], "no_cue_here");
         let (gw, _) = library(None, LibraryResponse::Error(ProtocolError::NoGrid));
-        let res = post_cue(&gw, json!({"slot": 0, "at_ms": 3100})).await;
+        let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100})).await;
         assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body_json(res).await["reason"], "no_grid");
     }

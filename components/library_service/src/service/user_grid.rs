@@ -1,5 +1,5 @@
 //! The user's edits of a track: the grid (`SetUserGrid`, ADR-059 §5) and its history
-//! (`StepUserGrid`, §6), and hot cues (`SetUserCue`, see `user_cue.rs`). What is written is the
+//! (`StepUserGrid`, §6), and cues (`EditUserCue`, see `user_cue.rs`). What is written is the
 //! projection's decision (`IndexedTrackInfo::plan_user_grid`, `plan_grid_step`, `plan_user_cue`):
 //! a `UserEdit`, written by the one [`LibraryService::write_user_edit`].
 //!

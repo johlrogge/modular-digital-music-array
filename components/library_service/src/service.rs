@@ -2478,12 +2478,12 @@ impl LibraryService {
                 }
             }
 
-            LibraryRequest::SetUserCue {
+            LibraryRequest::EditUserCue {
                 hash,
-                slot,
+                edit,
                 position_ms,
-                expect,
-            } => match self.set_user_cue(&hash, slot, position_ms, expect) {
+                seen,
+            } => match self.edit_user_cue(&hash, edit, position_ms, seen) {
                 Ok(ShownGrid { shown, by, cues }) => {
                     LibraryResponse::UserGridSet { shown, by, cues }
                 }
@@ -8256,13 +8256,13 @@ mod tests {
         hash: &ContentHash,
         slot: u8,
         position_ms: u32,
-        expect: Option<crate::ipc::CueInfo>,
+        seen: Vec<crate::ipc::CueInfo>,
     ) -> LibraryResponse {
-        service.handle_request(LibraryRequest::SetUserCue {
+        service.handle_request(LibraryRequest::EditUserCue {
             hash: hash.clone(),
-            slot: music_facts::HotSlot::new(slot).unwrap(),
+            edit: crate::ipc::CueEdit::Hot(music_facts::HotSlot::new(slot).unwrap()),
             position_ms,
-            expect,
+            seen,
         })
     }
 
@@ -8306,7 +8306,7 @@ mod tests {
         assert!(matches!(wrote, LibraryResponse::FactWritten));
         assert_eq!(shown_cues(&service, &hash), vec![rekordbox_a.clone()]);
 
-        let set = set_user_cue(&service, &hash, 0, beat(5), Some(rekordbox_a.clone()));
+        let set = set_user_cue(&service, &hash, 0, beat(5), vec![rekordbox_a.clone()]);
         assert!(matches!(
             &set,
             LibraryResponse::UserGridSet { cues, .. } if *cues == vec![hot_cue_info(beat(5), 0)]
@@ -8314,7 +8314,7 @@ mod tests {
         assert_eq!(shown_cues(&service, &hash), vec![hot_cue_info(beat(5), 0)]);
 
         // A stale view of the slot (rekordbox's cue is no longer what shows): refused.
-        let stale = set_user_cue(&service, &hash, 0, beat(7), Some(rekordbox_a));
+        let stale = set_user_cue(&service, &hash, 0, beat(7), vec![rekordbox_a]);
         assert!(matches!(
             stale,
             LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
@@ -8322,7 +8322,7 @@ mod tests {
         ));
 
         // Replaced, not added: still one cue in the slot, on the new beat.
-        set_user_cue(&service, &hash, 0, beat(7), Some(hot_cue_info(beat(5), 0)));
+        set_user_cue(&service, &hash, 0, beat(7), vec![hot_cue_info(beat(5), 0)]);
         assert_eq!(shown_cues(&service, &hash), vec![hot_cue_info(beat(7), 0)]);
 
         // The cue follows its beat through a grid edit.
@@ -8333,17 +8333,78 @@ mod tests {
         );
     }
 
+    fn edit_user_cues(
+        service: &LibraryService,
+        hash: &ContentHash,
+        edit: crate::ipc::CueEdit,
+        position_ms: u32,
+    ) -> LibraryResponse {
+        let seen = shown_cues(service, hash);
+        service.handle_request(LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit,
+            position_ms,
+            seen,
+        })
+    }
+
+    /// ADR-059 §3, C2: a memory cue on the beat, a second one writes nothing, delete takes the
+    /// user's cues of the beat and refuses where there are none.
+    #[test]
+    fn a_memory_cue_is_set_and_deleted_on_its_beat() {
+        use crate::ipc::CueEdit::{Delete, Memory};
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_c", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        let memory = |at| crate::ipc::CueInfo {
+            position_ms: at,
+            kind: music_facts::CueKind::Memory,
+            label: None,
+            index: None,
+        };
+        let set = edit_user_cues(&service, &hash, Memory, beat(3) + 40);
+        assert!(matches!(
+            &set,
+            LibraryResponse::UserGridSet { cues, .. } if *cues == vec![memory(beat(3))]
+        ));
+        edit_user_cues(&service, &hash, Memory, beat(3));
+        assert_eq!(shown_cues(&service, &hash), vec![memory(beat(3))]);
+        let nothing = edit_user_cues(&service, &hash, Delete, beat(4));
+        assert!(matches!(
+            nothing,
+            LibraryResponse::Error(ProtocolError::NoCueHere)
+        ));
+        // A client that saw no cue there is refused, with what shows.
+        let stale = service.handle_request(LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit: Delete,
+            position_ms: beat(3),
+            seen: vec![],
+        });
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
+                if cues == vec![memory(beat(3))]
+        ));
+        let deleted = edit_user_cues(&service, &hash, Delete, beat(3));
+        assert!(matches!(
+            deleted,
+            LibraryResponse::UserGridSet { cues, .. } if cues.is_empty()
+        ));
+        assert!(shown_cues(&service, &hash).is_empty());
+    }
+
     #[test]
     fn a_user_cue_needs_a_grid_and_a_known_track() {
         let (service, _metadata_dir, _acid) = make_empty_service();
         let bare = ContentHash::new("sha256:user_cue_b");
         seed_track(&service, &bare, "Bare");
         assert!(matches!(
-            set_user_cue(&service, &bare, 0, 1_000, None),
+            set_user_cue(&service, &bare, 0, 1_000, vec![]),
             LibraryResponse::Error(ProtocolError::NoGrid)
         ));
         assert!(matches!(
-            set_user_cue(&service, &ContentHash::new("sha256:nope"), 0, 1_000, None),
+            set_user_cue(&service, &ContentHash::new("sha256:nope"), 0, 1_000, vec![]),
             LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
         ));
     }

@@ -14,7 +14,7 @@ import { altGr, typedKey } from "./keys.js";
  * `label` names the keys in the help when they do not show (Space).
  * The keymap shown under the editor (keymapOf) is drawn from the same rows: `group` (Move, Cues, Play, Grid, Edit, View)
  * and `short` (a few words) name a row in it. `always` rows show in every mode.
- * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { grid: string, dir?: number, step?: number } }[]}
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { cueEdit: string } | { grid: string, dir?: number, step?: number } }[]}
  */
 export const KEYMAP = [
   { keys: ["j"], text: "Beat back", group: "Move", short: "beat back", effect: { move: "beat", dir: -1 } },
@@ -29,6 +29,8 @@ export const KEYMAP = [
   { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
   { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
   { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", group: "Cues", short: "set cue", effect: "cue" },
+  { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing", group: "Cues", short: "memory cue" },
+  { keys: ["d"], text: "Delete your cues (hot and memory) on the cursor's beat; rekordbox's stay, and one your hot cue hid shows again. Put a deleted cue back with mm or ma to mh (cue undo comes later)", group: "Cues", short: "delete cue", effect: { cueEdit: "delete" } },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and ma to mh act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
@@ -43,7 +45,7 @@ export const KEYMAP = [
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", group: "Grid", short: "bar start", effect: { grid: "bar" } },
   { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", group: "Grid", short: "phrase start", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", group: "Grid", short: "revert", effect: { grid: "revert" } },
-  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode; u undoes grid edits only, not hot cues you set", group: "Edit", short: "undo", effect: { grid: "undo" } },
+  { keys: ["u"], text: "Undo the last grid edit, as far back as the node remembers it (the cues follow), in or out of grid mode; u undoes grid edits only, not cues you set or deleted", group: "Edit", short: "undo", effect: { grid: "undo" } },
   { keys: ["U"], text: "Redo the grid edit undone, until you make a new edit", group: "Edit", short: "redo", effect: { grid: "redo" } },
   { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
 ];
@@ -69,7 +71,7 @@ export function keymapOf(state) {
   /** @param {{ name: string, items: { keys: string, label: string }[] }[]} groups */
   const withAlways = (groups) => ({ mode, groups: [...groups, { name: "Out", items: KEYMAP.filter((r) => r.always).map(item) }] });
   if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "mark") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
-  if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }] }]);
+  if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, { keys: "m", label: shortOf((r) => r.keys[0] === "mm") }] }]);
   const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
   const rows = KEYMAP.filter((r) => !r.always && (mode === "grid" ? r.mode === "grid" || (!r.mode && !taken(r)) : !r.mode));
   const names = [...new Set(rows.map((r) => r.group))];
@@ -146,7 +148,7 @@ function step(state, k) {
   }
   if (state.pending) {
     const slot = MARK.test(k.key) ? k.key.toUpperCase() : null;
-    if (state.pending === "m") return { state: after, effect: slot ? { cue: slot } : "consumed" };
+    if (state.pending === "m") return { state: after, effect: k.key === "m" ? { cueEdit: "memory" } : slot ? { cue: slot } : "consumed" };
     const jump = k.key === "'" ? "back" : slot;
     return { state: after, effect: jump ? { jump } : "consumed" };
   }

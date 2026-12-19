@@ -561,6 +561,7 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::RecordingOutsideRecordings { .. }
             | ProtocolError::InvalidFact { .. }
             | ProtocolError::NoGrid
+            | ProtocolError::NoCueHere
             | ProtocolError::NothingBeneath
             | ProtocolError::NothingToUndo
             | ProtocolError::NothingToRedo,
