@@ -207,10 +207,25 @@ export function pagesOf(win, widthPx, durationMs) {
   if (!(to > from)) return [];
   const first = Math.floor(from / pageMs);
   const last = Math.ceil(to / pageMs) - 1;
+  const scroll = scrollOf(win, widthPx);
   return Array.from({ length: last - first + 1 }, (_, i) => {
     const p = first + i;
-    return { startSec: (p * pageMs) / 1000, endSec: ((p + 1) * pageMs) / 1000, x: Math.round(xOf(p * pageMs, win, widthPx)) };
+    return { startSec: (p * pageMs) / 1000, endSec: ((p + 1) * pageMs) / 1000, x: scroll.snapped(p * pageMs) };
   });
+}
+
+/**
+ * Where times fall along the view for a window, with the scroll snapped to whole device px once: `origin` is the only
+ * rounding of the scroll, and every element is placed relative to it. `at(ms)` is exact (what a line, the cursor or a
+ * cue is drawn from; paintScroll snaps each by its own centre), `snapped(ms)` is whole px (a page is a bitmap: it is
+ * blitted on a pixel). As the view scrolls, everything then moves together: a line never changes its distance to
+ * a page or to another line by a pixel.
+ * @param {Window} win @param {number} widthPx
+ */
+export function scrollOf(win, widthPx) {
+  const perMs = widthPx / (win.toMs - win.fromMs);
+  const origin = Math.round(win.fromMs * perMs);
+  return { at: (/** @type {number} */ ms) => ms * perMs - origin, snapped: (/** @type {number} */ ms) => Math.round(ms * perMs) - origin };
 }
 
 /**
@@ -263,8 +278,8 @@ export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
   return lines.sort((a, b) => a.ms - b.ms);
 }
 
-/** @param {number | null | undefined} ms @param {Window} win @param {number} widthPx The x of a time that is in the window, else null (also for no time). */
-const placed = (ms, win, widthPx) => (typeof ms === "number" && ms >= win.fromMs && ms <= win.toMs ? { x: Math.round(xOf(ms, win, widthPx)) } : null);
+/** The exact x (see scrollOf) of a time that is in the window, else null (also for no time). @param {number | null | undefined} ms @param {Window} win @param {{ at: (ms: number) => number }} scroll */
+const placed = (ms, win, scroll) => (typeof ms === "number" && ms >= win.fromMs && ms <= win.toMs ? { x: scroll.at(ms) } : null);
 
 /**
  * Where the cursor is in the grid, as "bar.beat" (bar 1 beat 1 is the grid's beat 1): the beat it is in, counted
@@ -377,14 +392,13 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null }} view
  */
 export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null }) {
+  const scroll = scrollOf(win, widthPx); // the one rounding of the scroll; every x below is relative to it and exact (paintScroll snaps each by its centre)
   return {
-    head: placed(head, win, widthPx),
-    cursor: placed(cursorMs, win, widthPx),
-    beatOne: placed(grid.beat_one_ms, win, widthPx),
+    head: placed(head, win, scroll),
+    cursor: placed(cursorMs, win, scroll),
+    beatOne: placed(grid.beat_one_ms, win, scroll),
     pages: pagesOf(win, widthPx, durationMs),
-    lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: Math.round(xOf(l.ms, win, widthPx)), kind: l.kind })),
-    cues: cues
-      .filter((c) => c.at_ms >= win.fromMs && c.at_ms <= win.toMs)
-      .map((c) => ({ x: Math.round(xOf(c.at_ms, win, widthPx)), kind: c.kind, text: cueText(c) })),
+    lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),
+    cues: cues.filter((c) => c.at_ms >= win.fromMs && c.at_ms <= win.toMs).map((c) => ({ x: scroll.at(c.at_ms), kind: c.kind, text: cueText(c) })),
   };
 }

@@ -18,12 +18,12 @@
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
 import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
-import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, pendingText } from "./editorKeys.js";
+import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
 import { clockText } from "./format.js";
 import { isPreviewOf, motionTarget, trackTitle } from "./logic.js";
-import { overview, phrasesOf, waveformRow } from "./overview.js";
+import { colourLegend, overview, phrasesOf, profilePicker, waveformRow } from "./overview.js";
 import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
 import { releaseTimeline, withTimeline } from "./timeline.js";
@@ -127,12 +127,22 @@ export function openEditor(track, returnFocus) {
   const halfButtons = [-1, 1].map((dir) => h("button", { class: "btn ghost", hidden: true, title: "Shift the grid half a beat " + (dir < 0 ? "earlier (H" : "later (L") + " in grid mode); the cues move with their beats", onclick: () => loaded && editGrid({ grid: "half", dir }) }, [dir < 0 ? "½ beat earlier" : "½ beat later"]));
   const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
   const body = h("div", { class: "ed-overview" }, [h("span", { class: "kicker", text: "Loading" })]);
+  // The keymap under the waveform: the keys of the current mode, from the same KEYMAP as the help.
+  const keymap = h("div", { class: "ed-keymap", role: "group", "aria-labelledby": "ed-km-title" });
+  const drawKeymap = () => {
+    if (keymap.dataset.mode === keymapMode(keys)) return; // only a change of mode changes what it shows
+    const { mode, groups } = keymapOf(keys);
+    keymap.dataset.mode = mode;
+    keymap.replaceChildren(h("span", { class: "ed-km-title", id: "ed-km-title", text: "Keymap" }), ...groups.map((g) => h("div", { class: "ed-km" }, [h("span", { class: "ed-km-name", text: g.name }), ...g.items.map((i) => h("span", { class: "ed-km-key" }, [h("kbd", { text: i.keys }), " " + i.label]))])));
+  };
   const title = trackTitle(track);
   const el = h("div", { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" }, [
     h("header", { class: "ed-head" }, [h("h2", { text: title }), zoomNote, readout, ...halfButtons, clickNote, status, time, h("button", { class: "btn ghost", onclick: () => close(true) }, ["Close (Esc)"])]),
     help,
     body,
+    keymap,
   ]);
+  drawKeymap();
   /** The editor's preview follows the cursor: seek it there (exactly; the node refuses a seek for another track). */
   const followCursor = () => mine && seekTo(cursorMs, { placement: "free", hash: track.hash });
   const moveTo = (ms) => {
@@ -235,6 +245,7 @@ export function openEditor(track, returnFocus) {
     status.textContent = pendingText(keys);
     for (const b of halfButtons) b.hidden = !keys.grid;
     help.hidden = !keys.help;
+    drawKeymap();
     if (out.effect === "none") return; // not ours: its default stays
     e.preventDefault();
     run(out.effect, e.repeat);
@@ -288,8 +299,15 @@ export function openEditor(track, returnFocus) {
       onPick: (frac) => jump(frac * span()),
       onFail,
     });
-    sv = scrollView({ data, spec, span, view: { cursorMs, zoomSec }, onPick: jump, onFail });
-    body.replaceChildren(ov.el, sv.el, ...waveformRow(spec, {}));
+    sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec }, onPick: jump, onFail });
+    // The profile picker and the colour legend under the waveform: a choice redraws the overview, the scrolling view and the legend.
+    const colours = spec.meta ? colourLegend(ov.profile()) : null;
+    const picker = profilePicker(spec, ov.profile(), (profile) => {
+      ov.setProfile(profile);
+      sv.setProfile(profile);
+      colours.show(profile);
+    });
+    body.replaceChildren(ov.el, sv.el, ...waveformRow(spec, { picker, colours: colours && colours.el }));
     ov.start();
     sv.start();
     repaint();

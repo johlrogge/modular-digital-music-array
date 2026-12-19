@@ -546,6 +546,8 @@ export interface DisplayBand {
   name: string;
   /** "#rrggbb" */
   colour: string;
+  /** Where the band sits, worded by the node for a colour legend: "< 265 Hz", "265–760 Hz", "> 2.1 kHz", "bell ~320 Hz". */
+  range: string;
 }
 
 /** A display profile with its server-computed weights (waveform.rs ApiProfile). */

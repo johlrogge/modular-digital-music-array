@@ -39,6 +39,7 @@ The editor is a mode on one track. It is entered from a selected row in any list
 - **The scrolling view** (zoomed in): the multicoloured ADR-054 waveform, beat lines, stronger bar lines, phrase lines, cues and the playhead. Zoomable. The view is centred on the cursor, and while a preview plays on the playhead (the track scrolls continuously under it; the cursor is then drawn where it is, when in the window). The playhead is predicted locally from the node's last reported position and its arrival time, run on by wall-clock time at the playback rate; each new node position is eased in (small drift closes within about 150 ms, no visible jump), and a big difference (seek, restart) snaps. Pause and stop end the prediction.
 - **The overview** (whole track): the zoomed-out waveform, phrase lines and cue markers only, never beats or bars. The playhead, the visible window marked, click to seek.
 - Every line comes from the node (`BeatGrid::lines`, "every n beats from the anchor"). The browser draws what it is given.
+- The scroll is snapped to whole device pixels once, and every element (waveform pages, grid lines, cues, cursor, playhead, beat 1) is placed relative to it: pages are blitted on a pixel and every line is snapped by its own centre, so as the view scrolls nothing changes its distance to anything else by a pixel (lines of different widths do not wobble against each other or against the waveform).
 
 ### 3. Positions sit on beats
 
