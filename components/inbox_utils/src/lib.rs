@@ -135,8 +135,10 @@ pub fn sanitize_filename(s: &str) -> String {
 
 /// Generate a unique path, adding a numeric suffix if a file already exists.
 pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    // (a link, even a dangling one, is a name that is taken)
+    let taken = |path: &Path| std::fs::symlink_metadata(path).is_ok();
     let dest_path = dir.join(filename);
-    if !dest_path.exists() {
+    if !taken(&dest_path) {
         return dest_path;
     }
 
@@ -148,7 +150,7 @@ pub fn unique_path(dir: &Path, filename: &str) -> PathBuf {
     loop {
         let new_name = format!("{}_{}.{}", stem, counter, ext);
         let new_path = dir.join(&new_name);
-        if !new_path.exists() {
+        if !taken(&new_path) {
             return new_path;
         }
         counter += 1;
@@ -171,6 +173,149 @@ impl ZipLimits {
     };
 }
 
+/// Why a ZIP could not be unpacked.
+#[derive(Debug, thiserror::Error)]
+pub enum ZipError {
+    /// It is no ZIP, or an entry of it cannot be read (a bad checksum, a cut archive).
+    #[error("the ZIP cannot be read: {0}")]
+    Corrupt(String),
+    #[error("the archive holds more than {max} entries")]
+    TooManyEntries { max: usize },
+    #[error("the archive unpacks to more than {max_bytes} bytes")]
+    TooLarge { max_bytes: u64 },
+    #[error("cannot open the archive: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// What ended [`for_each_audio_entry`] before the end: the archive, or the caller.
+#[derive(Debug)]
+pub enum UnpackStop<E> {
+    Zip(ZipError),
+    Stopped(E),
+}
+
+impl<E> From<ZipError> for UnpackStop<E> {
+    fn from(e: ZipError) -> Self {
+        Self::Zip(e)
+    }
+}
+
+/// How an entry's bytes failed to arrive, as [`Counted`] saw it.
+enum Fault {
+    OverLimit,
+    Unreadable(String),
+}
+
+/// An entry's bytes, counted against what the whole archive may unpack to. The bytes are counted
+/// as they arrive, not as the archive declares them, so a lying header cannot get past; no byte
+/// over the limit is ever handed on.
+struct Counted<'a, R> {
+    inner: R,
+    left: &'a std::cell::Cell<u64>,
+    fault: &'a std::cell::RefCell<Option<Fault>>,
+}
+
+impl<R: std::io::Read> std::io::Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf).inspect_err(|e| {
+            *self.fault.borrow_mut() = Some(Fault::Unreadable(e.to_string()));
+        })?;
+        if n as u64 > self.left.get() {
+            *self.fault.borrow_mut() = Some(Fault::OverLimit);
+            return Err(std::io::Error::other("the archive unpacks to too much"));
+        }
+        self.left.set(self.left.get() - n as u64);
+        Ok(n)
+    }
+}
+
+/// Hand each audio entry of the ZIP at `zip_path` to `each`, as its bare file name (the folders
+/// of the archive are dropped) and a reader of its bytes, one after the other, never holding more
+/// than a buffer. What is not audio the library ingests, a dot-file (a macOS `._x.flac`), or an
+/// entry whose name leaves the archive is passed by. `each` stops it by returning an error.
+///
+/// What the archive may hold is `limits`: more entries, or more bytes in all than `max_bytes`
+/// (counted as they are read), end it with the matching [`ZipError`], whatever `each` did with
+/// the bytes it got.
+pub fn for_each_audio_entry<E>(
+    zip_path: &Path,
+    limits: ZipLimits,
+    mut each: impl FnMut(&str, &mut dyn std::io::Read) -> Result<(), E>,
+) -> Result<(), UnpackStop<E>> {
+    let corrupt = |e: zip::result::ZipError| ZipError::Corrupt(e.to_string());
+    let file = std::fs::File::open(zip_path).map_err(ZipError::Io)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(corrupt)?;
+    if archive.len() > limits.max_entries {
+        return Err(ZipError::TooManyEntries {
+            max: limits.max_entries,
+        }
+        .into());
+    }
+
+    let left = std::cell::Cell::new(limits.max_bytes);
+    let fault = std::cell::RefCell::new(None);
+    let faulted = |fault: &std::cell::RefCell<Option<Fault>>| {
+        fault.borrow_mut().take().map(|f| match f {
+            Fault::OverLimit => ZipError::TooLarge {
+                max_bytes: limits.max_bytes,
+            },
+            Fault::Unreadable(why) => ZipError::Corrupt(why),
+        })
+    };
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(corrupt)?;
+        if entry.is_dir() {
+            continue;
+        }
+        // (an entry whose name leaves the archive has no enclosed name)
+        let Some(path) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some(name) = path.file_name().and_then(|f| f.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') || !is_ingestible_audio(Path::new(&name)) {
+            tracing::debug!(path = %path.display(), "Skipping what is no ingestible audio");
+            continue;
+        }
+        let mut reader = Counted {
+            inner: entry,
+            left: &left,
+            fault: &fault,
+        };
+        let outcome = each(&name, &mut reader);
+        if let Some(zip) = faulted(&fault) {
+            return Err(zip.into());
+        }
+        outcome.map_err(UnpackStop::Stopped)?;
+    }
+    Ok(())
+}
+
+/// The folder a ZIP's files go into: the ZIP's own name without the extension (`Album.zip` is
+/// `Album`). The one rule, for the CLI's report and the node's inbox alike.
+pub fn zip_folder_name(zip_name: &Path) -> Option<&std::ffi::OsStr> {
+    zip_name.file_stem()
+}
+
+/// Make a new file called `name` in `dir`, or the first of `name`, `name_1`, ... that is free.
+/// The file is created exclusively, so nothing that is there (or a link in its place) is
+/// written through.
+fn create_unique(dir: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+    loop {
+        let path = unique_path(dir, name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Extract audio files from a ZIP archive to the output directory.
 /// Returns the list of extracted file paths. An archive past [`ZipLimits::DEFAULT`] is
 /// refused as `InvalidData`.
@@ -178,81 +323,34 @@ pub fn extract_zip(zip_path: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, s
     extract_zip_within(zip_path, output_dir, ZipLimits::DEFAULT)
 }
 
-/// [`extract_zip`] with the limits given. The bytes are counted as they are written, not
-/// as the archive declares them, so a lying header cannot get past.
+/// [`extract_zip`] with the limits given. Whatever fails, no file of this call is left.
 pub fn extract_zip_within(
     zip_path: &Path,
     output_dir: &Path,
     limits: ZipLimits,
 ) -> Result<Vec<PathBuf>, std::io::Error> {
-    use std::io::Read;
-
-    let too_big = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidData, what);
-    let file = std::fs::File::open(zip_path)?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    if archive.len() > limits.max_entries {
-        return Err(too_big(format!(
-            "the archive holds more than {} entries",
-            limits.max_entries
-        )));
+    let mut extracted: Vec<PathBuf> = Vec::new();
+    let result = for_each_audio_entry(zip_path, limits, |name, reader| {
+        let (mut out, path) = create_unique(output_dir, name)?;
+        extracted.push(path.clone());
+        std::io::copy(reader, &mut out)?;
+        tracing::info!(dest = %path.display(), "Extracted audio file");
+        Ok::<(), std::io::Error>(())
+    });
+    match result {
+        Ok(()) => Ok(extracted),
+        Err(stop) => {
+            for path in &extracted {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(match stop {
+                UnpackStop::Zip(ZipError::Io(e)) | UnpackStop::Stopped(e) => e,
+                UnpackStop::Zip(zip) => {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, zip.to_string())
+                }
+            })
+        }
     }
-
-    let mut extracted = Vec::new();
-    let mut written_total = 0u64;
-
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        // Skip directories
-        if entry.is_dir() {
-            continue;
-        }
-
-        let entry_path = match entry.enclosed_name() {
-            Some(p) => p.to_path_buf(),
-            None => continue, // Skip entries with invalid paths
-        };
-
-        // Only extract ingestible audio files
-        if !is_ingestible_audio(&entry_path) {
-            tracing::debug!(path = %entry_path.display(), "Skipping non-ingestible file");
-            continue;
-        }
-
-        // Use just the filename, not the full path from the ZIP
-        let filename = match entry_path.file_name().and_then(|f| f.to_str()) {
-            Some(f) => f.to_string(),
-            None => continue,
-        };
-
-        let final_path = unique_path(output_dir, &filename);
-
-        // Extract the file
-        let mut outfile = std::fs::File::create(&final_path)?;
-        let room = limits.max_bytes - written_total;
-        let written = std::io::copy(&mut (&mut entry).take(room.saturating_add(1)), &mut outfile)?;
-        if written > room {
-            drop(outfile);
-            let _ = std::fs::remove_file(&final_path);
-            return Err(too_big(format!(
-                "the archive unpacks to more than {} bytes",
-                limits.max_bytes
-            )));
-        }
-        written_total += written;
-
-        tracing::info!(
-            source = %entry_path.display(),
-            dest = %final_path.display(),
-            "Extracted audio file"
-        );
-        extracted.push(final_path);
-    }
-
-    Ok(extracted)
 }
 
 #[cfg(test)]
@@ -468,6 +566,102 @@ mod tests {
             .map(|e| e.unwrap().metadata().unwrap().len())
             .sum();
         assert!(written <= 150_000, "{written}");
+    }
+
+    #[test]
+    fn the_entries_of_a_zip_are_audio_by_bare_name_without_dot_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        zip_of(
+            &zip_path,
+            &[
+                ("Album/01 One.flac", b"fLaC1"),
+                ("__MACOSX/Album/._01 One.flac", b"junk"),
+                ("Album/cover.jpg", b"img"),
+                ("Album/.hidden.flac", b"fLaC2"),
+            ],
+        );
+        let mut seen = Vec::new();
+        for_each_audio_entry(&zip_path, ZipLimits::DEFAULT, |name, reader| {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(reader, &mut bytes)?;
+            seen.push((name.to_owned(), bytes));
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![("01 One.flac".to_owned(), b"fLaC1".to_vec())]);
+    }
+
+    #[test]
+    fn a_zip_that_is_none_is_corrupt_and_the_limits_have_their_own_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.zip");
+        std::fs::write(&bad, b"not a zip at all").unwrap();
+        let each = |_: &str, _: &mut dyn std::io::Read| Ok::<(), std::io::Error>(());
+        assert!(matches!(
+            for_each_audio_entry(&bad, ZipLimits::DEFAULT, each),
+            Err(UnpackStop::Zip(ZipError::Corrupt(_)))
+        ));
+
+        let zip_path = dir.path().join("a.zip");
+        zip_of(&zip_path, &[("a.flac", &[0u8; 1000]), ("b.flac", b"x")]);
+        let few = ZipLimits {
+            max_entries: 1,
+            max_bytes: u64::MAX,
+        };
+        assert!(matches!(
+            for_each_audio_entry(&zip_path, few, each),
+            Err(UnpackStop::Zip(ZipError::TooManyEntries { max: 1 }))
+        ));
+        let small = ZipLimits {
+            max_entries: 10,
+            max_bytes: 10,
+        };
+        let read_all = |_: &str, reader: &mut dyn std::io::Read| {
+            std::io::copy(reader, &mut std::io::sink()).map(|_| ())
+        };
+        assert!(matches!(
+            for_each_audio_entry(&zip_path, small, read_all),
+            Err(UnpackStop::Zip(ZipError::TooLarge { max_bytes: 10 }))
+        ));
+    }
+
+    #[test]
+    fn extract_zip_removes_what_it_unpacked_when_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        zip_of(&zip_path, &[("a.flac", b"fLaC"), ("b.flac", &[0u8; 1000])]);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let limits = ZipLimits {
+            max_entries: 10,
+            max_bytes: 100,
+        };
+        assert!(extract_zip_within(&zip_path, &out, limits).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn extract_zip_never_writes_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        zip_of(&zip_path, &[("a.flac", b"fLaC")]);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&elsewhere, out.join("a.flac")).unwrap();
+        let extracted = extract_zip(&zip_path, &out).unwrap();
+        assert!(!elsewhere.exists(), "nothing is written through the link");
+        assert_eq!(extracted, vec![out.join("a_1.flac")]);
+    }
+
+    #[test]
+    fn a_zip_goes_to_the_folder_of_its_name() {
+        assert_eq!(
+            zip_folder_name(Path::new("dir/Album.v2.zip")),
+            Some(std::ffi::OsStr::new("Album.v2"))
+        );
     }
 
     #[test]

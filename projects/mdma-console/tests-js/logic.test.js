@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
@@ -226,14 +226,38 @@ Deno.test("meta line: missing fields leave no gaps or separators", () => {
   eq(metaLine(null, "", "1:00"), "");
 });
 
-Deno.test("upload rows: a file is ok unless it carries an error", () => {
-  const rows = uploadRows({ files: [{ file: "a.flac", success: true }, { file: "b.txt", error: "Not a supported audio file or ZIP" }] });
-  eq(JSON.stringify(rows), JSON.stringify([{ name: "a.flac", ok: true, text: "Added to the inbox" }, { name: "b.txt", ok: false, text: "Not a supported audio file or ZIP" }]));
+Deno.test("upload path: the file's name, or its folder path, below the inbox route, each part encoded", () => {
+  eq(uploadPath({ name: "a b.flac" }), "/api/inbox/files/a%20b.flac");
+  eq(uploadPath({ name: "01.flac", webkitRelativePath: "" }), "/api/inbox/files/01.flac");
+  eq(uploadPath({ name: "01 T#.flac", webkitRelativePath: "Friday/Disc 1/01 T#.flac" }), "/api/inbox/files/Friday/Disc%201/01%20T%23.flac");
 });
 
-Deno.test("upload rows: anything but a files list is no rows", () => {
-  eq(uploadRows(null).length, 0);
-  eq(uploadRows({}).length, 0);
+Deno.test("upload row: an audio file is added to the inbox", () => {
+  eq(JSON.stringify(uploadRow("a.flac", { body: { path: "a.flac" } })), JSON.stringify({ name: "a.flac", ok: true, text: "Added to the inbox" }));
+});
+
+Deno.test("upload row: a ZIP says how many files it added", () => {
+  eq(uploadRow("A.zip", { body: { path: "A", files: ["A/1.flac", "A/2.flac"] } }).text, "Added 2 files to the inbox");
+});
+
+Deno.test("upload name: the folder path of a dropped file, else its name", () => {
+  eq(uploadName({ name: "a.flac" }), "a.flac");
+  eq(uploadName({ name: "a.flac", webkitRelativePath: "" }), "a.flac");
+  eq(uploadName({ name: "a.flac", webkitRelativePath: "F/a.flac" }), "F/a.flac");
+});
+
+Deno.test("too large: said in the node's words before sending, only when the node said its limit", () => {
+  eq(tooLarge({ size: 5 }, 4), "a file may have at most 4 bytes, this one has 5");
+  eq(tooLarge({ size: 4 }, 4), null);
+  eq(tooLarge({ size: 5 }, undefined), null);
+  eq(tooLarge({ size: 5 }, null), null);
+});
+
+Deno.test("upload row: a refusal carries the node's reason, not a transport error", () => {
+  const row = uploadRow("b.txt", { error: { status: 415, body: { error: "the name is not that of an audio file the library takes" } } });
+  eq(JSON.stringify(row), JSON.stringify({ name: "b.txt", ok: false, text: "the name is not that of an audio file the library takes" }));
+  eq(uploadRow("big.flac", { error: { status: 413, body: { error: "a file may have at most 4294967296 bytes" } } }).text, "a file may have at most 4294967296 bytes");
+  eq(uploadRow("a.flac", { error: { status: 0, body: { error: "offline" } } }).text, "The node did not answer.");
 });
 
 Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {

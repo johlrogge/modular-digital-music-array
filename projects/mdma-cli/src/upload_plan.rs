@@ -70,7 +70,8 @@ pub(crate) fn default_cache_file() -> Option<PathBuf> {
 }
 
 /// What `input` at `path` holds. A ZIP is unpacked first, into a folder inside
-/// `scratch_base`, flat (as the console does: only the audio, by file name).
+/// `scratch_base`, flat (as the console does: only the audio, by file name, in the folder
+/// named for the ZIP).
 pub(crate) fn scan_input(
     path: &Path,
     input: UploadInput,
@@ -96,7 +97,8 @@ pub(crate) fn scan_input(
             _scratch: None,
         }),
         UploadInput::File(Upload::Zip) => {
-            let label = label_of(path.file_stem())?;
+            // (the folder a ZIP's files go into, as the node's inbox names it)
+            let label = label_of(inbox_utils::zip_folder_name(&path))?;
             let scratch = scratch_dir(scratch_base)?;
             inbox_utils::extract_zip(&path, scratch.path())?;
             Ok(Scanned {
