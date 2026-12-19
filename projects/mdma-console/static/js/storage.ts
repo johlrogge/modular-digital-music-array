@@ -1,14 +1,16 @@
-// @ts-check
 // Browser storage that never throws (private mode, quota, no storage at all): what cannot be kept is
 // just not kept. Pure: the storage is looked up when used, never on import.
 
-/** @typedef {{ get: (key: string) => string | null, set: (key: string, value: string) => void, remove: (key: string) => void }} Store */
+export type Store = {
+  get: (key: string) => string | null;
+  set: (key: string, value: string) => void;
+  remove: (key: string) => void;
+};
 
-/**
- * @param {() => Pick<Storage, "getItem" | "setItem" | "removeItem">} [get] where the storage is (the browser's localStorage)
- * @returns {Store}
- */
-export function safeStorage(get = () => localStorage) {
+/** Where the storage is: the browser's localStorage unless a test says otherwise. */
+type StorageSource = () => Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+export function safeStorage(get: StorageSource = () => localStorage): Store {
   return {
     get(key) {
       try {
@@ -35,23 +37,23 @@ export function safeStorage(get = () => localStorage) {
 }
 
 /** localStorage that never throws: a width that cannot be kept is just not kept. */
-export const browserStorage = safeStorage();
+export const browserStorage: Store = safeStorage();
 
 /**
  * One preference of a fixed set of values: `read()` gives the kept one when it is `allowed`, else the
  * `fallback`; `write(v)` keeps `v`.
- * @param {Pick<Store, "get" | "set">} store
- * @param {string} key
- * @param {readonly string[]} allowed
- * @param {string} fallback
  */
-export function pref(store, key, allowed, fallback) {
+export function pref(
+  store: Pick<Store, "get" | "set">,
+  key: string,
+  allowed: readonly string[],
+  fallback: string,
+) {
   return {
-    read() {
+    read(): string {
       const v = store.get(key);
       return v !== null && allowed.includes(v) ? v : fallback;
     },
-    /** @param {string} v */
-    write: (v) => store.set(key, v),
+    write: (v: string): void => store.set(key, v),
   };
 }

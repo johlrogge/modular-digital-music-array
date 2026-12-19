@@ -2,6 +2,8 @@
   "compilerOptions": {
     "checkJs": false,
     "strict": true,
+    "verbatimModuleSyntax": true,
     "lib": ["esnext", "dom", "dom.iterable"]
-  }
+  },
+  "unstable": ["sloppy-imports"]
 }

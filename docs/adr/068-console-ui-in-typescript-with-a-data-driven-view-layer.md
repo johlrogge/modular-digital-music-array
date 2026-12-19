@@ -97,7 +97,11 @@ ADR-067 §9 holds: no frequent action on `[ ] { } \ | ~` or backtick. A key bind
 
 ### 7. Slices
 
-- **S0:** the TS build step (§1), plus one leaf module converted. Pick a pure, already-typed, tested leaf that is not an editor file.
+- **S0 (done, pending merge; D1–D3 still proposed):** the TS build step (§1), plus one leaf module converted. Pick a pure, already-typed, tested leaf that is not an editor file.
+  - `projects/mdma-console/build.rs` runs one esbuild process over every script in `static/` (`--format=esm --target=es2022`, no bundling, `--charset=utf8`, `--legal-comments=none`) and generates the asset table that `assets.rs` includes. The stylesheet is listed in the same table; one walk of `static/` is the only list.
+  - Converted leaf: `storage.js` became `storage.ts` with real types. Importers still write `./storage.js`; Deno resolves it with sloppy imports (`deno.json`).
+  - Measured JS gzip (each file on its own): 259547 B before, 149759 B after esbuild (comments stripped). `JS_BUDGET_GZ` is lowered 254 to 147 KiB.
+  - `scan_imports` needed no change: it accepts what esbuild prints.
 - **S1:** the view layer core (§2, §3), tested with the in-memory shim, plus one small first consumer that is not part of the editor.
 - **S3:** menus and dialogs move onto the overlay stack, behind a shim compatible with today's callers.
 - **S2:** the editor becomes an App, and a page at `#/edit/<hash>` with Back (D6). This comes after the editor's first usable release, and after S3 if D7 applies.
