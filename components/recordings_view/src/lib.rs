@@ -15,8 +15,9 @@ mod text;
 
 pub use capture::{capture_lines, input_lines, session_lines, CaptureState, CaptureView};
 pub use export::{
-    clamped_warning, format_text, found_note, level_text, normalize_text, preset, preset_for,
-    presets, ExportPreset,
+    clamped_warning, export_options, format_text, found_note, level_choices, level_text,
+    normalize_text, normalize_wire, parse_normalize, preset, preset_for, presets, ExportOptions,
+    ExportPreset, LevelChoice,
 };
 pub use import::{
     copying_take, failed_lines, has_plan, header_line, new_takes_line, rate_text, status_lines,
