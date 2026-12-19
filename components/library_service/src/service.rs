@@ -2490,14 +2490,17 @@ impl LibraryService {
                 Err(e) => LibraryResponse::Error(e),
             },
 
-            LibraryRequest::StepUserGrid { hash, step, expect } => {
-                match self.step_user_grid(&hash, step, expect) {
-                    Ok(ShownGrid { shown, by, cues }) => {
-                        LibraryResponse::UserGridSet { shown, by, cues }
-                    }
-                    Err(e) => LibraryResponse::Error(e),
+            LibraryRequest::StepUserGrid {
+                hash,
+                step,
+                expect,
+                seen,
+            } => match self.step_user_grid(&hash, step, expect, seen) {
+                Ok(ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
                 }
-            }
+                Err(e) => LibraryResponse::Error(e),
+            },
 
             LibraryRequest::WriteFact {
                 hash,
@@ -8532,10 +8535,23 @@ mod tests {
         step: crate::ipc::GridStep,
         expect: Option<music_facts::BeatGrid>,
     ) -> LibraryResponse {
+        // The client shows the cues the node shows (the cues are the other tests' business).
+        let seen = shown_cues(service, hash);
+        step_user_grid_seeing(service, hash, step, expect, seen)
+    }
+
+    fn step_user_grid_seeing(
+        service: &LibraryService,
+        hash: &ContentHash,
+        step: crate::ipc::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+        seen: Vec<crate::ipc::CueInfo>,
+    ) -> LibraryResponse {
         service.handle_request(LibraryRequest::StepUserGrid {
             hash: hash.clone(),
             step,
             expect,
+            seen,
         })
     }
 
@@ -8698,6 +8714,141 @@ mod tests {
         assert_eq!(shown_grid(&service, &hash), (Some(111), Some(GridBy::User)));
         step_user_grid(&service, &hash, Redo, Some(bar_grid(111)));
         assert_eq!(shown_grid(&service, &hash), (Some(112), Some(GridBy::User)));
+    }
+
+    /// The editor facts (user cues, grids and step marks) written since the log had `before`
+    /// lines, in order: the operation, a name and the stamp of the batch they were written in
+    /// (ADR-001 amendment (b): one batch, one stamp).
+    fn editor_writes_since(
+        addrs: &AcidAddrs,
+        before: usize,
+    ) -> Vec<(
+        stainless_facts::Operation,
+        &'static str,
+        chrono::DateTime<chrono::Utc>,
+    )> {
+        let (lines, _, _) = owned_stream(addrs);
+        let (facts, _) = parse_lines(lines[before..].iter().map(String::as_str));
+        facts
+            .iter()
+            .filter_map(|f| {
+                let name = match f.value() {
+                    MusicValue::BeatGrid(_) => "grid",
+                    MusicValue::CueOnBeat { .. } => "cue",
+                    MusicValue::UserGridStep(mark) => match mark.step {
+                        crate::ipc::GridStep::Undo => "undo",
+                        crate::ipc::GridStep::Redo => "redo",
+                    },
+                    _ => return None,
+                };
+                Some((f.operation(), name, *f.timestamp()))
+            })
+            .collect()
+    }
+
+    /// ADR-059 §6, ADR-067 C3a through the real write path (ACID): a hot cue, a nudge, a memory
+    /// cue on the hot cue's beat and a delete of both are four edits, so `u` walks four steps
+    /// back and `U` four forward; the delete is one batch of two retracts and its undo one
+    /// batch of two asserts and then the mark, so each is one step; and the position is the
+    /// log's, so a service that folds the log reads it as the live one does.
+    #[test]
+    fn undo_walks_cue_and_grid_edits_one_batch_per_write_through_acid() {
+        use crate::ipc::{
+            CueEdit::{Delete, Memory},
+            GridStep::{Redo, Undo},
+        };
+        use stainless_facts::Operation::{Assert, Retract};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_undo", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        let states = |service: &LibraryService| {
+            service
+                .with_track(&hash, |t| t.editor_states.len())
+                .unwrap()
+        };
+        set_user_cue(&service, &hash, 0, beat(5), vec![]);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        edit_user_cues(&service, &hash, Memory, beat(5) + 10);
+        assert_eq!(shown_cues(&service, &hash).len(), 2);
+
+        let before = owned_stream(&addrs).0.len();
+        let deleted = edit_user_cues(&service, &hash, Delete, beat(5) + 10);
+        assert!(matches!(deleted, LibraryResponse::UserGridSet { .. }));
+        assert!(shown_cues(&service, &hash).is_empty());
+        let writes = editor_writes_since(&addrs, before);
+        assert_eq!(
+            writes.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>(),
+            vec![(Retract, "cue"), (Retract, "cue")]
+        );
+        assert_eq!(writes[0].2, writes[1].2, "d is one retract batch");
+        assert_eq!(states(&service), 4, "four edits, four states");
+
+        let before = owned_stream(&addrs).0.len();
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(101)));
+        let writes = editor_writes_since(&addrs, before);
+        assert_eq!(
+            writes.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>(),
+            vec![(Assert, "cue"), (Assert, "cue"), (Assert, "undo")]
+        );
+        assert_eq!(writes[0].2, writes[1].2, "its undo is one assert batch");
+        assert!(
+            writes[2].2 > writes[1].2,
+            "and the mark, a batch of its own"
+        );
+        assert_eq!(shown_cues(&service, &hash).len(), 2, "one u restores both");
+        assert_eq!(states(&service), 5);
+
+        // The rest of the way back: the memory cue, the nudge, the hot cue.
+        for (seen, cues, grid) in [(101, 1, 101), (101, 1, 100), (100, 0, 100)] {
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(seen)));
+            assert_eq!(shown_cues(&service, &hash).len(), cues);
+            assert_eq!(shown_grid(&service, &hash).0, Some(grid));
+        }
+        assert!(matches!(
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        // And forward again, in order.
+        for (seen, cues, grid) in [(100, 1, 100), (100, 1, 101), (101, 2, 101), (101, 0, 101)] {
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(seen)));
+            assert_eq!(shown_cues(&service, &hash).len(), cues, "redo to {grid}");
+            assert_eq!(shown_grid(&service, &hash).0, Some(grid));
+        }
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(101))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+        assert_eq!(states(&service), 12, "four edits, four undos, four redos");
+    }
+
+    /// A write compares what it was computed from with what shows: cues that changed under an
+    /// unchanged grid refuse the step (`CueChanged`, with what shows), and nothing is written.
+    #[test]
+    fn a_step_against_stale_cues_is_refused_and_writes_nothing() {
+        use crate::ipc::GridStep::{Redo, Undo};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_stale", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        set_user_cue(&service, &hash, 0, beat(5), vec![]);
+        let before = owned_stream(&addrs).0.len();
+        for step in [Undo, Redo] {
+            let refused = step_user_grid_seeing(&service, &hash, step, Some(bar_grid(100)), vec![]);
+            assert!(
+                matches!(
+                    &refused,
+                    LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
+                        if *cues == vec![hot_cue_info(beat(5), 0)]
+                ),
+                "{step:?}: {refused:?}"
+            );
+        }
+        // A grid and cues both wrong: the grid is refused first.
+        let both = step_user_grid_seeing(&service, &hash, Undo, Some(bar_grid(5)), vec![]);
+        assert!(matches!(
+            both,
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+        assert_eq!(owned_stream(&addrs).0.len(), before);
     }
 
     // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------

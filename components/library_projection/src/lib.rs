@@ -315,28 +315,50 @@ impl UserEdit {
     }
 }
 
-/// How the user's grid came to a state of the history: edited (or reverted) by hand, or by a
-/// step of the history that the log marks (ADR-059 §6).
+/// How the user's editor came to a state of the history: edited (a grid or a cue, or a revert)
+/// by hand, or by a step of the history that the log marks (ADR-059 §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GridMove {
+pub enum EditMove {
     Edit,
     Step(music_facts::GridStep),
 }
 
-/// One state of the user's grid history: the user grid the fold held live after a fact that
-/// changed it, `None` for "no user grid" (a revert), and how it came to be.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct UserGridState {
+/// What the user's editing holds: the user's grid (`None` for "no user grid") and the user's
+/// cues that show, each `CueOnBeat` as stored (what a retract names): a memory cue, and the
+/// cue that shows in each hot slot (an older one the user's later cue hides is not held).
+/// The cues are a set: their order says nothing.
+#[derive(Debug, Clone, Default)]
+pub struct UserEditor {
     pub grid: Option<music_facts::BeatGrid>,
-    pub by: GridMove,
+    pub cues: Vec<MusicValue>,
 }
 
-/// The user grids an undo and a redo would write ([`IndexedTrackInfo::grid_history_steps`]):
-/// `None` when there is no step that way, `Some(None)` for a step back to "no user grid".
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GridHistorySteps {
-    pub undo: Option<Option<music_facts::BeatGrid>>,
-    pub redo: Option<Option<music_facts::BeatGrid>>,
+impl PartialEq for UserEditor {
+    fn eq(&self, other: &Self) -> bool {
+        self.grid == other.grid
+            && self.cues.len() == other.cues.len()
+            && self.cues.iter().all(|c| other.cues.contains(c))
+    }
+}
+
+/// One state of the user's editor history: what the fold held after the facts of one write
+/// that changed it (a user grid or a user cue), how it came to be, and the stamp of the batch
+/// that made it. One ACID batch shares one stamp and stamps strictly increase across batches
+/// (ADR-001 amendment (b)), so the stamp is the identity of a write: facts of one stamp are one
+/// state, however many cues they retract (ADR-059 §6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorState {
+    pub editor: UserEditor,
+    pub by: EditMove,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The states an undo and a redo would write ([`IndexedTrackInfo::history_steps`]): `None`
+/// when there is no step that way.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistorySteps {
+    pub undo: Option<UserEditor>,
+    pub redo: Option<UserEditor>,
 }
 
 /// The covers of one precedence tier: an image hash and/or a legacy path (at least one).
@@ -394,13 +416,13 @@ pub struct IndexedTrackInfo {
     pub beat_grid: Option<music_facts::BeatGrid>,
     /// Memory/hot cue and loop points stored as typed structs.
     pub memory_cues: Vec<IndexedCue>,
-    /// The user's grid history (ADR-059 §6): the user grid the fold held live after each fact
-    /// that changed it, oldest first, `None` for "no user grid" (a revert), each with how it
-    /// came to be. The track starts with none, so the first state is the first edit.
-    /// Consecutive states differ; an edit writes the new grid before retracting the old, so
+    /// The user's editor history (ADR-059 §6): what the user's editing held (grid and cues)
+    /// after each fact that changed it, oldest first, each with how it came to be. The track
+    /// starts with no user grid and no user cues, so the first state is the first edit.
+    /// Consecutive states differ; an edit writes the new fact before retracting the old, so
     /// one edit is one state, and the mark of an undo or a redo, written after, relabels the
     /// state it made. [`IndexedTrackInfo::plan_grid_step`] reads undo and redo out of it.
-    pub user_grid_states: Vec<UserGridState>,
+    pub editor_states: Vec<EditorState>,
     /// Per-source provenance: ordered list of (value, source) assertions still live.
     ///
     /// Used to correctly handle retractions: Retract(value=V, source=S) removes every
@@ -640,6 +662,13 @@ impl IndexedTrackInfo {
             });
         }
         self.expect_shown(expect)?;
+        self.grid_write(grid)
+    }
+
+    /// The write of a grid edit once it is checked ([`plan_user_grid`](Self::plan_user_grid)
+    /// checks it against `expect`, a step against what it was computed from): the refusals of a
+    /// revert, and the facts to assert and retract.
+    fn grid_write(&self, grid: Option<music_facts::BeatGrid>) -> Result<UserEdit, ProtocolError> {
         if grid.is_none() {
             if self.beat_grid.is_none() {
                 return Err(ProtocolError::NoGrid);
@@ -683,62 +712,77 @@ impl IndexedTrackInfo {
         })
     }
 
-    /// Where `u` and `U` lead from here (ADR-059 §6): the user grid an undo writes and the one
-    /// a redo writes, each `None` when there is no step that way, and `Some(None)` for "no
-    /// user grid" (a revert).
+    /// Where `u` and `U` lead from here (ADR-059 §6): the editor state an undo writes and the
+    /// one a redo writes, each `None` when there is no step that way. A state with no user grid
+    /// (`grid: None`) and no cues is the base a first edit is undone to.
     ///
-    /// The fold of [`user_grid_states`](Self::user_grid_states), starting from no user grid,
+    /// The fold of [`editor_states`](Self::editor_states), starting from that base,
     /// by what the log says each state was: an edit is a new state and clears what could be
     /// redone, a marked undo leaves the current state to redo, a marked redo takes the next
-    /// one back. Nothing is inferred from the grids themselves, so editing back to an earlier
-    /// grid is an edit; the cursor is in the facts, and a reload or another device reads the
+    /// one back. Nothing is inferred from the states themselves, so editing back to an earlier
+    /// state is an edit; the cursor is in the facts, and a reload or another device reads the
     /// same one. A history written before the marks reads as edits.
-    pub fn grid_history_steps(&self) -> GridHistorySteps {
-        let mut done: Vec<Option<music_facts::BeatGrid>> = vec![None];
-        let mut undone: Vec<Option<music_facts::BeatGrid>> = Vec::new();
-        for UserGridState { grid, by } in &self.user_grid_states {
+    pub fn history_steps(&self) -> HistorySteps {
+        let mut done: Vec<UserEditor> = vec![UserEditor::default()];
+        let mut undone: Vec<UserEditor> = Vec::new();
+        for EditorState { editor, by, .. } in &self.editor_states {
             match by {
-                GridMove::Edit => {
-                    done.push(*grid);
+                EditMove::Edit => {
+                    done.push(editor.clone());
                     undone.clear();
                 }
-                GridMove::Step(music_facts::GridStep::Undo) => {
-                    // A stray mark never pops the "no user grid" base.
+                EditMove::Step(music_facts::GridStep::Undo) => {
+                    // A stray mark never pops the "nothing edited" base.
                     if done.len() >= 2 {
                         undone.extend(done.pop());
                     }
                 }
-                GridMove::Step(music_facts::GridStep::Redo) => {
+                EditMove::Step(music_facts::GridStep::Redo) => {
                     undone.pop();
-                    done.push(*grid);
+                    done.push(editor.clone());
                 }
             }
         }
-        GridHistorySteps {
-            undo: done.len().checked_sub(2).map(|i| done[i]),
-            redo: undone.last().copied(),
+        HistorySteps {
+            undo: done.len().checked_sub(2).map(|i| done[i].clone()),
+            redo: undone.last().cloned(),
         }
     }
 
-    /// What `u` (undo) or `U` (redo) writes (ADR-059 §6): the plan of the user grid of
-    /// [`grid_history_steps`](Self::grid_history_steps), by the same rule as any edit
-    /// ([`plan_user_grid`](Self::plan_user_grid), so the same compare-and-set against `expect`).
-    /// Refused: `GridChanged` first, then `NothingToUndo`/`NothingToRedo` at an end of the
-    /// history, and the refusals of a revert when the step leads back to "no user grid". `at`
-    /// stamps the step's mark (the projection reads no clock).
+    /// What `u` (undo) or `U` (redo) writes (ADR-059 §6, ADR-067 C3a): the forward write that
+    /// leads the user's editor to the state of [`history_steps`](Self::history_steps): the grid
+    /// by the same rule as any grid edit, and the user's cues: the ones the state holds and are
+    /// not live are asserted, the live ones it does not hold retracted (a hidden older cue
+    /// shows again once the one over it is retracted).
+    ///
+    /// A write compares what it was computed from with what the node shows now, and a step is
+    /// computed from both the grid and the cues: `expect` is the grid the client shows and
+    /// `seen` the cues. Refused, in this order and with nothing written: `GridChanged`
+    /// ([`expect_shown`](Self::expect_shown)), `CueChanged` ([`expect_seen`](Self::expect_seen)),
+    /// `NothingToUndo`/`NothingToRedo` at an end of the history, and the refusals of a revert
+    /// when the step leads back to "no user grid". `at` stamps the step's mark (the projection
+    /// reads no clock).
     pub fn plan_grid_step(
         &self,
         step: music_facts::GridStep,
         expect: Option<music_facts::BeatGrid>,
+        seen: Vec<library_ipc_protocol::CueInfo>,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<UserEdit, ProtocolError> {
         self.expect_shown(expect)?;
-        let steps = self.grid_history_steps();
+        self.expect_seen(&seen)?;
+        let steps = self.history_steps();
         let (target, nothing) = match step {
             music_facts::GridStep::Undo => (steps.undo, ProtocolError::NothingToUndo),
             music_facts::GridStep::Redo => (steps.redo, ProtocolError::NothingToRedo),
         };
-        let edit = self.plan_user_grid(target.ok_or(nothing)?, expect)?;
+        let UserEditor { grid, cues } = target.ok_or(nothing)?;
+        let mut edit = self.grid_write(grid)?;
+        let live = self.live_user_cues(|_, _, _| true);
+        edit.assert
+            .extend(cues.iter().filter(|c| !live.contains(c)).cloned());
+        edit.retract
+            .extend(live.into_iter().filter(|c| !cues.contains(c)));
         // The step is marked only when it writes something: there is no state to mark otherwise.
         // `at` (the caller's clock) makes two steps of one kind two facts.
         let mark =
@@ -774,17 +818,7 @@ impl IndexedTrackInfo {
         seen: Vec<library_ipc_protocol::CueInfo>,
     ) -> Result<UserEdit, ProtocolError> {
         let grid = self.shown_lattice()?;
-        let keys = |cues: &[library_ipc_protocol::CueInfo]| {
-            let mut keys: Vec<_> = cues
-                .iter()
-                .map(|c| (c.position_ms, cue_class(&c.kind), c.index, c.label.clone()))
-                .collect();
-            keys.sort();
-            keys
-        };
-        if keys(&seen) != keys(&self.shown_cues()) {
-            return Err(self.cue_changed());
-        }
+        self.expect_seen(&seen)?;
         let beat = nearest_beat_index(&grid, position_ms);
         let live = self.live_user_cues(|b, _, _| b == beat);
         match edit {
@@ -877,6 +911,24 @@ impl IndexedTrackInfo {
             })
     }
 
+    /// The compare-and-set of every write computed from the cues: `seen`, the cues the client
+    /// shows, must be the cues shown now (as a multiset of position, kind class, index and
+    /// label), else `CueChanged` with what shows now.
+    fn expect_seen(&self, seen: &[library_ipc_protocol::CueInfo]) -> Result<(), ProtocolError> {
+        let keys = |cues: &[library_ipc_protocol::CueInfo]| {
+            let mut keys: Vec<_> = cues
+                .iter()
+                .map(|c| (c.position_ms, cue_class(&c.kind), c.index, c.label.clone()))
+                .collect();
+            keys.sort();
+            keys
+        };
+        if keys(seen) == keys(&self.shown_cues()) {
+            return Ok(());
+        }
+        Err(self.cue_changed())
+    }
+
     /// The refusal of a cue edit made against cues that are not the ones shown: what shows now.
     fn cue_changed(&self) -> ProtocolError {
         ProtocolError::CueChanged {
@@ -927,27 +979,69 @@ impl IndexedTrackInfo {
         live
     }
 
-    /// Record what a grid fact (assert or retract) does to the user's grid history: if it
-    /// changes the user's grid, that is the next state, an edit. One of the two places
-    /// [`user_grid_states`](Self::user_grid_states) is written.
-    fn note_user_grid_history(&mut self, value: &MusicValue) {
-        if !matches!(value, MusicValue::BeatGrid(_)) {
-            return;
-        }
-        let now = self
+    /// What the user's editing holds now ([`UserEditor`]): the user grid that shows (as
+    /// `plan_user_grid` writes it: one that came with a method is the same state) and the
+    /// user's cues that show.
+    fn user_editor(&self) -> UserEditor {
+        let grid = self
             .latest_grid(|by| by == library_ipc_protocol::GridBy::User)
-            // As `plan_user_grid` writes it: a user grid that came with a method is the
-            // same state.
             .map(|(grid, _)| music_facts::BeatGrid {
                 method: None,
                 ..grid
             });
-        // The history starts from "no user grid", so that is what an empty one last held.
-        let last = self.user_grid_states.last().and_then(|s| s.grid);
-        if now != last {
-            self.user_grid_states.push(UserGridState {
-                grid: now,
-                by: GridMove::Edit,
+        let cues = self
+            .live_user_cues(|_, _, _| true)
+            .into_iter()
+            .filter(|v| match v {
+                MusicValue::CueOnBeat { kind, index, .. } => slot_of(kind, *index)
+                    .is_none_or(|slot| self.shown_user_cue_in(slot).as_ref() == Some(v)),
+                _ => false,
+            })
+            .collect();
+        UserEditor { grid, cues }
+    }
+
+    /// Record what a grid or user cue fact (assert or retract) does to the user's editor
+    /// history: if it changes what the user's editing holds, that is the next state, an edit.
+    /// A cue a newer one hides in its slot is not held, so writing the new cue before
+    /// retracting the old one is one state.
+    ///
+    /// **One batch is one state.** `at` is the fact's stamp, and the facts of one ACID batch
+    /// share it (ADR-001 amendment (b)): a fact that changes the editor in the stamp of the
+    /// state before it replaces that state instead of adding one, so a write that retracts
+    /// several cues (a hot and a memory cue on a beat, a cue and its hidden mate) is one step
+    /// of the history, and so is every write of an edit, an undo or a redo (the mark that
+    /// follows relabels the state). A write is up to three batches (the asserts, the retracts,
+    /// the mark): the asserts and the retracts change what shows at most once between them.
+    /// A history from before the stamps were per batch has a stamp per fact, so it is read as
+    /// before, state by state. One of the two places [`editor_states`](Self::editor_states)
+    /// is written.
+    fn note_editor_history(&mut self, value: &MusicValue, at: chrono::DateTime<chrono::Utc>) {
+        if !matches!(
+            value,
+            MusicValue::BeatGrid(_) | MusicValue::CueOnBeat { .. }
+        ) {
+            return;
+        }
+        let now = self.user_editor();
+        // The history starts from nothing held, so that is what an empty one last held.
+        let held = |states: &[EditorState]| {
+            states
+                .last()
+                .map_or_else(UserEditor::default, |s| s.editor.clone())
+        };
+        if held(&self.editor_states) == now {
+            return;
+        }
+        // The same batch: this fact continues the state the batch made.
+        if self.editor_states.last().is_some_and(|s| s.at == at) {
+            self.editor_states.pop();
+        }
+        if held(&self.editor_states) != now {
+            self.editor_states.push(EditorState {
+                editor: now,
+                by: EditMove::Edit,
+                at,
             });
         }
     }
@@ -955,15 +1049,15 @@ impl IndexedTrackInfo {
     /// Record an assert of the user's mark of a step: it relabels the state the step made
     /// (on an empty history, or marked again, it changes nothing). Only an assert counts: a
     /// merge retires a mark with the loser's other facts, and that is no step.
-    fn note_user_grid_step(&mut self, value: &MusicValue, source: &music_facts::FactSource) {
+    fn note_editor_step(&mut self, value: &MusicValue, source: &music_facts::FactSource) {
         let MusicValue::UserGridStep(mark) = value else {
             return;
         };
         if library_ipc_protocol::GridBy::of(source) != library_ipc_protocol::GridBy::User {
             return;
         }
-        if let Some(last) = self.user_grid_states.last_mut() {
-            last.by = GridMove::Step(mark.step);
+        if let Some(last) = self.editor_states.last_mut() {
+            last.by = EditMove::Step(mark.step);
         }
     }
 
@@ -1001,7 +1095,7 @@ impl IndexedTrackInfo {
             energy: None,
             beat_grid: None,
             memory_cues: vec![],
-            user_grid_states: Vec::new(),
+            editor_states: Vec::new(),
             provenance: Vec::new(),
             raw_file_path: None,
             retired_by: None,
@@ -1277,8 +1371,8 @@ pub fn apply_fact_to_track(
                 entry.provenance.push((value.clone(), source.clone()));
             }
             apply_assert_scalar(entry, value, timestamp);
-            entry.note_user_grid_history(value);
-            entry.note_user_grid_step(value, source);
+            entry.note_editor_history(value, timestamp);
+            entry.note_editor_step(value, source);
         }
         Operation::Retract => {
             // Remove every assertion with an equal value and the same source.
@@ -1293,7 +1387,7 @@ pub fn apply_fact_to_track(
 
             // Re-resolve scalar fields from what remains in provenance.
             apply_retract_scalar(entry, value);
-            entry.note_user_grid_history(value);
+            entry.note_editor_history(value, timestamp);
 
             // Nothing live remains: forget everything, including untracked state.
             if entry.provenance.is_empty() {
@@ -1872,6 +1966,24 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
 impl stainless_facts::FactAggregator<ContentHash, MusicValue, music_facts::FactSource>
     for IndexedTrackInfo
 {
+    /// The fold sees the whole fact, so the bulk fold stamps what it folds as the incremental
+    /// one does (`apply_fact`): the editor history reads one batch, one stamp, as one state
+    /// (ADR-059 §6), so a reload and a live node agree on it. `assert` and `retract` below are
+    /// the trait's required methods and say the same without a stamp.
+    fn apply(&mut self, fact: &MusicFact) {
+        // Play events are the lineage log's alone in the bulk fold (see `assert`).
+        if is_play_event(fact.value()) {
+            return;
+        }
+        apply_fact_to_track(
+            self,
+            fact.value(),
+            *fact.timestamp(),
+            fact.operation(),
+            fact.source(),
+        );
+    }
+
     fn assert(&mut self, value: &MusicValue, source: &music_facts::FactSource) {
         // TrackStarted/TrackStopped carry their real timestamp on the Fact struct,
         // but the FactAggregator trait only receives the value and source — the
@@ -3128,6 +3240,8 @@ mod tests {
             .map(|(track, _)| track)
     }
 
+    /// A day of January: the stamps of the plays tests read as "day-time" (`ts` panics past day
+    /// 31, so the history tests stamp with [`last_stamp`] and seconds instead).
     fn ts(day: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, day, 12, 0, 0).unwrap()
     }
@@ -3883,20 +3997,39 @@ mod tests {
         project(log.to_vec()).tracks.remove(0)
     }
 
-    /// Append what a plan writes, in the order the library writes it.
+    /// The latest stamp of a log: what the next batch is stamped after, in seconds (the
+    /// history tests' clock, which never runs out as days of a month do).
+    fn last_stamp(log: &[MusicFact]) -> DateTime<Utc> {
+        log.iter()
+            .map(|f| *f.timestamp())
+            .max()
+            .unwrap_or_else(|| ts(1))
+    }
+
+    /// Append what a plan writes, in the order the library writes it: the asserts, the retracts
+    /// and the mark are three batches, each stamped once and after the log (ADR-001 amendment
+    /// (b)), as the library's ACID store stamps them.
     fn write_plan(log: &mut Vec<MusicFact>, plan: UserEdit) {
         let user = FactSource::new("mdma", "1", "User");
-        // A day of the month is all `ts` can say: one per fact written so far, so strictly
-        // increasing (a log is never longer than a month).
-        let at = log.len() as u32 + 1;
-        for value in plan.assert {
-            log.push(assert_fact("sha256:aabbcc", value, at, &user));
-        }
-        for value in plan.retract {
-            log.push(retract_fact("sha256:aabbcc", value, at, &user));
-        }
-        if let Some(mark) = plan.mark {
-            log.push(assert_fact("sha256:aabbcc", mark, at, &user));
+        let mut at = last_stamp(log);
+        for (values, op) in [
+            (plan.assert, Operation::Assert),
+            (plan.retract, Operation::Retract),
+            (plan.mark.into_iter().collect(), Operation::Assert),
+        ] {
+            if values.is_empty() {
+                continue;
+            }
+            at += chrono::Duration::seconds(1);
+            for value in values {
+                log.push(Fact::new(
+                    ContentHash::new("sha256:aabbcc"),
+                    value,
+                    at,
+                    user.clone(),
+                    op,
+                ));
+            }
         }
     }
 
@@ -3917,9 +4050,19 @@ mod tests {
         step: library_ipc_protocol::GridStep,
     ) -> Result<(), ProtocolError> {
         let track = reloaded(log);
-        let plan = track.plan_grid_step(step, track.beat_grid, ts(20))?;
+        // The mark's own time is the log's (a step of one kind is a fact of its own).
+        let at = last_stamp(log) + chrono::Duration::seconds(1);
+        let plan = track.plan_grid_step(step, track.beat_grid, track.shown_cues(), at)?;
         write_plan(log, plan);
         Ok(())
+    }
+
+    /// What a step plans for a client that shows what the track shows.
+    fn plan_step(
+        track: &IndexedTrackInfo,
+        step: library_ipc_protocol::GridStep,
+    ) -> Result<UserEdit, ProtocolError> {
+        track.plan_grid_step(step, track.beat_grid, track.shown_cues(), ts(20))
     }
 
     fn shown_ms(log: &[MusicFact]) -> Option<i32> {
@@ -3951,7 +4094,7 @@ mod tests {
 
     /// The grids of the states of a track's user grid history.
     fn state_grids(track: &IndexedTrackInfo) -> Vec<Option<music_facts::BeatGrid>> {
-        track.user_grid_states.iter().map(|s| s.grid).collect()
+        track.editor_states.iter().map(|s| s.editor.grid).collect()
     }
 
     #[test]
@@ -4121,9 +4264,10 @@ mod tests {
             apply_fact(&mut tracks, &mut positions, &mut index, fact);
         }
         for track in [&fresh, &tracks[0]] {
-            let steps = track.grid_history_steps();
+            let steps = track.history_steps();
             assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(shown));
-            assert_eq!((ms(steps.undo), ms(steps.redo)), (undo, redo));
+            let grids = |e: Option<UserEditor>| e.map(|e| e.grid);
+            assert_eq!((ms(grids(steps.undo)), ms(grids(steps.redo))), (undo, redo));
         }
     }
 
@@ -4141,11 +4285,11 @@ mod tests {
             apply_fact(&mut tracks, &mut positions, &mut index, fact);
         }
         let fresh = reloaded(&log);
-        assert_eq!(tracks[0].user_grid_states, fresh.user_grid_states);
-        let (step, expect) = (Redo, fresh.beat_grid);
+        assert_eq!(tracks[0].editor_states, fresh.editor_states);
+        let step = Redo;
         assert_eq!(
-            tracks[0].plan_grid_step(step, expect, ts(20)).unwrap(),
-            fresh.plan_grid_step(step, expect, ts(20)).unwrap()
+            plan_step(&tracks[0], step).unwrap(),
+            plan_step(&fresh, step).unwrap()
         );
     }
 
@@ -4157,7 +4301,7 @@ mod tests {
         for step in [Undo, Redo] {
             assert!(
                 matches!(
-                    track.plan_grid_step(step, Some(plain_grid(5)), ts(20)),
+                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), ts(20)),
                     Err(ProtocolError::GridChanged { shown: Some(g), .. }) if g.first_beat_ms == 110
                 ),
                 "{step:?}"
@@ -4170,11 +4314,11 @@ mod tests {
         let log = history_log();
         let track = reloaded(&log);
         assert!(matches!(
-            track.plan_grid_step(Undo, track.beat_grid, ts(20)),
+            plan_step(&track, Undo),
             Err(ProtocolError::NothingToUndo)
         ));
         assert!(matches!(
-            track.plan_grid_step(Redo, track.beat_grid, ts(20)),
+            plan_step(&track, Redo),
             Err(ProtocolError::NothingToRedo)
         ));
     }
@@ -4259,9 +4403,9 @@ mod tests {
             ]
         );
         assert_eq!(
-            track.grid_history_steps(),
-            GridHistorySteps {
-                undo: Some(None),
+            track.history_steps(),
+            HistorySteps {
+                undo: Some(UserEditor::default()),
                 redo: None
             }
         );
@@ -4284,11 +4428,11 @@ mod tests {
             edit_to(&mut log, ms);
         }
         let track = reloaded(&log);
-        assert!(track
-            .user_grid_states
-            .iter()
-            .all(|s| s.by == GridMove::Edit));
-        assert_eq!(track.grid_history_steps().undo, Some(Some(plain_grid(111))));
+        assert!(track.editor_states.iter().all(|s| s.by == EditMove::Edit));
+        assert_eq!(
+            track.history_steps().undo.map(|e| e.grid),
+            Some(Some(plain_grid(111)))
+        );
     }
 
     /// A write cut between the grid facts of a step and its mark reads as an edit (the mark
@@ -4300,11 +4444,11 @@ mod tests {
         let mut log = history_log();
         // A mark on an empty history.
         log.push(assert_fact("sha256:aabbcc", step_mark(Undo, 5), 5, &user));
-        assert_eq!(reloaded(&log).user_grid_states, vec![]);
+        assert_eq!(reloaded(&log).editor_states, vec![]);
         edit_to(&mut log, 110);
         edit_to(&mut log, 111);
         let track = reloaded(&log);
-        let plan = track.plan_grid_step(Undo, track.beat_grid, ts(20)).unwrap();
+        let plan = plan_step(&track, Undo).unwrap();
         let mut cut = log.clone();
         write_plan(
             &mut cut,
@@ -4315,22 +4459,22 @@ mod tests {
         );
         assert_eq!(shown_ms(&cut), Some(110));
         assert_eq!(
-            reloaded(&cut).grid_history_steps().undo,
+            reloaded(&cut).history_steps().undo.map(|e| e.grid),
             Some(Some(plain_grid(111))),
             "the cut step is an edit: its undo goes back to the grid it left"
         );
-        assert_eq!(reloaded(&cut).grid_history_steps().redo, None);
+        assert_eq!(reloaded(&cut).history_steps().redo, None);
         // The mark twice: the same cursor as once.
         let mut once = log.clone();
         write_plan(&mut once, plan);
         let mut twice = once.clone();
         twice.push(assert_fact("sha256:aabbcc", step_mark(Undo, 9), 9, &user));
         assert_eq!(
-            reloaded(&once).grid_history_steps(),
-            reloaded(&twice).grid_history_steps()
+            reloaded(&once).history_steps(),
+            reloaded(&twice).history_steps()
         );
         assert_eq!(
-            reloaded(&twice).grid_history_steps().redo,
+            reloaded(&twice).history_steps().redo.map(|e| e.grid),
             Some(Some(plain_grid(111)))
         );
     }
@@ -4353,8 +4497,8 @@ mod tests {
             .unwrap();
         log.push(retract_fact("sha256:aabbcc", mark, 25, &user));
         let after = reloaded(&log);
-        assert_eq!(after.user_grid_states, before.user_grid_states);
-        assert_eq!(after.grid_history_steps(), before.grid_history_steps());
+        assert_eq!(after.editor_states, before.editor_states);
+        assert_eq!(after.history_steps(), before.history_steps());
     }
 
     /// A stray undo mark relabels the first state, and never pops the "no user grid" base.
@@ -4366,13 +4510,13 @@ mod tests {
         log.push(assert_fact("sha256:aabbcc", step_mark(Undo, 26), 26, &user));
         let track = reloaded(&log);
         assert_eq!(
-            track.user_grid_states[0].by,
-            GridMove::Step(Undo),
+            track.editor_states[0].by,
+            EditMove::Step(Undo),
             "the first state is relabelled"
         );
         assert_eq!(
-            track.grid_history_steps(),
-            GridHistorySteps {
+            track.history_steps(),
+            HistorySteps {
                 undo: None,
                 redo: None
             }
@@ -4392,9 +4536,9 @@ mod tests {
             &rekordbox,
         ));
         assert!(reloaded(&log)
-            .user_grid_states
+            .editor_states
             .iter()
-            .all(|s| s.by == GridMove::Edit));
+            .all(|s| s.by == EditMove::Edit));
     }
 
     /// Whatever an import does to the grid, no state and no mark come of it between steps.
@@ -4413,8 +4557,8 @@ mod tests {
             &rekordbox,
         ));
         let after = reloaded(&log);
-        assert_eq!(after.user_grid_states, before.user_grid_states);
-        assert_eq!(after.grid_history_steps(), before.grid_history_steps());
+        assert_eq!(after.editor_states, before.editor_states);
+        assert_eq!(after.history_steps(), before.history_steps());
     }
 
     /// A write that stopped between its assert and its retract leaves two user grids live: the
@@ -4455,7 +4599,7 @@ mod tests {
         let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
         let mut log = history_log();
         edit_to(&mut log, 110);
-        let before = reloaded(&log).user_grid_states;
+        let before = reloaded(&log).editor_states;
         let stick = Some(music_facts::GridMethod::RekordboxStick);
         log.push(retract_fact(
             "sha256:aabbcc",
@@ -4476,7 +4620,7 @@ mod tests {
             &rekordbox,
         ));
         let track = reloaded(&log);
-        assert_eq!(track.user_grid_states, before);
+        assert_eq!(track.editor_states, before);
         assert_eq!(
             track.live_grids_by(library_ipc_protocol::GridBy::User),
             vec![plain_grid(110)]
@@ -5656,6 +5800,287 @@ mod tests {
         assert_eq!(projection.service_kinds, 1);
         assert_eq!(projection.tracks.len(), 1);
         assert_eq!(projection.tracks[0].content_hash.as_str(), "sha256:a1");
+    }
+
+    // ---- One editor history over grid and cues (ADR-059 §6, ADR-067 C3a) ----------
+
+    /// The cues shown, by position (the order of the view is no part of what undo restores).
+    fn shown_by_position(log: &[MusicFact]) -> Vec<CueInfo> {
+        let mut cues = shown_of(log);
+        cues.sort_by_key(|c| c.position_ms);
+        cues
+    }
+
+    /// Hot cue A, a 1 ms nudge of the grid, a memory cue, then `d` on A: four edits of the
+    /// user's editor, and the cues each of them left on show (by position).
+    fn four_edits() -> (Vec<MusicFact>, Vec<Vec<CueInfo>>) {
+        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        let mut log = hot_cue_log(); // rekordbox's A on 1 100 ms
+        let mut shown = vec![shown_by_position(&log)];
+        set_cue(&mut log, 0, 3_100).unwrap();
+        shown.push(shown_by_position(&log));
+        edit_to(&mut log, 101);
+        shown.push(shown_by_position(&log));
+        edit_cues(&mut log, Memory, 2_101).unwrap();
+        shown.push(shown_by_position(&log));
+        edit_cues(&mut log, Delete, 3_101).unwrap();
+        shown.push(shown_by_position(&log));
+        (log, shown)
+    }
+
+    #[test]
+    fn undo_and_redo_walk_cue_edits_and_grid_edits_in_one_history() {
+        let (mut log, shown) = four_edits();
+        assert_eq!(
+            shown[4],
+            vec![hot(1_101, 0), memory(2_101)],
+            "a deleted A shows rekordbox's again (on its beat of the nudged grid)"
+        );
+        for back in (0..4).rev() {
+            step_log(&mut log, Undo).unwrap();
+            assert_eq!(shown_by_position(&log), shown[back], "undo to state {back}");
+            // A reload reads the same position from the log.
+            let fresh = reloaded(&log);
+            assert_eq!(fresh.shown_cues().len(), shown[back].len());
+        }
+        assert_eq!(shown_ms(&log), Some(100), "the nudge is undone");
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        for (forth, want) in shown.iter().enumerate().skip(1) {
+            step_log(&mut log, Redo).unwrap();
+            assert_eq!(&shown_by_position(&log), want, "redo to state {forth}");
+        }
+        assert_eq!(shown_ms(&log), Some(101));
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    #[test]
+    fn the_undo_position_is_in_the_log_so_a_reload_and_the_incremental_fold_agree() {
+        let (mut log, shown) = four_edits();
+        step_log(&mut log, Undo).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        let fresh = reloaded(&log);
+        let mut tracks = Vec::new();
+        let mut positions = HashMap::new();
+        let mut index = HashMap::new();
+        for fact in &log {
+            apply_fact(&mut tracks, &mut positions, &mut index, fact);
+        }
+        assert_eq!(tracks[0].editor_states, fresh.editor_states);
+        for step in [Undo, Redo] {
+            assert_eq!(
+                plan_step(&tracks[0], step).unwrap(),
+                plan_step(&fresh, step).unwrap()
+            );
+        }
+        // Two undos from the end stand after the nudge; one redo, from the reloaded fold,
+        // sets the memory cue.
+        assert_eq!(shown_by_position(&log), shown[2]);
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_by_position(&log), shown[3]);
+    }
+
+    #[test]
+    fn an_edit_after_an_undo_clears_what_could_be_redone_for_cues_and_grid_alike() {
+        // A cue edit after a cue undo.
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        set_cue(&mut log, 1, 2_100).unwrap();
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+        // A grid edit after a cue undo.
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        edit_to(&mut log, 130);
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+        // A cue edit after a grid undo.
+        let mut log = hot_cue_log();
+        edit_to(&mut log, 130);
+        step_log(&mut log, Undo).unwrap();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        assert!(matches!(
+            step_log(&mut log, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    #[test]
+    fn undoing_a_slot_move_puts_the_old_cue_back_and_redo_moves_it_again() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        set_cue(&mut log, 0, 4_100).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(4_100, 0)]);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(3_100, 0)]);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0)], "rekordbox's A again");
+        step_log(&mut log, Redo).unwrap();
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(4_100, 0)]);
+    }
+
+    #[test]
+    fn a_track_with_only_other_sources_cues_has_nothing_to_undo() {
+        let track = reloaded(&hot_cue_log());
+        assert!(matches!(
+            plan_step(&track, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn a_cue_undo_is_refused_when_the_grid_moved_under_the_browser() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        let track = reloaded(&log);
+        assert!(matches!(
+            track.plan_grid_step(Undo, Some(plain_grid(5)), track.shown_cues(), ts(20)),
+            Err(ProtocolError::GridChanged { .. })
+        ));
+    }
+
+    /// A write compares what it was computed from with what the node shows (ADR-059 §6): a step
+    /// is computed from the grid and the cues, so cues changed under an unchanged grid refuse
+    /// it, with what shows and nothing written; a stale grid is refused first.
+    #[test]
+    fn a_step_is_refused_when_the_cues_changed_under_an_unchanged_grid() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        let track = reloaded(&log);
+        let stale = vec![hot(1_100, 0)];
+        for step in [Undo, Redo] {
+            let refused = track.plan_grid_step(step, track.beat_grid, stale.clone(), ts(20));
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ProtocolError::CueChanged { cues, shown: Some(g), .. })
+                        if *cues == vec![hot(3_100, 0)] && g.first_beat_ms == 100
+                ),
+                "{step:?}: {refused:?}"
+            );
+        }
+        // Both wrong: the grid is the first refusal.
+        assert!(matches!(
+            track.plan_grid_step(Undo, Some(plain_grid(5)), stale, ts(20)),
+            Err(ProtocolError::GridChanged { .. })
+        ));
+        // Both right, but nothing to redo: the end of the history comes after the compare.
+        assert!(matches!(
+            plan_step(&track, Redo),
+            Err(ProtocolError::NothingToRedo)
+        ));
+        // Cues that are the same as a multiset in another order are the same cues.
+        set_cue(&mut log, 1, 2_100).unwrap();
+        let track = reloaded(&log);
+        let mut shown = track.shown_cues();
+        shown.reverse();
+        assert!(track
+            .plan_grid_step(Undo, track.beat_grid, shown, ts(20))
+            .is_ok());
+    }
+
+    /// One ACID batch is one stamp (ADR-001 amendment (b)), and one stamp is one state: a write
+    /// that retracts several cues is one step of the history, not one per cue.
+    #[test]
+    fn a_delete_of_a_hot_and_a_memory_cue_on_one_beat_is_one_undo_step() {
+        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 1, 3_100).unwrap();
+        edit_cues(&mut log, Memory, 3_100).unwrap();
+        let both = shown_by_position(&log);
+        assert_eq!(both.len(), 3, "rekordbox's A and the user's B and memory");
+        edit_cues(&mut log, Delete, 3_100).unwrap();
+        let deleted = shown_by_position(&log);
+        assert_eq!(deleted, vec![hot(1_100, 0)]);
+        assert_eq!(reloaded(&log).editor_states.len(), 3, "one state per write");
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_by_position(&log), both, "one u restores both");
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(shown_by_position(&log), deleted, "one U deletes both");
+        // The same position after a reload: the history is in the log.
+        step_log(&mut log, Undo).unwrap();
+        let again = reloaded(&log);
+        assert_eq!(again.shown_cues().len(), 3);
+        assert_eq!(again.editor_states.len(), 6, "set, memory, d, u, U, u");
+    }
+
+    /// A write cut between a cue and the retract of the one it hides leaves a hidden mate in the
+    /// slot; a delete clears both in one batch, so it is one state.
+    #[test]
+    fn a_delete_that_clears_a_hidden_mate_of_the_slot_is_one_state() {
+        let mut log = hot_cue_log();
+        for beat in [2, 6] {
+            let cue = user_cue_on_beat(beat, music_facts::CueKind::Hot, None, Some(1));
+            write_plan(
+                &mut log,
+                UserEdit {
+                    assert: vec![cue],
+                    ..UserEdit::default()
+                },
+            );
+        }
+        assert_eq!(reloaded(&log).editor_states.len(), 2);
+        assert_eq!(
+            reloaded(&log).live_user_cues(|_, _, _| true).len(),
+            2,
+            "the older cue is live and hidden"
+        );
+        edit_cues(&mut log, library_ipc_protocol::CueEdit::Delete, 3_100).unwrap();
+        let track = reloaded(&log);
+        assert!(track.live_user_cues(|_, _, _| true).is_empty());
+        assert_eq!(track.editor_states.len(), 3);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_by_position(&log), vec![hot(1_100, 0), hot(3_100, 1)]);
+    }
+
+    /// Every write of the editor, an edit, an undo or a redo, grows the history by one state
+    /// (the mark of a step relabels the state the step made): so one user action is one `u`.
+    #[test]
+    fn every_write_adds_exactly_one_state() {
+        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        let mut log = hot_cue_log();
+        let states = |log: &[MusicFact]| reloaded(log).editor_states.len();
+        let mut expect = 0;
+        let mut written = |log: &mut Vec<MusicFact>, write: &dyn Fn(&mut Vec<MusicFact>)| {
+            write(log);
+            expect += 1;
+            assert_eq!(states(log), expect);
+        };
+        written(&mut log, &|l| set_cue(l, 0, 3_100).unwrap());
+        written(&mut log, &|l| set_cue(l, 0, 4_100).unwrap());
+        written(&mut log, &|l| edit_to(l, 101));
+        written(&mut log, &|l| edit_cues(l, Memory, 4_101).unwrap());
+        written(&mut log, &|l| edit_cues(l, Memory, 2_101).unwrap());
+        written(&mut log, &|l| edit_cues(l, Delete, 4_101).unwrap());
+        for step in [Undo, Undo, Undo, Redo] {
+            let before = states(&log);
+            step_log(&mut log, step).unwrap();
+            assert_eq!(states(&log), before + 1, "{step:?} is one state");
+            let last = reloaded(&log).editor_states.pop().unwrap();
+            assert_eq!(last.by, EditMove::Step(step), "its mark relabels it");
+        }
+    }
+
+    #[test]
+    fn cue_edits_written_without_marks_read_as_edits() {
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        set_cue(&mut log, 1, 2_100).unwrap();
+        let track = reloaded(&log);
+        assert!(track.editor_states.iter().all(|s| s.by == EditMove::Edit));
+        assert_eq!(track.editor_states.len(), 2);
     }
 
     // ---- plays -----------------------------------------------------------------

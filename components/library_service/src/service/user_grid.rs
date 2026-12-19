@@ -27,19 +27,24 @@ impl LibraryService {
         self.write_user_edit(hash, |t| t.plan_user_grid(grid, expect))
     }
 
-    /// Undo or redo the user's last grid edit (ADR-059 §6): the projection reads the step out
-    /// of the track's history, and it is written as any edit is.
+    /// Undo or redo the user's last edit, grid or cue (ADR-059 §6, ADR-067 C3a): the projection
+    /// reads the step out of the track's one editor history, and it is written as any edit is.
     pub(super) fn step_user_grid(
         &self,
         hash: &ContentHash,
         step: GridStep,
         expect: Option<BeatGrid>,
+        seen: Vec<library_ipc_protocol::CueInfo>,
     ) -> Result<ShownGrid, ProtocolError> {
-        self.write_user_edit(hash, |t| t.plan_grid_step(step, expect, chrono::Utc::now()))
+        self.write_user_edit(hash, |t| {
+            t.plan_grid_step(step, expect, seen, chrono::Utc::now())
+        })
     }
 
-    /// Write what `plan` decides for the track (a grid edit, a revert, a history step or a hot
-    /// cue), and answer the grid shown afterwards with the cues as they show.
+    /// Write what `plan` decides for the track (a grid edit, a revert, a history step, or a hot
+    /// cue, memory cue or delete), and answer the grid shown afterwards with the cues as they
+    /// show. The asserts, the retracts and the mark are three ACID batches, each stamped once:
+    /// the history reads one batch as one state (ADR-059 §6).
     pub(super) fn write_user_edit(
         &self,
         hash: &ContentHash,

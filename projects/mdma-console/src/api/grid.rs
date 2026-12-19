@@ -79,16 +79,21 @@ pub enum GridEdit {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
     },
-    /// Undo the last grid edit: the node reads the user's previous grid from its history
-    /// (ADR-059 §6) and writes it forward.
+    /// Undo the last edit, grid or cue: the node reads the user's previous editor state from its
+    /// one history (ADR-059 §6) and writes it forward, if the grid (`expect`) and the cues
+    /// (`seen`) the browser shows are what shows now.
     Undo {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
+        #[serde(default)]
+        seen: Vec<SeenCue>,
     },
     /// Redo the edit undone last.
     Redo {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
+        #[serde(default)]
+        seen: Vec<SeenCue>,
     },
 }
 
@@ -103,8 +108,10 @@ enum Shift {
 /// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}`,
 /// `{"op": "bar", "at_ms": 1234, "expect": ...}` (bar start here), `{"op": "phrase", "at_ms":
 /// 1234, "expect": ...}` (phrase start here), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
-/// `{"op": "redo"}` (with `expect`; the node reads its own history, ADR-059 §6), `expect` being the
-/// grid as the timeline gave it.
+/// `{"op": "redo"}` (the node reads its own history, ADR-059 §6), `expect` being the grid as the
+/// timeline gave it. An undo or a redo also says the cues the browser shows, `"seen": [<the cues
+/// shown, as the timeline gives them>]`: it is computed from the grid and the cues, so both are
+/// compared with what shows now.
 ///
 /// Replies:
 /// - 200 `{grid, cues}`: the grid the track shows now, as the timeline gives it (with `by`); null
@@ -112,6 +119,8 @@ enum Shift {
 ///   follow their beats; the library's answer carries them);
 /// - 409 `{error, reason: "grid_changed", grid, cues}`: the grid is not the one `expect` names (it
 ///   changed meanwhile); `grid` and `cues` are what shows now and nothing was written;
+/// - 409 `{error, reason: "cue_changed", grid, cues}`: for an undo or a redo, the grid is the one
+///   `expect` names but the cues are not `seen` (the grid is checked first); nothing was written;
 /// - 422 `{error, reason: "no_grid"}`: there is no grid to nudge or revert;
 /// - 422 `{error, reason: "nothing_beneath"}`: a revert that would leave the track with no grid
 ///   (every grid it has is the user's);
@@ -131,7 +140,7 @@ pub async fn grid(
 }
 
 /// A cue the browser shows, as the timeline gives it (`ApiCue`). A loop's length is not in it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct SeenCue {
     at_ms: u32,
     kind: SeenKind,
@@ -235,24 +244,27 @@ fn edit_cue(backend: &LibraryBackend, hash: &ContentHash, body: CueBody) -> Repl
 }
 
 /// What the node is asked to write for an edit.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Write {
     /// The grid shifted, computed here from the grid shown.
     Shift(Shift),
     /// Drop the user's grid.
     Revert,
-    /// Undo or redo: the node reads its own history (ADR-059 §6).
-    Step(GridStep),
+    /// Undo or redo: the node reads its own history (ADR-059 §6), against the cues the browser
+    /// shows as well as its grid.
+    Step(GridStep, Vec<CueInfo>),
 }
 
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
+    let step =
+        |step, seen: &[SeenCue]| Write::Step(step, seen.iter().cloned().map(Into::into).collect());
     let (expect, write) = match edit {
         GridEdit::Nudge { ms, expect } => (expect, Write::Shift(Shift::Nudge(*ms))),
         GridEdit::Bar { at_ms, expect } => (expect, Write::Shift(Shift::Bar(*at_ms))),
         GridEdit::Phrase { at_ms, expect } => (expect, Write::Shift(Shift::Phrase(*at_ms))),
         GridEdit::Revert { expect } => (expect, Write::Revert),
-        GridEdit::Undo { expect } => (expect, Write::Step(GridStep::Undo)),
-        GridEdit::Redo { expect } => (expect, Write::Step(GridStep::Redo)),
+        GridEdit::Undo { expect, seen } => (expect, step(GridStep::Undo, seen)),
+        GridEdit::Redo { expect, seen } => (expect, step(GridStep::Redo, seen)),
     };
     let expect = match expect.map(ExpectedGrid::info).transpose() {
         Ok(expect) => expect,
@@ -264,9 +276,13 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
     };
     let shown = track.beat_grid;
     let (new, expect) = match write {
-        // The node decides what an undo or a redo writes, against the grid the browser saw.
-        Write::Step(step) => {
-            return grid_reply(&track, backend.step_user_grid(hash, step, expect.as_ref()));
+        // The node decides what an undo or a redo writes, against the grid and the cues the
+        // browser saw.
+        Write::Step(step, seen) => {
+            return grid_reply(
+                &track,
+                backend.step_user_grid(hash, step, expect.as_ref(), &seen),
+            );
         }
         Write::Revert => (None, expect),
         Write::Shift(shift) => {
@@ -848,7 +864,9 @@ mod tests {
     async fn undo_and_redo_ask_the_node_for_the_step_naming_the_grid_seen() {
         for (op, step) in [("undo", GridStep::Undo), ("redo", GridStep::Redo)] {
             let (gw, sent) = library(Some(grid_at(100)), set_shown(40, GridBy::Rekordbox));
-            let res = post(&gw, "sha256:aa", json!({"op": op, "expect": seen(100)})).await;
+            let cues = json!([{"at_ms": 1100, "kind": "hot", "index": 0}]);
+            let body = json!({"op": op, "expect": seen(100), "seen": cues});
+            let res = post(&gw, "sha256:aa", body).await;
             assert_eq!(res.status(), StatusCode::OK, "{op}");
             let body = body_json(res).await;
             // What the node says shows now, with its cues, as for any edit.
@@ -859,12 +877,16 @@ mod tests {
             let [LibraryRequest::StepUserGrid {
                 step: sent_step,
                 expect: Some(e),
+                seen: sent_seen,
                 ..
             }] = sent.as_slice()
             else {
                 panic!("one StepUserGrid, got {sent:?}");
             };
             assert_eq!((*sent_step, e.first_beat_ms), (step, 100), "{op}");
+            // The cues the browser shows travel with the step, to be compared with the node's.
+            assert_eq!(sent_seen.len(), 1, "{op}");
+            assert_eq!(sent_seen[0].position_ms, 1100, "{op}");
         }
     }
 
@@ -894,6 +916,22 @@ mod tests {
         let body = body_json(res).await;
         assert_eq!(body["reason"], "grid_changed");
         assert_eq!(body["grid"]["first_beat_ms"], 100);
+        assert_eq!(body["cues"][0]["at_ms"], 1250);
+    }
+
+    #[tokio::test]
+    async fn an_undo_against_cues_that_changed_is_409_with_the_cues_shown() {
+        let changed = LibraryResponse::Error(ProtocolError::CueChanged {
+            shown: Some(grid_at(100)),
+            by: Some(GridBy::User),
+            cues: vec![moved_cue()],
+        });
+        let (gw, _) = library(Some(grid_at(100)), changed);
+        let body = json!({"op": "undo", "expect": seen(100), "seen": []});
+        let res = post(&gw, "sha256:aa", body).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body = body_json(res).await;
+        assert_eq!(body["reason"], "cue_changed");
         assert_eq!(body["cues"][0]["at_ms"], 1250);
     }
 

@@ -333,14 +333,16 @@ export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, gr
  * The body of `POST /api/tracks/{hash}/grid` for a grid-mode key effect (`{ grid: "nudge", dir, n, step }`,
  * `{ grid: "bar" }`, `{ grid: "phrase" }`, `{ grid: "revert" }`, `{ grid: "undo" }` or `{ grid: "redo" }`): the op (in ms for a nudge: `dir * n * step`,
  * at the cursor `cursorMs` for a bar or phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
- * when that is no longer the grid shown). Null when the effect is no grid edit.
- * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs]
+ * when that is no longer the grid shown). An undo or a redo is computed from the grid and the cues, so it also says `seen`, the cues on screen, echoed as they
+ * are (409 when they are no longer what shows, the grid checked first). Null when the effect is no grid edit.
+ * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs] @param {import("../../types/api.d.ts").ApiCue[]} [cues]
  */
-export function gridEdit(effect, grid, cursorMs = 0) {
+export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
   const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n * effect.step, expect }; // the key's step (1 or 10 ms) times the count
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
-  if (effect?.grid === "revert" || effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect }; // undo and redo: the node reads its own history
+  if (effect?.grid === "revert") return { op: effect.grid, expect };
+  if (effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect, seen: cues }; // the node reads its own history
   return null;
 }
 
@@ -354,7 +356,7 @@ export function gridEdit(effect, grid, cursorMs = 0) {
 export function editRequest(effect, { grid, cues }, cursorMs) {
   if (typeof effect?.cue === "string") return { path: "cue", body: { op: "hot", slot: effect.cue.charCodeAt(0) - 65, at_ms: Math.round(cursorMs), seen: cues } };
   if (typeof effect?.cueEdit === "string") return { path: "cue", body: { op: effect.cueEdit, at_ms: Math.round(cursorMs), seen: cues } };
-  const body = gridEdit(effect, grid, cursorMs);
+  const body = gridEdit(effect, grid, cursorMs, cues);
   return body && { path: "grid", body };
 }
 
@@ -362,7 +364,7 @@ export function editRequest(effect, { grid, cues }, cursorMs) {
 export const changesGrid = (effect) => !!effect.grid;
 
 /** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? "delete your cue" : "set the memory cue") : effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the grid edit", redo: "redo the grid edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? "delete your cue" : "set the memory cue") : effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
