@@ -15,7 +15,7 @@ import { sortTracks } from "./logic.js";
 import { browserStorage } from "./storage.js";
 import { chord } from "./keys.js";
 import { captureDrag } from "./pointer.js";
-import { pagedList, emptyNote, addKeys, setRove, rowFocus, rowRove, rowsOfKey, STEP } from "./lists.js";
+import { pagedList, emptyNote, addKeys, setRove, rowFocus, rowOwnsKey, rowRove, rowsOfKey, STEP } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, MAX_PX } from "./trackListLogic.js";
 
@@ -113,7 +113,7 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
   });
   row.addEventListener("keydown", (e) => {
     const step = ALT_STEP[chord(e)];
-    if (e.target !== row || !step || !reorder.enabled()) return;
+    if (!rowOwnsKey(e, row) || !step || !reorder.enabled()) return;
     const at = items().indexOf(li);
     const to = stepTarget(at, step, items().length);
     if (to === null) return;
