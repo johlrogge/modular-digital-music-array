@@ -196,6 +196,7 @@ Accepted, 2026-12-11 (Joakim approved the direction).
    - It keeps a `LiveSet` per (entity, key) with first, last and source, under ADR-018's rule.
    - It passes `projection_laws::check_laws`.
    - **Events are not folded.** `TrackStarted`, `TrackStopped`, `Played` and `Skipped` lines (and `PlayStarted`/`PlayStopped` if ADR-017 phase 3 has shipped) are copied verbatim, asserts and retracts, in order. ADR-017 §6's play rewrite may run in the same compaction, giving one rewrite and one epoch; decide at R2 (open question 5).
+   - **`UserGridStep` lines are dropped** (ADR-059 §6). The compaction keeps only the live grid, so the undo history restarts there: the step marks have nothing left to mark, and the check leaves them out of the events it compares.
    - **Service kinds** are kept if live under the ADR-035/ADR-053 rule (JSON value plus source identity). A key that is live from two identities on one subject is reported, and both are kept.
    - **Lines that do not parse** are counted and not carried; they remain in the backup.
    - **An undotted unknown tag** (newer library vocabulary) makes the tool refuse, because the tool is older than the log.

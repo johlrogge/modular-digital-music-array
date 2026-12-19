@@ -1951,14 +1951,9 @@ pub enum GridBy {
     Other,
 }
 
-/// A step through the user's grid history (ADR-059 §6): `u` undoes the last edit, `U` redoes
-/// the one undone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GridStep {
-    Undo,
-    Redo,
-}
+/// A step through the user's grid history (ADR-059 §6): defined with the fact that marks it
+/// (`music_facts::GridStepMark`), the wire form unchanged.
+pub use music_facts::GridStep;
 
 impl GridBy {
     /// The grid's author, by the source that asserted it.

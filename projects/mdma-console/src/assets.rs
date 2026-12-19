@@ -503,7 +503,8 @@ mod tests {
     // Raised 245 to 246 KiB with the editor's half-beat shift and cues that follow the grid (V4); measured 251265 B
     // Raised 245 to 247 KiB with the editor's follow-the-playhead (smooth predicted playhead, centred scroll); measured 252273 B
     // Both on their own branches; merged together: measured 252806 B, so 247 KiB holds
-    const JS_BUDGET_GZ: usize = 247 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 247 to 248 KiB with the editor's undo and redo (V5 u/U); measured 252971 B
+    const JS_BUDGET_GZ: usize = 248 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

@@ -5879,6 +5879,7 @@ dependencies = [
  "pretty_assertions",
  "proptest",
  "recordings-facts",
+ "rstest",
  "serde",
  "serde_json",
  "stainless-facts",

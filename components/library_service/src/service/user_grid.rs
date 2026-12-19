@@ -3,6 +3,10 @@
 //! user's previous grids retracted, as two ACID writes projected together (not atomic: a
 //! crash between them leaves both grids live, and the next edit or undo cleans up). A revert is
 //! the retract alone, so the grid beneath (a rekordbox import's) shows again.
+//!
+//! An undo or a redo (ADR-059 §6) writes the same way and then one `UserGridStep` mark, last,
+//! so the history reads its cursor from the log. A write cut before the mark reads as an edit,
+//! which fails safe.
 
 use super::*;
 use library_ipc_protocol::GridStep;
@@ -43,12 +47,27 @@ impl LibraryService {
         // The compare-and-set covers writers that go through this library's IPC loop (which is
         // single-threaded, so nothing of theirs lands between this plan and the batch); a
         // writer of the fact log behind its back is not covered.
-        let UserGridEdit { retract, assert } = self.with_track(&full_hash, plan)??;
-        let user = &self.sources.user_default;
-        let with_source = |grid: BeatGrid| (MusicValue::BeatGrid(grid), user.clone());
-        let retracts: Vec<_> = retract.into_iter().map(with_source).collect();
-        let asserts: Vec<_> = assert.into_iter().map(with_source).collect();
-        if !retracts.is_empty() || !asserts.is_empty() {
+        let edit = self.with_track(&full_hash, plan)??;
+        if !edit.is_empty() {
+            let UserGridEdit {
+                retract,
+                assert,
+                step,
+            } = edit;
+            let user = &self.sources.user_default;
+            let with_source = |grid: BeatGrid| (MusicValue::BeatGrid(grid), user.clone());
+            let retracts: Vec<_> = retract.into_iter().map(with_source).collect();
+            let asserts: Vec<_> = assert.into_iter().map(with_source).collect();
+            // The mark of a step, after the grid facts (the plan names a step only when it
+            // writes something).
+            let marks: Vec<_> = step
+                .map(|step| {
+                    let at = chrono::Utc::now();
+                    let mark = music_facts::GridStepMark { step, at };
+                    (MusicValue::UserGridStep(mark), user.clone())
+                })
+                .into_iter()
+                .collect();
             self.write_batch_and_project_with(&self.acid_client, |batch| {
                 // The new grid first, so one edit is one state of the history (ADR-059 §6).
                 if !asserts.is_empty() {
@@ -56,6 +75,9 @@ impl LibraryService {
                 }
                 if !retracts.is_empty() {
                     batch.retract_music_facts(&full_hash, &retracts)?;
+                }
+                if !marks.is_empty() {
+                    batch.write_music_facts(&full_hash, &marks)?;
                 }
                 Ok::<(), acid_client::ClientError>(())
             })
