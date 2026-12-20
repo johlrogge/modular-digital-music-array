@@ -528,6 +528,19 @@ See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
 
 ---
 
+## What's new in 0.67
+
+**Use "Update all" on the node** and run `mdma self-update` for the CLI.
+
+- **Beat grid editor in the console:** edit hot cues A–H, memory cues and loops. Delete with `d` plus a key (`dA`–`dH` hot cue, `dd` on the beat, `dm` memory cue). A keymap legend lists the keys. Drag or use the wheel to scroll, with the overview box following; click or space plays and pauses.
+- **Waveforms look like rekordbox's CDJ-3:** calibrated band heights, a two-tone mid band, a 1200-column overview and display profiles (ADR-054).
+- **Exact beat grids (ADR-069):** grids are stored at nano-BPM and nanosecond precision, so long or slow tracks are no longer declined as "variable tempo". `mdma rekordbox import <stick> --grids-only [--dry-run --report grids.tsv]` re-reads only the stick's beat grids, never its audio, and upgrades stored grids to the exact form.
+- **USB:** USB SSDs are treated as media, and system disks are guarded by device number.
+- **Recordings fixes:** ZIP safety, an upload timeout, and the Saving mark.
+- **Console TypeScript build** via esbuild (ADR-068).
+
+---
+
 ## What's new in 0.66
 
 **Use "Update all" on the node** and run `mdma self-update` for the CLI.
