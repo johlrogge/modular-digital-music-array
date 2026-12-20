@@ -7,12 +7,14 @@
 // Re-export types used in the protocol so clients don't need to depend on music-facts
 pub use music_facts::{
     dotted_service_value, Bitrate, Bpm, ContentHash, CueKind, DurationMs, DurationSeconds,
-    FactKind, FactSource, GridMethod, Key, Mark, MarkFilter, MarkName, MarkNameError, MusicValue,
-    OpaqueValue, OpenMusicValue, RecordingId, SampleRate, ServiceKey, ServiceValue, Subject,
+    FactKind, FactSource, FineLattice, GridMethod, GridPrecision, Key, Mark, MarkFilter, MarkName,
+    MarkNameError, MusicValue, NanoBpm, OpaqueValue, OpenMusicValue, RecordingId, SampleRate,
+    ServiceKey, ServiceValue, Subject,
 };
 pub use music_facts::{BitDepth, Channels};
 pub use music_primitives::{
-    AudioHash, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode, PcmHash, TrackRole,
+    AudioHash, BarsPerPhrase, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode,
+    PcmHash, TrackRole,
 };
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
@@ -673,6 +675,49 @@ pub enum ProtocolError {
         message: String,
     },
 
+    /// A `SetUserGrid` whose `expect` is not the grid shown now: someone else changed it.
+    /// Nothing was written; `shown` is what shows now, `by` who it is by and `cues` the cues as
+    /// they show with it (absent from a library that predates it: none).
+    #[error("the beat grid changed under the edit")]
+    GridChanged {
+        shown: Option<BeatGridInfo>,
+        #[serde(default)]
+        by: Option<GridBy>,
+        #[serde(default)]
+        cues: Vec<CueInfo>,
+    },
+
+    /// An `EditUserCue` whose `seen` is not the cues shown now: someone else changed them. Nothing was written; the rest is what shows now, as in `GridChanged`.
+    #[error("the cue changed under the edit")]
+    CueChanged {
+        shown: Option<BeatGridInfo>,
+        by: Option<GridBy>,
+        cues: Vec<CueInfo>,
+    },
+
+    /// An `EditUserCue` delete that names none of the user's cues (rekordbox's are not theirs
+    /// to delete). Nothing was written.
+    #[error("you have no such cue")]
+    NoCueHere,
+
+    /// A `SetUserGrid` revert of a track that has no grid at all, or an
+    /// `EditUserCue` on one (a cue sits on a beat of the grid). Nothing was written.
+    #[error("the track has no beat grid")]
+    NoGrid,
+
+    /// A `SetUserGrid` revert that would leave the track with no grid: every live grid is the
+    /// user's (older imports were tagged User). Nothing was written.
+    #[error("there is no other beat grid beneath the user's to fall back to")]
+    NothingBeneath,
+
+    /// A `StepUserGrid` undo with no edit left to undo. Nothing was written.
+    #[error("there is no grid edit to undo")]
+    NothingToUndo,
+
+    /// A `StepUserGrid` redo with no undone edit to redo. Nothing was written.
+    #[error("there is no undone grid edit to redo")]
+    NothingToRedo,
+
     #[error("inbox file not found: {path}")]
     InboxFileNotFound { path: String },
 
@@ -681,6 +726,17 @@ pub enum ProtocolError {
 
     #[error("internal error: {message}")]
     Internal { message: String },
+
+    /// An `IdentityBackfill` that would compute spectra for which the disk has no room (plus
+    /// its reserve). Nothing was started.
+    #[error(
+        "not enough free disk space for the spectra: about {needed} needed (with a reserve), \
+         {free} free"
+    )]
+    InsufficientSpace {
+        needed: storage_primitives::ByteSize,
+        free: storage_primitives::ByteSize,
+    },
 
     #[error("playlist not found: {name}")]
     PlaylistNotFound { name: String },
@@ -1159,6 +1215,12 @@ pub fn user_fact_source(version: impl Into<String>) -> FactSource {
     FactSource::new(USER_TOOL, version, USER_ORIGIN)
 }
 
+/// Whether `source` is the user's (its origin kind is [`USER_ORIGIN`], whatever tool or version):
+/// the tier a user's own facts are in (ADR-059 §3).
+pub fn is_user_source(source: &FactSource) -> bool {
+    source.origin.kind.as_str() == USER_ORIGIN
+}
+
 /// Origin kind of facts imported from Rekordbox.
 pub const REKORDBOX_ORIGIN: &str = "Rekordbox";
 
@@ -1198,6 +1260,17 @@ pub enum LibraryRequest {
     /// List every visible track that carries a live mark admitted by `filter`.
     /// Answered with `LibraryResponse::Tracks`, order unspecified.
     ListMarked { filter: MarkFilter },
+
+    /// One page of the plays the library recorded, newest first (ADR-017 §2.10): at most
+    /// `limit`, all after the cursor `before` (absent: from the newest). The cursor of the
+    /// next page is that of the last entry (`RecentPlay::cursor`). Answered with
+    /// `LibraryResponse::RecentPlays`. A node that predates it refuses the request as
+    /// invalid (`InvalidRequest`).
+    RecentPlays {
+        limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<PlayCursor>,
+    },
 
     /// Get a specific track by content hash (supports partial hashes).
     GetTrack { hash: ContentHash },
@@ -1364,7 +1437,9 @@ pub enum LibraryRequest {
     /// Start the explicit identity-hash backfill (AudioHash, and PcmHash when
     /// `include_pcm`) for tracks that lack the requested hash fact. When
     /// `include_duration`, tracks that lack the exact `DurationMs` fact get it too
-    /// (read from the tags, no decode). The scope's fields sit flat in the request.
+    /// (read from the tags, no decode). When `include_spectrum`, tracks whose AudioHash has
+    /// no valid spectrum file get one (a decode; refused with `InsufficientSpace` when the
+    /// disk lacks room). The scope's fields sit flat in the request.
     ///
     /// Runs on a low-priority background worker in the library service and never
     /// blocks other requests. If a run is already in progress it is left alone and
@@ -1378,6 +1453,12 @@ pub enum LibraryRequest {
     /// Progress is kept, and a later `IdentityBackfill` resumes (tracks that already
     /// carry the hash are skipped). Answered with the current status.
     CancelIdentityBackfill,
+
+    /// Compute what one track still lacks (identity facts, the spectrum) now, ahead of any
+    /// running backfill: the item an ingest would queue, on the lane's priority queue (the
+    /// waveform fast lane). Answered with `LibraryResponse::IdentityPrioritised`; a hash that
+    /// names no live track is `TrackNotFound`. A repeat while the item waits queues nothing.
+    PrioritiseIdentity { hash: ContentHash },
 
     /// Write a bookmark fact for a track.
     ///
@@ -1396,6 +1477,55 @@ pub enum LibraryRequest {
     /// Retract every live assertion of a mark on a track.
     /// Answered with `LibraryResponse::TrackUnmarked`.
     UnmarkTrack { hash: ContentHash, mark: Mark },
+
+    /// Set the track's grid as the user's, or revert it (ADR-059 §5): `grid` is the whole new
+    /// grid, absent to revert (retract the user's grids, so the next grid shows). Written only
+    /// if the grid shown now is the lattice `expect` (absent: no grid); else refused with
+    /// `GridChanged`. A revert of a track with no grid is refused with `NoGrid`, and one that
+    /// would leave it with none with `NothingBeneath`.
+    /// Answered with `LibraryResponse::UserGridSet`.
+    SetUserGrid {
+        hash: ContentHash,
+        grid: Option<BeatGridInfo>,
+        #[serde(default)]
+        expect: Option<BeatGridInfo>,
+    },
+
+    /// Edit the user's cues, as the user's (ADR-059 §3). Setting a cue acts on the beat of the
+    /// shown grid nearest `position_ms` (and not before the track starts): set hot cue A to H (it
+    /// replaces the user's cue in that slot and hides any other source's claim there) or a memory
+    /// cue. A delete's target picks what goes: the user's cues on that beat, their memory cue
+    /// there, or their cue in a hot slot wherever it is (imported cues are not theirs;
+    /// `NoCueHere` when the user has none of what the target names). A
+    /// cue the user already has writes nothing. `seen` is the cues the client shows: written
+    /// only if they are the cues shown now (a multiset of position, kind, index and label), else
+    /// refused with `CueChanged`. Refused with `NoGrid` on a track with no grid.
+    /// Answered with `LibraryResponse::UserGridSet`: the grid and the cues as they show.
+    EditUserCue {
+        hash: ContentHash,
+        edit: CueEdit,
+        position_ms: u32,
+        #[serde(default)]
+        seen: Vec<CueInfo>,
+    },
+
+    /// Undo or redo the user's last edit of a track, a grid edit or a cue edit (ADR-059 §6,
+    /// ADR-067 C3a), read from the editor history the node folds from its fact log; the step is
+    /// a new forward write. A write compares what it was computed from with what the node shows
+    /// now, and a step is computed from both: `expect` is the grid the client shows
+    /// (`GridChanged`, as for `SetUserGrid`) and `seen` the cues it shows (`CueChanged`, as for
+    /// `EditUserCue`), checked in that order, and nothing is written on a mismatch. Then
+    /// `NothingToUndo` or `NothingToRedo` at an end of the history (and `NothingBeneath` for an
+    /// undo back to "no user grid" that would leave the track with none).
+    /// Answered with `LibraryResponse::UserGridSet`.
+    StepUserGrid {
+        hash: ContentHash,
+        step: GridStep,
+        #[serde(default)]
+        expect: Option<BeatGridInfo>,
+        #[serde(default)]
+        seen: Vec<CueInfo>,
+    },
 
     /// Write a single fact for a track. Used for importing metadata from external sources.
     ///
@@ -1571,6 +1701,54 @@ pub enum LibraryRequest {
 // Response Types
 // ============================================================================
 
+/// A time in milliseconds since the Unix epoch: the unit of the plays on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnixMillis(i64);
+
+impl UnixMillis {
+    pub fn new(ms: i64) -> Self {
+        Self(ms)
+    }
+
+    pub fn get(self) -> i64 {
+        self.0
+    }
+}
+
+/// Truncated to the millisecond, the unit every comparison of plays is made in.
+impl From<chrono::DateTime<chrono::Utc>> for UnixMillis {
+    fn from(at: chrono::DateTime<chrono::Utc>) -> Self {
+        Self(at.timestamp_millis())
+    }
+}
+
+/// One play of a track, as `RecentPlays` lists it: the track as the library holds it (full
+/// hash, the one every track list uses) and when the play happened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentPlay {
+    pub hash: ContentHash,
+    pub at_ms: UnixMillis,
+}
+
+impl RecentPlay {
+    /// The cursor of the page that follows a page ending in this play.
+    pub fn cursor(&self) -> PlayCursor {
+        PlayCursor {
+            at_ms: self.at_ms,
+            hash: self.hash.clone(),
+        }
+    }
+}
+
+/// A position in the list of plays, which is ordered by time (newest first), then by the
+/// track's content hash (ascending). A page holds the plays after the cursor in that order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayCursor {
+    pub at_ms: UnixMillis,
+    pub hash: ContentHash,
+}
+
 /// Responses from the library service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -1585,6 +1763,9 @@ pub enum LibraryResponse {
 
     /// List of tracks.
     Tracks(Vec<TrackInfo>),
+
+    /// A page of recent plays, newest first (`RecentPlays`).
+    RecentPlays(Vec<RecentPlay>),
 
     /// Single track.
     Track(Box<TrackInfo>),
@@ -1667,6 +1848,16 @@ pub enum LibraryResponse {
     /// Answer to `UnmarkTrack`.
     TrackUnmarked(Unmark),
 
+    /// Answer to `SetUserGrid`: the grid shown now and who it is by (none: the track has no
+    /// grid), and the cues as they show with it: they follow their beats (ADR-059 §3). The cues
+    /// are absent from a library that predates it (none).
+    UserGridSet {
+        shown: Option<BeatGridInfo>,
+        by: Option<GridBy>,
+        #[serde(default)]
+        cues: Vec<CueInfo>,
+    },
+
     /// Fact written successfully.
     FactWritten,
 
@@ -1734,6 +1925,9 @@ pub enum LibraryResponse {
     /// Answer to `GetIdentityBackfillStatus` and `CancelIdentityBackfill`.
     IdentityBackfillStatus(IdentityBackfillStatus),
 
+    /// Answer to `PrioritiseIdentity`.
+    IdentityPrioritised(IdentityPriority),
+
     /// Answer to `DedupScan`.
     DedupScan(DedupScanReport),
 
@@ -1772,10 +1966,96 @@ pub struct CueInfo {
     pub index: Option<u8>,
 }
 
+/// A cue a source claimed, as it claimed it and as the library shows it (ADR-059 §3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimedCue {
+    /// The cue as claimed: raw, in the claimant's own terms.
+    pub claimed: CueInfo,
+    /// The cue as the library shows it on its beat grid: the projection's own resolution
+    /// (`library_projection::resolve_cues`), so no reader re-derives it.
+    pub shown: CueInfo,
+}
+
 /// Projected beat-grid anchor for a track: the one grid type of the fact
 /// (`music_facts::BeatGrid`), with the same wire bytes. `.grid()` gives the
 /// `music_primitives::BeatGrid` to snap and step with.
 pub type BeatGridInfo = music_facts::BeatGrid;
+
+/// Who the shown beat grid is by (ADR-059 §5): what a reader may say about where a grid came
+/// from without knowing every writer's vocabulary. The one mapping from a fact source to it is
+/// [`GridBy::of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridBy {
+    /// The user's own source: a grid edited in MDMA.
+    User,
+    /// A rekordbox import.
+    Rekordbox,
+    /// Any other source (an older import, a script).
+    Other,
+}
+
+/// A step through the user's grid history (ADR-059 §6): defined with the fact that marks it
+/// (`music_facts::GridStepMark`), the wire form unchanged.
+pub use music_facts::GridStep;
+
+/// A hot cue slot, A to H (`music_facts::HotSlot`): rejected past H when a request is read.
+pub use music_facts::HotSlot;
+
+/// What an `EditUserCue` does on a beat (ADR-059 §3): set the user's hot cue in a slot (A to H,
+/// rejected past H when a request is read), set their memory cue, or delete some of their cues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CueEdit {
+    Hot(HotSlot),
+    Memory,
+    Delete(DeleteTarget),
+}
+
+/// Which of the user's cues a `CueEdit::Delete` removes (ADR-059 §3). Imported cues are never
+/// deleted; what is deleted is what shows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteTarget {
+    /// Every cue of the user's on the beat nearest the position, hot and memory.
+    #[default]
+    #[serde(rename = "beat")]
+    OnBeat,
+    /// The user's memory cues and loops on the beat nearest the position.
+    Memory,
+    /// The user's cue in a hot slot wherever it is: the position is irrelevant.
+    Hot(HotSlot),
+}
+
+impl GridBy {
+    /// The grid's author, by the source that asserted it.
+    pub fn of(source: &FactSource) -> Self {
+        match source.origin.kind.as_str() {
+            USER_ORIGIN => GridBy::User,
+            REKORDBOX_ORIGIN => GridBy::Rekordbox,
+            _ => GridBy::Other,
+        }
+    }
+
+    /// The wire word (`"user"`, `"rekordbox"`, `"other"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GridBy::User => "user",
+            GridBy::Rekordbox => "rekordbox",
+            GridBy::Other => "other",
+        }
+    }
+}
+
+/// Whether two optional grids are the same lattice, strictly (ADR-059 §7): both absent, or both
+/// present with the same tempo, bar length and beat 1 (the method is not compared).
+pub fn same_lattice(a: Option<&BeatGridInfo>, b: Option<&BeatGridInfo>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_grid_as(b),
+        _ => false,
+    }
+}
 
 /// The audio properties of a track's file, as the facts the library measures from it.
 ///
@@ -1826,6 +2106,10 @@ impl TrackInfo {
             stopped: None,
             memory_cues: Vec::new(),
             beat_grid: None,
+            beat_grid_by: None,
+            rekordbox_beat_grid: None,
+            rekordbox_grids: Vec::new(),
+            rekordbox_cues: Vec::new(),
             role: None,
             energy: None,
             genre: None,
@@ -1838,6 +2122,7 @@ impl TrackInfo {
             isrc: None,
             full_genre: None,
             marks: Vec::new(),
+            audio_hash: None,
         }
     }
 
@@ -1894,6 +2179,27 @@ pub struct TrackInfo {
     /// Projected beat-grid anchor. None when no BeatGrid fact has been asserted.
     #[serde(default)]
     pub beat_grid: Option<BeatGridInfo>,
+    /// Who the shown `beat_grid` is by. Absent when there is no grid, and from nodes that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_grid_by: Option<GridBy>,
+    /// The live grid a rekordbox import wrote, which an edit in MDMA leaves beneath it: the
+    /// base of the import's three-way rule. Absent when there is none, and from nodes that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekordbox_beat_grid: Option<BeatGridInfo>,
+    /// Every distinct grid the rekordbox source has live, oldest first (the last is
+    /// `rekordbox_beat_grid`): a run cut between an assert and its retract leaves a superseded one
+    /// beneath, which the grids-only re-read retracts (ADR-069 §7). Absent when there is none,
+    /// and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rekordbox_grids: Vec<BeatGridInfo>,
+    /// The cues a rekordbox import claimed, each as it claimed it (raw, in rekordbox's terms)
+    /// and as it shows on the beat grid: what an import restates, retracting the ones rekordbox
+    /// no longer states (ADR-059 §3). Cues of other sources are not in it. Absent when there
+    /// are none, and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rekordbox_cues: Vec<ClaimedCue>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -1935,6 +2241,10 @@ pub struct TrackInfo {
     /// predate it (ADR-016 amendment 2026-11-17), which reads as unmarked.
     #[serde(default)]
     pub marks: Vec<Mark>,
+    /// The `AudioHash` fact (the latest live one): the key of the track's spectrum file
+    /// (ADR-054 §2). Absent on the wire when there is none, and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_hash: Option<AudioHash>,
 }
 
 /// Service status information.
@@ -1988,6 +2298,11 @@ pub enum ConversionState {
         hash: ContentHash,
         #[serde(default)]
         warnings: Vec<IngestWarning>,
+        /// The library had the file already: nothing new was stored, and the inbox
+        /// copy was removed. Absent (false) from nodes that predate it, and on the
+        /// wire when false, so an older client reads the same JSON as before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        already_in_library: bool,
     },
     /// A state a newer node reports that this client does not know.
     #[serde(other)]
@@ -1998,6 +2313,10 @@ impl std::fmt::Display for ConversionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unknown => write!(f, "unknown state (upgrade the CLI)"),
+            Self::Done {
+                already_in_library: true,
+                ..
+            } => write!(f, "done, already in the library (inbox copy removed)"),
             Self::Done { warnings, .. } if warnings.is_empty() => write!(f, "done"),
             Self::Done { warnings, .. } => {
                 let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
@@ -2062,8 +2381,9 @@ pub enum IngestResult {
     Failure {
         message: String,
     },
-    /// Accepted, and finishing in the background (an AIFF being converted to
-    /// FLAC, ADR-037): the file stays in the inbox until the conversion is done.
+    /// Accepted, and finishing in the background (every new file, whatever its
+    /// format: stored, or converted to FLAC first, ADR-037): the file stays in the
+    /// inbox until the worker is done.
     /// Progress is in `ServiceStatus::conversions`. A client that predates this
     /// state cannot read it (ADR-004: the services redeploy together).
     Pending {
@@ -2223,6 +2543,11 @@ pub struct IdentityBackfillScope {
     /// nodes that predate it.
     #[serde(default)]
     pub include_duration: bool,
+    /// Also the fine spectrum of every track whose AudioHash has no valid spectrum file
+    /// (ADR-054 §2.4): a file in the spectrum store, not a fact. Absent from clients and
+    /// nodes that predate it.
+    #[serde(default)]
+    pub include_spectrum: bool,
 }
 
 impl IdentityBackfillScope {
@@ -2230,11 +2555,12 @@ impl IdentityBackfillScope {
     pub const ALL: Self = Self {
         include_pcm: true,
         include_duration: true,
+        include_spectrum: true,
     };
 }
 
 impl std::fmt::Display for IdentityBackfillScope {
-    /// `AudioHash [+ PcmHash] [+ DurationMs]`.
+    /// `AudioHash [+ PcmHash] [+ DurationMs] [+ Spectrum]`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AudioHash")?;
         if self.include_pcm {
@@ -2242,6 +2568,9 @@ impl std::fmt::Display for IdentityBackfillScope {
         }
         if self.include_duration {
             f.write_str(" + DurationMs")?;
+        }
+        if self.include_spectrum {
+            f.write_str(" + Spectrum")?;
         }
         Ok(())
     }
@@ -2279,6 +2608,13 @@ pub enum IdentityBackfillStatus {
     Done(IdentityBackfillProgress),
     /// The last run was cancelled; progress is kept and a new run resumes.
     Cancelled(IdentityBackfillProgress),
+    /// The last run stopped on an error that every further track would meet (the disk is
+    /// full): `last_error` says which. Progress is kept and a new run resumes.
+    Failed(IdentityBackfillProgress),
+    /// A state of a newer node that this build does not know (so the next state added does
+    /// not break the clients that poll for it). Never sent by a node of this build.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Answer to `IdentityBackfill`.
@@ -2289,6 +2625,20 @@ pub enum IdentityBackfillStart {
     Started(IdentityBackfillProgress),
     /// A run is already in progress and was left untouched.
     AlreadyRunning(IdentityBackfillProgress),
+}
+
+/// Answer to `PrioritiseIdentity`: none of these is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityPriority {
+    /// The track's item was queued now, ahead of any backfill run.
+    Queued,
+    /// The track's item is queued already (an ingest's, or an earlier request's) and has not
+    /// been worked yet; nothing was queued.
+    AlreadyQueued,
+    /// Nothing more will be computed for this track (nothing queued): its spectrum is there, or
+    /// it has no audio to compute one from. Read the track's `spectrum_url`, which may still
+    /// be null.
+    AlreadyComplete,
 }
 
 /// The mark an old-client `WriteBookmark` scope stands for. A bad scope is an
@@ -2885,12 +3235,7 @@ mod tests {
 
     #[test]
     fn beat_grid_info_gives_the_grid_with_the_same_anchor_tempo_and_bar() {
-        let info = BeatGridInfo {
-            first_beat_ms: 250,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        };
+        let info = BeatGridInfo::new(250, Bpm::from_u32(120).unwrap(), 4);
         let grid = info.grid().expect("a grid");
         assert_eq!(grid.first_beat_ms(), 250);
         assert_eq!(grid.bpm(), info.bpm);
@@ -2900,23 +3245,248 @@ mod tests {
 
     #[test]
     fn a_grid_of_zero_beats_per_bar_is_no_grid() {
-        let info = BeatGridInfo {
-            first_beat_ms: 0,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 0,
-            method: None,
-        };
+        let info = BeatGridInfo::new(0, Bpm::from_u32(120).unwrap(), 0);
         assert_eq!(info.grid(), None);
+    }
+
+    fn grid_at(first_beat_ms: i32) -> BeatGridInfo {
+        BeatGridInfo::new(first_beat_ms, Bpm::from_u32(120).unwrap(), 4)
+    }
+
+    #[test]
+    fn the_wire_word_of_an_author_is_the_word_it_serialises_to() {
+        for by in [GridBy::User, GridBy::Rekordbox, GridBy::Other] {
+            assert_eq!(
+                serde_json::to_string(&by).unwrap(),
+                format!("\"{}\"", by.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_playlist_version_displays_as_its_digest() {
+        let version = PlaylistVersion::of(b"a\nb\n");
+        assert_eq!(version.to_string(), version.as_str());
+        assert_eq!(version.to_string().len(), 64);
+    }
+
+    #[test]
+    fn a_grid_is_by_the_origin_of_its_source() {
+        assert_eq!(GridBy::of(&user_fact_source("1")), GridBy::User);
+        assert_eq!(GridBy::of(&rekordbox_source("1")), GridBy::Rekordbox);
+        assert_eq!(
+            GridBy::of(&FactSource::new("mdma", "1", "Unknown")),
+            GridBy::Other
+        );
+        assert_eq!(
+            serde_json::to_string(&GridBy::Rekordbox).unwrap(),
+            "\"rekordbox\""
+        );
+    }
+
+    #[test]
+    fn grids_compare_by_lattice_and_none_matches_only_none() {
+        let a = grid_at(10);
+        let with_method = BeatGridInfo {
+            method: Some(GridMethod::RekordboxXml),
+            ..a
+        };
+        assert!(same_lattice(Some(&a), Some(&with_method)));
+        assert!(same_lattice(None, None));
+        assert!(!same_lattice(Some(&a), None));
+        assert!(!same_lattice(Some(&a), Some(&grid_at(11))));
+    }
+
+    #[test]
+    fn set_user_grid_travels_with_a_negative_anchor_and_its_refusals_decode() {
+        let request = LibraryRequest::SetUserGrid {
+            hash: ContentHash::new("sha256:aa"),
+            grid: Some(grid_at(-5)),
+            expect: Some(grid_at(0)),
+        };
+        let json = serde_json::to_string(&request).unwrap();
+        assert!(json.contains(r#""first_beat_ms":-5"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::SetUserGrid { grid: Some(g), expect: Some(e), .. }
+                if g.first_beat_ms == -5 && e.first_beat_ms == 0
+        ));
+        // A revert states no grid; `expect` may be left out.
+        let revert: LibraryRequest =
+            serde_json::from_str(r#"{"type":"SetUserGrid","hash":"sha256:aa","grid":null}"#)
+                .unwrap();
+        assert!(matches!(
+            revert,
+            LibraryRequest::SetUserGrid {
+                grid: None,
+                expect: None,
+                ..
+            }
+        ));
+        for error in [
+            ProtocolError::GridChanged {
+                shown: Some(grid_at(7)),
+                by: Some(GridBy::User),
+                cues: vec![],
+            },
+            ProtocolError::NoGrid,
+        ] {
+            let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+            assert!(matches!(
+                serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+                LibraryResponse::Error(ProtocolError::GridChanged { .. } | ProtocolError::NoGrid)
+            ));
+        }
+    }
+
+    #[test]
+    fn step_user_grid_travels_and_its_refusals_decode() {
+        let json = serde_json::to_string(&LibraryRequest::StepUserGrid {
+            hash: ContentHash::new("sha256:aa"),
+            step: GridStep::Undo,
+            expect: None,
+            seen: vec![CueInfo {
+                position_ms: 1_100,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+            }],
+        })
+        .unwrap();
+        assert!(json.contains(r#""step":"undo""#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::StepUserGrid {
+                step: GridStep::Undo,
+                expect: None,
+                seen,
+                ..
+            } if seen.len() == 1
+        ));
+        // A client from before `seen` sends none: it says it shows no cues.
+        let old = r#"{"type":"StepUserGrid","hash":"sha256:aa","step":"undo"}"#;
+        assert!(
+            matches!(
+                serde_json::from_str::<LibraryRequest>(old),
+                Ok(LibraryRequest::StepUserGrid { seen, .. }) if seen.is_empty()
+            ),
+            "{old}"
+        );
+        let decoded = |error: ProtocolError| {
+            let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+            serde_json::from_str::<LibraryResponse>(&json).unwrap()
+        };
+        assert!(matches!(
+            decoded(ProtocolError::NothingToUndo),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        assert!(matches!(
+            decoded(ProtocolError::NothingToRedo),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    #[test]
+    fn edit_user_cue_travels_and_its_refusal_decodes() {
+        let cue = CueInfo {
+            position_ms: 1_000,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        let json = serde_json::to_string(&LibraryRequest::EditUserCue {
+            hash: ContentHash::new("sha256:aa"),
+            edit: CueEdit::Hot(HotSlot::new(2).unwrap()),
+            position_ms: 1_500,
+            seen: vec![cue.clone()],
+        })
+        .unwrap();
+        assert!(json.contains(r#""edit":{"hot":2}"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::EditUserCue { edit: CueEdit::Hot(slot), position_ms: 1_500, seen, .. }
+                if slot.get() == 2 && seen == vec![cue.clone()]
+        ));
+        // A slot past H is refused when the request is read.
+        assert!(serde_json::from_str::<LibraryRequest>(
+            r#"{"type":"EditUserCue","hash":"sha256:aa","edit":{"hot":8},"position_ms":0}"#
+        )
+        .is_err());
+        // `seen` may be left out: no cue shown.
+        let bare = r#"{"type":"EditUserCue","hash":"sha256:aa","edit":"memory","position_ms":0}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(bare).unwrap(),
+            LibraryRequest::EditUserCue { edit: CueEdit::Memory, seen, .. } if seen.is_empty()
+        ));
+        // A delete names its target; the wire words are "beat", "memory" and {"hot": slot}.
+        let delete = |target: &str| {
+            serde_json::from_str::<CueEdit>(&format!(r#"{{"delete":{target}}}"#)).unwrap()
+        };
+        assert_eq!(delete(r#""beat""#), CueEdit::Delete(DeleteTarget::OnBeat));
+        assert_eq!(delete(r#""memory""#), CueEdit::Delete(DeleteTarget::Memory));
+        assert_eq!(
+            delete(r#"{"hot":3}"#),
+            CueEdit::Delete(DeleteTarget::Hot(HotSlot::new(3).unwrap()))
+        );
+        assert_eq!(
+            serde_json::to_string(&CueEdit::Delete(DeleteTarget::OnBeat)).unwrap(),
+            r#"{"delete":"beat"}"#
+        );
+        assert_eq!(DeleteTarget::default(), DeleteTarget::OnBeat);
+        assert!(serde_json::from_str::<CueEdit>(r#"{"delete":{"hot":8}}"#).is_err());
+        assert!(serde_json::from_str::<CueEdit>(r#""delete""#).is_err());
+        let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged {
+            shown: Some(grid_at(7)),
+            by: Some(GridBy::User),
+            cues: vec![cue],
+        }))
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. }) if cues.len() == 1
+        ));
+    }
+
+    #[test]
+    fn no_cue_here_decodes() {
+        let json =
+            serde_json::to_string(&LibraryResponse::Error(ProtocolError::NoCueHere)).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+            LibraryResponse::Error(ProtocolError::NoCueHere)
+        ));
+    }
+
+    /// ADR-059 §3: an edit's answer carries the cues as they show; one from a library that
+    /// predates the field reads with none.
+    #[test]
+    fn a_grid_edits_answer_carries_the_cues_and_reads_without_them() {
+        let cue = CueInfo {
+            position_ms: 1_234,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        let set = LibraryResponse::UserGridSet {
+            shown: Some(grid_at(7)),
+            by: Some(GridBy::User),
+            cues: vec![cue.clone()],
+        };
+        let json = serde_json::to_string(&set).unwrap();
+        let LibraryResponse::UserGridSet { cues, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("{json}");
+        };
+        assert_eq!(cues, vec![cue]);
+        let old = r#"{"type":"UserGridSet","data":{"shown":null,"by":null}}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(old).unwrap(),
+            LibraryResponse::UserGridSet { cues, .. } if cues.is_empty()
+        ));
     }
 
     #[test]
     fn beat_grid_info_method_is_absent_on_the_wire_when_none_and_round_trips() {
-        let mut info = BeatGridInfo {
-            first_beat_ms: 250,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        };
+        let mut info = BeatGridInfo::new(250, Bpm::from_u32(120).unwrap(), 4);
         let json = serde_json::to_string(&info).unwrap();
         // The exact bytes of the IPC grid (the fact payload has the same).
         assert_eq!(
@@ -3359,7 +3929,8 @@ mod tests {
                 scope,
                 IdentityBackfillScope {
                     include_pcm: true,
-                    include_duration: false
+                    include_duration: false,
+                    include_spectrum: false
                 }
             ),
             other => panic!("unexpected request: {other:?}"),
@@ -3369,8 +3940,22 @@ mod tests {
                 .unwrap();
         assert_eq!(
             json,
-            serde_json::json!({"type":"IdentityBackfill","include_pcm":true,"include_duration":true})
+            serde_json::json!({"type":"IdentityBackfill","include_pcm":true,"include_duration":true,"include_spectrum":true})
         );
+
+        // A client that predates the spectrum asks for none, and an old node's progress says none.
+        let before_spectrum = parse_request(
+            br#"{"type":"IdentityBackfill","include_pcm":false,"include_duration":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            before_spectrum,
+            LibraryRequest::IdentityBackfill(IdentityBackfillScope {
+                include_duration: true,
+                include_spectrum: false,
+                ..
+            })
+        ));
 
         let old_progress: IdentityBackfillProgress = serde_json::from_str(
             r#"{"include_pcm":true,"total":1,"done":0,"failed":0,"skipped":0,"last_error":null}"#,
@@ -3384,8 +3969,31 @@ mod tests {
         assert_eq!(IdentityBackfillScope::default().to_string(), "AudioHash");
         assert_eq!(
             IdentityBackfillScope::ALL.to_string(),
-            "AudioHash + PcmHash + DurationMs"
+            "AudioHash + PcmHash + DurationMs + Spectrum"
         );
+        let spectrum_only = IdentityBackfillScope {
+            include_spectrum: true,
+            ..Default::default()
+        };
+        assert_eq!(spectrum_only.to_string(), "AudioHash + Spectrum");
+    }
+
+    #[test]
+    fn a_refusal_for_lack_of_space_names_what_is_needed_and_what_is_free() {
+        let refusal = ProtocolError::InsufficientSpace {
+            needed: storage_primitives::ByteSize::from_gb(5),
+            free: storage_primitives::ByteSize::from_gb(3),
+        };
+        let json = serde_json::to_string(&LibraryResponse::Error(refusal.clone())).unwrap();
+        match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
+            LibraryResponse::Error(back) => {
+                assert!(matches!(back, ProtocolError::InsufficientSpace { .. }));
+                assert_eq!(back.to_string(), refusal.to_string());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let text = refusal.to_string();
+        assert!(text.contains("not enough free disk space"), "{text}");
     }
 
     #[test]
@@ -3395,6 +4003,7 @@ mod tests {
             IdentityBackfillStatus::Running(progress()),
             IdentityBackfillStatus::Done(progress()),
             IdentityBackfillStatus::Cancelled(progress()),
+            IdentityBackfillStatus::Failed(progress()),
         ] {
             let json =
                 serde_json::to_string(&LibraryResponse::IdentityBackfillStatus(status.clone()))
@@ -3410,6 +4019,24 @@ mod tests {
     }
 
     #[test]
+    fn a_state_of_a_newer_node_decodes_as_unknown() {
+        let status: IdentityBackfillStatus = serde_json::from_str(
+            r#"{"state":"paused","include_pcm":false,"total":1,"done":0,"failed":0,"skipped":0,"last_error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(status, IdentityBackfillStatus::Unknown);
+        let mut json = serde_json::to_value(LibraryResponse::IdentityBackfillStatus(
+            IdentityBackfillStatus::Running(progress()),
+        ))
+        .unwrap();
+        json["data"]["state"] = "paused".into();
+        assert!(matches!(
+            serde_json::from_value::<LibraryResponse>(json).unwrap(),
+            LibraryResponse::IdentityBackfillStatus(IdentityBackfillStatus::Unknown)
+        ));
+    }
+
+    #[test]
     fn identity_backfill_start_roundtrips() {
         for start in [
             IdentityBackfillStart::Started(progress()),
@@ -3420,6 +4047,27 @@ mod tests {
                     .unwrap();
             match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
                 LibraryResponse::IdentityBackfillStarted(back) => assert_eq!(back, start),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn prioritise_identity_roundtrips() {
+        let json = r#"{"type":"PrioritiseIdentity","hash":"sha256:abc"}"#;
+        match parse_request(json.as_bytes()).unwrap() {
+            LibraryRequest::PrioritiseIdentity { hash } => assert_eq!(hash.as_str(), "sha256:abc"),
+            other => panic!("unexpected {other:?}"),
+        }
+        for answer in [
+            IdentityPriority::Queued,
+            IdentityPriority::AlreadyQueued,
+            IdentityPriority::AlreadyComplete,
+        ] {
+            let json =
+                serde_json::to_string(&LibraryResponse::IdentityPrioritised(answer)).unwrap();
+            match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
+                LibraryResponse::IdentityPrioritised(back) => assert_eq!(back, answer),
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -4179,6 +4827,43 @@ mod tests {
 
     fn named(s: &str) -> Mark {
         Mark::Named(MarkName::parse(s).unwrap())
+    }
+
+    #[test]
+    fn recent_plays_wire_format_is_pinned() {
+        let first = serde_json::to_string(&LibraryRequest::RecentPlays {
+            limit: 50,
+            before: None,
+        })
+        .unwrap();
+        assert_eq!(first, r#"{"type":"RecentPlays","limit":50}"#);
+        let next = serde_json::to_string(&LibraryRequest::RecentPlays {
+            limit: 50,
+            before: Some(PlayCursor {
+                at_ms: UnixMillis::new(1_700_000_000_123),
+                hash: ContentHash::new("sha256:aa"),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            next,
+            r#"{"type":"RecentPlays","limit":50,"before":{"at_ms":1700000000123,"hash":"sha256:aa"}}"#
+        );
+        assert!(matches!(
+            parse_request(first.as_bytes()),
+            Ok(LibraryRequest::RecentPlays {
+                limit: 50,
+                before: None
+            })
+        ));
+        let page = LibraryResponse::RecentPlays(vec![RecentPlay {
+            hash: ContentHash::new("sha256:aa"),
+            at_ms: UnixMillis::new(7),
+        }]);
+        assert_eq!(
+            serde_json::to_string(&page).unwrap(),
+            r#"{"type":"RecentPlays","data":[{"hash":"sha256:aa","at_ms":7}]}"#
+        );
     }
 
     #[test]
@@ -5284,6 +5969,7 @@ mod tests {
                     state: ConversionState::Done {
                         hash: ContentHash::new("sha256:abc"),
                         warnings: vec![IngestWarning::StoredAsAiff { reason: "r".into() }],
+                        already_in_library: false,
                     },
                 },
             ],
@@ -5325,13 +6011,30 @@ mod tests {
             done,
             ConversionState::Done {
                 hash: ContentHash::new("sha256:abc"),
-                warnings: Vec::new()
+                warnings: Vec::new(),
+                already_in_library: false,
             }
         );
         assert_eq!(done.to_string(), "done");
+        // A duplicate says so; the flag is on the wire only when set, and a node that
+        // predates it reads as not a duplicate.
+        let known = ConversionState::Done {
+            hash: ContentHash::new("sha256:abc"),
+            warnings: Vec::new(),
+            already_in_library: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&known).unwrap(),
+            r#"{"state":"done","hash":"sha256:abc","warnings":[],"already_in_library":true}"#
+        );
+        assert_eq!(
+            known.to_string(),
+            "done, already in the library (inbox copy removed)"
+        );
         let warned = ConversionState::Done {
             hash: ContentHash::new("sha256:abc"),
             warnings: vec![IngestWarning::StoredAsAiff { reason: "r".into() }],
+            already_in_library: false,
         };
         assert_eq!(
             warned.to_string(),
@@ -5524,12 +6227,7 @@ mod tests {
                     index: Some(0),
                 },
             ],
-            beat_grid: Some(BeatGridInfo {
-                first_beat_ms: 250,
-                bpm: Bpm::from_u32(128).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+            beat_grid: Some(BeatGridInfo::new(250, Bpm::from_u32(128).unwrap(), 4)),
             ..TrackInfo::new(ContentHash::new("sha256:cuegrid01"))
         };
 

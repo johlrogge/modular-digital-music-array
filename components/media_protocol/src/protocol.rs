@@ -1,13 +1,76 @@
 use playback_primitives::{
-    AudioOutputConfig, AudioSinkInfo, CanonicalHash, ContentHash, Deck, OutputHealth, PositionMs,
-    SourceName, Volume,
+    AudioOutputConfig, AudioSinkInfo, CanonicalHash, Click, ContentHash, Deck, OutputHealth,
+    PositionMs, SourceName, Volume,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 #[allow(dead_code)] // used by serde via string reference in #[serde(default = "...")]
 fn default_audio_source() -> SourceName {
     SourceName::audio()
+}
+
+/// Where `QueueInsert` puts its entries in Up next. Playing next names a deck (ADR-017 §2.2); the
+/// end of the shared queue has none (§2.3), so `Last` carries none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePlace {
+    /// In front of Up next on `deck`: the first entry plays first.
+    Next { deck: Deck },
+    /// After Up next.
+    Last,
+}
+
+impl QueuePlace {
+    /// The one home of the placement rule: `entries` go into `queue` as one block in the order
+    /// given, in front of what is queued (`Next`) or after it (`Last`).
+    pub fn place<T>(self, queue: &mut VecDeque<T>, entries: Vec<T>) {
+        match self {
+            QueuePlace::Next { .. } => {
+                for entry in entries.into_iter().rev() {
+                    queue.push_front(entry);
+                }
+            }
+            QueuePlace::Last => queue.extend(entries),
+        }
+    }
+}
+
+/// What `QueueNow` does with the Up next that was there (ADR-017 amendment 2026-12-17). A single
+/// track slips in and keeps it; a set (playlist, album, several tracks) replaces it and starts a
+/// new play session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpNext {
+    /// The rest of Up next stays, behind the entries.
+    #[default]
+    Keep,
+    /// Up next becomes the entries after the first, and a new play session starts.
+    Replace,
+}
+
+impl UpNext {
+    /// The one rule every client applies: more than one track is a set and replaces Up next.
+    pub fn for_set_of(tracks: usize) -> Self {
+        if tracks > 1 {
+            UpNext::Replace
+        } else {
+            UpNext::Keep
+        }
+    }
+
+    /// The one placement rule of a play now: `rest` (the set after its first track) goes into
+    /// `queue` in front of Up next (`Keep`, see [`QueuePlace::place`]) or becomes all of it (`Replace`).
+    pub fn place<T>(self, deck: Deck, queue: &mut VecDeque<T>, rest: Vec<T>) {
+        match self {
+            UpNext::Keep => QueuePlace::Next { deck }.place(queue, rest),
+            UpNext::Replace => {
+                queue.clear();
+                queue.extend(rest);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,9 +118,18 @@ pub enum Command {
     /// holds that track, its position and its transport, and goes back to it
     /// when the preview ends by itself or on `EndPreview`. Previewing again
     /// replaces the preview and keeps the hold. A preview is not a play.
+    /// `from_ms` starts it there (a seek applied before any audio; kept within
+    /// the track like `Seek`); absent, it starts at the start.
+    /// `click` makes it tick along the track's beat grid (the editor's
+    /// metronome): a click on every beat, an accented one on each bar's first.
+    /// Only a preview ever clicks; absent, there is none.
     Preview {
         deck: Deck,
         hash: ContentHash,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_ms: Option<PositionMs>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        click: Option<Click>,
     },
     /// End the preview and restore what was held. A no-op when nothing is
     /// previewing. Answers `ResponseData::NowPlaying` with the track that is
@@ -69,15 +141,25 @@ pub enum Command {
         deck: Deck,
     },
     // Queue management — queue feeds deck A only
+    /// Deprecated: old clients only, see ADR-017 amendment (2026-12-17). Use `QueueInsert`.
     QueueNext {
         hash: ContentHash,
         #[serde(default = "default_audio_source")]
         source: SourceName,
     },
+    /// Deprecated: old clients only, see ADR-017 amendment (2026-12-17). Use `QueueInsert`.
     QueueAppend {
         hash: ContentHash,
         #[serde(default = "default_audio_source")]
         source: SourceName,
+    },
+    /// Put `entries` into Up next as one block, in the order given, in one
+    /// atomic request (see [`QueuePlace`]). All or nothing: a refused entry
+    /// (a prefix) changes nothing, and so does an empty set, which is refused.
+    /// Supersedes `QueueNext`/`QueueAppend`.
+    QueueInsert {
+        at: QueuePlace,
+        entries: Vec<(ContentHash, SourceName)>,
     },
     QueueList,
     QueueClear,
@@ -90,12 +172,16 @@ pub enum Command {
     },
     /// Play `entries` now on `deck`, in the order given, in one atomic request.
     /// The deliberate exception that ends a preview (without going back); the
-    /// entries go in front of Up next (which is kept) and the first one cuts
-    /// off whatever is loaded, or starts playback when idle. An empty set is
-    /// refused before anything changes.
+    /// first entry cuts off whatever is loaded, or starts playback when idle,
+    /// and the rest go in front of Up next, which `up_next` keeps or replaces
+    /// (a replace also starts a new play session). An empty set is refused
+    /// before anything changes.
     QueueNow {
         deck: Deck,
         entries: Vec<(ContentHash, SourceName)>,
+        /// Absent from old clients: they keep Up next, as play now always did.
+        #[serde(default)]
+        up_next: UpNext,
     },
     /// Pop from queue head, load on deck A, and start playing. Resumes a
     /// paused track instead; refused while previewing, whatever the queue
@@ -143,9 +229,9 @@ impl Command {
             Command::Preview { hash, .. } => vec![hash],
             Command::QueueAppend { hash, .. } | Command::QueueNext { hash, .. } => vec![hash],
             Command::QueueRemove { hashes } => hashes.iter().collect(),
-            Command::QueueReplace { entries } | Command::QueueNow { entries, .. } => {
-                entries.iter().map(|(h, _)| h).collect()
-            }
+            Command::QueueReplace { entries }
+            | Command::QueueNow { entries, .. }
+            | Command::QueueInsert { entries, .. } => entries.iter().map(|(h, _)| h).collect(),
             _ => Vec::new(),
         }
     }
@@ -277,6 +363,7 @@ mod tests {
         let now = Command::QueueNow {
             deck: Deck::A,
             entries: vec![(a.clone(), SourceName::audio())],
+            up_next: UpNext::Keep,
         };
         assert_eq!(now.hashes_held(), vec![&a]);
         assert!(now.check_canonical().is_err());
@@ -287,13 +374,85 @@ mod tests {
         let now = Command::QueueNow {
             deck: Deck::B,
             entries: vec![(ContentHash::new("a"), SourceName::audio())],
+            up_next: UpNext::Replace,
         };
         let json = serde_json::to_string(&now).unwrap();
         let decoded: Command = serde_json::from_str(&json).unwrap();
         assert!(matches!(
             decoded,
-            Command::QueueNow { deck: Deck::B, entries } if entries.len() == 1
+            Command::QueueNow { deck: Deck::B, entries, up_next: UpNext::Replace } if entries.len() == 1
         ));
+    }
+
+    #[test]
+    fn queue_now_from_an_old_client_keeps_up_next() {
+        let old = r#"{"queue_now":{"deck":"A","entries":[]}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(old).unwrap(),
+            Command::QueueNow {
+                up_next: UpNext::Keep,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn up_next_places_the_rest_in_front_or_instead() {
+        let queue = || VecDeque::from(vec![9, 8]);
+        let mut kept = queue();
+        UpNext::Keep.place(Deck::A, &mut kept, vec![1, 2]);
+        assert_eq!(kept, VecDeque::from(vec![1, 2, 9, 8]));
+        let mut replaced = queue();
+        UpNext::Replace.place(Deck::A, &mut replaced, vec![1, 2]);
+        assert_eq!(replaced, VecDeque::from(vec![1, 2]));
+    }
+
+    #[test]
+    fn only_a_set_of_several_tracks_replaces_up_next() {
+        assert_eq!(UpNext::for_set_of(0), UpNext::Keep);
+        assert_eq!(UpNext::for_set_of(1), UpNext::Keep);
+        assert_eq!(UpNext::for_set_of(2), UpNext::Replace);
+    }
+
+    #[test]
+    fn queue_insert_roundtrips_and_check_canonical_covers_it() {
+        let a = ContentHash::new("a");
+        let insert = Command::QueueInsert {
+            at: QueuePlace::Next { deck: Deck::A },
+            entries: vec![(a.clone(), SourceName::audio())],
+        };
+        let json = serde_json::to_string(&insert).unwrap();
+        assert!(json.contains(r#""at":{"next":{"deck":"A"}}"#), "{json}");
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::QueueInsert { at: QueuePlace::Next { deck: Deck::A }, entries } if entries.len() == 1
+        ));
+        assert_eq!(insert.hashes_held(), vec![&a]);
+        assert!(insert.check_canonical().is_err());
+        let last = r#"{"queue_insert":{"at":"last","entries":[]}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Command>(last).unwrap(),
+            Command::QueueInsert {
+                at: QueuePlace::Last,
+                ..
+            }
+        ));
+        // Playing next names a deck.
+        assert!(serde_json::from_str::<Command>(
+            r#"{"queue_insert":{"at":{"next":{}},"entries":[]}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn placing_next_puts_the_block_in_front_in_order_and_last_after() {
+        let queue = || VecDeque::from(vec!["z"]);
+        let mut next = queue();
+        QueuePlace::Next { deck: Deck::A }.place(&mut next, vec!["x", "y"]);
+        assert_eq!(next, VecDeque::from(vec!["x", "y", "z"]));
+        let mut last = queue();
+        QueuePlace::Last.place(&mut last, vec!["x", "y"]);
+        assert_eq!(last, VecDeque::from(vec!["z", "x", "y"]));
     }
 
     #[test]
@@ -344,16 +503,67 @@ mod tests {
         let preview = Command::Preview {
             deck: Deck::A,
             hash: hash.clone(),
+            from_ms: None,
+            click: None,
         };
         let json = serde_json::to_string(&preview).unwrap();
+        // Absent start: the wire form of every older client, unchanged.
         assert_eq!(json, r#"{"preview":{"deck":"A","hash":"9fb4105e"}}"#);
         assert!(matches!(
             serde_json::from_str::<Command>(&json).unwrap(),
-            Command::Preview { deck: Deck::A, hash: h } if h == hash
+            Command::Preview { deck: Deck::A, hash: h, from_ms: None, click: None } if h == hash
+        ));
+        let from = Command::Preview {
+            deck: Deck::A,
+            hash: hash.clone(),
+            from_ms: Some(PositionMs::new(30_000)),
+            click: None,
+        };
+        let json = serde_json::to_string(&from).unwrap();
+        assert_eq!(
+            json,
+            r#"{"preview":{"deck":"A","hash":"9fb4105e","from_ms":30000}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::Preview { from_ms: Some(p), .. } if p == PositionMs::new(30_000)
         ));
         assert_eq!(preview.hashes_held(), vec![&hash]);
         assert!(preview.check_canonical().is_err(), "a prefix is refused");
         assert!(serde_json::from_str::<Command>(r#"{"preview":{"hash":"abc"}}"#).is_err());
+    }
+
+    #[test]
+    fn a_preview_with_a_click_carries_the_grid_and_an_older_one_has_none() {
+        let click = Click::try_new(250, 12_800, 4).unwrap();
+        let preview = Command::Preview {
+            deck: Deck::A,
+            hash: ContentHash::new("9fb4105e"),
+            from_ms: Some(PositionMs::new(30_000)),
+            click: Some(click),
+        };
+        let json = serde_json::to_string(&preview).unwrap();
+        assert_eq!(
+            json,
+            r#"{"preview":{"deck":"A","hash":"9fb4105e","from_ms":30000,"click":{"first_beat_ms":250,"bpm_hundredths":12800,"beats_per_bar":4}}}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::Preview { click: Some(c), .. } if c == click
+        ));
+        // The wire form of a client that predates the click.
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"preview":{"deck":"A","hash":"9fb4105e","from_ms":30000}}"#
+            )
+            .unwrap(),
+            Command::Preview { click: None, .. }
+        ));
+        // A click that is no grid is refused when read, not clamped later.
+        assert!(serde_json::from_str::<Command>(
+            r#"{"preview":{"deck":"A","hash":"9fb4105e","click":{"first_beat_ms":0,"bpm_hundredths":0,"beats_per_bar":4}}}"#
+        )
+        .is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Text formatting shown across the console: durations, counts, times, BPM, sync progress.
-import { formatBytes, formatDuration, plural, fmt,fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
+import { formatBytes, formatDuration, plural, fmt, fmtMs, remainingText, clockText, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
@@ -16,6 +16,27 @@ Deno.test("fmt: minutes and zero-padded seconds, rounded to the second", () => {
   eq(fmt(65), "1:05");
   eq(fmt(59.6), "1:00");
   eq(fmt(3600), "60:00");
+});
+
+Deno.test("fmtMs: floors by default, and rounds as told", () => {
+  eq(fmtMs(119600), "1:59");
+  eq(fmtMs(119600, "round"), "2:00");
+  eq(fmtMs(119100, "ceil"), "2:00");
+  eq(fmtMs(-500), "0:00");
+});
+
+Deno.test("remainingText: the time left counts up to the next second; no length is -0:00", () => {
+  eq(remainingText(0, 180000), "-3:00");
+  eq(remainingText(59500, 180000), "-2:01"); // 120.5 s left
+  eq(remainingText(180000, 180000), "-0:00");
+  eq(remainingText(5000, 0), "-0:00");
+  eq(remainingText(190000, 180000), "-0:00"); // past the end never shows a plus
+});
+
+Deno.test("clockText: the position floors to the second, the length rounds, and an unknown length is left out", () => {
+  eq(clockText(5000, 0), "0:05");
+  eq(clockText(59900, 61500), "0:59 / 1:02"); // 59.9 s is still 0:59; 61.5 s is 1:02
+  eq(clockText(0, 61500), "0:00 / 1:02");
 });
 
 Deno.test("fmt: a negative time is zero", () => {
@@ -136,4 +157,10 @@ Deno.test("bpmText: the BPM rounded to a whole number, empty without one", () =>
 Deno.test("bpmText: a unit follows the number only when there is one", () => {
   eq(bpmText({ bpm: 124.2 }, " BPM"), "124 BPM");
   eq(bpmText({ bpm: null }, " BPM"), "");
+});
+
+Deno.test("bpmText: digits asks for decimals", () => {
+  eq(bpmText({ bpm: 128 }, " BPM", 2), "128.00 BPM");
+  eq(bpmText({ bpm: 127.6 }, "", 1), "127.6");
+  eq(bpmText({ bpm: null }, "", 2), "");
 });

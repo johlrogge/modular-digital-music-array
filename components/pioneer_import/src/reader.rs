@@ -18,11 +18,11 @@ use cdj_media::stick::{
 };
 use cdj_media::{DecodeError, ReadErrorKind};
 use rekordbox_xml::xml::{
-    flatten_playlists, PlaylistNode, PositionMark, TempoSet, RATING_PER_STAR,
+    flatten_playlists, GridEvidence, PlaylistNode, PositionMark, RATING_PER_STAR,
 };
-use rekordbox_xml::{ext_to_kind, MyTag, RekordboxTrack};
+use rekordbox_xml::{ext_to_kind, Cues, MyTag, RekordboxTrack};
 
-use crate::grid::tempo_set;
+use crate::grid::stick_beats;
 use crate::model::{StickCollection, StickTrack, StickWarning};
 
 /// The hot cue slots the model has a `Num` for: A to H, `Num` 0 to 7.
@@ -100,7 +100,7 @@ fn read_track(
     } else {
         u32::from(info.rating) * RATING_PER_STAR
     };
-    let (tempo, position_marks) = analysis(stick, info.id, warnings);
+    let (tempo, cues) = analysis(stick, info.id, warnings);
     let audio_path = info
         .audio
         .path
@@ -148,7 +148,7 @@ fn read_track(
             play_count: positive(u32::from(info.play_count)),
             rating,
             tempo,
-            position_marks,
+            cues,
             my_tags: info
                 .my_tags
                 .into_iter()
@@ -162,19 +162,20 @@ fn read_track(
     }
 }
 
-/// The grid and cues of track `id`; empty, with a warning, when it has no analysis file or
-/// the file can not be read.
+/// The grid and cues of track `id`; an empty grid and [`Cues::Unread`], with a warning, when it
+/// has no analysis file or the file can not be read.
 fn analysis(
     stick: &Stick<impl StickSource>,
     id: TrackId,
     warnings: &mut Vec<StickWarning>,
-) -> (TempoSet, Vec<PositionMark>) {
+) -> (GridEvidence, Cues) {
     let track_id = id.get();
+    let unread = (GridEvidence::default(), Cues::Unread);
     let found = match stick.analysis(id) {
         Ok(Some(found)) => found,
         Ok(None) => {
             warnings.push(StickWarning::NoAnalysisPath { track_id });
-            return Default::default();
+            return unread;
         }
         Err(cdj_media::ReadError { path, kind, .. }) => {
             warnings.push(match kind {
@@ -185,10 +186,11 @@ fn analysis(
                     error: error_text(&kind),
                 },
             });
-            return Default::default();
+            return unread;
         }
     };
-    let (tempo, skipped) = tempo_set(&found.beat_grid);
+    let tempo = stick_beats(&found.beat_grid);
+    let skipped = tempo.beats_without_tempo();
     if skipped > 0 {
         warnings.push(StickWarning::ZeroTempo {
             track_id,
@@ -197,7 +199,7 @@ fn analysis(
     }
     let mut marks = hot_marks(&found.hot_cues, track_id, warnings);
     marks.extend(memory_marks(&found.memory_cues, track_id, warnings));
-    (tempo, marks)
+    (tempo, Cues::Stated(marks))
 }
 
 /// What went wrong, with its cause: `does not decode: <where and why>`.
@@ -339,8 +341,8 @@ mod tests {
     use music_facts::MusicValue;
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
-    use rekordbox_roundtrip::{cues_from_position_marks, grid_from_tempo, Stars};
-    use rekordbox_xml::xml::TempoAnchor;
+    use rekordbox_roundtrip::{cues_from_position_marks, grid_from_constant, Stars};
+    use rekordbox_xml::xml::TempoKind;
     use rstest::rstest;
     use std::collections::BTreeMap;
 
@@ -424,7 +426,12 @@ mod tests {
         assert_eq!(t.track.kind, "AIFF File");
         // Without a grid the row's tempo is all there is.
         assert_eq!(t.track.average_bpm, Some(128.05));
-        assert!(t.track.tempo.is_empty() && t.track.position_marks.is_empty());
+        assert!(t.track.tempo.is_empty());
+        assert_eq!(
+            t.track.cues,
+            Cues::Stated(vec![]),
+            "an analysis file read with no cues states none"
+        );
     }
 
     /// Each of these is written on its own, then read back alone: no other field fills it.
@@ -572,24 +579,39 @@ mod tests {
         let beat = |bar, centi, ms| Beat::new(bar, Bpm::from_centi(centi), Millis::new(ms));
         let t = read_one(NewTrack {
             grid: Grid::Beats(BeatGrid::new(vec![
-                beat(BeatInBar::Two, 12_805, 1),
-                beat(BeatInBar::Three, 12_805, 470),
-                beat(BeatInBar::Four, 13_333, 938),
-                beat(BeatInBar::One, 13_333, 1_389),
+                beat(BeatInBar::One, 12_805, 1),
+                beat(BeatInBar::Two, 12_805, 470),
+                beat(BeatInBar::Three, 13_333, 938),
+                beat(BeatInBar::Four, 13_333, 1_389),
             ])),
             ..track("Grid")
         });
-        let anchors: Vec<_> = t
-            .track
-            .tempo
-            .anchors()
+        // Every beat as the stick lists it: hundredths, whole ms and bar position.
+        let GridEvidence::Beats(beats) = &t.track.tempo else {
+            panic!("a stick's grid is its beats");
+        };
+        let listed: Vec<_> = beats
             .iter()
-            .map(|a| {
-                let bpm = music_facts::Bpm::from_f32(a.bpm.unwrap()).unwrap();
-                (a.inizio_seconds, bpm.as_hundredths(), a.beat_in_bar())
-            })
+            .map(|b| (b.time_ms, b.tempo_centi, b.bar_position))
             .collect();
-        assert_eq!(anchors, [(0.001, 12_805, 2), (0.938, 13_333, 4)]);
+        assert_eq!(
+            listed,
+            [
+                (1, 12_805, 1),
+                (470, 12_805, 2),
+                (938, 13_333, 3),
+                (1_389, 13_333, 4)
+            ]
+        );
+        match t.track.tempo.classify(t.track.average_bpm) {
+            rekordbox_xml::xml::TempoKind::Variable(d) => {
+                assert_eq!(
+                    (d.anchor, d.cause),
+                    (2, rekordbox_xml::xml::DeviationCause::Bpm)
+                );
+            }
+            other => panic!("variable expected, got {other:?}"),
+        }
         assert_eq!(t.track.average_bpm, Some(128.05));
     }
 
@@ -615,7 +637,12 @@ mod tests {
                 beats: 2
             }]
         );
-        assert_eq!(stick.tracks[0].track.tempo.anchors().len(), 1);
+        // The beats with no tempo are listed too; the grid leaves them out.
+        assert_eq!(stick.tracks[0].track.tempo.beats_without_tempo(), 2);
+        assert!(matches!(
+            stick.tracks[0].track.tempo.classify(None),
+            rekordbox_xml::xml::TempoKind::Constant(_)
+        ));
     }
 
     #[test]
@@ -643,7 +670,8 @@ mod tests {
         });
         let marks: Vec<_> = t
             .track
-            .position_marks
+            .cues
+            .marks()
             .iter()
             .map(|m| {
                 (
@@ -665,7 +693,7 @@ mod tests {
             ]
         );
         // The existing conversion gets the same milliseconds back.
-        let positions: Vec<_> = cues_from_position_marks(&t.track.position_marks)
+        let positions: Vec<_> = cues_from_position_marks(t.track.cues.marks())
             .iter()
             .map(|f| match f {
                 MusicValue::MemoryCue { position_ms, .. } => *position_ms,
@@ -821,7 +849,12 @@ mod tests {
         let stick = read_stick(&files).unwrap();
         assert_eq!(stick.tracks.len(), 1);
         let t = &stick.tracks[0].track;
-        assert!(t.tempo.is_empty() && t.position_marks.is_empty());
+        assert!(t.tempo.is_empty());
+        assert_eq!(
+            t.cues,
+            Cues::Unread,
+            "no cues read is not rekordbox stating none"
+        );
         assert_eq!(t.name, "Lost");
         assert_eq!(
             stick.warnings,
@@ -841,6 +874,7 @@ mod tests {
         files.insert(dat.clone(), vec![1, 2, 3]);
         let stick = read_stick(&files).unwrap();
         assert_eq!(stick.tracks.len(), 1);
+        assert_eq!(stick.tracks[0].track.cues, Cues::Unread);
         let cause = AnlzFile::from_bytes(&[1, 2, 3]).unwrap_err();
         assert_eq!(
             stick.warnings,
@@ -884,7 +918,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_beat_on_beat_two_rebuilds_the_downbeat_the_xml_import_finds() {
+    fn a_first_beat_on_beat_two_is_left_out_and_the_first_downbeat_is_the_anchor() {
         // 128 BPM: 468.75 ms a beat, rounded to whole ms; the first beat is beat 2.
         let beat = |bar, ms| Beat::new(bar, Bpm::from_centi(12_800), Millis::new(ms));
         let t = read_one(NewTrack {
@@ -896,20 +930,14 @@ mod tests {
             ])),
             ..track("Two")
         });
-        // What the XML would say of the same first beat.
-        let xml_anchor = TempoAnchor {
-            inizio_seconds: 0.25,
-            bpm: Some(128.0),
-            metro_numerator: std::num::NonZeroU8::new(4),
-            battito: Some(2),
+        // The stick's own first downbeat, at the millisecond it gives it: what the XML would
+        // say of a first beat on the downbeat. The beat before it is remembered, not in the grid.
+        let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
+            panic!("constant expected");
         };
-        assert_eq!(t.track.tempo.anchors(), std::slice::from_ref(&xml_anchor));
-        let Some(music_facts::BeatGrid { first_beat_ms, .. }) = grid_from_tempo(&xml_anchor, None)
-        else {
-            panic!("a grid");
-        };
-        // The stick's own first downbeat is at 1656 ms.
-        assert!(first_beat_ms.abs_diff(1_656) <= 1, "{first_beat_ms}");
+        let grid = grid_from_constant(&constant);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_656, 0));
+        assert_eq!(constant.earlier_beat.map(|e| e.battito), Some(2));
     }
 
     fn constant(first_beat: u32, centi: u32, seconds: u32) -> NewTrack {
@@ -923,10 +951,26 @@ mod tests {
         }
     }
 
+    /// A grid whose beat 0 lies before the track is exported as a constant grid from its first
+    /// bar start after 0 ms (ADR-059 §8): the PQTZ has the beats back to 0 ms with their place
+    /// in the bar. The reader anchors at the first downbeat, at the ms the stick gives it.
+    #[test]
+    fn a_constant_grid_from_a_later_bar_start_is_anchored_at_its_first_downbeat() {
+        // 120 BPM from the bar start at 1 900 ms: the bar before it starts at -100 ms, so the
+        // stick's first downbeat is 1 900 ms; the beats from 400 ms before it are not described.
+        let t = read_one(constant(1_900, 12_000, 5));
+        let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
+            panic!("constant expected");
+        };
+        let grid = grid_from_constant(&constant);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_900, 0));
+    }
+
     proptest! {
-        /// Through the whole reader, every beat of a constant grid is rebuilt within 1 ms.
+        /// Through the whole reader, a constant grid from its first downbeat on is one lattice
+        /// that has every beat of the stick on its very millisecond (ADR-069).
         #[test]
-        fn a_constant_grid_is_rebuilt_within_a_millisecond(
+        fn a_constant_grid_is_reproduced_to_the_millisecond(
             first in 0u32..10_000,
             centi in 6_000u32..=20_000,
             seconds in 11u32..60,
@@ -938,43 +982,48 @@ mod tests {
                 Millis::new(seconds * 1_000),
             )
             .unwrap();
-            let anchors = t.track.tempo.anchors();
-            for beat in BeatGrid::constant_tempo(&source).beats() {
-                let at = f64::from(beat.time().get());
-                let anchor = anchors
-                    .iter()
-                    .rev()
-                    .find(|a| (a.inizio_seconds * 1000.0).round() <= at)
-                    .unwrap();
-                let start = (anchor.inizio_seconds * 1000.0).round();
-                let hundredths = (anchor.bpm.unwrap() * 100.0).round();
-                let beat_ms = 6_000_000.0 / f64::from(hundredths);
-                let on = ((at - start) / beat_ms).round();
-                prop_assert!((start + on * beat_ms - at).abs() <= 1.0);
+            let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
+                return Err(TestCaseError::fail("constant expected"));
+            };
+            // The beats from the first downbeat on, numbered from it.
+            let all = BeatGrid::constant_tempo(&source);
+            let from_downbeat = all
+                .beats()
+                .iter()
+                .skip_while(|b| b.bar_position().number() != 1);
+            for (n, beat) in from_downbeat.enumerate() {
+                prop_assert_eq!(
+                    constant.lattice.beat_ms(n as i64),
+                    i64::from(beat.time().get())
+                );
             }
         }
 
-        /// A constant grid whose first beat is a downbeat gives the BeatGrid fact that
-        /// `grid_from_tempo` makes of a constant `<TEMPO>`, exactly.
+        /// A constant grid whose first beat is a downbeat gives the BeatGrid fact of the
+        /// lattice at its stated tempo and whole-ms anchor, with the fine fields (ADR-069).
         #[test]
-        fn a_constant_grid_gives_the_same_beat_grid_fact(
+        fn a_constant_grid_gives_the_beat_grid_fact_at_its_stated_tempo(
             first in 0u32..300,
             centi in 6_000u32..=20_000,
         ) {
             let t = read_one(constant(first, centi, 30));
-            prop_assert_eq!(t.track.tempo.anchors().len(), 1);
-            let bpm = music_facts::Bpm::from_f32(centi as f32 / 100.0).unwrap();
-            let fact = grid_from_tempo(t.track.tempo.first().unwrap(), None);
-            prop_assert_eq!(
-                fact,
-                Some(music_facts::BeatGrid { first_beat_ms: first, bpm, beats_per_bar: 4, method: None })
-            );
+            let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
+                return Err(TestCaseError::fail("constant expected"));
+            };
+            // The anchor is the stick's whole ms, or a sub-ms one when its beats (rounded
+            // from the exact lattice) need it: always within a ms of it.
+            let fact = grid_from_constant(&constant);
+            prop_assert_eq!(fact.precision(), music_facts::GridPrecision::Fine);
+            prop_assert_eq!(fact.bpm.as_hundredths(), centi);
+            prop_assert_eq!(fact.first_beat_ms, first as i32);
+            prop_assert_eq!(fact.beat_one, 0);
+            prop_assert_eq!(fact.beats_per_bar, 4);
         }
     }
 
     /// Reads a real PIONEER folder: `MDMA_RB_STICK` is the stick's root. Reads files only.
-    /// Prints what the reader makes of it, to measure a stick: how many anchors a track needs
-    /// and what `TempoSet::classify` says of each.
+    /// Prints what the reader makes of it, to measure a stick: what `GridEvidence::classify`
+    /// says of each track.
     #[test]
     #[ignore = "reads a real stick: set MDMA_RB_STICK to its root"]
     fn reads_a_real_stick() {
@@ -991,19 +1040,15 @@ mod tests {
         for warning in &stick.warnings {
             println!("warning: {warning}");
         }
-        let mut anchor_counts = BTreeMap::<usize, usize>::new();
         let mut kinds = BTreeMap::<String, usize>::new();
         for t in &stick.tracks {
-            *anchor_counts
-                .entry(t.track.tempo.anchors().len())
-                .or_default() += 1;
             let kind = match t.track.tempo.classify(t.track.average_bpm) {
                 rekordbox_xml::xml::TempoKind::Variable(d) => format!("Variable({:?})", d.cause),
+                rekordbox_xml::xml::TempoKind::Constant(_) => "Constant".to_string(),
                 other => format!("{other:?}"),
             };
             *kinds.entry(kind).or_default() += 1;
         }
-        println!("anchors per track (anchors: tracks): {anchor_counts:?}");
         println!("classify (kind: tracks): {kinds:?}");
         assert!(!stick.tracks.is_empty());
     }

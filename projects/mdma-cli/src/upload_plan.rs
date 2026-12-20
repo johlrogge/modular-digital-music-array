@@ -12,7 +12,7 @@ use crate::ctx::Ctx;
 use crate::import_view::{LiveKey, LiveLine};
 use crate::output::success_unless;
 use crate::transfer::UploadInput;
-use crate::upload_send::{send_all, HttpPutter, Reporter, ToSend};
+use crate::upload_send::{follow_ingests, send_all, HttpPutter, Reporter, ToSend};
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::Result;
 use hicli::Success;
@@ -70,7 +70,8 @@ pub(crate) fn default_cache_file() -> Option<PathBuf> {
 }
 
 /// What `input` at `path` holds. A ZIP is unpacked first, into a folder inside
-/// `scratch_base`, flat (as the console does: only the audio, by file name).
+/// `scratch_base`, flat (as the console does: only the audio, by file name, in the folder
+/// named for the ZIP).
 pub(crate) fn scan_input(
     path: &Path,
     input: UploadInput,
@@ -96,7 +97,8 @@ pub(crate) fn scan_input(
             _scratch: None,
         }),
         UploadInput::File(Upload::Zip) => {
-            let label = label_of(path.file_stem())?;
+            // (the folder a ZIP's files go into, as the node's inbox names it)
+            let label = label_of(inbox_utils::zip_folder_name(&path))?;
             let scratch = scratch_dir(scratch_base)?;
             inbox_utils::extract_zip(&path, scratch.path())?;
             Ok(Scanned {
@@ -437,7 +439,36 @@ pub(crate) fn upload_on(
     }
     let bytes = files.iter().map(|f| f.file.size).sum();
     let reporter = reporter(files.len(), bytes);
-    let sent = send_all(&files, putter, library, &reporter, pause);
+    let mut sent = send_all(&files, putter, library, &reporter, pause);
+    // A file the node took for the background is not ingested until its worker says so:
+    // follow each to its end, so a file that fails there is a failure of the upload.
+    follow_ingests(
+        &mut sent,
+        &|| {
+            library
+                .status()
+                .map(|status| status.conversions)
+                .map_err(|e| e.to_string())
+        },
+        &|content| {
+            let identity = library_ipc_client::FileIdentity {
+                content: library_ipc_client::ContentHash::from(content.clone()),
+                audio: None,
+                pcm: None,
+            };
+            library
+                .known_files(&[identity])
+                .map(|found| {
+                    matches!(
+                        found.first(),
+                        Some(library_ipc_client::FileMatch::Known { .. })
+                    )
+                })
+                .map_err(|e| e.to_string())
+        },
+        &reporter,
+        pause,
+    );
     for line in sent.lines() {
         writeln!(out, "{line}")?;
     }

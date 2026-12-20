@@ -55,6 +55,12 @@ pub(crate) fn format_identity_status(status: &IdentityBackfillStatus) -> String 
         S::Running(p) => ("Running", p),
         S::Done(p) => ("Done", p),
         S::Cancelled(p) => ("Cancelled", p),
+        S::Failed(p) => ("Failed", p),
+        S::Unknown => {
+            return "The library service reports a state this mdma does not know; \
+                    upgrade mdma to read it"
+                .to_string()
+        }
     };
     let mut line = format!("{label} ({}): {}/{} tracks", p.scope, p.done, p.total);
     if p.failed > 0 {
@@ -156,12 +162,15 @@ mod tests {
         };
         assert_eq!(
             format_identity_status(&IdentityBackfillStatus::Done(p.clone())),
-            "Done (AudioHash + PcmHash + DurationMs): 10/10 tracks, 2 failed, 1 skipped (last error: boom)"
+            "Done (AudioHash + PcmHash + DurationMs + Spectrum): 10/10 tracks, 2 failed, 1 skipped (last error: boom)"
         );
         assert!(
-            format_identity_status(&IdentityBackfillStatus::Cancelled(p)).starts_with("Cancelled")
+            format_identity_status(&IdentityBackfillStatus::Cancelled(p.clone()))
+                .starts_with("Cancelled")
         );
+        assert!(format_identity_status(&IdentityBackfillStatus::Failed(p)).starts_with("Failed"));
         assert!(format_identity_status(&IdentityBackfillStatus::Idle).starts_with("No identity"));
+        assert!(format_identity_status(&IdentityBackfillStatus::Unknown).contains("upgrade mdma"));
     }
 
     #[test]

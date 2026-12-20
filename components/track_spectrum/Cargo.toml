@@ -1,0 +1,20 @@
+[package]
+name = "track-spectrum"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "track-spectrum"
+
+[dependencies]
+audio-decoder = { workspace = true }
+thiserror = { workspace = true }
+waveform = { workspace = true }
+
+[dev-dependencies]
+audio-fixtures = { workspace = true }
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

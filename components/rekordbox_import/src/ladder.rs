@@ -538,7 +538,7 @@ pub fn copy_set(
     playlists: &[RekordboxPlaylist],
     judged: &[Judged],
 ) -> Vec<TrackRef> {
-    if !selection.kinds.audio {
+    if !selection.kinds().audio {
         return Vec::new();
     }
     let by_id: HashMap<u32, &Judged> = judged.iter().map(|j| (j.track.rekordbox_id, j)).collect();
@@ -1271,10 +1271,10 @@ mod tests {
         Selection {
             playlists,
             orphaned,
-            kinds: Kinds {
+            mode: rekordbox_import_report::Mode::Import(Kinds {
                 audio,
                 ..Kinds::default()
-            },
+            }),
             ..Selection::default()
         }
     }

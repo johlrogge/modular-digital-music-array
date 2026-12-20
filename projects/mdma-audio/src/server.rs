@@ -1,7 +1,7 @@
 use library_ipc_client::LibraryClient;
 use music_primitives::ContentHash;
 use playback_engine::{PlaybackEngine, TrackId};
-use playback_primitives::{AudioSinkInfo, PositionMs, RateConversion};
+use playback_primitives::{AudioSinkInfo, Click, PositionMs, RateConversion};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use stream_source_protocol::{
@@ -198,7 +198,10 @@ impl Server {
 
     async fn handle_command(&mut self, command: StreamCommand) -> StreamResponse {
         match command {
-            StreamCommand::Load { content_hash } => self.handle_load(content_hash).await,
+            StreamCommand::Load {
+                content_hash,
+                click,
+            } => self.handle_load(content_hash, click).await,
             StreamCommand::Preload { content_hash } => self.handle_preload(content_hash),
             StreamCommand::ClearPreload => self.handle_clear_preload(),
             StreamCommand::Play => self.handle_play(),
@@ -242,7 +245,13 @@ impl Server {
         })
     }
 
-    async fn handle_load(&mut self, content_hash: ContentHash) -> StreamResponse {
+    /// The click (the editor's metronome) belongs to the track loaded with it: a load without
+    /// one is a plain track, so only a track loaded with a click ever ticks.
+    async fn handle_load(
+        &mut self,
+        content_hash: ContentHash,
+        click: Option<Click>,
+    ) -> StreamResponse {
         let resolved = match self.resolve_path(&content_hash) {
             Ok(r) => r,
             Err(message) => return StreamResponse::Error { message },
@@ -250,7 +259,7 @@ impl Server {
         info!("Loading track from {:?}", resolved.path);
 
         // If the hash is the preloaded track the engine reuses it (same id).
-        if let Err(e) = self.engine.load_track(&resolved.path).await {
+        if let Err(e) = self.engine.load_track(&resolved.path, click).await {
             warn!("Failed to load track: {}", e);
             return StreamResponse::Error {
                 message: format!("Failed to load track: {}", e),
@@ -431,9 +440,11 @@ impl Server {
 
     /// Mute or unmute: the engine renders silence and plays on (ADR-064).
     /// Unmuting a node that plays silently tries the speaker again, which
-    /// restarts the track under a new id; if the speaker still fails the node
-    /// is muted again. Either way the request is answered Ok: `Loaded` and the
-    /// mute events carry the state the node ended in.
+    /// restarts the track under a new id; if the speaker is listed but still
+    /// fails to open, the node is muted again and the request answered Ok:
+    /// `Loaded` and the mute events carry the state the node ended in. A
+    /// speaker that is not there at all is refused as an error, and nothing
+    /// changes.
     fn handle_set_mute(&mut self, muted: bool) -> StreamResponse {
         let before = self.engine.audible_track_id();
         let result = self.engine.set_muted(muted);
@@ -616,7 +627,7 @@ mod tests {
         let mut server = make_server();
         server
             .engine
-            .load_track(&path)
+            .load_track(&path, None)
             .await
             .expect("load the fixture");
         let id = server.engine.audible_track_id().expect("a loaded track");
@@ -674,7 +685,7 @@ mod tests {
         let mut server = make_server();
         server
             .engine
-            .load_track(&path)
+            .load_track(&path, None)
             .await
             .expect("load the fixture");
         let id = server.engine.audible_track_id().expect("a loaded track");
@@ -712,7 +723,7 @@ mod tests {
         // What `handle_load` does once the library has resolved the path.
         server
             .engine
-            .load_track(&path)
+            .load_track(&path, None)
             .await
             .expect("load the fixture");
         let id = server.engine.audible_track_id().expect("a loaded track");
@@ -768,7 +779,7 @@ mod tests {
         let mut server = make_server();
         server
             .engine
-            .load_track(&path)
+            .load_track(&path, None)
             .await
             .expect("load the fixture");
         let id = server.engine.audible_track_id().expect("a loaded track");
@@ -832,7 +843,7 @@ mod tests {
         server.engine.break_speaker_for_test(broken);
         server
             .engine
-            .load_track(&path)
+            .load_track(&path, None)
             .await
             .expect("a track loads without a speaker");
         let id = server.engine.audible_track_id().expect("a loaded track");
@@ -863,7 +874,10 @@ mod tests {
         let mut server = make_server();
         let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         server.engine.break_speaker_for_test(broken.clone());
-        server.engine.load_track(&path).await.expect("load");
+        server.engine.list_speaker_for_test(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        server.engine.load_track(&path, None).await.expect("load");
         let id = server.engine.audible_track_id().expect("a loaded track");
         server.tracks.insert(id, track("a"));
 
@@ -898,6 +912,41 @@ mod tests {
         assert_eq!(muted, Some(false), "a working speaker unmutes");
     }
 
+    /// Unmuting a node whose speaker is not there is refused, not answered
+    /// Ok: the node stays silent and muted, and says why.
+    #[tokio::test]
+    async fn unmuting_with_the_speaker_missing_is_an_error_and_the_node_stays_muted() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/audio_decoder/benches/test_data/medium.flac");
+        let mut server = make_server();
+        let broken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        server.engine.break_speaker_for_test(broken);
+        server.engine.list_speaker_for_test(listed);
+        server.engine.load_track(&path, None).await.expect("load");
+        let id = server.engine.audible_track_id().expect("a loaded track");
+        server.tracks.insert(id, track("a"));
+
+        let response = server
+            .handle_command(StreamCommand::SetMute { muted: false })
+            .await;
+
+        let StreamResponse::Error { message } = response else {
+            panic!("expected an error, got {response:?}");
+        };
+        assert_eq!(message, "No speaker connected");
+        let StreamResponse::Loaded {
+            info: Some(info),
+            muted,
+            ..
+        } = server.handle_loaded()
+        else {
+            panic!("a Loaded answer with a track");
+        };
+        assert_eq!(muted, Some(true), "no flash of unmuted");
+        assert_eq!(info.content_hash, Some(ContentHash::new("a")));
+    }
+
     /// The stream rate in the output config is the rate the stream runs at
     /// now, not the retired configured rate, and says how the track got there.
     #[tokio::test]
@@ -915,7 +964,7 @@ mod tests {
         );
         server
             .engine
-            .load_track(&path)
+            .load_track(&path, None)
             .await
             .expect("load the fixture");
 

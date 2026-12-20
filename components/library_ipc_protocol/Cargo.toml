@@ -12,6 +12,7 @@ license = "MIT"
 interface = "library-ipc-protocol"
 
 [dependencies]
+chrono = { workspace = true }
 library-search = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }

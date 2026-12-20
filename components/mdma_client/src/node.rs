@@ -278,13 +278,34 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Whether the local services are the node in use: sockets were given explicitly, or
-/// the library socket (`ipc://<path>` or a bare path) exists here. The one rule for
-/// `Node::needed_by` and for completion, which has no `Node` and reads the environment.
+/// the library socket (`ipc://<path>` or a bare path) exists here and this user may
+/// connect to it. The one rule for `Node::needed_by` and for completion, which has no
+/// `Node` and reads the environment.
 pub fn local_ipc_for(library_socket: &str, sockets_given: bool) -> bool {
+    local_ipc_with(library_socket, sockets_given, may_connect)
+}
+
+/// [`local_ipc_for`] with the filesystem probe `usable` injected.
+fn local_ipc_with(
+    library_socket: &str,
+    sockets_given: bool,
+    usable: impl FnOnce(&Path) -> bool,
+) -> bool {
     let path = library_socket
         .strip_prefix("ipc://")
         .unwrap_or(library_socket);
-    local_ipc_wanted(sockets_given, Path::new(path).exists())
+    local_ipc_wanted(sockets_given, usable(Path::new(path)))
+}
+
+/// Whether the socket at `path` exists and this user has write permission on it, which
+/// is what connecting to a Unix socket needs.
+fn may_connect(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a valid NUL-terminated string that outlives the call.
+    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// `value`, unless it is empty (which counts as not given).
@@ -1507,6 +1528,31 @@ mod tests {
         assert!(local_ipc_for(&existing, false));
         let missing = format!("ipc://{}.missing", file.path().display());
         assert!(!local_ipc_for(&missing, false));
+    }
+
+    #[test]
+    fn local_ipc_needs_a_socket_this_user_may_connect_to() {
+        let seen = std::cell::RefCell::new(None);
+        let probe = |usable: bool| {
+            let seen = &seen;
+            move |p: &Path| {
+                *seen.borrow_mut() = Some(p.to_path_buf());
+                usable
+            }
+        };
+        assert!(local_ipc_with("ipc:///run/x.sock", false, probe(true)));
+        assert_eq!(seen.borrow().as_deref(), Some(Path::new("/run/x.sock")));
+        // Exists but not connectable (admin, not in group mdma): not the node.
+        assert!(!local_ipc_with("/run/x.sock", false, probe(false)));
+        // Sockets given explicitly still win.
+        assert!(local_ipc_with("/run/x.sock", true, probe(false)));
+    }
+
+    #[test]
+    fn may_connect_is_false_for_a_missing_path() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        assert!(may_connect(file.path()));
+        assert!(!may_connect(&file.path().with_extension("missing")));
     }
 
     #[test]

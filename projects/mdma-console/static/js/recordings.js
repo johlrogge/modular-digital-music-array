@@ -2,25 +2,30 @@
 // artist, genre, description, cover), Export (pick a preset, follow the render, download) and Delete
 // (into the bin, with Undo); the Bin page (binView.js) restores and purges. Everything it decides or says is in
 // recordingsLogic.js; this file only draws and calls the node.
-import { fill, h, icon, kicker, route, api, enc, toast, confirmDlg } from "./core.js";
+import { cachedPromise, fill, h, icon, route, api, call, enc, toast, confirmDlg } from "./core.js";
 import { isGone, failure } from "./errors.js";
 import { confirmIrreversible, binWithUndo, runRestore } from "./destructive.js";
+import { latest } from "./flow.js";
 import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
-import { topbar, emptyNote, failedNote } from "./lists.js";
+import { btn, topbar, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./lists.js";
 import { mountPanels } from "./extensionsUi.js";
 import { claimLocal, releaseLocal } from "./localSound.js";
 import {
   LIST_POLL_MS,
-  hasAppeared,
-  listGiveUp,
-  REFUSALS,
+  pendingRow,
+  pendingVerdict,
+  pendingResolved,
+  pendingIds,
+  expectSession,
+  SAVING_UNKNOWN,
   RECORDING_RESTORE_OWN,
   BIN_REFUSALS,
   RESTORE_REFUSED,
   NO_RECORDINGS,
   EMPTY_BIN,
   choosePreset,
+  chooseLevel,
   exportStartText,
   exportView,
   importView,
@@ -69,7 +74,7 @@ function follow({ fetch, read, what, show, onDone }) {
 
 /** The cover and the lines every recording row starts with. */
 function rowHead(rec, sub) {
-  return [art(titleOf(rec), { cover: rec.cover_url }), h("div", { class: "ttl keep-small" }, [titleOf(rec), h("small", { text: sub })])];
+  return [art(titleOf(rec), { cover: rec.cover_url }), titleCell(titleOf(rec), sub, { keepSmall: true })];
 }
 
 /* ============================================================ the list */
@@ -79,45 +84,59 @@ function viewRecordings(root) {
   const stops = []; // the exports being followed; a redraw drops them
   const body = h("div");
   const bin = h("a", { class: "btn ghost", href: "#/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
-  let listed = 0; // how many recordings the list showed last
-  let awaiting = null; // reads the list until it has the recording that was just stopped
-  const awaitRecording = () => {
-    if (awaiting) awaiting.stop();
-    const before = listed;
-    awaiting = followJob({
-      fetch: () => api(BASE),
-      classify: (list) => (hasAppeared(before, list) ? "done" : "progress"),
+  // The captures that have ended and are not recordings yet (the node is still saving them): rows of
+  // their own above the list, so that asking again every few seconds does not redraw the list (and
+  // close the player or an open edit). Watched for as long as any are listed, however long the save
+  // takes; when one has gone it became a recording, and the list is read again.
+  const saving = h("div", { class: "list" });
+  let shown = new Set(); // the sessions drawn as pending, and the one that has just ended
+  let watching = null;
+  const show = (list) => {
+    const resolved = pendingResolved(shown, list);
+    shown = pendingIds(list);
+    fill(saving, ...list.map(pendingView));
+    if (resolved) draw();
+  };
+  /** Watch the pending captures; `session` is the one that has just ended, if the page was told. */
+  const watch = (session) => {
+    shown = expectSession(shown, session);
+    if (watching) watching.stop();
+    watching = followJob({
+      fetch: () => api(BASE + "/pending"),
+      classify: pendingVerdict,
       intervalMs: LIST_POLL_MS,
-      giveUp: listGiveUp,
-      onDone: () => ((awaiting = null), draw()),
-      onLost: () => (awaiting = null),
+      maxFails: MAX_FAILS,
+      onProgress: show,
+      onDone: show,
+      onLost: () => fill(saving, h("div", { class: "idle-note", text: SAVING_UNKNOWN })),
     });
   };
   // `recordings.top` (ADR-049): the panels extensions bring (the Record panel of mdma-capture). The page
-  // documents one event for them: `recordingEnded()`, after which the list is read until it has the recording.
+  // documents one event for them: `recordingEnded(session)`, after which the pending captures are watched
+  // until each is a recording in the list (the page also watches when it opens, for saves under way).
   const top = h("div", { class: "ext-panels" });
-  root.append(topbar("Recordings", "", bin), top, body);
-  mountPanels("recordings.top", top, { recordingEnded: awaitRecording }, life);
+  root.append(topbar("Recordings", "", bin), top, saving, body);
+  mountPanels("recordings.top", top, { recordingEnded: watch }, life);
   life.onEnd(() => stops.splice(0).forEach((stop) => stop()));
-  life.onEnd(() => awaiting && awaiting.stop());
+  life.onEnd(() => watching && watching.stop());
 
-  let presets = null; // the node's presets, read once the first export panel opens
-  const loadPresets = () => (presets = presets || api(BASE + "/presets").catch((e) => ((presets = null), Promise.reject(e))));
+  const presets = new Map(); // the node's presets, read once the first export panel opens
+  const loadPresets = () => cachedPromise(presets, "presets", () => api(BASE + "/presets"));
 
-  async function draw() {
+  const listing = loadInto(body, {
+    life,
+    load: () => api(BASE),
+    // Try again goes through draw: it also stops the followed exports and the local player
+    failed: (e) => failedNote("Couldn't load the recordings", e, draw),
+    render: (list) => {
+      return list.length ? [sectionHead("Recordings", { count: list.length }), h("div", { class: "list" }, list.map(row))] : [emptyNote(...NO_RECORDINGS)];
+    },
+  });
+
+  function draw() {
     stops.splice(0).forEach((stop) => stop());
     if (stopPlaying) stopPlaying(); // its row is about to be drawn again
-    let list;
-    try {
-      list = await api(BASE);
-    } catch (e) {
-      if (!life.gone) body.replaceChildren(...failedNote("Couldn't load the recordings", e, draw));
-      return;
-    }
-    if (life.gone) return;
-    listed = list.length;
-    if (!list.length) return body.replaceChildren(emptyNote(...NO_RECORDINGS));
-    body.replaceChildren(h("div", { class: "section-head" }, [h("h2", {}, ["Recordings ", kicker(list.length)])]), h("div", { class: "list" }, list.map(row)));
+    return listing.reload();
   }
 
   /** The row `rec` becomes (an answer of a write): drawn in place of `el`. */
@@ -127,7 +146,7 @@ function viewRecordings(root) {
   };
 
   let stopPlaying = null; // closes the player that is open; one recording plays at a time
-  let asked = 0; // the newest press of a Play locally button: an older one still waiting for its answer gives way
+  const newestPress = latest(); // the newest press of a Play locally button: an older one still waiting for its answer gives way
   life.onEnd(() => stopPlaying && stopPlaying());
 
   /**
@@ -144,7 +163,7 @@ function viewRecordings(root) {
    * recording into the Web Audio API, which a multi-gigabyte FLAC rules out.
    */
   async function listen(rec, slot, button) {
-    const mine = ++asked;
+    const mine = newestPress();
     if (slot.childNodes.length > 0) {
       // A second press closes it, and the device is free again (listening along carries on).
       if (stopPlaying) stopPlaying();
@@ -154,7 +173,7 @@ function viewRecordings(root) {
     // does not come back in between. Turning listening along on meanwhile drops this press.
     let settled = false;
     const waitStop = () => {
-      if (!settled && mine === asked) asked++;
+      if (!settled && mine()) newestPress();
     };
     claimLocal(waitStop);
     if (stopPlaying) stopPlaying(); // the device is held: its release changes nothing
@@ -162,12 +181,12 @@ function viewRecordings(root) {
     try {
       answer = await api(at(rec.id, "listen"));
     } catch (e) {
-      if (mine === asked) toast(failure("play the recording", e));
+      if (mine()) toast(failure("play the recording", e));
       releaseLocal(waitStop);
       return;
     }
     // Another press came while we waited, the page went, or this row was drawn again.
-    if (mine !== asked || life.gone || !slot.isConnected) {
+    if (!mine() || life.gone || !slot.isConnected) {
       releaseLocal(waitStop);
       return;
     }
@@ -311,17 +330,23 @@ function viewRecordings(root) {
   const localHead = (kids) =>
     h("div", { class: "ls-head" }, [icon("headphones", "ls-icon"), h("div", { class: "info" }, [h("div", { class: "k", text: ON_THIS_DEVICE }), ...kids])]);
 
+  /** The row of a capture that is being saved: what it is, no buttons. */
+  function pendingView(pending) {
+    const { title, sub } = pendingRow(pending);
+    return h("div", { class: "bin-row rec-row", role: "status" }, [art(title, {}), titleCell(title, sub, { keepSmall: true })]);
+  }
+
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });
     const player = h("div", { class: "rec-player" });
-    const listenBtn = h("button", { class: "btn", onclick: () => listen(rec, player, listenBtn) }, [icon("headphones", "sm"), PLAY_LOCALLY]);
+    const listenBtn = btn("headphones", PLAY_LOCALLY, { onclick: () => listen(rec, player, listenBtn) });
     const el = h("div", { class: "bin-row rec-row" }, [
       ...rowHead(rec, subLine(rec)),
       h("div", { class: "btn-row" }, [
         listenBtn,
-        h("button", { class: "btn", onclick: () => editPanel(panel, rec, (saved) => replace(el, saved)) }, [icon("wrench", "sm"), "Edit"]),
-        h("button", { class: "btn", onclick: () => exportPanel(panel, rec) }, [icon("download", "sm"), "Export"]),
-        h("button", { class: "btn danger", onclick: () => remove(rec) }, [icon("trash", "sm"), "Delete"]),
+        btn("wrench", "Edit", { onclick: () => editPanel(panel, rec, (saved) => replace(el, saved)) }),
+        btn("download", "Export", { onclick: () => exportPanel(panel, rec) }),
+        btn("trash", "Delete", { class: "danger", onclick: () => remove(rec) }),
       ]),
       player,
       panel,
@@ -354,21 +379,18 @@ function viewRecordings(root) {
       field("artist", "Artist", rec.artist),
       field("genre", "Genre", rec.genre),
       field("description", "Description", rec.description, "textarea"),
-      h("div", { class: "btn-row" }, [h("button", { class: "btn", type: "submit" }, [icon("check", "sm"), "Save"])]),
+      h("div", { class: "btn-row" }, [btn("check", "Save", { type: "submit" })]),
       h("div", { class: "idle-note", text: partLines(rec).join("\n"), style: "white-space:pre-line" }),
     ]);
-    const save = h("button", { class: "btn", type: "button" }, [icon("upload", "sm"), "Cover"]);
     const file = h("input", { type: "file", accept: "image/jpeg,image/png", hidden: "" });
-    save.onclick = () => file.click();
+    const save = btn("upload", "Cover", { type: "button", onclick: () => file.click() });
     file.onchange = async () => {
       const [pick] = file.files;
       if (!pick) return;
-      try {
-        saved(await api(at(rec.id, "cover"), { method: "PUT", body: pick }));
-        toast("Cover set");
-      } catch (e) {
-        toast(failure("set the cover", e));
-      }
+      const out = await call("set the cover", () => api(at(rec.id, "cover"), { method: "PUT", body: pick }));
+      if (!out.ok) return;
+      saved(out.value);
+      toast("Cover set");
     };
     form.querySelector(".btn-row").append(save, file);
     form.onsubmit = async (ev) => {
@@ -377,12 +399,10 @@ function viewRecordings(root) {
       const { body, cleared } = metadataPlan(values, rec);
       const note = clearedText(cleared);
       if (!body) return toast(note || "Nothing to save");
-      try {
-        saved(await api(at(rec.id), { method: "PATCH", body }));
-        toast(note ? "Saved. " + note : "Saved");
-      } catch (e) {
-        toast(failure("save", e));
-      }
+      const out = await call("save", () => api(at(rec.id), { method: "PATCH", body }));
+      if (!out.ok) return;
+      saved(out.value);
+      toast(note ? "Saved. " + note : "Saved");
     };
     panel.replaceChildren(form);
     form.elements.title.focus();
@@ -393,16 +413,25 @@ function viewRecordings(root) {
     if (panel.querySelector(".rec-export")) return panel.replaceChildren();
     const select = h("select", { "aria-label": "Preset" });
     const say = h("div", { class: "idle-note", role: "status" });
-    const go = h("button", { class: "btn", disabled: "" }, [icon("download", "sm"), "Export"]);
-    panel.replaceChildren(h("div", { class: "rec-export" }, [h("label", { class: "field" }, ["Preset", select]), h("div", { class: "btn-row" }, [go]), say]));
+    const go = btn("download", "Export", { disabled: "" });
+    const level = h("select", { "aria-label": "Level" });
+    const advanced = h("details", { class: "rec-advanced" }, [h("summary", {}, ["Advanced"]), h("label", { class: "field" }, ["Level", level])]);
+    panel.replaceChildren(h("div", { class: "rec-export" }, [h("label", { class: "field" }, ["Preset", select]), advanced, h("div", { class: "btn-row" }, [go]), say]));
     let offered;
     try {
       offered = await loadPresets();
     } catch (e) {
       return say.replaceChildren(failure("load the presets", e));
     }
-    fill(select, ...offered.map((p) => h("option", { value: p.key, text: p.label })));
-    select.value = choosePreset(offered) || "";
+    fill(select, ...offered.presets.map((p) => h("option", { value: p.key, text: p.label })));
+    fill(level, ...offered.levels.map((c) => h("option", { value: c.value, text: c.label })));
+    select.value = choosePreset(offered.presets) || "";
+    // The level follows the preset until the user picks one in Advanced.
+    let picked = null;
+    const follows = () => (level.value = chooseLevel(offered.presets, select.value, picked));
+    select.onchange = follows;
+    level.onchange = () => (picked = level.value);
+    follows();
     go.disabled = false;
 
     /** Show a job's line; a finished export offers its file. */
@@ -411,22 +440,23 @@ function viewRecordings(root) {
       fill(say, view.text, view.download ? h("a", { class: "btn", href: view.download.href, download: view.download.name }, [icon("download", "sm"), "Download " + view.download.name]) : null);
     };
     go.onclick = async () => {
-      const asked = select.value;
       go.disabled = true;
       let status;
       try {
-        status = await api(at(rec.id, "export"), { method: "POST", body: { preset: asked } });
+        status = await api(at(rec.id, "export"), { method: "POST", body: { preset: select.value, normalize: level.value } });
       } catch (e) {
         go.disabled = false;
         return show({ kind: "failed", text: exportStartText(e) });
       }
-      const read = (s) => exportView(s, asked);
+      // What the node says it started is what later statuses are compared with.
+      const read = (s) => exportView(s, { preset: status.preset, normalize: status.normalize });
       show(read(status));
       if (read(status).kind === "progress") stops.push(follow({ fetch: () => api(status.status_url), read, what: "export", show }).stop);
     };
   }
 
   draw();
+  watch(undefined); // saves already under way when the page opens
   return life.end;
 }
 
@@ -435,7 +465,7 @@ function viewRecordings(root) {
 /** A binned recording's row: Restore (following the copy back from the card) and Purge. */
 function binRow(rec, draw, life) {
   const say = h("div", { class: "rec-panel idle-note", role: "status" });
-  const restoreBtn = h("button", { class: "btn", "aria-label": "Restore “" + titleOf(rec) + "”", onclick: () => restore() }, [icon("undo", "sm"), "Restore"]);
+  const restoreBtn = btn("undo", "Restore", { "aria-label": "Restore “" + titleOf(rec) + "”", onclick: () => restore() });
   const purge = () =>
     confirmIrreversible({
       confirm: confirmDlg,
@@ -451,6 +481,7 @@ function binRow(rec, draw, life) {
       after: () => draw(true),
     });
   async function restore() {
+    // disabled while the import job runs (re-enabled by show/follow), not just while the request is out
     restoreBtn.disabled = true;
     const out = await runRestore(() => api(at(rec.id, "restore"), { method: "POST" }), { reasons: BIN_REFUSALS, own: RECORDING_RESTORE_OWN });
     if (out.kind === "restored" && out.value.restoring) {
@@ -473,7 +504,7 @@ function binRow(rec, draw, life) {
   }
   return h("div", { class: "bin-row rec-row" }, [
     ...rowHead(rec, binSub(rec)),
-    h("div", { class: "btn-row" }, [restoreBtn, h("button", { class: "btn danger", "aria-label": "Purge “" + titleOf(rec) + "”", onclick: purge }, [icon("trash", "sm"), "Purge"])]),
+    h("div", { class: "btn-row" }, [restoreBtn, btn("trash", "Purge", { class: "danger", "aria-label": "Purge “" + titleOf(rec) + "”", onclick: purge })]),
     say,
   ]);
 }

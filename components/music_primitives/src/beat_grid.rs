@@ -1,73 +1,308 @@
-use std::num::NonZeroU8;
+use std::num::{NonZeroU32, NonZeroU8};
 
-use crate::Bpm;
+use crate::{Bpm, NanoBpm};
 
-/// Hundredths of a BPM per millisecond-beat: one beat lasts
-/// `BEAT_NUMERATOR / bpm_hundredths` milliseconds (60 000 ms per minute, times
-/// 100 because [`Bpm`] counts hundredths).
-const BEAT_NUMERATOR: i128 = 6_000_000;
+/// Nanoseconds in a millisecond.
+const NS_PER_MS: i64 = 1_000_000;
+/// Nano-beats per beat-minute: one beat lasts `NANO_PER_MINUTE / nano_bpm` nanoseconds (60 s per
+/// minute in ns, times 10^9 because [`NanoBpm`] counts billionths).
+const NANO_PER_MINUTE: i128 = 60_000_000_000_000_000_000;
+/// The beat numbers a position is computed for: past this a beat is further than any i64 of
+/// milliseconds (the slowest beat is 60 ms, so 2·10^17 beats is 1.2·10^19 ms), so the position
+/// saturates, as documented, and no product below can overflow an `i128`.
+const MAX_BEAT_NUMBER: i64 = 200_000_000_000_000_000;
+/// The highest sample rate [`BeatGrid::beats_in_frames`] looks for beats at: a beat search
+/// above 1 MHz is not a sample rate (and would overflow its exact arithmetic), so it finds none.
+const MAX_RATE: u32 = 1_000_000;
 
-/// A constant-tempo beat grid: one anchor (`first_beat_ms`, a downbeat) and one
-/// tempo for the whole track.
+/// `round_half_up(x · mul / div)` for `div > 0`, exactly, without the product `x · mul` (so no
+/// overflow where `x / div` and `div · mul` fit an `i128`).
+fn round_div(x: i128, mul: i128, div: i128) -> i128 {
+    let (whole, rest) = (x.div_euclid(div), x.rem_euclid(div));
+    whole * mul + (2 * rest * mul + div).div_euclid(2 * div)
+}
+
+/// A constant-tempo beat grid: one anchor (`first_beat_ns`, a downbeat) and one
+/// tempo for the whole track (ADR-069).
 ///
 /// This is deliberately all there is today: a track's grid is one anchor and
-/// one BPM, so a track whose tempo drifts, or whose grid is anchored away from
+/// one tempo, so a track whose tempo drifts, or whose grid is anchored away from
 /// its start, is only as accurate as that single anchor. Variable-tempo grids
 /// would be a different type, not a flag on this one.
 ///
-/// All positions are milliseconds from the start of the track. Beat numbers are
-/// signed: beat 0 is the anchor, negative beats lie before it.
+/// The anchor is held in nanoseconds and the tempo in billionths of a BPM, so a grid can
+/// name rekordbox's real period and sub-millisecond anchor even over a mix of tens of thousands
+/// of beats; a legacy grid (whole ms, hundredths of a BPM) converts exactly (`ms × 10^6`,
+/// hundredths `× 10^7`). Every position
+/// that is shown, snapped to or stored as a time is whole milliseconds from the start of the
+/// track, rounded half up from the exact lattice by the one arithmetic path here. Beat numbers
+/// are signed: beat 0 is the anchor, negative beats lie before it.
 ///
 /// The snap rule lives here, so every client (CLI, TUI, console, a hardware
 /// remote) snaps the same way and only passes "snap or not".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeatGrid {
-    first_beat_ms: u32,
-    bpm: Bpm,
+    first_beat_ns: i64,
+    nano_bpm: NanoBpm,
     beats_per_bar: NonZeroU8,
+    /// The lattice index of a bar's beat 1; bars and phrases are counted from it.
+    beat_one: i32,
 }
 
 impl BeatGrid {
-    /// A grid anchored at `first_beat_ms`. A bar of zero beats has no lines,
-    /// so it cannot be built.
-    pub fn new(first_beat_ms: u32, bpm: Bpm, beats_per_bar: NonZeroU8) -> Self {
-        Self {
-            first_beat_ms,
-            bpm,
+    /// A grid anchored at `first_beat_ms` (beat 0; may be negative, ADR-059), with beat 1 on
+    /// beat 0, at a tempo in hundredths. A bar of zero beats has no lines, so it cannot be built.
+    pub fn new(first_beat_ms: i32, bpm: Bpm, beats_per_bar: NonZeroU8) -> Self {
+        Self::from_fine(
+            i64::from(first_beat_ms) * NS_PER_MS,
+            NanoBpm::from(bpm),
             beats_per_bar,
+        )
+    }
+
+    /// A grid anchored at `first_beat_ns` nanoseconds (beat 0; may be negative) at a tempo in
+    /// billionths of a BPM, with beat 1 on beat 0.
+    pub fn from_fine(first_beat_ns: i64, nano_bpm: NanoBpm, beats_per_bar: NonZeroU8) -> Self {
+        Self {
+            first_beat_ns,
+            nano_bpm,
+            beats_per_bar,
+            beat_one: 0,
         }
     }
 
-    pub fn first_beat_ms(&self) -> u32 {
-        self.first_beat_ms
+    /// The anchor in whole milliseconds, rounded half up (the legacy wire field).
+    pub fn first_beat_ms(&self) -> i32 {
+        let ms = self.beat_ms(0);
+        i32::try_from(ms).unwrap_or(if ms < 0 { i32::MIN } else { i32::MAX })
     }
 
+    /// The anchor in nanoseconds (exact).
+    pub fn first_beat_ns(&self) -> i64 {
+        self.first_beat_ns
+    }
+
+    /// The tempo in billionths of a BPM (exact).
+    pub fn nano_bpm(&self) -> NanoBpm {
+        self.nano_bpm
+    }
+
+    /// Whether every one of `times` (ms) is a beat of this lattice to the very millisecond: the
+    /// beat nearest to it is rounded to it. Two lattices that reproduce each other's beats are
+    /// the same grid to a listener, whatever their last nBPM.
+    pub fn reproduces(&self, times: &[i64]) -> bool {
+        times
+            .iter()
+            .all(|&t| self.beat_ms(self.nearest_beat_number_at(t)) == t)
+    }
+
+    /// Whether this lattice is exactly a legacy grid: a whole-ms anchor and a tempo in whole
+    /// hundredths of a BPM. What an edit of a legacy grid stays, and what a legacy line holds.
+    pub fn legacy_units(&self) -> bool {
+        self.first_beat_ns.rem_euclid(NS_PER_MS) == 0 && self.nano_bpm.is_hundredths()
+    }
+
+    /// The same lattice at another tempo (the anchor and beat 1 stay).
+    pub fn with_nano_bpm(&self, nano_bpm: NanoBpm) -> Self {
+        Self { nano_bpm, ..*self }
+    }
+
+    /// The same lattice with the anchor at `first_beat_ns`.
+    pub fn with_first_beat_ns(&self, first_beat_ns: i64) -> Self {
+        Self {
+            first_beat_ns,
+            ..*self
+        }
+    }
+
+    /// The lattice index of beat 1 of a bar (ADR-059 §1).
+    pub fn beat_one(&self) -> i32 {
+        self.beat_one
+    }
+
+    /// The same lattice with beat 1 on lattice index `beat_one`.
+    pub fn with_beat_one(&self, beat_one: i32) -> Self {
+        Self { beat_one, ..*self }
+    }
+
+    /// Bar start here (ADR-059 §4): beat 1 moves to the index congruent to `k` (mod the bar)
+    /// nearest to where it is, at most half a bar away (a tie moves forward). No beat moves.
+    pub fn with_bar_start_at(&self, k: i64) -> Self {
+        let bar = i64::from(self.beats_per_bar.get());
+        let mut shift = (k - i64::from(self.beat_one)).rem_euclid(bar);
+        if shift * 2 > bar {
+            shift -= bar;
+        }
+        self.with_beat_one(clamp_index(i64::from(self.beat_one) + shift))
+    }
+
+    /// Phrase start here (ADR-059 §4): beat 1 is lattice index `k`. No beat moves.
+    pub fn with_phrase_start_at(&self, k: i64) -> Self {
+        self.with_beat_one(clamp_index(k))
+    }
+
+    /// The time of beat 1, in milliseconds (signed).
+    pub fn beat_one_ms(&self) -> i64 {
+        self.beat_ms(i64::from(self.beat_one))
+    }
+
+    /// The same lattice shifted `delta_ms` later (earlier when negative):
+    /// every beat moves by exactly `delta_ms` (the anchor moves by exactly `10^6 × delta_ms` ns,
+    /// so each rounded `beat_ms` shifts by the whole `delta_ms`). Saturates at the i32 ms range.
+    pub fn nudged(&self, delta_ms: i32) -> Self {
+        const LIMIT: i64 = (i32::MAX as i64) * NS_PER_MS;
+        let moved = self
+            .first_beat_ns
+            .saturating_add(i64::from(delta_ms) * NS_PER_MS);
+        Self {
+            first_beat_ns: moved.clamp(-LIMIT - NS_PER_MS, LIMIT),
+            ..*self
+        }
+    }
+
+    /// Where a cue at `ms` in this grid's terms (its claimant's, ADR-059 §3) shows on the
+    /// `shown` grid: on the same beat index `k` (the nearest one of this grid), at the same
+    /// offset `o` from it, so `shown.beat_ms(k) + o`. Exact when `shown` is this lattice.
+    ///
+    /// - Beats are matched by lattice index, not by time or bar phase: a `shown` grid made from
+    ///   this one by a nudge or by moving beat 1 keeps the index base, so `k` is the same
+    ///   musical beat. A grid whose anchor was re-based (the same lattice, anchor `n` beats
+    ///   later) moves every cue by `n` whole beats.
+    /// - Clamped at 0 ms (a cue cannot lie before the track), not at the end of the track;
+    ///   cues may collapse onto 0. A loop's start is clamped like any cue; its length is the
+    ///   caller's and is kept.
+    pub fn resolve_cue_ms(&self, shown: &Self, ms: u32) -> u32 {
+        let k = self.nearest_beat_number(u64::from(ms));
+        let offset = i64::from(ms) - self.beat_ms(k);
+        let at = shown.beat_ms(k).saturating_add(offset);
+        u32::try_from(at.max(0)).unwrap_or(u32::MAX)
+    }
+
+    /// The number of the beat nearest to `ms` among the beats that are in the track (at or after
+    /// 0 ms): where a cue set at `ms` is placed, so its beat is never before the track.
+    pub fn nearest_beat_on_track(&self, ms: u64) -> i64 {
+        self.nearest_beat_number(ms).max(self.first_beat_in_track())
+    }
+
+    /// The number of the first beat of the lattice that is in the track (at or after 0 ms),
+    /// whichever side of beat 0 it is: negative when beats precede the anchor inside the track.
+    fn first_beat_in_track(&self) -> i64 {
+        let mut beat = self.nearest_beat_number_at(0).saturating_sub(2);
+        while self.beat_ms(beat) < 0 {
+            beat += 1;
+        }
+        beat
+    }
+
+    /// The first bar start (counted from beat 1) at or after 0 ms, in whole milliseconds, as
+    /// the lattice itself has it (ADR-059 §8). What an export names: the PQTZ's first beat (the
+    /// format counts the beats before it back to 0 ms) and the XML's `Inizio` with `Battito` 1.
+    pub fn first_bar_start_ms(&self) -> u32 {
+        let bar = i64::from(self.beats_per_bar.get());
+        let first = self.first_beat_in_track();
+        let bar_start = first + (i64::from(self.beat_one) - first).rem_euclid(bar);
+        u32::try_from(self.beat_ms(bar_start)).unwrap_or(u32::MAX)
+    }
+
+    /// Whether both grids have the same lattice (ADR-059 §7): the same tempo and bar length,
+    /// and beat 1 at the same time, so the same beats, the same bars and the same phrase
+    /// phase. A grid anchored a bar later with the same beat-1 time is the same; one whose
+    /// beat 1 is a bar away is not (it counts its phrases from elsewhere). An export names only
+    /// the first bar start, so what a read-back can carry is the bar phase:
+    /// [`same_bar_phase`](Self::same_bar_phase).
+    ///
+    /// Compared in fine units, exactly: the same nBPM, and beat 1 at the same instant to the
+    /// nanosecond-and-below (the rational `anchor + beat_one · period`), not at the same
+    /// rounded millisecond. A legacy grid converts exactly before it is compared.
+    pub fn same_lattice(&self, other: &Self) -> bool {
+        self.nano_bpm == other.nano_bpm
+            && self.beats_per_bar == other.beats_per_bar
+            && self.beat_one_scaled() == other.beat_one_scaled()
+    }
+
+    /// The time of beat 1 times the nBPM, in exact integer units: comparable between grids of
+    /// the same tempo, with no rounding.
+    fn beat_one_scaled(&self) -> i128 {
+        i128::from(self.first_beat_ns) * self.nano() + i128::from(self.beat_one) * NANO_PER_MINUTE
+    }
+
+    /// Whether both grids have the same beats and bars (ADR-059 §7), whichever bar each counts
+    /// as its beat 1: the beat 1 of one is a bar start of the other. An export names the first
+    /// bar start from zero (ADR-059 §8) and reads back with this relation. The import compares
+    /// by it at its input's precision: `rekordbox_import::grid::same_grid`.
+    pub fn same_bar_phase(&self, other: &Self) -> bool {
+        self.nano_bpm == other.nano_bpm
+            && self.beats_per_bar == other.beats_per_bar
+            && (self.bar_phase_offset_ms(other) == 0 || other.bar_phase_offset_ms(self) == 0)
+    }
+
+    /// How far, in ms, the bar start of this grid nearest to `other`'s beat 1 is from it: 0
+    /// when `other`'s beat 1 is a bar start of this grid. The one home of the bar-phase rule
+    /// (the import applies it at its input's precision to this offset).
+    pub fn bar_phase_offset_ms(&self, other: &Self) -> i64 {
+        let one = other.beat_one_ms();
+        self.nearest_bar_start_ms(one) - one
+    }
+
+    /// The tempo in hundredths, rounded from the exact one (what the library shows).
     pub fn bpm(&self) -> Bpm {
-        self.bpm
+        self.nano_bpm.to_bpm()
     }
 
     pub fn beats_per_bar(&self) -> NonZeroU8 {
         self.beats_per_bar
     }
 
-    fn hundredths(&self) -> i128 {
-        i128::from(self.bpm.as_hundredths())
+    fn nano(&self) -> i128 {
+        i128::from(self.nano_bpm.get())
     }
 
-    /// Position of beat `n`, rounded to the nearest millisecond. Negative for
-    /// beats that fall before the start of the track. Saturates for beat
-    /// numbers too far out to be a position at all.
+    /// The anchor times the nBPM plus `n` beat-minutes: the position of beat `n` in ns times
+    /// the nBPM, exactly. `n` is within [`MAX_BEAT_NUMBER`] (≤ 2·10^17 × 6·10^19 ≈ 1.2·10^37).
+    fn position_scaled(&self, n: i64) -> i128 {
+        i128::from(self.first_beat_ns) * self.nano() + i128::from(n) * NANO_PER_MINUTE
+    }
+
+    /// Position of beat `n`, rounded half up to the nearest millisecond from the exact lattice
+    /// `first_beat_ns + n · 60e18 / nBPM`. Negative for beats that fall before the start of the
+    /// track. Saturates for beat numbers too far out to be a position at all (past
+    /// 2·10^17 a beat is further than any i64 of ms, so the saturation is the true answer).
     pub fn beat_ms(&self, n: i64) -> i64 {
-        let h = self.hundredths();
-        let offset = (2 * i128::from(n) * BEAT_NUMERATOR + h).div_euclid(2 * h);
-        let offset = i64::try_from(offset).unwrap_or(if offset < 0 { i64::MIN } else { i64::MAX });
-        i64::from(self.first_beat_ms).saturating_add(offset)
+        if n.unsigned_abs() > MAX_BEAT_NUMBER.unsigned_abs() {
+            return if n < 0 { i64::MIN } else { i64::MAX };
+        }
+        let ms = round_div(
+            self.position_scaled(n),
+            1,
+            i128::from(NS_PER_MS) * self.nano(),
+        );
+        i64::try_from(ms).unwrap_or(if ms < 0 { i64::MIN } else { i64::MAX })
     }
 
     /// The number of the beat nearest to `ms` (halfway rounds up).
     pub fn nearest_beat_number(&self, ms: u64) -> i64 {
-        let offset = i128::from(ms) - i128::from(self.first_beat_ms);
-        (offset * self.hundredths() + BEAT_NUMERATOR / 2).div_euclid(BEAT_NUMERATOR) as i64
+        self.nearest_beat_number_at(i64::try_from(ms).unwrap_or(i64::MAX))
+    }
+
+    /// [`nearest_beat_number`](Self::nearest_beat_number) for a position that may be before
+    /// the start of the track.
+    fn nearest_beat_number_at(&self, ms: i64) -> i64 {
+        let offset_ns = i128::from(ms) * i128::from(NS_PER_MS) - i128::from(self.first_beat_ns);
+        let n = round_div(offset_ns, self.nano(), NANO_PER_MINUTE);
+        i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// The bar start (a beat that is a multiple of `beats_per_bar` from beat 1) nearest to
+    /// `ms`, which may lie before the start of the track.
+    pub fn nearest_bar_start_ms(&self, ms: i64) -> i64 {
+        let bar = i64::from(self.beats_per_bar.get());
+        let one = i64::from(self.beat_one);
+        let below = (self.nearest_beat_number_at(ms) - one).div_euclid(bar) * bar + one;
+        [below - bar, below, below + bar]
+            .into_iter()
+            .map(|beat| self.beat_ms(beat))
+            .min_by_key(|at| (at - ms).abs())
+            .unwrap_or(ms)
     }
 
     /// `ms` snapped to the nearest beat. A beat before the start of the track
@@ -85,24 +320,218 @@ impl BeatGrid {
         (self.beat_ms(target).max(0) as u64).min(duration_ms)
     }
 
-    /// The bar lines within `0..=duration_ms`, in order. Beat 0 is a downbeat;
-    /// bars repeat every `beats_per_bar` beats before and after it.
-    pub fn bars(&self, duration_ms: u64) -> Vec<u64> {
-        let per_bar = i64::from(self.beats_per_bar.get());
-        // Start one bar early so rounding at the very start cannot lose a line.
-        let mut bar = self.nearest_beat_number(0).div_euclid(per_bar) - 1;
+    /// The lines within `0..=duration_ms`, in order, on every `every_beats`-th
+    /// beat counted from beat 1, before it as well as after it.
+    /// Bars and phrases are this one rule with different `every_beats`.
+    pub fn lines(&self, duration_ms: u64, every_beats: NonZeroU32) -> Vec<u64> {
+        let every = i64::from(every_beats.get());
+        let one = i64::from(self.beat_one);
+        // One line outside each end, so rounding at either end cannot lose one.
+        let first = (self.nearest_beat_number(0) - one).div_euclid(every) - 1;
+        let last = (self.nearest_beat_number(duration_ms) - one).div_euclid(every) + 1;
         let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
-        let mut lines = Vec::new();
-        loop {
-            let at = self.beat_ms(bar * per_bar);
-            if at > end {
-                return lines;
-            }
-            if at >= 0 {
-                lines.push(at as u64);
-            }
-            bar += 1;
+        (first..=last)
+            .map(|line| self.beat_ms(line.saturating_mul(every).saturating_add(one)))
+            .filter(|at| (0..=end).contains(at))
+            .map(|at| at as u64)
+            .collect()
+    }
+
+    /// The bar lines within `0..=duration_ms`: every `beats_per_bar` beats.
+    pub fn bars(&self, duration_ms: u64) -> Vec<u64> {
+        self.lines(duration_ms, NonZeroU32::from(self.beats_per_bar))
+    }
+
+    /// The phrase lines within `0..=duration_ms`: every `bars_per_phrase` bars.
+    pub fn phrases(&self, duration_ms: u64, bars_per_phrase: BarsPerPhrase) -> Vec<u64> {
+        let beats = NonZeroU32::from(self.beats_per_bar)
+            .saturating_mul(NonZeroU32::from(bars_per_phrase.get()));
+        self.lines(duration_ms, beats)
+    }
+}
+
+fn clamp_index(k: i64) -> i32 {
+    i32::try_from(k).unwrap_or(if k < 0 { i32::MIN } else { i32::MAX })
+}
+
+/// How many bars make a phrase. Never zero: a phrase of no bars has no lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarsPerPhrase(NonZeroU8);
+
+impl BarsPerPhrase {
+    /// Sixteen bars, the usual dance-music phrase. A per-track size comes later.
+    pub const DEFAULT: Self = Self(NonZeroU8::new(16).unwrap());
+
+    pub fn new(bars: NonZeroU8) -> Self {
+        Self(bars)
+    }
+
+    pub fn get(&self) -> NonZeroU8 {
+        self.0
+    }
+}
+
+impl Default for BarsPerPhrase {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The grid as frames of a stream at a sample rate, for whatever sounds along with it (the
+/// editor's metronome).
+impl BeatGrid {
+    /// The frame beat `n` starts on at `rate` frames per second, rounded to the nearest frame
+    /// (halfway rounds up). Negative for beats before the start of the track. A beat number
+    /// past 2·10^17 is not a position (that is over 10^8 years of beats): it saturates, like
+    /// [`beat_ms`](Self::beat_ms). Exact for every other beat number and every `u32` rate.
+    pub fn beat_frame(&self, n: i64, rate: u32) -> i64 {
+        if n.unsigned_abs() > MAX_BEAT_NUMBER.unsigned_abs() {
+            return if n < 0 { i64::MIN } else { i64::MAX };
         }
+        // Seconds are ns / 10^9, so the frame is scaled · rate / (10^9 · nBPM).
+        let frame = round_div(
+            self.position_scaled(n),
+            i128::from(rate),
+            1_000_000_000 * self.nano(),
+        );
+        i64::try_from(frame).unwrap_or(if frame < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// Whether beat `n` is the first of a bar (beat 1 is, and every bar from it).
+    pub fn is_bar_start(&self, n: i64) -> bool {
+        (n - i64::from(self.beat_one)).rem_euclid(i64::from(self.beats_per_bar.get())) == 0
+    }
+
+    /// The beats whose frame lies in `frames` at `rate`, in order, as `(frame, beat number)`.
+    /// Nothing for a rate of 0 or above 1 MHz (not a sample rate), or an empty range. Does not
+    /// allocate.
+    pub fn beats_in_frames(
+        &self,
+        rate: u32,
+        frames: std::ops::Range<u64>,
+    ) -> impl Iterator<Item = (u64, i64)> {
+        let grid = *self;
+        let (first, end) = if rate == 0 || rate > MAX_RATE || frames.start >= frames.end {
+            (0, 0)
+        } else {
+            // One beat of margin each side: a frame is rounded, a beat number is not.
+            (
+                grid.beat_near(rate, frames.start).saturating_sub(1),
+                grid.beat_near(rate, frames.end).saturating_add(2),
+            )
+        };
+        let (start, stop) = (i128::from(frames.start), i128::from(frames.end));
+        (first..end).filter_map(move |n| {
+            let frame = i128::from(grid.beat_frame(n, rate));
+            (start..stop).contains(&frame).then_some((frame as u64, n))
+        })
+    }
+
+    /// The number of the last beat that starts at or before `frame`, give or take one.
+    fn beat_near(&self, rate: u32, frame: u64) -> i64 {
+        let rate = i128::from(rate);
+        // floor((frame·10^9 − anchor·rate) · nBPM / (rate · 60e18)), without the product that
+        // would overflow: split off the whole multiples of the divisor first (rate ≤ 1 MHz).
+        let offset = i128::from(frame) * 1_000_000_000 - i128::from(self.first_beat_ns) * rate;
+        let divisor = rate * NANO_PER_MINUTE;
+        let (whole, rest) = (offset.div_euclid(divisor), offset.rem_euclid(divisor));
+        let n = whole * self.nano() + (rest * self.nano()).div_euclid(divisor);
+        i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    /// 120 BPM in 4/4, the anchor at 100 ms: a beat every 500 ms.
+    fn grid_120() -> BeatGrid {
+        BeatGrid::new(100, Bpm::from_u32(120).unwrap(), NonZeroU8::new(4).unwrap())
+    }
+
+    fn beats(grid: BeatGrid, rate: u32, range: std::ops::Range<u64>) -> Vec<(u64, i64)> {
+        grid.beats_in_frames(rate, range).collect()
+    }
+
+    #[test]
+    fn beats_fall_on_exact_frames_at_each_sample_rate() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let ms = |ms: u64| ms * u64::from(rate) / 1000;
+            assert_eq!(
+                beats(grid_120(), rate, 0..ms(2_200)),
+                vec![
+                    (ms(100), 0),
+                    (ms(600), 1),
+                    (ms(1_100), 2),
+                    (ms(1_600), 3),
+                    (ms(2_100), 4),
+                ],
+                "rate {rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_negative_anchor_gives_negative_frames_that_are_never_listed() {
+        let g = BeatGrid::new(
+            -300,
+            Bpm::from_u32(120).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(g.beat_frame(0, 1000), -300);
+        assert_eq!(g.beat_frame(1, 1000), 200);
+        assert_eq!(
+            beats(g, 1000, 0..1_300),
+            vec![(200, 1), (700, 2), (1_200, 3)]
+        );
+        assert_eq!(beats(g, 48_000, 0..9_600), vec![]);
+        assert_eq!(beats(g, 48_000, 0..9_601), vec![(9_600, 1)]);
+    }
+
+    #[test]
+    fn bar_starts_are_every_beats_per_bar_beats_including_before_the_anchor() {
+        let g = grid_120();
+        let starts: Vec<i64> = (-5..=5).filter(|n| g.is_bar_start(*n)).collect();
+        assert_eq!(starts, vec![-4, 0, 4]);
+    }
+
+    #[test]
+    fn a_range_holds_its_start_and_not_its_end() {
+        let at = |range| beats(grid_120(), 1000, range);
+        assert_eq!(at(100..101), vec![(100, 0)]);
+        assert_eq!(at(101..600), vec![]);
+        assert_eq!(at(101..601), vec![(600, 1)]);
+        assert_eq!(at(600..600), vec![]);
+        assert_eq!(beats(grid_120(), 0, 0..1_000), vec![]);
+    }
+
+    #[test]
+    fn consecutive_buffers_neither_miss_nor_repeat_a_beat() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let end = u64::from(rate) * 10;
+            let whole = beats(grid_120(), rate, 0..end);
+            for size in [1u64, 7, 480, 1_024, 4_410, 100_000] {
+                let mut joined = Vec::new();
+                let mut at = 0;
+                while at < end {
+                    let to = (at + size).min(end);
+                    joined.extend(beats(grid_120(), rate, at..to));
+                    at = to;
+                }
+                assert_eq!(joined, whole, "rate {rate}, buffers of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fractional_tempo_rounds_each_beat_to_the_nearest_frame() {
+        // 128 BPM: 468.75 ms a beat; 22 500 frames at 48 kHz, 20 671.875 at 44.1 kHz.
+        let g = BeatGrid::new(0, Bpm::from_u32(128).unwrap(), NonZeroU8::new(4).unwrap());
+        let frames =
+            |rate, to| -> Vec<u64> { beats(g, rate, 0..to).into_iter().map(|(f, _)| f).collect() };
+        assert_eq!(frames(48_000, 70_000), vec![0, 22_500, 45_000, 67_500]);
+        assert_eq!(frames(44_100, 70_000), vec![0, 20_672, 41_344, 62_016]);
     }
 }
 
@@ -113,7 +542,7 @@ mod tests {
     use proptest::prelude::*;
 
     /// A grid of whole `bpm`, in bars of `per_bar` beats (not zero).
-    fn grid(first_beat_ms: u32, bpm: u32, per_bar: u8) -> BeatGrid {
+    fn grid(first_beat_ms: i32, bpm: u32, per_bar: u8) -> BeatGrid {
         BeatGrid::new(
             first_beat_ms,
             Bpm::from_u32(bpm).unwrap(),
@@ -126,11 +555,26 @@ mod tests {
         grid(100, 120, 4)
     }
 
+    /// A cue is placed on a beat inside the track: the nearest beat that is not before 0 ms.
+    #[test]
+    fn the_nearest_beat_on_the_track_is_never_before_the_start() {
+        // Beat 0 at 300 ms: 0 ms is nearest to beat -1 (-200 ms), which is not on the track.
+        assert_eq!(grid(300, 120, 4).nearest_beat_on_track(0), 0);
+        // Beat 0 before the track (-300 ms): the first beat on it is beat 1, at 200 ms.
+        assert_eq!(grid(-300, 120, 4).nearest_beat_on_track(0), 1);
+        // Elsewhere it is the nearest beat: 3 240 ms is nearest to beat 6 (3 100 ms).
+        assert_eq!(grid_120().nearest_beat_on_track(3_240), 6);
+        assert_eq!(
+            grid_120().nearest_beat_on_track(3_240),
+            grid_120().nearest_beat_number(3_240)
+        );
+    }
+
     #[test]
     fn beat_ms_saturates_for_beats_out_of_range() {
         let g = grid_120();
         assert_eq!(g.beat_ms(i64::MAX), i64::MAX);
-        assert_eq!(g.beat_ms(i64::MIN), i64::MIN + 100);
+        assert_eq!(g.beat_ms(i64::MIN), i64::MIN);
     }
 
     #[test]
@@ -209,9 +653,68 @@ mod tests {
         assert_eq!(grid(0, 120, 1).bars(1_000), vec![0, 500, 1_000]);
     }
 
+    fn every(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).unwrap()
+    }
+
+    fn phrase_of(bars: u8) -> BarsPerPhrase {
+        BarsPerPhrase::new(NonZeroU8::new(bars).unwrap())
+    }
+
+    #[test]
+    fn lines_are_every_n_beats_from_the_anchor() {
+        let g = grid_120();
+        assert_eq!(g.lines(2_700, every(3)), vec![100, 1_600]);
+        assert_eq!(g.lines(2_000, every(1)), vec![100, 600, 1_100, 1_600]);
+    }
+
+    #[test]
+    fn lines_before_a_late_anchor_stay_within_the_track() {
+        // Beat -3 is at 1 000 ms - 1 500 ms < 0: dropped. Beat 0 is at 2 500.
+        let g = grid(2_500, 120, 4);
+        assert_eq!(g.lines(6_000, every(3)), vec![1_000, 2_500, 4_000, 5_500]);
+    }
+
+    #[test]
+    fn lines_of_a_very_long_track_stay_bounded_and_end_inside_it() {
+        // 20 BPM is 3 000 ms a beat; a 65 025-beat phrase is 195 075 000 ms: about 51 of
+        // them in 10^10 ms, and the arithmetic must not wrap on the way.
+        let g = grid(0, 20, 255);
+        let duration = 10_000_000_000;
+        let lines = g.lines(duration, every(65_025));
+        assert_eq!(lines.len(), 52);
+        assert_eq!(lines[0], 0);
+        assert!(lines.windows(2).all(|w| w[0] < w[1]));
+        assert!(lines.iter().all(|&l| l <= duration));
+    }
+
+    #[test]
+    fn the_default_phrase_is_sixteen_bars() {
+        assert_eq!(BarsPerPhrase::default(), phrase_of(16));
+        assert_eq!(BarsPerPhrase::DEFAULT.get().get(), 16);
+    }
+
+    #[test]
+    fn phrases_are_every_bars_per_phrase_bars() {
+        // 120 BPM in 4/4: a bar is 2 000 ms, a 2-bar phrase 4 000 ms.
+        let g = grid_120();
+        assert_eq!(g.phrases(9_000, phrase_of(2)), vec![100, 4_100, 8_100]);
+        assert_eq!(g.phrases(9_000, phrase_of(1)), g.bars(9_000));
+    }
+
+    #[test]
+    fn phrases_of_the_default_size_in_a_long_track() {
+        // 32 000 ms per 16-bar phrase.
+        let g = grid_120();
+        assert_eq!(
+            g.phrases(100_000, BarsPerPhrase::DEFAULT),
+            vec![100, 32_100, 64_100, 96_100]
+        );
+    }
+
     prop_compose! {
         fn any_grid()(
-            first in 0u32..120_000,
+            first in 0i32..120_000,
             hundredths in 2_000u32..=99_999,
             per_bar in 1u8..=12,
         ) -> BeatGrid {
@@ -223,7 +726,414 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nudging_moves_the_anchor_and_may_go_negative() {
+        let g = grid_120();
+        assert_eq!(g.nudged(5).first_beat_ms(), 105);
+        assert_eq!(g.nudged(-250).first_beat_ms(), -150);
+        assert_eq!(g.nudged(-250).beat_ms(1), 350);
+        assert_eq!(
+            g.nudged(i32::MIN).nudged(i32::MIN).first_beat_ms(),
+            i32::MIN
+        );
+    }
+
+    #[test]
+    fn a_cue_keeps_its_beat_and_its_offset_on_the_shown_grid() {
+        let claimant = grid_120(); // beats at 100, 600, 1100, ...
+                                   // Exact where the shown grid is the claimant's.
+        assert_eq!(claimant.resolve_cue_ms(&claimant, 1_070), 1_070);
+        // A nudge moves every cue by the nudge, off-beat offset kept.
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(30), 1_070), 1_100);
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(-80), 2_333), 2_253);
+        // Moving beat 1 moves no beat, so no cue.
+        assert_eq!(
+            claimant.resolve_cue_ms(&claimant.with_beat_one(3).nudged(0), 1_070),
+            1_070
+        );
+    }
+
+    /// Beats are matched by lattice index: the same lattice anchored 4 beats later is a
+    /// different index base, and every cue moves by 4 whole beats (ADR-059 §3).
+    #[test]
+    fn a_rebased_anchor_moves_cues_by_whole_beats() {
+        let claimant = grid_120();
+        let rebased = claimant.nudged(2_000);
+        assert_eq!(claimant.resolve_cue_ms(&rebased, 1_070), 3_070);
+    }
+
+    #[test]
+    fn a_cue_never_shows_before_the_start_of_the_track() {
+        let claimant = grid_120();
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(-150), 100), 0);
+        assert_eq!(claimant.resolve_cue_ms(&claimant.nudged(-150), 400), 250);
+    }
+
+    #[test]
+    fn a_negative_anchor_only_has_lines_inside_the_track() {
+        let g = grid(-100, 120, 4);
+        assert_eq!(g.bars(4_000), vec![1_900, 3_900]);
+        assert_eq!(g.nearest_beat(0), 0, "beat 0 is at -100 ms: clamped");
+        assert_eq!(g.nearest_beat(300), 400);
+    }
+
+    #[test]
+    fn the_first_bar_start_from_zero_is_the_lattices_own_on_either_side_of_the_anchor() {
+        assert_eq!(grid(250, 120, 4).first_bar_start_ms(), 250);
+        // Bars every 2 000 ms: the bar starts before an anchor that is inside the track count.
+        assert_eq!(grid(2_100, 120, 4).first_bar_start_ms(), 100);
+        assert_eq!(
+            grid(2_100, 120, 4).with_beat_one(1).first_bar_start_ms(),
+            600
+        );
+        // Bar starts at -100, 1 900, 3 900.
+        assert_eq!(grid(-100, 120, 4).first_bar_start_ms(), 1_900);
+        assert_eq!(grid(-2_000, 120, 4).first_bar_start_ms(), 0);
+    }
+
+    #[test]
+    fn same_lattice_ignores_nothing_but_equal_beats() {
+        let g = grid_120();
+        assert!(g.same_lattice(&grid(100, 120, 4)));
+        assert!(!g.same_lattice(&g.nudged(1)));
+        assert!(!g.same_lattice(&grid(100, 121, 4)));
+        assert!(!g.same_lattice(&grid(100, 120, 3)));
+    }
+
+    #[test]
+    fn the_same_bars_anchored_at_another_bar_have_the_same_bar_phase() {
+        let negative = grid(-100, 120, 4);
+        // The export writes the first bar start from zero (1 900 ms); the beat before it
+        // (1 400 ms) is the same beats but another bar phase.
+        assert!(negative.same_bar_phase(&grid(1_900, 120, 4)));
+        assert!(grid(1_900, 120, 4).same_bar_phase(&negative));
+        assert!(!negative.same_bar_phase(&grid(1_400, 120, 4)));
+        assert!(!negative.same_bar_phase(&grid(1_901, 120, 4)));
+        // Not the same lattice: beat 1 is a bar apart, so phrases would count from elsewhere.
+        assert!(!negative.same_lattice(&grid(1_900, 120, 4)));
+    }
+
+    #[test]
+    fn beat_one_is_the_lattice_index_bars_and_phrases_count_from() {
+        // 120 BPM, 4/4, beat 0 at 100: beat 3 is at 1 600.
+        let g = grid_120().with_beat_one(3);
+        assert_eq!(g.bars(6_000), vec![1_600, 3_600, 5_600]);
+        assert_eq!(g.phrases(9_000, phrase_of(2)), vec![1_600, 5_600]);
+        assert!(g.is_bar_start(3) && g.is_bar_start(-1) && !g.is_bar_start(0));
+        // Bar starts every 4 beats from beat 3: -1 (-400 ms, before the track), 3 (1 600 ms).
+        assert_eq!(g.first_bar_start_ms(), 1_600);
+    }
+
+    #[test]
+    fn beat_one_decides_the_same_lattice() {
+        let g = grid_120();
+        assert!(g.same_lattice(&g.with_beat_one(0)));
+        assert!(!g.same_lattice(&g.with_beat_one(1)));
+        assert!(
+            !g.same_lattice(&g.with_beat_one(4)),
+            "a bar apart: other phrases"
+        );
+        assert!(g.same_bar_phase(&g.with_beat_one(4)));
+        assert!(!g.same_bar_phase(&g.with_beat_one(1)));
+        // The same beat 1 reached from a grid anchored a beat later is the same lattice.
+        assert!(g.with_beat_one(1).same_lattice(&grid(600, 120, 4)));
+    }
+
+    #[test]
+    fn a_bar_start_moves_beat_one_at_most_half_a_bar() {
+        let g = grid_120();
+        assert_eq!(g.with_bar_start_at(1).beat_one(), 1);
+        assert_eq!(g.with_bar_start_at(3).beat_one(), -1);
+        assert_eq!(g.with_bar_start_at(2).beat_one(), 2, "a tie moves forward");
+        assert_eq!(g.with_bar_start_at(-6).beat_one(), 2);
+        assert_eq!(g.with_bar_start_at(8).beat_one(), 0);
+    }
+
+    #[test]
+    fn a_phrase_start_is_beat_one() {
+        let g = grid_120().with_phrase_start_at(37);
+        assert_eq!(g.beat_one(), 37);
+        assert!(g
+            .phrases(60_000, phrase_of(2))
+            .contains(&g.beat_ms(37).try_into().unwrap()));
+    }
+
+    #[test]
+    fn nudging_keeps_beat_one() {
+        assert_eq!(grid_120().with_beat_one(5).nudged(7).beat_one(), 5);
+    }
+
     proptest! {
+        #[test]
+        fn a_bar_start_moves_no_beat_and_beat_one_at_most_half_a_bar(
+            g in any_grid(),
+            one in -64i32..64,
+            k in -1_000i64..1_000,
+        ) {
+            let g = g.with_beat_one(one);
+            let edited = g.with_bar_start_at(k);
+            let bar = i64::from(g.beats_per_bar().get());
+            prop_assert!(i64::from(edited.beat_one() - one).abs() * 2 <= bar);
+            prop_assert_eq!((i64::from(edited.beat_one()) - k).rem_euclid(bar), 0);
+            prop_assert_eq!(edited.first_beat_ms(), g.first_beat_ms());
+            prop_assert_eq!(edited.bpm(), g.bpm());
+            prop_assert!(edited.same_bar_phase(&g.with_phrase_start_at(k)));
+        }
+
+        #[test]
+        fn a_phrase_start_puts_a_phrase_line_on_the_beat(
+            g in any_grid(),
+            k in 0i64..2_000,
+            bars in 1u8..=32,
+        ) {
+            let at = g.beat_ms(k);
+            prop_assume!(at >= 0);
+            let edited = g.with_phrase_start_at(k);
+            let lines = edited.phrases(at as u64 + 10, phrase_of(bars));
+            prop_assert!(lines.contains(&(at as u64)));
+        }
+
+        #[test]
+        fn lattices_with_beat_one_a_bar_apart_are_not_the_same_lattice(
+            g in any_grid(),
+            one in -64i32..64,
+        ) {
+            let bar = i32::from(g.beats_per_bar().get());
+            let a = g.with_beat_one(one);
+            prop_assert!(a.same_lattice(&a));
+            prop_assert!(!a.same_lattice(&a.with_beat_one(one + bar)));
+            prop_assert!(a.same_bar_phase(&a.with_beat_one(one + bar)));
+        }
+    }
+
+    prop_compose! {
+        /// A grid with a sub-millisecond anchor and a tempo to the billionth of a BPM.
+        fn any_fine_grid()(
+            first_ns in -2_000_000_000i64..200_000_000_000,
+            nano in 20_000_000_000u64..=999_000_000_000,
+            per_bar in 1u8..=12,
+        ) -> BeatGrid {
+            BeatGrid::from_fine(
+                first_ns,
+                NanoBpm::new(nano).unwrap(),
+                NonZeroU8::new(per_bar).unwrap(),
+            )
+        }
+    }
+
+    /// The pre-ADR-069 arithmetic, written out apart from the grid: whole-ms anchor,
+    /// hundredths of a BPM, `first + round_half_up(n · 6e6 / hundredths)`.
+    fn legacy_beat_ms(first_ms: i32, hundredths: u32, n: i64) -> i64 {
+        let h = i128::from(hundredths);
+        let offset = (2 * i128::from(n) * 6_000_000 + h).div_euclid(2 * h);
+        i64::from(first_ms) + offset as i64
+    }
+
+    #[test]
+    fn a_fine_grid_names_rekordboxs_real_period() {
+        // "Understanding": 81.2166 BPM is 738.765 ms a beat; 362 intervals from 520 ms.
+        let g = BeatGrid::from_fine(
+            520_000_000,
+            NanoBpm::new(81_216_600_000).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(g.bpm().as_hundredths(), 8122);
+        assert_eq!(g.first_beat_ms(), 520);
+        assert_eq!(g.beat_ms(1), 1_259, "520 + 738.765 rounds up");
+        assert_eq!(g.beat_ms(362), 267_953);
+    }
+
+    #[test]
+    fn legacy_units_say_whether_a_lattice_is_exactly_a_legacy_grid() {
+        assert!(grid(450, 128, 4).legacy_units());
+        assert!(!grid(450, 128, 4)
+            .with_first_beat_ns(450_000_001)
+            .legacy_units());
+        assert!(!grid(450, 128, 4)
+            .with_nano_bpm(NanoBpm::new(128_000_000_001).unwrap())
+            .legacy_units());
+        assert!(grid(-450, 128, 4).legacy_units(), "a negative whole ms too");
+    }
+
+    #[test]
+    fn a_lattice_reproduces_the_beats_it_has_to_the_ms_and_not_others() {
+        let g = grid(100, 128, 4); // 468.75 ms a beat: 100, 569, 1038, 1506, ...
+        assert!(g.reproduces(&[100, 569, 1_038, 1_506]));
+        assert!(!g.reproduces(&[100, 570]));
+        assert!(g.reproduces(&[]));
+        // A few nBPM slower is the same beats here (the half at beat 2 still rounds up).
+        let near = g.with_nano_bpm(NanoBpm::new(127_999_999_990).unwrap());
+        assert!(near.reproduces(&[100, 569, 1_038, 1_506]));
+        assert_ne!(near, g);
+    }
+
+    #[test]
+    fn a_legacy_grid_converts_exactly() {
+        let g = grid(450, 128, 4);
+        assert_eq!(g.first_beat_ns(), 450_000_000);
+        assert_eq!(g.nano_bpm().get(), 128_000_000_000);
+        assert_eq!(g.first_beat_ms(), 450);
+    }
+
+    #[test]
+    fn the_anchor_rounds_half_up_to_the_legacy_millisecond() {
+        let at = |ns| {
+            BeatGrid::from_fine(
+                ns,
+                NanoBpm::new(120_000_000_000).unwrap(),
+                NonZeroU8::new(4).unwrap(),
+            )
+        };
+        assert_eq!(at(520_499_999).first_beat_ms(), 520);
+        assert_eq!(at(520_500_000).first_beat_ms(), 521);
+        assert_eq!(at(-520_500_000).first_beat_ms(), -520);
+        assert_eq!(at(-520_500_001).first_beat_ms(), -521);
+    }
+
+    #[test]
+    fn same_lattice_compares_in_fine_units() {
+        let fine = grid_120().with_first_beat_ns(100_000_001);
+        assert!(
+            !grid_120().same_lattice(&fine),
+            "a nanosecond apart is not the same"
+        );
+        assert!(fine.same_lattice(&fine));
+        let nano = grid_120().with_nano_bpm(NanoBpm::new(120_000_000_001).unwrap());
+        assert!(!grid_120().same_lattice(&nano));
+        assert_eq!(grid_120().bpm(), nano.bpm(), "the same rounded tempo");
+        // Beat 1 at the same instant by two routes: anchor + 1 beat, and anchor moved a beat.
+        assert!(grid_120()
+            .with_beat_one(1)
+            .same_lattice(&grid_120().with_first_beat_ns(600_000_000)));
+    }
+
+    /// The headroom: the extremes of every computation are exact or saturate by rule, never
+    /// wrap. The slowest beat (60 ms) at the highest beat number a position is computed for.
+    #[test]
+    fn the_extremes_of_every_computation_fit_or_saturate_by_rule() {
+        let fast = BeatGrid::from_fine(
+            i64::MAX,
+            NanoBpm::new(999_994_999_999).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        let slow = BeatGrid::from_fine(
+            i64::MIN,
+            NanoBpm::new(19_995_000_000).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        for g in [fast, slow] {
+            for n in [
+                i64::MIN,
+                -200_000_000_000_000_000,
+                0,
+                200_000_000_000_000_000,
+                i64::MAX,
+            ] {
+                let _ = g.beat_ms(n);
+                for rate in [1, 44_100, 96_000, u32::MAX] {
+                    let _ = g.beat_frame(n, rate);
+                }
+            }
+            let _ = g.nearest_beat_number(u64::MAX);
+            let _ = g
+                .beats_in_frames(1_000_000, u64::MAX - 10..u64::MAX)
+                .count();
+        }
+        // Past 2·10^17 beats a position is not one: it saturates, documented.
+        assert_eq!(fast.beat_frame(i64::MAX, 1), i64::MAX);
+        assert_eq!(slow.beat_ms(i64::MIN), i64::MIN);
+        // Above a sample rate of 1 MHz there is no beat search.
+        assert_eq!(
+            grid_120().beats_in_frames(1_000_001, 0..1_000_000).count(),
+            0
+        );
+    }
+
+    proptest! {
+        /// A legacy grid does exactly what the grid did before it was fine.
+        #[test]
+        fn a_legacy_grid_beats_are_the_legacy_arithmetic(
+            first in -200_000i32..200_000,
+            hundredths in 2_000u32..=99_999,
+            n in -5_000i64..5_000,
+        ) {
+            let g = BeatGrid::new(
+                first,
+                Bpm::try_from(hundredths).unwrap(),
+                NonZeroU8::new(4).unwrap(),
+            );
+            prop_assert_eq!(g.beat_ms(n), legacy_beat_ms(first, hundredths, n));
+            prop_assert_eq!(g.bpm().as_hundredths(), hundredths);
+        }
+
+        /// A nudge on a ns anchor moves every beat by exactly the delta, whatever the anchor's
+        /// nanoseconds.
+        #[test]
+        fn a_nudge_on_a_nanosecond_anchor_moves_every_beat_by_exactly_the_delta(
+            g in any_fine_grid(),
+            delta in -50_000i32..50_000,
+            n in -2_000i64..2_000,
+        ) {
+            prop_assert_eq!(g.nudged(delta).beat_ms(n), g.beat_ms(n) + i64::from(delta));
+            prop_assert_eq!(
+                g.nudged(delta).first_beat_ns(),
+                g.first_beat_ns() + i64::from(delta) * 1_000_000
+            );
+        }
+
+        #[test]
+        fn a_fine_beat_is_within_half_a_ms_of_the_exact_lattice(
+            g in any_fine_grid(),
+            n in -2_000i64..2_000,
+        ) {
+            let exact_ns = g.first_beat_ns() as f64
+                + n as f64 * 60e18 / g.nano_bpm().get() as f64;
+            let error_ns = (g.beat_ms(n) as f64 * 1e6 - exact_ns).abs();
+            prop_assert!(error_ns <= 500_000.0 + 1.0, "{error_ns}");
+        }
+
+        #[test]
+        fn fine_beat_numbers_round_trip_and_bars_stay_edits_of_beat_one(
+            g in any_fine_grid(),
+            n in 0i64..5_000,
+            one in -64i32..64,
+        ) {
+            let at = g.beat_ms(n);
+            prop_assume!(at >= 0);
+            prop_assert_eq!(g.nearest_beat_number(at as u64), n);
+            let edited = g.with_beat_one(one).with_bar_start_at(i64::from(one) + 1);
+            prop_assert_eq!(edited.first_beat_ns(), g.first_beat_ns());
+            prop_assert_eq!(edited.nano_bpm(), g.nano_bpm());
+        }
+
+        #[test]
+        fn a_beat_frame_is_the_beat_time_at_the_rate(
+            g in any_fine_grid(),
+            n in 0i64..2_000,
+            rate in prop::sample::select(vec![44_100u32, 48_000, 96_000]),
+        ) {
+            // Within a frame of the millisecond-rounded beat plus half a ms of rounding.
+            let frame = g.beat_frame(n, rate) as f64;
+            let ms_frames = g.beat_ms(n) as f64 * f64::from(rate) / 1000.0;
+            prop_assert!((frame - ms_frames).abs() <= f64::from(rate) / 2000.0 + 1.0);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn nudging_moves_every_beat_by_the_delta(
+            g in any_grid(),
+            delta in -50_000i32..50_000,
+            n in -1_000i64..1_000,
+        ) {
+            prop_assert_eq!(g.nudged(delta).beat_ms(n), g.beat_ms(n) + i64::from(delta));
+        }
+
+        #[test]
+        fn nudging_back_restores_the_grid(g in any_grid(), delta in -50_000i32..50_000) {
+            prop_assert!(g.nudged(delta).nudged(-delta).same_lattice(&g));
+        }
+
         #[test]
         fn nearest_beat_is_monotonic(g in any_grid(), a in 0u64..1_000_000, b in 0u64..1_000_000) {
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
@@ -278,10 +1188,65 @@ mod tests {
         }
 
         #[test]
-        fn bars_are_sorted_and_inside_the_track(g in any_grid(), duration in 0u64..600_000) {
-            let bars = g.bars(duration);
-            prop_assert!(bars.windows(2).all(|w| w[0] < w[1]));
-            prop_assert!(bars.iter().all(|&b| b <= duration));
+        fn lines_are_sorted_and_inside_the_track(
+            g in any_grid(),
+            n in 1u32..=64,
+            duration in 0u64..600_000,
+        ) {
+            let lines = g.lines(duration, every(n));
+            prop_assert!(lines.windows(2).all(|w| w[0] < w[1]));
+            prop_assert!(lines.iter().all(|&l| l <= duration));
+        }
+
+        #[test]
+        fn every_line_is_on_a_beat_n_beats_apart(
+            g in any_grid(),
+            n in 1u32..=64,
+            duration in 0u64..600_000,
+        ) {
+            let lines = g.lines(duration, every(n));
+            let numbers: Vec<i64> = lines.iter().map(|&l| g.nearest_beat_number(l)).collect();
+            prop_assert!(numbers.iter().all(|k| k.rem_euclid(i64::from(n)) == 0));
+            prop_assert!(numbers.windows(2).all(|w| w[1] - w[0] == i64::from(n)));
+        }
+
+        #[test]
+        fn phrase_lines_are_bar_lines_are_beat_lines(
+            g in any_grid(),
+            bars in 1u8..=32,
+            duration in 0u64..600_000,
+        ) {
+            let beats = g.lines(duration, every(1));
+            let bar_lines = g.bars(duration);
+            let phrases = g.phrases(duration, phrase_of(bars));
+            prop_assert!(phrases.iter().all(|p| bar_lines.binary_search(p).is_ok()));
+            prop_assert!(bar_lines.iter().all(|b| beats.binary_search(b).is_ok()));
+        }
+
+        #[test]
+        fn no_line_is_missing_at_either_end(
+            g in any_grid(),
+            n in 1u32..=64,
+            duration in 0u64..600_000,
+        ) {
+            let step = i64::from(n);
+            let end = i64::try_from(duration).unwrap();
+            let lines = g.lines(duration, every(n));
+            match (lines.first(), lines.last()) {
+                (Some(&first), Some(&last)) => {
+                    let before = g.nearest_beat_number(first) - step;
+                    let after = g.nearest_beat_number(last) + step;
+                    prop_assert!(g.beat_ms(before) < 0, "a line before the first is inside");
+                    prop_assert!(g.beat_ms(after) > end, "a line after the last is inside");
+                }
+                _ => {
+                    // No line at all: no multiple of n near beat 0 is inside the track.
+                    let near_zero = g.nearest_beat_number(0).div_euclid(step);
+                    for k in near_zero - 2..=near_zero + 2 {
+                        prop_assert!(!(0..=end).contains(&g.beat_ms(k * step)));
+                    }
+                }
+            }
         }
     }
 }

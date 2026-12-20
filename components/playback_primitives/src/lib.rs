@@ -1,3 +1,7 @@
+mod click;
+
+pub use click::{Click, ClickError};
+
 use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
@@ -91,7 +95,7 @@ impl Display for SessionId {
 }
 
 // Full and short forms of a content hash live in music_primitives.
-pub use music_primitives::{CanonicalHash, ContentHash, NotCanonical};
+pub use music_primitives::{BeatGrid, CanonicalHash, ContentHash, NotCanonical};
 
 #[derive(Debug, Error)]
 pub enum PlaybackError {
@@ -236,8 +240,10 @@ impl Measurements {
 pub struct Dbfs(f32);
 
 impl Dbfs {
-    const MIN: f32 = -96.0;
-    const MAX: f32 = -0.1;
+    /// The lowest target.
+    pub const MIN: f32 = -96.0;
+    /// The highest target.
+    pub const MAX: f32 = -0.1;
 
     /// The node default's built-in peak target, -1 dBFS (ADR-039 section 7.3). A peak above it
     /// is not lowered: normalization only raises the level.

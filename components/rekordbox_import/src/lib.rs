@@ -19,6 +19,7 @@
 //!   where the bases are kept is the caller's.
 
 mod apply;
+mod backfill;
 mod energy;
 mod enrich;
 mod file_read;
@@ -47,7 +48,7 @@ pub use energy::{Bases, EnergyReport, EnergySync};
 pub use enrich::{apply_entity, EnrichReport};
 pub use origin::Origin;
 pub use precision::ImportInput;
-pub use report::{track_ref, Entry as PlaylistEntry};
+pub use report::{grid_report_tsv, track_ref, Entry as PlaylistEntry};
 pub use selection::{resolve_playlist_names, NameError};
 
 use std::path::PathBuf;

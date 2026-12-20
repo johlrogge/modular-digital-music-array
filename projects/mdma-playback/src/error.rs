@@ -8,8 +8,13 @@ pub enum ServerError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// A stream source answered with something that is not the protocol.
     #[error("Stream source error: {0}")]
     Stream(String),
+
+    /// A stream source refused the request, in its own words.
+    #[error("{0}")]
+    Refused(String),
 
     /// The audio source address cannot be dialled: a configuration error.
     #[error("audio source address {address} is invalid: {cause}")]

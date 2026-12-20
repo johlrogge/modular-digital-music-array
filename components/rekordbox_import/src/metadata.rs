@@ -317,7 +317,7 @@ mod tests {
     };
     use pretty_assertions::assert_eq;
     use rekordbox_import_report::{
-        Change, ChangeAction, ChangeWhy, FactKind, FactTally, Kinds, MetadataField,
+        Change, ChangeAction, ChangeWhy, FactKind, FactTally, MetadataField,
     };
     use serde_json::json;
 
@@ -346,7 +346,7 @@ mod tests {
             &lib.backend,
             ImportInput::stick("test"),
             dry_run,
-            Kinds::default(),
+            rekordbox_import_report::Mode::default(),
         )
         .matched(&matched, &choices, None, &mut |_, _| {})
     }

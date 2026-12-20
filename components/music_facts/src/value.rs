@@ -1,6 +1,6 @@
 use crate::primitives::*;
 use chrono::{DateTime, NaiveDate, Utc};
-use music_primitives::{Bpm, EnergyLevel, Key, TrackRole};
+use music_primitives::{Bpm, EnergyLevel, Key, NanoBpm, TrackRole};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -121,6 +121,51 @@ impl fmt::Display for CueKind {
     }
 }
 
+/// A hot cue slot, A to H: 0 to 7. The one source of truth for how many there are; it is
+/// checked when read, so a slot past H is refused at the boundary (IPC and HTTP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct HotSlot(u8);
+
+/// A number that is no hot slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a hot cue slot is 0 (A) to 7 (H), not {0}")]
+pub struct NoSuchHotSlot(u8);
+
+impl HotSlot {
+    /// How many hot slots there are: A to H.
+    pub const COUNT: u8 = 8;
+
+    /// The slot numbered `n` (0 is A); none past H.
+    pub fn new(n: u8) -> Option<Self> {
+        (n < Self::COUNT).then_some(Self(n))
+    }
+
+    /// The slot's number, from 0.
+    pub fn get(self) -> u8 {
+        self.0
+    }
+
+    /// The slot's letter, `A` to `H`.
+    pub fn letter(self) -> char {
+        char::from(b'A' + self.0)
+    }
+}
+
+impl TryFrom<u8> for HotSlot {
+    type Error = NoSuchHotSlot;
+
+    fn try_from(n: u8) -> Result<Self, Self::Error> {
+        Self::new(n).ok_or(NoSuchHotSlot(n))
+    }
+}
+
+impl From<HotSlot> for u8 {
+    fn from(slot: HotSlot) -> Self {
+        slot.0
+    }
+}
+
 /// All possible metadata values for a music track
 ///
 /// Each variant represents a single fact that can be asserted or retracted
@@ -163,56 +208,294 @@ impl fmt::Display for GridMethod {
     }
 }
 
+/// A step through the user's editor history, over grid and cue edits (ADR-059 §6, ADR-067
+/// C3a): `u` undoes the last edit, `U` redoes the one undone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridStep {
+    Undo,
+    Redo,
+}
+
+/// The mark an undo or a redo of the user's editor leaves in the log (ADR-059 §6), written
+/// after the facts (grid and cues) of the step: a reader takes the cursor of the editor
+/// history from the marks, it does not guess it from the states. `at` makes each mark a
+/// distinct value, so two steps of the same kind are two facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridStepMark {
+    pub step: GridStep,
+    pub at: DateTime<Utc>,
+}
+
+/// How finely a stored grid states its anchor and tempo (ADR-069). Decided by whether the grid
+/// carries the fine fields, a positive marking: a legacy grid (whole ms, hundredths of a BPM)
+/// is never taken for an exact one by coincidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridPrecision {
+    /// Whole milliseconds and hundredths of a BPM: a grid written before ADR-069.
+    Hundredths,
+    /// Nanoseconds and billionths of a BPM.
+    Fine,
+}
+
 /// A fixed-tempo beat-grid anchor: first beat position, tempo, and beats per bar.
 ///
 /// Variable-tempo grids (multiple anchors) are out of scope. The one grid type: the
 /// fact payload ([`MusicValue::BeatGrid`]) and what the library projects and sends over
 /// IPC (`BeatGridInfo`).
+///
+/// On the wire the legacy fields (`first_beat_ms`, `bpm`) are always present so an old reader
+/// still reads a grid; a fine grid also carries `first_beat_ns` and `nano_bpm` (ADR-069), and
+/// its legacy fields are their rounding. When a line's legacy and fine fields disagree the
+/// fine ones win ([`grid`](Self::grid)). In memory the fine part is one value, `fine`: both of
+/// its numbers or none, read tolerantly (one fine key alone fills the other from the legacy
+/// fields, exactly) and written back whole.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawBeatGrid", into = "RawBeatGrid")]
 pub struct BeatGrid {
-    /// Position of the first beat in milliseconds from the start of the file
-    pub first_beat_ms: u32,
+    /// Position of beat 0 in milliseconds from the start of the file; negative when
+    /// the lattice's beat 0 lies before the track (ADR-059)
+    pub first_beat_ms: i32,
     /// Grid tempo
     pub bpm: Bpm,
     /// Number of beats per bar (4 for 4/4 time)
     pub beats_per_bar: u8,
+    /// The lattice index of a bar's beat 1; bars and phrases count from it (ADR-059 §1).
+    /// Absent (0) for grids written before it existed, and skipped when 0, so those
+    /// read and write byte-identical.
+    pub beat_one: i32,
     /// How the grid was obtained (ADR-057); absent for grids written before methods
     /// existed and for non-import writers
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<GridMethod>,
+    /// The exact anchor and tempo (ADR-069). `None` in a legacy grid: this is the positive
+    /// marking that [`precision`](Self::precision) reads.
+    pub fine: Option<FineLattice>,
+}
+
+/// A grid's anchor in nanoseconds and tempo in billionths of a BPM (ADR-069): the two keys
+/// `first_beat_ns` and `nano_bpm` of a fine grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FineLattice {
+    pub nano_bpm: NanoBpm,
+    pub first_beat_ns: i64,
+}
+
+impl FineLattice {
+    /// The fine part of a grid from its optional wire keys, read tolerantly: either key marks
+    /// the grid fine, and a missing one is the legacy field (`bpm`, `first_beat_ms`), exactly.
+    /// `None` when neither is present: a legacy grid. The one home of this rule.
+    pub fn from_parts(
+        nano_bpm: Option<NanoBpm>,
+        first_beat_ns: Option<i64>,
+        bpm: Bpm,
+        first_beat_ms: i32,
+    ) -> Option<Self> {
+        (nano_bpm.is_some() || first_beat_ns.is_some()).then(|| Self {
+            nano_bpm: nano_bpm.unwrap_or_else(|| NanoBpm::from(bpm)),
+            first_beat_ns: first_beat_ns.unwrap_or_else(|| i64::from(first_beat_ms) * 1_000_000),
+        })
+    }
+}
+
+/// The wire form of a [`BeatGrid`]: the legacy keys, `beat_one` and `method` as ever, and the
+/// two optional fine keys (never `deny_unknown_fields`, so a reader that predates them
+/// ignores them).
+#[derive(Serialize, Deserialize)]
+struct RawBeatGrid {
+    first_beat_ms: i32,
+    bpm: Bpm,
+    beats_per_bar: u8,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    beat_one: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    method: Option<GridMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nano_bpm: Option<NanoBpm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_beat_ns: Option<i64>,
+}
+
+impl From<RawBeatGrid> for BeatGrid {
+    fn from(raw: RawBeatGrid) -> Self {
+        let fine =
+            FineLattice::from_parts(raw.nano_bpm, raw.first_beat_ns, raw.bpm, raw.first_beat_ms);
+        Self {
+            first_beat_ms: raw.first_beat_ms,
+            bpm: raw.bpm,
+            beats_per_bar: raw.beats_per_bar,
+            beat_one: raw.beat_one,
+            method: raw.method,
+            fine,
+        }
+    }
+}
+
+impl From<BeatGrid> for RawBeatGrid {
+    fn from(grid: BeatGrid) -> Self {
+        Self {
+            first_beat_ms: grid.first_beat_ms,
+            bpm: grid.bpm,
+            beats_per_bar: grid.beats_per_bar,
+            beat_one: grid.beat_one,
+            method: grid.method,
+            nano_bpm: grid.fine.map(|f| f.nano_bpm),
+            first_beat_ns: grid.fine.map(|f| f.first_beat_ns),
+        }
+    }
+}
+
+fn is_zero(n: &i32) -> bool {
+    *n == 0
 }
 
 impl BeatGrid {
-    /// The same anchor, tempo and bar, whatever method each was obtained by
-    /// (ADR-057 decision 8: comparing two grids ignores the method).
+    /// A legacy grid (whole ms, hundredths of a BPM) with beat 1 on beat 0 and no method.
+    pub fn new(first_beat_ms: i32, bpm: Bpm, beats_per_bar: u8) -> Self {
+        Self {
+            first_beat_ms,
+            bpm,
+            beats_per_bar,
+            beat_one: 0,
+            method: None,
+            fine: None,
+        }
+    }
+
+    /// The fact form of `grid`, always with the fine part; its legacy fields are the rounding
+    /// (ADR-069). `None` method.
+    pub fn from_lattice(grid: &music_primitives::BeatGrid) -> Self {
+        Self {
+            first_beat_ms: grid.first_beat_ms(),
+            bpm: grid.bpm(),
+            beats_per_bar: grid.beats_per_bar().get(),
+            beat_one: grid.beat_one(),
+            method: None,
+            fine: Some(FineLattice {
+                nano_bpm: grid.nano_bpm(),
+                first_beat_ns: grid.first_beat_ns(),
+            }),
+        }
+    }
+
+    /// Whether this grid says its anchor and tempo finely, or only to the legacy precision.
+    pub fn precision(&self) -> GridPrecision {
+        if self.fine.is_some() {
+            GridPrecision::Fine
+        } else {
+            GridPrecision::Hundredths
+        }
+    }
+
+    /// The anchor in nanoseconds: the fine one when present, else the legacy ms exactly.
+    fn anchor_ns(&self) -> i64 {
+        self.fine
+            .map_or(i64::from(self.first_beat_ms) * 1_000_000, |f| {
+                f.first_beat_ns
+            })
+    }
+
+    /// The tempo: the fine one when present, else the legacy hundredths exactly.
+    fn tempo(&self) -> NanoBpm {
+        self.fine
+            .map_or_else(|| NanoBpm::from(self.bpm), |f| f.nano_bpm)
+    }
+
+    /// The same lattice, strictly (ADR-059 §7: the same tempo and bar length and beat 1 at the
+    /// same time, so the same phrases too), whatever method each was obtained by (ADR-057
+    /// decision 8: comparing two grids ignores the method). For compare-and-set and "edited in
+    /// MDMA". A grid of zero beats per bar has no lattice and is compared by its fields.
     pub fn same_grid_as(&self, other: &Self) -> bool {
-        self.first_beat_ms == other.first_beat_ms
-            && self.bpm == other.bpm
+        match (self.grid(), other.grid()) {
+            (Some(a), Some(b)) => a.same_lattice(&b),
+            _ => self.same_fields(other),
+        }
+    }
+
+    /// The same beats and bars, whichever bar each counts as beat 1 (ADR-059 §7): what an
+    /// import, a stick round trip or rekordbox's own copies can tell apart (they carry no
+    /// phrase phase). A grid of zero beats per bar is compared by its fields.
+    pub fn same_bar_phase_as(&self, other: &Self) -> bool {
+        match (self.grid(), other.grid()) {
+            (Some(a), Some(b)) => a.same_bar_phase(&b),
+            _ => self.same_fields(other),
+        }
+    }
+
+    fn same_fields(&self, other: &Self) -> bool {
+        self.anchor_ns() == other.anchor_ns()
+            && self.beat_one == other.beat_one
+            && self.tempo() == other.tempo()
             && self.beats_per_bar == other.beats_per_bar
+    }
+
+    /// The first bar start at or after 0 ms (see `music_primitives::BeatGrid::first_bar_start_ms`):
+    /// the one rule every export (XML, PQTZ) writes by (ADR-059 §8). A grid of zero beats per
+    /// bar (no lattice) is at its anchor, floored at 0.
+    pub fn first_bar_start_ms(&self) -> u32 {
+        self.grid().map_or_else(
+            || u32::try_from(self.first_beat_ms.max(0)).unwrap_or(0),
+            |g| g.first_bar_start_ms(),
+        )
+    }
+
+    /// Where a cue at `ms` in this grid's terms shows on the `shown` grid (ADR-059 §3; the
+    /// rule is `music_primitives::BeatGrid::resolve_cue_ms`). A grid of zero beats per bar has
+    /// no lattice: the cue stays at its `ms`.
+    pub fn resolve_cue_ms(&self, shown: &Self, ms: u32) -> u32 {
+        match (self.grid(), shown.grid()) {
+            (Some(claimant), Some(shown)) => claimant.resolve_cue_ms(&shown, ms),
+            _ => ms,
+        }
     }
 
     /// The grid to snap and step with. The beat arithmetic lives in
     /// `music_primitives::BeatGrid`; this is only the way from the fact form.
     /// `None` for a grid of zero beats per bar, which is not a grid.
     pub fn grid(&self) -> Option<music_primitives::BeatGrid> {
-        Some(music_primitives::BeatGrid::new(
-            self.first_beat_ms,
-            self.bpm,
-            std::num::NonZeroU8::new(self.beats_per_bar)?,
-        ))
+        Some(
+            music_primitives::BeatGrid::from_fine(
+                self.anchor_ns(),
+                self.tempo(),
+                std::num::NonZeroU8::new(self.beats_per_bar)?,
+            )
+            .with_beat_one(self.beat_one),
+        )
+    }
+
+    /// This grid as the fact form (the method is kept as given): the way back from
+    /// `music_primitives::BeatGrid` after an edit. An edit keeps the precision of the grid it
+    /// edits (ADR-069 §3): a legacy grid stays legacy (no fine fields) while the result is whole
+    /// ms and hundredths, which a nudge, a bar or phrase start and a hundredths tempo always
+    /// are; a fine grid stays fine. Only a lattice that needs more than legacy units is fine.
+    pub fn with_lattice_of(&self, grid: &music_primitives::BeatGrid) -> Self {
+        let edited = Self::from_lattice(grid);
+        let keeps_legacy = self.fine.is_none() && grid.legacy_units();
+        Self {
+            method: self.method,
+            fine: if keeps_legacy { None } else { edited.fine },
+            ..edited
+        }
     }
 }
 
 impl fmt::Display for BeatGrid {
-    /// `first beat 156 ms, 128.00 bpm, 4/bar`, with the method when known.
+    /// `first beat 156 ms, 128.00 bpm, 4/bar`, with the method when known. From the lattice the
+    /// grid is (so, whichever the fields say, the one the fine part wins), as shown elsewhere.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (first_beat_ms, bpm) = self.grid().map_or((self.first_beat_ms, self.bpm), |g| {
+            (g.first_beat_ms(), g.bpm())
+        });
         write!(
             f,
             "first beat {} ms, {:.2} bpm, {}/bar",
-            self.first_beat_ms,
-            self.bpm.as_f32(),
+            first_beat_ms,
+            bpm.as_f32(),
             self.beats_per_bar
         )?;
+        if self.beat_one != 0 {
+            write!(f, ", beat 1 on {}", self.beat_one)?;
+        }
         if let Some(method) = self.method {
             write!(f, " ({method})")?;
         }
@@ -285,6 +568,11 @@ music_value_enum! {
     /// Beat-grid anchor: first beat position, tempo, beats per bar, and how it was obtained.
     BeatGrid(BeatGrid),
 
+    /// The user stepped through their grid history (undo or redo, ADR-059 §6): an event on
+    /// the track, written after the grid facts of the step and as the user's. It carries
+    /// no grid; the history reads its cursor from it.
+    UserGridStep(GridStepMark),
+
     // ========================================================================
     // Cue Points
     // ========================================================================
@@ -296,6 +584,21 @@ music_value_enum! {
     MemoryCue {
         /// Position in milliseconds from the start of the file
         position_ms: u32,
+        /// Type of cue point
+        kind: CueKind,
+        /// Optional human-readable label for this cue
+        label: Option<String>,
+        /// Optional pad/slot index (0-based)
+        index: Option<u8>,
+    },
+
+    /// A cue the user set on a beat of the grid (ADR-059 §3): `beat` is the lattice index, so
+    /// the cue follows its beat when the grid is edited. One fact per cue, written as the
+    /// user's; it is shown at the shown grid's time for that beat, and a user cue in a hot slot
+    /// is the only one shown there. Older readers see an unknown attribute (ADR-053).
+    CueOnBeat {
+        /// Lattice index of the beat (`music_primitives::BeatGrid::beat_ms`)
+        beat: i32,
         /// Type of cue point
         kind: CueKind,
         /// Optional human-readable label for this cue
@@ -549,7 +852,9 @@ impl MusicValue {
         "Role",
         "Energy",
         "BeatGrid",
+        "UserGridStep",
         "MemoryCue",
+        "CueOnBeat",
     ];
 
     /// Returns the display name for this value (e.g., "Title", "BPM", "Duration")
@@ -606,7 +911,9 @@ impl MusicValue {
             MusicValue::Role(_) => "Role",
             MusicValue::Energy(_) => "Energy",
             MusicValue::BeatGrid(_) => "BeatGrid",
+            MusicValue::UserGridStep(_) => "UserGridStep",
             MusicValue::MemoryCue { .. } => "MemoryCue",
+            MusicValue::CueOnBeat { .. } => "CueOnBeat",
         }
     }
 
@@ -728,6 +1035,15 @@ impl fmt::Display for MusicValue {
                 }
                 write!(f, ")")
             }
+            MusicValue::UserGridStep(mark) => write!(
+                f,
+                "{} at {}",
+                match mark.step {
+                    GridStep::Undo => "Undo",
+                    GridStep::Redo => "Redo",
+                },
+                mark.at
+            ),
             MusicValue::MemoryCue {
                 position_ms,
                 kind,
@@ -741,6 +1057,22 @@ impl fmt::Display for MusicValue {
                 (None, Some(i)) => write!(f, "Cue #{} {} @{}ms", i, kind, position_ms),
                 (None, None) => write!(f, "Cue {} @{}ms", kind, position_ms),
             },
+            MusicValue::CueOnBeat {
+                beat,
+                kind,
+                label,
+                index,
+            } => {
+                write!(f, "Cue")?;
+                if let Some(i) = index {
+                    write!(f, " #{i}")?;
+                }
+                write!(f, " {kind} on beat {beat}")?;
+                if let Some(l) = label {
+                    write!(f, ": {l}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -775,7 +1107,9 @@ mod tests {
             | MusicValue::Role(_)
             | MusicValue::Energy(_)
             | MusicValue::BeatGrid(_)
+            | MusicValue::UserGridStep(_)
             | MusicValue::MemoryCue { .. }
+            | MusicValue::CueOnBeat { .. }
             | MusicValue::Isrc(_)
             | MusicValue::Label(_)
             | MusicValue::RecordingYear(_)
@@ -833,17 +1167,22 @@ mod tests {
             MusicValue::FullGenre("g".into()),
             MusicValue::Role("peak".parse().unwrap()),
             MusicValue::Energy(EnergyLevel::new(5).unwrap()),
-            MusicValue::BeatGrid(BeatGrid {
-                first_beat_ms: 0,
-                bpm: Bpm::from_u32(128).unwrap(),
-                beats_per_bar: 4,
-                method: None,
+            MusicValue::BeatGrid(BeatGrid::new(0, Bpm::from_u32(128).unwrap(), 4)),
+            MusicValue::UserGridStep(GridStepMark {
+                step: GridStep::Undo,
+                at: now,
             }),
             MusicValue::MemoryCue {
                 position_ms: 0,
                 kind: CueKind::Memory,
                 label: None,
                 index: None,
+            },
+            MusicValue::CueOnBeat {
+                beat: 0,
+                kind: CueKind::Hot,
+                label: None,
+                index: Some(0),
             },
             MusicValue::Isrc(Isrc::new("x")),
             MusicValue::Label("l".into()),
@@ -1180,6 +1519,77 @@ mod tests {
             assert_eq!(serde_json::to_string(&v).unwrap(), json);
             assert_eq!(serde_json::from_str::<MusicValue>(json).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn a_grid_step_is_undo_or_redo_on_the_wire() {
+        assert_eq!(serde_json::to_string(&GridStep::Undo).unwrap(), r#""undo""#);
+        assert_eq!(serde_json::to_string(&GridStep::Redo).unwrap(), r#""redo""#);
+        assert_eq!(
+            serde_json::from_str::<GridStep>(r#""redo""#).unwrap(),
+            GridStep::Redo
+        );
+    }
+
+    #[rstest]
+    #[case(GridStep::Undo)]
+    #[case(GridStep::Redo)]
+    fn a_user_grid_step_mark_roundtrips_and_names_its_attribute(#[case] step: GridStep) {
+        let at = DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let v = MusicValue::UserGridStep(GridStepMark { step, at });
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(
+            json.starts_with(r#"{"t":"UserGridStep","v":{"step":""#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<MusicValue>(&json).unwrap(), v);
+        assert_eq!(v.display_name(), "UserGridStep");
+        assert_eq!("usergridstep".parse::<FactKind>().unwrap(), v.kind());
+        assert_fact_value_format!(v);
+    }
+
+    #[test]
+    fn a_hot_slot_is_a_to_h_and_nothing_else_parses() {
+        for n in 0..8u8 {
+            let slot = HotSlot::new(n).unwrap();
+            assert_eq!(slot.get(), n);
+            assert_eq!(serde_json::to_string(&slot).unwrap(), n.to_string());
+            assert_eq!(
+                serde_json::from_str::<HotSlot>(&n.to_string()).unwrap(),
+                slot
+            );
+        }
+        assert_eq!(HotSlot::new(0).unwrap().letter(), 'A');
+        assert_eq!(HotSlot::new(7).unwrap().letter(), 'H');
+        assert!(HotSlot::new(8).is_none());
+        assert!(serde_json::from_str::<HotSlot>("8").is_err());
+        assert!(serde_json::from_str::<HotSlot>("-1").is_err());
+    }
+
+    /// A user's cue on a beat of the grid (ADR-059 §3): its own attribute, its own wire name, and
+    /// the `MemoryCue` lines are untouched.
+    #[test]
+    fn a_cue_on_a_beat_roundtrips_and_names_its_attribute() {
+        let v = MusicValue::CueOnBeat {
+            beat: -3,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        assert_eq!(
+            serde_json::to_string(&v).unwrap(),
+            r#"{"t":"CueOnBeat","v":{"beat":-3,"kind":"Hot","label":null,"index":0}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MusicValue>(&serde_json::to_string(&v).unwrap()).unwrap(),
+            v
+        );
+        assert_eq!(v.display_name(), "CueOnBeat");
+        assert_eq!("cueonbeat".parse::<FactKind>().unwrap(), v.kind());
+        assert_eq!(v.to_string(), "Cue #0 Hot on beat -3");
+        assert_fact_value_format!(v);
     }
 
     #[test]
@@ -1651,12 +2061,265 @@ mod tests {
     }
 
     /// 128 bpm, 4/bar, first beat at `first_beat_ms`.
-    fn grid_at(first_beat_ms: u32, method: Option<GridMethod>) -> BeatGrid {
+    fn grid_at(first_beat_ms: i32, method: Option<GridMethod>) -> BeatGrid {
         BeatGrid {
-            first_beat_ms,
-            bpm: Bpm::from_f32(128.0).unwrap(),
-            beats_per_bar: 4,
             method,
+            ..BeatGrid::new(first_beat_ms, Bpm::from_f32(128.0).unwrap(), 4)
+        }
+    }
+
+    #[test]
+    fn beat_one_round_trips_and_is_skipped_when_zero() {
+        let grid = BeatGrid {
+            beat_one: -3,
+            ..grid_at(450, None)
+        };
+        let json = serde_json::to_string(&MusicValue::BeatGrid(grid)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"beat_one":-3}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MusicValue>(&json).unwrap(),
+            MusicValue::BeatGrid(grid)
+        );
+        assert_eq!(grid.grid().unwrap().beat_one(), -3);
+        assert!(!serde_json::to_string(&grid_at(450, None))
+            .unwrap()
+            .contains("beat_one"));
+        assert!(grid.to_string().contains("beat 1 on -3"));
+    }
+
+    #[test]
+    fn beat_one_makes_a_different_grid() {
+        let g = grid_at(450, None);
+        assert!(!g.same_grid_as(&BeatGrid { beat_one: 1, ..g }));
+        assert!(g.same_grid_as(&BeatGrid { beat_one: 0, ..g }));
+    }
+
+    /// "Understanding" (ADR-069): 81.2166 BPM, the first beat at 520.3 ms.
+    fn fine_grid() -> BeatGrid {
+        use music_primitives::NanoBpm;
+        BeatGrid::from_lattice(&music_primitives::BeatGrid::from_fine(
+            520_300_000,
+            NanoBpm::new(81_216_600_000).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn a_fine_grid_writes_both_fine_fields_and_its_legacy_rounding() {
+        let json = serde_json::to_string(&MusicValue::BeatGrid(fine_grid())).unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":520,"bpm":8122,"beats_per_bar":4,"nano_bpm":81216600000,"first_beat_ns":520300000}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MusicValue>(&json).unwrap(),
+            MusicValue::BeatGrid(fine_grid())
+        );
+    }
+
+    #[test]
+    fn precision_is_the_positive_marking_of_the_fine_fields() {
+        use super::GridPrecision;
+        assert_eq!(grid_at(450, None).precision(), GridPrecision::Hundredths);
+        assert_eq!(fine_grid().precision(), GridPrecision::Fine);
+        // A fine grid that happens to sit on whole ms and hundredths is still marked fine.
+        let on_hundredths = BeatGrid::from_lattice(&grid_at(450, None).grid().unwrap());
+        assert_eq!(on_hundredths.precision(), GridPrecision::Fine);
+        assert_ne!(on_hundredths, grid_at(450, None));
+        assert!(
+            on_hundredths.same_grid_as(&grid_at(450, None)),
+            "the same lattice"
+        );
+    }
+
+    #[test]
+    fn a_legacy_line_reads_as_legacy_and_the_fine_fields_win_when_they_disagree() {
+        let legacy: BeatGrid =
+            serde_json::from_str(r#"{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4}"#).unwrap();
+        assert_eq!(legacy, grid_at(450, None));
+        assert_eq!(legacy.grid().unwrap().first_beat_ns(), 450_000_000);
+        // The legacy fields say 450 ms and 128 BPM; the fine ones say otherwise.
+        let torn: BeatGrid = serde_json::from_str(
+            r#"{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"nano_bpm":81216600000,"first_beat_ns":520300000}"#,
+        )
+        .unwrap();
+        let grid = torn.grid().unwrap();
+        assert_eq!(
+            (grid.first_beat_ns(), grid.nano_bpm().get()),
+            (520_300_000, 81_216_600_000)
+        );
+        assert!(torn.same_grid_as(&fine_grid()));
+    }
+
+    #[test]
+    fn display_shows_the_lattice_the_grid_is_when_the_fine_part_wins() {
+        let torn: BeatGrid = serde_json::from_str(
+            r#"{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"nano_bpm":81216600000,"first_beat_ns":520300000}"#,
+        )
+        .unwrap();
+        assert_eq!(torn.to_string(), "first beat 520 ms, 81.22 bpm, 4/bar");
+    }
+
+    #[test]
+    fn one_fine_field_alone_fills_the_other_from_the_legacy_ones() {
+        let only_tempo: BeatGrid = serde_json::from_str(
+            r#"{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"nano_bpm":127999999999}"#,
+        )
+        .unwrap();
+        assert_eq!(only_tempo.precision(), super::GridPrecision::Fine);
+        assert_eq!(only_tempo.grid().unwrap().first_beat_ns(), 450_000_000);
+        assert_eq!(only_tempo.grid().unwrap().nano_bpm().get(), 127_999_999_999);
+    }
+
+    #[test]
+    fn a_fine_grid_is_compared_in_fine_units_and_a_legacy_one_converts_exactly() {
+        let nudged_a_nanosecond = BeatGrid {
+            fine: fine_grid().fine.map(|f| FineLattice {
+                first_beat_ns: 520_300_001,
+                ..f
+            }),
+            ..fine_grid()
+        };
+        assert!(!fine_grid().same_grid_as(&nudged_a_nanosecond));
+        assert!(!fine_grid().same_grid_as(&grid_at(520, None)));
+        let legacy_on_the_fine_lattice = BeatGrid::new(520, Bpm::try_from(8122).unwrap(), 4);
+        let fine_of_it = BeatGrid::from_lattice(&legacy_on_the_fine_lattice.grid().unwrap());
+        assert!(fine_of_it.same_grid_as(&legacy_on_the_fine_lattice));
+    }
+
+    #[test]
+    fn an_edit_of_a_legacy_grid_stays_legacy_and_keeps_the_method() {
+        let stick = grid_at(450, Some(GridMethod::RekordboxStick));
+        let nudged = stick.with_lattice_of(&stick.grid().unwrap().nudged(7));
+        assert_eq!(nudged.first_beat_ms, 457);
+        assert_eq!(nudged.fine, None);
+        assert_eq!(nudged.method, Some(GridMethod::RekordboxStick));
+    }
+
+    #[test]
+    fn an_edit_of_a_fine_grid_stays_fine() {
+        let nudged = fine_grid().with_lattice_of(&fine_grid().grid().unwrap().nudged(7));
+        assert_eq!(nudged.precision(), super::GridPrecision::Fine);
+        assert_eq!(nudged.fine.map(|f| f.first_beat_ns), Some(527_300_000));
+        // Even on whole ms and hundredths a fine grid stays marked fine.
+        let on_units = BeatGrid::from_lattice(&grid_at(450, None).grid().unwrap());
+        let edited = on_units.with_lattice_of(&on_units.grid().unwrap().with_beat_one(3));
+        assert_eq!(edited.precision(), super::GridPrecision::Fine);
+    }
+
+    #[test]
+    fn a_lattice_that_needs_fine_units_makes_a_legacy_grid_fine() {
+        let legacy = grid_at(450, None);
+        let finer = legacy.with_lattice_of(&legacy.grid().unwrap().with_first_beat_ns(450_000_001));
+        assert_eq!(finer.precision(), super::GridPrecision::Fine);
+    }
+
+    proptest::proptest! {
+        /// Whatever the editor does to a legacy grid, it stays legacy, and a legacy line →
+        /// edit → write → read back is still `Hundredths`.
+        #[test]
+        fn an_edit_keeps_the_precision_of_the_grid_it_edits(
+            first in -100_000i32..4_000_000,
+            hundredths in 2_000u32..=99_999,
+            delta in -50_000i32..50_000,
+            beat_one in -64i32..64,
+            k in -1_000i64..1_000,
+            phrase in proptest::bool::ANY,
+            halve in proptest::bool::ANY,
+        ) {
+            let legacy = BeatGrid::new(first, Bpm::try_from(hundredths).unwrap(), 4);
+            let lattice = legacy.grid().unwrap();
+            let edited = match (delta % 3, halve) {
+                (0, _) => lattice.nudged(delta),
+                (_, true) => lattice.with_beat_one(beat_one),
+                _ if phrase => lattice.with_phrase_start_at(k),
+                _ => lattice.with_bar_start_at(k),
+            };
+            let written = legacy.with_lattice_of(&edited);
+            proptest::prop_assert_eq!(written.precision(), super::GridPrecision::Hundredths);
+            let line = serde_json::to_string(&MusicValue::BeatGrid(written)).unwrap();
+            let MusicValue::BeatGrid(back) = serde_json::from_str::<MusicValue>(&line).unwrap()
+            else {
+                unreachable!("a BeatGrid line reads as one");
+            };
+            proptest::prop_assert_eq!(back.precision(), super::GridPrecision::Hundredths);
+            proptest::prop_assert!(!line.contains("nano_bpm") && !line.contains("first_beat_ns"));
+            proptest::prop_assert_eq!(back.grid(), Some(edited));
+        }
+
+        #[test]
+        fn an_edit_of_a_fine_grid_stays_fine_for_any_edit(
+            delta in -50_000i32..50_000,
+            beat_one in -64i32..64,
+        ) {
+            let fine = fine_grid();
+            let lattice = fine.grid().unwrap();
+            for edited in [lattice.nudged(delta), lattice.with_beat_one(beat_one)] {
+                proptest::prop_assert_eq!(
+                    fine.with_lattice_of(&edited).precision(),
+                    super::GridPrecision::Fine
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Every legacy line reads and writes the same bytes: no fine field appears.
+        #[test]
+        fn a_legacy_line_round_trips_byte_identically(
+            first in -100_000i32..4_000_000,
+            hundredths in 2_000u32..=99_999,
+            per_bar in 1u8..=12,
+            beat_one in -64i32..64,
+            method in proptest::option::of(proptest::prop_oneof![
+                proptest::strategy::Just(GridMethod::RekordboxStick),
+                proptest::strategy::Just(GridMethod::RekordboxXml),
+            ]),
+        ) {
+            let grid = BeatGrid {
+                beat_one,
+                method,
+                ..BeatGrid::new(first, Bpm::try_from(hundredths).unwrap(), per_bar)
+            };
+            let line = serde_json::to_string(&MusicValue::BeatGrid(grid)).unwrap();
+            proptest::prop_assert!(!line.contains("nano_bpm") && !line.contains("first_beat_ns"));
+            let back: MusicValue = serde_json::from_str(&line).unwrap();
+            proptest::prop_assert_eq!(&back, &MusicValue::BeatGrid(grid));
+            proptest::prop_assert_eq!(serde_json::to_string(&back).unwrap(), line);
+        }
+
+        /// A fine grid's legacy fields are its rounding, and the line reads back to the grid.
+        #[test]
+        fn a_fine_grids_legacy_fields_are_its_rounding(
+            first_ns in -2_000_000_000i64..4_000_000_000_000,
+            nano in 19_995_000_000u64..=999_994_999_999,
+            per_bar in 1u8..=12,
+        ) {
+            use music_primitives::NanoBpm;
+            let lattice = music_primitives::BeatGrid::from_fine(
+                first_ns,
+                NanoBpm::new(nano).unwrap(),
+                std::num::NonZeroU8::new(per_bar).unwrap(),
+            );
+            let grid = BeatGrid::from_lattice(&lattice);
+            proptest::prop_assert_eq!(grid.first_beat_ms, lattice.first_beat_ms());
+            // Half up, as everything else rounds: exact integer check.
+            proptest::prop_assert_eq!(
+                i64::from(grid.first_beat_ms),
+                (2 * first_ns + 1_000_000).div_euclid(2_000_000)
+            );
+            proptest::prop_assert_eq!(
+                u64::from(grid.bpm.as_hundredths()),
+                (nano + 5_000_000) / 10_000_000
+            );
+            let line = serde_json::to_string(&MusicValue::BeatGrid(grid)).unwrap();
+            let back: MusicValue = serde_json::from_str(&line).unwrap();
+            proptest::prop_assert_eq!(back, MusicValue::BeatGrid(grid));
+            proptest::prop_assert_eq!(grid.grid(), Some(lattice));
+            proptest::prop_assert_eq!(grid.precision(), super::GridPrecision::Fine);
         }
     }
 
@@ -1761,6 +2424,24 @@ mod tests {
             serde_json::to_string(&grid_at(450, None)).unwrap(),
             r#"{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4}"#
         );
+    }
+
+    #[test]
+    fn beat_grid_legacy_line_reads_and_rewrites_byte_identical() {
+        let line = r#"{"t":"BeatGrid","v":{"first_beat_ms":450,"bpm":12800,"beats_per_bar":4,"method":"rekordbox_xml"}}"#;
+        let val: MusicValue = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&val).unwrap(), line);
+    }
+
+    #[test]
+    fn beat_grid_negative_anchor_round_trips() {
+        let val = MusicValue::BeatGrid(grid_at(-37, None));
+        let json = serde_json::to_string(&val).unwrap();
+        assert_eq!(
+            json,
+            r#"{"t":"BeatGrid","v":{"first_beat_ms":-37,"bpm":12800,"beats_per_bar":4}}"#
+        );
+        assert_eq!(serde_json::from_str::<MusicValue>(&json).unwrap(), val);
     }
 
     // =========================================================================

@@ -1,3 +1,4 @@
+use crate::click::ClickTrack;
 use crate::error::PlaybackError;
 use ringbuf::{HeapConsumer, HeapProducer};
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
@@ -12,6 +13,20 @@ pub struct Slot {
     pub id: u64,
     pub consumer: HeapConsumer<f32>,
     pub input_complete: Arc<AtomicBool>,
+    /// A metronome to tick along the track's samples as they are taken (the editor's preview).
+    pub click: Option<ClickTrack>,
+}
+
+impl Slot {
+    /// Move up to `out.len()` of the track's samples into `out`, with its click (if any) mixed
+    /// in. Returns how many.
+    fn pop_into(&mut self, out: &mut [f32]) -> usize {
+        let popped = self.consumer.pop_slice(out);
+        if let Some(click) = self.click.as_mut() {
+            click.mix_into(&mut out[..popped]);
+        }
+        popped
+    }
 }
 
 /// The most recent gapless promotion (next became current).
@@ -286,7 +301,7 @@ impl Mixer {
             let Some(cur) = self.current.as_mut() else {
                 break;
             };
-            filled += cur.consumer.pop_slice(&mut output[filled..to_mix]);
+            filled += cur.pop_into(&mut output[filled..to_mix]);
             if filled == to_mix {
                 break;
             }
@@ -296,7 +311,7 @@ impl Mixer {
             if !cur.input_complete.load(Ordering::Acquire) {
                 break; // decoder underrun: never switch
             }
-            filled += cur.consumer.pop_slice(&mut output[filled..to_mix]);
+            filled += cur.pop_into(&mut output[filled..to_mix]);
             if filled == to_mix || !cur.consumer.is_empty() || self.next.is_none() {
                 break;
             }
@@ -327,6 +342,7 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
     use ringbuf::{HeapProducer, HeapRb};
 
     fn make_mixer(capacity: usize) -> (Mixer, HeapConsumer<f32>) {
@@ -346,9 +362,78 @@ mod tests {
                 id,
                 consumer,
                 input_complete: Arc::new(AtomicBool::new(complete)),
+                click: None,
             },
             producer,
         )
+    }
+
+    /// 120 BPM, a beat every 500 ms from 100 ms: at 48 kHz the first click is frames
+    /// 4 800..5 280.
+    fn click_120() -> playback_primitives::Click {
+        playback_primitives::Click::try_new(100, 12_000, 4).unwrap()
+    }
+
+    const RATE: u32 = 48_000;
+    const FRAMES: usize = 6_000;
+
+    /// A silent track of `FRAMES` frames that clicks along `click_120`, in a mixer.
+    fn clicking_mixer() -> (Mixer, HeapConsumer<f32>, HeapProducer<f32>) {
+        let (mut mixer, out_c) = make_mixer(32_768);
+        let (mut s, p) = slot(1, FRAMES * 2, 0.0, false);
+        s.click = Some(ClickTrack::new(click_120(), RATE, 0));
+        mixer.register_current(s);
+        (mixer, out_c, p)
+    }
+
+    /// What the clicks of `click_120` add to `FRAMES` frames of silence.
+    fn expected_clicks() -> Vec<f32> {
+        let mut expected = vec![0.0f32; FRAMES * 2];
+        ClickTrack::new(click_120(), RATE, 0).mix_into(&mut expected);
+        expected
+    }
+
+    #[test]
+    fn a_slot_with_a_click_gets_the_clicks_added_at_the_beat_frames() {
+        let (mut mixer, mut out_c, _p) = clicking_mixer();
+        let mut output = vec![0.0f32; FRAMES * 2];
+        mixer.mix(&mut output, FRAMES * 2).unwrap();
+        let got = drain(&mut out_c);
+
+        assert_eq!(got, expected_clicks());
+        assert!(
+            got[..4_800 * 2].iter().all(|s| *s == 0.0),
+            "not before beat 1"
+        );
+        assert!(got[(4_800 + 1) * 2] != 0.0, "from the first beat");
+    }
+
+    #[test]
+    fn a_click_keeps_its_place_across_mixes_that_end_inside_it() {
+        let (mut mixer, mut out_c, _p) = clicking_mixer();
+        let mut joined = Vec::new();
+        // 10 000 samples end at frame 5 000: the first click is cut in two.
+        let mut output = vec![0.0f32; 10_000];
+        for _ in 0..2 {
+            mixer.mix(&mut output, 10_000).unwrap();
+            joined.extend(drain(&mut out_c));
+        }
+        assert_eq!(joined, expected_clicks());
+    }
+
+    #[test]
+    fn without_a_click_the_samples_come_out_bit_for_bit() {
+        let (mut mixer, mut out_c) = make_mixer(4096);
+        let (mut s, mut p) = slot(1, 0, 0.0, false);
+        let samples: Vec<f32> = (0..500).map(|i| (i as f32 * 0.37).sin() * 0.8).collect();
+        for sample in &samples {
+            p.push(*sample).ok();
+        }
+        s.click = None;
+        mixer.register_current(s);
+        let mut output = vec![0.0f32; 500];
+        mixer.mix(&mut output, 500).unwrap();
+        assert!(drain(&mut out_c) == samples);
     }
 
     #[test]

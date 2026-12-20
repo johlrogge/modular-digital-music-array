@@ -42,6 +42,13 @@ impl BlobFactSet {
         duration_ms: false,
     };
 
+    /// Nothing to compute: an item that only banks a spectrum asks no identity facts.
+    pub const NONE: Self = Self {
+        audio_hash: false,
+        pcm_hash: false,
+        duration_ms: false,
+    };
+
     /// The facts a track is still missing, given the facts it already carries.
     /// AudioHash is always wanted; PcmHash only when the scope includes it, `DurationMs`
     /// likewise. `None` when the track has everything requested.
@@ -255,6 +262,7 @@ mod tests {
         IdentityBackfillScope {
             include_pcm,
             include_duration,
+            include_spectrum: false,
         }
     }
 

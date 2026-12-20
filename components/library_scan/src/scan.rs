@@ -307,6 +307,35 @@ mod tests {
         assert_eq!(label(&"x".repeat(500)).as_str().len(), MAX_LABEL_LEN);
     }
 
+    #[test]
+    fn a_label_is_never_cut_inside_a_character() {
+        // one byte, then two-byte characters: the limit falls inside one
+        let name = format!("a{}", "å".repeat(MAX_LABEL_LEN));
+        let cut = label(&name);
+        assert_eq!(cut.as_str().len(), MAX_LABEL_LEN - 1);
+        assert!(cut.as_str().starts_with('a'));
+    }
+
+    #[test]
+    fn a_link_to_nothing_is_unreadable_and_a_name_that_is_no_text_is_unsupported() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Music");
+        write(&root.join("real.flac"), b"x");
+        std::os::unix::fs::symlink(dir.path().join("gone.flac"), root.join("dangling.flac"))
+            .unwrap();
+        write(
+            &root.join(std::ffi::OsStr::from_bytes(b"bad-\xff-name.flac")),
+            b"x",
+        );
+        let scan = walk(&root, "Music");
+        assert_eq!(names(&scan), vec!["Music/real.flac"]);
+        assert_eq!(scan.unreadable.len(), 1, "{:?}", scan.unreadable);
+        assert_eq!(scan.unreadable[0].0, "Music/dangling.flac");
+        assert_eq!(scan.unsupported.len(), 1, "{:?}", scan.unsupported);
+        assert_eq!(scan.unsupported[0].1, "the name is not UTF-8");
+    }
+
     // ---- the walk -----------------------------------------------------------------------
 
     #[test]

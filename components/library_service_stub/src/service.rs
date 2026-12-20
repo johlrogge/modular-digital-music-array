@@ -156,6 +156,10 @@ pub struct LibraryService {
     /// Lock order: `tracks` -> `lineage`.
     lineage: Mutex<LineageLog>,
     fact_index: Mutex<HashMap<FactType, HashSet<String>>>,
+    /// The stamp of the last batch projected (the stamps of the facts it started with count):
+    /// the next batch is stamped after it, as the ACID store stamps (ADR-001 amendment (b)).
+    /// Lock order: after `tracks`.
+    last_stamp: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The playlists and the bin. This mutex is the stub's `playlists_lock`: held
     /// by every playlist reader and writer, the bin's included, so the bin needs
     /// no lock order of its own.
@@ -424,10 +428,12 @@ impl LibraryService {
         }
 
         // The real service's startup fold, then its plays.
+        let last_stamp = facts.iter().map(|f| *f.timestamp()).max();
         let mut projection = project(facts);
         projection.lineage.apply_to(&mut projection.tracks);
 
         Ok(Self {
+            last_stamp: Mutex::new(last_stamp),
             tracks_count: projection.tracks.len(),
             tracks: Mutex::new(projection.tracks),
             lineage: Mutex::new(projection.lineage),
@@ -469,6 +475,12 @@ impl LibraryService {
             LibraryRequest::ListMarked { filter } => LibraryResponse::Tracks(
                 self.with_catalog(|tracks, covers| marked(tracks, covers, &filter)),
             ),
+
+            LibraryRequest::RecentPlays { limit, before } => {
+                LibraryResponse::RecentPlays(self.with_lineage(|tracks, lineage| {
+                    lineage.recent_plays(tracks, limit, before.as_ref())
+                }))
+            }
 
             LibraryRequest::GetTrack { hash } => match self.get_track(&hash) {
                 Ok(track) => LibraryResponse::Track(Box::new(track)),
@@ -714,6 +726,7 @@ impl LibraryService {
             | LibraryRequest::DeleteInboxFile { .. }
             | LibraryRequest::IngestAll
             | LibraryRequest::IdentityBackfill(_)
+            | LibraryRequest::PrioritiseIdentity { .. }
             | LibraryRequest::ReindexCovers => LibraryResponse::Error(ProtocolError::Internal {
                 message: "ingestion not supported in stub".to_string(),
             }),
@@ -743,6 +756,39 @@ impl LibraryService {
 
             LibraryRequest::UnmarkTrack { hash, mark } => match self.unmark(&hash, &mark) {
                 Ok(outcome) => LibraryResponse::TrackUnmarked(outcome),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::SetUserGrid { hash, grid, expect } => {
+                match self.set_user_grid(&hash, grid, expect) {
+                    Ok(library_projection::ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
+            LibraryRequest::EditUserCue {
+                hash,
+                edit,
+                position_ms,
+                seen,
+            } => match self.edit_user_cue(&hash, edit, position_ms, seen) {
+                Ok(library_projection::ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
+                }
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::StepUserGrid {
+                hash,
+                step,
+                expect,
+                seen,
+            } => match self.step_user_grid(&hash, step, expect, seen) {
+                Ok(library_projection::ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
+                }
                 Err(e) => LibraryResponse::Error(e),
             },
 
@@ -1114,6 +1160,15 @@ impl LibraryService {
         read(&tracks, &AlbumCovers::build(&tracks))
     }
 
+    /// Run a read over the track index and the lineage, taking the locks in their order
+    /// (`tracks` -> `lineage`), as the real service does. Plays are read from the lineage
+    /// itself, so there is nothing to apply first.
+    fn with_lineage<R>(&self, read: impl FnOnce(&[IndexedTrackInfo], &LineageLog) -> R) -> R {
+        let tracks = self.tracks.lock().unwrap();
+        let lineage = self.lineage.lock().unwrap();
+        read(&tracks, &lineage)
+    }
+
     /// Project a write: build the fact and apply it with the projection's own
     /// `apply_fact`, as the real service projects what it wrote.
     fn project(
@@ -1123,20 +1178,35 @@ impl LibraryService {
         source: FactSource,
         operation: Operation,
     ) {
-        let fact = Fact::new(entity.clone(), value, chrono::Utc::now(), source, operation);
+        self.project_batch(entity, vec![(value, source, operation)]);
+    }
+
+    /// Project one batch of facts of an entity, all stamped once, after the last stamp, as the
+    /// ACID store stamps a batch (ADR-001 amendment (b)): the history of the user's editor
+    /// reads one batch as one state.
+    fn project_batch(&self, entity: &ContentHash, batch: Vec<(MusicValue, FactSource, Operation)>) {
         let mut tracks = self.tracks.lock().unwrap();
-        self.lineage.lock().unwrap().record(&fact);
-        let mut positions: HashMap<String, usize> = tracks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (t.content_hash.as_str().to_owned(), i))
-            .collect();
-        apply_fact(
-            &mut tracks,
-            &mut positions,
-            &mut self.fact_index.lock().unwrap(),
-            &fact,
-        );
+        let at = {
+            let mut last = self.last_stamp.lock().unwrap();
+            let at = acid_protocol::next_stamp(*last, chrono::Utc::now()).at;
+            *last = Some(at);
+            at
+        };
+        for (value, source, operation) in batch {
+            let fact = Fact::new(entity.clone(), value, at, source, operation);
+            self.lineage.lock().unwrap().record(&fact);
+            let mut positions: HashMap<String, usize> = tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.content_hash.as_str().to_owned(), i))
+                .collect();
+            apply_fact(
+                &mut tracks,
+                &mut positions,
+                &mut self.fact_index.lock().unwrap(),
+                &fact,
+            );
+        }
         // The real service's sweep after a catch-up: what no assertion holds is gone.
         retain_live(&mut tracks);
     }
@@ -1185,6 +1255,89 @@ impl LibraryService {
             self.project(&full_hash, value, source, Operation::Retract);
         }
         Ok(Unmark::Retracted { count })
+    }
+
+    /// The user's grid edit: the projection's plan (`plan_user_grid`), written as the real
+    /// service writes it (assert the new grid, then retract the user's old ones).
+    fn set_user_grid(
+        &self,
+        hash: &ContentHash,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_user_grid(grid, expect))
+    }
+
+    /// An undo or redo of the user's grid (ADR-059 §6): the projection's plan
+    /// (`plan_grid_step`), written like any edit.
+    fn step_user_grid(
+        &self,
+        hash: &ContentHash,
+        step: library_ipc_protocol::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+        seen: Vec<library_ipc_protocol::CueInfo>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_edit(hash, |t| {
+            t.plan_grid_step(step, expect, seen, chrono::Utc::now())
+        })
+    }
+
+    /// The user's cue edit (a hot or memory cue, or a delete) on a beat: the projection's plan
+    /// (`plan_user_cue`), written like any edit.
+    fn edit_user_cue(
+        &self,
+        hash: &ContentHash,
+        edit: library_ipc_protocol::CueEdit,
+        position_ms: u32,
+        seen: Vec<library_ipc_protocol::CueInfo>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_user_cue(edit, position_ms, seen))
+    }
+
+    /// Write what `plan` decides, as the real service writes it: the facts asserted, then the
+    /// ones retracted, then the mark of a step (ADR-059 §6); and answer what shows after.
+    fn write_user_edit(
+        &self,
+        hash: &ContentHash,
+        plan: impl FnOnce(&IndexedTrackInfo) -> Result<library_projection::UserEdit, ProtocolError>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        let full_hash = self.resolve_hash(hash)?;
+        let library_projection::UserEdit {
+            assert,
+            retract,
+            mark,
+        } = self.with_track(&full_hash, plan)??;
+        // Three batches, as the real service writes them: each is stamped once.
+        for (values, op) in [
+            (assert, Operation::Assert),
+            (retract, Operation::Retract),
+            (mark.into_iter().collect::<Vec<_>>(), Operation::Assert),
+        ] {
+            if !values.is_empty() {
+                let batch = values
+                    .into_iter()
+                    .map(|v| (v, self.user_source(), op))
+                    .collect();
+                self.project_batch(&full_hash, batch);
+            }
+        }
+        self.with_track(&full_hash, |t| t.shown_grid_and_cues())
+    }
+
+    fn with_track<R>(
+        &self,
+        hash: &ContentHash,
+        read: impl FnOnce(&IndexedTrackInfo) -> R,
+    ) -> Result<R, ProtocolError> {
+        self.tracks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.content_hash == *hash)
+            .map(read)
+            .ok_or_else(|| ProtocolError::TrackNotFound {
+                hash: hash.as_str().to_owned(),
+            })
     }
 
     /// Resolve a partial hash to a full hash (the real service's `resolve_prefix`).
@@ -1355,7 +1508,9 @@ impl LibraryService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{CanonicalHash, EntryError, MarkFilter, PlaylistEntry};
+    use crate::ipc::{
+        CanonicalHash, EntryError, MarkFilter, PlayCursor, PlaylistEntry, RecentPlay, UnixMillis,
+    };
 
     fn empty_service() -> Arc<LibraryService> {
         LibraryService::from_metadata_dir(PathBuf::from("/nonexistent"))
@@ -1480,6 +1635,143 @@ mod tests {
             }
             other => panic!("expected Tracks, got {other:?}"),
         }
+    }
+
+    /// A service of tracks `hashes` whose lineage holds a start of each `(hash, second)`.
+    fn service_with_plays(hashes: &[&str], plays: &[(&str, i64)]) -> Arc<LibraryService> {
+        let svc = service_with_tracks(hashes);
+        for (hash, second) in plays {
+            let fact = Fact::new(
+                ContentHash::new(*hash),
+                MusicValue::TrackStarted(music_facts::StartReason::OnRequest),
+                chrono::DateTime::from_timestamp(*second, 0).unwrap(),
+                FactSource::new("playback", "1.0.0", "Unknown"),
+                Operation::Assert,
+            );
+            svc.lineage.lock().unwrap().record(&fact);
+        }
+        svc
+    }
+
+    fn recent_page(
+        svc: &LibraryService,
+        limit: usize,
+        before: Option<PlayCursor>,
+    ) -> Vec<RecentPlay> {
+        match svc.handle_request(LibraryRequest::RecentPlays { limit, before }) {
+            LibraryResponse::RecentPlays(plays) => plays,
+            other => panic!("expected RecentPlays, got {other:?}"),
+        }
+    }
+
+    /// The hash and second of each play of a page.
+    fn shown(plays: &[RecentPlay]) -> Vec<(String, i64)> {
+        plays
+            .iter()
+            .map(|p| (p.hash.as_str().to_owned(), p.at_ms.get() / 1000))
+            .collect()
+    }
+
+    fn recent_plays(
+        svc: &LibraryService,
+        limit: usize,
+        before: Option<PlayCursor>,
+    ) -> Vec<(String, i64)> {
+        shown(&recent_page(svc, limit, before))
+    }
+
+    fn cursor(hash: &str, second: i64) -> PlayCursor {
+        PlayCursor {
+            at_ms: UnixMillis::new(second * 1000),
+            hash: ContentHash::new(hash),
+        }
+    }
+
+    #[test]
+    fn recent_plays_are_newest_first_and_page_by_the_cursor() {
+        let svc = service_with_plays(
+            &["sha256:aaaa", "sha256:bbbb"],
+            &[
+                ("sha256:aaaa", 100),
+                ("sha256:bbbb", 200),
+                ("sha256:aaaa", 300),
+                ("sha256:bbbb", 400),
+            ],
+        );
+        let pair = |h: &str, s| (h.to_owned(), s);
+        assert_eq!(
+            recent_plays(&svc, 10, None),
+            [
+                pair("sha256:bbbb", 400),
+                pair("sha256:aaaa", 300),
+                pair("sha256:bbbb", 200),
+                pair("sha256:aaaa", 100)
+            ]
+        );
+        assert_eq!(
+            recent_plays(&svc, 2, None).len(),
+            2,
+            "limit cuts the oldest"
+        );
+        assert_eq!(
+            recent_plays(&svc, 2, Some(cursor("sha256:aaaa", 300))),
+            [pair("sha256:bbbb", 200), pair("sha256:aaaa", 100)],
+            "the cursor's own play is not repeated"
+        );
+        assert!(recent_plays(&svc, 2, Some(cursor("sha256:aaaa", 100))).is_empty());
+        assert!(recent_plays(&svc, 0, None).is_empty());
+    }
+
+    #[test]
+    fn plays_at_one_instant_are_ordered_by_hash_and_none_is_lost_between_pages() {
+        let svc = service_with_plays(
+            &["sha256:aaaa", "sha256:bbbb", "sha256:cccc"],
+            &[
+                ("sha256:cccc", 300),
+                ("sha256:aaaa", 300),
+                ("sha256:bbbb", 300),
+                ("sha256:aaaa", 100),
+            ],
+        );
+        let whole = recent_plays(&svc, 10, None);
+        let pair = |h: &str, s| (h.to_owned(), s);
+        assert_eq!(
+            whole,
+            [
+                pair("sha256:aaaa", 300),
+                pair("sha256:bbbb", 300),
+                pair("sha256:cccc", 300),
+                pair("sha256:aaaa", 100)
+            ]
+        );
+        let mut walked = Vec::new();
+        let mut before = None;
+        loop {
+            let page = recent_page(&svc, 1, before);
+            let Some(last) = page.last() else { break };
+            before = Some(last.cursor());
+            walked.extend(shown(&page));
+        }
+        assert_eq!(walked, whole);
+    }
+
+    #[test]
+    fn recent_plays_leave_out_a_binned_track() {
+        let svc = service_with_plays(
+            &["sha256:aaaa", "sha256:bbbb"],
+            &[("sha256:aaaa", 100), ("sha256:bbbb", 200)],
+        );
+        // Binned: what a `Deleted` fact does to the track (the fixture's tracks hold no facts,
+        // which the stub's own `TrackDelete` sweep would drop together with them).
+        for t in svc.tracks.lock().unwrap().iter_mut() {
+            if t.content_hash.as_str() == "sha256:bbbb" {
+                t.deleted_at = Some(chrono::Utc::now());
+            }
+        }
+        assert_eq!(
+            recent_plays(&svc, 10, None),
+            [("sha256:aaaa".to_owned(), 100)]
+        );
     }
 
     fn marked_any(svc: &LibraryService) -> Vec<String> {
@@ -2333,6 +2625,337 @@ mod tests {
             ),
             "{resp:?}"
         );
+    }
+
+    // ---- the user's grid edit (ADR-059 §5) ---------------------------------------
+
+    const GRID_TRACK: &str = "sha256:usergrid01";
+
+    fn grid_at(first_beat_ms: i32) -> music_facts::BeatGrid {
+        music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_u32(120).unwrap(), 4)
+    }
+
+    /// A stub holding `GRID_TRACK`, with a grid at 100 ms from a source that is not the user's
+    /// (as an import's, or an older writer's) when `loaded`.
+    fn service_with_grid_track(loaded: bool) -> Arc<LibraryService> {
+        use stainless_facts::Operation::Assert;
+        let mut facts = vec![(
+            GRID_TRACK,
+            MusicValue::Title(music_facts::Title::new("T")),
+            Assert,
+        )];
+        if loaded {
+            facts.push((GRID_TRACK, MusicValue::BeatGrid(grid_at(100)), Assert));
+        }
+        service_from_facts("user-grid", &facts)
+    }
+
+    fn set_user_grid(
+        svc: &LibraryService,
+        hash: &str,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        svc.handle_request(LibraryRequest::SetUserGrid {
+            hash: ContentHash::new(hash),
+            grid,
+            expect,
+        })
+    }
+
+    /// What the answer says shows now: the anchor and who it is by.
+    fn shown_by(resp: LibraryResponse) -> (Option<i32>, Option<library_ipc_protocol::GridBy>) {
+        match resp {
+            LibraryResponse::UserGridSet { shown, by, .. } => (shown.map(|g| g.first_beat_ms), by),
+            other => panic!("expected UserGridSet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_grid_shows_over_the_loaded_one_and_a_revert_falls_back_to_it() {
+        use library_ipc_protocol::GridBy;
+        let svc = service_with_grid_track(true);
+        let set = set_user_grid(&svc, GRID_TRACK, Some(grid_at(-20)), Some(grid_at(100)));
+        assert_eq!(shown_by(set), (Some(-20), Some(GridBy::User)));
+        // A second edit replaces the first: one revert undoes both.
+        let again = set_user_grid(&svc, GRID_TRACK, Some(grid_at(-30)), Some(grid_at(-20)));
+        assert_eq!(shown_by(again), (Some(-30), Some(GridBy::User)));
+        let revert = set_user_grid(&svc, GRID_TRACK, None, Some(grid_at(-30)));
+        assert_eq!(shown_by(revert), (Some(100), Some(GridBy::Other)));
+        // Reverting what is not the user's changes nothing.
+        let nothing = set_user_grid(&svc, GRID_TRACK, None, Some(grid_at(100)));
+        assert_eq!(shown_by(nothing), (Some(100), Some(GridBy::Other)));
+    }
+
+    /// The stub plans and writes a user cue as the real service does: it replaces the user's
+    /// cue in the slot, follows its beat through a grid edit, and a stale view is refused.
+    #[test]
+    fn a_user_cue_is_planned_by_the_projection_and_follows_its_beat() {
+        let svc = service_with_grid_track(true);
+        let hot = |position_ms, slot| library_ipc_protocol::CueInfo {
+            position_ms,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot),
+        };
+        let edit = |edit, position_ms, seen| {
+            svc.handle_request(LibraryRequest::EditUserCue {
+                hash: ContentHash::new(GRID_TRACK),
+                edit,
+                position_ms,
+                seen,
+            })
+        };
+        let set = |position_ms, seen| {
+            edit(
+                library_ipc_protocol::CueEdit::Hot(music_facts::HotSlot::new(0).unwrap()),
+                position_ms,
+                seen,
+            )
+        };
+        let cues = |resp| match resp {
+            LibraryResponse::UserGridSet { cues, .. } => cues,
+            other => panic!("expected UserGridSet, got {other:?}"),
+        };
+        // 120 bpm from 100 ms: beat 6 is at 3 100 ms, beat 8 at 4 100 ms.
+        assert_eq!(cues(set(3_100, vec![])), vec![hot(3_100, 0)]);
+        assert_eq!(cues(set(4_100, vec![hot(3_100, 0)])), vec![hot(4_100, 0)]);
+        assert!(matches!(
+            set(5_100, vec![]),
+            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+        ));
+        // A memory cue and a delete go the same way.
+        let memory = library_ipc_protocol::CueInfo {
+            position_ms: 2_100,
+            kind: music_facts::CueKind::Memory,
+            label: None,
+            index: None,
+        };
+        let mem = library_ipc_protocol::CueEdit::Memory;
+        let del = library_ipc_protocol::CueEdit::Delete(library_ipc_protocol::DeleteTarget::OnBeat);
+        assert_eq!(
+            cues(edit(mem, 2_100, vec![hot(4_100, 0)])),
+            vec![hot(4_100, 0), memory.clone()]
+        );
+        assert_eq!(
+            cues(edit(del, 4_100, vec![hot(4_100, 0), memory.clone()])),
+            vec![memory.clone()]
+        );
+        assert!(matches!(
+            edit(del, 4_100, vec![]),
+            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+        ));
+        // Put the hot cue back, and delete the memory cue: the hot cue alone follows its beat.
+        assert_eq!(cues(set(4_100, vec![memory.clone()])).len(), 2);
+        let both = vec![memory.clone(), hot(4_100, 0)];
+        assert_eq!(cues(edit(del, 2_100, both)), vec![hot(4_100, 0)]);
+        let nudged = set_user_grid(&svc, GRID_TRACK, Some(grid_at(130)), Some(grid_at(100)));
+        match nudged {
+            LibraryResponse::UserGridSet { cues, .. } => assert_eq!(cues, vec![hot(4_130, 0)]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_edit_of_a_grid_that_changed_is_refused_and_writes_nothing() {
+        let svc = service_with_grid_track(true);
+        let stale = set_user_grid(&svc, GRID_TRACK, Some(grid_at(5)), Some(grid_at(99)));
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), .. })
+                if g.first_beat_ms == 100
+        ));
+        let track = svc.get_track(&ContentHash::new(GRID_TRACK)).unwrap();
+        assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(100));
+    }
+
+    #[test]
+    fn a_revert_is_refused_without_a_grid_or_with_nothing_beneath() {
+        let bare = service_with_grid_track(false);
+        assert!(matches!(
+            set_user_grid(&bare, GRID_TRACK, None, None),
+            LibraryResponse::Error(ProtocolError::NoGrid)
+        ));
+        // Only the user's own grid: reverting would leave none.
+        let set = set_user_grid(&bare, GRID_TRACK, Some(grid_at(7)), None);
+        assert!(
+            matches!(set, LibraryResponse::UserGridSet { .. }),
+            "{set:?}"
+        );
+        assert!(matches!(
+            set_user_grid(&bare, GRID_TRACK, None, Some(grid_at(7))),
+            LibraryResponse::Error(ProtocolError::NothingBeneath)
+        ));
+    }
+
+    fn step_user_grid(
+        svc: &LibraryService,
+        step: library_ipc_protocol::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        // The client shows the cues the node shows.
+        let seen = svc
+            .with_track(&ContentHash::new(GRID_TRACK), |t| t.shown_cues())
+            .unwrap();
+        step_user_grid_seeing(svc, step, expect, seen)
+    }
+
+    fn step_user_grid_seeing(
+        svc: &LibraryService,
+        step: library_ipc_protocol::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+        seen: Vec<library_ipc_protocol::CueInfo>,
+    ) -> LibraryResponse {
+        svc.handle_request(LibraryRequest::StepUserGrid {
+            hash: ContentHash::new(GRID_TRACK),
+            step,
+            expect,
+            seen,
+        })
+    }
+
+    /// The same walk the real service makes (ADR-059 §6): undo and redo over the edits, a
+    /// first edit's undo a revert, a new edit ending the redo.
+    #[test]
+    fn undo_and_redo_walk_the_users_grid_edits_as_the_real_service_does() {
+        use library_ipc_protocol::GridBy;
+        use library_ipc_protocol::GridStep::{Redo, Undo};
+        let svc = service_with_grid_track(true);
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(101)), Some(grid_at(100)));
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(102)), Some(grid_at(101)));
+
+        let undone = step_user_grid(&svc, Undo, Some(grid_at(102)));
+        assert_eq!(shown_by(undone), (Some(101), Some(GridBy::User)));
+        let undone = step_user_grid(&svc, Undo, Some(grid_at(101)));
+        assert_eq!(shown_by(undone), (Some(100), Some(GridBy::Other)));
+        assert!(matches!(
+            step_user_grid(&svc, Undo, Some(grid_at(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        let redone = step_user_grid(&svc, Redo, Some(grid_at(100)));
+        assert_eq!(shown_by(redone), (Some(101), Some(GridBy::User)));
+        assert!(matches!(
+            step_user_grid(&svc, Redo, Some(grid_at(5))),
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(110)), Some(grid_at(101)));
+        assert!(matches!(
+            step_user_grid(&svc, Redo, Some(grid_at(110))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    /// Parity with the real service on `l l h u u U` (an edit back to the previous grid is an
+    /// edit, not an undo): the stub marks its steps as the real service does.
+    #[test]
+    fn editing_back_then_undoing_and_redoing_matches_the_real_service() {
+        use library_ipc_protocol::GridBy;
+        use library_ipc_protocol::GridStep::{Redo, Undo};
+        let svc = service_with_grid_track(true);
+        for (to, from) in [(110, 100), (111, 110), (112, 111), (111, 112)] {
+            set_user_grid(&svc, GRID_TRACK, Some(grid_at(to)), Some(grid_at(from)));
+        }
+        let user = |ms| (Some(ms), Some(GridBy::User));
+        assert_eq!(
+            shown_by(step_user_grid(&svc, Undo, Some(grid_at(111)))),
+            user(112)
+        );
+        assert_eq!(
+            shown_by(step_user_grid(&svc, Undo, Some(grid_at(112)))),
+            user(111)
+        );
+        assert_eq!(
+            shown_by(step_user_grid(&svc, Redo, Some(grid_at(111)))),
+            user(112)
+        );
+        // The marks are in the log the stub folds: one per step, the user's.
+        let tracks = svc.tracks.lock().unwrap();
+        let track = tracks
+            .iter()
+            .find(|t| t.content_hash.as_str() == GRID_TRACK)
+            .unwrap();
+        let steps: Vec<_> = track
+            .editor_states
+            .iter()
+            .filter_map(|s| match s.by {
+                library_projection::EditMove::Step(step) => Some(step),
+                library_projection::EditMove::Edit => None,
+            })
+            .collect();
+        assert_eq!(steps, vec![Undo, Undo, Redo]);
+    }
+
+    /// Parity with the real service (ADR-067 C3a): `u` and `U` walk cue edits and grid edits in
+    /// one history, a hot cue, a nudge, a memory cue and a delete undone in reverse order.
+    #[test]
+    fn undo_and_redo_walk_cue_edits_and_grid_edits_in_one_history() {
+        use library_ipc_protocol::GridStep::{Redo, Undo};
+        let svc = service_with_grid_track(true);
+        let cue_edit = |edit, position_ms, seen| {
+            svc.handle_request(LibraryRequest::EditUserCue {
+                hash: ContentHash::new(GRID_TRACK),
+                edit,
+                position_ms,
+                seen,
+            })
+        };
+        let cues = |resp: LibraryResponse| match resp {
+            LibraryResponse::UserGridSet { mut cues, .. } => {
+                cues.sort_by_key(|c| c.position_ms);
+                cues.iter().map(|c| c.position_ms).collect::<Vec<_>>()
+            }
+            other => panic!("expected UserGridSet, got {other:?}"),
+        };
+        let slot_a = library_ipc_protocol::CueEdit::Hot(music_facts::HotSlot::new(0).unwrap());
+        let a = library_ipc_protocol::CueInfo {
+            position_ms: 3_100,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(0),
+        };
+        let moved_a = library_ipc_protocol::CueInfo {
+            position_ms: 3_101,
+            ..a.clone()
+        };
+        let memory = library_ipc_protocol::CueInfo {
+            position_ms: 2_101,
+            kind: music_facts::CueKind::Memory,
+            label: None,
+            index: None,
+        };
+        assert_eq!(cues(cue_edit(slot_a, 3_100, vec![])), vec![3_100]);
+        set_user_grid(&svc, GRID_TRACK, Some(grid_at(101)), Some(grid_at(100)));
+        let mem = library_ipc_protocol::CueEdit::Memory;
+        cue_edit(mem, 2_101, vec![moved_a.clone()]);
+        let del = library_ipc_protocol::CueEdit::Delete(library_ipc_protocol::DeleteTarget::OnBeat);
+        assert_eq!(
+            cues(cue_edit(del, 3_101, vec![memory.clone(), moved_a])),
+            vec![2_101]
+        );
+        // Undo, as the client says it sees the grid: the nudge is the third step back.
+        let walk = [
+            (101, vec![2_101, 3_101]),
+            (101, vec![3_101]),
+            (101, vec![3_100]),
+            (100, vec![]),
+        ];
+        for (seen, want) in walk {
+            assert_eq!(cues(step_user_grid(&svc, Undo, Some(grid_at(seen)))), want);
+        }
+        assert!(matches!(
+            step_user_grid(&svc, Undo, Some(grid_at(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        assert_eq!(
+            cues(step_user_grid(&svc, Redo, Some(grid_at(100)))),
+            vec![3_100]
+        );
+    }
+
+    #[test]
+    fn a_grid_edit_of_an_unknown_track_is_not_found() {
+        let svc = service_with_grid_track(true);
+        assert_track_not_found(set_user_grid(&svc, "sha256:nope", Some(grid_at(1)), None));
     }
 
     fn write_mark(svc: &LibraryService, hash: &str, mark: &Mark) -> LibraryResponse {

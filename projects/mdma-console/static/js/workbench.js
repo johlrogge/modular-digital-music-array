@@ -24,15 +24,18 @@
 // version but the position of a list that has since changed.
 //
 // Preview: a click never interrupts playback irreversibly. The one interruption is preview, which
-// always offers Back to what was playing, and this is the one page that offers it. A click on a row
+// always offers Back to what was playing; every track menu offers it (P, ADR-031 A6), and this is the
+// one page where a plain click previews. A click on a row
 // (either pane) previews its track; a click on the previewing row pauses or resumes it; Back, B or
 // the toast's Back action ends it. What a preview holds and goes back to is the node's (ADR-031),
 // and so is which track is the preview: every row of it shows as previewing. The previewing row
 // expands into a timeline (timeline.js): seek, cues, bar lines and beat steps.
-import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, actions, editPlaylist, revertPlaylist } from "./core.js";
-import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
+import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { isPreviewOf, trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
-import { emptyNote, rowStep, setRove } from "./lists.js";
+import { addKeys, emptyNote, focusedRow, markBusy, pressOnly, rowAt, rowOwnsKey, rowStep, setRove } from "./lists.js";
+import { exclusive } from "./flow.js";
+import { noModifiers } from "./keys.js";
 import { narrowedTracks } from "./trackList.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
 import { nearHashes, nearKey, shouldRequery, sidesOf, sideOf, emptyHint } from "./relativeLogic.js";
@@ -45,8 +48,6 @@ import { timeline } from "./timeline.js";
 
 const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
-/** Add `keys` to the row's aria-keyshortcuts (lists.js gave it the row navigation keys). */
-const addKeys = (row, keys) => row.setAttribute("aria-keyshortcuts", [row.getAttribute("aria-keyshortcuts"), keys].filter(Boolean).join(" "));
 const quoted = (t) => "“" + trackTitle(t) + "”";
 
 /** A small button inside a row. It never opens the row's menu. */
@@ -83,7 +84,11 @@ function viewWorkbench(root, params) {
   const redo = [];
   const wb = h("div", { class: "wb", "data-show": "lib", "aria-busy": "false" });
   let snap = null; // { version, entries }: the last answer of the server
-  let busy = false;
+  const busyMark = markBusy(wb);
+  const sending = exclusive((on) => {
+    busyMark(on);
+    paintHistory();
+  });
   const life = lifetime();
   let libPane = null;
   let plPane = null;
@@ -133,28 +138,20 @@ function viewWorkbench(root, params) {
 
   /** Make the drawn playlist row at full index `at` the list's Tab stop, so tabbing back does not move the cursor. */
   const roveTo = (at) => {
-    const row = $(`ul.trows > li[data-at="${at}"] .trow[tabindex]`, plPane.el);
-    if (row) setRove(row);
+    const row = rowAt(plPane.el, at);
+    if (row && row.hasAttribute("tabindex")) setRove(row);
   };
 
   // A row is previewing when the node says its track is the preview: every row of that track, in
   // both panes, whoever started the preview and however the page got here.
-  const isPreviewing = (t) => !!store.player.preview && store.player.now === t.hash;
-  const preview = (t) => actions.preview(t.hash, trackTitle(t));
-  // The row's menu item says what the click would do (lists.js does it from the same state).
-  const previewItem = (t) => {
-    const playing = store.player.state === "playing";
-    if (!isPreviewing(t)) return ["play", "Preview (P)", () => preview(t)];
-    return playing ? ["pause", "Pause preview (P)", actions.pause] : ["play", "Resume preview (P)", actions.resume];
-  };
-  const previewRow = { preview, previewing: isPreviewing };
+  const previewRow = { previews: true };
   /** A row that is previewing gets the timeline under it. */
   const withTimeline = (li, row, t) => {
-    if (isPreviewing(t)) timeline(li, t);
+    if (isPreviewOf(t.hash, store.player)) timeline(li, t);
   };
 
-  const undoBtn = historyButton("Undo", "left", undo, () => undoIt(), () => busy);
-  const redoBtn = historyButton("Redo", "right", redo, () => redoIt(), () => busy);
+  const undoBtn = historyButton("Undo", "left", undo, () => undoIt(), sending.busy);
+  const redoBtn = historyButton("Redo", "right", redo, () => redoIt(), sending.busy);
   const paintHistory = () => {
     undoBtn.paint();
     redoBtn.paint();
@@ -162,7 +159,7 @@ function viewWorkbench(root, params) {
 
   /** The position of the playlist row that has the focus, or null. */
   const focusedAt = () => {
-    const row = $(".trow:focus", plPane.el);
+    const row = focusedRow(plPane.el);
     return row ? Number(row.closest("li").dataset.at) : null;
   };
 
@@ -199,11 +196,7 @@ function viewWorkbench(root, params) {
    * here, once the call is let through, so it sees the snapshot the request is sent against.
    */
   async function send(call, retry, at) {
-    if (busy) return null;
-    busy = true;
-    wb.setAttribute("aria-busy", "true");
-    paintHistory();
-    try {
+    const res = await sending.run(async () => {
       let res;
       try {
         res = await call(snap.version);
@@ -221,11 +214,8 @@ function viewWorkbench(root, params) {
       }
       await show(res.snapshot, at);
       return res;
-    } finally {
-      busy = false;
-      wb.setAttribute("aria-busy", "false");
-      paintHistory();
-    }
+    });
+    return res ?? null;
   }
 
   /** Send the ops `ops()` returns. `said` is the toast for a change; `retry` is offered after a conflict. */
@@ -295,8 +285,8 @@ function viewWorkbench(root, params) {
   function editable(li, row, t) {
     addKeys(row, "Delete");
     row.addEventListener("keydown", (e) => {
-      if (e.target !== row) return;
-      if ((e.key === "Delete" || e.key === "Backspace") && !e.ctrlKey && !e.metaKey) {
+      if (!rowOwnsKey(e, row)) return;
+      if (noModifiers(e) && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace")) {
         e.preventDefault();
         remove(t);
       }
@@ -334,7 +324,8 @@ function viewWorkbench(root, params) {
       if (at !== null && at !== undefined) setCursor(followFocus(cursor, at));
     });
     pane.el.addEventListener("keydown", (e) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.target !== rowOf(e.target)) return;
+      const own = rowOf(e.target);
+      if (e.defaultPrevented || !noModifiers(e) || e.shiftKey || !own || !rowOwnsKey(e, own)) return;
       if (e.key === "Escape") {
         setCursor(escapeCursor(cursor), true);
         return;
@@ -343,7 +334,7 @@ function viewWorkbench(root, params) {
       const at = atOf(e.target);
       if (!dir || at === null) return;
       // An unavailable first row has no tabindex: the first row the keys can reach is the first.
-      const first = pane.rows().find((r) => $(`ul.trows > li[data-at="${r.at}"] .trow[tabindex]`, pane.el));
+      const first = pane.rows().find((r) => rowAt(pane.el, r.at)?.hasAttribute("tabindex"));
       const next = stepCursor(cursor, dir, first ? [first] : [], at);
       if (!next) return;
       e.preventDefault();
@@ -368,7 +359,7 @@ function viewWorkbench(root, params) {
         sub: "artist",
         quick: { label: "Add", run: addTrack }, // swipe right
         end: (t) => [tool("plus", "Add " + quoted(t), () => addTrack(t))],
-        extra: (t) => [previewItem(t), ["plus", "Add to playlist", () => addTrack(t), "primary"]],
+        extra: (t) => [["plus", "Add to playlist", () => addTrack(t), "primary"]],
       },
       empty: { missing: () => NO_MUSIC, none: NONE },
     });
@@ -384,7 +375,7 @@ function viewWorkbench(root, params) {
         ...previewRow,
         reorder,
         end: (t) => [tool("trash", "Remove " + quoted(t) + " (Del)", () => remove(t))],
-        extra: (t) => [previewItem(t), ["trash", "Remove from playlist (Del)", () => remove(t)]],
+        extra: (t) => [["trash", "Remove from playlist (Del)", () => remove(t)]],
         decorate: (li, row, t) => {
           editable(li, row, t);
           withTimeline(li, row, t);
@@ -416,7 +407,7 @@ function viewWorkbench(root, params) {
             "aria-pressed": String(id === "lib"),
             onclick: () => {
               wb.dataset.show = id;
-              for (const b of tabs.children) b.setAttribute("aria-pressed", String(b.dataset.pane === id));
+              pressOnly([...tabs.children], (b) => b.dataset.pane === id);
             },
           },
           [label, n],

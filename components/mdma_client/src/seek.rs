@@ -188,14 +188,9 @@ mod tests {
 
     /// 120 BPM, a beat every 500 ms from 100 ms.
     fn grid() -> BeatGrid {
-        BeatGridInfo {
-            first_beat_ms: 100,
-            bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
-        .grid()
-        .unwrap()
+        BeatGridInfo::new(100, library_ipc_client::Bpm::from_u32(120).unwrap(), 4)
+            .grid()
+            .unwrap()
     }
 
     fn loaded(position_ms: Option<u64>, duration_ms: Option<u64>) -> TransportStatus {
@@ -233,12 +228,7 @@ mod tests {
 
     #[test]
     fn audible_carries_hash_position_duration_and_the_tracks_grid() {
-        let info = BeatGridInfo {
-            first_beat_ms: 100,
-            bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        };
+        let info = BeatGridInfo::new(100, library_ipc_client::Bpm::from_u32(120).unwrap(), 4);
         let a = Audible::of(&loaded(Some(90_000), Some(240_000)), |hash| {
             assert_eq!(hash, &ContentHash::new("a"));
             Ok(track_with(Some(info)))
@@ -250,12 +240,7 @@ mod tests {
     #[test]
     fn a_track_without_a_grid_or_with_a_zero_bar_has_no_grid() {
         assert_eq!(grid_of(&track_with(None)), None);
-        let zero = BeatGridInfo {
-            first_beat_ms: 0,
-            bpm: library_ipc_client::Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 0,
-            method: None,
-        };
+        let zero = BeatGridInfo::new(0, library_ipc_client::Bpm::from_u32(120).unwrap(), 0);
         assert_eq!(grid_of(&track_with(Some(zero))), None);
     }
 

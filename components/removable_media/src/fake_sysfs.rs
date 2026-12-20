@@ -36,13 +36,112 @@ impl FakeSysfs {
         let dir = tempfile::tempdir().expect("temp dir");
         fs::create_dir_all(dir.path().join("sys/block")).expect("sys/block");
         fs::create_dir_all(dir.path().join("udev")).expect("udev");
-        Self {
+        let sys = Self {
             dir,
             next_minor: Cell::new(0),
             next_usb_bus: Cell::new(1),
             next_diskseq: Cell::new(100),
             next_lun: Cell::new(1),
+        };
+        sys.system_disk();
+        sys
+    }
+
+    /// The machine's own disk, as every real machine has one: `vda`, not behind USB, with `vda1`
+    /// mounted at `/` (device 254:1, as `/dev/root`).
+    fn system_disk(&self) {
+        let real = self.dir.path().join("sys/devices/platform/vda");
+        write(&real.join("removable"), "0\n");
+        write(&real.join("size"), "100000\n");
+        write(&real.join("dev"), "254:0\n");
+        let part = real.join("vda1");
+        write(&part.join("partition"), "1\n");
+        write(&part.join("size"), "99000\n");
+        write(&part.join("dev"), "254:1\n");
+        self.link_block("vda", &real);
+        self.link_dev("254:0", "vda", &real);
+        self.link_dev("254:1", "vda1", &part);
+        self.mount_dev("254:1", "/dev/root", "/", "rw,relatime");
+    }
+
+    /// Make `real`, the block device `name` of device number `dev`, findable the way the kernel
+    /// lets it be found: `dev/block/<major>:<minor>` and `class/block/<name>`.
+    fn link_dev(&self, dev: &str, name: &str, real: &Path) {
+        for link in [
+            self.dir.path().join("sys/dev/block").join(dev),
+            self.dir.path().join("sys/class/block").join(name),
+        ] {
+            fs::create_dir_all(link.parent().expect("a parent")).expect("link dir");
+            let _ = fs::remove_file(&link);
+            symlink(real, link).expect("symlink");
         }
+    }
+
+    /// The device number `device` (a disk or a partition) has.
+    pub fn dev_of(&self, device: &str) -> String {
+        fs::read_to_string(self.block_dir(device).join("dev"))
+            .expect("dev")
+            .trim()
+            .to_string()
+    }
+
+    /// A line of the mount table: the filesystem of device number `dev`, whose mounter wrote
+    /// `source`, mounted at `target`.
+    pub fn mount_dev(&self, dev: &str, source: &str, target: &str, options: &str) {
+        let path = self.dir.path().join("proc/mountinfo");
+        let mut text = fs::read_to_string(&path).unwrap_or_default();
+        let id = text.lines().count() + 20;
+        text.push_str(&format!(
+            "{id} 1 {dev} / {target} {options} - ext4 {source} rw\n"
+        ));
+        write(&path, &text);
+    }
+
+    /// The machine mounts `/dev/<device>` at `target`.
+    pub fn system_mount(&self, device: &str, target: &str) {
+        self.mount_at(device, &format!("/dev/{device}"), target);
+    }
+
+    /// `device` is mounted at `target` by a mounter that wrote `source` for it (`/dev/root`,
+    /// `/dev/disk/by-uuid/...`): only its device number says which it is.
+    pub fn mount_at(&self, device: &str, source: &str, target: &str) {
+        self.mount_dev(&self.dev_of(device), source, target, "ro,nosuid");
+    }
+
+    /// Take the mounts at `target` out of the table.
+    pub fn unmount(&self, target: &str) {
+        let path = self.dir.path().join("proc/mountinfo");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let kept: String = text
+            .lines()
+            .filter(|line| line.split_whitespace().nth(4) != Some(target))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        write(&path, &kept);
+    }
+
+    /// A device-mapper device `name` (device number `dev`) stacked on `under`, a disk or partition:
+    /// it lists it in its `slaves`.
+    pub fn stack_on(&self, name: &str, dev: &str, under: &str) {
+        let real = self.dir.path().join("sys/devices/virtual/block").join(name);
+        write(&real.join("dev"), &format!("{dev}\n"));
+        fs::create_dir_all(real.join("slaves")).expect("slaves");
+        symlink(self.block_dir(under), real.join("slaves").join(under)).expect("slave link");
+        self.link_block(name, &real);
+        self.link_dev(dev, name, &real);
+    }
+
+    /// Swapping on `/dev/<device>`, or on any `source`, one more line of `/proc/swaps`.
+    pub fn swap_on(&self, device: &str) {
+        self.swap_source(&format!("/dev/{device}"));
+    }
+
+    pub fn swap_source(&self, source: &str) {
+        let path = self.dir.path().join("proc/swaps");
+        let mut text = fs::read_to_string(&path)
+            .unwrap_or_else(|_| "Filename Type Size Used Priority\n".to_string());
+        text.push_str(&format!("{source} partition 1024 0 -2\n"));
+        write(&path, &text);
     }
 
     fn block_dir(&self, device: &str) -> PathBuf {
@@ -82,6 +181,8 @@ impl FakeSysfs {
         Roots {
             sys: self.dir.path().join("sys"),
             udev_data: self.dir.path().join("udev"),
+            mounts: self.dir.path().join("proc/mountinfo"),
+            swaps: self.dir.path().join("proc/swaps"),
         }
     }
 
@@ -225,6 +326,7 @@ impl FakeSysfs {
         );
         write(&real.join("size"), &format!("{sectors}\n"));
         write(&real.join("dev"), &format!("{dev}\n"));
+        self.link_dev(&dev, name, real);
         let seq = self.next_diskseq.get();
         self.next_diskseq.set(seq + 1);
         write(&real.join("diskseq"), &format!("{seq}\n"));
@@ -232,6 +334,15 @@ impl FakeSysfs {
         // `block`), and it has the write-only `delete` file.
         let scsi = real.parent().and_then(Path::parent).expect("a SCSI device");
         write(&scsi.join("delete"), "");
+        // The disk driver's switch that makes a detach stop the drive.
+        let hctl = scsi.file_name().expect("a SCSI address").to_string_lossy();
+        write(
+            &scsi
+                .join("scsi_disk")
+                .join(hctl.as_ref())
+                .join("manage_system_start_stop"),
+            "",
+        );
         symlink("../..", real.join("device")).expect("device link");
         self.link_block(name, real);
         dev
@@ -303,7 +414,22 @@ impl FakeSysfs {
         write(&part.join("partition"), &format!("{index}\n"));
         write(&part.join("size"), &format!("{sectors}\n"));
         write(&part.join("dev"), &format!("{dev}\n"));
+        self.link_dev(&dev, name, &part);
         dev
+    }
+
+    /// The file written to make a detach of `disk` stop the drive.
+    pub fn stop_file(&self, disk: &str) -> PathBuf {
+        let scsi = self.block_dir(disk).join("device");
+        let hctl = fs::canonicalize(&scsi)
+            .expect("the SCSI device")
+            .file_name()
+            .expect("a SCSI address")
+            .to_string_lossy()
+            .to_string();
+        scsi.join("scsi_disk")
+            .join(hctl)
+            .join("manage_system_start_stop")
     }
 
     /// What the udev database knows of the block device `dev` (`8:1`).

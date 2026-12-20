@@ -1,16 +1,19 @@
-//! The timeline of one track for the workbench's previewing row: its cues and its bar lines.
+//! The timeline of one track for the workbench's previewing row: its cues and its bar and phrase lines.
 //!
-//! The bar lines come from `music_primitives::BeatGrid` (through `BeatGridInfo::grid`), the one
+//! The lines come from `music_primitives::BeatGrid` (through `BeatGridInfo::grid`), the one
 //! home of beat arithmetic; the browser only draws what it is given.
 
-use super::{json_or_failure, lib};
+use super::{lib, reply_response, track_path_failed};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
-    response::Response,
+    response::{IntoResponse, Json, Response},
 };
-use library_ipc_client::{ContentHash, CueInfo, CueKind, TrackInfo};
+use library_ipc_client::{
+    BarsPerPhrase, ContentHash, CueInfo, CueKind, GridBy, GridMethod, TrackInfo,
+};
 use serde::Serialize;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 /// What kind of cue it is.
@@ -47,18 +50,113 @@ impl From<&CueInfo> for ApiCue {
     }
 }
 
-/// The beat grid with its bar lines worked out (`bars_ms`: every downbeat within the track).
+/// Where a beat grid came from, as the library's `GridMethod` says; a grid without a method is an older import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiGridSource {
+    RekordboxStick,
+    RekordboxXml,
+    Unknown,
+}
+
+impl From<Option<GridMethod>> for ApiGridSource {
+    fn from(method: Option<GridMethod>) -> Self {
+        match method {
+            Some(GridMethod::RekordboxStick) => Self::RekordboxStick,
+            Some(GridMethod::RekordboxXml) => Self::RekordboxXml,
+            None => Self::Unknown,
+        }
+    }
+}
+
+/// The beat grid with its lines worked out: `beats_ms` (every beat, for the editor's zoomed view),
+/// `bars_ms` (every downbeat within the track, for the keyboard's bar jumps) and `phrases_ms` (every
+/// default-sized phrase start, what the overview draws and the phrase jumps use). The overview
+/// never shows beats or bars. `first_beat_ms` is beat 0 and is negative when it lies before the
+/// track (ADR-059); the lines are only those inside the track. `by` says who the grid is by
+/// (`"user"`, `"rekordbox"` or `"other"`; null from a node that does not say).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiGrid {
     pub bpm: f32,
+    /// The tempo exactly, in hundredths of a BPM: what an edit's `expect` sends back (no floats
+    /// in the model, ADR-059 §2); `bpm` is for display.
+    pub bpm_hundredths: u32,
     pub beats_per_bar: u8,
-    pub first_beat_ms: u32,
+    /// The grid's anchor, as stored (beat 0; signed, may lie before the track). It is what an edit's
+    /// `expect` sends back.
+    pub first_beat_ms: i32,
+    /// The exact tempo, in billionths of a BPM, and the exact anchor, in nanoseconds
+    /// (ADR-069): what an edit's `expect` sends back so a fine grid compares exactly.
+    pub nano_bpm: u64,
+    pub first_beat_ns: i64,
+    /// The lattice index of beat 1 (what an edit's `expect` sends back with the anchor).
+    pub beat_one: i32,
+    /// Where beat 1 (the downbeat bar 1 starts on) is: the time of lattice index `beat_one`. May be
+    /// negative; the editor's beat-1 marker only shows it inside the track.
+    pub beat_one_ms: i32,
+    /// The musical beat number of `beats_ms[0]` counted from beat 1: 0 when it is beat 1, negative
+    /// when beats precede it, positive when beat 1 lies before the track. Null only when there are
+    /// no lines. The browser counts bar.beat from it, so it works for any anchor.
+    pub first_beat_number: Option<i64>,
+    /// Who the grid is by.
+    pub by: Option<GridBy>,
+    /// How the grid was obtained.
+    pub source: ApiGridSource,
+    pub beats_ms: Vec<u64>,
     pub bars_ms: Vec<u64>,
+    pub phrases_ms: Vec<u64>,
+}
+
+impl ApiGrid {
+    /// The grid the track shows, with its lines worked out; none for no grid.
+    pub fn of(t: &TrackInfo) -> Option<Self> {
+        Self::of_grid(t.beat_grid.as_ref()?, t.beat_grid_by, t.length_ms())
+    }
+
+    /// `info` as the timeline gives a grid, its lines worked out within a track of `duration_ms`
+    /// (none known: no lines); none for a grid of zero beats per bar.
+    pub fn of_grid(
+        info: &library_ipc_client::BeatGridInfo,
+        by: Option<GridBy>,
+        duration_ms: Option<u64>,
+    ) -> Option<Self> {
+        let grid = info.grid()?;
+        let beats_ms: Vec<u64> = duration_ms
+            .map(|d| grid.lines(d, NonZeroU32::MIN))
+            .unwrap_or_default();
+        // Counted from beat 1 (ADR-059 §1).
+        let first_beat_number = beats_ms
+            .first()
+            .map(|&at| grid.nearest_beat_number(at) - i64::from(grid.beat_one()));
+        let beat_one_ms = grid.beat_one_ms();
+        Some(Self {
+            bpm: grid.bpm().as_f32(),
+            bpm_hundredths: grid.bpm().as_hundredths(),
+            beats_per_bar: grid.beats_per_bar().get(),
+            first_beat_ms: grid.first_beat_ms(),
+            nano_bpm: grid.nano_bpm().get(),
+            first_beat_ns: grid.first_beat_ns(),
+            beat_one: grid.beat_one(),
+            beat_one_ms: i32::try_from(beat_one_ms).unwrap_or(if beat_one_ms < 0 {
+                i32::MIN
+            } else {
+                i32::MAX
+            }),
+            first_beat_number,
+            by,
+            source: info.method.into(),
+            beats_ms,
+            bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
+            phrases_ms: duration_ms
+                .map(|d| grid.phrases(d, BarsPerPhrase::DEFAULT))
+                .unwrap_or_default(),
+        })
+    }
 }
 
 /// The body of `GET /api/tracks/{hash}/timeline`. `grid` is null for a track with no beat grid;
 /// `duration_ms` is null when the library does not know how long the track is (then there are no
-/// bar lines either).
+/// bar or phrase lines either).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiTimeline {
     pub duration_ms: Option<u64>,
@@ -66,39 +164,39 @@ pub struct ApiTimeline {
     pub grid: Option<ApiGrid>,
 }
 
+impl ApiCue {
+    /// `cues` as the library shows them (resolved onto the shown grid, ADR-059 §3): the one
+    /// mapping the timeline and a grid edit's reply share.
+    pub fn of_cues(cues: &[CueInfo]) -> Vec<Self> {
+        cues.iter().map(Self::from).collect()
+    }
+}
+
 impl From<&TrackInfo> for ApiTimeline {
     fn from(t: &TrackInfo) -> Self {
-        let duration_ms = t.length_ms();
-        let grid = t
-            .beat_grid
-            .as_ref()
-            .and_then(|info| info.grid())
-            .map(|grid| ApiGrid {
-                bpm: grid.bpm().as_f32(),
-                beats_per_bar: grid.beats_per_bar().get(),
-                first_beat_ms: grid.first_beat_ms(),
-                bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
-            });
         Self {
-            duration_ms,
-            cues: t.memory_cues.iter().map(ApiCue::from).collect(),
-            grid,
+            duration_ms: t.length_ms(),
+            cues: ApiCue::of_cues(&t.memory_cues),
+            grid: ApiGrid::of(t),
         }
     }
 }
 
 /// `GET /api/tracks/{hash}/timeline`: `{duration_ms, cues: [{at_ms, kind, label, index}], grid:
-/// null | {bpm, beats_per_bar, first_beat_ms, bars_ms}}`. A library failure answers by
-/// [`super::library_failure_status`] (a hash the library does not know is a 422).
+/// null | {bpm, bpm_hundredths, beats_per_bar, first_beat_ms, beat_one, beat_one_ms, first_beat_number, by, source, beats_ms, bars_ms, phrases_ms}}`. A library failure answers by
+/// [`super::track_path_failed`] (a hash the library does not know is a 404).
 pub async fn timeline(State(state): State<Arc<AppState>>, Path(hash): Path<String>) -> Response {
-    json_or_failure(
-        lib(&state, move |backend| {
-            backend
-                .get_track(&ContentHash::new(hash))
-                .map(|track| ApiTimeline::from(&track))
-        })
-        .await,
-    )
+    match lib(&state, move |backend| {
+        backend
+            .get_track(&ContentHash::new(hash))
+            .map(|track| ApiTimeline::from(&track))
+    })
+    .await
+    {
+        Ok(Ok(timeline)) => Json(timeline).into_response(),
+        Ok(Err(error)) => reply_response(track_path_failed(&error)),
+        Err(response) => response,
+    }
 }
 
 #[cfg(test)]
@@ -117,12 +215,8 @@ mod tests {
     fn gridded() -> TrackInfo {
         let mut t = bare_track("sha256:aa");
         t.duration = Some(DurationSeconds::new(5));
-        t.beat_grid = Some(BeatGridInfo {
-            first_beat_ms: 100,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        });
+        t.beat_grid = Some(BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4));
+        t.beat_grid_by = Some(GridBy::Rekordbox);
         t.memory_cues = vec![
             CueInfo {
                 position_ms: 3000,
@@ -176,12 +270,89 @@ mod tests {
                 ],
                 "grid": {
                     "bpm": 120.0,
+                    "bpm_hundredths": 12000,
                     "beats_per_bar": 4,
                     "first_beat_ms": 100,
+                    "nano_bpm": 120_000_000_000_u64,
+                    "first_beat_ns": 100_000_000,
+                    "beat_one": 0,
+                    "beat_one_ms": 100,
+                    "first_beat_number": 0,
+                    "by": "rekordbox",
+                    "source": "unknown",
+                    "beats_ms": [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600],
                     "bars_ms": [100, 2100, 4100],
+                    "phrases_ms": [100],
                 },
             })
         );
+    }
+
+    #[test]
+    fn the_grid_says_where_beat_one_is_and_where_it_came_from() {
+        let grid = ApiTimeline::from(&gridded()).grid.unwrap();
+        assert_eq!(grid.beat_one_ms, 100);
+        assert_eq!(grid.bpm, 120.0);
+        assert_eq!(grid.source, ApiGridSource::Unknown); // no method: an older import
+        for (method, source) in [
+            (GridMethod::RekordboxStick, "rekordbox_stick"),
+            (GridMethod::RekordboxXml, "rekordbox_xml"),
+        ] {
+            let mut t = gridded();
+            t.beat_grid.as_mut().unwrap().method = Some(method);
+            let body = serde_json::to_value(ApiTimeline::from(&t)).unwrap();
+            assert_eq!(body["grid"]["source"], source);
+        }
+    }
+
+    #[test]
+    fn the_first_line_is_numbered_from_beat_one() {
+        let number = |anchor: i32| {
+            let mut t = gridded();
+            t.beat_grid.as_mut().unwrap().first_beat_ms = anchor;
+            ApiTimeline::from(&t).grid.unwrap().first_beat_number
+        };
+        // Beats every 500 ms: anchored at the first line there is nothing before it.
+        assert_eq!(number(100), Some(0));
+        // Beat 1 at 1600 ms: lines at 100, 600, 1100 come three beats before it.
+        assert_eq!(number(1600), Some(-3));
+        // A negative anchor: beat 1 at -400 is outside, the first line (100) is one beat after it.
+        assert_eq!(number(-400), Some(1));
+        // Nudged 5 ms earlier: the first line (495) is one beat after the anchor.
+        assert_eq!(number(-5), Some(1));
+    }
+
+    #[test]
+    fn bars_phrases_and_numbers_count_from_beat_one() {
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(70));
+        // Beat 3 (1600 ms) is beat 1: bars every 4 beats from it, phrases every 64.
+        t.beat_grid.as_mut().unwrap().beat_one = 3;
+        let grid = ApiTimeline::from(&t).grid.unwrap();
+        assert_eq!(grid.beat_one, 3);
+        assert_eq!(grid.beat_one_ms, 1600);
+        assert_eq!(grid.first_beat_ms, 100);
+        assert_eq!(grid.bars_ms[..3], [1600, 3600, 5600]);
+        assert_eq!(grid.phrases_ms, vec![1600, 33_600, 65_600]);
+        // The first line (100 ms, beat 0) is three beats before beat 1.
+        assert_eq!(grid.first_beat_number, Some(-3));
+    }
+
+    #[test]
+    fn a_negative_anchor_is_carried_signed_and_the_lines_stay_inside_the_track() {
+        let mut t = gridded();
+        t.beat_grid.as_mut().unwrap().first_beat_ms = -5;
+        let grid = ApiTimeline::from(&t).grid.unwrap();
+        assert_eq!(grid.first_beat_ms, -5);
+        assert_eq!(grid.beat_one_ms, -5);
+        assert_eq!(grid.beats_ms[..3], [495, 995, 1495]);
+    }
+
+    #[test]
+    fn there_is_no_first_line_number_without_lines() {
+        let mut t = gridded();
+        t.duration = None;
+        assert_eq!(ApiTimeline::from(&t).grid.unwrap().first_beat_number, None);
     }
 
     #[tokio::test]
@@ -199,7 +370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeline_of_an_unknown_hash_follows_the_library_policy() {
+    async fn timeline_of_an_unknown_hash_is_404() {
         let gw = serving(gridded());
         let res = send_get(
             test_app_with(gw.addr()),
@@ -207,16 +378,40 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]
-    fn a_track_of_unknown_length_has_no_bar_lines() {
+    fn a_track_of_unknown_length_has_no_lines() {
         let mut t = gridded();
         t.duration = None;
         let timeline = ApiTimeline::from(&t);
         assert_eq!(timeline.duration_ms, None);
-        assert_eq!(timeline.grid.unwrap().bars_ms, Vec::<u64>::new());
+        let grid = timeline.grid.unwrap();
+        assert_eq!(grid.beats_ms, Vec::<u64>::new());
+        assert_eq!(grid.bars_ms, Vec::<u64>::new());
+        assert_eq!(grid.phrases_ms, Vec::<u64>::new());
+    }
+
+    #[test]
+    fn beat_lines_are_every_beat_from_the_anchor() {
+        // 500 ms per beat at 120 BPM, the first at 100 ms, within the 5 s track.
+        let grid = ApiTimeline::from(&gridded()).grid.unwrap();
+        assert_eq!(
+            grid.beats_ms,
+            vec![100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100, 4600]
+        );
+    }
+
+    #[test]
+    fn phrase_lines_are_every_sixteen_bars_from_the_anchor() {
+        // 32 000 ms per 16-bar phrase at 120 BPM in 4/4.
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(70));
+        assert_eq!(
+            ApiTimeline::from(&t).grid.unwrap().phrases_ms,
+            vec![100, 32_100, 64_100]
+        );
     }
 
     #[test]

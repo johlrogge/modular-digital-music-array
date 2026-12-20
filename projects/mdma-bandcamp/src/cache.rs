@@ -214,6 +214,28 @@ mod tests {
     }
 
     #[test]
+    fn comments_blank_lines_and_malformed_lines_are_skipped_and_comments_survive_a_forget() {
+        let dir = tempdir().unwrap();
+        let cache_path = dir.path().join("cache.txt");
+        std::fs::write(
+            &cache_path,
+            "# a comment\n\nnot|enough\nA|B|C|1|p1\nA|B|D|2|p2\n",
+        )
+        .unwrap();
+
+        let mut cache = DownloadCache::open(&cache_path).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.is_item_downloaded("p1"));
+
+        cache.forget_item("p1").unwrap();
+
+        let text = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(text.starts_with("# a comment\n\n"), "{text:?}");
+        assert!(!text.contains("p1"));
+        assert!(text.contains("A|B|D|2|p2"));
+    }
+
+    #[test]
     fn forget_item_removes_entries_and_updates_memory() {
         let dir = tempdir().unwrap();
         let cache_path = dir.path().join("cache.txt");

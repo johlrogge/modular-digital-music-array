@@ -7,8 +7,9 @@
 // Rust (text search included: the browser never matches text); this file only sorts, pages and groups.
 
 import { bpmText, plural } from "./format.js";
-import { classify, reason } from "./errors.js";
+import { classify, nodeWords, reason } from "./errors.js";
 import { insertOps } from "./cursorLogic.js";
+import { noModifiers, typedKey } from "./keys.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
 /** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
@@ -19,7 +20,6 @@ import { insertOps } from "./cursorLogic.js";
 /** @typedef {import("../../types/api.d.ts").BandcampStatus} BandcampStatus */
 /** @typedef {import("../../types/api.d.ts").AudioOutput} AudioOutput */
 /** @typedef {import("../../types/api.d.ts").AudioOutputConfig} AudioOutputConfig */
-/** @typedef {import("../../types/api.d.ts").UploadedFile} UploadedFile */
 /** @typedef {import("../../types/api.d.ts").IngestResult} IngestResult */
 /** @typedef {import("../../types/api.d.ts").ApiPackage} ApiPackage */
 /** @typedef {import("../../types/api.d.ts").AvailablePlugin} AvailablePlugin */
@@ -66,6 +66,15 @@ export function initials(name) {
  */
 export function trackTitle(t) {
   return (t && t.title) || "Unknown track";
+}
+
+/**
+ * True when the audible track is a preview and it is `hash` (every row of that track, whoever started it).
+ * @param {string} hash
+ * @param {{ now?: string | null, preview?: unknown } | null | undefined} player
+ */
+export function isPreviewOf(hash, player) {
+  return !!player && !!player.preview && player.now === hash;
 }
 
 /**
@@ -140,15 +149,42 @@ export function outputWarning(player) {
 export const shown = (kids) => (kids || []).filter((c) => c != null && c !== false);
 
 /**
- * Rows for the upload results of POST /upload: [{ name, ok, text }].
- * @param {{ files?: UploadedFile[] } | null | undefined} data
+ * What a file is called in the inbox: its folder path when the browser gave one (a dropped
+ * folder), else its name.
+ * @param {{ name: string, webkitRelativePath?: string }} file
  */
-export function uploadRows(data) {
-  return (data && Array.isArray(data.files) ? data.files : []).map((f) => ({ name: f.file, ok: !f.error, text: f.error || "Added to the inbox" }));
+export const uploadName = (file) => file.webkitRelativePath || file.name;
+
+/**
+ * The route one file is PUT to, the one the CLI uses; each part of its name encoded.
+ * @param {{ name: string, webkitRelativePath?: string }} file
+ */
+export const uploadPath = (file) => "/api/inbox/files/" + uploadName(file).split("/").map(encodeURIComponent).join("/");
+
+/**
+ * What the node would say of a file over what it takes (413), or null when it fits (or the node
+ * has not said): said before a byte is sent, because a browser sees a refusal sent while it is
+ * still sending as a reset connection.
+ * @param {{ size: number }} file
+ * @param {number | null | undefined} maxBytes
+ */
+export const tooLarge = (file, maxBytes) => (typeof maxBytes === "number" && file.size > maxBytes ? "a file may have at most " + maxBytes + " bytes, this one has " + file.size : null);
+
+/**
+ * The row for one uploaded file: { name, ok, text }. `outcome` is the node's answer (`body`: the
+ * file, or a ZIP's folder and the `files` in it) or the failure it was refused with (`error`),
+ * whose reason is the node's own words.
+ * @param {string} name
+ * @param {{ body?: import("../../types/api.d.ts").PutAnswer, error?: import("./errors.js").Failure }} outcome
+ */
+export function uploadRow(name, outcome) {
+  if (outcome.error) return { name, ok: false, text: nodeWords(outcome.error) };
+  const files = outcome.body && outcome.body.files;
+  return { name, ok: true, text: files ? "Added " + plural(files.length, "file") + " to the inbox" : "Added to the inbox" };
 }
 
 /**
- * One line for POST /ingest-all's answer; a pending file is still converting.
+ * One line for POST /ingest-all's answer; a pending file is still being ingested.
  * @param {IngestResult[] | null | undefined} results
  */
 export function ingestSummary(results) {
@@ -156,7 +192,7 @@ export function ingestSummary(results) {
   if (!all.length) return "Nothing to ingest";
   const failed = all.filter((r) => !r.success).length;
   const converting = all.filter((r) => r.success && r.pending).length;
-  return "Ingested " + plural(all.length - failed - converting, "file") + (converting ? ", converting " + converting : "") + (failed ? ", " + failed + " failed" : "");
+  return "Ingested " + plural(all.length - failed - converting, "file") + (converting ? ", ingesting " + converting : "") + (failed ? ", " + failed + " failed" : "");
 }
 
 /**
@@ -177,7 +213,7 @@ export const isConverting = (data) => inboxFiles(data).some((f) => ["queued", "c
  */
 export function fileNote(f) {
   /** @type {Record<string, string>} */
-  const notes = { queued: "Waiting to convert", converting: "Converting to FLAC…", retrying: "Retrying after attempt " + f.attempt + ": " + f.error, failed: "Failed: " + f.error };
+  const notes = { queued: "Waiting to be ingested", converting: "Ingesting…", retrying: "Retrying after attempt " + f.attempt + ": " + f.error, failed: "Failed: " + f.error };
   return notes[f.state] || "";
 }
 
@@ -191,14 +227,14 @@ export const canActOn = (f) => ["idle", "failed"].includes(f.state);
  * One line for an ingested file: the library's words when it said more than success.
  * @param {IngestResult} r
  */
-export const ingestedOne = (r) => (r.pending ? "Converting " + r.path + " to FLAC" : r.message && r.message !== "File ingested successfully" ? r.message : "Ingested " + r.path);
+export const ingestedOne = (r) => (r.pending ? "Ingesting " + r.path : r.message && r.message !== "File ingested successfully" ? r.message : "Ingested " + r.path);
 
 /**
- * Rows for the recently converted files: [{ name, text }].
+ * Rows for the recently ingested files: [{ name, text }].
  * @param {Partial<InboxView> | null | undefined} data
  */
 export function doneRows(data) {
-  return (data && Array.isArray(data.done) ? data.done : []).map((d) => ({ name: d.path, text: (d.warnings || []).join("; ") || "Added to the library" }));
+  return (data && Array.isArray(data.done) ? data.done : []).map((d) => ({ name: d.path, text: d.already_in_library ? "Already in the library, removed from the inbox" : (d.warnings || []).join("; ") || "Added to the library" }));
 }
 
 /**
@@ -604,6 +640,7 @@ export function placeholderTrack(hash) {
     duration_secs: null,
     added: null,
     cover_url: null,
+    spectrum_url: null,
     marks: [],
   };
 }
@@ -890,6 +927,37 @@ export function filterGroups(f) {
 export const LIKED = "liked";
 
 /**
+ * Shift+1..9 as an index into `macros`: the macro the key stands for, or null.
+ * @param {import("./keys.js").KeyLike} e
+ * @param {string[]} macros
+ */
+export function macroKey(e, macros) {
+  if (!e.shiftKey || !noModifiers(e)) return null; // the physical key, so AltGr is no way to type it
+  const d = /^Digit([1-9])$/.exec(e.code || "");
+  return d ? macros[Number(d[1]) - 1] || null : null;
+}
+
+/**
+ * The mark a key press stands for: LIKED for a bare m, the macro for Shift+digit, else null.
+ * @param {import("./keys.js").KeyLike} e
+ * @param {string[]} macros the node's macro marks, in key order
+ */
+export const markKeyAction = (e, macros) => (noModifiers(e) && typedKey(e) === "m" ? LIKED : macroKey(e, macros));
+
+/**
+ * A heart button as it is painted: pressed, the icon id, the accessible name, the tooltip and its key.
+ * @param {boolean} liked
+ * @param {string} title the track's title
+ */
+export const likeView = (liked, title) => ({
+  pressed: liked,
+  icon: liked ? "heart-fill" : "heart",
+  label: (liked ? "Unlike " : "Like ") + title,
+  title: liked ? "Unlike (M)" : "Like (M)",
+  keys: "M",
+});
+
+/**
  * A mark for people: "Liked", "Banger".
  * @param {string} m
  */
@@ -906,27 +974,57 @@ export function isNarrowedBy(text, f) {
   return !!String(text || "").trim() || filterGroups(f) > 0;
 }
 
-/** How far past a bar start still counts as "on" it when stepping back a bar (ms). */
-export const BAR_TOLERANCE_MS = 150;
+/** What a step along the beat grid says on a track without one. */
+export const NO_GRID = "No beat grid for this track";
+
+/** How far past a mark still counts as "on" it when stepping back a mark (ms). */
+export const MARK_TOLERANCE_MS = 150;
 
 /**
- * Where a bar step from `pos` (ms) lands, given the ascending bar starts `bars` (ms). Forward (dir > 0)
- * is the first bar start after `pos`, or null when there is none. Back is the last bar start more than
- * `tol` before `pos`, so a position just past a bar start goes to the bar before it and repeated presses
- * keep moving; with none before, the start of the track (0).
- * @param {number[]} bars
+ * Where a step to the next or previous mark (a bar start, a phrase start) from `pos` (ms) lands, given
+ * the ascending mark positions `marks` (ms). Forward (dir > 0) is the first mark after `pos`, or null
+ * when there is none. Back is the last mark more than `tol` before `pos`, so a position just past a mark
+ * goes to the mark before it and repeated presses keep moving; with none before, the start of the track (0).
+ * @param {number[]} marks
  * @param {number} pos
  * @param {number} dir
  * @param {number} [tol]
  */
-export function barTarget(bars, pos, dir, tol = BAR_TOLERANCE_MS) {
-  if (dir > 0) {
-    const next = bars.find((b) => b > pos);
-    return next === undefined ? null : next;
-  }
-  for (let i = bars.length - 1; i >= 0; i--) if (bars[i] < pos - tol) return bars[i];
-  return 0;
+export function markTarget(marks, pos, dir, tol = MARK_TOLERANCE_MS) {
+  return dir > 0 ? motionTarget(marks, pos, 1, 1) : motionTarget(marks, pos - tol, -1, 1) ?? 0;
 }
+
+/**
+ * Where `n` marks of the ascending `marks` (ms) in direction `dir` (1 forward, -1 back) from `pos` lands. From
+ * exactly on a mark the first step goes to the next one, from between marks to the nearest one that way. Past the
+ * last mark that way a count stops on it (a larger count clamps). Null when no mark lies that way.
+ * @param {number[]} marks
+ * @param {number} pos
+ * @param {1 | -1} dir
+ * @param {number} n
+ */
+export function motionTarget(marks, pos, dir, n) {
+  const ahead = dir > 0 ? marks.filter((m) => m > pos) : marks.filter((m) => m < pos).reverse();
+  return ahead.length ? ahead[Math.min(n, ahead.length) - 1] : null;
+}
+
+/**
+ * Where the hot cue on pad `index` (counted from 0: 0 is A) is, null when there is none.
+ * @param {{ at_ms: number, kind: string, index: number | null }[]} cues
+ * @param {number} index
+ */
+export const hotCueMs = (cues, index) => hotCue(cues, index)?.at_ms ?? null;
+
+/** The hot cue shown in pad `index` (0 is A), or null: each slot shows one cue, whoever it is by. @param {{ at_ms: number, kind: string, index: number | null, label?: string | null }[]} cues @param {number} index */
+export const hotCue = (cues, index) => cues.find((c) => c.kind === "hot" && c.index === index) ?? null;
+
+/**
+ * Which way a key cycles the beat-step size: "," back, "." forward, anything else null. Unshifted on
+ * Swedish and US layouts (no [ ] keys: they need AltGr on Swedish ones).
+ * @param {string} key
+ * @returns {-1 | 1 | null}
+ */
+export const stepKeyDir = (key) => (key === "," ? -1 : key === "." ? 1 : null);
 
 /**
  * Queue edits by index. All return new arrays; the input is never mutated.

@@ -3,12 +3,54 @@
 use crate::{
     mount_type_for, FsRefusal, KernelName, MountIntent, MountMode, MountType, RemovableDevice,
 };
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use thiserror::Error;
 
-/// One line of `/proc/mounts`.
+/// A device number as the kernel writes it: `major:minor`, `8:1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DevNum {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl DevNum {
+    pub fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
+}
+
+impl fmt::Display for DevNum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.major, self.minor)
+    }
+}
+
+/// Why a string is not a device number.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0:?} is not a device number (major:minor)")]
+pub struct DevNumError(String);
+
+impl FromStr for DevNum {
+    type Err = DevNumError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || DevNumError(text.to_string());
+        let (major, minor) = text.trim().split_once(':').ok_or_else(bad)?;
+        Ok(Self {
+            major: major.parse().map_err(|_| bad())?,
+            minor: minor.parse().map_err(|_| bad())?,
+        })
+    }
+}
+
+/// One line of `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
+    /// The device number of the mounted filesystem: exact where `source` is only what the mounter
+    /// wrote. Major 0 is an anonymous device (btrfs, overlay, tmpfs).
+    pub dev: DevNum,
     pub source: PathBuf,
     pub target: PathBuf,
     pub fs_type: String,
@@ -26,9 +68,9 @@ impl MountEntry {
     }
 }
 
-/// `/proc/mounts` writes a space, tab, newline or backslash in a path as a three-digit octal
-/// escape (`\040`).
-fn unescape(field: &str) -> String {
+/// The kernel writes a space, tab, newline or backslash in a path as a three-digit octal escape
+/// (`\040`).
+pub(crate) fn unescape(field: &str) -> String {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -53,16 +95,33 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The entries of a `/proc/mounts` text. A line with fewer than four fields is skipped.
-pub fn parse_mounts(text: &str) -> Vec<MountEntry> {
+/// The entries of a `/proc/self/mountinfo` text, in table order:
+/// `36 35 98:0 /root /mnt rw,noatime master:1 - ext3 /dev/root rw,errors=continue`. The options
+/// are those of the mount and of the superblock together. A line that does not parse is skipped.
+pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
+            let (head, tail) = line.split_once(" - ")?;
+            let mut head = head.split_whitespace().skip(2);
+            let dev = head.next()?.parse().ok()?;
+            let _root = head.next()?;
+            let target = PathBuf::from(unescape(head.next()?));
+            let mount_options = head.next()?;
+            let mut tail = tail.split_whitespace();
+            let fs_type = tail.next()?.to_string();
+            let source = PathBuf::from(unescape(tail.next()?));
+            let super_options = tail.next().unwrap_or_default();
             Some(MountEntry {
-                source: PathBuf::from(unescape(fields.next()?)),
-                target: PathBuf::from(unescape(fields.next()?)),
-                fs_type: fields.next()?.to_string(),
-                options: fields.next()?.split(',').map(str::to_string).collect(),
+                dev,
+                source,
+                target,
+                fs_type,
+                options: mount_options
+                    .split(',')
+                    .chain(super_options.split(','))
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_string)
+                    .collect(),
             })
         })
         .collect()
@@ -87,9 +146,9 @@ fn filesystem_message(device: &KernelName, intent: MountIntent, refusal: &FsRefu
 /// Why a device may not be mounted.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MountRefusal {
-    /// The name is no removable USB device: not there, not removable, or not on a USB bus.
-    #[error("{0} is not a removable USB device")]
-    NotRemovableUsb(KernelName),
+    /// The name is no USB media: not there, not on a USB bus, or the system's own disk.
+    #[error("{0} is not a USB media device")]
+    NotUsbMedia(KernelName),
     #[error("{0} has no medium")]
     NoMedium(KernelName),
     /// The filesystem is none the intent mounts. Read for a plain mount as "has ext4; only vfat
@@ -119,7 +178,7 @@ pub enum MountRefusal {
 
 /// The device named `name` among `devices` (what a fresh scan found) and the type to mount it
 /// as, or why not. The only gate for a mount: the caller passes a scan, so a name that is not
-/// there, not removable or not USB is refused whatever it looks like. `mount_root` is where
+/// there, not USB or the system's own is refused whatever it looks like. `mount_root` is where
 /// this service mounts: a part of the same disk mounted anywhere else is somebody else's.
 /// `intent` decides which filesystems are acceptable (ADR-048): an import also reads NTFS and
 /// HFS+.
@@ -132,7 +191,7 @@ pub fn validate_mountable<'a>(
     let device = devices
         .iter()
         .find(|device| &device.device == name)
-        .ok_or_else(|| MountRefusal::NotRemovableUsb(name.clone()))?;
+        .ok_or_else(|| MountRefusal::NotUsbMedia(name.clone()))?;
     if !device.medium_present {
         return Err(MountRefusal::NoMedium(name.clone()));
     }
@@ -181,18 +240,32 @@ mod tests {
     }
 
     #[test]
-    fn proc_mounts_lines_are_read_with_escapes_and_modes() {
-        let text = "/dev/sda1 /run/mdma/usb/sda1 exfat ro,nosuid,nodev,noexec,fmask=0022 0 0\n\
-                    /dev/sdb1 /run/mdma/usb/my\\040card vfat rw,relatime 0 0\n\
+    fn mountinfo_lines_are_read_with_device_numbers_escapes_and_modes() {
+        let text = "41 29 8:1 / /run/mdma/usb/sda1 ro,nosuid,nodev,noexec shared:1 - exfat /dev/sda1 rw,fmask=0022\n\
+                    42 29 8:17 / /run/mdma/usb/my\\040card rw,relatime - vfat /dev/disk/by-uuid/ABCD-1234 rw\n\
                     short line\n\
-                    proc /proc proc rw 0 0\n";
-        let entries = parse_mounts(text);
-        assert_eq!(entries.len(), 3);
+                    29 1 254:1 / / rw - ext4 /dev/root rw,errors=remount-ro\n\
+                    30 29 0:45 / /data rw,relatime - overlay overlay rw,lowerdir=/a\n";
+        let entries = parse_mountinfo(text);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].dev, DevNum::new(8, 1));
         assert_eq!(entries[0].source, Path::new("/dev/sda1"));
         assert_eq!(entries[0].fs_type, "exfat");
         assert_eq!(entries[0].mode(), MountMode::ReadOnly);
+        assert!(entries[0].options.iter().any(|o| o == "noexec"));
         assert_eq!(entries[1].target, Path::new("/run/mdma/usb/my card"));
+        assert_eq!(entries[1].source, Path::new("/dev/disk/by-uuid/ABCD-1234"));
         assert_eq!(entries[1].mode(), MountMode::ReadWrite);
+        assert_eq!(entries[2].source, Path::new("/dev/root"));
+        assert_eq!(entries[2].dev, DevNum::new(254, 1));
+        assert_eq!(entries[3].dev.major, 0);
+    }
+
+    #[test]
+    fn a_device_number_is_major_colon_minor() {
+        assert_eq!("8:17".parse::<DevNum>().unwrap().to_string(), "8:17");
+        assert!("8".parse::<DevNum>().is_err());
+        assert!("a:1".parse::<DevNum>().is_err());
     }
 
     #[test]
@@ -360,11 +433,11 @@ mod tests {
     fn everything_else_is_refused_with_the_reason() {
         let devices = machine();
         let refusal = |device: &str| validate(&devices, device).unwrap_err();
-        // Not removable, not USB, or not there at all: all the same to the caller.
-        for not_a_device in ["sdf", "sdg", "nvme0n1", "sdz", "sda1"] {
+        // Not USB, or not there at all: all the same to the caller.
+        for not_a_device in ["sdg", "nvme0n1", "sdz", "sda1"] {
             assert_eq!(
                 refusal(not_a_device),
-                MountRefusal::NotRemovableUsb(name(not_a_device))
+                MountRefusal::NotUsbMedia(name(not_a_device))
             );
         }
         assert_eq!(refusal("sde"), MountRefusal::NoMedium(name("sde")));

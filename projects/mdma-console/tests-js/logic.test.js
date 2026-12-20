@@ -1,13 +1,19 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { barTarget, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadRows, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
+import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
+
 import golden from "./fixtures/bpm_params.json" with { type: "json" }; // shared with the Rust test in src/api/library.rs
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + expected + ", got " + actual);
 }
+
+Deno.test("likeView: a heart says what a press does, and its key", () => {
+  eq(JSON.stringify(likeView(false, "Song")), JSON.stringify({ pressed: false, icon: "heart", label: "Like Song", title: "Like (M)", keys: "M" }));
+  eq(JSON.stringify(likeView(true, "Song")), JSON.stringify({ pressed: true, icon: "heart-fill", label: "Unlike Song", title: "Unlike (M)", keys: "M" }));
+});
 
 Deno.test("ownedLogEvent: an event with no log or the library log is the catalogue's; another log's is not", () => {
   eq(ownedLogEvent({ type: "FactsAsserted" }), true);
@@ -220,14 +226,38 @@ Deno.test("meta line: missing fields leave no gaps or separators", () => {
   eq(metaLine(null, "", "1:00"), "");
 });
 
-Deno.test("upload rows: a file is ok unless it carries an error", () => {
-  const rows = uploadRows({ files: [{ file: "a.flac", success: true }, { file: "b.txt", error: "Not a supported audio file or ZIP" }] });
-  eq(JSON.stringify(rows), JSON.stringify([{ name: "a.flac", ok: true, text: "Added to the inbox" }, { name: "b.txt", ok: false, text: "Not a supported audio file or ZIP" }]));
+Deno.test("upload path: the file's name, or its folder path, below the inbox route, each part encoded", () => {
+  eq(uploadPath({ name: "a b.flac" }), "/api/inbox/files/a%20b.flac");
+  eq(uploadPath({ name: "01.flac", webkitRelativePath: "" }), "/api/inbox/files/01.flac");
+  eq(uploadPath({ name: "01 T#.flac", webkitRelativePath: "Friday/Disc 1/01 T#.flac" }), "/api/inbox/files/Friday/Disc%201/01%20T%23.flac");
 });
 
-Deno.test("upload rows: anything but a files list is no rows", () => {
-  eq(uploadRows(null).length, 0);
-  eq(uploadRows({}).length, 0);
+Deno.test("upload row: an audio file is added to the inbox", () => {
+  eq(JSON.stringify(uploadRow("a.flac", { body: { path: "a.flac" } })), JSON.stringify({ name: "a.flac", ok: true, text: "Added to the inbox" }));
+});
+
+Deno.test("upload row: a ZIP says how many files it added", () => {
+  eq(uploadRow("A.zip", { body: { path: "A", files: ["A/1.flac", "A/2.flac"] } }).text, "Added 2 files to the inbox");
+});
+
+Deno.test("upload name: the folder path of a dropped file, else its name", () => {
+  eq(uploadName({ name: "a.flac" }), "a.flac");
+  eq(uploadName({ name: "a.flac", webkitRelativePath: "" }), "a.flac");
+  eq(uploadName({ name: "a.flac", webkitRelativePath: "F/a.flac" }), "F/a.flac");
+});
+
+Deno.test("too large: said in the node's words before sending, only when the node said its limit", () => {
+  eq(tooLarge({ size: 5 }, 4), "a file may have at most 4 bytes, this one has 5");
+  eq(tooLarge({ size: 4 }, 4), null);
+  eq(tooLarge({ size: 5 }, undefined), null);
+  eq(tooLarge({ size: 5 }, null), null);
+});
+
+Deno.test("upload row: a refusal carries the node's reason, not a transport error", () => {
+  const row = uploadRow("b.txt", { error: { status: 415, body: { error: "the name is not that of an audio file the library takes" } } });
+  eq(JSON.stringify(row), JSON.stringify({ name: "b.txt", ok: false, text: "the name is not that of an audio file the library takes" }));
+  eq(uploadRow("big.flac", { error: { status: 413, body: { error: "a file may have at most 4294967296 bytes" } } }).text, "a file may have at most 4294967296 bytes");
+  eq(uploadRow("a.flac", { error: { status: 0, body: { error: "offline" } } }).text, "The node did not answer.");
 });
 
 Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {
@@ -237,11 +267,11 @@ Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {
   eq(ingestSummary(null), "Nothing to ingest");
 });
 
-Deno.test("ingest summary: files still converting are counted apart from the ingested and the failed", () => {
+Deno.test("ingest summary: files still being ingested are counted apart from the ingested and the failed", () => {
   const ok = { success: true, pending: false };
   const converting = { success: true, pending: true };
-  eq(ingestSummary([ok, ok, converting, converting, converting, { success: false }]), "Ingested 2 files, converting 3, 1 failed");
-  eq(ingestSummary([converting]), "Ingested 0 files, converting 1");
+  eq(ingestSummary([ok, ok, converting, converting, converting, { success: false }]), "Ingested 2 files, ingesting 3, 1 failed");
+  eq(ingestSummary([converting]), "Ingested 0 files, ingesting 1");
   eq(ingestSummary([ok, ok]), "Ingested 2 files");
 });
 
@@ -260,8 +290,8 @@ Deno.test("inbox: the page polls only while a file is queued, converting or retr
 });
 
 Deno.test("inbox: a row says where the conversion of its file is, and nothing for a file the converter does not hold", () => {
-  eq(fileNote({ state: "queued" }), "Waiting to convert");
-  eq(fileNote({ state: "converting" }), "Converting to FLAC…");
+  eq(fileNote({ state: "queued" }), "Waiting to be ingested");
+  eq(fileNote({ state: "converting" }), "Ingesting…");
   eq(fileNote({ state: "retrying", attempt: 2, error: "no flac" }), "Retrying after attempt 2: no flac");
   eq(fileNote({ state: "failed", error: "gave up" }), "Failed: gave up");
   eq(fileNote({ state: "idle" }), "");
@@ -276,7 +306,8 @@ Deno.test("inbox: ingesting one file says whether it is stored or converting", (
   eq(ingestedOne({ path: "a.flac", success: true, pending: false }), "Ingested a.flac");
   eq(ingestedOne({ path: "a.flac", success: true, pending: false, message: "File ingested successfully" }), "Ingested a.flac");
   eq(ingestedOne({ path: "a.flac", success: true, pending: false, message: "File ingested with warnings: tags unreadable" }), "File ingested with warnings: tags unreadable");
-  eq(ingestedOne({ path: "a.aiff", success: true, pending: true }), "Converting a.aiff to FLAC");
+  eq(ingestedOne({ path: "a.aiff", success: true, pending: true }), "Ingesting a.aiff");
+  eq(ingestedOne({ path: "a.flac", success: true, pending: true }), "Ingesting a.flac");
 });
 
 Deno.test("inbox: recent outcomes show their warnings, or that the file was added", () => {
@@ -285,6 +316,8 @@ Deno.test("inbox: recent outcomes show their warnings, or that the file was adde
   // The row of a file stored as an AIFF says so, as the server words it.
   const aiff = doneRows({ done: [{ path: "c.aiff", hash: "sha256:abc", warnings: ["not converted to FLAC, stored as AIFF (float or compressed)"] }] });
   eq(aiff[0].text, "not converted to FLAC, stored as AIFF (float or compressed)");
+  // A file the library had already says so (and that its inbox copy went), not that it was added.
+  eq(doneRows({ done: [{ path: "d.flac", hash: "sha256:abc", warnings: [], already_in_library: true }] })[0].text, "Already in the library, removed from the inbox");
   eq(doneRows(null).length, 0);
   eq(doneRows({ files: [] }).length, 0);
 });
@@ -293,7 +326,7 @@ Deno.test("inbox: a file in a subfolder is shown and named by its relative path,
   const nested = "Artist/Album/01 Track & more.flac";
   eq(inboxFiles({ files: [{ path: nested, state: "idle" }] })[0].path, nested);
   eq(ingestedOne({ path: nested, success: true, pending: false }), "Ingested " + nested);
-  eq(ingestedOne({ path: "A/b.aiff", success: true, pending: true }), "Converting A/b.aiff to FLAC");
+  eq(ingestedOne({ path: "A/b.aiff", success: true, pending: true }), "Ingesting A/b.aiff");
   eq(doneRows({ done: [{ path: "A/b.aiff", warnings: [] }] })[0].name, "A/b.aiff");
   // The request carries the path in a JSON body, where "/" needs no encoding.
   eq(JSON.parse(JSON.stringify({ path: nested })).path, nested);
@@ -322,30 +355,49 @@ Deno.test("the mixed add toast says how many were added and how many were alread
 const bars = [100, 2100, 4100];
 
 Deno.test("next bar is the first start after the position", () => {
-  eq(barTarget(bars, 0, 1), 100);
-  eq(barTarget(bars, 100, 1), 2100);
-  eq(barTarget(bars, 2000, 1), 2100);
+  eq(markTarget(bars, 0, 1), 100);
+  eq(markTarget(bars, 100, 1), 2100);
+  eq(markTarget(bars, 2000, 1), 2100);
 });
 
 Deno.test("next bar after the last is nothing", () => {
-  eq(barTarget(bars, 4100, 1), null);
-  eq(barTarget([], 0, 1), null);
+  eq(markTarget(bars, 4100, 1), null);
+  eq(markTarget([], 0, 1), null);
 });
 
 Deno.test("previous bar is the last start before the position", () => {
-  eq(barTarget(bars, 3000, -1), 2100);
-  eq(barTarget(bars, 5000, -1), 4100);
+  eq(markTarget(bars, 3000, -1), 2100);
+  eq(markTarget(bars, 5000, -1), 4100);
 });
 
 Deno.test("just past a bar start goes to the bar before it", () => {
-  eq(barTarget(bars, 2100 + 100, -1), 100);
-  eq(barTarget(bars, 2100, -1), 100);
-  eq(barTarget(bars, 2100 + 151, -1), 2100);
+  eq(markTarget(bars, 2100 + 100, -1), 100);
+  eq(markTarget(bars, 2100, -1), 100);
+  eq(markTarget(bars, 2100 + 151, -1), 2100);
 });
 
 Deno.test("previous bar with none before is the track start", () => {
-  eq(barTarget(bars, 150, -1), 0);
-  eq(barTarget([], 900, -1), 0);
+  eq(markTarget(bars, 150, -1), 0);
+  eq(markTarget([], 900, -1), 0);
+});
+
+const phrases = [100, 32100, 64100];
+
+Deno.test("phrase steps move between phrase starts the same way", () => {
+  eq(markTarget(phrases, 5000, 1), 32100);
+  eq(markTarget(phrases, 64100, 1), null);
+  eq(markTarget(phrases, 40000, -1), 32100);
+  eq(markTarget(phrases, 32100 + 100, -1), 100);
+  eq(markTarget(phrases, 50, -1), 0);
+  eq(markTarget([], 50, 1), null);
+});
+
+Deno.test("comma and period cycle the beat step; brackets no longer do", () => {
+  eq(stepKeyDir(","), -1);
+  eq(stepKeyDir("."), 1);
+  eq(stepKeyDir("["), null);
+  eq(stepKeyDir("]"), null);
+  eq(stepKeyDir("a"), null);
 });
 
 Deno.test("an edit that wrote has a previous and nothing skipped", () => {
@@ -841,7 +893,7 @@ Deno.test("initials: two leading letters upper-cased, punctuation ignored, ? whe
 
 Deno.test("placeholder track: every ApiTrack key present, null but the hash, no cover, no marks", () => {
   const t = placeholderTrack("sha256:x");
-  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,cover_url,marks");
+  eq(Object.keys(t).join(","), "hash,title,artist,album,track_number,disc,bpm,key,energy,duration_secs,added,cover_url,spectrum_url,marks");
   eq(t.hash, "sha256:x");
   eq(t.cover_url, null);
   eq(t.marks.length, 0);

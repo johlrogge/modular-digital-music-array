@@ -1,8 +1,11 @@
-//! The AIFF conversion worker (ADR-037, phase 6).
+//! The ingest worker (ADR-037, phase 6; every format since #241).
 //!
-//! An AIFF ingest request validates the file, hashes it, answers duplicates, and
-//! otherwise queues a [`Job`] and answers `Pending`. One background thread (nice 19,
-//! idle IO) takes the jobs in order and runs each to one of four ends ([`JobEnd`]):
+//! An ingest request classifies the file by its name, reads none of it, queues a [`Job`]
+//! and answers `Pending`, whatever the format: the hash and the store of a long
+//! recording must not outlast the client's wait. One background thread (nice 19,
+//! idle IO) takes the jobs in order and runs each to one of four ends ([`JobEnd`]).
+//! A lossless file (AIFF, WAV) is encoded first; FLAC, MP3 and M4A are stored as they
+//! are (the "refused" end below, without the warning):
 //!
 //! - **verified**: the FLAC goes into `blobs/`, then its facts are written, then the
 //!   source AIFF is removed (the crash order of ADR-037 decision 7);
@@ -13,9 +16,13 @@
 //!   as failed. It never becomes an AIFF blob because of this;
 //! - **source gone**: nothing to do.
 //!
-//! Every job starts with the dedup check of a new ingest, so an AIFF that was
-//! converted (an `EncodedFrom` alias) or stored meanwhile is not encoded again,
-//! which is also how the AIFFs found in the inbox at startup are handled.
+//! Every job starts by hashing the file and the one dedup check (`settle`), so a file
+//! that was converted (an `EncodedFrom` alias) or stored meanwhile is not encoded or
+//! stored again: it ends as a duplicate. That is also how a restart is handled: the
+//! jobs the sidecars in `staging/jobs` describe are queued again, for every format
+//! (`recover_conversions`), and one whose file was stored but not yet removed is only
+//! cleaned up. A file in the inbox that no request asked to ingest has no sidecar and
+//! is left alone.
 
 use super::*;
 use crate::identity::lower_current_thread_priority;
@@ -30,6 +37,13 @@ use std::time::Duration;
 const STAGING_DIR: &str = "staging";
 /// A SHA-256 as hex: the name of a verified FLAC waiting in staging.
 const HEX_LEN: usize = 64;
+
+/// Whether `name` is a SHA-256 as 64 lowercase hex digits, the form every digest in a file
+/// name of staging takes (the hash's own hex, which is lowercase). The one test of the
+/// conversion sweep and of the identity lane's markers.
+pub(super) fn is_sha256_hex(name: &str) -> bool {
+    name.len() == HEX_LEN && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 /// The sidecars of the queued jobs, under staging (the sweep leaves it alone: it
 /// removes files by name pattern only).
 const JOBS_DIR: &str = "jobs";
@@ -43,11 +57,12 @@ const RECENT_OUTCOMES: usize = 100;
 const RECENT_OUTCOME_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A job that ended stored: the file (gone from the inbox), the track, the warnings,
-/// and when.
+/// whether the library had the file already, and when.
 type Outcome = (
     PathBuf,
     ContentHash,
     Vec<crate::ipc::IngestWarning>,
+    bool,
     Instant,
 );
 
@@ -104,6 +119,10 @@ pub struct ConversionConfig {
     /// it is removed, to change it in that window.
     #[cfg(test)]
     pub(super) before_source_removal: Option<SourceHook>,
+    /// Test hook: called with the file when a job that is not a duplicate is about to
+    /// be stored (encoded, or stored as it is), so a test can hold the store open.
+    #[cfg(test)]
+    pub(super) before_store: Option<SourceHook>,
 }
 
 impl Default for ConversionConfig {
@@ -113,6 +132,8 @@ impl Default for ConversionConfig {
             retry: RetryPolicy::default(),
             #[cfg(test)]
             before_source_removal: None,
+            #[cfg(test)]
+            before_store: None,
         }
     }
 }
@@ -130,7 +151,7 @@ impl ConversionConfig {
     }
 }
 
-/// One AIFF to convert.
+/// One file to ingest: hashed and deduped, then stored (a lossless one encoded first).
 pub(super) struct Job {
     path: PathBuf,
     /// The client of the ingest request, and the facts it states (as in `IngestFile`).
@@ -158,6 +179,11 @@ impl Job {
             last_error: None,
         }
     }
+
+    /// Not waiting to retry at `now`.
+    fn is_due(&self, now: Instant) -> bool {
+        !matches!(self.not_before, Some(t) if t > now)
+    }
 }
 
 /// Removes the verified FLAC in staging when dropped.
@@ -172,11 +198,14 @@ impl Drop for StagedFlac {
 /// How a job ended.
 #[derive(Debug)]
 pub(super) enum JobEnd {
-    /// In the library: converted, stored as AIFF, or a duplicate of what is.
+    /// In the library: converted, or stored as it is.
     Stored {
         hash: ContentHash,
         warnings: Vec<IngestWarning>,
     },
+    /// The library had it already (its own hash, or an alias of a track): the inbox
+    /// copy is dealt with, and `hash` is the track it is.
+    Duplicate { hash: ContentHash },
     /// The file is gone from the inbox.
     SourceGone,
     /// The machine failed; try again later. The file stays in the inbox.
@@ -200,6 +229,12 @@ struct Queue {
     /// The worker is inside a condvar wait. Set under the lock before the wait
     /// releases it, so seeing it set under the lock means the worker is parked.
     waiting: bool,
+    /// A worker thread was started for this queue.
+    worker_started: bool,
+    /// Test-only: the identity lane's gate has seen a job held and parked on it. Set under
+    /// the lock just before the wait releases it (like `waiting`), and never reset.
+    #[cfg(test)]
+    gate_waiting: bool,
 }
 
 /// The job queue and what the worker needs to run it.
@@ -207,7 +242,43 @@ pub(super) struct Conversions {
     config: ConversionConfig,
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Notified whenever the worker lets go of a job (and on shutdown): what the identity
+    /// lane waits on.
+    released: Condvar,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Queue {
+    /// The worker holds a job: one in hand, or one that is due. With no worker (it did
+    /// not start) nothing is held, whatever is queued.
+    fn busy(&self, now: Instant) -> bool {
+        self.worker_started
+            && (self.current.is_some() || self.pending.iter().any(|j| j.is_due(now)))
+    }
+}
+
+impl super::identity_lane::ConversionGate for Conversions {
+    fn wait_idle(&self, interrupted: &dyn Fn() -> bool) {
+        // `interrupted` is asked before the queue lock is taken, never under it.
+        while !interrupted() {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            let mut queue = self.lock();
+            if queue.shutdown || !queue.busy(Instant::now()) {
+                return;
+            }
+            #[cfg(test)]
+            {
+                queue.gate_waiting = true;
+            }
+            // Parked until the worker lets go of a job; the timeout only bounds how long
+            // a cancel goes unnoticed.
+            drop(
+                self.released
+                    .wait_timeout(queue, super::identity_lane::INTERRUPT_POLL)
+                    .unwrap(),
+            );
+        }
+    }
 }
 
 impl Conversions {
@@ -216,12 +287,40 @@ impl Conversions {
             config,
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
+            released: Condvar::new(),
             worker: Mutex::new(None),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap()
+    }
+
+    /// A worker thread now takes this queue's jobs.
+    fn mark_worker_started(&self) {
+        self.lock().worker_started = true;
+    }
+
+    /// Test-only: a job the worker holds, until [`release_for_test`](Self::release_for_test).
+    #[cfg(test)]
+    pub(super) fn hold_for_test(&self, path: &Path) {
+        let mut queue = self.lock();
+        queue.worker_started = true;
+        queue.current = Some(path.to_path_buf());
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_for_test(&self) {
+        self.finish();
+    }
+
+    /// Test-only: return once the gate has seen a held job and parked on it. A hang guard
+    /// belongs around the caller.
+    #[cfg(test)]
+    pub(super) fn wait_until_gate_waits_for_test(&self) {
+        while !self.lock().gate_waiting {
+            std::thread::yield_now();
+        }
     }
 
     /// Claim `path` for a job about to be queued (`enqueue` releases it): false when
@@ -236,6 +335,11 @@ impl Conversions {
             queue.reserved.insert(path.to_path_buf());
         }
         !known
+    }
+
+    /// Let go of a claim of `try_reserve` whose job will not be queued.
+    pub(super) fn release(&self, path: &Path) {
+        self.lock().reserved.remove(path);
     }
 
     /// Whether the worker holds `path` for conversion: claimed, queued, being
@@ -271,10 +375,7 @@ impl Conversions {
                 return None;
             }
             let now = Instant::now();
-            let due = queue
-                .pending
-                .iter()
-                .position(|j| !matches!(j.not_before, Some(t) if t > now));
+            let due = queue.pending.iter().position(|j| j.is_due(now));
             if let Some(i) = due {
                 let job = queue.pending.remove(i).expect("position is in range");
                 queue.current = Some(job.path.clone());
@@ -297,6 +398,7 @@ impl Conversions {
 
     fn finish(&self) {
         self.lock().current = None;
+        self.released.notify_all();
     }
 
     /// The current job is in the library as `hash`: remember how it ended.
@@ -305,13 +407,15 @@ impl Conversions {
         path: PathBuf,
         hash: ContentHash,
         warnings: Vec<crate::ipc::IngestWarning>,
+        already_in_library: bool,
     ) {
         let mut queue = self.lock();
         queue.current = None;
         queue
             .done
-            .push_front((path, hash, warnings, Instant::now()));
+            .push_front((path, hash, warnings, already_in_library, Instant::now()));
         queue.done.truncate(RECENT_OUTCOMES);
+        self.released.notify_all();
     }
 
     /// Forget the outcomes older than `RECENT_OUTCOME_AGE` at `now`.
@@ -333,12 +437,14 @@ impl Conversions {
             job.last_error = Some(error);
             queue.pending.push_back(job);
         }
+        self.released.notify_all();
     }
 
     fn give_up(&self, job: Job, error: String) {
         let mut queue = self.lock();
         queue.current = None;
         queue.failed.push((job.path, error));
+        self.released.notify_all();
     }
 
     /// Stop the worker after the job in hand, and wait for it to end.
@@ -375,6 +481,7 @@ impl Conversions {
     pub(super) fn request_shutdown(&self) {
         self.lock().shutdown = true;
         self.wake.notify_all();
+        self.released.notify_all();
     }
 
     /// Every file the worker holds, relative to the inbox: the one being converted,
@@ -417,15 +524,19 @@ impl Conversions {
             });
         // Done files are gone from the inbox, so unlike the failed they are not
         // checked against it.
-        let done = queue.done.iter().filter_map(|(path, hash, warnings, _)| {
-            entry(
-                path,
-                ConversionState::Done {
-                    hash: hash.clone(),
-                    warnings: warnings.clone(),
-                },
-            )
-        });
+        let done = queue
+            .done
+            .iter()
+            .filter_map(|(path, hash, warnings, already_in_library, _)| {
+                entry(
+                    path,
+                    ConversionState::Done {
+                        hash: hash.clone(),
+                        warnings: warnings.clone(),
+                        already_in_library: *already_in_library,
+                    },
+                )
+            });
         current.chain(pending).chain(failed).chain(done).collect()
     }
 }
@@ -462,7 +573,7 @@ fn end_for_error(error: ServiceError) -> JobEnd {
 }
 
 impl LibraryService {
-    fn staging_dir(&self) -> PathBuf {
+    pub(super) fn staging_dir(&self) -> PathBuf {
         self.music_dir.join(STAGING_DIR)
     }
 
@@ -483,28 +594,19 @@ impl LibraryService {
         self.conversions.status(&self.inbox_dir())
     }
 
-    /// Startup: remove what a crashed conversion left in staging, never promoting any
-    /// of it (the sweep runs before the worker starts, so nothing in staging is in
-    /// use), and queue the AIFFs and WAVs still in the inbox. Their jobs dedup first, so one
-    /// that was converted but not removed is only cleaned up.
+    /// Startup: remove what a crashed ingest left in staging, never promoting any of it
+    /// (the sweep runs before the worker starts, so nothing in staging is in use), and
+    /// queue the jobs the sidecars in `staging/jobs` describe.
     ///
-    /// A job comes back with the writer and facts of the request that queued it (its
-    /// sidecar in `staging/jobs`); an AIFF with no sidecar is queued as a plain ingest.
+    /// One rule for every format: a file the library was asked to ingest has a sidecar
+    /// (it is written before the request is answered, and a request whose sidecar cannot
+    /// be written is refused), so it resumes, with the writer and facts of the request
+    /// that queued it. A file that only sits in the inbox is not ingested by a restart,
+    /// whatever its format. Jobs dedup first, so one that was stored but not removed is
+    /// only cleaned up.
     pub(super) fn recover_conversions(&self) {
         self.sweep_staging();
-        let mut jobs = self.load_job_contexts();
-        for path in self.get_inbox_queue_internal() {
-            let converts = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .and_then(AudioFormat::from_extension)
-                .is_some_and(|f| f.stores_as_flac());
-            if converts {
-                jobs.push(Job::new(path, None, Vec::new()));
-            }
-        }
-        // The queue holds a path once, so a sidecar's job wins over a plain one.
-        for job in jobs {
+        for job in self.load_job_contexts() {
             self.conversions.enqueue(job);
         }
     }
@@ -530,17 +632,22 @@ impl LibraryService {
     /// Queue `job` and keep what the request stated (writer, facts) in a sidecar
     /// until the job ends, so a restart does not lose it: the ItemId of a purchase
     /// would otherwise never be written and the purchase downloaded again. The
-    /// sidecar is written (temp file, then rename) before the job is queued.
-    pub(super) fn enqueue_conversion(&self, job: Job) {
+    /// sidecar is written (temp file, then rename) before the job is queued; when it
+    /// cannot be written nothing is queued and the request is refused with the reason,
+    /// so no accepted job is one a restart would lose.
+    pub(super) fn enqueue_conversion(&self, job: Job) -> Result<(), String> {
         // A file already queued keeps its job, and so its sidecar: the first
         // request's writer and facts are the ones a restart must see.
         if !self.conversions.try_reserve(&job.path) {
-            return;
+            return Ok(());
         }
         if let Err(e) = self.save_job_context(&job) {
-            tracing::warn!(file = %job.path.display(), error = %e, "Could not keep the context of a conversion job; a restart would lose it");
+            self.conversions.release(&job.path);
+            tracing::warn!(file = %job.path.display(), error = %e, "Could not keep the context of an ingest job; it is refused");
+            return Err(format!("Cannot record the ingest of the file: {e}"));
         }
         self.conversions.enqueue(job);
+        Ok(())
     }
 
     fn save_job_context(&self, job: &Job) -> Result<(), String> {
@@ -606,9 +713,7 @@ impl LibraryService {
             let Some(name) = name.to_str() else { continue };
             let is_leftover = name.ends_with(".encoding.flac")
                 || name.ends_with(".rebuilt.aiff")
-                || name.strip_suffix(".flac").is_some_and(|stem| {
-                    stem.len() == HEX_LEN && stem.bytes().all(|b| b.is_ascii_hexdigit())
-                });
+                || name.strip_suffix(".flac").is_some_and(is_sha256_hex);
             if !is_leftover {
                 continue;
             }
@@ -627,7 +732,7 @@ impl LibraryService {
         let conversions = Arc::clone(&self.conversions);
         let service = Arc::downgrade(self);
         let spawned = std::thread::Builder::new()
-            .name("aiff-conversion".into())
+            .name("ingest-worker".into())
             .spawn(move || {
                 lower_current_thread_priority();
                 while let Some(job) = conversions.next_job() {
@@ -638,7 +743,10 @@ impl LibraryService {
                 }
             });
         match spawned {
-            Ok(handle) => *self.conversions.worker.lock().unwrap() = Some(handle),
+            Ok(handle) => {
+                self.conversions.mark_worker_started();
+                *self.conversions.worker.lock().unwrap() = Some(handle);
+            }
             Err(e) => tracing::warn!(error = %e, "The conversion worker did not start"),
         }
     }
@@ -653,7 +761,13 @@ impl LibraryService {
                 tracing::info!(file = path, hash = %hash.as_str(), ?warnings, "Conversion job done");
                 self.remove_job_context(&job.path);
                 self.conversions
-                    .finish_done(job.path, hash, wire_warnings(&warnings));
+                    .finish_done(job.path, hash, wire_warnings(&warnings), false);
+            }
+            JobEnd::Duplicate { hash } => {
+                tracing::info!(file = path, hash = %hash.as_str(), "Ingest job done: the library had the file");
+                self.remove_job_context(&job.path);
+                self.conversions
+                    .finish_done(job.path, hash, Vec::new(), true);
             }
             JobEnd::SourceGone => {
                 tracing::warn!(file = path, "Conversion job dropped: the file is gone");
@@ -674,7 +788,11 @@ impl LibraryService {
     /// Run one job to its end, on the calling thread, through its own ACID client
     /// (the request thread uses the service's).
     pub(super) fn convert_job(&self, job: &Job) -> JobEnd {
-        let validated = match crate::pipeline::InboxFile::new(job.path.clone()).validate() {
+        // The whole-file read of the ingest: the request did not do it.
+        let validated = match crate::pipeline::InboxFile::new(job.path.clone())
+            .classify()
+            .and_then(|classified| classified.hash())
+        {
             Ok(v) => v,
             Err(IngestError::FileNotFound(_)) => return JobEnd::SourceGone,
             Err(e) => return end_for_error(e.into()),
@@ -684,23 +802,21 @@ impl LibraryService {
             Err(e) => return end_for_error(e.into()),
         };
 
-        // Dedup before any work, as a new ingest does.
-        if let Some(entity) = self.known_entity(&validated.content_hash) {
-            let writer = job.writer.as_ref();
-            let provenance = self.client_provenance(writer, &job.facts);
-            let (entity, gained_item_id) =
-                self.ingest_duplicate(&client, validated, &entity, writer, provenance);
-            // As in `ingest_file_reporting`: a new ItemId may be the last piece the
-            // self-heal was waiting for. `ingest_duplicate` has let go of the gate.
-            let hash = if gained_item_id {
-                self.self_heal_after_ingest_with(&client, &entity)
-            } else {
-                entity
-            };
-            return JobEnd::Stored {
-                hash,
-                warnings: Vec::new(),
-            };
+        // The one dedup of an ingest, before any work.
+        let validated = match self.settle(&client, validated, job.writer.as_ref(), &job.facts) {
+            Settled::Duplicate(hash) => return JobEnd::Duplicate { hash },
+            Settled::New(validated) => validated,
+        };
+
+        #[cfg(test)]
+        if let Some(hook) = &self.conversions.config.before_store {
+            hook(&job.path);
+        }
+
+        // A file that is not lossless (FLAC, MP3, M4A) is stored as it is; a lossless
+        // one is encoded first, and stored as it is only when the encoder refuses it.
+        if !validated.format.stores_as_flac() {
+            return self.store_as_it_is(&client, validated, job);
         }
 
         match self
@@ -712,20 +828,28 @@ impl LibraryService {
             Ok(verified) => self.store_converted(&client, job, &validated, verified),
             Err(EncodeError::Refused(refusal)) => {
                 tracing::warn!(file = %job.path.display(), %refusal, "Not converted; storing the file as it is");
-                match self.store_validated(&client, validated, job.writer.as_ref(), &job.facts) {
-                    Ok((hash, mut warnings)) => {
+                match self.store_as_it_is(&client, validated, job) {
+                    JobEnd::Stored { hash, mut warnings } => {
                         warnings.push(IngestWarning::StoredAsAiff {
                             reason: refusal.to_string(),
                         });
-                        JobEnd::Stored {
-                            hash: self.self_heal_after_ingest_with(&client, &hash),
-                            warnings,
-                        }
+                        JobEnd::Stored { hash, warnings }
                     }
-                    Err(e) => end_for_error(e),
+                    other => other,
                 }
             }
             Err(EncodeError::Environment(e)) => JobEnd::Retry(e.to_string()),
+        }
+    }
+
+    /// Store the validated file as it is, with its facts, and let the self-heal look at it.
+    fn store_as_it_is(&self, client: &AcidClient, validated: ValidatedAudio, job: &Job) -> JobEnd {
+        match self.store_validated(client, validated, job.writer.as_ref(), &job.facts) {
+            Ok((hash, warnings)) => JobEnd::Stored {
+                hash: self.self_heal_after_ingest_with(client, &hash),
+                warnings,
+            },
+            Err(e) => end_for_error(e),
         }
     }
 
@@ -862,6 +986,105 @@ mod queue_tests {
             .collect()
     }
 
+    /// Run `body` on a thread of its own and fail if it has not finished in two minutes: no
+    /// test blocks without bound. A hang guard, never a measure of time.
+    fn bounded(body: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            body();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(120)).is_ok(),
+            "the test body panicked or did not finish in two minutes"
+        );
+    }
+
+    /// A queue whose worker is there (no thread: the test plays the worker).
+    fn conversions_with_worker(max_attempts: u32) -> Conversions {
+        let c = conversions(max_attempts);
+        c.mark_worker_started();
+        c
+    }
+
+    /// The identity lane waits for as long as a job is held, and goes on when it is let go.
+    #[test]
+    fn the_gate_holds_while_a_job_is_in_hand_and_opens_when_it_is_let_go() {
+        use super::super::identity_lane::ConversionGate;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+
+        let inbox = tempfile::tempdir().unwrap();
+        let c = Arc::new(conversions_with_worker(3));
+        c.enqueue(job(inbox.path(), "a.aiff"));
+        let _in_hand = c.next_job().unwrap();
+
+        let let_go = Arc::new(AtomicBool::new(false));
+        let asks = AtomicUsize::new(0);
+        let (waited_tx, waited_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        let waiter = {
+            let (c, let_go) = (Arc::clone(&c), Arc::clone(&let_go));
+            std::thread::spawn(move || {
+                c.wait_idle(&|| {
+                    // The second ask comes after a round of waiting with the job held:
+                    // the first one is before the queue was looked at.
+                    if asks.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let _ = waited_tx.send(());
+                    }
+                    false
+                });
+                // Only reachable once the job is let go.
+                done_tx.send(let_go.load(Ordering::SeqCst)).unwrap();
+            })
+        };
+        waited_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+
+        let_go.store(true, Ordering::SeqCst);
+        c.finish();
+
+        assert!(done_rx.recv_timeout(Duration::from_secs(60)).unwrap());
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn the_gate_is_open_for_a_job_that_waits_to_retry_and_for_an_interrupt() {
+        use super::super::identity_lane::ConversionGate;
+        bounded(|| {
+            let inbox = tempfile::tempdir().unwrap();
+            let c = conversions_with_worker(3);
+            let mut waiting = job(inbox.path(), "a.aiff");
+            waiting.not_before = Some(Instant::now() + Duration::from_secs(3600));
+            c.enqueue(waiting);
+            c.wait_idle(&|| false);
+
+            c.enqueue(job(inbox.path(), "b.aiff"));
+            c.wait_idle(&|| true);
+        });
+    }
+
+    #[test]
+    fn the_gate_is_open_when_no_worker_was_started() {
+        use super::super::identity_lane::ConversionGate;
+        bounded(|| {
+            let inbox = tempfile::tempdir().unwrap();
+            let c = conversions(3);
+            c.enqueue(job(inbox.path(), "a.aiff"));
+            c.wait_idle(&|| false);
+        });
+    }
+
+    #[test]
+    fn a_job_is_due_unless_it_waits_to_retry() {
+        let inbox = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut j = job(inbox.path(), "a.aiff");
+        assert!(j.is_due(now));
+        j.not_before = Some(now + Duration::from_secs(1));
+        assert!(!j.is_due(now));
+        assert!(j.is_due(now + Duration::from_secs(1)));
+    }
+
     #[test]
     fn jobs_are_taken_in_order_and_the_status_follows() {
         let inbox = tempfile::tempdir().unwrap();
@@ -965,6 +1188,7 @@ mod queue_tests {
                 inbox.path().join(format!("{i}.aiff")),
                 ContentHash::new(format!("sha256:{i}")),
                 Vec::new(),
+                false,
             );
         }
         let held = states(&c, inbox.path());
@@ -981,6 +1205,7 @@ mod queue_tests {
             inbox.path().join("a.aiff"),
             ContentHash::new("sha256:1"),
             Vec::new(),
+            false,
         );
         let now = Instant::now();
         c.expire_outcomes(now + RECENT_OUTCOME_AGE - Duration::from_secs(60));
@@ -997,6 +1222,7 @@ mod queue_tests {
             inbox.path().join("a.aiff"),
             ContentHash::new("sha256:1"),
             Vec::new(),
+            false,
         );
         c.enqueue(job(inbox.path(), "a.aiff"));
         assert_eq!(

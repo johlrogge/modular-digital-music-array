@@ -45,6 +45,7 @@ impl StickTrack {
             genre: tags.genre,
             label: tags.label,
             cover: None,
+            placed: None,
             info,
         }
     }

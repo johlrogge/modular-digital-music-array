@@ -18,6 +18,19 @@ import {
   formatOf,
   mimeOf,
   refused,
+  onPress,
+  onHear,
+  onLeave,
+  onRestore,
+  onHold,
+  onFree,
+  watch,
+  sounds,
+  PLAYING_ELSEWHERE,
+  LISTEN_QUERY,
+  LISTEN_CLAIM,
+  LISTEN_OFF,
+  LISTEN_LEFT,
   LEAD_START_MS,
   LEAD_MAX_MS,
   BACKOFF_MS,
@@ -222,12 +235,100 @@ Deno.test("node jump: a seek during a pending request replaces it", () => {
   eq([r.action, r.follower.requestedAt], [{ type: "seek", atMs: 90000 + L }, T + 1000]);
 });
 
-Deno.test("node jump: ±100 ms of jitter in the updates is no jump", () => {
-  for (const [ms, at] of [[11100, T + 1000], [10900, T + 1000], [11000, T + 1100], [11000, T + 900]]) {
-    const seen = observeNode(following().clock, node(ms), at, true);
-    eq(seen.jumped, false);
+Deno.test("node jump: jitter, late and bunched updates are no jump; a seek back or far ahead is", () => {
+  for (const [ms, at] of [[11100, T + 1000], [10900, T + 1000], [11000, T + 1100], [11000, T + 900], [11000, T + 1300], [13000, T + 1000]]) {
+    eq(observeNode(following().clock, node(ms), at, true).jumped, false);
   }
-  eq(observeNode(following().clock, node(11300), T + 1000, true).jumped, true);
+  eq(observeNode(following().clock, node(13100), T + 1000, true).jumped, true);
+  eq(observeNode(following().clock, node(9000), T + 1000, true).jumped, true);
+});
+
+/** Feed updates `[position, arrival, element position]` to a follower; the actions' types, and the follower. */
+function feed(updates, f = following()) {
+  const types = [];
+  for (const [ms, at, el] of updates) {
+    const r = tick(f, node(ms), element(el), at);
+    types.push(r.action.type);
+    f = r.follower;
+  }
+  return { types, f };
+}
+
+/** The element is where the node truly is: 10 s at T, running on. */
+const truly = (at) => 10000 + (at - T);
+
+Deno.test("late update (handled 300 ms late): no seek, the element is not replayed", () => {
+  eq(feed([[11000, T + 1300, truly(T + 1300)]]).types, ["none"]);
+});
+
+Deno.test("bunched updates (the second right after the first, 1 s further on): no seek", () => {
+  eq(feed([[11000, T + 1000, truly(T + 1000)], [12000, T + 1010, truly(T + 1010)]]).types, ["none", "none"]);
+});
+
+Deno.test("a bunched pair with 1050 ms between its positions is no jump", () => {
+  const a = observeNode(following().clock, node(11000), T + 1000, true);
+  eq(observeNode(a.clock, node(12050), T + 1010, true, a.samples).jumped, false);
+});
+
+Deno.test("repeated bunching (two ticks arrive together every 2 s): no seek in 8 ticks", () => {
+  const updates = [];
+  for (let m = 1; m <= 4; m++) {
+    const at = T + 2000 * m;
+    updates.push([10000 + 2000 * m - 1000, at, truly(at)], [10000 + 2000 * m, at + 5, truly(at + 5)]);
+  }
+  eq(feed(updates).types, Array(8).fill("none"));
+});
+
+Deno.test("steady delivery latency of 300 and of 600 ms: never a seek, however long it lasts", () => {
+  for (const latency of [300, 600]) {
+    const updates = [];
+    for (let i = 1; i <= 12; i++) updates.push([10000 + 1000 * i, T + 1000 * i + latency, truly(T + 1000 * i + latency)]);
+    eq(feed(updates).types, Array(12).fill("none"));
+  }
+});
+
+Deno.test("a small element lead (under BACK_SEEK_MS) is not replayed; a larger one is resynced", () => {
+  eq(feed([1, 2, 3, 4, 5].map((i) => [10000 + 1000 * i, T + 1000 * i, truly(T + 1000 * i) + 600])).types, Array(5).fill("none"));
+  eq(feed([1, 2, 3].map((i) => [10000 + 1000 * i, T + 1000 * i, truly(T + 1000 * i) + 900])).types, ["none", "none", "seek"]);
+});
+
+/** Updates 1..n at 1 s steps; from tick 3 the node's position is shifted by `shift`, the element is not. */
+const seekedOnNode = (shift, n) => [...Array(n).keys()].map((k) => [10000 + 1000 * (k + 1) + (k + 1 >= 3 ? shift : 0), T + 1000 * (k + 1), truly(T + 1000 * (k + 1))]);
+
+Deno.test("a 0.5 s forward seek on the node is no jump, but the drift rule catches it", () => {
+  const { types } = feed(seekedOnNode(500, 6));
+  eq(types.slice(0, 3), ["none", "none", "none"]);
+  eq(types.includes("seek"), true);
+  eq(types.filter((t) => t === "seek").length, 1);
+});
+
+Deno.test("a 0.8 s backward seek on the node is no jump, but the drift rule catches it", () => {
+  const { types } = feed(seekedOnNode(-800, 9));
+  eq(types.slice(0, 4), ["none", "none", "none", "none"]);
+  eq(types.filter((t) => t === "seek").length, 1);
+});
+
+Deno.test("a real seek back on the node is followed once, at once", () => {
+  const r = tick(following(), node(5000), element(11000), T + 1000);
+  eq(r.action, { type: "seek", atMs: 5000 + L });
+  eq(tick(r.follower, node(6000), element(5000 + L), T + 2000).action, { type: "none" });
+});
+
+Deno.test("a real forward jump of several seconds is followed once, at once", () => {
+  const r = tick(following(), node(40000), element(11000), T + 1000);
+  eq(r.action, { type: "seek", atMs: 40000 + L });
+  eq(tick(r.follower, node(41000), element(40000 + L), T + 2000).action, { type: "none" });
+});
+
+Deno.test("a false alarm (the element is where the node is) seeks nothing", () => {
+  eq(tick(following(), node(40000), element(40000), T + 1000).action, { type: "none" });
+});
+
+Deno.test("pause and resume with a late first update: no jump", () => {
+  // Paused 1.5 s after the last update: the clock's base overshoots the node's own 11200.
+  const paused = look(following(), node(11200, { state: "paused" }), element(11200, { paused: true }), T + 1500).follower;
+  const resumed = look(paused, node(11200), element(11200, { paused: true }), T + 5000).follower;
+  eq(observeNode(resumed.clock, node(11200), T + 5100, true, resumed.samples).jumped, false);
 });
 
 Deno.test("node jump: a repeated position is a stall, not a jump", () => {
@@ -245,12 +346,12 @@ Deno.test("element drift over JUMP_MS while the node runs steadily: resync at on
 Deno.test("median of 3: two drifts over 250 ms wait, the third resyncs", () => {
   let f = following();
   for (const i of [1, 2]) {
-    const r = steady(f, i, 400);
+    const r = steady(f, i, -400);
     eq(r.action, { type: "none" });
     f = r.follower;
   }
-  eq(f.drifts, [400, 400]);
-  eq(steady(f, 3, 400).action, { type: "seek", atMs: 13000 + L });
+  eq(f.drifts, [-400, -400]);
+  eq(steady(f, 3, -400).action, { type: "seek", atMs: 13000 + L });
 });
 
 Deno.test("median of 3: one stray drift among small ones does not resync; behind counts like ahead", () => {
@@ -261,9 +362,9 @@ Deno.test("median of 3: one stray drift among small ones does not resync; behind
 });
 
 Deno.test("median of 3: at most one resync per RESYNC_GAP_MS", () => {
-  const near = following({ drifts: [400, 400], lastResync: T + 1000 - RESYNC_GAP_MS + 1 });
-  eq(steady(near, 1, 400).action, { type: "none" });
-  eq(steady({ ...near, lastResync: T + 1000 - RESYNC_GAP_MS }, 1, 400).action.type, "seek");
+  const near = following({ drifts: [-400, -400], lastResync: T + 1000 - RESYNC_GAP_MS + 1 });
+  eq(steady(near, 1, -400).action, { type: "none" });
+  eq(steady({ ...near, lastResync: T + 1000 - RESYNC_GAP_MS }, 1, -400).action.type, "seek");
 });
 
 Deno.test("the drift is measured only on a position update, not on other events", () => {
@@ -383,6 +484,364 @@ Deno.test("error texts: a gone file, an HTTP failure, a lost connection, an unkn
   eq(errorText({ status: 503, format: "FLAC" }), "Couldn't load that track (HTTP 503)");
   eq(errorText({ code: MEDIA_ERR_NETWORK, format: "FLAC" }), "Lost the connection while loading that track");
   eq(errorText({}), "This device can't play this file");
+});
+
+/* ------------------------------------------------------------ one follower per browser */
+
+/**
+ * A browser's tabs, driven only by the transitions of listenLogic: a transition's `say` goes to a queue,
+ * flush() delivers it to the other tabs (as a BroadcastChannel does, never to the sender) and their
+ * answers queue behind it. There is no glue of its own: each tab just takes the state a transition
+ * returns. Time and tab ids are injected: `at` is the clock, the ids are "t0", "t1"...
+ */
+function browser(n) {
+  let clock = 1000;
+  let saved = "off"; // the shared storage
+  const tabs = [...Array(n).keys()].map((i) => ({ id: "t" + i, mode: "off", f: initial(), gone: false }));
+  const queue = [];
+  const env = (i) => ({ tab: tabs[i].id, at: clock });
+  const take = (i, next) => {
+    tabs[i].mode = next.mode;
+    tabs[i].f = next.follower;
+    next.say.forEach((m) => queue.push({ from: i, m }));
+  };
+  return {
+    tabs,
+    queue,
+    /** A press in tab `i` at time `at` (default: a tick later); the storage follows it. */
+    press(i, at = clock + 1) {
+      clock = at;
+      const next = onPress(tabs[i].mode, tabs[i].f, env(i));
+      saved = next.mode === "on" ? "on" : "off";
+      take(i, next);
+    },
+    /** Tab `i` loads (or comes back from the bfcache), reading the storage; it hears again. */
+    load(i) {
+      tabs[i].gone = false;
+      take(i, onRestore(saved, tabs[i].f, env(i)));
+    },
+    /** Tab `i` closes, reloads or goes into the bfcache (pagehide): it hears nothing until it loads. */
+    leave(i) {
+      take(i, onLeave(tabs[i].mode, tabs[i].f, env(i)));
+      tabs[i].gone = true;
+    },
+    /** A recording takes the device in tab `i`, and lets it go (local events, no messages). */
+    hold: (i) => take(i, onHold(tabs[i].mode, tabs[i].f)),
+    free: (i) => take(i, onFree(tabs[i].mode, tabs[i].f)),
+    /** Deliver everything said, and what that makes the tabs say. */
+    flush() {
+      while (queue.length) {
+        const { from, m } = /** @type {{ from: number, m: object }} */ (queue.shift());
+        tabs.forEach((t, j) => {
+          if (j !== from && !t.gone) take(j, onHear(t.mode, t.f, m, env(j)));
+        });
+      }
+    },
+    modes: () => tabs.map((t) => t.mode),
+    notes: () => tabs.map((t) => view(t.mode, t.f, node()).note),
+  };
+}
+
+const sum = (n) => [n.mode, n.follower.blocked, n.follower.claimed, n.say];
+const at50 = { at: 50, tab: "t0" };
+const said50 = (kind) => ({ kind, tab: "t0", at: 50 });
+const claim50 = said50(LISTEN_CLAIM);
+const off50 = said50(LISTEN_OFF);
+
+Deno.test("onPress: the whole table, one press from each state", () => {
+  for (const mode of ["off", "waiting"]) eq(sum(onPress(mode, initial(), at50)), ["on", false, at50, [claim50]]);
+  for (const mode of ["on", "held", "elsewhere"]) eq(sum(onPress(mode, initial(), at50)), ["off", false, null, [off50]]);
+  // The browser refused: the press is the gesture, it plays again and claims anew.
+  eq(sum(onPress("on", blocked(initial()), at50)), ["on", false, at50, [claim50]]);
+});
+
+Deno.test("onPress: a start is a fresh follower that keeps the lead and the node's clock", () => {
+  const f = following({ lead: 400, struggling: true, drifts: [1] });
+  const next = onPress("waiting", f, at50).follower;
+  eq(next, { ...restart(f), claimed: at50 });
+  eq([next.lead, next.clock, next.struggling], [400, f.clock, false]);
+});
+
+const own = { at: 100, tab: "t5" };
+const newerOnes = [{ at: 101, tab: "t0" }, { at: 100, tab: "t9" }];
+const olderOnes = [{ at: 99, tab: "t9" }, { at: 100, tab: "t1" }];
+const heardBy = (mode, kind, from) => onHear(mode, { ...initial(), claimed: mode === "off" ? null : own }, { kind, ...from }, at50);
+
+Deno.test("onHear: a tab that does not sound shows what it hears: claim elsewhere, off off, left waiting", () => {
+  for (const mode of ["off", "waiting", "elsewhere"]) {
+    for (const [kind, to] of [[LISTEN_CLAIM, "elsewhere"], [LISTEN_OFF, "off"], [LISTEN_LEFT, "waiting"]]) {
+      const next = heardBy(mode, kind, olderOnes[0]);
+      eq([next.mode, next.follower.claimed, next.say], [to, null, []]);
+    }
+  }
+});
+
+Deno.test("onHear: a tab that sounds yields only to a message newer than its own claim, ordered by (at, tab)", () => {
+  for (const mode of ["on", "held"]) {
+    for (const [kind, to] of [[LISTEN_CLAIM, "elsewhere"], [LISTEN_OFF, "off"], [LISTEN_LEFT, "waiting"]]) {
+      for (const from of newerOnes) eq(heardBy(mode, kind, from).mode, to);
+      for (const from of olderOnes) {
+        const next = heardBy(mode, kind, from);
+        eq([next.mode, next.follower.claimed], [mode, own]); // ignored, nothing changes
+      }
+    }
+  }
+});
+
+Deno.test("onHear: a query is answered with a claim, stamped as the tab's own, by the tab that sounds, whatever the browser did; nobody else answers", () => {
+  const stamped = { kind: LISTEN_CLAIM, tab: "t5", at: 100 };
+  for (const mode of ["on", "held"]) {
+    const next = heardBy(mode, LISTEN_QUERY, { tab: "t0", at: 500 });
+    eq([next.mode, next.say], [mode, [stamped]]);
+  }
+  const refused = onHear("on", { ...blocked(initial()), claimed: own }, { kind: LISTEN_QUERY, tab: "t0", at: 500 }, at50);
+  eq(refused.say, [stamped]); // refused by the browser, still the tab that listens
+  for (const mode of ["off", "waiting", "elsewhere"]) eq(heardBy(mode, LISTEN_QUERY, { tab: "t0", at: 500 }).say, []);
+});
+
+Deno.test("onHear: what is not a message of ours changes nothing", () => {
+  for (const mode of ["off", "waiting", "on", "held", "elsewhere"]) {
+    for (const kind of ["hello", "constructor", undefined]) eq(heardBy(mode, kind, { tab: "t0", at: 999 }).mode, mode);
+  }
+});
+
+Deno.test("onRestore: a saved on is waiting, anything else is off; it asks, claims nothing, and starts over", () => {
+  const query = [said50(LISTEN_QUERY)];
+  for (const [saved, mode] of [["on", "waiting"], ["off", "off"], [null, "off"]]) {
+    const next = onRestore(saved, { ...initial(), claimed: own, blocked: true }, at50);
+    eq([next.mode, next.follower.claimed, next.follower.blocked, next.say], [mode, null, false, query]);
+  }
+});
+
+Deno.test("onLeave: the tab goes where a reload would put it; only a tab that sounds says left", () => {
+  const left = [said50(LISTEN_LEFT)];
+  for (const mode of ["on", "held"]) eq([onLeave(mode, initial(), at50).mode, onLeave(mode, initial(), at50).say], ["waiting", left]);
+  for (const mode of ["waiting", "elsewhere"]) eq([onLeave(mode, initial(), at50).mode, onLeave(mode, initial(), at50).say], ["waiting", []]);
+  eq([onLeave("off", initial(), at50).mode, onLeave("off", initial(), at50).say], ["off", []]);
+});
+
+Deno.test("a follower the browser refused loads nothing for a new item; the press loads it and plays inside the gesture", () => {
+  const f = blocked(initial());
+  eq(tick(f, node(), element(0, { item: null, paused: true }), T).action, { type: "none" });
+  eq(tick(f, node(), element(0, { item: B }), T).action, { type: "pause" }); // what was playing stops
+  const pressed = onPress("on", f, at50).follower;
+  eq(tick(pressed, node(), element(0, { item: null, paused: true }), T).action, { type: "load", item: A, src: sourceOf(A), atMs: 10000 + L, play: true });
+  // The same item, already loaded: the press plays it from where the node is.
+  eq(look(following({ blocked: false }), node(), element(10000, { paused: true }), T + 100).action, { type: "play", atMs: 10000 + 100 + L });
+  eq(look(following({ blocked: true }), node(), element(10000, { paused: true }), T + 100).action, { type: "none" }); // not before the press
+});
+
+Deno.test("one browser: a press starts the one stream; the other tabs show it, pressed, playing elsewhere", () => {
+  const b = browser(3);
+  b.press(0);
+  b.flush();
+  eq(b.modes(), ["on", "elsewhere", "elsewhere"]);
+  eq(b.notes(), ["", PLAYING_ELSEWHERE, PLAYING_ELSEWHERE]);
+  eq(view("elsewhere", initial(), node()), { pressed: true, tooltip: LISTENING_HERE + ": " + PLAYING_ELSEWHERE, note: PLAYING_ELSEWHERE });
+});
+
+Deno.test("one browser: a press in the sounding tab, or in a tab showing elsewhere, turns it off in every tab", () => {
+  const b = browser(3);
+  b.press(1);
+  b.flush();
+  b.press(1);
+  b.flush();
+  eq(b.modes(), ["off", "off", "off"]);
+  b.press(1);
+  b.flush();
+  b.press(2); // elsewhere: off everywhere, the stream is not moved
+  b.flush();
+  eq(b.modes(), ["off", "off", "off"]);
+});
+
+Deno.test("one browser: to move the stream, press off and then on in the tab you want", () => {
+  const b = browser(2);
+  b.press(0);
+  b.flush();
+  b.press(1);
+  b.flush();
+  b.press(1);
+  b.flush();
+  eq(b.modes(), ["elsewhere", "on"]);
+  eq(b.tabs[1].f.blocked, false);
+});
+
+Deno.test("one browser: two presses before either is heard leave exactly one tab sounding, the later claim (at, then tab) wins", () => {
+  const b = browser(2);
+  b.press(0, 5000);
+  b.press(1, 5000); // the same millisecond: the tab id orders them
+  b.flush();
+  eq(b.modes(), ["elsewhere", "on"]);
+  const c = browser(2);
+  c.press(0, 5001);
+  c.press(1, 5000);
+  c.flush();
+  eq(c.modes(), ["on", "elsewhere"]);
+  eq([c.tabs[0].f.claimed, c.tabs[1].f.claimed], [{ at: 5001, tab: "t0" }, null]);
+});
+
+Deno.test("one browser: tabs restored from a saved on wait, never claim, and the first press claims, the second silences all", () => {
+  const b = browser(3);
+  b.press(0); // the saved on
+  b.flush();
+  for (const i of [0, 1, 2]) b.leave(i); // the whole browser reloads
+  b.flush();
+  for (const i of [0, 1, 2]) b.load(i);
+  b.flush(); // nobody answers the queries
+  eq(b.modes(), ["waiting", "waiting", "waiting"]);
+  eq(b.notes(), [TAP_TO_LISTEN, TAP_TO_LISTEN, TAP_TO_LISTEN]);
+  eq(b.tabs.map((t) => t.f.claimed), [null, null, null]);
+  b.press(2); // plays in tab 2 only
+  b.flush();
+  eq(b.modes(), ["elsewhere", "elsewhere", "on"]);
+  eq(b.tabs[2].f.blocked, false);
+  b.press(2);
+  b.flush();
+  eq(b.modes(), ["off", "off", "off"]);
+});
+
+Deno.test("one browser: a tab loaded while another sounds shows elsewhere, not Tap to start; the sounding one is undisturbed", () => {
+  const b = browser(2);
+  b.press(0);
+  b.flush();
+  b.load(1); // waiting, asks; the sounding tab answers with a claim
+  b.flush();
+  eq(b.modes(), ["on", "elsewhere"]);
+  eq([b.tabs[0].f.claimed, b.tabs[0].f.blocked], [{ at: 1001, tab: "t0" }, false]);
+  eq(b.notes(), ["", PLAYING_ELSEWHERE]);
+});
+
+Deno.test("one browser: a query nobody answers leaves a saved on waiting, and a saved off off", () => {
+  const on = browser(1);
+  on.press(0);
+  on.load(0);
+  on.flush();
+  eq(on.modes(), ["waiting"]);
+  const off = browser(1);
+  off.load(0);
+  off.flush();
+  eq(off.modes(), ["off"]);
+});
+
+Deno.test("one browser: the sounding tab leaves (pagehide): the others wait too, none is stuck elsewhere; the storage still says on", () => {
+  const b = browser(3);
+  b.press(0);
+  b.flush();
+  b.leave(0);
+  b.flush();
+  eq(b.modes(), ["waiting", "waiting", "waiting"]);
+  eq(b.notes(), [TAP_TO_LISTEN, TAP_TO_LISTEN, TAP_TO_LISTEN]);
+  b.load(0); // the reload
+  b.flush();
+  eq(b.modes(), ["waiting", "waiting", "waiting"]);
+});
+
+Deno.test("one browser: back from the bfcache while another tab took over, the tab shows elsewhere, not waiting", () => {
+  const b = browser(2);
+  b.press(0);
+  b.flush();
+  b.leave(0); // pagehide: into the bfcache, where it hears nothing
+  b.flush();
+  b.press(1); // meanwhile tab 1 starts
+  b.flush();
+  eq(b.modes(), ["waiting", "on"]); // tab 0 heard no claim
+  b.load(0); // pageshow (persisted): restore and ask; tab 1 answers with a claim
+  b.flush();
+  eq(b.modes(), ["elsewhere", "on"]);
+});
+
+Deno.test("one browser: a tab that only waits or shows elsewhere says nothing when it closes", () => {
+  const b = browser(3);
+  b.press(0);
+  b.flush();
+  b.leave(1); // elsewhere
+  b.leave(2);
+  eq(b.queue, []);
+  b.flush();
+  eq(b.modes()[0], "on");
+});
+
+Deno.test("one browser: a tab whose browser refused to play is still the one that listens: it answers a query", () => {
+  const b = browser(2);
+  b.press(0);
+  b.flush();
+  b.tabs[0].f = blocked(b.tabs[0].f); // play() was rejected (NotAllowedError)
+  b.load(1);
+  b.flush();
+  eq(b.modes(), ["on", "elsewhere"]);
+  b.press(0); // the press is the gesture: it plays again, and claims anew
+  b.flush();
+  eq([b.modes(), b.tabs[0].f.blocked], [["on", "elsewhere"], false]);
+});
+
+Deno.test("one browser: held by a recording is still the sounding tab: it answers a query, and a press turns all off", () => {
+  const b = browser(2);
+  b.press(0);
+  b.flush();
+  b.hold(0); // a recording took the device (a local event, not a message)
+  b.load(1);
+  b.flush();
+  eq(b.modes(), ["held", "elsewhere"]);
+  eq(b.tabs[0].f.claimed, { at: 1001, tab: "t0" }); // it still listens: the claim is kept
+  b.press(0);
+  b.flush();
+  eq(b.modes(), ["off", "off"]);
+  const c = browser(1);
+  c.press(0);
+  c.hold(0);
+  c.free(0); // the recording stopped: it plays on
+  eq([c.modes(), c.tabs[0].f.claimed], [["on"], { at: 1001, tab: "t0" }]);
+});
+
+Deno.test("onHold and onFree: only a tab that plays holds, only a held tab plays on; nothing is said", () => {
+  const f = { ...following({ lead: 300 }), claimed: own, blocked: false };
+  const held = onHold("on", f);
+  eq([held.mode, held.follower.claimed, held.follower.lead, held.follower.clock, held.say], ["held", own, 300, f.clock, []]);
+  for (const mode of ["off", "waiting", "held", "elsewhere"]) eq(onHold(mode, f), { mode, follower: f, say: [] });
+  eq(onFree("held", held.follower).mode, "on");
+  for (const mode of ["off", "waiting", "on", "elsewhere"]) eq(onFree(mode, f), { mode, follower: f, say: [] });
+});
+
+/* ------------------------------------------------------------ every tab keeps the node's clock */
+
+Deno.test("watch: reconcile is watch then decide; a tab that does not listen keeps the clock, and the follower is otherwise untouched", () => {
+  const w = watch(following({ lead: 321 }), { player: node(11000), now: T + 1000, tick: true });
+  eq([w.follower.lead, w.follower.clock.ms, w.follower.samples.length, w.seen.jumped], [321, w.seen.clock.ms, 2, false]);
+});
+
+Deno.test("a waiting tab that watched a few ticks: the press loads inside the gesture, with play, at the estimate plus the lead", () => {
+  let f = restart(initial()); // waiting: restored, never acted
+  for (const i of [1, 2, 3]) f = watch(f, { player: node(10000 + 1000 * i), now: T + 1000 * i, tick: true }).follower;
+  const pressedF = onPress("waiting", f, at50).follower;
+  const r = reconcile(pressedF, { player: node(13000), now: T + 3500, element: element(0, { item: null, paused: true }), tick: false });
+  eq(r.action, { type: "load", item: A, src: sourceOf(A), atMs: 13500 + L, play: true });
+  eq(r.follower.resyncs, []);
+});
+
+Deno.test("a tab turned off mid-track while the node paused, resumed and ran on: a later press loads at the true position, no resync counted", () => {
+  let f = restart(following()); // turned off at 10 s
+  const step = (player, at, tick) => (f = watch(f, { player, now: T + at, tick }).follower);
+  step(node(12000, { state: "paused" }), 2000, false); // the node pauses
+  step(node(12000), 5000, false); // and resumes
+  step(node(13000), 6000, true);
+  step(node(14000), 7000, true);
+  const r = reconcile(onPress("off", f, at50).follower, { player: node(14500), now: T + 7500, element: element(0, { item: null, paused: true }) });
+  eq(r.action, { type: "load", item: A, src: sourceOf(A), atMs: 14500 + L, play: true });
+  eq(r.follower.resyncs, []);
+  // What a tab that stopped watching would do: load where the node was when it stopped, plus the capped run on.
+  const stale = reconcile(onPress("off", restart(following()), at50).follower, { player: node(14500), now: T + 7500, element: element(0, { item: null, paused: true }) });
+  eq(stale.action.atMs < 14500, true);
+});
+
+Deno.test("the states: off, waiting, on-playing, on-refused, held and elsewhere each show what they are", () => {
+  eq(view("off", initial(), node()).pressed, false);
+  eq(view("waiting", initial(), node()), { pressed: true, tooltip: LISTENING_HERE + ": " + TAP_TO_LISTEN, note: TAP_TO_LISTEN });
+  eq(view("on", initial(), node()), { pressed: true, tooltip: LISTENING_HERE, note: "" });
+  eq(view("on", blocked(initial()), node()).note, TAP_TO_LISTEN);
+  eq(view("held", initial(), node()).note, HELD_BY_RECORDING);
+  eq(view("elsewhere", initial(), node()).pressed, true);
+  eq([PLAYING_ELSEWHERE], ["Playing in another tab"]);
+  eq([sounds("on"), sounds("held"), sounds("off"), sounds("waiting"), sounds("elsewhere")], [true, true, false, false, false]);
 });
 
 /* ------------------------------------------------------------ the toggle */

@@ -10,8 +10,8 @@ use crate::{
 };
 use acid_protocol::is_entity_match;
 use library_ipc_protocol::{
-    Bpm, CueInfo, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier, TrackInfo,
-    TrackQuery, TrackState,
+    Bpm, DurationSeconds, FactType, FileIdentity, FileMatch, MatchTier, TrackInfo, TrackQuery,
+    TrackState,
 };
 use library_search::{matches_query, TrackFields};
 use music_facts::{ContentHash, MarkFilter, MusicValue};
@@ -139,17 +139,12 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         added: t.added_at.map(|dt| dt.to_rfc3339()),
         started: t.last_started.map(|dt| dt.to_rfc3339()),
         stopped: t.last_stopped.map(|dt| dt.to_rfc3339()),
-        memory_cues: t
-            .memory_cues
-            .iter()
-            .map(|c| CueInfo {
-                position_ms: c.position_ms,
-                kind: c.kind.clone(),
-                label: c.label.clone(),
-                index: c.index,
-            })
-            .collect(),
+        memory_cues: t.shown_cues(),
         beat_grid: t.beat_grid,
+        beat_grid_by: t.beat_grid.and(t.beat_grid_by()),
+        rekordbox_beat_grid: t.latest_grid_by(library_ipc_protocol::GridBy::Rekordbox),
+        rekordbox_grids: t.live_grids_by(library_ipc_protocol::GridBy::Rekordbox),
+        rekordbox_cues: t.claimed_cues_of(&library_ipc_protocol::rekordbox_source("")),
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),
@@ -162,6 +157,7 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         isrc: t.isrc.clone(),
         full_genre: t.full_genre.clone(),
         marks: t.marks(),
+        audio_hash: t.audio_hash().cloned(),
     }
 }
 
@@ -610,6 +606,97 @@ mod tests {
         let t = info(&projection.tracks[0]);
         assert_eq!(t.year, Some(2020));
         assert_eq!(t.comment, None);
+    }
+
+    /// The AudioHash fact reaches the wire `TrackInfo` (the key of the spectrum file): the
+    /// latest live one, and none once it is retracted or when the track has none.
+    #[test]
+    fn the_track_info_carries_the_audio_hash() {
+        use chrono::{TimeZone, Utc};
+        let source = FactSource::new("mdma", "1", "User");
+        let fact = |value: MusicValue, n: u32, op: Operation| -> MusicFact {
+            Fact::new(
+                ContentHash::new("sha256:aa01"),
+                value,
+                Utc.with_ymd_and_hms(2026, 1, n, 0, 0, 0).unwrap(),
+                source.clone(),
+                op,
+            )
+        };
+        let audio =
+            |n: u8| MusicValue::AudioHash(music_primitives::AudioHash::from_sha256_v1([n; 32]));
+        let title = || MusicValue::Title(Title::new("T"));
+        let of = |facts: Vec<MusicFact>| info(&crate::project(facts).tracks[0]);
+
+        let none = of(vec![fact(title(), 1, Operation::Assert)]);
+        assert_eq!(none.audio_hash, None);
+
+        let one = of(vec![
+            fact(title(), 1, Operation::Assert),
+            fact(audio(1), 2, Operation::Assert),
+        ]);
+        assert_eq!(
+            one.audio_hash,
+            Some(music_primitives::AudioHash::from_sha256_v1([1; 32]))
+        );
+
+        let latest = of(vec![
+            fact(title(), 1, Operation::Assert),
+            fact(audio(1), 2, Operation::Assert),
+            fact(audio(2), 3, Operation::Assert),
+        ]);
+        assert_eq!(
+            latest.audio_hash,
+            Some(music_primitives::AudioHash::from_sha256_v1([2; 32]))
+        );
+
+        let retracted = of(vec![
+            fact(title(), 1, Operation::Assert),
+            fact(audio(1), 2, Operation::Assert),
+            fact(audio(1), 3, Operation::Retract),
+        ]);
+        assert_eq!(retracted.audio_hash, None);
+    }
+
+    /// After a dedup merge (`Replaces(loser)` on the winner, ADR-013) the winner's spectrum is
+    /// keyed by the winner's own AudioHash, not the loser's.
+    #[test]
+    fn a_merged_winner_keeps_the_audio_hash_of_its_own_file() {
+        use chrono::{TimeZone, Utc};
+        let source = FactSource::new("mdma", "1", "User");
+        let fact = |entity: &str, value: MusicValue, n: u32, op: Operation| -> MusicFact {
+            Fact::new(
+                ContentHash::new(entity),
+                value,
+                Utc.with_ymd_and_hms(2026, 1, n, 0, 0, 0).unwrap(),
+                source.clone(),
+                op,
+            )
+        };
+        let audio =
+            |n: u8| MusicValue::AudioHash(music_primitives::AudioHash::from_sha256_v1([n; 32]));
+        let title = || MusicValue::Title(Title::new("T"));
+        let projection = crate::project(vec![
+            fact("sha256:loser", title(), 1, Operation::Assert),
+            fact("sha256:loser", audio(1), 2, Operation::Assert),
+            fact("sha256:winner", title(), 3, Operation::Assert),
+            fact("sha256:winner", audio(2), 4, Operation::Assert),
+            fact(
+                "sha256:winner",
+                MusicValue::Replaces(ContentHash::new("sha256:loser")),
+                5,
+                Operation::Assert,
+            ),
+        ]);
+        let winner = projection
+            .tracks
+            .iter()
+            .find(|t| t.content_hash.as_str() == "sha256:winner")
+            .unwrap();
+        assert_eq!(
+            info(winner).audio_hash,
+            Some(music_primitives::AudioHash::from_sha256_v1([2; 32]))
+        );
     }
 
     mod bin {
@@ -1387,12 +1474,7 @@ mod tests {
     }
 
     fn grid() -> music_facts::BeatGrid {
-        music_facts::BeatGrid {
-            first_beat_ms: 18,
-            bpm: music_facts::Bpm::from_u32(128).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        music_facts::BeatGrid::new(18, music_facts::Bpm::from_u32(128).unwrap(), 4)
     }
 
     /// One notion of "has a grid": the read shows the stored grid exactly when the
@@ -1422,6 +1504,13 @@ mod tests {
         assert_eq!(info(&t).audio.file_size, Some(size));
         crate::apply_fact_to_track(&mut t, &fact, at, Operation::Retract, &source);
         assert_eq!(info(&t).audio.file_size, None);
+    }
+
+    #[test]
+    fn entity_facts_skips_a_line_of_the_entity_that_is_not_a_fact() {
+        let entity = ContentHash::new("sha256:a1");
+        let lines = [r#"["sha256:a1","not a fact"]"#];
+        assert_eq!(entity_facts(lines, &entity), Vec::<(String, String)>::new());
     }
 
     // ---- order ------------------------------------------------------------------

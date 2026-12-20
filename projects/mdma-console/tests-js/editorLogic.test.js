@@ -1,0 +1,820 @@
+// The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
+// pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
+import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
+import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+
+import { DRAG_PX, NO_GRAB, NO_WHEEL, dragTarget, grabStep, isDrag, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
+import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
+
+function eq(actual, expected) {
+  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
+  if (a !== e) throw new Error("expected " + e + ", got " + a);
+}
+
+/** The lists of a 120 BPM grid in 4/4 with the first beat at 100 ms, over `durationMs` (the node's `lines`). */
+function gridOf(durationMs, bpm = 120, bars = 4, perPhrase = 16) {
+  const beat = 60000 / bpm;
+  const every = (n) => Array.from({ length: Math.floor((durationMs - 100) / (beat * n)) + 1 }, (_, i) => Math.round(100 + i * beat * n));
+  return { beats_ms: every(1), bars_ms: every(bars), phrases_ms: every(bars * perPhrase) };
+}
+
+const LINES = [100, 600, 1100, 1600];
+const CUES = [
+  { at_ms: 900, kind: "memory", label: null, index: null },
+  { at_ms: 300, kind: "memory", label: null, index: null },
+  { at_ms: 500, kind: "hot", label: null, index: 1 },
+  { at_ms: 700, kind: "loop", label: null, index: null },
+  { at_ms: 50, kind: "hot", label: null, index: 0 },
+];
+
+Deno.test("motion: from exactly on a line the first step goes to the next one", () => {
+  eq(motionTarget(LINES, 600, 1, 1), 1100);
+  eq(motionTarget(LINES, 600, -1, 1), 100);
+});
+
+Deno.test("motion: from between lines the first step goes to the nearest one that way", () => {
+  eq(motionTarget(LINES, 700, 1, 1), 1100);
+  eq(motionTarget(LINES, 700, -1, 1), 600);
+  eq(motionTarget(LINES, 0, 1, 1), 100);
+});
+
+Deno.test("motion: a count steps that many lines, on or between lines", () => {
+  eq(motionTarget(LINES, 100, 1, 2), 1100);
+  eq(motionTarget(LINES, 700, 1, 2), 1600);
+  eq(motionTarget(LINES, 1600, -1, 3), 100);
+  eq(motionTarget(LINES, 1000, -1, 2), 100);
+});
+
+Deno.test("motion: past the last line that way a count stops on it; none that way is null", () => {
+  eq(motionTarget(LINES, 600, 1, 99), 1600);
+  eq(motionTarget(LINES, 600, -1, 99), 100);
+  eq(motionTarget(LINES, 1600, 1, 1), null);
+  eq(motionTarget(LINES, 5000, 1, 1), null);
+  eq(motionTarget(LINES, 100, -1, 1), null);
+  eq(motionTarget(LINES, 50, -1, 4), null);
+});
+
+Deno.test("motion: no lines is null both ways", () => {
+  eq(motionTarget([], 500, 1, 1), null);
+  eq(motionTarget([], 500, -1, 3), null);
+});
+
+Deno.test("memory cues: only the memory kind, in time order; hot cues and loops are not", () => {
+  eq(memoryCues(CUES), [300, 900]);
+  eq(memoryCues([]), []);
+  eq(memoryCues(CUES.filter((c) => c.kind !== "memory")), []);
+  eq(motionTarget(memoryCues(CUES), 300, 1, 1), 900);
+  eq(motionTarget(memoryCues(CUES), 500, -1, 1), 300);
+});
+
+Deno.test("motionLines: each kind walks its own list, memory the cues, no grid nothing", () => {
+  const grid = { beats_ms: [1, 2, 3], bars_ms: [1, 3], phrases_ms: [1] };
+  const data = { grid, cues: CUES };
+  eq(motionLines(data, "beat"), [1, 2, 3]);
+  eq(motionLines(data, "bar"), [1, 3]);
+  eq(motionLines(data, "phrase"), [1]);
+  eq(motionLines(data, "memory"), [300, 900]);
+  eq(motionLines({ grid: null, cues: [] }, "beat"), []);
+  eq(motionLines({ grid: null, cues: [] }, "memory"), []);
+});
+
+Deno.test("hot cues are found by pad; no cue, or a cue without a pad, is null", () => {
+  eq(hotCueMs(CUES, 0), 50);
+  eq(hotCueMs(CUES, 1), 500);
+  eq(hotCueMs(CUES, 2), null);
+  eq(hotCueMs([{ at_ms: 5, kind: "hot", label: null, index: null }], 0), null);
+  eq(hotCueMs([{ at_ms: 5, kind: "memory", label: null, index: 0 }], 0), null);
+});
+
+Deno.test("a jump to a hot cue letter finds the cue of that pad", () => {
+  eq(["A", "B", "C"].map((l) => jumpTarget(CUES, null, l)), [50, 500, null]);
+});
+
+Deno.test("a miss says why: at the end, no memory cues, no grid, or no lines of that kind", () => {
+  const grid = { beats_ms: [], bars_ms: [], phrases_ms: [] };
+  eq(motionMiss({ grid }, "beat", [1]), "No more that way");
+  eq(motionMiss({ grid: null }, "memory", [1]), "No more that way");
+  eq(motionMiss({ grid }, "memory", []), "No memory cues");
+  eq(motionMiss({ grid: null }, "memory", []), "No memory cues");
+  eq(motionMiss({ grid: null }, "bar", []), NO_GRID);
+  eq(motionMiss({ grid }, "phrase", []), "No phrases in this grid");
+  eq(motionMiss({ grid }, "beat", []), "No beats in this grid");
+});
+
+Deno.test("memory cue moves are jumps, grid steps are not: '' returns from an H or L", () => {
+  eq(["beat", "bar", "phrase", "memory"].map(isJumpKind), [false, false, false, true]);
+  const to = motionTarget(memoryCues(CUES), 500, 1, 1);
+  eq(jumpTo(500, to), { cursorMs: 900, back: 500 });
+});
+
+Deno.test("jumps keep one place back: '' returns to it and is itself a jump", () => {
+  let at = { cursorMs: 1000, back: null };
+  eq(jumpTarget(CUES, at.back, "back"), null); // no jump yet
+  at = jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "A"));
+  eq(at, { cursorMs: 50, back: 1000 });
+  at = jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "back"));
+  eq(at, { cursorMs: 1000, back: 50 });
+  at = jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "back"));
+  eq(at, { cursorMs: 50, back: 1000 });
+  eq(jumpTarget(CUES, 7, "C"), null);
+});
+
+Deno.test("zoom: steps 4/8/16/32/64 seconds, 16 by default", () => {
+  eq(ZOOMS, [4, 8, 16, 32, 64]);
+  eq(DEFAULT_ZOOM, 16);
+});
+
+Deno.test("zoom in is the next tighter step and zoom out the next wider, both stop at the ends", () => {
+  eq(zoomBy(16, 1), 8);
+  eq(zoomBy(16, -1), 32);
+  eq(zoomBy(4, 1), 4);
+  eq(zoomBy(64, -1), 64);
+  eq([4, 8, 16, 32, 64].map((z) => zoomBy(z, 1)), [4, 4, 8, 16, 32]);
+  eq([4, 8, 16, 32, 64].map((z) => zoomBy(z, -1)), [8, 16, 32, 64, 64]);
+});
+
+const WHEEL = { deltaX: 0, deltaY: 0, deltaMode: 0 };
+
+Deno.test("wheel: a vertical or horizontal delta moves the cursor by its pixels at the zoom (16 s over 1000 px is 16 ms a px)", () => {
+  eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 16, 1000, 60000), 11600);
+  eq(wheelTarget({ ...WHEEL, deltaX: -50 }, 10000, 16, 1000, 60000), 9200);
+  eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 4, 1000, 60000), 10400); // zoomed in, the same swipe goes less far
+});
+
+Deno.test("wheel: the larger axis wins, so a diagonal swipe does not add up", () => {
+  eq(wheelTarget({ ...WHEEL, deltaX: 10, deltaY: -100 }, 10000, 16, 1000, 60000), 8400);
+});
+
+Deno.test("wheel: lines and pages count as 16 px and a view's width", () => {
+  eq(wheelTarget({ ...WHEEL, deltaY: 1, deltaMode: 1 }, 10000, 16, 1000, 60000), 10256);
+  eq(wheelTarget({ ...WHEEL, deltaY: 1, deltaMode: 2 }, 10000, 16, 1000, 60000), 26000);
+});
+
+Deno.test("wheel: the cursor stays within the track", () => {
+  eq(wheelTarget({ ...WHEEL, deltaY: -9999 }, 500, 16, 1000, 60000), 0);
+  eq(wheelTarget({ ...WHEEL, deltaY: 9999 }, 59000, 16, 1000, 60000), 60000);
+});
+
+Deno.test("wheel: no delta or no room leaves the cursor where it is", () => {
+  eq(wheelTarget(WHEEL, 1234, 16, 1000, 60000), 1234);
+  eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 1234, 16, 0, 60000), 1234);
+});
+
+Deno.test("drag: the track slides with the pointer: dragging left goes later, right earlier (16 ms a px)", () => {
+  eq(dragTarget(10000, -100, 16, 1000, 60000), 11600);
+  eq(dragTarget(10000, 100, 16, 1000, 60000), 8400);
+  eq(dragTarget(10000, -100, 4, 1000, 60000), 10400);
+});
+
+Deno.test("drag: stays within the track and does nothing without room", () => {
+  eq(dragTarget(500, 9999, 16, 1000, 60000), 0);
+  eq(dragTarget(59000, -9999, 16, 1000, 60000), 60000);
+  eq(dragTarget(1234, -50, 16, 0, 60000), 1234);
+});
+
+/** Feed events to grabStep, keeping its state; returns what each produced. */
+function gesture(events, state = NO_GRAB) {
+  return events.map((event) => {
+    const out = grabStep(state, event);
+    state = out.state;
+    return { scrubTo: out.scrubTo, pick: out.pick };
+  });
+}
+const DOWN = { type: "down", x: 500, baseMs: 10000 };
+const move = (x) => ({ type: "move", x, zoomSec: 16, widthPx: 1000, durationMs: 60000 });
+
+Deno.test("grab: a pointer that stays put is a click and picks the clicked time", () => {
+  eq(gesture([DOWN, move(502), { type: "up" }, { type: "click", ms: 4321 }]), [{}, {}, {}, { pick: 4321 }]);
+});
+
+Deno.test("grab: past the threshold the pointer drags from where the view was, and the click that ends it picks nothing", () => {
+  eq(gesture([DOWN, move(450), move(400), { type: "up" }, { type: "click", ms: 4321 }]), [{}, { scrubTo: 10800 }, { scrubTo: 11600 }, {}, {}]);
+});
+
+Deno.test("grab: a drag that comes back to where it began still drags (no pick on its click)", () => {
+  eq(gesture([DOWN, move(450), move(500), { type: "up" }, { type: "click", ms: 4321 }]).map((o) => o.pick), [undefined, undefined, undefined, undefined, undefined]);
+});
+
+Deno.test("grab: a cancelled drag does not swallow the next click", () => {
+  eq(gesture([DOWN, move(400), { type: "cancel" }, { type: "click", ms: 777 }]).map((o) => o.pick), [undefined, undefined, undefined, 777]);
+});
+
+Deno.test("grab: a drag whose click never came does not swallow the click after the next pointerdown", () => {
+  eq(gesture([DOWN, move(400), { type: "up" }, DOWN, { type: "up" }, { type: "click", ms: 5 }]).map((o) => o.pick), [undefined, undefined, undefined, undefined, undefined, 5]);
+});
+
+const TICK = { type: "wheel", deltaX: 0, deltaY: 100, deltaMode: 0, baseMs: 10000, zoomSec: 16, widthPx: 1000, durationMs: 60000 };
+
+/** Feed events to wheelStep, keeping its state; returns where each scrolled to. */
+function wheeling(events) {
+  let state = NO_WHEEL;
+  return events.map((event) => {
+    const out = wheelStep(state, event);
+    state = out.state;
+    return out.scrubTo;
+  });
+}
+
+Deno.test("wheel gesture: events add up from where the last one went, not from the (stale) base each carries", () => {
+  eq(wheeling([TICK, TICK, TICK]), [11600, 13200, 14800]); // the playhead still says 10000 until the seek answers
+});
+
+Deno.test("wheel gesture: after idle the next event starts from its base again", () => {
+  eq(wheeling([TICK, TICK, { type: "idle" }, { ...TICK, baseMs: 20000 }]), [11600, 13200, undefined, 21600]);
+});
+
+Deno.test("wheel gesture: it stays within the track and idle with nothing going on is nothing", () => {
+  eq(wheeling([{ ...TICK, deltaY: -9999 }, { ...TICK, deltaY: -9999 }]), [0, 0]);
+  eq(wheeling([{ type: "idle" }]), [undefined]);
+});
+
+Deno.test("grab: moves with no pointer down do nothing", () => {
+  eq(gesture([move(100)]), [{}]);
+});
+
+Deno.test("drag: a click moves less than a few px, a drag at least that", () => {
+  eq([0, 1, -3, 3.9].map(isDrag), [false, false, false, false]);
+  eq([DRAG_PX, -DRAG_PX, 40].map(isDrag), [true, true, true]);
+});
+
+Deno.test("zoom: a value that is not a step counts as the nearest one", () => {
+  eq(zoomBy(15, 1), 8);
+  eq(zoomBy(100, -1), 64);
+  eq(zoomBy(0, 1), 4);
+});
+
+Deno.test("the window is the zoom wide with the cursor in the middle", () => {
+  eq(viewWindow(60000, 16), { fromMs: 52000, toMs: 68000 });
+  eq(viewWindow(0, 4), { fromMs: -2000, toMs: 2000 }); // it may reach before the start
+  eq(viewWindow(500, 16).toMs - viewWindow(500, 16).fromMs, 16000);
+});
+
+Deno.test("xOf and msAt are inverse along the view, and a click is kept within the track", () => {
+  const win = viewWindow(60000, 16);
+  eq(xOf(60000, win, 1000), 500); // the cursor is in the middle
+  eq(xOf(52000, win, 1000), 0);
+  eq(xOf(68000, win, 1000), 1000);
+  eq(msAt(500, win, 1000, 200000), 60000);
+  eq(msAt(250, win, 1000, 200000), 56000);
+  eq(msAt(0, viewWindow(1000, 16), 800, 200000), 0); // before the start of the track: the start
+  eq(msAt(800, viewWindow(199000, 16), 800, 200000), 200000); // past its end: the end
+});
+
+Deno.test("the overview marks the window, within the track", () => {
+  eq(overviewRect(viewWindow(60000, 16), 200000), { from_ms: 52000, to_ms: 68000 });
+  eq(overviewRect(viewWindow(1000, 16), 200000), { from_ms: 0, to_ms: 9000 });
+  eq(overviewRect(viewWindow(199000, 16), 200000), { from_ms: 191000, to_ms: 200000 });
+});
+
+Deno.test("hot cue index to letter: pad 0 is A, up to H, nothing else is a letter", () => {
+  eq([0, 1, 2, 3, 4, 5, 6, 7].map(hotCueLetter).join(""), "ABCDEFGH");
+  eq([hotCueLetter(8), hotCueLetter(-1), hotCueLetter(null), hotCueLetter(undefined), hotCueLetter(1.5)], [null, null, null, null, null]);
+});
+
+Deno.test("cue markers: a hot cue says its letter, a loop L, a memory cue nothing", () => {
+  eq(cueText({ at_ms: 0, kind: "hot", index: 2 }), "C");
+  eq(cueText({ at_ms: 0, kind: "hot", index: null }), "•");
+  eq(cueText({ at_ms: 0, kind: "hot", index: 9 }), "•");
+  eq(cueText({ at_ms: 0, kind: "loop", index: null }), "L");
+  eq(cueText({ at_ms: 0, kind: "memory", index: null }), "");
+});
+
+Deno.test("pages: the fixed time pages the window touches, as wide as the view, at their x", () => {
+  // 16 s window centred on 60 s: 52 s to 68 s; pages of 16 s: [48,64) and [64,80)
+  eq(pagesOf(viewWindow(60000, 16), 1000, 200000), [
+    { startSec: 48, endSec: 64, x: -250 },
+    { startSec: 64, endSec: 80, x: 750 },
+  ]);
+  // the window is exactly the page: one page, at 0
+  eq(pagesOf(viewWindow(56000, 16), 1000, 200000), [{ startSec: 48, endSec: 64, x: 0 }]);
+});
+
+Deno.test("pages: scrolling only moves x, pages are the same ones until the window leaves them", () => {
+  const at = (cursorMs) => pagesOf(viewWindow(cursorMs, 16), 1000, 200000);
+  eq(at(60000).map((p) => p.startSec), [48, 64]);
+  eq(at(64000).map((p) => p.startSec), [48, 64]);
+  eq(at(64000)[0].x - at(60000)[0].x, -250); // 4 s of 16 over 1000 px
+  eq(at(72000).map((p) => p.startSec), [64]);
+  eq(at(80000).map((p) => p.startSec), [64, 80]);
+});
+
+Deno.test("pages: none outside the track, so the start and the end of the track fetch nothing before or after it", () => {
+  eq(pagesOf(viewWindow(0, 16), 1000, 200000).map((p) => p.startSec), [0]); // -8 s..8 s: page -1 is outside
+  eq(pagesOf(viewWindow(200000, 16), 1000, 200000).map((p) => p.startSec), [192]); // 192..208 reads 192..200
+  eq(pagesOf(viewWindow(-50000, 16), 1000, 200000), []);
+  eq(pagesOf(viewWindow(500000, 16), 1000, 200000), []);
+  eq(pagesOf(viewWindow(10000, 16), 1000, 0), []); // a track of no known length
+});
+
+Deno.test("pages: a page of another zoom is another page", () => {
+  eq(pagesOf(viewWindow(60000, 4), 1000, 200000).map((p) => [p.startSec, p.endSec]), [[56, 60], [60, 64]]);
+  eq(pagesOf(viewWindow(60000, 64), 1000, 200000).map((p) => [p.startSec, p.endSec]), [[0, 64], [64, 128]]);
+});
+
+Deno.test("neighbours: the pages before and after those shown, only within the track", () => {
+  const near = (cursorMs, durationMs = 200000) => neighbourPages(pagesOf(viewWindow(cursorMs, 16), 1000, durationMs), durationMs).map((p) => p.startSec);
+  eq(near(60000), [32, 80]); // shown: 48 and 64
+  eq(near(8000), [16]); // shown: 0; nothing before the start
+  eq(near(196000), [160]); // shown: 176 and 192; nothing after the end
+  eq(near(10000, 0), []); // no pages shown, none next to them
+});
+
+Deno.test("pages: a cursor between whole ms does not move the page boundaries", () => {
+  for (const cursorMs of [60000.3, 60000.1 + 0.2, 123456.789]) {
+    for (const p of pagesOf(viewWindow(cursorMs, 16), 1000, 200000)) eq(p.startSec % 16, 0);
+  }
+});
+
+Deno.test("lines: phrase over bar over beat, each time once at its strongest kind", () => {
+  const grid = { beats_ms: [100, 600, 1100, 1600, 2100], bars_ms: [100, 2100], phrases_ms: [100] };
+  eq(visibleLines(grid, { fromMs: 0, toMs: 3000 }, 3000, 0), [
+    { ms: 100, kind: "phrase" },
+    { ms: 600, kind: "beat" },
+    { ms: 1100, kind: "beat" },
+    { ms: 1600, kind: "beat" },
+    { ms: 2100, kind: "bar" },
+  ]);
+});
+
+Deno.test("lines: only those in the window, the ends included, in time order", () => {
+  const grid = gridOf(60000);
+  const lines = visibleLines(grid, { fromMs: 5100, toMs: 7100 }, 4000, 0);
+  eq(lines.map((l) => l.ms), [5100, 5600, 6100, 6600, 7100]);
+  eq(lines.map((l) => l.kind), ["beat", "beat", "bar", "beat", "beat"]); // a bar every 2000 ms from 100: 4100, 6100
+});
+
+Deno.test("lines: beats too dense for the zoom are dropped whole, every bar is kept", () => {
+  // 64 s over 300 px: a beat (500 ms) is 2.3 px, a bar 9.4 px
+  const grid = gridOf(70000);
+  const win = { fromMs: 0, toMs: 64000 };
+  const lines = visibleLines(grid, win, 300);
+  eq(lines.some((l) => l.kind === "beat"), false); // never every second beat: that would look like another tempo
+  const inWin = (list) => list.filter((ms) => ms <= 64000);
+  eq(lines.map((l) => l.ms), inWin(grid.bars_ms));
+  eq(lines.filter((l) => l.kind === "phrase").map((l) => l.ms), inWin(grid.phrases_ms));
+});
+
+Deno.test("lines: bars too dense as well leave only the phrases", () => {
+  // 64 s over 100 px: a bar (2000 ms) is 3.1 px, a phrase 50 px
+  const grid = gridOf(70000);
+  const lines = visibleLines(grid, { fromMs: 0, toMs: 64000 }, 100);
+  eq(lines, [{ ms: 100, kind: "phrase" }, { ms: 32100, kind: "phrase" }]);
+});
+
+Deno.test("lines: far enough apart, every beat is kept; the rule is the gap in px, not the zoom", () => {
+  const grid = gridOf(70000);
+  const win = { fromMs: 0, toMs: 16000 };
+  const roomy = visibleLines(grid, win, 1000); // a beat is 31 px
+  eq(roomy.map((l) => l.ms), grid.beats_ms.filter((ms) => ms <= 16000));
+  eq(visibleLines(grid, win, 160).some((l) => l.kind === "beat"), false); // a beat is 5 px: under the default gap
+  eq(visibleLines(grid, win, 160, 4).length, roomy.length); // with a 4 px gap they all show
+  eq(MIN_BEAT_GAP_PX, 6);
+});
+
+Deno.test("lines: whole-ms rounding that alternates the gaps does not flip the verdict while scrolling", () => {
+  // beats 344 and 345 ms apart; the gap limit is 344.5 ms: 6 px at 600 px over 34.45 s
+  const beats_ms = Array.from({ length: 400 }, (_, i) => 100 + i * 344 + Math.floor(i / 2));
+  const gaps = new Set(beats_ms.slice(1).map((ms, i) => ms - beats_ms[i]));
+  eq([...gaps].sort(), [344, 345]);
+  const grid = { beats_ms, bars_ms: [], phrases_ms: [] };
+  const verdicts = new Set();
+  for (let cursorMs = 5000; cursorMs < 130000; cursorMs += 370) {
+    verdicts.add(visibleLines(grid, viewWindow(cursorMs, 34.45), 600).some((l) => l.kind === "beat"));
+  }
+  eq(verdicts.size, 1);
+});
+
+Deno.test("lines: the same grid thins the same way at any pixel ratio", () => {
+  const grid = gridOf(70000);
+  const at = (dpr) => sceneOf({ win: viewWindow(32000, 64), widthPx: 300 * dpr, dpr, durationMs: 70000, grid, cues: [] }).lines.map((l) => l.kind);
+  eq(at(2), at(1));
+  eq(at(1).includes("beat"), false);
+  const roomy = (dpr) => sceneOf({ win: viewWindow(8000, 16), widthPx: 1000 * dpr, dpr, durationMs: 70000, grid, cues: [] }).lines.length;
+  eq(roomy(2), roomy(1));
+});
+
+Deno.test("lines: scrolling does not change what is thinned", () => {
+  const grid = gridOf(70000);
+  for (const c of [1000, 20000, 20250, 35000, 50000]) {
+    const kinds = visibleLines(grid, viewWindow(c, 64), 300).map((l) => l.kind);
+    eq(kinds.includes("beat"), false);
+    eq(kinds.includes("bar"), true);
+  }
+});
+
+Deno.test("lines: a track without a grid has empty line lists", () => {
+  eq(gridLines({ grid: null }), NO_LINES);
+  eq(NO_LINES, { beats_ms: [], bars_ms: [], phrases_ms: [] });
+  eq(visibleLines(gridLines({ grid: null }), { fromMs: 0, toMs: 16000 }, 1000), []);
+  const grid = gridOf(1000);
+  eq(gridLines({ grid }), grid);
+});
+
+Deno.test("scene: the pages, lines and cues of a cursor, placed in device px, with the cursor in the middle", () => {
+  const grid = { beats_ms: [100, 600, 1100, 1600, 2100], bars_ms: [100, 2100], phrases_ms: [100] };
+  const cues = [{ at_ms: 1100, kind: "hot", index: 1 }, { at_ms: 1600, kind: "memory", index: null }, { at_ms: 30000, kind: "hot", index: 0 }];
+  const scene = sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid, cues });
+  eq(scene.pages, [{ startSec: 0, endSec: 4, x: 450 }]); // 0 s is 0.9 s into a 4 s window: 450 px of 2000
+  eq(scene.lines, [{ x: 500, kind: "phrase" }, { x: 750, kind: "beat" }, { x: 1000, kind: "beat" }, { x: 1250, kind: "beat" }, { x: 1500, kind: "bar" }]);
+  eq(scene.cues, [{ x: 1000, kind: "hot", text: "B" }, { x: 1250, kind: "memory", text: "" }]); // the cue at 30 s is out of the window
+  eq(scene.head, null); // no preview
+});
+
+Deno.test("scene: the preview playhead is placed like a line when it is in the window, else not at all", () => {
+  const view = (playheadMs) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], playheadMs }).head;
+  eq(view(1600), { x: 1250 });
+  eq(view(0), { x: 450 });
+  eq(view(4000), null); // past the window
+  eq(view(null), null);
+});
+
+/** A grid as the node sends it: beat n at first + round(n * period) (whole ms), the beats from 0 ms on, `before` of them before beat 1. */
+function nodeGrid({ first, bpm, perBar = 4, before = 3, count = 40, source = "rekordbox_stick" }) {
+  const period = 60000 / bpm;
+  const beats_ms = Array.from({ length: before + count }, (_, i) => first + Math.round((i - before) * period));
+  const bpm_hundredths = Math.round(bpm * 100);
+  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths, nano_bpm: bpm_hundredths * 10_000_000, first_beat_ns: first * 1_000_000, beat_one: 0, beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
+}
+
+Deno.test("barBeat: beat 1 is 1.1, beats wrap every beats_per_bar, a beat before 1.1 is 0.4, earlier bars go negative", () => {
+  const grid = nodeGrid({ first: 4000, bpm: 120, before: 8, count: 80 }); // a beat every 500 ms, 8 beats before beat 1
+  const at = (ms) => barBeat(ms, grid);
+  eq(at(4000), "1.1");
+  eq(at(4500), "1.2");
+  eq(at(5500), "1.4");
+  eq(at(6000), "2.1"); // wraps
+  eq(at(4250), "1.1"); // between beats: the beat it is in
+  eq(at(3500), "0.4");
+  eq(at(2000), "0.1");
+  eq(at(1500), "-1.4"); // bars before 1.1 count down through 0 into the negatives
+  eq(at(4000 + 4 * 500 * 16), "17.1");
+  const triple = nodeGrid({ first: 4000, bpm: 120, perBar: 3, before: 8, count: 20 });
+  eq([4000, 5500, 7000].map((ms) => barBeat(ms, triple)), ["1.1", "2.1", "3.1"]);
+});
+
+Deno.test("barBeat: before the first listed beat is the beat before it", () => {
+  const grid = nodeGrid({ first: 1700, bpm: 128, before: 3, count: 4 }); // first listed beat at 294 ms
+  eq(barBeat(grid.beats_ms[0], grid), "0.2"); // 3 beats before 1.1
+  eq(barBeat(0, grid), "0.1"); // before the first listed beat: one more back
+});
+
+Deno.test("barBeat: the readout steps exactly at each drawn beat line of a whole-ms grid", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0, count: 64 }); // 468.75 ms a beat: lines at 156, 625 (624.75 rounded), 1094 ...
+  grid.beats_ms.forEach((line, i) => {
+    const want = Math.floor(i / 4) + 1 + "." + ((i % 4) + 1);
+    eq([i, barBeat(line, grid)], [i, want]); // on the line
+    if (i) eq([i, barBeat(line - 1, grid)], [i, Math.floor((i - 1) / 4) + 1 + "." + (((i - 1) % 4) + 1)]); // a ms before: the previous beat
+  });
+});
+
+Deno.test("barBeat: none when the node gave no lines", () => {
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), first_beat_number: null }), null);
+  eq(barBeat(1000, { ...nodeGrid({ first: 1000, bpm: 120 }), beats_ms: [], first_beat_number: null }), null);
+});
+
+Deno.test("barBeat: a grid anchored before the track counts from the node's first_beat_number", () => {
+  // A 0 ms grid nudged 5 ms earlier: beat 1 at -5 is outside the track; the first line (495) is one beat after it, so 1.2.
+  const nudged = { bpm: 120, beats_per_bar: 4, beats_ms: [495, 995, 1495, 1995, 2495], first_beat_number: 1 };
+  eq(barBeat(495, nudged), "1.2");
+  eq(barBeat(1995, nudged), "2.1");
+  eq(barBeat(0, nudged), "1.1"); // before the first line: the beat it is in, one more back
+});
+
+Deno.test("gridReadout: position, bpm and source; without a grid why there is none", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0 });
+  eq(gridReadout({ grid }, 156), "1.1 · 128.00 BPM · rekordbox stick");
+  eq(gridReadout({ grid: { ...grid, source: "rekordbox_xml" } }, 156), "1.1 · 128.00 BPM · rekordbox xml");
+  eq(gridReadout({ grid: { ...grid, source: "unknown" } }, 156), "1.1 · 128.00 BPM · imported");
+  eq(gridReadout({ grid: { ...grid, first_beat_number: null } }, 156), "128.00 BPM · rekordbox stick"); // no position to give
+  eq(gridReadout({ grid: null }, 156), NO_GRID);
+});
+
+Deno.test("gridReadout: the user's own grid says it was edited in MDMA, whatever its source", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128, before: 0 });
+  eq(gridReadout({ grid: { ...grid, by: "user" } }, 156), "1.1 · 128.00 BPM · edited in MDMA");
+  eq(gridReadout({ grid: { ...grid, by: "user", source: "unknown" } }, 156), "1.1 · 128.00 BPM · edited in MDMA");
+  eq(gridReadout({ grid: { ...grid, by: null } }, 156), "1.1 · 128.00 BPM · rekordbox stick");
+});
+
+Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none; both carry the grid on screen as expect", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 1, step: 1 }, grid), { op: "nudge", ms: -1, expect });
+  eq(gridEdit({ grid: "nudge", dir: 1, n: 10, step: 1 }, grid), { op: "nudge", ms: 10, expect });
+  eq(gridEdit({ grid: "revert" }, grid), { op: "revert", expect });
+  // A bar or phrase start is at the cursor; the expectation names beat 1 as well as the anchor.
+  eq(gridEdit({ grid: "bar" }, grid, 1234.4), { op: "bar", at_ms: 1234, expect });
+  eq(gridEdit({ grid: "phrase" }, { ...grid, beat_one: 3 }, 5000), { op: "phrase", at_ms: 5000, expect: { ...expect, beat_one: 3 } });
+  // A nudge key's step (1 ms, or 10 for the coarse one) multiplies the count: 5L is 50 ms.
+  eq(gridEdit({ grid: "nudge", dir: 1, n: 5, step: 10 }, grid), { op: "nudge", ms: 50, expect });
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 1, step: 10 }, grid), { op: "nudge", ms: -10, expect });
+  eq(gridEdit({ grid: "nudge", dir: -1, n: 3, step: 1 }, grid), { op: "nudge", ms: -3, expect });
+  eq(gridEdit({ grid: "bar" }, null, 10), { op: "bar", at_ms: 10, expect: null });
+  eq(gridEdit({ grid: "revert" }, null), { op: "revert", expect: null });
+  eq(gridEdit({ move: "beat", dir: 1, n: 1 }, grid), null);
+  eq(gridEdit("click", grid), null);
+});
+
+Deno.test("gridEdit: undo and redo name the grid and the cues on screen; the node reads its history, with words for both ends", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  eq(gridEdit({ grid: "undo" }, grid, 0, cues), { op: "undo", expect, seen: cues });
+  eq(gridEdit({ grid: "redo" }, grid, 0, cues), { op: "redo", expect, seen: cues });
+  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null, seen: [] });
+  eq(editRequest({ grid: "undo" }, { grid, cues }, 10), { path: "grid", body: { op: "undo", expect, seen: cues } });
+  eq(gridRefusal({ body: { reason: "nothing_to_undo" } }, { grid: "undo" }), "Nothing to undo");
+  eq(gridRefusal({ body: { reason: "nothing_to_redo" } }, { grid: "redo" }), "Nothing to redo");
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, { grid: "undo" }), "The grid changed elsewhere; shown now");
+  eq([gridEditWhat({ grid: "undo" }), gridEditWhat({ grid: "redo" })], ["undo the edit", "redo the edit"]);
+});
+
+Deno.test("editRequest: a grid key goes to the grid route, every cue key to the cue route echoing the cues shown", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
+  const cues = [{ at_ms: 1234, kind: "hot", label: "Drop", index: 0 }, { at_ms: 900, kind: "memory", label: null, index: null }, { at_ms: 2000, kind: "hot", label: null, index: 2 }];
+  eq(editRequest({ grid: "nudge", dir: 1, n: 2, step: 1 }, { grid, cues }, 10), { path: "grid", body: { op: "nudge", ms: 2, expect } });
+  // Every cue edit is one request: the op, the cursor (the node finds the beat) and the cues shown, echoed.
+  eq(editRequest({ cue: "A" }, { grid, cues }, 3100.4), { path: "cue", body: { op: "hot", slot: 0, at_ms: 3100, seen: cues } });
+  eq(editRequest({ cue: "C" }, { grid, cues }, 5), { path: "cue", body: { op: "hot", slot: 2, at_ms: 5, seen: cues } });
+  eq(editRequest({ cue: "H" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "hot", slot: 7, at_ms: 5, seen: [] } });
+  eq(editRequest({ move: "beat", dir: 1, n: 1 }, { grid, cues }, 0), null);
+  eq(editRequest({ cueEdit: "memory" }, { grid, cues }, 3100.4), { path: "cue", body: { op: "memory", at_ms: 3100, seen: cues } });
+  // A delete names its target: the beat, the memory cue there, or a hot slot (the position is still sent).
+  eq(editRequest({ cueEdit: "delete", target: "beat" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "delete", target: "beat", at_ms: 5, seen: [] } });
+  eq(editRequest({ cueEdit: "delete", target: "memory" }, { grid, cues }, 5), { path: "cue", body: { op: "delete", target: "memory", at_ms: 5, seen: cues } });
+  eq(editRequest({ cueEdit: "delete", target: { hot: "A" } }, { grid, cues }, 7.2), { path: "cue", body: { op: "delete", target: { hot: 0 }, at_ms: 7, seen: cues } });
+  eq(editRequest({ cueEdit: "delete", target: { hot: "H" } }, { grid, cues }, 7), { path: "cue", body: { op: "delete", target: { hot: 7 }, at_ms: 7, seen: cues } });
+});
+
+Deno.test("the words of mm and the d prefix: what they are called and why they were refused", () => {
+  const [beat, memory, hotC] = [{ cueEdit: "delete", target: "beat" }, { cueEdit: "delete", target: "memory" }, { cueEdit: "delete", target: { hot: "C" } }];
+  eq([gridEditWhat({ cueEdit: "memory" }), gridEditWhat(beat), gridEditWhat(memory), gridEditWhat(hotC)], ["set the memory cue", "delete your cue", "delete your memory cue", "delete your hot cue C"]);
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, beat), "No cue of yours here");
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, memory), "No memory cue of yours here");
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotC), "No hot cue C of yours");
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, beat), "The cue changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { cueEdit: "memory" }), "No beat grid to set a cue on");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, beat), "No beat grid for cues");
+  eq(changesGrid({ cueEdit: "memory" }), false);
+});
+
+Deno.test("a cue's words: what it is called, why it was refused, and a hot cue set does not restart a preview", () => {
+  const cue = { cue: "A" };
+  eq(gridEditWhat(cue), "set the hot cue");
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, cue), "The cue changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, cue), "No beat grid to set a cue on");
+  eq(gridRefusal({ body: { error: "boom" } }, cue), null);
+  // The 409 carries the grid and the cues that show now, like a grid edit's.
+  const cues = [{ at_ms: 3100, kind: "hot", label: null, index: 0 }];
+  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: { first_beat_ms: 7 }, cues } } }), { grid: { first_beat_ms: 7 }, cues });
+  eq(changesGrid(cue), false);
+  eq(changesGrid({ grid: "nudge", dir: 1, n: 1 }), true);
+});
+
+Deno.test("editShown: the grid and the cues the node says show after an edit, from a 200 or a 409", () => {
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  eq(editShown({ ok: true, value: { grid: { first_beat_ms: 5 }, cues } }), { grid: { first_beat_ms: 5 }, cues });
+  eq(editShown({ ok: false, error: { body: { reason: "grid_changed", grid: { first_beat_ms: 7 }, cues } } }), { grid: { first_beat_ms: 7 }, cues });
+  eq(editShown({ ok: true, value: { grid: null, cues: [] } }), { grid: null, cues: [] }); // no grid is a grid to draw
+  eq(editShown({ ok: false, error: { body: { error: "boom" } } }).grid, undefined); // nothing to redraw
+  eq(editShown({ ok: false, error: null }).grid, undefined);
+});
+
+Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
+  const nudge = { grid: "nudge", dir: 1, n: 1 };
+  const revert = { grid: "revert" };
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, nudge), "The grid changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, nudge), "No beat grid to shift");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, revert), "No beat grid to revert");
+  eq(gridRefusal({ body: { reason: "nothing_beneath" } }, revert), "Nothing to revert to: this is the only grid");
+  eq(gridRefusal({ body: { error: "boom" } }, nudge), null);
+  eq(gridRefusal(null, nudge), null);
+  eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
+  eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set the phrase start"]);
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { grid: "bar" }), "No beat grid to set a start on");
+});
+
+Deno.test("barBeat: with beat 1 off the anchor the node's first_beat_number counts from beat 1, so the readout is 1.1 on it", () => {
+  // Beats every 500 ms from 100; beat 1 on lattice index 3 (1600 ms): the first line (100) is 3 beats before it.
+  const grid = { bpm: 120, beats_per_bar: 4, beat_one: 3, beats_ms: [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100], first_beat_number: -3 };
+  eq([100, 1100, 1600, 2100, 3600, 4100].map((ms) => barBeat(ms, grid)), ["0.2", "0.4", "1.1", "1.2", "2.1", "2.2"]);
+});
+
+Deno.test("restartAfterEdit: a playing preview starts again after a grid edit only when the click is on", () => {
+  eq(restartAfterEdit({ click: true, mine: true, previewing: false }), true);
+  eq(restartAfterEdit({ click: true, mine: false, previewing: true }), true);
+  eq(restartAfterEdit({ click: true, mine: false, previewing: false }), false); // nothing plays
+  eq(restartAfterEdit({ click: false, mine: true, previewing: true }), false); // nothing audible changed
+});
+
+Deno.test("scene: beat 1 is placed when it is in the window, else not at all", () => {
+  const at = (beat_one_ms) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: { ...NO_LINES, beat_one_ms }, cues: [] }).beatOne;
+  eq(at(1600), { x: 1250 });
+  eq(at(30000), null); // out of the window
+  eq(at(null), null); // no grid
+  eq(at(undefined), null);
+});
+
+Deno.test("preview intent: Space starts when nothing previews, pauses a preview that plays and resumes one that is paused", () => {
+  const d = (mine, previewing, paused) => previewDecision({ mine, previewing, paused, pending: false }, "toggle");
+  eq([d(false, false, false), d(true, true, false), d(false, true, false)], ["start", "pause", "pause"]); // a preview from a list is paused too
+  eq([d(true, true, true), d(false, true, true)], ["resume", "resume"]);
+  eq(d(true, false, false), "start"); // ours once, but the node says nothing previews now: start again
+});
+
+Deno.test("preview intent: while a Space request is out (start, pause or resume) another Space does nothing", () => {
+  for (const mine of [false, true]) for (const previewing of [false, true]) for (const paused of [false, true]) eq(previewDecision({ mine, previewing, paused, pending: true }, "toggle"), "none");
+  eq(previewDecision({ mine: true, previewing: false, paused: false, pending: true }, "close"), "stop"); // leaving is not a Space
+});
+
+Deno.test("afterPause: the node's paused answer moves the cursor there and keeps where it was for ''", () => {
+  const paused = { state: "paused", now: "h1", preview: { back_to: null }, position: { hash: "h1", position_ms: 52000 } };
+  const at = afterPause({ cursorMs: 1000, back: null }, paused, "h1");
+  eq(at, { cursorMs: 52000, back: 1000 });
+  eq(jumpTarget(CUES, at.back, "back"), 1000);
+  eq(jumpTo(at.cursorMs, jumpTarget(CUES, at.back, "back")), { cursorMs: 1000, back: 52000 });
+});
+
+Deno.test("afterPause: an answer that is still playing (the pause was replaced or refused), or a position of another track, changes nothing", () => {
+  const before = { cursorMs: 1000, back: 7 };
+  const playing = { state: "playing", now: "h1", preview: { back_to: null }, position: { hash: "h1", position_ms: 52000 } };
+  eq(afterPause(before, playing, "h1"), before);
+  const other = { ...playing, state: "paused", position: { hash: "h2", position_ms: 52000 } };
+  eq(afterPause(before, other, "h1"), before);
+  eq(afterPause(before, { ...other, position: null }, "h1"), before);
+  eq(afterPause(before, { ...playing, state: "paused", now: "h2", position: { hash: "h1", position_ms: 5 } }, "h1"), before); // not this track's preview
+});
+
+Deno.test("preview intent: leaving stops only what the editor started (even before the node has answered); a preview from a list plays on", () => {
+  const d = (mine, previewing) => previewDecision({ mine, previewing, paused: false }, "close");
+  eq([d(false, false), d(true, false), d(false, true), d(true, true)], ["none", "stop", "none", "stop"]);
+});
+
+Deno.test("preview intent: after the start's answer the editor owns the preview only while the node says it plays", () => {
+  const a = (mine, ok, previewing) => afterStart({ mine, ok, previewing });
+  eq(a(true, true, true), { mine: true, confirmed: true });
+  eq(a(true, true, false), { mine: false, confirmed: false }); // accepted but already gone or replaced: not ours to stop
+  eq(a(true, false, false), { mine: false, confirmed: false }); // refused
+  eq(a(false, true, true), { mine: false, confirmed: false }); // stopped before the answer: unchanged
+  eq(a(false, true, false), { mine: false, confirmed: false });
+});
+
+Deno.test("click: c flips the metronome, and restarts the preview only when one plays (the editor's or the node's)", () => {
+  const c = (click, mine, previewing) => toggleClick({ click, mine, previewing, hasGrid: true });
+  eq(c(false, false, false), { click: true, restart: false, refused: false }); // nothing plays: only the setting changes
+  eq(c(true, false, false), { click: false, restart: false, refused: false });
+  eq(c(false, true, false), { click: true, restart: true, refused: false }); // started, the node has not answered yet
+  eq(c(false, false, true), { click: true, restart: true, refused: false });
+  eq(c(true, true, true), { click: false, restart: true, refused: false }); // off again: restarts without the click
+});
+
+Deno.test("click: toggling twice is the setting it was", () => {
+  const once = toggleClick({ click: false, mine: false, previewing: false, hasGrid: true });
+  eq(toggleClick({ ...once, mine: false, previewing: false, hasGrid: true }).click, false);
+});
+
+Deno.test("click: on a track with no grid c is refused and changes nothing, even with a preview playing; off is always allowed", () => {
+  eq(toggleClick({ click: false, mine: true, previewing: true, hasGrid: false }), { click: false, restart: false, refused: true });
+  eq(toggleClick({ click: true, mine: true, previewing: true, hasGrid: false }), { click: false, restart: true, refused: false });
+  eq(NO_GRID_FOR_CLICK, "No beat grid to click along with");
+});
+
+Deno.test("playhead: the preview's position while this track is the one previewing, else none", () => {
+  const player = (now, preview) => ({ now, preview });
+  eq(playheadMs(player("a", { back_to: null }), "a", 4200), 4200);
+  eq(playheadMs(player("a", null), "a", 4200), null); // playing, not previewing
+  eq(playheadMs(player("b", { back_to: null }), "a", 4200), null); // another track previews
+  eq(playheadMs(null, "a", 4200), null);
+});
+
+Deno.test("smoothPlayhead: the first frame is the prediction; no target draws nothing", () => {
+  eq(smoothPlayhead(null, 5000, 16), { shown: 5000, target: 5000 });
+  eq(smoothPlayhead({ shown: 5000, target: 5000 }, null, 16), null);
+});
+
+Deno.test("smoothPlayhead: follows a target that advances at the clock's pace exactly", () => {
+  let s = { shown: 5000, target: 5000 };
+  for (let i = 1; i <= 50; i++) s = smoothPlayhead(s, 5000 + i * 16, 16);
+  eq(s, { shown: 5800, target: 5800 });
+});
+
+Deno.test("smoothPlayhead: a correction from a new node position eases in, never a jump, and converges", () => {
+  let s = { shown: 5016, target: 5016 };
+  const before = s.shown;
+  let target = 4932; // the node says we are 100 ms ahead (the clock was 84 behind after its own 16 ms)
+  s = smoothPlayhead(s, target, 16);
+  eq(Math.abs(s.shown - before) < 20, true); // moved a frame's worth, not by the 84 ms
+  for (let i = 0; i < 100; i++) {
+    target += 16;
+    s = smoothPlayhead(s, target, 16);
+  }
+  eq(Math.abs(s.shown - target) < 1, true);
+  let ahead = { shown: 5000, target: 5000 }; // and a clock that is behind: the head moves on at most the frame's time plus its share
+  ahead = smoothPlayhead(ahead, 5116, 16);
+  eq(ahead.shown > 5016 && ahead.shown < 5116, true);
+});
+
+Deno.test("smoothPlayhead: a frozen target (paused or stalled) stops the head on it within about a time constant", () => {
+  let s = { shown: 5100, target: 5000 }; // the head was 100 ms ahead of where the clock froze
+  for (let i = 0; i < 10; i++) s = smoothPlayhead(s, 5000, 16);
+  eq(s.shown - 5000 < 100 * Math.exp(-0.8) + 1, true); // 160 ms: about one tau
+  for (let i = 0; i < 50; i++) s = smoothPlayhead(s, 5000, 16);
+  eq(Math.abs(s.shown - 5000) < 1, true);
+});
+
+Deno.test("smoothPlayhead: a big difference (seek, restart) snaps, and so does a long gap between frames", () => {
+  eq(smoothPlayhead({ shown: 5000, target: 5000 }, 60000, 16).shown, 60000);
+  eq(smoothPlayhead({ shown: 60000, target: 60000 }, 0, 16).shown, 0);
+  eq(smoothPlayhead({ shown: 5100, target: 5000 }, 5000, 100000).shown, 5000); // a hidden tab
+});
+
+Deno.test("windowOf: centred on the view's centre, nothing else", () => {
+  eq(windowOf({ viewMs: 5000, zoomSec: 4 }), viewWindow(5000, 4));
+  eq(windowOf({ viewMs: 0, zoomSec: 4 }), viewWindow(0, 4));
+});
+
+Deno.test("followPlayhead: only a playing preview writes the view's centre", () => {
+  eq(followPlayhead(30000, 10000, true), 10000);
+  eq(followPlayhead(30000, 10000, false), 30000); // paused: a seek that lands late does not undo a scroll
+  eq(followPlayhead(30000, null, true), 30000);
+  eq(followPlayhead(30000, undefined, false), 30000);
+});
+
+/** The editor's view state: viewMs is the one centre; scrolls write it, the playhead only while it plays (editor.js does the same). */
+function scrolling() {
+  const s = { cursorMs: 10000, viewMs: 10000, head: /** @type {number | null} */ (10000), playing: false, wheel: NO_WHEEL };
+  const centre = () => s.viewMs;
+  const rect = () => overviewRect(windowOf({ viewMs: s.viewMs, zoomSec: 16 }), 200000);
+  const wheel = (deltaY) => {
+    const out = wheelStep(s.wheel, { ...TICK, deltaY, baseMs: centre(), durationMs: 200000 });
+    s.wheel = out.state;
+    s.cursorMs = s.viewMs = out.scrubTo;
+  };
+  const idle = () => (s.wheel = wheelStep(s.wheel, { type: "idle" }).state);
+  const playhead = (ms) => {
+    s.head = ms;
+    s.viewMs = followPlayhead(s.viewMs, ms, s.playing);
+  };
+  return { s, centre, rect, wheel, idle, playhead };
+}
+
+Deno.test("scroll: wheel gestures in a row accumulate and leave the original window", () => {
+  const v = scrolling();
+  for (let i = 0; i < 5; i++) {
+    v.wheel(100); // +1600 ms
+    v.idle();
+  }
+  eq(v.centre(), 18000);
+  eq(v.rect(), { from_ms: 10000, to_ms: 26000 });
+});
+
+Deno.test("scroll: the overview box is the zoom view's range after each scroll", () => {
+  const v = scrolling();
+  for (let i = 1; i <= 4; i++) {
+    v.wheel(100);
+    v.idle();
+    eq(v.rect(), overviewRect(viewWindow(10000 + 1600 * i, 16), 200000));
+  }
+});
+
+Deno.test("scroll: a wheel after a drag continues from the drag's end", () => {
+  const v = scrolling();
+  const [, { scrubTo }] = gesture([{ type: "down", x: 500, baseMs: v.centre() }, move(400)]); // 10000 + 1600
+  v.s.cursorMs = v.s.viewMs = scrubTo;
+  eq(v.centre(), 11600);
+  v.wheel(100);
+  eq(v.centre(), 13200);
+  eq(v.rect(), overviewRect(viewWindow(13200, 16), 200000));
+});
+
+Deno.test("scroll: while playing the view follows the playhead", () => {
+  const v = scrolling();
+  v.s.playing = true;
+  v.playhead(10500);
+  v.playhead(11000);
+  eq(v.centre(), 11000);
+  eq(v.rect(), overviewRect(viewWindow(11000, 16), 200000));
+});
+
+Deno.test("scroll: while paused a late playhead update does not move the view", () => {
+  const v = scrolling(); // paused
+  v.wheel(100);
+  v.idle();
+  v.playhead(10000); // the seek has not landed, or lands late
+  v.playhead(11600);
+  eq(v.centre(), 11600);
+  v.wheel(100);
+  v.playhead(10000);
+  eq(v.centre(), 13200);
+  v.idle();
+  v.wheel(100); // the next gesture continues from the scroll, not from the playhead
+  eq(v.centre(), 14800);
+});
+
+Deno.test("scene: the cursor is placed where it is in the window, and not when the view follows a playhead away from it", () => {
+  const at = (centre, cursorMs) => sceneOf({ win: viewWindow(centre, 4), widthPx: 2000, dpr: 2, durationMs: 50000, grid: NO_LINES, cues: [], cursorMs }).cursor;
+  eq(at(1100, 1100), { x: 1000 }); // not previewing: the middle, as before
+  eq(at(9000, 1100), null); // the view follows the playhead far from the cursor
+  eq(at(1500, 1100)?.x < 1000, true);
+});

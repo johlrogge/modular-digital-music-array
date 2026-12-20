@@ -26,7 +26,7 @@ pub(crate) fn list(ctx: &Ctx) -> Result<()> {
     let library = ctx.node().library()?;
     let files = library.inbox_queue().map_err(library_error)?;
 
-    // What the conversion worker says of the files it holds (AIFF, ADR-037). A node
+    // What the ingest worker says of the files it holds (every new file, ADR-037). A node
     // that cannot say is not an error: the list is still the list.
     let conversions = library.status().map(|s| s.conversions).unwrap_or_default();
     // Finished files are gone from the inbox: they are listed apart.
@@ -47,7 +47,7 @@ pub(crate) fn list(ctx: &Ctx) -> Result<()> {
         }
     }
     if !finished.is_empty() {
-        println!("Recently converted:");
+        println!("Recently ingested:");
         for c in finished {
             println!("  {}  [{}]", c.path.as_str(), c.state);
         }
@@ -74,7 +74,7 @@ const POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Where a file's conversion is, from the worker's status.
 #[derive(Debug, PartialEq, Eq)]
-enum Progress<'a> {
+pub(crate) enum Progress<'a> {
     /// Queued, converting or waiting to retry (or in a state this client does not know).
     Working,
     /// Stored (`Done`) or given up on (`Failed`).
@@ -91,7 +91,7 @@ pub(crate) fn conversion_at<'a>(
     conversions.iter().find(|c| c.path == *path)
 }
 
-fn progress<'a>(conversions: &'a [InboxConversion], file: &InboxPath) -> Progress<'a> {
+pub(crate) fn progress<'a>(conversions: &'a [InboxConversion], file: &InboxPath) -> Progress<'a> {
     match conversion_at(conversions, file) {
         Some(InboxConversion {
             state: state @ (ConversionState::Done { .. } | ConversionState::Failed { .. }),
@@ -102,6 +102,73 @@ fn progress<'a>(conversions: &'a [InboxConversion], file: &InboxPath) -> Progres
     }
 }
 
+/// How many failed status polls in a row end the wait.
+const STATUS_FAILURES: u32 = 3;
+
+/// What [`wait_for_conversions`] left: the files still held when it stopped, and why it
+/// stopped early (the status could not be read), if it did.
+pub(crate) struct Left<K> {
+    pub(crate) files: Vec<(K, InboxPath)>,
+    pub(crate) error: Option<String>,
+}
+
+/// Poll `status` (the worker's status) until the worker is done with every one of `files`
+/// (each with a label `K` of the caller's), calling `ended(label, progress)` as each ends:
+/// stored, failed, or no longer reported. `pause` goes between polls. With `stall_polls`,
+/// it gives up after that many polls in a row in which no file ended (what is left is
+/// returned); without, it waits as long as the worker holds a file.
+pub(crate) fn wait_for_conversions<K>(
+    mut files: Vec<(K, InboxPath)>,
+    status: &dyn Fn() -> std::result::Result<Vec<InboxConversion>, String>,
+    pause: &dyn Fn(),
+    stall_polls: Option<u32>,
+    mut ended: impl FnMut(&K, Progress<'_>),
+) -> Left<K> {
+    let mut stalled = 0;
+    let mut failures = 0;
+    while !files.is_empty() {
+        let conversions = match status() {
+            Ok(conversions) => {
+                failures = 0;
+                conversions
+            }
+            // One failed poll is a hiccup (a busy node, a dropped packet); the error is
+            // given up on only when it repeats.
+            Err(e) => {
+                failures += 1;
+                if failures >= STATUS_FAILURES {
+                    return Left {
+                        files,
+                        error: Some(e),
+                    };
+                }
+                pause();
+                continue;
+            }
+        };
+        let before = files.len();
+        files.retain(|(label, at)| match progress(&conversions, at) {
+            Progress::Working => true,
+            end => {
+                ended(label, end);
+                false
+            }
+        });
+        stalled = if files.len() == before {
+            stalled + 1
+        } else {
+            0
+        };
+        if stall_polls.is_some_and(|limit| stalled > limit) {
+            break;
+        }
+        if !files.is_empty() {
+            pause();
+        }
+    }
+    Left { files, error: None }
+}
+
 /// Poll `conversions` (the worker's status) until the worker is done with `file`,
 /// and print how it ended.
 fn wait_for_conversion(
@@ -109,20 +176,29 @@ fn wait_for_conversion(
     file: &InboxPath,
     list_command: &str,
 ) -> Result<()> {
-    loop {
-        let conversions = conversions()?;
-        match progress(&conversions, file) {
-            Progress::Working => std::thread::sleep(POLL),
-            Progress::Ended(ConversionState::Done { hash, warnings }) => {
-                println!("Success: {}", hash.as_str());
-                for warning in warnings {
-                    println!("Warning: {}", warning);
+    let mut outcome = Ok(());
+    let left = wait_for_conversions(
+        vec![((), file.clone())],
+        &|| conversions().map_err(|e| e.to_string()),
+        &|| std::thread::sleep(POLL),
+        None,
+        |(), end| {
+            outcome = match end {
+                Progress::Ended(ConversionState::Done { hash, warnings, .. }) => {
+                    println!("Success: {}", hash.as_str());
+                    for warning in warnings {
+                        println!("Warning: {}", warning);
+                    }
+                    Ok(())
                 }
-                return Ok(());
-            }
-            Progress::Ended(state) => return Err(eyre!("{}", state)),
-            Progress::Unknown => return Err(no_longer_reported(file, list_command)),
-        }
+                Progress::Ended(state) => Err(eyre!("{}", state)),
+                _ => Err(no_longer_reported(file, list_command)),
+            };
+        },
+    );
+    match left.error {
+        Some(e) => Err(eyre!("{e}")),
+        None => outcome,
     }
 }
 
@@ -155,7 +231,7 @@ fn ingest_failed(message: &str) -> color_eyre::Report {
     eyre!("Failed: {}", message)
 }
 
-/// Wait for a conversion in the background (an AIFF) to end, and show how it ended
+/// Wait for the ingest, which the node runs in the background, to end, and show how it ended
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
 #[arg(long = "wait")]
 pub(crate) struct Wait(pub bool);
@@ -339,6 +415,7 @@ mod tests {
             state: ConversionState::Done {
                 hash: library_ipc_client::ContentHash::new("sha256:abc"),
                 warnings: Vec::new(),
+                already_in_library: false,
             },
         };
         assert_eq!(
@@ -373,6 +450,7 @@ mod tests {
         let done = ConversionState::Done {
             hash: ContentHash::new("sha256:abc"),
             warnings: Vec::new(),
+            already_in_library: false,
         };
         let failed = ConversionState::Failed {
             message: "gave up".into(),

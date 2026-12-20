@@ -6,7 +6,7 @@
 //!
 //! - Entry `i` covers frames `[floor(i*rate/150), floor((i+1)*rate/150))`.
 //! - The number of entries is `ceil(frames*150/rate)`, in integer arithmetic.
-//! - Each frame is first averaged over its channels, (L+R)/2 (the mono sum, which is what
+//! - Each frame is first averaged over its channels, (L+R)/2 (the mid, which is what
 //!   rekordbox draws and cdj-media 0.2.0 is calibrated on).
 //! - `peak[i]` is the largest `|mean|` of the window, linear, 1.0 at full scale. `low`, `mid`
 //!   and `high` are the same measure after splitting the mean into bands.
@@ -15,6 +15,9 @@
 //! - Values are clamped to `0.0..=1.0` (a filter can overshoot full scale).
 
 mod filter;
+#[doc(hidden)]
+pub mod signals;
+pub mod spectrum;
 
 use filter::Biquad;
 
@@ -65,7 +68,7 @@ pub struct Envelope {
 }
 
 impl Envelope {
-    /// The largest `|sample|` of each window, over all channels.
+    /// The largest `|mid|` of each window (the mean of the channels).
     pub fn peak(&self) -> &[f32] {
         &self.peak
     }
@@ -110,38 +113,126 @@ pub fn window_start(index: u64, rate: SampleRate) -> u64 {
 }
 
 /// The envelope of interleaved `samples` (a trailing partial frame is ignored). Peak and bands
-/// are of the mono sum; the RMS is over every sample of every channel.
+/// are of the mid (the mean of the channels); the RMS is over every sample of every channel.
 pub fn envelope(samples: &[f32], channels: Channels, rate: SampleRate) -> Envelope {
     let mut builder = EnvelopeBuilder::new(channels, rate);
     builder.push(samples);
     builder.finish()
 }
 
+/// Cuts chunks of interleaved samples into frames. A chunk may end in the middle of a frame; the
+/// rest of it is kept for the next chunk. A trailing partial frame is never delivered.
+#[derive(Debug, Default)]
+pub(crate) struct Interleaved {
+    channels: usize,
+    /// The samples of a frame that a chunk ended in the middle of.
+    partial: Vec<f32>,
+}
+
+impl Interleaved {
+    pub(crate) fn new(channels: Channels) -> Self {
+        Self {
+            channels: channels.get(),
+            partial: Vec::new(),
+        }
+    }
+
+    /// Call `on_frame` with each whole frame of `samples`, in order.
+    pub(crate) fn push(&mut self, samples: &[f32], mut on_frame: impl FnMut(&[f32])) {
+        let mut samples = samples;
+        if !self.partial.is_empty() {
+            let missing = self.channels - self.partial.len();
+            let (head, rest) = samples.split_at(missing.min(samples.len()));
+            self.partial.extend_from_slice(head);
+            samples = rest;
+            if self.partial.len() < self.channels {
+                return;
+            }
+            let frame = std::mem::take(&mut self.partial);
+            on_frame(&frame);
+        }
+        let mut frames = samples.chunks_exact(self.channels);
+        for frame in frames.by_ref() {
+            on_frame(frame);
+        }
+        self.partial.extend_from_slice(frames.remainder());
+    }
+}
+
+/// The mid of a frame: the mean of its channels, as f32 (the precision the mono file of the same
+/// mean would have). Shared by the envelope and the spectrum. A mean that is not finite (a
+/// sample that is NaN or infinite) is silence, 0.0, so it cannot poison the filters.
+pub(crate) fn mid(frame: &[f32]) -> f32 {
+    finite_mid(frame).unwrap_or(0.0)
+}
+
+/// The mid of a frame, or `None` when the frame is silence because its mean is not finite.
+/// The one place that decides that.
+pub(crate) fn finite_mid(frame: &[f32]) -> Option<f32> {
+    let mean = (frame.iter().map(|s| f64::from(*s)).sum::<f64>() / frame.len() as f64) as f32;
+    mean.is_finite().then_some(mean)
+}
+
+/// Where the entries' windows end: entry `i` is open until the frame [`window_start`]`(i + 1)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowClock {
+    rate: SampleRate,
+    /// Entries closed so far.
+    closed: usize,
+    /// The frame the open entry ends at (exclusive).
+    open_end: u64,
+}
+
+impl WindowClock {
+    pub(crate) fn new(rate: SampleRate) -> Self {
+        Self {
+            rate,
+            closed: 0,
+            open_end: window_start(1, rate),
+        }
+    }
+
+    /// Whether the open entry ends at or before frame `next` (the frame about to be fed).
+    pub(crate) fn due(&self, next: u64) -> bool {
+        next >= self.open_end
+    }
+
+    /// The open entry is closed: the next one opens.
+    pub(crate) fn advance(&mut self) {
+        self.closed += 1;
+        self.open_end = window_start(self.closed as u64 + 1, self.rate);
+    }
+
+    /// Entries closed so far, which is also the index of the open one.
+    pub(crate) fn closed(&self) -> usize {
+        self.closed
+    }
+}
+
 /// Builds an [`Envelope`] from chunks of interleaved samples, so a whole track need not be in
 /// memory. A chunk may end in the middle of a frame.
 pub struct EnvelopeBuilder {
-    channels: usize,
+    input: Interleaved,
     rate: SampleRate,
-    /// The band filters, run once on the mono sum.
-    filters: ChannelFilters,
-    /// The samples of a frame that a chunk ended in the middle of.
-    partial: Vec<f32>,
+    channels: usize,
+    /// The band filters, run once on the mid.
+    filters: BandFilters,
     /// Frames fed so far.
     frames: u64,
-    /// The entry being filled, and the frame it ends at (exclusive).
+    /// The entry being filled.
     open: Window,
-    open_end: u64,
+    clock: WindowClock,
     done: Envelope,
 }
 
-/// The band filters of one channel.
-struct ChannelFilters {
+/// The low, mid and high band filters, which run on the mid.
+struct BandFilters {
     low: Biquad,
     mid: [Biquad; 2],
     high: Biquad,
 }
 
-impl ChannelFilters {
+impl BandFilters {
     fn new(rate: SampleRate) -> Self {
         let hz = f64::from(rate.get());
         let low = f64::from(LOW_CROSSOVER_HZ);
@@ -169,13 +260,13 @@ struct Window {
 impl EnvelopeBuilder {
     pub fn new(channels: Channels, rate: SampleRate) -> Self {
         Self {
-            channels: channels.get(),
+            input: Interleaved::new(channels),
             rate,
-            filters: ChannelFilters::new(rate),
-            partial: Vec::new(),
+            channels: channels.get(),
+            filters: BandFilters::new(rate),
             frames: 0,
             open: Window::default(),
-            open_end: window_start(1, rate),
+            clock: WindowClock::new(rate),
             done: Envelope {
                 peak: Vec::new(),
                 low: Vec::new(),
@@ -188,46 +279,34 @@ impl EnvelopeBuilder {
 
     /// Feed the next interleaved samples.
     pub fn push(&mut self, samples: &[f32]) {
-        let mut samples = samples;
-        if !self.partial.is_empty() {
-            let missing = self.channels - self.partial.len();
-            let (head, rest) = samples.split_at(missing.min(samples.len()));
-            self.partial.extend_from_slice(head);
-            samples = rest;
-            if self.partial.len() < self.channels {
-                return;
-            }
-            let frame = std::mem::take(&mut self.partial);
-            self.frame(&frame);
-        }
-        let mut frames = samples.chunks_exact(self.channels);
-        for frame in frames.by_ref() {
-            self.frame(frame);
-        }
-        self.partial.extend_from_slice(frames.remainder());
+        // The input holds the partial frame while `self` takes the whole ones.
+        let mut input = std::mem::take(&mut self.input);
+        input.push(samples, |frame| self.frame(frame));
+        self.input = input;
     }
 
     fn frame(&mut self, frame: &[f32]) {
         // Close the entries that end at or before this frame (more than one only when
         // the rate is below 150 Hz, when a window can be empty).
-        while self.frames >= self.open_end {
+        while self.clock.due(self.frames) {
             self.close();
         }
         let open = &mut self.open;
-        // The signal that feeds the peak and the filters: the mean of the channels, as f32 (the
-        // precision the mono file of the same mean would have).
-        let mean = (frame.iter().map(|s| f64::from(*s)).sum::<f64>() / frame.len() as f64) as f32;
-        let x = f64::from(mean);
+        // The signal that feeds the peak and the filters: the mid.
+        let mid = finite_mid(frame);
+        let x = f64::from(mid.unwrap_or(0.0));
         let filters = &mut self.filters;
         open.peak = open.peak.max(x.abs());
         open.low = open.low.max(filters.low.process(x).abs());
         let band = filters.mid[0].process(x);
         open.mid = open.mid.max(filters.mid[1].process(band).abs());
         open.high = open.high.max(filters.high.process(x).abs());
-        // The RMS is over every sample of every channel.
-        for sample in frame {
-            let x = f64::from(*sample);
-            open.sum_sq += x * x;
+        // The RMS is over every sample of every channel; a silent frame adds 0 but is counted.
+        if mid.is_some() {
+            for sample in frame {
+                let x = f64::from(*sample);
+                open.sum_sq += x * x;
+            }
         }
         open.frames += 1;
         self.frames += 1;
@@ -248,8 +327,7 @@ impl EnvelopeBuilder {
         done.mid.push(unit(window.mid));
         done.high.push(unit(window.high));
         done.rms.push(unit(rms));
-        let next = done.peak.len() as u64 + 1;
-        self.open_end = window_start(next, self.rate);
+        self.clock.advance();
     }
 
     /// Frames fed so far.
@@ -272,31 +350,39 @@ fn unit(value: f64) -> f32 {
     value.clamp(0.0, 1.0) as f32
 }
 
+/// Helpers shared by the tests of this crate.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_support {
+    use super::{Channels, SampleRate};
 
-    fn rate(hz: u32) -> SampleRate {
+    pub(crate) fn rate(hz: u32) -> SampleRate {
         SampleRate::new(hz).unwrap()
     }
 
-    fn mono() -> Channels {
+    pub(crate) fn mono() -> Channels {
         Channels::new(1).unwrap()
     }
 
-    fn stereo() -> Channels {
+    pub(crate) fn stereo() -> Channels {
         Channels::new(2).unwrap()
     }
 
     /// A sine of `amplitude`, computed in f64 and then cast.
-    fn sine(hz: f64, rate_hz: u32, seconds: u32, amplitude: f64) -> Vec<f32> {
-        (0..rate_hz * seconds)
+    pub(crate) fn sine(hz: f64, rate_hz: u32, seconds: impl Into<f64>, amplitude: f64) -> Vec<f32> {
+        let frames = (f64::from(rate_hz) * seconds.into()) as u32;
+        (0..frames)
             .map(|n| {
                 let phase = std::f64::consts::TAU * hz * f64::from(n) / f64::from(rate_hz);
                 (amplitude * phase.sin()) as f32
             })
             .collect()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{mono, rate, sine, stereo};
+    use super::*;
 
     /// The largest value after the first half: past the filters' start-up.
     fn settled_max(plane: &[f32]) -> f32 {
@@ -325,11 +411,8 @@ mod tests {
             for frames in frames_list {
                 let count = entry_count(frames, rate(r)) as u64;
                 // The formula, written out: the entries are as many as hold every frame.
-                assert_eq!(
-                    count,
-                    (frames * 150).div_ceil(u64::from(r)),
-                    "{frames} @ {r}"
-                );
+                let written_out = (frames * 150).div_ceil(u64::from(r));
+                assert_eq!(count, written_out, "{frames} @ {r}");
                 // Cross-check against the window formula: the last entry has frames in it,
                 // and the one after it starts at or past the end.
                 if frames > 0 {
@@ -384,6 +467,32 @@ mod tests {
         assert_eq!(e.len(), 5);
         assert_eq!(e.peak(), [0.0, 0.5, 0.25, 0.0, 0.75]);
         assert_eq!(e.rms(), [0.0, 0.5, 0.25, 0.0, 0.75]);
+    }
+
+    #[test]
+    fn a_frame_that_is_not_finite_is_silence_and_does_not_poison_the_filters() {
+        // 44.1 kHz: windows start at 0, 294, 588, 882. NaN is in entry 1, infinity in entry 3,
+        // each in an otherwise silent window; a tone follows.
+        let mut samples = vec![0.0f32; 44_100];
+        samples[500] = f32::NAN;
+        samples[1000] = f32::INFINITY;
+        samples[1001] = f32::NEG_INFINITY;
+        samples.extend(sine(1000.0, 44_100, 1, 0.5));
+        let e = envelope(&samples, mono(), rate(44_100));
+        assert_eq!(e.peak()[1], 0.0);
+        assert_eq!(e.peak()[3], 0.0);
+        for plane in [e.peak(), e.low(), e.mid(), e.high(), e.rms()] {
+            assert!(plane.iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(e.rms()[1], 0.0);
+        assert_eq!(e.rms()[3], 0.0);
+        // The tone is still there at the end.
+        assert!(settled_max(e.mid()) > 0.4);
+        // A stereo frame with one non-finite sample is silence too, not half of the other.
+        let e = envelope(&[f32::NAN, 0.5, 0.25, 0.25], stereo(), rate(44_100));
+        assert_eq!(e.peak(), [0.25]);
+        // The silent frame is counted: the RMS is sqrt(0.125 / 4), over both frames' four samples.
+        assert!((e.rms()[0] - (0.125f32 / 4.0).sqrt()).abs() < 1e-6);
     }
 
     #[test]
@@ -453,10 +562,8 @@ mod tests {
     fn the_rms_of_a_full_scale_sine_is_one_over_root_two() {
         let e = envelope(&whole_periods(1.0), mono(), rate(44_100));
         for rms in e.rms() {
-            assert!(
-                (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.005,
-                "{rms}"
-            );
+            let off = (rms - std::f32::consts::FRAC_1_SQRT_2).abs();
+            assert!(off < 0.005, "{rms}");
         }
     }
 
@@ -581,6 +688,33 @@ mod tests {
         assert_eq!(sum.low(), want.low());
         assert_eq!(sum.mid(), want.mid());
         assert_eq!(sum.high(), want.high());
+    }
+
+    #[test]
+    fn an_envelope_knows_whether_it_is_empty() {
+        assert!(envelope(&[], mono(), rate(44_100)).is_empty());
+        assert!(!envelope(&[0.5], mono(), rate(44_100)).is_empty());
+    }
+
+    #[test]
+    fn the_window_clock_closes_entries_at_the_window_starts() {
+        let mut clock = WindowClock::new(rate(44_100));
+        assert!(!clock.due(293));
+        assert!(clock.due(294));
+        clock.advance();
+        assert_eq!(clock.closed(), 1);
+        assert!(!clock.due(587));
+        assert!(clock.due(588));
+    }
+
+    #[test]
+    fn the_interleaved_input_keeps_a_partial_frame_for_the_next_chunk() {
+        let mut input = Interleaved::new(stereo());
+        let mut frames = Vec::new();
+        for chunk in [&[1.0f32][..], &[2.0, 3.0], &[4.0, 5.0, 6.0]] {
+            input.push(chunk, |frame| frames.push(frame.to_vec()));
+        }
+        assert_eq!(frames, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]);
     }
 
     #[test]

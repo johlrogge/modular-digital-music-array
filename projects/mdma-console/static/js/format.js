@@ -19,6 +19,27 @@ export function fmt(secs) {
 }
 
 /**
+ * Milliseconds as "m:ss": a position floors, the time left is "ceil", a length is "round".
+ * @param {number} ms
+ * @param {"floor" | "ceil" | "round"} [round]
+ */
+export const fmtMs = (ms, round = "floor") => fmt(Math[round](ms / 1000));
+
+/**
+ * The time left as "-m:ss"; "-0:00" when the length is unknown (0).
+ * @param {number} posMs
+ * @param {number} durMs
+ */
+export const remainingText = (posMs, durMs) => "-" + (durMs ? fmtMs(durMs - posMs, "ceil") : "0:00");
+
+/**
+ * A position in a track as "m:ss / m:ss" (position, then length), or just the position when the length is unknown (0).
+ * @param {number} posMs
+ * @param {number} totalMs
+ */
+export const clockText = (posMs, totalMs) => fmtMs(posMs) + (totalMs ? " / " + fmtMs(totalMs, "round") : "");
+
+/**
  * A length in seconds as "m:ss", or "h:mm:ss" from an hour up; rounded to the second, never negative.
  * @param {number} secs
  */
@@ -114,8 +135,9 @@ export function songCounts(songs, unavailable) {
 export const paddedCount = (n) => String(n).padStart(2, "0");
 
 /**
- * A track's BPM rounded to a whole number, then `unit` (e.g. " BPM"); "" when it has none.
+ * A track's BPM rounded to `digits` decimals (a whole number by default), then `unit` (e.g. " BPM"); "" when it has none.
  * @param {{ bpm?: number | null }} t
  * @param {string} [unit]
+ * @param {number} [digits]
  */
-export const bpmText = (t, unit = "") => (t.bpm == null ? "" : Math.round(t.bpm) + unit);
+export const bpmText = (t, unit = "", digits = 0) => (t.bpm == null ? "" : t.bpm.toFixed(digits) + unit);

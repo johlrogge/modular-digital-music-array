@@ -36,14 +36,14 @@ use crate::register::Mint;
 use capture_protocol::SessionId;
 use capture_session::{CaptureManifest, MANIFEST_FILE};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use library_ipc_protocol::TakeRow;
+use library_ipc_protocol::{RecordingInfo, TakeRow};
 use music_facts::{OpaqueValueError, ServiceValue, Subject};
 use music_primitives::{CanonicalHash, RecordingId};
 use recordings_facts::{
     ImportRecord, RecordedReading, RecorderTime, RecordingOrigin, RecordingParts, RecordingsFact,
     SourceDevice, TakeInfo,
 };
-use recordings_protocol::AdoptError;
+use recordings_protocol::{AdoptError, PendingCapture, PendingState};
 use registry::InputRegistry;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -101,7 +101,23 @@ fn failed(cause: impl std::fmt::Display) -> AdoptError {
 }
 
 fn library_failed(e: LibraryError) -> AdoptError {
-    failed(format!("the library: {e}"))
+    AdoptError::LibraryUnavailable {
+        message: format!("the library: {e}"),
+    }
+}
+
+/// The recording among `recordings` whose parts are `takes`, in order.
+fn recording_of(recordings: &[RecordingInfo], takes: &[TakeRow]) -> Option<RecordingId> {
+    recordings
+        .iter()
+        .find(|recording| {
+            recording
+                .parts
+                .iter()
+                .map(|part| &part.take)
+                .eq(takes.iter().map(|row| &row.take))
+        })
+        .map(|recording| recording.id)
 }
 
 fn cannot_state(e: OpaqueValueError) -> AdoptError {
@@ -174,6 +190,47 @@ impl Adopter {
         sessions
     }
 
+    /// The sessions of the spool that are ended and not yet a recording, by id, with when each
+    /// began, all `Waiting` (the supervisor knows which one runs): what `prepare` would take in,
+    /// minus those whose recording the library states already (they are listed as recordings).
+    /// Reads only: nothing is cleared, and an input with no device yet is not given one (a
+    /// session of it cannot have been adopted).
+    pub fn unadopted(&self) -> Result<Vec<PendingCapture>, AdoptError> {
+        let mut unadopted = Vec::new();
+        // Read once per scan: the registry, and (only if a session needs it) the recordings.
+        let devices = self.inputs.known_devices().map_err(failed)?;
+        let mut recordings: Option<Vec<RecordingInfo>> = None;
+        for session in self.sessions() {
+            let manifest_path = self.spool.join(session.as_str()).join(MANIFEST_FILE);
+            let Ok(manifest) = CaptureManifest::read(&manifest_path) else {
+                // Not readable: `prepare` says so when it is asked to adopt it.
+                continue;
+            };
+            let parts = &manifest.session.parts;
+            if manifest.session.state == SessionState::Recording || parts.is_empty() {
+                continue;
+            }
+            if let Some(device) = devices.get(manifest.device.as_str()) {
+                if let Some(matched) = self.matched_takes(parts, device)? {
+                    if recordings.is_none() {
+                        recordings =
+                            Some(self.library.list_all_recordings().map_err(library_failed)?);
+                    }
+                    let all = recordings.as_deref().unwrap_or_default();
+                    if recording_of(all, &matched).is_some() {
+                        continue;
+                    }
+                }
+            }
+            unadopted.push(PendingCapture {
+                started_at: started_at_utc(&manifest, &session),
+                session,
+                state: PendingState::Waiting,
+            });
+        }
+        Ok(unadopted)
+    }
+
     /// Look at `session`: whether it can be adopted, and if its facts are stated already, clear
     /// what the spool still holds of it. Cheap: no audio is read.
     pub fn prepare(&self, session: &SessionId) -> Result<Prepared, AdoptError> {
@@ -202,7 +259,16 @@ impl Adopter {
             device,
             adopted: None,
         };
-        if let Some((recording, rows)) = self.find_adopted(&pending)? {
+        // The recording the library states for it already, if any: the one whose parts are the
+        // takes imported from this session's parts.
+        let found = match self.matched_takes(&pending.manifest.session.parts, &pending.device)? {
+            Some(rows) => {
+                let all = self.library.list_all_recordings().map_err(library_failed)?;
+                recording_of(&all, &rows).map(|recording| (recording, rows))
+            }
+            None => None,
+        };
+        if let Some((recording, rows)) = found {
             // The spool is the only copy of a take whose file is not in the store: the facts
             // alone do not prove the audio (as `run` checks, by `missing_blobs`).
             let store = (self.open_store)()
@@ -223,44 +289,33 @@ impl Adopter {
         Ok(Prepared::Pending(Box::new(pending)))
     }
 
-    /// The recording of `pending`, if the library states one whose parts are the takes imported
-    /// from this session's parts (by name, from this input's device), in manifest order.
-    /// With the rows of those takes.
-    fn find_adopted(
+    /// The takes imported from `parts` (by name, from the input's `device`), in manifest order;
+    /// none if any part has no take yet.
+    fn matched_takes(
         &self,
-        pending: &Pending,
-    ) -> Result<Option<(RecordingId, Vec<TakeRow>)>, AdoptError> {
-        let parts = &pending.manifest.session.parts;
+        parts: &[PartInfo],
+        device: &SourceDevice,
+    ) -> Result<Option<Vec<TakeRow>>, AdoptError> {
         if parts.is_empty() {
             return Ok(None);
         }
         let rows = self
             .library
-            .list_takes(Some(&pending.device))
+            .list_takes(Some(device))
             .map_err(library_failed)?;
         let mut matched: Vec<TakeRow> = Vec::new();
         for part in parts {
             let imported = rows.iter().find(|row| {
                 row.imports
                     .iter()
-                    .any(|i| i.device == pending.device && i.original_name == part.name)
+                    .any(|i| &i.device == device && i.original_name == part.name)
             });
             match imported {
                 Some(row) => matched.push(row.clone()),
                 None => return Ok(None),
             }
         }
-        let recordings = self.library.list_all_recordings().map_err(library_failed)?;
-        Ok(recordings
-            .into_iter()
-            .find(|recording| {
-                recording
-                    .parts
-                    .iter()
-                    .map(|part| &part.take)
-                    .eq(matched.iter().map(|row| &row.take))
-            })
-            .map(|recording| (recording.id, matched)))
+        Ok(Some(matched))
     }
 
     /// Take the session in: every part stored and stated, then the recording, then the spool
@@ -453,12 +508,16 @@ impl Held<'_> {
 /// When the session began, on the node's clock: the manifest's time, else the one its id (the
 /// UTC time of the start) says.
 fn started_at(pending: &Pending) -> Option<NaiveDateTime> {
-    pending
-        .manifest
-        .session
-        .started_at
-        .map(|at| at.naive_utc())
-        .or_else(|| NaiveDateTime::parse_from_str(pending.session.as_str(), "%Y%m%dT%H%M%SZ").ok())
+    started_at_utc(&pending.manifest, &pending.session).map(|at| at.naive_utc())
+}
+
+/// [`started_at`] as an instant.
+fn started_at_utc(manifest: &CaptureManifest, session: &SessionId) -> Option<DateTime<Utc>> {
+    manifest.session.started_at.or_else(|| {
+        NaiveDateTime::parse_from_str(session.as_str(), "%Y%m%dT%H%M%SZ")
+            .ok()
+            .map(|at| at.and_utc())
+    })
 }
 
 /// When the file was last written, as a reading of the clock without a zone.

@@ -1,12 +1,12 @@
 // Home and Library views. Library has the tabs Tracks / Albums / Artists / Playlists; only Tracks
 // is fully built here, the other tabs show a plain card grid that the browsing phase replaces.
 // lists.js and narrow.js supply the rows, cards and the narrowing bar.
-import { h, icon, kicker, route, routeFallback, appInfo, store, catalogue, onView, enc, plural } from "./core.js";
+import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, albumHref, enc, plural } from "./core.js";
 import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
-import { topbar, bulkBar, emptyNote, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
-import { trackList, narrowedTracks } from "./trackList.js";
+import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
+import { trackList, narrowedTracks, redrawList } from "./trackList.js";
 import { narrowedView, matchLibrary, filterCount, setSort, LIBRARY_KEY, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
@@ -15,13 +15,7 @@ import { mountHomeNav } from "./navUi.js";
 const GRID_LIMIT = 120;
 
 function section(title, count, href, row) {
-  return h("div", { class: "section" }, [
-    h("div", { class: "section-head" }, [
-      h("h2", {}, [title + " ", kicker(count)]),
-      h("a", { class: "link", href, text: "Show all" }),
-    ]),
-    row,
-  ]);
+  return h("div", { class: "section" }, [sectionHead(title, { count, link: h("a", { class: "link", href, text: "Show all" }) }), row]);
 }
 
 /* ============================================================ home */
@@ -54,7 +48,7 @@ function viewHome(root) {
       quick.appendChild(playlistTile(p, { style: "text-decoration:none;color:inherit" }));
     }
     for (const a of albums.slice(0, 4)) {
-      quick.appendChild(h("a", { href: "#/album/" + enc(a.name), style: "text-decoration:none;color:inherit" }, [art(a.name, { cover: a.cover }), h("span", { text: a.name })]));
+      quick.appendChild(h("a", { href: albumHref(a.name), style: "text-decoration:none;color:inherit" }, [art(a.name, { cover: a.cover }), h("span", { text: a.name })]));
     }
     root.appendChild(quick);
 
@@ -90,7 +84,7 @@ function viewLibrary(root, params, query) {
   const tab = TABS.some((t) => t[0] === params.tab) ? params.tab : "tracks";
   // Recordings has no tab on a phone: it is reached from here, like Marked and Manage. On a
   // narrow phone the links are icons with their name as the label (.tl hides the text).
-  const link = (href, ico, text) => h("a", { class: "btn ghost", href, "aria-label": text, style: "text-decoration:none" }, [icon(ico, "sm"), h("span", { class: "tl", text })]);
+  const link = (href, ico, text) => linkBtn(href, ico, h("span", { class: "tl", text }), "ghost", { "aria-label": text });
   const links = h("div", { style: "display:flex;gap:4px" }, [
     link("#/recordings", "disc", "Recordings"),
     link("#/marked", "heart", "Marked"),
@@ -116,12 +110,6 @@ function viewLibrary(root, params, query) {
     const names = data && data.playlists;
     const filterOnly = data && data.filterTracks;
 
-    const initial = keep && list ? list.count() : 0;
-    const scrollY = window.scrollY;
-    if (list) list.destroy();
-    list = null;
-    region.innerHTML = "";
-
     // The server's set already covers text, tempo, key and added.
     const tracks = failed ? [] : catalogue().filter((t) => !set || set.has(t.hash));
     const matched = new Set(tracks.map((t) => t.hash));
@@ -142,31 +130,32 @@ function viewLibrary(root, params, query) {
     segWrap.innerHTML = "";
     segWrap.appendChild(seg);
 
-    const box = h("div", { class: "section", style: "margin-top:var(--s-4)" });
-    region.appendChild(box);
-
-    if (failed) {
-      box.appendChild(emptyNote(...searchFailedNote(state.error)));
-    } else if (!store.order.length) {
-      box.appendChild(emptyNote("No music yet", "Your library is empty or still loading."));
-    } else if (!counts[tab]) {
-      box.appendChild(
-        nFilters
-          ? emptyNote(...FILTERS_EMPTY_NOTE)
-          : emptyNote("No matches", "Check the spelling, or try another tab: the counts show where your words were found."),
-      );
-    } else if (tab === "tracks") {
-      const sorted = sortTracks(tracks, store.sort.by, store.sort.dir);
-      if (narrowed) box.appendChild(bulkBar(sorted));
-      list = trackList(box, sorted, { listId: "library", sortable: true, onSort: (by) => setSort(by), initial });
-    } else {
-      const grid = h("div", { class: "grid" });
-      const items = tab === "albums" ? albums : tab === "artists" ? artists : playlists.slice().sort((a, b) => collate(a.name, b.name));
-      for (const it of items.slice(0, GRID_LIMIT)) grid.appendChild(tab === "albums" ? albumCard(it) : tab === "artists" ? artistCard(it) : playlistCard(it));
-      box.appendChild(grid);
-      if (items.length > GRID_LIMIT) box.appendChild(h("div", { class: "loadmore", text: "Showing " + GRID_LIMIT + " of " + items.length + " · narrow to find more" }));
-    }
-    if (keep) window.scrollTo(0, scrollY);
+    list = redrawList(region, list, keep, (initial) => {
+      const box = h("div", { class: "section", style: "margin-top:var(--s-4)" });
+      region.appendChild(box);
+      if (failed) {
+        box.appendChild(emptyNote(...searchFailedNote(state.error)));
+      } else if (!store.order.length) {
+        box.appendChild(emptyNote("No music yet", "Your library is empty or still loading."));
+      } else if (!counts[tab]) {
+        box.appendChild(
+          nFilters
+            ? emptyNote(...FILTERS_EMPTY_NOTE)
+            : emptyNote("No matches", "Check the spelling, or try another tab: the counts show where your words were found."),
+        );
+      } else if (tab === "tracks") {
+        const sorted = sortTracks(tracks, store.sort.by, store.sort.dir);
+        if (narrowed) box.appendChild(bulkBar(sorted));
+        return trackList(box, sorted, { listId: "library", sortable: true, onSort: (by) => setSort(by), initial });
+      } else {
+        const grid = h("div", { class: "grid" });
+        const items = tab === "albums" ? albums : tab === "artists" ? artists : playlists.slice().sort((a, b) => collate(a.name, b.name));
+        for (const it of items.slice(0, GRID_LIMIT)) grid.appendChild(tab === "albums" ? albumCard(it) : tab === "artists" ? artistCard(it) : playlistCard(it));
+        box.appendChild(grid);
+        if (items.length > GRID_LIMIT) box.appendChild(h("div", { class: "loadmore", text: "Showing " + GRID_LIMIT + " of " + items.length + " · narrow to find more" }));
+      }
+      return null;
+    });
   }
 
   // The controller owns the bar, the stale guard and the failure policy; it also refreshes on
@@ -185,9 +174,8 @@ function viewLibrary(root, params, query) {
   if (tab === "playlists") {
     // Outside draw(), so the name being typed survives the redraws a player or playlists event brings.
     const ask = h("div");
-    const opener = h("button", { class: "btn", "aria-expanded": "false", onclick: () => askNewPlaylist(ask, opener) }, [icon("plus", "sm"), "New playlist"]);
-    const bin = h("a", { class: "btn ghost", href: "#/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
-    root.appendChild(h("div", { class: "newpl-bar" }, [opener, bin, ask]));
+    const opener = btn("plus", "New playlist", { "aria-expanded": "false", onclick: () => askNewPlaylist(ask, opener) });
+    root.appendChild(h("div", { class: "newpl-bar" }, [opener, linkBtn("#/bin", "trash", "Bin"), ask]));
   }
   root.appendChild(region);
 

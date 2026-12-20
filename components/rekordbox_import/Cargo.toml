@@ -16,6 +16,7 @@ library-scan = { workspace = true }
 library-search = { workspace = true }
 mdma-client = { workspace = true }
 music-facts = { workspace = true }
+music-primitives = { workspace = true }
 pioneer-export = { workspace = true }
 pioneer-import = { workspace = true }
 playlist-import = { workspace = true }
@@ -34,7 +35,12 @@ track-matcher = { workspace = true }
 
 [features]
 # Helpers for the tests of the crates that use this one (`test_support`).
-test-support = ["dep:nng-transport", "dep:tempfile", "dep:audio-fixtures", "mdma-client/test-support", "stick-files/test-support"]
+test-support = ["dep:nng-transport", "dep:tempfile", "dep:audio-fixtures", "dep:library-projection", "mdma-client/test-support", "stick-files/test-support"]
+
+# The fake library shows cues by the projection's own rule (`resolve_cues`); the import itself does not need it.
+[dependencies.library-projection]
+workspace = true
+optional = true
 
 [dependencies.nng-transport]
 workspace = true
@@ -52,6 +58,7 @@ optional = true
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }
+library-projection = { workspace = true }
 tempfile = { workspace = true }
 # Builds the sticks of the stick import's tests in memory; the same pin as pioneer-export's.
 cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.5.0" }
@@ -59,6 +66,7 @@ library-scan = { workspace = true, features = ["test-support"] }
 mdma-client = { workspace = true, features = ["test-support"] }
 nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
+proptest = { workspace = true }
 rstest = { workspace = true }
 serde_json = { workspace = true }
 # `StickFiles::with_files` for the one test of reading a stick through its files.

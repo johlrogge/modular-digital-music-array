@@ -22,8 +22,8 @@ pub use key::{key_text, KeyNotation};
 pub use mapping::{map_track, Mapped, MappingNotes};
 pub use model::{Day, SkipReason, Skipped, StickPlaylist, StickTrack};
 pub use pipeline::{
-    build_stick, plan, ArtworkFailure, ArtworkSummary, FsKind, FsPolicy, Plan, Probes, StageError,
-    StageFailure, StickError, StickOptions, StickReport, WaveformFailure, WaveformSummary,
-    INCOMPLETE_MARKER, STAGING_DIR,
+    build_stick, plan, ArtworkFailure, ArtworkSummary, FsKind, FsPolicy, Placed, Plan, Probes,
+    StageError, StageFailure, StickError, StickOptions, StickReport, WaveformFailure,
+    WaveformSummary, INCOMPLETE_MARKER, STAGING_DIR,
 };
 pub use tags::{export_tags, stick_tags, ExportTags, StickTags};

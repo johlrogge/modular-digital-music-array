@@ -28,8 +28,10 @@ mod api;
 mod assets;
 mod csp;
 mod extensions;
+mod immutable;
 mod packages;
 mod play_now;
+mod spectra;
 #[cfg(test)]
 mod test_support;
 mod types;
@@ -107,6 +109,8 @@ struct AppState {
     uploads: Arc<api::inbox_files::InFlight>,
     /// The most bytes one uploaded file may have (a field so a test can lower it)
     upload_max_bytes: u64,
+    /// The spectra read lately, decoded (ADR-054 §4.6)
+    spectra: spectra::Cache,
 }
 
 impl AppState {
@@ -130,6 +134,7 @@ impl AppState {
             extensions: extensions::Registry::new(extensions_dir),
             uploads: Arc::default(),
             upload_max_bytes: inbox_utils::UPLOAD_MAX_BYTES,
+            spectra: spectra::Cache::default(),
         }
     }
 
@@ -284,72 +289,6 @@ async fn update_all() -> Response {
             api::package_failure(&e)
         }
     }
-}
-
-async fn upload_file(
-    State(state): State<Arc<AppState>>,
-    mut multipart: Multipart,
-) -> impl IntoResponse {
-    let inbox_dir = state.music_root.join("inbox");
-
-    // Ensure inbox directory exists
-    if let Err(e) = tokio::fs::create_dir_all(&inbox_dir).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": format!("Cannot create inbox dir: {}", e)})),
-        )
-            .into_response();
-    }
-
-    let mut results = Vec::new();
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let file_name = match field.file_name() {
-            Some(name) => inbox_utils::sanitize_filename(name),
-            None => continue,
-        };
-
-        let data = match field.bytes().await {
-            Ok(d) => d,
-            Err(e) => {
-                results.push(serde_json::json!({"file": file_name, "error": e.to_string()}));
-                continue;
-            }
-        };
-
-        // Write to inbox
-        let dest = inbox_utils::unique_path(&inbox_dir, &file_name);
-        if let Err(e) = tokio::fs::write(&dest, &data).await {
-            results.push(serde_json::json!({"file": file_name, "error": e.to_string()}));
-            continue;
-        }
-
-        // Check if ZIP — extract audio files, then remove the ZIP
-        let file_type = inbox_utils::detect_file_type(&dest);
-        if file_type == Some(inbox_utils::Upload::Zip) {
-            match inbox_utils::extract_zip(&dest, &inbox_dir) {
-                Ok(extracted) => {
-                    let _ = std::fs::remove_file(&dest);
-                    for path in &extracted {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        results.push(serde_json::json!({"file": name, "success": true}));
-                    }
-                }
-                Err(e) => {
-                    results.push(serde_json::json!({"file": file_name, "error": e.to_string()}));
-                }
-            }
-        } else if inbox_utils::is_ingestible_audio(&dest) {
-            results.push(serde_json::json!({"file": file_name, "success": true}));
-        } else {
-            let _ = std::fs::remove_file(&dest);
-            results.push(
-                serde_json::json!({"file": file_name, "error": "Not a supported audio file or ZIP"}),
-            );
-        }
-    }
-
-    Json(serde_json::json!({"files": results})).into_response()
 }
 
 // =============================================================================
@@ -1158,10 +1097,6 @@ fn app(state: Arc<AppState>) -> Router {
         .route("/check-updates", post(check_updates))
         .route("/update-all", post(update_all))
         .route("/ingest-all", post(api::inbox::ingest_all))
-        .route(
-            "/upload",
-            post(upload_file).layer(DefaultBodyLimit::max(500 * 1024 * 1024)),
-        )
         // Bandcamp routes
         .route("/bandcamp/status", get(bandcamp_status))
         .route("/bandcamp/sync", post(bandcamp_sync))
@@ -1183,6 +1118,15 @@ fn app(state: Arc<AppState>) -> Router {
         // Cover art
         .route("/cover/:hash", get(cover_art))
         .route("/covers/:hash", get(cover_by_hash))
+        // Spectra (ADR-054 §4.6)
+        .route(
+            &format!("{}/:hex/meta", spectra::BASE),
+            get(spectra::spectrum_meta),
+        )
+        .route(
+            &format!("{}/:hex/:level/:tile", spectra::BASE),
+            get(spectra::spectrum_tile),
+        )
         // Export
         .route("/export/:hash", get(export_track))
         // Admin routes
@@ -1431,15 +1375,13 @@ async fn export_track(
     // only `original` has no description, and it never transcodes
     let source_audio = source.map(|s| s.audio).unwrap_or_default();
 
-    let metadata = audio_transcoder::ExportMetadata {
-        title: track.title.clone(),
-        artist: track.artist.clone(),
-        album: track.album.clone(),
-        bpm: track.bpm.map(|b| b.as_f32() as f64),
-        // Short form (`Abm`, `C`): fits the ID3v2 TKEY frame's three characters.
-        key: track.key.map(|k| k.to_short_flat()),
-        ..audio_transcoder::ExportMetadata::default()
-    };
+    let metadata = audio_transcoder::ExportMetadata::of_tags(
+        track.title.as_deref(),
+        track.artist.as_deref(),
+        track.album.as_deref(),
+        track.bpm,
+        track.key,
+    );
 
     let transcode_result = tokio::task::spawn_blocking(move || {
         let ext_suffix = transcode_format.suffix();
@@ -1780,12 +1722,9 @@ async fn cover_art(
     }
 }
 
-/// How long a cover by hash may be cached: for good. The name is the hash of the bytes, so
-/// the same URL is always the same image.
-const COVER_BY_HASH_CACHE: &str = "public, max-age=31536000, immutable";
-
 /// `GET /covers/:hash`: the image in the cover store (ADR-042) whose bytes have this SHA-256,
-/// given as its 64 lowercase hex digits. The type is the one the store's file is of
+/// given as its 64 lowercase hex digits. The name is the hash of the bytes, so the same URL is
+/// always the same image (immutable cache). The type is the one the store's file is of
 /// (`CoverKind::media_type`), not a guess from a name. Images are never gzipped (the
 /// default predicate leaves them out).
 async fn cover_by_hash(State(state): State<Arc<AppState>>, Path(hex): Path<String>) -> Response {
@@ -1808,15 +1747,11 @@ async fn cover_by_hash(State(state): State<Arc<AppState>>, Path(hex): Path<Strin
         tokio::fs::File::from_std(file),
         64 * 1024,
     ));
-    let mut res = body.into_response();
+    let mut res = immutable::immutable(body.into_response());
     let headers = res.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(kind.media_type()),
-    );
-    headers.insert(
-        header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static(COVER_BY_HASH_CACHE),
     );
     if let Some(len) = len {
         headers.insert(header::CONTENT_LENGTH, len.into());

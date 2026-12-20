@@ -1,25 +1,19 @@
 // The Bandcamp settings page (#/settings/bandcamp): status, pause/resume, sync and the account configuration.
 // The page is drawn once and the status is painted onto it by a poll, so the configuration form stays
 // reachable (and keeps what was typed) whatever the status says, Bandcamp being down included.
-import { api, h, toast } from "./core.js";
-import { SETTINGS_LINK, pageHead } from "./collections.js";
-import { failure } from "./errors.js";
+import { api, call, h, setText } from "./core.js";
+import { exclusive } from "./flow.js";
+import { markBusy, sectionHead, settingsPage } from "./lists.js";
 import { createPoller, lifetime } from "./poll.js";
 import { bandcampLine, bandcampSummary } from "./logic.js";
 
 const POLL_MS = 5000;
 
 export function viewBandcamp(root) {
-  pageHead(root, SETTINGS_LINK, "Bandcamp");
   const body = h("div", { class: "section" });
-  root.appendChild(h("div", { class: "settings-wrap" }, [body]));
+  settingsPage(root, "Bandcamp", [body]);
   const life = lifetime();
   let ui = null;
-
-  // Written only when it changed: the status line is a live region and repeats would be announced.
-  const setText = (el, text) => {
-    if (el.textContent !== text) el.textContent = text;
-  };
 
   function paint() {
     const s = bandcampSummary(ui.status);
@@ -29,9 +23,10 @@ export function viewBandcamp(root) {
     setText(ui.counts, [s.counts, s.cookies].filter(Boolean).join(" · "));
     setText(ui.pause, s.pauseLabel);
     ui.pause.dataset.paused = String(s.paused);
-    ui.pause.disabled = !s.connected || ui.busy;
-    ui.sync.disabled = !s.connected || ui.busy;
-    ui.save.disabled = ui.busy;
+    const busy = one.busy();
+    ui.pause.disabled = !s.connected || busy;
+    ui.sync.disabled = !s.connected || busy;
+    ui.save.disabled = busy;
     const name = ui.status && ui.status.configured_username;
     if (name && !ui.username.value && !ui.username.dataset.touched) ui.username.value = name;
   }
@@ -51,57 +46,35 @@ export function viewBandcamp(root) {
   });
   life.onEnd(poller.stop);
 
-  // Run one action with the buttons held, so a double click sends nothing twice; then look at the status again.
-  async function act(fn) {
-    if (ui.busy) return;
-    ui.busy = true;
-    body.setAttribute("aria-busy", "true");
-    paint();
-    try {
+  // One action at a time with the buttons held, so a double click sends nothing twice; then look at the status again.
+  const mark = markBusy(body);
+  const one = exclusive((on) => {
+    mark(on);
+    paint(); // paint owns which buttons are disabled
+  });
+  const act = (fn) =>
+    one.run(async () => {
       await fn();
-    } finally {
-      ui.busy = false;
-      body.removeAttribute("aria-busy");
-    }
-    poller.poke();
-  }
+      poller.poke();
+    });
 
   const togglePause = () =>
-    act(async () => {
+    act(() => {
       const pausing = ui.pause.dataset.paused !== "true";
-      try {
-        await api(pausing ? "/bandcamp/pause" : "/bandcamp/resume", { body: {} });
-      } catch (e) {
-        toast(failure((pausing ? "pause" : "resume") + " downloads", e));
-      }
+      return call((pausing ? "pause" : "resume") + " downloads", () => api(pausing ? "/bandcamp/pause" : "/bandcamp/resume", { body: {} }));
     });
 
-  const sync = () =>
-    act(async () => {
-      try {
-        const r = await api("/bandcamp/sync", { body: {} });
-        toast("Sync started: " + (r.new_items || 0) + " new of " + (r.total_items || 0) + " items");
-      } catch (e) {
-        toast(failure("sync", e));
-      }
-    });
+  const sync = () => act(() => call("sync", () => api("/bandcamp/sync", { body: {} }), { done: (r) => "Sync started: " + (r.new_items || 0) + " new of " + (r.total_items || 0) + " items" }));
 
   function configure(ev) {
     ev.preventDefault();
-    if (ui.busy) return;
     // Only what was filled in is sent: a username alone keeps the saved cookies.
     const form = new FormData();
     if (ui.cookies.files.length) form.append("cookies", ui.cookies.files[0]);
     form.append("username", ui.username.value.trim());
     return act(async () => {
-      try {
-        await api("/bandcamp/configure", { body: form });
-      } catch (e) {
-        toast(failure("save the configuration", e));
-        return;
-      }
-      ui.cookies.value = "";
-      toast("Configuration saved");
+      const saved = await call("save the configuration", () => api("/bandcamp/configure", { body: form }), { done: () => "Configuration saved" });
+      if (saved.ok) ui.cookies.value = "";
     });
   }
 
@@ -122,13 +95,13 @@ export function viewBandcamp(root) {
       title: "Letters, digits, _ and - only",
     });
     username.addEventListener("input", () => (username.dataset.touched = "1"));
-    ui = { auth, counts, pause, sync: syncBtn, save, cookies, username, busy: false, loaded: false, status: null, error: null };
+    ui = { auth, counts, pause, sync: syncBtn, save, cookies, username, loaded: false, status: null, error: null };
     body.replaceChildren(
-      h("div", { class: "section-head" }, [h("h2", { text: "Status" })]),
+      sectionHead("Status"),
       auth,
       counts,
       h("div", { class: "btn-row" }, [pause, syncBtn]),
-      h("div", { class: "section-head" }, [h("h2", { text: "Configuration" })]),
+      sectionHead("Configuration"),
       h("form", { class: "settings-form", onsubmit: configure }, [
         h("div", { class: "field" }, [
           h("label", { for: "bc-cookies", text: "Cookie file" }),

@@ -64,15 +64,17 @@ console-js-test:
     set -euo pipefail
     shopt -s nullglob
     # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
-    deno test --no-check --allow-read=projects/mdma-console/static projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
+    # The console's deno.json turns on sloppy imports, so `./x.js` finds `x.ts` (ADR-068 D3). tests-js/ is
+    # scanned for .js and .ts tests alike.
+    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
-# Type-check the console JS (JSDoc types; only files with `// @ts-check` report, via deno check)
+# Type-check the console JS and TS (JSDoc types in `// @ts-check` files, real types in .ts; via deno check)
 [group('test')]
 console-js-check:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/*/console/*.js
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/*/console/*.js
 
 # Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
 [group('test')]
@@ -1029,6 +1031,21 @@ pcm-bench-cross:
     file target/aarch64-unknown-linux-gnu/release/examples/pcm_bench
     ls -lh target/aarch64-unknown-linux-gnu/release/examples/pcm_bench
 
+# Cross-compile the spectrum bank timing example for aarch64 (ADR-054 multirate gate)
+[group('build')]
+spectrum-timing-cross:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ZIG_GLOBAL_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zig"
+    mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
+    echo "Building spectrum_timing for aarch64..."
+    cargo polylith cargo --profile production zigbuild --release --target aarch64-unknown-linux-gnu.2.38 \
+        -p waveform --example spectrum_timing
+    echo ""
+    echo "spectrum_timing built!"
+    file target/aarch64-unknown-linux-gnu/release/examples/spectrum_timing
+    ls -lh target/aarch64-unknown-linux-gnu/release/examples/spectrum_timing
+
 # Stage-by-stage cost of folding a replica's facts.jsonl (release, production profile; ADR-030 P6)
 [group('test')]
 replica-fold-cost path iterations="20" artist="":
@@ -1199,6 +1216,26 @@ admin-cross:
 [group('dev')]
 deploy-admin host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): admin-cross
     @just _deploy-svc mdma-admin mdma-admin {{host}}
+
+# Cross-compile USB service for aarch64 (dev profile workspace)
+[group('build')]
+usb-cross:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ZIG_GLOBAL_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zig"
+    mkdir -p "$ZIG_GLOBAL_CACHE_DIR"
+    echo "Building USB for aarch64..."
+    cargo polylith cargo --profile dev zigbuild --release --target aarch64-unknown-linux-gnu.2.38 \
+        --bin mdma-usb
+    echo ""
+    echo "USB built!"
+    file target/aarch64-unknown-linux-gnu/release/mdma-usb
+    ls -lh target/aarch64-unknown-linux-gnu/release/mdma-usb
+
+# Deploy USB service to Pi
+[group('dev')]
+deploy-usb host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): usb-cross
+    @just _deploy-svc mdma-usb mdma-usb {{host}}
 
 # Cross-compile TUI for aarch64 (dev profile workspace)
 [group('build')]

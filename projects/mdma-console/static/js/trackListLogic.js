@@ -51,6 +51,8 @@ export const COLUMNS = {
 };
 
 const LIBRARY = ["art", "title", "album", "bpm", "key", "energy", "added", "duration", "actions"];
+/** Up next, and Recently played below it: a track in a list of its own order, with no album or added column. */
+const QUEUED = ["art", "title", "bpm", "key", "energy", "duration", "actions"];
 const NUMBERED = ["num", "title", "album", "bpm", "key", "energy", "duration", "actions"];
 
 /** The column ids of each list, by listId. */
@@ -59,7 +61,8 @@ export const PRESETS = {
   artist: LIBRARY,
   marked: LIBRARY,
   "wb-lib": LIBRARY.filter((id) => id !== "added"),
-  queue: ["art", "title", "bpm", "key", "energy", "duration", "actions"],
+  queue: QUEUED,
+  history: QUEUED,
   playlist: NUMBERED,
   "wb-pl": NUMBERED,
   album: NUMBERED.filter((id) => id !== "album"),

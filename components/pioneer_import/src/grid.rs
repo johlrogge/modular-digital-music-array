@@ -1,73 +1,32 @@
-//! PQTZ beats to `<TEMPO>` anchors.
-
-use std::num::NonZeroU8;
+//! PQTZ beats as the rekordbox model's grid evidence.
 
 use cdj_media::anlz::Beat;
-use rekordbox_xml::xml::{TempoAnchor, TempoSet};
+use rekordbox_xml::xml::{GridEvidence, StickBeat};
 
-/// How far a rebuilt beat may sit from the stored one, in milliseconds: the stick's own
-/// resolution.
-const REBUILD_TOLERANCE_MS: f64 = 1.0;
-
-/// The `PQTZ` beats as a [`TempoSet`], and how many beats were left out.
-///
-/// There is an anchor at the first beat, and at every beat that the anchors before it do not
-/// rebuild: a change of tempo, a bar position that is not the one after the previous beat's,
-/// or a time more than 1 ms from where the last anchor's tempo puts it. So every beat that
-/// is kept is rebuilt from the set within 1 ms. Beats with a tempo of 0 have no beat length
-/// and are left out (the count is the second value).
-///
-/// A stick has beat in bar 1 to 4 and no other meter, so `Metro` is always 4/4. An anchor
-/// holds the beat's millisecond as seconds (`f64`) and its hundredths of a BPM as `f32`,
-/// without loss.
-pub(crate) fn tempo_set(beats: &[Beat]) -> (TempoSet, usize) {
-    let mut anchors = Vec::new();
-    let mut skipped = 0;
-    // The beat the last anchor was made at, and how many beats from it the previous beat was.
-    let mut last: Option<(&Beat, u32)> = None;
-    for beat in beats {
-        if beat.tempo().centi() == 0 {
-            skipped += 1;
-            continue;
-        }
-        match last {
-            Some((anchor, since)) if rebuilds(anchor, since + 1, beat) => {
-                last = Some((anchor, since + 1));
-            }
-            _ => {
-                anchors.push(TempoAnchor {
-                    inizio_seconds: f64::from(beat.time().get()) / 1000.0,
-                    bpm: Some(beat.tempo().centi() as f32 / 100.0),
-                    metro_numerator: NonZeroU8::new(4),
-                    battito: Some(beat.bar_position().number() as u8),
-                });
-                last = Some((beat, 0));
-            }
-        }
-    }
-    (TempoSet::new(anchors), skipped)
-}
-
-/// Whether `beat`, `beats_on` beats after `anchor`, is where the anchor's grid puts it. The
-/// anchor's tempo is not 0.
-fn rebuilds(anchor: &Beat, beats_on: u32, beat: &Beat) -> bool {
-    if beat.tempo() != anchor.tempo() {
-        return false;
-    }
-    let position = (u32::from(anchor.bar_position().number()) - 1 + beats_on) % 4 + 1;
-    if u32::from(beat.bar_position().number()) != position {
-        return false;
-    }
-    let beat_ms = 6_000_000.0 / f64::from(anchor.tempo().centi());
-    let expected = f64::from(anchor.time().get()) + f64::from(beats_on) * beat_ms;
-    (expected - f64::from(beat.time().get())).abs() <= REBUILD_TOLERANCE_MS
+/// The `PQTZ` beats as [`GridEvidence::Beats`]: every beat as the stick lists it (whole ms, bar
+/// position 1 to 4, hundredths of a BPM), nothing rebuilt and nothing left out. What they say
+/// about the grid is decided by the one exact rule, [`GridEvidence::classify`] (ADR-069 §4).
+pub(crate) fn stick_beats(beats: &[Beat]) -> GridEvidence {
+    GridEvidence::Beats(
+        beats
+            .iter()
+            .map(|beat| StickBeat {
+                time_ms: beat.time().get(),
+                // A bar position is 1 to 4; the decoder does not allow another.
+                bar_position: u8::try_from(beat.bar_position().number()).unwrap_or(1),
+                tempo_centi: beat.tempo().centi(),
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cdj_media::encoding::{BeatInBar, Bpm, Millis};
+    use pretty_assertions::assert_eq;
     use proptest::prelude::*;
+    use rekordbox_xml::xml::{DeviationCause, TempoKind};
     use rstest::rstest;
 
     /// `(time_ms, bar_position, tempo_centi)` as beats.
@@ -83,195 +42,263 @@ mod tests {
             .collect()
     }
 
-    /// `(inizio_seconds, bpm, battito)` of the anchors.
-    fn anchors(set: &TempoSet) -> Vec<(f64, f32, u8)> {
-        set.anchors()
+    /// "Understanding (Original Mix)" as rekordbox analysed it, from a real stick's `.DAT`:
+    /// 363 beats at a stated 81.22 BPM, the first (520 ms) on bar position 3, the last at
+    /// 267 953 ms (362 intervals). Rekordbox's real period is 738.765 ms (81.2166 BPM); 81.22
+    /// drifts 11.2 ms by the end.
+    const UNDERSTANDING_MS: &str = include_str!("../tests/fixtures/understanding_beat_ms.txt");
+
+    fn understanding() -> Vec<(u32, u16, u32)> {
+        UNDERSTANDING_MS
+            .split_whitespace()
+            .enumerate()
+            .map(|(n, ms)| (ms.parse().unwrap(), (n as u16 + 2) % 4 + 1, 8_122))
+            .collect()
+    }
+
+    #[test]
+    fn the_understanding_fixture_is_the_363_beats_of_the_real_file() {
+        let spec = understanding();
+        assert_eq!(spec.len(), 363);
+        assert_eq!((spec[0], spec[362].0), ((520, 3, 8_122), 267_953));
+        // Opt in to check it against the real file: MDMA_UNDERSTANDING_DAT is its ANLZ0000.DAT.
+        let Ok(path) = std::env::var("MDMA_UNDERSTANDING_DAT") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let file = cdj_media::anlz::AnlzFile::from_bytes(&bytes).unwrap();
+        let real = file.beat_grid().unwrap().beats();
+        assert_eq!(stick_beats(real), stick_beats(&beats(&spec)));
+    }
+
+    /// The case that started it: every beat of Understanding is on the ms rekordbox has it,
+    /// at a tempo that is 81.22 to its stated hundredths and not 81.22 itself.
+    #[test]
+    fn understanding_is_constant_and_every_beat_is_reproduced() {
+        let spec = understanding();
+        let TempoKind::Constant(constant) = classify(&spec) else {
+            panic!("constant expected");
+        };
+        let lattice = constant.lattice;
+        assert_eq!(lattice.bpm().as_hundredths(), 8_122);
+        assert_ne!(lattice.nano_bpm().get(), 81_220_000_000);
+        // The downbeat is the third beat (bar position 1), index 0 of the lattice.
+        for (n, beat) in spec[2..].iter().enumerate() {
+            assert_eq!(lattice.beat_ms(n as i64), i64::from(beat.0), "beat {n}");
+        }
+        // At the stated 81.22 the same beats are 11 ms off by the end (0.031 ms a beat).
+        let stated = music_primitives::BeatGrid::new(
+            1_998,
+            music_primitives::Bpm::try_from(8_122).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        );
+        let drift = spec[2..]
             .iter()
-            .map(|a| {
-                assert_eq!(a.beats_per_bar(), 4);
-                (a.inizio_seconds, a.bpm.unwrap(), a.beat_in_bar())
+            .enumerate()
+            .map(|(n, b)| (stated.beat_ms(n as i64) - i64::from(b.0)).abs())
+            .max()
+            .unwrap();
+        assert!(drift >= 10, "81.22 drifts {drift} ms");
+    }
+
+    /// Fed back in, the canonical lattice gives the same lattice (a re-run is idempotent).
+    #[test]
+    fn understandings_canonical_form_is_stable_when_fed_back_in() {
+        let spec = understanding();
+        let TempoKind::Constant(first) = classify(&spec) else {
+            panic!("constant expected");
+        };
+        let again: Vec<(u32, u16, u32)> = (0..360)
+            .map(|n| (first.lattice.beat_ms(n) as u32, (n as u16) % 4 + 1, 8_122))
+            .collect();
+        let TempoKind::Constant(second) = classify(&again) else {
+            panic!("constant expected");
+        };
+        assert_eq!(first.lattice, second.lattice);
+    }
+
+    fn classify(spec: &[(u32, u16, u32)]) -> TempoKind {
+        stick_beats(&beats(spec)).classify(None)
+    }
+
+    #[test]
+    fn every_beat_is_kept_as_the_stick_lists_it() {
+        let evidence = stick_beats(&beats(&[(0, 1, 0), (500, 2, 12_000)]));
+        assert_eq!(
+            evidence,
+            GridEvidence::Beats(vec![
+                StickBeat {
+                    time_ms: 0,
+                    bar_position: 1,
+                    tempo_centi: 0
+                },
+                StickBeat {
+                    time_ms: 500,
+                    bar_position: 2,
+                    tempo_centi: 12_000
+                },
+            ])
+        );
+        assert_eq!(evidence.beats_without_tempo(), 1);
+        assert!(stick_beats(&[]).is_empty());
+        assert_eq!(stick_beats(&[]).classify(None), TempoKind::Absent);
+    }
+
+    /// The constant-tempo cases of the old anchor reader stay constant, now as one lattice
+    /// that has every listed beat on its very millisecond.
+    #[rstest]
+    #[case::constant_tempo(&[(100, 1, 12_000), (600, 2, 12_000), (1_100, 3, 12_000), (1_600, 4, 12_000), (2_100, 1, 12_000)], 100, 0)]
+    #[case::first_beat_on_beat_two(&[(250, 2, 12_800), (719, 3, 12_800), (1_188, 4, 12_800), (1_656, 1, 12_800)], 1_656, 0)]
+    #[case::beats_before_the_downbeat_are_not_the_grid(&[(0, 3, 12_000), (500, 4, 12_000), (1_000, 1, 12_000), (1_500, 2, 12_000)], 1_000, 0)]
+    #[case::no_downbeat_starts_at_the_first_beat(&[(0, 3, 12_000), (500, 4, 12_000)], 0, 2)]
+    fn constant_beats_are_one_lattice(
+        #[case] spec: &[(u32, u16, u32)],
+        #[case] anchor_ms: i64,
+        #[case] beat_one: i32,
+    ) {
+        let TempoKind::Constant(constant) = classify(spec) else {
+            panic!("constant expected");
+        };
+        let from = spec.iter().position(|b| b.1 == 1).unwrap_or(0);
+        assert_eq!(constant.lattice.first_beat_ms(), anchor_ms as i32);
+        assert_eq!(constant.lattice.beat_one(), beat_one);
+        assert!(constant.exact);
+        for (n, beat) in spec[from..].iter().enumerate() {
+            assert_eq!(constant.lattice.beat_ms(n as i64), i64::from(beat.0));
+        }
+    }
+
+    #[rstest]
+    #[case::tempo_change(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_450, 4, 13_333), (1_900, 1, 13_333)], 3, DeviationCause::Bpm)]
+    #[case::bar_position_break(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 1, 12_000)], 2, DeviationCause::BarPosition)]
+    #[case::two_ms_of_drift(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_502, 4, 12_000), (2_002, 1, 12_000)], 4, DeviationCause::OffGrid)]
+    #[case::one_ms_either_way_is_not_the_same_ms(&[(0, 1, 12_000), (501, 2, 12_000), (999, 3, 12_000)], 1, DeviationCause::OffGrid)]
+    fn beats_off_the_lattice_are_variable(
+        #[case] spec: &[(u32, u16, u32)],
+        #[case] _beat: usize,
+        #[case] cause: DeviationCause,
+    ) {
+        let TempoKind::Variable(deviation) = classify(spec) else {
+            panic!("variable expected");
+        };
+        assert_eq!(deviation.cause, cause);
+    }
+
+    #[test]
+    fn a_tempo_change_names_the_first_beat_of_the_new_tempo() {
+        let TempoKind::Variable(d) = classify(&[
+            (0, 1, 12_000),
+            (500, 2, 12_000),
+            (1_000, 3, 12_000),
+            (1_450, 4, 13_333),
+        ]) else {
+            panic!("variable expected");
+        };
+        assert_eq!((d.anchor, d.cause), (3, DeviationCause::Bpm));
+    }
+
+    #[test]
+    fn beats_with_no_tempo_are_left_out_of_the_grid() {
+        let evidence = stick_beats(&beats(&[
+            (0, 1, 0),
+            (500, 2, 12_000),
+            (1_000, 3, 12_000),
+            (1_500, 4, 12_000),
+        ]));
+        assert_eq!(evidence.beats_without_tempo(), 1);
+        let TempoKind::Constant(constant) = evidence.classify(None) else {
+            panic!("constant expected");
+        };
+        // The run starts at its first beat (no downbeat): beat 1 is the one after 3 more.
+        assert_eq!(constant.lattice.first_beat_ms(), 500);
+        assert_eq!(constant.lattice.beat_one(), 3);
+    }
+
+    #[test]
+    fn the_first_beat_before_a_later_downbeat_is_remembered_for_the_legacy_rebuild() {
+        let TempoKind::Constant(constant) = classify(&[
+            (250, 2, 12_800),
+            (719, 3, 12_800),
+            (1_188, 4, 12_800),
+            (1_656, 1, 12_800),
+        ]) else {
+            panic!("constant expected");
+        };
+        let earlier = constant.earlier_beat.expect("the beat before the downbeat");
+        assert_eq!((earlier.inizio_seconds, earlier.battito), (0.25, 2));
+    }
+
+    /// `(time, bar position)` of beats of a track at `centi` hundredths: a lattice of a real
+    /// tempo `drift` billionths off the stated one, at `first_ns`, each beat either rounded or
+    /// floored to a whole ms as rekordbox may.
+    fn rekordbox_beats(
+        first_ns: i64,
+        centi: u32,
+        drift: i64,
+        count: u32,
+        floored: bool,
+    ) -> Vec<(u32, u16, u32)> {
+        let nano = u64::try_from(i64::from(centi) * 10_000_000 + drift).unwrap();
+        let nano = music_primitives::NanoBpm::new(nano).unwrap();
+        // Floor is round half up of the lattice moved back half a ms.
+        let anchor = if floored {
+            first_ns - 500_000
+        } else {
+            first_ns
+        };
+        let lattice = music_primitives::BeatGrid::from_fine(
+            anchor,
+            nano,
+            std::num::NonZeroU8::new(4).unwrap(),
+        );
+        (0..count)
+            .map(|n| {
+                (
+                    u32::try_from(lattice.beat_ms(i64::from(n))).unwrap(),
+                    (n % 4 + 1) as u16,
+                    centi,
+                )
             })
             .collect()
     }
 
-    #[rstest]
-    #[case::constant_tempo(
-        &[(100, 1, 12_000), (600, 2, 12_000), (1_100, 3, 12_000), (1_600, 4, 12_000), (2_100, 1, 12_000)],
-        &[(0.1, 120.0, 1)]
-    )]
-    #[case::tempo_change(
-        &[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_450, 4, 13_333), (1_900, 1, 13_333)],
-        &[(0.0, 120.0, 1), (1.45, 133.33, 4)]
-    )]
-    #[case::first_beat_on_beat_two(
-        &[(250, 2, 12_800), (719, 3, 12_800), (1_188, 4, 12_800), (1_656, 1, 12_800)],
-        &[(0.25, 128.0, 2)]
-    )]
-    #[case::bar_position_break(
-        &[(0, 1, 12_000), (500, 2, 12_000), (1_000, 1, 12_000)],
-        &[(0.0, 120.0, 1), (1.0, 120.0, 1)]
-    )]
-    #[case::drift_over_a_millisecond(
-        &[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_502, 4, 12_000), (2_002, 1, 12_000)],
-        &[(0.0, 120.0, 1), (1.502, 120.0, 4)]
-    )]
-    #[case::one_millisecond_is_still_on_the_grid(
-        &[(0, 1, 12_000), (501, 2, 12_000), (999, 3, 12_000)],
-        &[(0.0, 120.0, 1)]
-    )]
-    fn pqtz_to_anchors(#[case] spec: &[(u32, u16, u32)], #[case] expected: &[(f64, f32, u8)]) {
-        let (set, skipped) = tempo_set(&beats(spec));
-        assert_eq!((anchors(&set), skipped), (expected.to_vec(), 0));
-    }
-
-    #[test]
-    fn no_beats_no_anchors() {
-        assert!(tempo_set(&[]).0.is_empty());
-    }
-
-    #[test]
-    fn beats_with_no_tempo_are_left_out_and_counted() {
-        let (set, skipped) = tempo_set(&beats(&[
-            (0, 1, 0),
-            (500, 2, 12_000),
-            (1_000, 3, 12_000),
-            (1_500, 4, 0),
-        ]));
-        assert_eq!((anchors(&set), skipped), (vec![(0.5, 120.0, 2)], 2));
-    }
-
-    #[test]
-    fn hundredths_of_a_bpm_survive_f32() {
-        for centi in 2_000..=99_999_u32 {
-            let bpm = music_facts::Bpm::from_f32(centi as f32 / 100.0).unwrap();
-            assert_eq!(bpm.as_hundredths(), centi);
-        }
-    }
-
-    /// Rebuilds beat `time_ms` from the set, written apart from the reader: the last anchor at
-    /// or before it, as many of its beats on as is nearest. `(error in ms, bar position)`.
-    fn rebuilt(set: &TempoSet, time_ms: u32) -> (f64, u8) {
-        let at_ms = |a: &TempoAnchor| (a.inizio_seconds * 1000.0).round();
-        let t = f64::from(time_ms);
-        let anchor = set
-            .anchors()
-            .iter()
-            .rev()
-            .find(|a| at_ms(a) <= t)
-            .expect("an anchor at or before every beat");
-        let centi = (anchor.bpm.unwrap() * 100.0).round();
-        let beat_ms = 6_000_000.0 / f64::from(centi);
-        let on = ((t - at_ms(anchor)) / beat_ms).round();
-        let position = (i64::from(anchor.beat_in_bar()) - 1 + on as i64) % 4 + 1;
-        ((at_ms(anchor) + on * beat_ms - t).abs(), position as u8)
-    }
-
-    /// How a generated grid differs from a perfect one.
-    #[derive(Clone, Copy, Debug)]
-    struct Wobble {
-        /// Each beat's time is off by -1, 0 or +1 ms, as a whole-millisecond stick may be.
-        jitter: bool,
-        /// Now and then the bar position skips a beat.
-        bar_breaks: bool,
-        /// The beats are spaced by a tempo up to 0.4 hundredths of a BPM from the stored one.
-        drift: bool,
-    }
-
-    /// `(centi, beats, noise per beat, drift in hundredths)` sections one after the other.
-    type Sections = Vec<(u32, usize, Vec<u8>, f64)>;
-
-    fn sections() -> impl Strategy<Value = Sections> {
-        prop::collection::vec(
-            (
-                6_000u32..=20_000,
-                1usize..40,
-                prop::collection::vec(0u8..4, 40),
-                -0.4f64..=0.4,
-            ),
-            1..5,
-        )
-    }
-
-    fn make_beats(start: u32, first_bar: u16, sections: Sections, wobble: Wobble) -> Vec<Beat> {
-        let mut out = Vec::new();
-        let (mut exact, mut bar) = (f64::from(start), first_bar);
-        for (centi, count, noise, drift) in sections {
-            let spacing = 6_000_000.0 / (f64::from(centi) + if wobble.drift { drift } else { 0.0 });
-            for &n in noise.iter().take(count) {
-                let jitter = match n {
-                    0 if wobble.jitter => -1.0,
-                    1 if wobble.jitter => 1.0,
-                    _ => 0.0,
-                };
-                if n == 2 && wobble.bar_breaks {
-                    bar = bar % 4 + 1;
-                }
-                let time = (exact + jitter).round().max(0.0) as u32;
-                out.push(Beat::new(
-                    BeatInBar::new(bar).unwrap(),
-                    Bpm::from_centi(centi),
-                    Millis::new(time),
-                ));
-                exact += spacing;
-                bar = bar % 4 + 1;
-            }
-        }
-        out
-    }
-
-    fn assert_rebuilt(grid: &[Beat]) -> Result<(), TestCaseError> {
-        let (set, skipped) = tempo_set(grid);
-        prop_assert_eq!(skipped, 0);
-        for beat in grid {
-            let (error, position) = rebuilt(&set, beat.time().get());
-            prop_assert!(
-                error <= 1.0,
-                "beat at {} ms is {error} ms off",
-                beat.time().get()
-            );
-            prop_assert_eq!(u16::from(position), beat.bar_position().number());
-        }
-        Ok(())
-    }
-
     proptest! {
-        /// Every beat is rebuilt from the TempoSet within 1 ms, on its bar position, however
-        /// the grid wobbles: jitter, bar breaks and a tempo that is not the stored one.
+        /// Whatever tempo rekordbox really used (within its stated hundredth) and however it
+        /// rounds, a track is constant and the grid has every beat on rekordbox's millisecond.
         #[test]
-        fn every_beat_is_rebuilt_within_a_millisecond(
-            start in 0u32..5_000,
-            first_bar in 1u16..=4,
-            sections in sections(),
+        fn a_track_rekordbox_beat_by_beat_is_constant_and_reproduced(
+            first_ns in 0i64..3_000_000_000,
+            centi in 6_000u32..=20_000,
+            drift in -4_999_999i64..=4_999_999,
+            count in 8u32..=500,
+            floored in any::<bool>(),
         ) {
-            let wobble = Wobble { jitter: true, bar_breaks: true, drift: true };
-            assert_rebuilt(&make_beats(start, first_bar, sections, wobble))?;
+            let spec = rekordbox_beats(first_ns, centi, drift, count, floored);
+            let TempoKind::Constant(constant) = classify(&spec) else {
+                return Err(TestCaseError::fail(format!(
+                    "not constant: {first_ns} {centi} {drift} {count} {floored}"
+                )));
+            };
+            for (n, beat) in spec.iter().enumerate() {
+                prop_assert_eq!(constant.lattice.beat_ms(n as i64), i64::from(beat.0));
+            }
+            prop_assert_eq!(constant.lattice.bpm().as_hundredths(), centi);
         }
 
-        /// The same for a grid that only drifts, over long sections, where the 1 ms rule is
-        /// what adds anchors.
+        /// A beat moved 2 ms or more off its place is not constant.
         #[test]
-        fn a_drifting_grid_is_rebuilt_within_a_millisecond(
-            start in 0u32..5_000,
-            sections in sections(),
+        fn a_beat_two_ms_off_makes_it_variable(
+            first_ns in 0i64..3_000_000_000,
+            centi in 6_000u32..=20_000,
+            count in 16u32..=200,
+            at in 2usize..14,
+            jump in prop_oneof![2i64..30, -30i64..=-2],
         ) {
-            let wobble = Wobble { jitter: false, bar_breaks: false, drift: true };
-            assert_rebuilt(&make_beats(start, 1, sections, wobble))?;
-        }
-
-        /// With no jitter, no bar breaks and the stored tempo as the real one, a beat is at
-        /// most half a millisecond from the perfect grid, so the first anchor of a section
-        /// rebuilds all of it: one anchor per tempo section, never more.
-        #[test]
-        fn a_perfect_grid_has_one_anchor_per_tempo_section(
-            start in 0u32..5_000,
-            first_bar in 1u16..=4,
-            sections in sections(),
-        ) {
-            prop_assume!(sections.windows(2).all(|pair| pair[0].0 != pair[1].0));
-            let count = sections.len();
-            let wobble = Wobble { jitter: false, bar_breaks: false, drift: false };
-            let (set, _) = tempo_set(&make_beats(start, first_bar, sections, wobble));
-            prop_assert_eq!(set.anchors().len(), count);
+            let mut spec = rekordbox_beats(first_ns, centi, 0, count, false);
+            for beat in spec.iter_mut().skip(at) {
+                beat.0 = u32::try_from((i64::from(beat.0) + jump).max(0)).unwrap();
+            }
+            prop_assert!(matches!(classify(&spec), TempoKind::Variable(_)));
         }
     }
 }

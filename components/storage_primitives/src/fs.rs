@@ -9,8 +9,7 @@ use std::sync::Arc;
 
 use crate::ByteSize;
 
-/// Bytes available in the directory's file system: [`available_bytes`] in production, an
-/// injected probe in tests.
+/// A probe of the bytes available in a directory's file system: [`available_bytes`] on a node.
 pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<ByteSize> + Send + Sync>;
 
 /// Bytes available to an unprivileged writer in the file system holding `path`
@@ -111,10 +110,202 @@ pub fn fs_kind(path: &Path) -> io::Result<FsKind> {
     }
 }
 
+/// A volume told apart from another by its own serial, not by its label: two sticks may both be
+/// called `MDMA_TEST`. For FAT it is the volume serial number (`0123-4567`); on macOS the volume
+/// UUID, which is derived from it. Lowercase letters, digits and `-`, so it fits in a fact key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VolumeId(String);
+
+impl VolumeId {
+    /// `None` for an empty text or one with anything but letters, digits and `-`.
+    pub fn new(text: &str) -> Option<Self> {
+        let valid =
+            !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        valid.then(|| Self(text.to_ascii_lowercase()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for VolumeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The volume holding a path: its id, and its label for showing (never for telling volumes apart).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    pub id: VolumeId,
+    pub label: Option<String>,
+}
+
+/// The name of the entry among `entries` (name, device number) whose device is `dev`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn name_of_device(entries: impl IntoIterator<Item = (String, u64)>, dev: u64) -> Option<String> {
+    entries
+        .into_iter()
+        .find_map(|(name, device)| (device == dev).then_some(name))
+}
+
+/// udev spells a label with `\xNN` for every byte it does not trust (`\x20` is a space).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unescape_udev(name: &str) -> String {
+    let mut out = Vec::with_capacity(name.len());
+    let bytes = name.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = (bytes[at] == b'\\' && bytes.get(at + 1) == Some(&b'x'))
+            .then(|| {
+                name.get(at + 2..at + 4)
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            })
+            .flatten();
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                at += 4;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The text of a `<key>NAME</key><string>VALUE</string>` pair in the plist `diskutil info` prints.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plist_string(plist: &str, name: &str) -> Option<String> {
+    let after = plist.split_once(&format!("<key>{name}</key>"))?.1;
+    let value = after.trim_start().strip_prefix("<string>")?;
+    Some(value.split_once("</string>")?.0.to_string())
+}
+
+/// The devices a `/dev/disk/by-*` directory names, by name, with the device number each is.
+#[cfg(target_os = "linux")]
+fn device_links(dir: &Path) -> Vec<(String, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            // The link is followed: a device node's `rdev` is its device number.
+            let meta = std::fs::metadata(entry.path()).ok()?;
+            Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                meta.rdev(),
+            ))
+        })
+        .collect()
+}
+
+/// The volume `path` is on, when the system says. `Ok(None)` is a file system without a serial
+/// (tmpfs, a network share) or a platform that cannot tell; an `Err` is a path that cannot be
+/// read.
+///
+/// Linux: the device number of the path is looked up among the links udev keeps in
+/// `/dev/disk/by-uuid` (and `by-label`); no privileges are needed. macOS: `diskutil info -plist`.
+pub fn volume_of(path: &Path) -> io::Result<Option<Volume>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = std::fs::metadata(path)?.dev();
+        let id = name_of_device(device_links(Path::new("/dev/disk/by-uuid")), dev)
+            .and_then(|name| VolumeId::new(&name));
+        let label = name_of_device(device_links(Path::new("/dev/disk/by-label")), dev)
+            .map(|name| unescape_udev(&name));
+        Ok(id.map(|id| Volume { id, label }))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::metadata(path)?;
+        let output = std::process::Command::new("diskutil")
+            .args(["info", "-plist"])
+            .arg(path)
+            .output()?;
+        let plist = String::from_utf8_lossy(&output.stdout);
+        let id = plist_string(&plist, "VolumeUUID").and_then(|uuid| VolumeId::new(&uuid));
+        let label = plist_string(&plist, "VolumeName").filter(|name| !name.is_empty());
+        Ok(id.map(|id| Volume { id, label }))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        std::fs::metadata(path)?;
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_volume_id_is_a_lowercase_serial() {
+        assert_eq!(VolumeId::new("0A1B-2C3D").unwrap().as_str(), "0a1b-2c3d");
+        assert_eq!(
+            VolumeId::new("1B2C3D4E-0000-1111-2222-333344445555")
+                .unwrap()
+                .to_string(),
+            "1b2c3d4e-0000-1111-2222-333344445555"
+        );
+        for bad in ["", "a b", "a/b", "a.b", "é"] {
+            assert_eq!(VolumeId::new(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_device_is_found_by_its_number() {
+        let entries = || {
+            vec![
+                ("0123-4567".to_string(), 2065),
+                ("89ab-cdef".to_string(), 2081),
+            ]
+        };
+        assert_eq!(
+            name_of_device(entries(), 2081).as_deref(),
+            Some("89ab-cdef")
+        );
+        assert_eq!(name_of_device(entries(), 7), None);
+    }
+
+    #[test]
+    fn udev_labels_are_unescaped() {
+        assert_eq!(unescape_udev("MDMA_TEST"), "MDMA_TEST");
+        assert_eq!(unescape_udev("MY\\x20STICK"), "MY STICK");
+        // Not an escape: left as it is.
+        assert_eq!(unescape_udev("a\\xZZb\\x"), "a\\xZZb\\x");
+    }
+
+    #[test]
+    fn diskutil_plists_give_their_strings() {
+        let plist = "<dict>\n<key>VolumeName</key>\n<string>MDMA_TEST</string>\n\
+                     <key>VolumeUUID</key>\n\t<string>AB12-CD34</string>\n</dict>";
+        assert_eq!(
+            plist_string(plist, "VolumeUUID").as_deref(),
+            Some("AB12-CD34")
+        );
+        assert_eq!(
+            plist_string(plist, "VolumeName").as_deref(),
+            Some("MDMA_TEST")
+        );
+        assert_eq!(plist_string(plist, "Missing"), None);
+    }
+
+    #[test]
+    fn a_directory_has_a_volume_or_none_and_a_missing_path_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        // Whether the temporary directory's file system has a serial is the machine's business.
+        volume_of(dir.path()).unwrap();
+        let error = volume_of(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn linux_magic_numbers_map_to_kinds() {

@@ -389,12 +389,11 @@ fn winner_keeps_its_newest_tags() {
 #[test]
 fn user_facts_that_exist_only_on_the_loser_are_carried() {
     let (service, _d, _acid) = make_empty_service();
-    let grid = MusicValue::BeatGrid(music_facts::BeatGrid {
-        first_beat_ms: 120,
-        bpm: Bpm::from_f32(128.0).unwrap(),
-        beats_per_bar: 4,
-        method: None,
-    });
+    let grid = MusicValue::BeatGrid(music_facts::BeatGrid::new(
+        120,
+        Bpm::from_f32(128.0).unwrap(),
+        4,
+    ));
     seed(
         &service,
         "old",
@@ -569,6 +568,54 @@ fn multi_valued_facts_are_united_without_duplicates() {
     let mut cues: Vec<u32> = t.memory_cues.iter().map(|c| c.position_ms).collect();
     cues.sort();
     assert_eq!(cues, vec![1000, 2000]);
+}
+
+/// A user cue's beat indexes the grid of the copy it was set on (ADR-059 §3): it is not carried
+/// to a survivor with another grid, and the survivor's own cue keeps its slot (#242 translates).
+#[test]
+fn a_user_cue_of_the_loser_is_not_carried_to_a_survivor_with_another_grid() {
+    let (service, _d, _acid) = make_empty_service();
+    let grid = |first_beat_ms| {
+        MusicValue::BeatGrid(music_facts::BeatGrid::new(
+            first_beat_ms,
+            music_facts::Bpm::from_u32(120).unwrap(),
+            4,
+        ))
+    };
+    let cue_a = |beat| MusicValue::CueOnBeat {
+        beat,
+        kind: CueKind::Hot,
+        label: None,
+        index: Some(0),
+    };
+    seed(
+        &service,
+        "old",
+        [base(1, Some("p1"), 1), vec![usr(grid(100)), usr(cue_a(4))]].concat(),
+    );
+    let new = seed(
+        &service,
+        "new",
+        [base(1, Some("p1"), 2), vec![usr(grid(300)), usr(cue_a(2))]].concat(),
+    );
+
+    apply(&service);
+
+    let tracks = service.tracks.lock().unwrap();
+    let t = tracks.iter().find(|t| t.content_hash == new).unwrap();
+    // Beat 2 of the survivor's grid (300 + 2 * 500 ms): its own cue, not the loser's beat 4.
+    assert_eq!(
+        t.shown_cues()
+            .iter()
+            .map(|c| c.position_ms)
+            .collect::<Vec<_>>(),
+        vec![1_300]
+    );
+    assert_eq!(
+        count_in_acid(&service, &new, &cue_a(4)),
+        0,
+        "the loser's cue was not written to the survivor"
+    );
 }
 
 #[test]
@@ -2273,7 +2320,8 @@ fn a_confirmed_merge_carries_plays_marks_and_playlist_entries_and_archives_the_f
 /// A backfill write must not land inside a merge's retire and resurrect the loser.
 #[test]
 fn a_concurrent_identity_backfill_does_not_resurrect_a_merged_loser() {
-    let (service, _d, _acid) = make_empty_service();
+    // A real lane thread: the backfill must run concurrently with the parked merge.
+    let (service, _d, _acid) = super::tests::make_on_demand_service();
     // The loser has a real blob and no identity facts yet, so the backfill plans it.
     let loser = {
         let h = hash("loser0000001");

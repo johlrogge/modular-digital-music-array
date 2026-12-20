@@ -6,8 +6,11 @@
 // be queued twice). Nothing here touches playback.
 import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf, placeholderTrack } from "./logic.js";
 import { art } from "./art.js";
-import { $$, actions, confirmDlg, h, icon, on, onView, plural, route, store } from "./core.js";
+import { $$, actions, api, confirmDlg, h, on, onView, plural, route, store } from "./core.js";
+import { reason } from "./errors.js";
 import { trackList } from "./trackList.js";
+import { btn, emptyNote, focusedRow, rowAt } from "./lists.js";
+import { historyLoader, historyRows, playedText, startedAPlay } from "./historyLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 
@@ -89,7 +92,7 @@ function renderRows(box, opts = {}) {
   const snap = p.queue.slice();
   // A row that has the focus gets it back once the rows are drawn anew: the same index, or after a
   // keyboard move (Alt+Up / Down) the index it moved to.
-  const had = box.querySelector(".trow:focus");
+  const had = focusedRow(box);
   let focusAt = had ? Number(had.closest("li").dataset.at) : null;
   const key = snap.join("\n");
   if (focusAt !== null && moved && moved.from === focusAt && box._key !== key) {
@@ -113,7 +116,7 @@ function renderRows(box, opts = {}) {
   }
   box.appendChild(h("div", { class: "q-label", text: (isIdle(p) && snap.length ? "Ready · " : "Next · ") + plural(snap.length, "song") }));
   if (!snap.length) {
-    box.appendChild(h("div", { class: "empty", html: "<b>Nothing queued</b>Open any track and choose Queue next or Queue last." }));
+    box.appendChild(emptyNote("Nothing queued", "Open any track and choose Queue next or Queue last."));
     return;
   }
   const nw = opts.narrow;
@@ -122,7 +125,59 @@ function renderRows(box, opts = {}) {
   const visible = queueTracks(snap).filter((t) => !filtered || nw.set.has(t.hash));
   if (filtered) box.appendChild(filterBar(visible.length, snap.length, nw.failed, nw.onClear));
   if (visible.length) box._list = trackList(box, visible, { listId: "queue", ...queueRow(snap, filtered) });
-  if (focusAt !== null) box.querySelector('li[data-at="' + focusAt + '"] .trow')?.focus({ preventScroll: true });
+  if (focusAt !== null) rowAt(box, focusAt)?.focus({ preventScroll: true });
+}
+
+/* ------------------------------------------------------------ recently played */
+
+/**
+ * The Recently played section below Up next (ADR-017 §2.10): what the node's library lists as played,
+ * newest first, 50 at a time. The rows are ordinary track rows (the same menu), each saying when it was
+ * played. It starts over when the playing track changes (a new play is the newest entry).
+ * Returns { el, reload(), draw(), dispose() }.
+ */
+function historySection() {
+  const el = h("section", { class: "qhistory" });
+  let list = null;
+  let gone = false;
+  const loader = historyLoader(
+    (path) => api(path),
+    () => draw(),
+  );
+  function draw() {
+    if (gone) return;
+    const s = loader.state();
+    if (list) list.destroy();
+    list = null;
+    el.innerHTML = "";
+    el.appendChild(h("div", { class: "q-label", text: "Recently played" }));
+    if (s.loaded && !s.rows.length) el.appendChild(emptyNote("Nothing played yet", "Tracks you play show up here."));
+    if (s.rows.length) {
+      list = trackList(el, historyRows(s.rows, store.tracks), {
+        listId: "history",
+        sub: "artist",
+        markCurrent: false,
+        end: (t) => [h("span", { class: "sub played-at", text: playedText(t) })],
+      });
+    }
+    if (s.error) {
+      const note = emptyNote("Could not read the history", reason(s.error));
+      note.setAttribute("role", "status");
+      el.appendChild(note);
+    }
+    // Retry runs what failed (the first page, a start over, or More); else More continues the list.
+    const [text, run] = s.failed ? ["Retry", loader.retry] : s.more ? ["More", loader.more] : [];
+    if (run) el.appendChild(h("button", { class: "btn ghost more-history", disabled: s.busy, onclick: () => run() }, [s.busy ? "Loading…" : text]));
+  }
+  return {
+    el,
+    reload: () => loader.reload(),
+    draw,
+    dispose: () => {
+      gone = true;
+      if (list) list.destroy();
+    },
+  };
 }
 
 /* ------------------------------------------------------------ clear + badges */
@@ -135,7 +190,8 @@ function clearQueue() {
   else go();
 }
 
-function updateCounts() {
+/** Show the Up next count on every [data-qcount] pill (hidden when Up next is empty). */
+export function updateCounts() {
   const n = store.player.queue.length;
   for (const e of $$("[data-qcount]")) {
     e.textContent = n ? String(n) : "";
@@ -170,7 +226,7 @@ export function init() {
   route(
     "queue",
     (root) => {
-      const clear = h("button", { class: "btn ghost", onclick: clearQueue }, [icon("trash", "sm"), "Clear"]);
+      const clear = btn("trash", "Clear", { class: "ghost", onclick: clearQueue });
       root.appendChild(h("div", { class: "topbar" }, [h("h1", { text: "Up next" }), clear]));
       const box = h("div", { class: "qview" });
       const onClear = () => clearNarrowing(KEY);
@@ -189,12 +245,28 @@ export function init() {
       });
       root.appendChild(view.el);
       root.appendChild(box);
+      const history = historySection();
+      root.appendChild(history.el);
+      history.reload();
       view.refresh({ bar: true });
       // Queue, player and catalogue changes keep the bar (and its typing) as it is.
       onView("queue", () => view.refresh());
-      onView("player", () => view.refresh());
-      onView("tracks", () => view.refresh());
-      return view.dispose;
+      let before = { ...store.player };
+      onView("player", () => {
+        view.refresh();
+        // A play that started is a new entry at the top of Recently played (a preview is none).
+        const after = { ...store.player };
+        if (startedAPlay(before, after)) history.reload();
+        before = after;
+      });
+      onView("tracks", () => {
+        view.refresh();
+        history.draw();
+      });
+      return () => {
+        history.dispose();
+        view.dispose();
+      };
     },
     { nav: "queue" },
   );

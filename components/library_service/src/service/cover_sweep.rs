@@ -108,11 +108,11 @@ struct StoreFile {
     modified: Option<SystemTime>,
 }
 
-/// Whether a file last modified at `modified` is inside the grace period at `now`. A time
-/// that is unknown or in the future is inside it.
-fn in_grace(modified: Option<SystemTime>, now: SystemTime) -> bool {
+/// Whether a file last modified at `modified` is inside the `grace` period at `now`. A time
+/// that is unknown or in the future is inside it. The one rule of every store sweep.
+pub(super) fn in_grace(modified: Option<SystemTime>, now: SystemTime, grace: Duration) -> bool {
     match modified.map(|at| now.duration_since(at)) {
-        Some(Ok(age)) => age < COVER_GRACE,
+        Some(Ok(age)) => age < grace,
         Some(Err(_)) | None => true,
     }
 }
@@ -243,7 +243,7 @@ impl LibraryService {
         for file in files {
             if references.contains(&file.hash) {
                 counts.referenced += 1;
-            } else if in_grace(file.modified, now) {
+            } else if in_grace(file.modified, now, COVER_GRACE) {
                 counts.in_grace += 1;
             } else {
                 unreferenced.push(file);
@@ -297,7 +297,7 @@ impl LibraryService {
         let modified = std::fs::symlink_metadata(&dst)
             .ok()
             .and_then(|meta| meta.modified().ok());
-        if modified != file.modified || in_grace(modified, now) {
+        if modified != file.modified || in_grace(modified, now, COVER_GRACE) {
             return_cover(&src, &dst, file, counts);
             return;
         }

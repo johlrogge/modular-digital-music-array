@@ -2230,7 +2230,7 @@ pub async fn run_download_worker(service: Arc<BandcampService>) {
                                                     tracing::info!(
                                                         file = %filename,
                                                         msg = %message,
-                                                        "Library is converting the file in the background"
+                                                        "Library is ingesting the file in the background"
                                                     );
                                                 }
                                                 Ok(library_ipc_client::IngestResult::Failure {

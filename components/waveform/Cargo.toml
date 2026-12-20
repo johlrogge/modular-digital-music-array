@@ -10,6 +10,7 @@ license = "MIT"
 interface = "waveform"
 
 [dependencies]
+thiserror = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

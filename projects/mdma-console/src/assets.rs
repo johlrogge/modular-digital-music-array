@@ -24,270 +24,14 @@ struct Asset {
     body: &'static str,
 }
 
-/// Every embedded asset. Adding a file under `static/` means adding it here; a test fails otherwise.
-const ASSETS: &[Asset] = &[
-    Asset {
-        path: "app.css",
-        content_type: CSS,
-        body: include_str!("../static/app.css"),
-    },
-    Asset {
-        path: "js/core.js",
-        content_type: JS,
-        body: include_str!("../static/js/core.js"),
-    },
-    Asset {
-        path: "js/art.js",
-        content_type: JS,
-        body: include_str!("../static/js/art.js"),
-    },
-    Asset {
-        path: "js/logic.js",
-        content_type: JS,
-        body: include_str!("../static/js/logic.js"),
-    },
-    Asset {
-        path: "js/format.js",
-        content_type: JS,
-        body: include_str!("../static/js/format.js"),
-    },
-    Asset {
-        path: "js/routeMatch.js",
-        content_type: JS,
-        body: include_str!("../static/js/routeMatch.js"),
-    },
-    Asset {
-        path: "js/errors.js",
-        content_type: JS,
-        body: include_str!("../static/js/errors.js"),
-    },
-    Asset {
-        path: "js/poll.js",
-        content_type: JS,
-        body: include_str!("../static/js/poll.js"),
-    },
-    Asset {
-        path: "js/destructive.js",
-        content_type: JS,
-        body: include_str!("../static/js/destructive.js"),
-    },
-    // Feature modules. Each phase owns whole files; each registers its own routes in its init(), which app.js calls.
-    Asset {
-        path: "js/player.js",
-        content_type: JS,
-        body: include_str!("../static/js/player.js"),
-    },
-    Asset {
-        path: "js/localSound.js",
-        content_type: JS,
-        body: include_str!("../static/js/localSound.js"),
-    },
-    Asset {
-        path: "js/listenLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/listenLogic.js"),
-    },
-    Asset {
-        path: "js/listen.js",
-        content_type: JS,
-        body: include_str!("../static/js/listen.js"),
-    },
-    Asset {
-        path: "js/queue.js",
-        content_type: JS,
-        body: include_str!("../static/js/queue.js"),
-    },
-    Asset {
-        path: "js/lists.js",
-        content_type: JS,
-        body: include_str!("../static/js/lists.js"),
-    },
-    Asset {
-        path: "js/trackList.js",
-        content_type: JS,
-        body: include_str!("../static/js/trackList.js"),
-    },
-    Asset {
-        path: "js/trackListLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/trackListLogic.js"),
-    },
-    Asset {
-        path: "js/narrow.js",
-        content_type: JS,
-        body: include_str!("../static/js/narrow.js"),
-    },
-    Asset {
-        path: "js/views.js",
-        content_type: JS,
-        body: include_str!("../static/js/views.js"),
-    },
-    Asset {
-        path: "js/rail.js",
-        content_type: JS,
-        body: include_str!("../static/js/rail.js"),
-    },
-    Asset {
-        path: "js/collections.js",
-        content_type: JS,
-        body: include_str!("../static/js/collections.js"),
-    },
-    Asset {
-        path: "js/playlist.js",
-        content_type: JS,
-        body: include_str!("../static/js/playlist.js"),
-    },
-    Asset {
-        path: "js/recordingsLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/recordingsLogic.js"),
-    },
-    Asset {
-        path: "js/recordings.js",
-        content_type: JS,
-        body: include_str!("../static/js/recordings.js"),
-    },
-    Asset {
-        path: "js/binLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/binLogic.js"),
-    },
-    Asset {
-        path: "js/bin.js",
-        content_type: JS,
-        body: include_str!("../static/js/bin.js"),
-    },
-    Asset {
-        path: "js/binView.js",
-        content_type: JS,
-        body: include_str!("../static/js/binView.js"),
-    },
-    Asset {
-        path: "js/duplicatesLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/duplicatesLogic.js"),
-    },
-    Asset {
-        path: "js/manage.js",
-        content_type: JS,
-        body: include_str!("../static/js/manage.js"),
-    },
-    Asset {
-        path: "js/workbench.js",
-        content_type: JS,
-        body: include_str!("../static/js/workbench.js"),
-    },
-    Asset {
-        path: "js/timeline.js",
-        content_type: JS,
-        body: include_str!("../static/js/timeline.js"),
-    },
-    Asset {
-        path: "js/addmusic.js",
-        content_type: JS,
-        body: include_str!("../static/js/addmusic.js"),
-    },
-    Asset {
-        path: "js/bandcamp.js",
-        content_type: JS,
-        body: include_str!("../static/js/bandcamp.js"),
-    },
-    Asset {
-        path: "js/clipboard.js",
-        content_type: JS,
-        body: include_str!("../static/js/clipboard.js"),
-    },
-    Asset {
-        path: "js/rekordboxLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/rekordboxLogic.js"),
-    },
-    Asset {
-        path: "js/rekordbox.js",
-        content_type: JS,
-        body: include_str!("../static/js/rekordbox.js"),
-    },
-    Asset {
-        path: "js/updates.js",
-        content_type: JS,
-        body: include_str!("../static/js/updates.js"),
-    },
-    Asset {
-        path: "js/cliLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/cliLogic.js"),
-    },
-    Asset {
-        path: "js/cli.js",
-        content_type: JS,
-        body: include_str!("../static/js/cli.js"),
-    },
-    Asset {
-        path: "js/about.js",
-        content_type: JS,
-        body: include_str!("../static/js/about.js"),
-    },
-    Asset {
-        path: "js/settings.js",
-        content_type: JS,
-        body: include_str!("../static/js/settings.js"),
-    },
-    Asset {
-        path: "js/links.js",
-        content_type: JS,
-        body: include_str!("../static/js/links.js"),
-    },
-    Asset {
-        path: "js/host.js",
-        content_type: JS,
-        body: include_str!("../static/js/host.js"),
-    },
-    Asset {
-        path: "js/extensions.js",
-        content_type: JS,
-        body: include_str!("../static/js/extensions.js"),
-    },
-    Asset {
-        path: "js/extensionsLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/extensionsLogic.js"),
-    },
-    Asset {
-        path: "js/extensionsUi.js",
-        content_type: JS,
-        body: include_str!("../static/js/extensionsUi.js"),
-    },
-    Asset {
-        path: "js/cursorLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/cursorLogic.js"),
-    },
-    Asset {
-        path: "js/relativeLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/relativeLogic.js"),
-    },
-    Asset {
-        path: "js/navLogic.js",
-        content_type: JS,
-        body: include_str!("../static/js/navLogic.js"),
-    },
-    Asset {
-        path: "js/navUi.js",
-        content_type: JS,
-        body: include_str!("../static/js/navUi.js"),
-    },
-    Asset {
-        path: "js/adminConfirm.js",
-        content_type: JS,
-        body: include_str!("../static/js/adminConfirm.js"),
-    },
-    Asset {
-        path: "js/app.js",
-        content_type: JS,
-        body: include_str!("../static/js/app.js"),
-    },
-];
+// Every embedded asset: all of `static/`, listed by build.rs. Scripts are the esbuild output (a `.ts`
+// source is published as `.js`); a test checks that nothing on disk is missing (ADR-068 section 1).
+include!(concat!(env!("OUT_DIR"), "/assets_gen.rs"));
+
+// The same walk and publishing rule build.rs used to make the table; the tests check the table against it.
+#[cfg(test)]
+#[path = "static_paths.rs"]
+mod static_paths;
 
 pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
@@ -407,7 +151,34 @@ mod tests {
     // Raised 192 to 195 KiB (measured 198928 B) for the keep toggles, preselection and "Merge this
     // page" on that page (ADR-013 amendment 2026-12-15: paging, per-group results, the run summary,
     // no overlapping actions during a run, accessible toggles).
-    const JS_BUDGET_GZ: usize = 195 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // 200 KiB: overview waveform logic (beat grid editor 1d-2, ADR-067 §10); measured 202143 B.
+    // Raised 200 to 205 KiB (measured 209229 B) for drawing the overview waveform in the preview (beat grid
+    // editor 1d-3, ADR-067 section 10): waveformDraw.js, waveform.js and the timeline wiring (picker, Compute action).
+    // 206 KiB: queue hazards (swipe logic, queue guards); measured 210856 B
+    // Raised 206 to 207 KiB for play session Restore (ADR-017 §2.9); measured 211115 B
+    // Raised 207 to 208 KiB for Preview in every track menu (ADR-031 A6) and the queue settle guard; measured 212164 B
+    // Raised 208 to 210 KiB for Recently played in the queue view (ADR-017 §2.10); measured 214945 B
+    // Raised 210 to 211 KiB with the listen-along estimator (#233) merged in; measured 215693 B
+    // Raised 211 to 217 KiB with the grid editor mode shell (1e-1); measured 221241 B
+    // Raised 217 to 222 KiB with the shared console helpers merged in; measured 227083 B
+    // Raised 222 to 226 KiB with one listen-along switch per browser merged in; measured 230473 B
+    // Raised 226 to 227 KiB with the settings pages on the shared helpers merged in; about 231.4 KB, too close to 226 KiB to keep it
+    // Raised 227 to 234 KiB with the editor's scrolling zoomed view (1e-2) merged in; about 239.2 KB
+    // Raised 234 to 237 KiB with the editor's navigation keys (1e-3) merged in; measured 242313 B
+    // Raised 237 to 241 KiB with the editor's Space preview (1e-4: start position, one sequenced player lane) merged in; measured 245826 B
+    // Raised 241 to 242 KiB with the editor's grid readout (V1a: bar.beat, BPM, source, the beat 1 marker); measured 247527 B
+    // Raised 242 to 243 KiB with the editor's metronome (V1b: c toggles a click on the preview) merged in; about 248.4 KB
+    // Raised 243 to 245 KiB with the editor's grid shift and revert (V2 grid shift); measured 249908 B
+    // Raised 245 to 246 KiB with the editor's half-beat shift and cues that follow the grid (V4); measured 251265 B
+    // Raised 245 to 247 KiB with the editor's follow-the-playhead (smooth predicted playhead, centred scroll); measured 252273 B
+    // Both on their own branches; merged together: measured 252806 B, so 247 KiB holds
+    // Raised 247 to 248 KiB with the editor's undo and redo (V5 u/U); measured 252971 B
+    // Raised 248 to 254 KiB with the export level, streamed uploads, hot cues by hand, the Saving rows, the row focus fix and the editor's keymap, colour legend and profile picker, merged together; measured 259547 B
+    // Lowered 254 to 147 KiB: JS is now emitted by esbuild per file (most comments dropped, ADR-068 S0); measured 149759 B
+    // Raised 147 to 148 KiB with the editor's drag-to-scrub, wheel scrolling and cue markers in the overview; measured 150737 B
+    // Raised 148 to 149 KiB with the per-band height curves, the silence floor and the stacked overview; measured 151730 B
+    // Raised 148 to 149 KiB with the editor's d prefix (dd, dm, dA to dH); measured 151701 B
+    const JS_BUDGET_GZ: usize = 149 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
@@ -457,27 +228,57 @@ mod tests {
         assert_eq!(tag_of(&a), tag_of(&a));
     }
 
+    use super::static_paths::{published, source_files};
+
+    /// Every source under `static/`, as `/`-separated paths relative to it.
+    fn static_files() -> BTreeSet<String> {
+        source_files(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static"))
+    }
+
     #[test]
-    fn every_static_file_is_embedded() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
-        let mut on_disk = BTreeSet::new();
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap() {
-                let p = entry.unwrap().path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else {
-                    let rel = p.strip_prefix(&root).unwrap();
-                    on_disk.insert(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
+    fn every_static_file_has_an_emitted_entry() {
+        let on_disk: BTreeSet<String> = static_files().iter().map(|s| published(s)).collect();
         let embedded: BTreeSet<String> = ASSETS.iter().map(|a| a.path.to_string()).collect();
         assert_eq!(
             on_disk, embedded,
-            "static/ and the ASSETS table must list the same files"
+            "static/ (.ts published as .js) and the generated ASSETS table must list the same files"
         );
+        assert!(
+            embedded.iter().any(|p| p.starts_with("js/")),
+            "the scripts are in the table"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typescript_source_is_served_as_javascript() {
+        let sources: Vec<String> = static_files()
+            .into_iter()
+            .filter(|s| s.ends_with(".ts"))
+            .collect();
+        assert!(!sources.is_empty(), "expected at least one .ts source");
+        for source in sources {
+            let path = published(&source);
+            assert!(
+                find(&source).is_none(),
+                "{source} must not be published under its source name"
+            );
+            let res = get_path(&format!("/static/{}/{path}", *ASSET_TAG)).await;
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            assert_eq!(header_of(&res, header::CONTENT_TYPE), JS, "{path}");
+            let body = body_string(res).await;
+            let on_disk = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("static")
+                    .join(&source),
+            )
+            .unwrap();
+            assert_ne!(body, on_disk, "{path} is the emitted JS, not the source");
+            let ts_only = ["\ninterface ", "\nexport type ", "\nexport interface "];
+            assert!(
+                !ts_only.iter().any(|t| body.contains(t)),
+                "{path} still has TypeScript syntax"
+            );
+        }
     }
 
     #[test]
@@ -539,7 +340,8 @@ mod tests {
             "{LOADER}: the word import may only start static import lines, plus the one dynamic import"
         );
         // The checks that make extUrl's address safe are pinned as text; the Deno test
-        // (tests-js/extensions.test.js, "extUrl") runs them.
+        // (tests-js/extensions.test.js, "extUrl") runs them. The text is esbuild's printing of
+        // extensions.js, so these pins depend on the esbuild version, which the flake lock pins.
         assert_eq!(
             body.matches("if (!/^mdma-[a-z0-9-]+$/.test(pkg) || !/^[A-Za-z0-9]+$/.test(tag) || !/^[A-Za-z0-9_-]+\\.js$/.test(module)) {")
                 .count(),
@@ -590,6 +392,32 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {e}", asset.path));
         }
         assert!(checked >= 3, "import scan found only {checked} imports");
+    }
+
+    /// The scan must see every import esbuild printed, including the clauses it splits over lines: the
+    /// number it finds equals the number of import statements, counted by their line shapes.
+    #[test]
+    fn the_scan_sees_every_import_in_the_emitted_modules() {
+        let mut split = 0;
+        for asset in ASSETS.iter().filter(|a| a.path.ends_with(".js")) {
+            let body = if asset.path == LOADER {
+                without_loader_import(asset.body)
+            } else {
+                asset.body.to_string()
+            };
+            let statements = body
+                .lines()
+                .filter(|l| {
+                    (l.starts_with("import ") && l.ends_with(';')) || l.starts_with("} from \"")
+                })
+                .count();
+            split += body.lines().filter(|l| l.starts_with("} from \"")).count();
+            let found = scan_imports(&body)
+                .unwrap_or_else(|e| panic!("{}: {e}", asset.path))
+                .len();
+            assert_eq!(found, statements, "{}", asset.path);
+        }
+        assert!(split > 0, "expected some imports split over lines");
     }
 
     #[test]

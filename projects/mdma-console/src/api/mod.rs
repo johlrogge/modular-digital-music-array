@@ -19,6 +19,8 @@ use std::sync::Arc;
 pub mod bin;
 pub mod duplicates;
 pub mod energy;
+pub mod grid;
+pub mod history;
 pub mod inbox;
 pub mod inbox_files;
 pub mod library;
@@ -33,6 +35,8 @@ pub mod sources;
 pub mod system;
 pub mod timeline;
 pub mod track_bin;
+pub mod track_waveform;
+pub mod waveform;
 
 /// All `/api/...` routes.
 ///
@@ -47,6 +51,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/match", get(library::tracks_match))
         .route("/api/tracks/:hash", delete(track_bin::bin))
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
+        .route("/api/tracks/:hash/grid", post(grid::grid))
+        .route("/api/tracks/:hash/cue", post(grid::cue))
+        .route(
+            "/api/tracks/:hash/waveform",
+            post(track_waveform::prioritise),
+        )
         .route("/api/library/match", get(library::library_match))
         .route("/api/library/duplicates", get(duplicates::list))
         .route("/api/library/duplicates/merge", post(duplicates::merge))
@@ -54,6 +64,8 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/library/duplicates/merge-automatic",
             post(duplicates::merge_automatic),
         )
+        .route("/api/history", get(history::list))
+        .route("/api/waveform/profiles", get(waveform::profiles))
         .route("/api/marks", post(marks::marks))
         .route("/api/marks/config", get(marks::config))
         .route("/api/energy", post(energy::energy))
@@ -125,6 +137,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/recordings/bin/:id", delete(recordings::purge))
         .route("/api/recordings/import", get(recordings::import_status))
         .route("/api/recordings/presets", get(recordings::presets))
+        .route("/api/recordings/pending", get(recordings::pending))
         // The recordings view's writes, which state facts about one recording through the node's
         // recordings source: its words, and its cover (the image is held, then its hash stated).
         .route(
@@ -358,9 +371,26 @@ impl Failure {
     }
 }
 
+/// What a person reads of a playback failure: its own words, except a node that did not
+/// understand the command (an old gateway or playback, [`gateway_client::is_unsupported_request`]),
+/// which is told to upgrade (ADR-016 §5).
+pub fn playback_failure_text(failure: &PlaybackFailure) -> String {
+    match failure {
+        PlaybackFailure::Refused(message) | PlaybackFailure::Unexpected(message)
+            if gateway_client::is_unsupported_request(message) =>
+        {
+            mdma_client::upgrade_node_text("console")
+        }
+        other => other.to_string(),
+    }
+}
+
 /// The reply for a playback command that failed ([`playback_failure_status`]).
 pub fn playback_failed(failure: &PlaybackFailure) -> Reply {
-    error_reply(playback_failure_status(failure), failure.to_string())
+    error_reply(
+        playback_failure_status(failure),
+        playback_failure_text(failure),
+    )
 }
 
 /// The reply for a library call that failed ([`library_failure_status`]). A typed merge refusal
@@ -372,6 +402,16 @@ pub fn library_failed(error: &ClientError) -> Reply {
             refusal_reply_tagged(status, refusal, "kind")
         }
         _ => error_reply(status, error.to_string()),
+    }
+}
+
+/// The reply for a library call that failed on a track the request's path named: a track the
+/// library does not know is a 404 (the path named it), anything else as [`library_failed`].
+pub fn track_path_failed(error: &ClientError) -> Reply {
+    let (status, body) = library_failed(error);
+    match error {
+        ClientError::Protocol(ProtocolError::TrackNotFound { .. }) => (StatusCode::NOT_FOUND, body),
+        _ => (status, body),
     }
 }
 
@@ -488,6 +528,7 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 /// The one policy for a library call that failed, shared by every route:
 /// - transport (the gateway or library cannot be reached): 503;
 /// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
+/// - a grid or a cue that changed under the edit (`GridChanged`, `CueChanged`): 409;
 /// - a playlist that already exists, a track holding a fact from a newer mdma that a merge
 ///   cannot retire, or a fact of a kind from a newer mdma that the library cannot take (the
 ///   node is older than the data, or the state of the node conflicts with the request): 409;
@@ -495,6 +536,7 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 ///   (ADR-053), a merge with nothing to merge or of a copy into itself, ...): 422;
 /// - a merge whose copies are not (or no longer) one duplicate group: 409, as for a purged
 ///   track;
+/// - a spectrum backfill the node's disk has no room for: 507;
 /// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
 ///
 /// A gateway's "library service unreachable" still arrives as `Internal`, so it is a 502 rather
@@ -517,10 +559,17 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::InvalidEdit { .. }
             | ProtocolError::ServiceFactsToOwnedLayer
             | ProtocolError::RecordingOutsideRecordings { .. }
-            | ProtocolError::InvalidFact { .. },
+            | ProtocolError::InvalidFact { .. }
+            | ProtocolError::NoGrid
+            | ProtocolError::NoCueHere
+            | ProtocolError::NothingBeneath
+            | ProtocolError::NothingToUndo
+            | ProtocolError::NothingToRedo,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }
+            | ProtocolError::GridChanged { .. }
+            | ProtocolError::CueChanged { .. }
             | ProtocolError::FactKindTooNew { .. }
             | ProtocolError::UnknownFactKind { .. }
             | ProtocolError::TrackNotBinned { .. }
@@ -529,6 +578,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
         ) => StatusCode::CONFLICT,
         ClientError::Protocol(ProtocolError::TrackPurgeFailed { .. }) => {
             StatusCode::INTERNAL_SERVER_ERROR
+        }
+        ClientError::Protocol(ProtocolError::InsufficientSpace { .. }) => {
+            StatusCode::INSUFFICIENT_STORAGE
         }
         ClientError::Protocol(ProtocolError::MergeRefused(refusal)) if refusal.is_bad_request() => {
             StatusCode::UNPROCESSABLE_ENTITY

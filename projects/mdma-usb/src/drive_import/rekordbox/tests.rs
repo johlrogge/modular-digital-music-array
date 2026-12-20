@@ -11,7 +11,9 @@ use library_ipc_client::{ContentHash, PlaylistName};
 use mdma_client::LibraryBackend;
 use pretty_assertions::assert_eq;
 use rekordbox_import::test_support::stick_rig::{TestNode, TestStick, LABEL};
-use rekordbox_import_report::{Kinds, Orphaned, PlaylistId, PlaylistSelection, Section, Selection};
+use rekordbox_import_report::{
+    Kinds, Mode, Orphaned, PlaylistId, PlaylistSelection, Section, Selection,
+};
 use removable_media::Filesystem;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -99,10 +101,10 @@ fn everything() -> Selection {
     Selection {
         playlists: PlaylistSelection::default(),
         orphaned: Orphaned::All,
-        kinds: Kinds {
+        mode: Mode::Import(Kinds {
             audio: true,
             ..Kinds::default()
-        },
+        }),
         ..Selection::default()
     }
 }
@@ -831,7 +833,7 @@ fn a_file_that_never_reads_as_its_cached_hash_is_read_three_times_then_broken() 
     // a first run without audio reads the file once: its hashes are in the cache since
     let id = rig.plan().plan_id.unwrap();
     let mut no_audio = everything();
-    no_audio.kinds.audio = false;
+    no_audio.edit_import_kinds(|kinds| kinds.audio = false);
     rig.start(id, no_audio);
     assert_eq!(rig.wait().phase, ImportPhase::Done);
     assert!(files_in(rig.inbox.path()).is_empty(), "its copy was let go");

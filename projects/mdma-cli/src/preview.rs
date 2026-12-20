@@ -109,6 +109,8 @@ mod tests {
             vec![recorded(&Command::Preview {
                 deck: Deck::A,
                 hash: ContentHash::new(A),
+                from_ms: None,
+                click: None,
             })]
         );
         assert_eq!(

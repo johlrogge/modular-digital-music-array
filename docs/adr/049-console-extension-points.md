@@ -96,7 +96,7 @@ Proposed, 2026-12-07. Points marked **Decided** are Joakim's (2026-12-07); the r
 | `nav` | the left-hand menu, after a named anchor | a multiline entry drawn from the module's `nav.<id>.status()`; clicking opens `#/ext/<pkg>/<id>` | mdma-usb "Drives" (**Decided**: the label is "Drives", not "USB") |
 | `page` | a route `#/ext/<pkg>/<id>[/rest]` | `view(root, ctx) → cleanup?`, like the console's own views | mdma-usb drives page |
 | `settings` | an entry in a Settings section (`playback`, `library`, `system`) | links to a `page` of the same plugin | (none in v1; kept for config-like plugin pages) |
-| `panel` | a named mount point on a built-in page; v1 has one, `recordings.top` | `mount(el, ctx) → cleanup?`; `ctx` carries the page's documented events (`recordingEnded()`) | the mdma-capture Record panel (E6) |
+| `panel` | a named mount point on a built-in page; v1 has one, `recordings.top` | `mount(el, ctx) → cleanup?`; `ctx` carries the page's documented events (`recordingEnded(session?)`: the id of the session that ended, so the page shows it as "Saving…" until it is a recording) | the mdma-capture Record panel (E6) |
 
 - **Routes are namespaced** under `#/ext/<pkg>/…`, so they can't collide with built-in routes.
 - **The `ext` route belongs to the host.** It waits for the extension registry before it renders, so a deep link or a reload works whatever order modules load in.

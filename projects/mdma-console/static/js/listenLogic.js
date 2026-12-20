@@ -17,11 +17,15 @@
 //   - Playing on the node while the element is paused: play from the node's position plus the lead (one
 //     rule for a resume, a seek while paused, a pause that overshot, and a press after "Tap to start").
 //   - The element ended on the item the node still plays: wait for the node's next item.
-//   - The NODE jumped (a seek, Back on the same track): its position is off from where its own clock
-//     said by more than DRIFT_MS. Resync at once, whatever is pending or backed off; not counted as
-//     a resync of the element.
-//   - The ELEMENT drifts (element minus node, measured at each position update): resync when the median
-//     of the last 3 is over DRIFT_MS (at most once per RESYNC_GAP_MS), at once when one is over JUMP_MS.
+//   - ONE estimate of the node's position (ADR-064 amendment): the largest lower bound (position + time
+//     since arrival) over the last SAMPLE_WINDOW updates. Jump detection, drift and the seek target use it.
+//   - The NODE jumped (a seek, Back on the same track): an update more than DRIFT_MS behind the last
+//     reported position, or JUMP_FORWARD_MS ahead of the estimate. Resync at once (not counted as a
+//     resync, whatever is pending or backed off), but only if the element is off (offBeyondTolerance).
+//     Smaller node seeks are found by the drift rule, and count toward the storm.
+//   - The ELEMENT drifts (element minus the estimate, at each position update): resync when the median
+//     of the last 3 is beyond tolerance (at most once per RESYNC_GAP_MS), at once when one is over
+//     JUMP_MS. Behind: DRIFT_MS; ahead: BACK_SEEK_MS (latency makes the estimate lag; no replays).
 //     playbackRate is never touched.
 //   - The lead is how long a request takes to sound: an EWMA of request -> `playing`, clamped.
 //   - A stall (the element plays but has too little data) is not chased; once it plays again the drift
@@ -33,6 +37,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
 
 /**
  * @typedef {import("./logic.js").NodeClock} NodeClock
+ * @typedef {{ hash: string, ms: number, at: number }} Sample a position update: the node's position `ms` when it arrived at `at`
  * @typedef {{ hash: string, position_ms: number, duration_ms?: number | null }} Position
  * @typedef {{
  *   state: string,
@@ -45,6 +50,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
  * @typedef {{ item: string, notice: string }} Refusal
  * @typedef {{
  *   clock: NodeClock,
+ *   samples: Sample[],
  *   lead: number,
  *   drifts: number[],
  *   resyncs: number[],
@@ -53,6 +59,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
  *   requestedAt: number | null,
  *   refused: Refusal | null,
  *   blocked: boolean,
+ *   claimed: { at: number, tab: string } | null,
  * }} Follower
  * @typedef {{ type: "load", item: string, src: string, atMs: number, play: boolean }
  *   | { type: "seek", atMs: number }
@@ -69,14 +76,21 @@ export const LISTENING_HERE = "Listening on this device";
 export const CANT_KEEP_UP = "Can't keep up";
 export const HELD_BY_RECORDING = "Paused: a recording is playing here";
 export const TAP_TO_LISTEN = "Tap to start listening here";
+export const PLAYING_ELSEWHERE = "Playing in another tab";
 
 /** The lead before anything was measured, and its bounds (ms). */
 export const LEAD_START_MS = 150;
 export const LEAD_MAX_MS = 1000;
 /** The weight of a new measurement in the lead's moving average. */
 export const LEAD_ALPHA = 0.3;
-/** Drift (ms) whose median over the last 3 updates asks for a resync; also how far off the node's own clock a jump is. */
+/** Drift (ms) of an element behind the node whose median over the last 3 updates asks for a resync; also how far back an update must go to be a jump. */
 export const DRIFT_MS = 250;
+/** A position update this far (ms) ahead of the estimate is a seek on the node: clearly more than a tick plus jitter. */
+export const JUMP_FORWARD_MS = 2000;
+/** An element ahead of the node must be this far (ms) ahead to seek back: delivery latency reads as ahead. */
+export const BACK_SEEK_MS = 700;
+/** How many position updates the estimate looks back over: the window that stops it ratcheting forward. */
+export const SAMPLE_WINDOW = 3;
 /** One element drift this large (ms) resyncs at once. */
 export const JUMP_MS = 1500;
 /** The least time (ms) between two resyncs by the median rule. */
@@ -98,6 +112,7 @@ export const partsOf = (item) => [sourceOf(item)];
 /** Nothing measured, nothing requested, no position known. @returns {Follower} */
 export const initial = () => ({
   clock: nodeClock(),
+  samples: [],
   lead: LEAD_START_MS,
   drifts: [],
   resyncs: [],
@@ -106,15 +121,16 @@ export const initial = () => ({
   requestedAt: null,
   refused: null,
   blocked: false,
+  claimed: null,
 });
 
 /**
  * Forget what belongs to the item and the session (a stopped listen), keep the lead (it is the device's)
- * and the node's clock (it is the node's).
+ * and the node's clock with its samples (they are the node's).
  * @param {Follower} f
  * @returns {Follower}
  */
-export const restart = (f) => ({ ...initial(), lead: f.lead, clock: f.clock });
+export const restart = (f) => ({ ...initial(), lead: f.lead, clock: f.clock, samples: f.samples });
 
 /** @param {number} n @param {number} lo @param {number} hi */
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -127,24 +143,46 @@ export function median(xs) {
 }
 
 /**
- * The follower's node clock after this observation, and whether the node jumped. A position update
- * (`tick`) of the playing track moves the clock; a late tick of the previous track is ignored (no tick
- * at all). Any other observation only starts, stops or resets the clock (clockSync).
- * A jump: on the same track, the new position is off from where the clock expected it by more than
- * DRIFT_MS, and it is not a repeat of the last position (that is a stall, which the clock handles).
+ * The estimate: the largest of the samples' lower bounds at `now`.
+ * @param {Sample[]} samples at least one
+ * @param {number} now
+ */
+const lowerBound = (samples, now) => Math.max(...samples.map((s) => s.ms + Math.max(0, now - s.at)));
+
+/**
+ * Whether a drift (element minus node, ms) is worth a resync: behind > DRIFT_MS, ahead > BACK_SEEK_MS.
+ * @param {number} drift
+ */
+const offBeyondTolerance = (drift) => (drift < 0 ? -drift > DRIFT_MS : drift > BACK_SEEK_MS);
+
+/**
+ * The clock and samples after this observation, and whether the node jumped (see the header). A position
+ * update (`tick`) of the playing track sets the clock to the estimate; a late tick of the previous track
+ * is no tick. Other observations only start, stop or reset the clock (clockSync, dropping the samples).
  * @param {NodeClock} c
  * @param {Snapshot} p
  * @param {number} now
  * @param {boolean} tick
+ * @param {Sample[]} [samples]
+ * @returns {{ clock: NodeClock, samples: Sample[], jumped: boolean, tick: boolean }}
  */
-export function observeNode(c, p, now, tick) {
+export function observeNode(c, p, now, tick, samples = []) {
   const runs = clockRuns(p);
   const pos = p.position;
-  if (!tick || !pos || !p.now || pos.hash !== p.now) return { clock: clockSync(c, p.now, now, runs), jumped: false, tick: false };
-  const expected = c.hash === pos.hash ? clockExpected(c, now) : null;
-  const repeat = !!c.last && c.last.hash === pos.hash && c.last.ms === pos.position_ms;
-  const jumped = expected !== null && !repeat && Math.abs(pos.position_ms - expected) > DRIFT_MS;
-  return { clock: clockTick(c, pos, now, runs), jumped, tick: true };
+  if (!tick || !pos || !p.now || pos.hash !== p.now) {
+    const next = clockSync(c, p.now, now, runs);
+    return { clock: next, samples: next.hash === c.hash && next.running === c.running ? samples : [], jumped: false, tick: false };
+  }
+  const known = c.hash === pos.hash && c.ms !== null;
+  const held = samples.filter((s) => s.hash === pos.hash);
+  const prior = held.length ? held : known && c.running ? [{ hash: pos.hash, ms: /** @type {number} */ (c.ms), at: c.at }] : [];
+  const before = prior.length ? lowerBound(prior, now) : known ? clockExpected(c, now) : null;
+  const reported = c.last && c.last.hash === pos.hash ? c.last.ms : c.ms;
+  const jumped = known && before !== null && reported !== null && (pos.position_ms < reported - DRIFT_MS || pos.position_ms > before + JUMP_FORWARD_MS);
+  const ticked = clockTick(c, pos, now, runs);
+  const kept = jumped || !ticked.running ? [] : prior;
+  const next = [...kept, { hash: pos.hash, ms: pos.position_ms, at: now }].slice(-SAMPLE_WINDOW);
+  return { clock: { ...ticked, ms: ticked.running ? lowerBound(next, now) : pos.position_ms }, samples: ticked.running ? next : [], jumped, tick: true };
 }
 
 const NONE = /** @type {Action} */ ({ type: "none" });
@@ -154,16 +192,33 @@ const PAUSE = /** @type {Action} */ ({ type: "pause" });
 const stopped = (e) => (e.paused ? NONE : PAUSE);
 
 /**
- * One reconcile step: the action that brings the element towards the node, and the follower after it.
- * `tick` is true when the call comes from a position update: only then can the node jump or the
- * element's drift be measured.
+ * @typedef {{ follower: Follower, seen: ReturnType<typeof observeNode> }} Watched what an observation of the node made of the follower, and what it saw
+ */
+
+/**
+ * Watch the node: every tab keeps the node's clock (position estimate, samples) up to date on every
+ * event, whatever it does with the element, so a press can start at the true position inside the gesture.
+ * Call it ONCE per event, then `decide` on its result: a second observation would consume the tick and
+ * lose the jump. `tick` is true when the call comes from a position update.
  * @param {Follower} before
- * @param {Input} input
+ * @param {{ player: Snapshot, now: number, tick?: boolean }} input
+ * @returns {Watched}
+ */
+export function watch(before, { player, now, tick = false }) {
+  const seen = observeNode(before.clock, player, now, tick, before.samples);
+  return { follower: { ...before, clock: seen.clock, samples: seen.samples }, seen };
+}
+
+/**
+ * One reconcile step: the action that brings the element towards the node, and the follower after it.
+ * Only the tab that listens decides. The drift is measured only on a position update (the tick of `watch`).
+ * @param {Watched} watched
+ * @param {Observation} element
+ * @param {Snapshot} player
+ * @param {number} now
  * @returns {{ follower: Follower, action: Action }}
  */
-export function reconcile(before, { player, now, element, tick = false }) {
-  const seen = observeNode(before.clock, player, now, tick);
-  const f = { ...before, clock: seen.clock };
+export function decide({ follower: f, seen }, element, player, now) {
   const c = seen.clock;
   if (player.offline) return { follower: f, action: NONE };
   const item = player.state === "idle" ? null : player.now;
@@ -177,6 +232,8 @@ export function reconcile(before, { player, now, element, tick = false }) {
     // Where the new item is not known yet (its position has not come): the old one must not play on.
     if (nodeMs === null) return { follower: f, action: stopped(element) };
     const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
+    // A browser that refused: nothing is loaded until the press, which loads and plays inside the gesture.
+    if (f.blocked) return { follower: f, action: stopped(element) };
     return {
       follower: { ...fresh, requestedAt: playing ? now : null },
       action: { type: "load", item, src: partsOf(item)[0], atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing },
@@ -184,8 +241,8 @@ export function reconcile(before, { player, now, element, tick = false }) {
   }
 
   if (!playing) return { follower: { ...f, drifts: [] }, action: stopped(element) };
-  // The node jumped while this element sounds: follow at once, replacing whatever was in flight.
-  if (seen.jumped && nodeMs !== null && !element.paused) {
+  // The node jumped and this element is off: follow at once, replacing whatever was in flight.
+  if (seen.jumped && nodeMs !== null && !element.paused && offBeyondTolerance(element.ms - nodeMs)) {
     return { follower: { ...f, drifts: [], requestedAt: now }, action: { type: "seek", atMs: ahead(nodeMs) } };
   }
   // Played to its end before the node: the node's next item comes as an item change. (An ended element
@@ -205,7 +262,7 @@ export function reconcile(before, { player, now, element, tick = false }) {
   const since = now - f.lastResync;
   if (f.struggling && since < BACKOFF_MS) return { follower: { ...f, drifts }, action: NONE };
   const jump = Math.abs(drift) > JUMP_MS;
-  const steady = drifts.length === 3 && median(drifts.map(Math.abs)) > DRIFT_MS && since >= RESYNC_GAP_MS;
+  const steady = drifts.length === 3 && offBeyondTolerance(median(drifts)) && since >= RESYNC_GAP_MS;
   if (jump || steady) {
     const resyncs = [...f.resyncs.filter((t) => now - t < STORM_WINDOW_MS), now];
     return {
@@ -216,6 +273,14 @@ export function reconcile(before, { player, now, element, tick = false }) {
   // Kept up for a whole back-off period: no longer struggling.
   return { follower: { ...f, drifts, struggling: f.struggling && since < BACKOFF_MS }, action: NONE };
 }
+
+/**
+ * Watch, then decide: one step for a follower that listens.
+ * @param {Follower} before
+ * @param {Input} input
+ * @returns {{ follower: Follower, action: Action }}
+ */
+export const reconcile = (before, { player, now, element, tick = false }) => decide(watch(before, { player, now, tick }), element, player, now);
 
 /**
  * The element started sounding (`playing`, or `seeked` while playing with enough data): the time since
@@ -253,18 +318,146 @@ export const unblocked = (f) => ({ ...f, blocked: false });
  */
 export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, requestedAt: null });
 
+/* ------------------------------------------------------------ one follower per browser */
+
+// The toggle is ONE switch per browser, shown the same in every tab. Every tab of the origin shares the
+// saved on/off, and the tabs tell each other (a BroadcastChannel); at most one sounds. A tab is:
+//   off        listening along is off
+//   waiting    restored from a saved on, never claimed: "Tap to start listening here"
+//   on         this tab listens (it claimed); `blocked` only means the browser refused to play: a press retries
+//   held       this tab listens, but a recording plays here
+//   elsewhere  another tab listens: shown pressed, "Playing in another tab"
+// Only a press claims the stream; loading a page never does. Every transition returns the whole next
+// state and the messages to say: { mode, follower, say }; listen.js only applies the side effects.
+//
+//   state       press                      hears claim  hears off  hears left  hears query
+//   off         on, says claim             elsewhere    off        waiting     -
+//   waiting     on, says claim             elsewhere    off        waiting     -
+//   on          off, says off              elsewhere*   off*       waiting*    answers claim
+//   on, refused on (unblocked), says claim elsewhere*   off*       waiting*    answers claim
+//   held        off, says off              elsewhere*   off*       waiting*    answers claim
+//   elsewhere   off, says off              elsewhere    off        waiting     -
+//   (* only when the message is newer than this tab's own claim, ordered by (at, tab); older is ignored)
+//   pagehide: the tab that sounds says left; every tab goes where a reload would put it (restore).
+//   restore:  a saved on is waiting, anything else is off; it says query, and a tab that sounds answers claim.
+//   hold/free (a recording takes the device, and lets it go): on <-> held, nothing else changes.
+// Every tab keeps the node's clock (watch, on every event); only the tab that listens acts (decide).
+/** What a tab says: it starts sounding, turns off, leaves, or (just loaded) asks who sounds. */
+export const LISTEN_CLAIM = "claim";
+export const LISTEN_OFF = "off";
+export const LISTEN_LEFT = "left";
+export const LISTEN_QUERY = "query";
+
+/**
+ * @typedef {"off" | "waiting" | "on" | "held" | "elsewhere"} Mode
+ * @typedef {{ tab: string, at: number }} Env this page's id (random, one per page) and the time (ms)
+ * @typedef {{ kind: string, tab: string, at: number }} Message
+ * @typedef {{ mode: Mode, follower: Follower, say: Message[] }} Next
+ */
+
+/** Whether this tab is the one that listens: it claimed (playing, or refused by the browser), or a recording holds it. @param {Mode} mode */
+export const sounds = (mode) => mode === "on" || mode === "held";
+
+/** @param {string} kind @param {Env} env @returns {Message} */
+const message = (kind, env) => ({ kind, tab: env.tab, at: env.at });
+
+/** Whether `m` is later than the claim `c`: ordered by (at, tab). @param {Env} m @param {Env} c */
+const newer = (m, c) => (m.at !== c.at ? m.at > c.at : m.tab > c.tab);
+
+/** What a tab becomes when it hears of another that listens, nobody, or that one leaving. */
+const HEARD = new Map([[LISTEN_CLAIM, /** @type {Mode} */ ("elsewhere")], [LISTEN_OFF, /** @type {Mode} */ ("off")], [LISTEN_LEFT, /** @type {Mode} */ ("waiting")]]);
+
+/**
+ * The press on the toggle. A tab that is off or waiting starts (a fresh follower: the press is the
+ * gesture) and claims; one the browser refused plays again and claims anew; every other state turns
+ * listening off everywhere.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @param {Env} env
+ * @returns {Next}
+ */
+export function onPress(mode, f, env) {
+  const claimed = { at: env.at, tab: env.tab };
+  if (mode === "on" && f.blocked) return { mode: "on", follower: { ...unblocked(f), claimed }, say: [message(LISTEN_CLAIM, env)] };
+  if (sounds(mode) || mode === "elsewhere") return { mode: "off", follower: restart(f), say: [message(LISTEN_OFF, env)] };
+  return { mode: "on", follower: { ...restart(f), claimed }, say: [message(LISTEN_CLAIM, env)] };
+}
+
+/**
+ * Another tab said `m`. A claim means it listens (this one shows elsewhere), an off means nobody does, a
+ * left means it went but the saved on stays (waiting). A tab that sounds yields only to a message newer
+ * than its own claim. A query is answered with a claim by the tab that sounds.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @param {Message} m
+ * @param {Env} env
+ * @returns {Next}
+ */
+export function onHear(mode, f, m, env) {
+  const claimed = /** @type {Env} */ (f.claimed); // a tab that sounds always has claimed
+  const say = m.kind === LISTEN_QUERY && sounds(mode) ? [message(LISTEN_CLAIM, claimed)] : [];
+  const to = HEARD.get(m.kind);
+  if (!to || (sounds(mode) && !newer(m, claimed))) return { mode, follower: f, say };
+  return { mode: to, follower: restart(f), say };
+}
+
+/**
+ * A page loaded or came back from the back/forward cache, with `saved` ("on" | "off" | null) in the
+ * shared storage: an "on" is waiting for a press, never claimed, and no sound starts. It asks who sounds.
+ * @param {string | null} saved
+ * @param {Follower} f
+ * @param {Env} env
+ * @returns {Next}
+ */
+export const onRestore = (saved, f, env) => ({ mode: saved === "on" ? "waiting" : "off", follower: restart(f), say: [message(LISTEN_QUERY, env)] });
+
+/**
+ * The page is going away (it may be kept and shown again): the tab that sounds says left, and every tab
+ * goes where a reload would put it (what the shared storage says: on unless this tab was off).
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @param {Env} env
+ * @returns {Next}
+ */
+export function onLeave(mode, f, env) {
+  const back = onRestore(mode === "off" ? "off" : "on", f, env);
+  return { ...back, say: sounds(mode) ? [message(LISTEN_LEFT, env)] : [] };
+}
+
+/** The follower starts over (the element is let go of) but keeps its claim: the tab still listens. @param {Follower} f */
+const holding = (f) => ({ ...restart(f), claimed: f.claimed });
+
+/**
+ * A recording took the device: a tab that plays holds (it still listens, silently); any other is unchanged.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @returns {Next}
+ */
+export const onHold = (mode, f) => (mode === "on" ? { mode: "held", follower: holding(f), say: [] } : { mode, follower: f, say: [] });
+
+/**
+ * The device is free again: a held tab plays on, from where the node is; any other is unchanged.
+ * @param {Mode} mode
+ * @param {Follower} f
+ * @returns {Next}
+ */
+export const onFree = (mode, f) => ({ mode: mode === "held" ? "on" : mode, follower: f, say: [] });
+
 /**
  * What the toggle shows: pressed or not, its tooltip, and the note beside it ("" for none). Its
  * accessible name is always LISTEN_HERE; pressed says whether it is on, the note describes it.
- * `mode`: off; on (following); held (a recording plays on this device).
- * @param {"off" | "on" | "held"} mode
+ * `mode`: off; waiting (a saved on, tap to start); on (following); held (a recording plays on this
+ * device); elsewhere (another tab listens).
+ * @param {Mode} mode
  * @param {Follower} f
  * @param {Snapshot} p
  */
 export function view(mode, f, p) {
   if (mode === "off") return { pressed: false, tooltip: LISTEN_HERE, note: "" };
   let note = "";
-  if (mode === "held") note = HELD_BY_RECORDING;
+  if (mode === "elsewhere") note = PLAYING_ELSEWHERE;
+  else if (mode === "waiting") note = TAP_TO_LISTEN;
+  else if (mode === "held") note = HELD_BY_RECORDING;
   else if (f.refused && f.refused.item === p.now) note = f.refused.notice;
   else if (f.blocked) note = TAP_TO_LISTEN;
   else if (f.struggling) note = CANT_KEEP_UP;

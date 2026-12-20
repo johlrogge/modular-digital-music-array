@@ -1,0 +1,21 @@
+[package]
+name = "spectrum-store"
+version.workspace = true
+edition = "2021"
+authors = ["MDMA Development Team"]
+repository = "https://github.com/johlrogge/modular-digital-music-array"
+license = "MIT"
+
+[package.metadata.polylith]
+interface = "spectrum-store"
+
+[dependencies]
+libc = { workspace = true }
+music-primitives = { workspace = true }
+private-file = { workspace = true }
+thiserror = { workspace = true }
+waveform = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+pretty_assertions = { workspace = true }

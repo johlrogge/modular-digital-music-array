@@ -8,8 +8,8 @@
 use playlist_import::format_write_outcome;
 use rekordbox_import_report::{
     Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind, FactTally,
-    ImportReport, MetadataField, MissingReason, PlaylistTally, Problem, Section, SkipKind,
-    UnresolvedEntries, Warning, WarningKind,
+    GridVerdict, GridView, ImportReport, MetadataField, MissingReason, PlaylistTally, Problem,
+    Section, SkipKind, UnresolvedEntries, Warning, WarningKind,
 };
 use std::io::Write;
 
@@ -53,6 +53,7 @@ pub fn render(report: &ImportReport) -> Lines {
     if let Some(facts) = &report.facts {
         enrichment(report, facts, &mut lines);
     }
+    grid_rows(report, &mut lines);
     lines
 }
 
@@ -566,10 +567,107 @@ pub fn grid_line(change: &Change) -> Option<String> {
         ChangeWhy::VariableTempo => format!(
             "{who}: {old} \u{2192} {new} (variable tempo: the grid was only the first anchor)"
         ),
+        ChangeWhy::PrecisionUpgrade => format!(
+            "{who}: {old} \u{2192} {new} (precision upgrade: the stick's exact grid replaces \
+             the one stored in hundredths)"
+        ),
         ChangeWhy::CopiesDisagree { copies } => {
             format!("{who}: {copies} rekordbox tracks have different grids; MDMA's stays")
         }
     })
+}
+
+// ── the grids-only re-read (ADR-069 §7) ─────────────────────────────────────────────────
+
+/// The case of a row, as the report file names it.
+pub fn grid_case_name(verdict: GridVerdict) -> &'static str {
+    match verdict {
+        GridVerdict::FinerPrecision => "FinerPrecision",
+        GridVerdict::New => "New",
+        GridVerdict::Unchanged => "Unchanged",
+        GridVerdict::NowVariable => "NowVariable",
+        GridVerdict::NotIdentified => "NotIdentified",
+        GridVerdict::NoGridOnStick => "NoGridOnStick",
+        GridVerdict::Unread => "Unread",
+        GridVerdict::Differs => "Differs",
+        GridVerdict::Conflict => "Conflict",
+    }
+}
+
+/// The case of a row in a sentence (`precision upgrade`).
+fn grid_case_words(verdict: GridVerdict) -> &'static str {
+    match verdict {
+        GridVerdict::FinerPrecision => "precision upgrade",
+        GridVerdict::New => "new grid",
+        GridVerdict::Unchanged => "unchanged",
+        GridVerdict::NowVariable => "variable tempo, left as it is",
+        GridVerdict::NotIdentified => "not identified",
+        GridVerdict::NoGridOnStick => "no grid on the stick",
+        GridVerdict::Unread => "library unreadable, FAILED",
+        GridVerdict::Differs => "differs, left as it is",
+        GridVerdict::Conflict => "copies disagree, left as it is",
+    }
+}
+
+/// `81.2166 bpm, first downbeat 520 ms, exact`
+pub(crate) fn grid_view_words(view: &GridView) -> String {
+    format!(
+        "{} bpm, first downbeat {} ms, {}",
+        view.bpm,
+        view.first_downbeat_ms,
+        if view.fine { "exact" } else { "hundredths" }
+    )
+}
+
+/// The count line of the grids-only re-read: how many tracks are in each case, and (a dry run)
+/// that what is written would be.
+fn grid_rows(report: &ImportReport, lines: &mut Lines) {
+    if report.grid_rows.is_empty() {
+        return;
+    }
+    let mut counts: Vec<(GridVerdict, usize)> = Vec::new();
+    for row in &report.grid_rows {
+        match counts
+            .iter_mut()
+            .find(|(verdict, _)| *verdict == row.verdict)
+        {
+            Some((_, n)) => *n += 1,
+            None => counts.push((row.verdict, 1)),
+        }
+    }
+    let cases: Vec<String> = counts
+        .iter()
+        .map(|(verdict, n)| format!("{n} {}", grid_case_words(*verdict)))
+        .collect();
+    // What was written is what the facts say was (a grid that failed to be written is no
+    // upgrade); a report without tallies counts the cases that write.
+    let written: usize = report.facts.map_or_else(
+        || {
+            counts
+                .iter()
+                .filter(|(verdict, _)| {
+                    matches!(verdict, GridVerdict::FinerPrecision | GridVerdict::New)
+                })
+                .map(|(_, n)| n)
+                .sum()
+        },
+        |facts| facts.beat_grid.applied,
+    );
+    let user = report.grid_rows.iter().filter(|row| row.user_grid).count();
+    let mut line = format!(
+        "Grids: {} tracks ({}); {written} {}",
+        report.grid_rows.len(),
+        cases.join(", "),
+        if report.dry_run {
+            "would be written"
+        } else {
+            "written"
+        }
+    );
+    if user > 0 {
+        line.push_str(&format!("; {user} with a grid of the user's, left alone"));
+    }
+    lines.out.push(line);
 }
 
 /// The `grid:` line of a change the summary lists: a grid written, retracted or kept.
@@ -630,12 +728,19 @@ fn dry_run_line(change: &Change) -> String {
             track,
             kind,
             action,
+            old,
             new,
             ..
         } => {
             let who = &track.who;
             let new = new.as_deref().unwrap_or_default();
             match (kind, action) {
+                (FactKind::Cue, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
+                    let old = old.as_deref().unwrap_or_default();
+                    format!(
+                        "[dry-run] Would retract {old} for {who}: rekordbox no longer states it"
+                    )
+                }
                 (FactKind::Energy, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
                     format!("[dry-run] Would clear energy for {who}")
                 }
@@ -825,7 +930,11 @@ fn subject_name(subject: &crate::job::Subject) -> String {
 /// not named; the audio only once some is to be sent.
 pub fn job_counts(counts: &crate::job::Counts, bytes_per_sec: Option<u64>) -> String {
     let left_out = counts.left_out;
-    let left_out = left_out.deleted + left_out.purged + left_out.ambiguous + left_out.audio_off;
+    let left_out = left_out.deleted
+        + left_out.purged
+        + left_out.ambiguous
+        + left_out.audio_off
+        + left_out.not_identified;
     let settled = counts.applied + counts.broken + left_out;
     let stages: Vec<String> = [
         (counts.identifying, "identifying"),
@@ -936,6 +1045,7 @@ pub fn job_summary(summary: &crate::job::Summary, origin: &crate::Origin) -> Lin
         (left_out.deleted, "deleted on the node"),
         (left_out.purged, "purged on the node"),
         (left_out.audio_off, "not brought in (audio off)"),
+        (left_out.not_identified, "not identified"),
     ] {
         if n > 0 {
             settled.push(format!("{n} {what}"));
@@ -991,7 +1101,7 @@ pub fn job_summary(summary: &crate::job::Summary, origin: &crate::Origin) -> Lin
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
-    use rekordbox_import_report::{PlaylistChange, Skipped, TrackRef};
+    use rekordbox_import_report::{GridRow, PlaylistChange, Skipped, TrackRef};
 
     fn track(who: &str) -> TrackRef {
         TrackRef {
@@ -1001,6 +1111,97 @@ mod tests {
             rekordbox_id: 1,
             location: "/music/a.mp3".into(),
         }
+    }
+
+    // ── the grids-only re-read ───────────────────────────────────────────────────────
+
+    fn row(title: &str, verdict: GridVerdict) -> GridRow {
+        let mut by = track(title);
+        by.artist = Some("Artist".into());
+        GridRow {
+            track: by,
+            verdict,
+            old: None,
+            new: None,
+            drift_ms: None,
+            user_grid: false,
+            cues_on_beat: 0,
+            cue_shift_ms: 0,
+        }
+    }
+
+    /// A mixed fixture: an upgrade (with a user's grid and a cue that moves), two unchanged, one
+    /// the library cannot identify.
+    fn mixed_rows() -> Vec<GridRow> {
+        let view = |bpm: &str, fine| GridView {
+            bpm: bpm.into(),
+            first_downbeat_ms: 520,
+            fine,
+        };
+        vec![
+            GridRow {
+                old: Some(view("81.2200", false)),
+                new: Some(view("81.2166", true)),
+                drift_ms: Some(11),
+                user_grid: true,
+                cues_on_beat: 3,
+                cue_shift_ms: 7,
+                ..row("Understanding", GridVerdict::FinerPrecision)
+            },
+            row("Same", GridVerdict::Unchanged),
+            row("Same again", GridVerdict::Unchanged),
+            row("Who", GridVerdict::NotIdentified),
+        ]
+    }
+
+    #[test]
+    fn the_grids_only_summary_counts_each_case_and_says_a_dry_run_would_write() {
+        let report = ImportReport {
+            dry_run: true,
+            grid_rows: mixed_rows(),
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            render(&report).out.last().map(String::as_str),
+            Some(
+                "Grids: 4 tracks (1 precision upgrade, 2 unchanged, 1 not identified); \
+                 1 would be written; 1 with a grid of the user's, left alone"
+            )
+        );
+        let done = ImportReport {
+            dry_run: false,
+            ..report
+        };
+        assert!(render(&done).out.last().unwrap().contains("; 1 written;"));
+    }
+
+    #[test]
+    fn the_grids_only_report_file_has_a_row_per_track() {
+        let tsv = crate::report::grid_report_tsv(&mixed_rows());
+        let lines: Vec<&str> = tsv.lines().collect();
+        assert_eq!(lines.len(), 5, "a header and a row per track");
+        assert_eq!(
+            lines[1],
+            "Artist\tUnderstanding\tFinerPrecision\t81.2200 bpm, first downbeat 520 ms, hundredths\t\
+             81.2166 bpm, first downbeat 520 ms, exact\t11\tyes\t3\t7"
+        );
+        assert_eq!(lines[4], "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0");
+    }
+
+    #[test]
+    fn a_precision_upgrade_is_worded_as_one_and_not_as_an_edit_in_rekordbox() {
+        let change = Change::Grid {
+            track: track("A - T"),
+            entity: "sha256:aa".into(),
+            action: ChangeAction::Write,
+            old: Some("first beat 520 ms, 81.22 bpm, 4/bar".into()),
+            new: Some("first beat 520 ms, 81.22 bpm, 4/bar".into()),
+            via: None,
+            why: ChangeWhy::PrecisionUpgrade,
+        };
+        let line = grid_line(&change).unwrap();
+        assert!(line.contains("precision upgrade"), "{line}");
+        assert!(!line.contains("edited in rekordbox"), "{line}");
     }
 
     // ── the job ──────────────────────────────────────────────────────────────────────

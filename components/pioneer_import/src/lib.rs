@@ -8,8 +8,10 @@
 //!
 //! Nothing is rounded below what the stick holds: a beat's millisecond goes into
 //! `inizio_seconds` (`f64`), hundredths of a BPM into `bpm` (`f32`) and a cue's millisecond
-//! into `start_seconds` (`f64`), all without loss. Every PQTZ beat is rebuilt from the
-//! track's `TempoSet` within 1 ms, the stick's own resolution.
+//! into `start_seconds` (`f64`), all without loss. Every PQTZ beat from the first downbeat on is
+//! rebuilt from the track's `TempoSet` within 1 ms, the stick's own resolution; the first
+//! anchor is the first downbeat at the exact ms the stick gives it (the beats before it are
+//! not described), so what an import compares, the bar phase, is the stick's own.
 
 mod grid;
 mod model;

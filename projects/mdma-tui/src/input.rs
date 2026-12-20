@@ -5,8 +5,8 @@ use crate::pane::{AddPlayingTarget, PaneAction, PaneKind};
 use crate::playlist_pane::PlaylistPane;
 use crossterm::event::{KeyCode, KeyEvent};
 use mdma_client::{
-    upgrade_node_text, ContentHash, Deck, LibraryClientError, Mark, MarkWrite, PlaybackBackend,
-    PlaylistName, SourceName,
+    playback_error_text, upgrade_node_text, ContentHash, Deck, LibraryClientError, Mark, MarkWrite,
+    PlaybackBackend, PlaybackClientError, PlaylistName, QueuePlace, SourceName, UpNext,
 };
 
 /// Status line text for the outcome of marking the playing track with `mark`.
@@ -44,19 +44,40 @@ fn queue_resolved(
         .map(Into::into)
         .collect();
     let count = resolved.len();
-    match position {
-        QueuePosition::Append => resolved.into_iter().try_for_each(|hash| {
-            playback
-                .queue_append(hash, SourceName::audio())
-                .map_err(|e| e.to_string())
-        }),
-        QueuePosition::Next => queue_next_order(resolved).into_iter().try_for_each(|hash| {
-            playback
-                .queue_next(hash, SourceName::audio())
-                .map_err(|e| e.to_string())
-        }),
-    }?;
+    let at = match position {
+        QueuePosition::Append => QueuePlace::Last,
+        QueuePosition::Next => QueuePlace::Next { deck: Deck::A },
+    };
+    insert_resolved(&playback, at, resolved).map_err(|e| playback_error_text(&e, "TUI"))?;
     Ok(count)
+}
+
+/// `hashes` as entries of the audio source, in the order given.
+fn audio_entries(hashes: Vec<ContentHash>) -> Vec<(ContentHash, SourceName)> {
+    hashes
+        .into_iter()
+        .map(|hash| (hash, SourceName::audio()))
+        .collect()
+}
+
+/// Put `resolved` into Up next at `at` as one block: one `QueueInsert`, which playback applies all
+/// or nothing, so a failure queued none of them.
+pub(crate) fn insert_resolved(
+    playback: &PlaybackBackend,
+    at: QueuePlace,
+    resolved: Vec<ContentHash>,
+) -> Result<(), PlaybackClientError> {
+    playback.queue_insert(at, audio_entries(resolved))
+}
+
+/// Play `resolved` now, in the order given: one `QueueNow`. Several tracks are a set and replace
+/// Up next; one track keeps it (ADR-017 amendment 2026-12-17).
+fn play_now_resolved(
+    playback: &PlaybackBackend,
+    resolved: Vec<ContentHash>,
+) -> Result<(), PlaybackClientError> {
+    let up_next = UpNext::for_set_of(resolved.len());
+    playback.queue_now(Deck::A, audio_entries(resolved), up_next)
 }
 
 /// Send a transport command to playback, then say `done`. A node that cannot be
@@ -263,16 +284,8 @@ fn handle_normal(app: &mut App, key: KeyEvent) {
                         let resolved = library
                             .resolve_for_playback(&hashes)
                             .map_err(|e| e.to_string())?;
-                        let ordered =
-                            queue_next_order(resolved.into_iter().map(Into::into).collect());
-                        (|| -> Result<(), mdma_client::PlaybackClientError> {
-                            for hash in ordered {
-                                playback.queue_next(hash, SourceName::audio())?;
-                            }
-                            playback.skip()?;
-                            Ok(())
-                        })()
-                        .map_err(|e| e.to_string())
+                        play_now_resolved(&playback, resolved.into_iter().map(Into::into).collect())
+                            .map_err(|e| e.to_string())
                     });
                 match result {
                     Ok(()) => app.set_status(format!("Playing {} track(s)", count)),
@@ -622,17 +635,6 @@ fn open_history_pane(app: &mut App, days: u32) {
     }
 }
 
-/// Return hashes in the order they should be passed to successive `queue_next`
-/// calls so that the final "next up" sequence preserves the original selection
-/// order.
-///
-/// `queue_next` inserts immediately after the currently-playing track, so
-/// inserting [C, B, A] in that order leaves the queue as `[current, A, B, C,
-/// rest…]`.  Reversing the caller's selection achieves this.
-fn queue_next_order(hashes: Vec<ContentHash>) -> Vec<ContentHash> {
-    hashes.into_iter().rev().collect()
-}
-
 /// Route a PaneAction returned from a pane's key handler to the App.
 fn dispatch_pane_action(app: &mut App, action: PaneAction) {
     match action {
@@ -911,42 +913,79 @@ mod tests {
         );
     }
 
-    // ---- quick_play_insert_order ----
+    // ---- one command per action ----
 
-    /// Verify that `queue_next_order` returns hashes in reverse input order,
-    /// so that inserting each in sequence leaves the original order as "next up".
-    #[test]
-    fn quick_play_insert_order_is_reversed() {
-        use mdma_client::ContentHash;
+    /// A playback service on a fresh in-process address that answers Ok and records the commands
+    /// it was sent (as JSON), and a backend connected to it.
+    fn recording_playback() -> (
+        super::PlaybackBackend,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let address = nng_transport::unique_inproc("tui-playback");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        mdma_client::test_support::serve(&address, move |request| {
+            log.lock()
+                .unwrap()
+                .push(serde_json::from_slice(request).unwrap());
+            br#"{"status":"ok","data":null}"#.to_vec()
+        });
+        (
+            super::PlaybackBackend::connect_direct(&address).unwrap(),
+            seen,
+        )
+    }
 
-        let hashes = vec![
-            ContentHash::new("aabbcc001122"),
-            ContentHash::new("ddeeff334455"),
-            ContentHash::new("112233aabbcc"),
-        ];
-        let order = super::queue_next_order(hashes.clone());
-
-        // Reverse: C, B, A — so after inserting each as "next", A ends up first.
-        assert_eq!(order.len(), 3);
-        assert_eq!(order[0], hashes[2]);
-        assert_eq!(order[1], hashes[1]);
-        assert_eq!(order[2], hashes[0]);
+    fn hashes3() -> Vec<mdma_client::ContentHash> {
+        ["a", "b", "c"]
+            .iter()
+            .map(|h| mdma_client::ContentHash::new(*h))
+            .collect()
     }
 
     #[test]
-    fn quick_play_insert_order_single_element() {
-        use mdma_client::ContentHash;
-
-        let hashes = vec![ContentHash::new("aabbcc001122")];
-        let order = super::queue_next_order(hashes.clone());
-        assert_eq!(order.len(), 1);
-        assert_eq!(order[0], hashes[0]);
+    fn queueing_a_selection_next_or_last_sends_one_insert_in_selection_order() {
+        for (at, tag) in [
+            (
+                super::QueuePlace::Next {
+                    deck: mdma_client::Deck::A,
+                },
+                "next",
+            ),
+            (super::QueuePlace::Last, "last"),
+        ] {
+            let (playback, seen) = recording_playback();
+            super::insert_resolved(&playback, at, hashes3()).unwrap();
+            let sent = seen.lock().unwrap().clone();
+            assert_eq!(sent.len(), 1, "{tag}: one command: {sent:?}");
+            let insert = &sent[0]["queue_insert"];
+            assert!(insert["at"].to_string().contains(tag), "{tag}: {insert}");
+            let order: Vec<&str> = insert["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e[0].as_str().unwrap())
+                .collect();
+            assert_eq!(order, ["a", "b", "c"], "{tag}");
+        }
     }
 
     #[test]
-    fn quick_play_insert_order_empty() {
-        let order = super::queue_next_order(vec![]);
-        assert!(order.is_empty());
+    fn playing_a_selection_now_sends_one_queue_now_that_replaces_up_next() {
+        let (playback, seen) = recording_playback();
+        super::play_now_resolved(&playback, hashes3()).unwrap();
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["queue_now"]["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(sent[0]["queue_now"]["up_next"], "replace");
+    }
+
+    #[test]
+    fn playing_one_track_now_keeps_up_next() {
+        let (playback, seen) = recording_playback();
+        super::play_now_resolved(&playback, hashes3()[..1].to_vec()).unwrap();
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(sent[0]["queue_now"]["up_next"], "keep");
     }
 
     // ---- parse_history_days ----

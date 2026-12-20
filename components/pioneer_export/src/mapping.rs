@@ -130,13 +130,17 @@ pub(crate) fn export_date(day: Day) -> ExportDate {
 
 /// A constant grid for a 4/4 grid fact; none otherwise (a wrong grid is worse than none). The
 /// bool says a grid was dropped for not being 4/4.
+///
+/// The first beat is the first bar start at or after 0 ms (ADR-059 §8): the anchor itself unless
+/// beat 0 lies before the track. cdj-media counts the beats before it back to 0 ms, with their
+/// place in the bar, so the beats before the first bar survive.
 fn map_grid(grid: Option<&BeatGridInfo>) -> (Grid, bool) {
     match grid {
         None => (Grid::None, false),
         Some(grid) if grid.beats_per_bar != 4 => (Grid::None, true),
         Some(grid) => (
             Grid::Constant {
-                first_beat: Millis::new(grid.first_beat_ms),
+                first_beat: Millis::new(grid.first_bar_start_ms()),
                 tempo: Bpm::from_centi(grid.bpm.as_hundredths()),
             },
             false,
@@ -152,8 +156,9 @@ struct MappedCues {
     dropped: usize,
 }
 
-/// Hot cues 0 to 2 go to slots A to C; hot cues from 3 up become memory cues; loops become
-/// loops; a cue at or past the end is dropped.
+/// Hot cues 0 to 2 go to slots A to C; hot cues from 3 up become memory cues (cdj-media 0.5.0
+/// cannot write the PCO2 section D to H need: johlrogge/cdj-media#12); loops become loops; a
+/// cue at or past the end is dropped.
 fn map_cues(cues: &[CueInfo], duration_ms: u32) -> MappedCues {
     let mut out = MappedCues::default();
     for cue in cues {
@@ -229,6 +234,7 @@ mod tests {
     fn stick_track(info: TrackInfo) -> StickTrack {
         StickTrack {
             cover: None,
+            placed: None,
             info,
             year: None,
             comment: None,
@@ -250,13 +256,12 @@ mod tests {
         }
     }
 
-    fn grid(first_beat_ms: u32, bpm: f32, beats_per_bar: u8) -> BeatGridInfo {
-        BeatGridInfo {
+    fn grid(first_beat_ms: i32, bpm: f32, beats_per_bar: u8) -> BeatGridInfo {
+        BeatGridInfo::new(
             first_beat_ms,
-            bpm: MdmaBpm::from_f32(bpm).unwrap(),
+            MdmaBpm::from_f32(bpm).unwrap(),
             beats_per_bar,
-            method: None,
-        }
+        )
     }
 
     fn point(ms: u32) -> CueSpan {
@@ -275,6 +280,7 @@ mod tests {
         info.added = Some("2026-05-02T10:11:12Z".into());
         let source = StickTrack {
             cover: None,
+            placed: None,
             info,
             year: Some(2025),
             comment: Some("C".into()),
@@ -374,6 +380,58 @@ mod tests {
             Grid::Constant {
                 first_beat: Millis::new(241),
                 tempo: Bpm::from_centi(12_346),
+            }
+        );
+    }
+
+    #[test]
+    fn a_negative_anchor_is_constant_from_its_first_bar_start_after_zero() {
+        // 120 BPM: beats at -100, 400, ...; the bar starts are -100, 1 900. cdj-media counts
+        // the beats before 1 900 back to 0 ms (see the PQTZ round trip in pioneer_import).
+        let (got, dropped) = map_grid(Some(&grid(-100, 120.0, 4)));
+        assert!(!dropped);
+        assert_eq!(
+            got,
+            Grid::Constant {
+                first_beat: Millis::new(1_900),
+                tempo: Bpm::from_centi(12_000),
+            }
+        );
+    }
+
+    #[test]
+    fn the_first_beat_is_the_first_bar_start_counted_from_beat_one() {
+        // 120 BPM, beat 0 at 100 ms, 500 ms a beat; beat 1 on beat 3 (1 600 ms): the bar starts
+        // are 1 600, 3 600, ... and, before it, -400: so the first from zero is 1 600.
+        let on_three = BeatGridInfo {
+            beat_one: 3,
+            ..grid(100, 120.0, 4)
+        };
+        assert_eq!(
+            map_grid(Some(&on_three)).0,
+            Grid::Constant {
+                first_beat: Millis::new(1_600),
+                tempo: Bpm::from_centi(12_000),
+            }
+        );
+        // Beat 1 a beat before beat 0 (-400 ms is not it; beat -1 is): bar starts at -1, 3.
+        let before = BeatGridInfo {
+            beat_one: -1,
+            ..grid(100, 120.0, 4)
+        };
+        assert_eq!(
+            map_grid(Some(&before)).0,
+            Grid::Constant {
+                first_beat: Millis::new(1_600),
+                tempo: Bpm::from_centi(12_000),
+            }
+        );
+        // A grid whose beat 1 is its beat 0 is as before.
+        assert_eq!(
+            map_grid(Some(&grid(100, 120.0, 4))).0,
+            Grid::Constant {
+                first_beat: Millis::new(100),
+                tempo: Bpm::from_centi(12_000),
             }
         );
     }

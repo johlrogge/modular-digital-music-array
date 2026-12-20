@@ -5,7 +5,7 @@ use crate::selection::SelectionState;
 use crate::theme::MUTED;
 use crate::track_list::render_track_list;
 use crossterm::event::{KeyCode, KeyEvent};
-use mdma_client::{ContentHash, PlaylistName, SourceName, TrackInfo};
+use mdma_client::{ContentHash, PlaylistName, QueuePlace, TrackInfo};
 use ratatui::{
     layout::{Alignment, Rect},
     style::Style,
@@ -227,12 +227,12 @@ impl Pane for QueuePane {
             Ok(resolved) => resolved,
             Err(e) => return PaneAction::Error(e.to_string()),
         };
-        // Stops at the first error: a node that stopped answering would otherwise be
-        // asked, and wait for, once per track.
-        let queued = resolved
-            .iter()
-            .try_for_each(|hash| playback.queue_append(hash.into(), SourceName::audio()));
-        // Some may be queued before the error, so the rows are read again either way.
+        // One atomic insert: a refusal queued none of them.
+        let queued = crate::input::insert_resolved(
+            &playback,
+            QueuePlace::Last,
+            resolved.iter().map(Into::into).collect(),
+        );
         self.refresh();
         match queued {
             Ok(()) => PaneAction::Info(format!("Queued {} track(s)", hashes.len())),

@@ -2136,6 +2136,8 @@ mod tests {
                 request: Command::Preview {
                     deck: Deck::A,
                     hash: hash.clone(),
+                    from_ms: None,
+                    click: None,
                 },
             },
         );
@@ -2150,7 +2152,7 @@ mod tests {
         );
         assert!(matches!(
             commands.recv().unwrap(),
-            Command::Preview { deck: Deck::A, hash: h } if h == hash
+            Command::Preview { deck: Deck::A, hash: h, from_ms: None, click: None } if h == hash
         ));
 
         let end = ask(
@@ -2172,6 +2174,133 @@ mod tests {
             commands.recv().unwrap(),
             Command::EndPreview { deck: Deck::A }
         ));
+    }
+
+    /// A preview's start position crosses the gateway to playback unchanged.
+    #[test]
+    fn a_preview_start_position_passes_through_the_gateway() {
+        use media_protocol::{Command, ContentHash, Deck, PositionMs, Response};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let hash = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
+
+        let preview = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::Preview {
+                    deck: Deck::A,
+                    hash: hash.clone(),
+                    from_ms: Some(PositionMs::new(30_000)),
+                    click: None,
+                },
+            },
+        );
+        assert!(
+            matches!(
+                preview,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            commands.recv().unwrap(),
+            Command::Preview { deck: Deck::A, hash: h, from_ms: Some(p), click: None }
+                if h == hash && p == PositionMs::new(30_000)
+        ));
+    }
+
+    /// A preview's click crosses the gateway to playback unchanged.
+    #[test]
+    fn a_preview_click_passes_through_the_gateway() {
+        use media_protocol::{Click, Command, ContentHash, Deck, Response};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let hash = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
+        let click = Click::try_new(250, 12_800, 4).unwrap();
+
+        let preview = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::Preview {
+                    deck: Deck::A,
+                    hash: hash.clone(),
+                    from_ms: None,
+                    click: Some(click),
+                },
+            },
+        );
+        assert!(
+            matches!(
+                preview,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            commands.recv().unwrap(),
+            Command::Preview { deck: Deck::A, hash: h, click: Some(c), .. }
+                if h == hash && c == click
+        ));
+    }
+
+    /// `QueueInsert` is a new variant: an old gateway would drop it as
+    /// unknown, so deploy the gateway before the console and CLI.
+    #[test]
+    fn queue_insert_passes_through_the_gateway() {
+        use media_protocol::{Command, ContentHash, Deck, QueuePlace, Response, SourceName};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let a = ContentHash::new(format!("sha256:{}", "a".repeat(64)));
+        let b = ContentHash::new(format!("sha256:{}", "b".repeat(64)));
+
+        let reply = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::QueueInsert {
+                    at: QueuePlace::Next { deck: Deck::B },
+                    entries: vec![
+                        (a.clone(), SourceName::audio()),
+                        (b.clone(), SourceName::audio()),
+                    ],
+                },
+            },
+        );
+        assert!(
+            matches!(
+                reply,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{reply:?}"
+        );
+        let Command::QueueInsert { at, entries } = commands.recv().unwrap() else {
+            panic!("expected the QueueInsert to arrive");
+        };
+        assert_eq!(at, QueuePlace::Next { deck: Deck::B });
+        assert_eq!(
+            entries.into_iter().map(|(h, _)| h).collect::<Vec<_>>(),
+            vec![a, b]
+        );
     }
 
     #[test]

@@ -15,11 +15,11 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use music_primitives::RecordingId;
 use pretty_assertions::assert_eq;
 use recordings_facts::{RecordedReading, RecorderTime, SourceDevice, TakeLayout};
-use recordings_protocol::{AdoptError, RecordingsResponse};
+use recordings_protocol::{AdoptError, PendingCapture, PendingState, RecordingsResponse};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use usb_protocol::DeviceId;
 use uuid::Uuid;
 use wav_parts::{PartCap, PartInfo, PcmFormat, SessionManifest, SessionState};
@@ -492,6 +492,250 @@ fn a_started_adoption_runs_in_the_background_holding_the_job_slot() {
     rig.slot.wait_until_free();
     assert_eq!(rig.library.projection().recordings().len(), 1);
     assert!(!rig.in_spool(FIRST_SESSION));
+}
+
+const SECOND_SESSION: &str = "20261205T120000Z";
+
+fn waiting(id: &str, started_at: &str) -> PendingCapture {
+    PendingCapture {
+        session: session(id),
+        state: PendingState::Waiting,
+        started_at: Some(started_at.parse().unwrap()),
+    }
+}
+
+/// Asks the supervisor what is pending each time a part is staged: what a console sees while the
+/// adoption runs.
+#[derive(Default)]
+struct Observe {
+    supervisor: OnceLock<Arc<AdoptSupervisor>>,
+    seen: Mutex<Vec<Vec<PendingCapture>>>,
+}
+
+impl StepHook for Observe {
+    fn reached(&self, step: Step, _: &str) -> Result<(), Aborted> {
+        if step == Step::Staged {
+            if let Some(supervisor) = self.supervisor.get() {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(supervisor.pending().unwrap());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_finished_session_is_pending_with_its_start_time_until_it_is_adopted() {
+    let rig = Rig::new();
+    rig.two_parts();
+    // Still recording: not for the list yet, capture's own panel shows it.
+    rig.session(
+        SECOND_SESSION,
+        SessionState::Recording,
+        TASCAM,
+        &[(2_400, 3)],
+    );
+    let supervisor = rig.supervisor(rig.adopter());
+
+    assert_eq!(
+        supervisor.pending().unwrap(),
+        [waiting(FIRST_SESSION, "2026-12-05T10:15:00Z")]
+    );
+
+    assert_eq!(supervisor.sweep_once(), 1);
+    assert_eq!(supervisor.pending().unwrap(), []);
+}
+
+#[test]
+fn the_session_being_adopted_is_saving_and_the_others_wait() {
+    let rig = Rig::new();
+    rig.two_parts();
+    rig.session(
+        SECOND_SESSION,
+        SessionState::Finished,
+        TASCAM,
+        &[(2_400, 3)],
+    );
+    let observe = Arc::new(Observe::default());
+    let supervisor = Arc::new(rig.supervisor(rig.adopter().with_hook(observe.clone())));
+    observe.supervisor.set(Arc::clone(&supervisor)).ok();
+
+    assert_eq!(supervisor.sweep_once(), 2);
+
+    let saving = |id: &str| PendingCapture {
+        state: PendingState::Saving,
+        ..waiting(id, "2026-12-05T10:15:00Z")
+    };
+    let seen = observe.seen.lock().unwrap().clone();
+    // Two parts of the first session, then the one part of the second.
+    assert_eq!(seen.len(), 3);
+    for during_first in &seen[..2] {
+        assert_eq!(
+            *during_first,
+            [
+                saving(FIRST_SESSION),
+                waiting(SECOND_SESSION, "2026-12-05T10:15:00Z")
+            ]
+        );
+    }
+    assert_eq!(seen[2], [saving(SECOND_SESSION)]);
+    assert_eq!(supervisor.pending().unwrap(), []);
+}
+
+#[test]
+fn a_session_whose_recording_is_stated_is_not_pending_even_before_its_spool_is_cleared() {
+    let rig = Rig::new();
+    rig.two_parts();
+    aborted(run(
+        &rig.crashing_at(Step::RecordingFactsWritten, FIRST_SESSION),
+        FIRST_SESSION,
+    ));
+    assert!(rig.in_spool(FIRST_SESSION));
+    let writes = rig.library.writes().len();
+
+    let supervisor = rig.supervisor(rig.adopter());
+    // The recording is in the list, so the session is not a second row; and asking cleans nothing.
+    assert_eq!(supervisor.pending().unwrap(), []);
+    assert!(rig.in_spool(FIRST_SESSION));
+    assert_eq!(rig.library.writes().len(), writes);
+}
+
+#[test]
+fn a_library_that_cannot_be_asked_is_an_error_not_an_empty_list() {
+    let rig = Rig::new();
+    rig.two_parts();
+    // The input has a device once a session of it is adopted; only then can a session of it be
+    // found adopted, which is what the library is asked.
+    run(&rig.adopter(), FIRST_SESSION).unwrap();
+    rig.session(
+        SECOND_SESSION,
+        SessionState::Finished,
+        TASCAM,
+        &[(2_400, 3)],
+    );
+    rig.library.fail_reads(true);
+    let supervisor = rig.supervisor(rig.adopter());
+    assert!(matches!(
+        supervisor.pending(),
+        Err(AdoptError::LibraryUnavailable { .. })
+    ));
+}
+
+#[test]
+fn a_saving_mark_is_cleared_only_by_the_guard_that_set_it() {
+    let rig = Rig::new();
+    rig.two_parts();
+    rig.session(
+        SECOND_SESSION,
+        SessionState::Finished,
+        TASCAM,
+        &[(2_400, 3)],
+    );
+    let supervisor = rig.supervisor(rig.adopter());
+    let states = |supervisor: &AdoptSupervisor| -> Vec<PendingState> {
+        supervisor
+            .pending()
+            .unwrap()
+            .into_iter()
+            .map(|capture| capture.state)
+            .collect()
+    };
+
+    // The slot is freed before a job's guard drops, so the next adoption can mark its own session
+    // before the earlier guard goes: the earlier one must leave the later mark alone.
+    let first = supervisor.mark_saving(&session(FIRST_SESSION));
+    let second = supervisor.mark_saving(&session(SECOND_SESSION));
+    drop(first);
+    assert_eq!(
+        states(&supervisor),
+        [PendingState::Waiting, PendingState::Saving]
+    );
+    drop(second);
+    assert_eq!(
+        states(&supervisor),
+        [PendingState::Waiting, PendingState::Waiting]
+    );
+}
+
+/// A take store with `free` bytes the adoption may use, as long as `roomy` is false; then plenty.
+fn store_with_room(
+    rig: &Rig,
+    roomy: Arc<std::sync::atomic::AtomicBool>,
+) -> crate::import::StoreFactory {
+    let root = rig.dir.path().join("recordings");
+    Box::new(move || {
+        let roomy = Arc::clone(&roomy);
+        take_store::TakeStore::open(
+            recordings_facts::TakeLayout::new(root.clone()),
+            lossless_encoder::Encoder::new(),
+        )
+        .map(|store| {
+            store.with_free_space(move |_| {
+                Ok(if roomy.load(Ordering::SeqCst) {
+                    storage_primitives::ByteSize::from_tb(1)
+                } else {
+                    storage_primitives::ByteSize::new(1)
+                })
+            })
+        })
+    })
+}
+
+fn supervisor_with_room(rig: &Rig, roomy: Arc<std::sync::atomic::AtomicBool>) -> AdoptSupervisor {
+    rig.supervisor(Adopter::new(
+        rig.spool(),
+        rig.dir.path().join("metadata/capture/inputs.json"),
+        store_with_room(rig, roomy),
+        rig.library.clone(),
+        rig.mint.clone(),
+    ))
+}
+
+fn failed_state(supervisor: &AdoptSupervisor) -> Option<String> {
+    match supervisor.pending().unwrap().into_iter().next()?.state {
+        PendingState::Failed { reason } => Some(reason),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_session_that_cannot_be_saved_is_listed_with_why_until_a_try_succeeds() {
+    let rig = Rig::new();
+    rig.two_parts();
+    let roomy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let supervisor = supervisor_with_room(&rig, Arc::clone(&roomy));
+    assert_eq!(failed_state(&supervisor), None, "not tried yet: waiting");
+
+    // The sweep fails on space.
+    assert_eq!(supervisor.sweep_once(), 0);
+    let reason = failed_state(&supervisor).expect("listed as failed");
+    assert!(reason.contains("not enough space"), "{reason}");
+
+    // The room is made, and an asked-for adoption (the thread's settle path) succeeds: the
+    // failure is forgotten along with the session.
+    roomy.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        supervisor.handle(session(FIRST_SESSION)),
+        RecordingsResponse::CaptureAdopting { .. }
+    ));
+    rig.slot.wait_until_free();
+    assert_eq!(supervisor.pending().unwrap(), []);
+}
+
+#[test]
+fn an_asked_for_adoption_that_fails_on_its_thread_is_listed_with_why() {
+    let rig = Rig::new();
+    rig.two_parts();
+    let supervisor = supervisor_with_room(&rig, Arc::default());
+    assert!(matches!(
+        supervisor.handle(session(FIRST_SESSION)),
+        RecordingsResponse::CaptureAdopting { .. }
+    ));
+    rig.slot.wait_until_free();
+    let reason = failed_state(&supervisor).expect("listed as failed");
+    assert!(reason.contains("not enough space"), "{reason}");
 }
 
 #[test]

@@ -17,6 +17,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 music-facts = { workspace = true }
+music-primitives = { workspace = true }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }
 rekordbox-roundtrip = { workspace = true }

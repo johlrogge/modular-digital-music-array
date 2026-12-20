@@ -91,8 +91,9 @@ impl std::fmt::Display for StickWarning {
 pub struct StickTrack {
     /// The source-neutral rekordbox model of the track: text, key (`tonality`, as the stick
     /// names it), rating (stars × 51), tempo (`average_bpm`), length (`total_time`), the
-    /// beat grid as `tempo` anchors and the cues as `position_marks`. `track_id` is the
-    /// stick's id; `location` is empty, the file is at [`audio_path`](Self::audio_path).
+    /// beat grid as `tempo` anchors and the cues as `cues` (unread when the analysis file could
+    /// not be read). `track_id` is the stick's id; `location` is empty, the file is at
+    /// [`audio_path`](Self::audio_path).
     pub track: RekordboxTrack,
     /// The audio file's path on the stick, e.g. `/Contents/Artist/Album/Track.aiff`; empty
     /// when the stick's path is empty or no stick path (a [`StickWarning::Stick`] says so).

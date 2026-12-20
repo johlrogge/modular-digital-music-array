@@ -30,7 +30,10 @@
 import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
 import { match, parseHash } from "./routeMatch.js";
-import { failure, isConflict, isDown, nodeWords } from "./errors.js";
+import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
+import { callOr } from "./calls.js";
+import { pref, browserStorage } from "./storage.js";
+import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
 
 /* ============================================================ store + events */
 
@@ -121,6 +124,21 @@ export function typing(a = document.activeElement) {
 /** A section heading's count: <span class="kicker">07</span>. */
 export const kicker = (n) => h("span", { class: "kicker", text: paddedCount(n) });
 
+/** Write `text` into `el` only when it changed: a live region announces every write, repeats included. */
+export const setText = (el, text) => {
+  if (el.textContent !== text) el.textContent = text;
+};
+
+/** Paint a toggle button from its view ({ pressed, label, title, icon?, keys? }: logic.js likeView, muteButton); classes stay the caller's. */
+export function paintToggle(btn, view) {
+  btn.setAttribute("aria-pressed", String(view.pressed));
+  btn.setAttribute("aria-label", view.label);
+  btn.title = view.title;
+  if (view.keys) btn.setAttribute("aria-keyshortcuts", view.keys);
+  const use = btn.querySelector("use");
+  if (use && view.icon) use.setAttribute("href", "#i-" + view.icon);
+}
+
 /* ------------------------------------------------------------ key notation */
 
 // Per-device preference, kept in localStorage like the theme. The server sends every key in all three
@@ -130,17 +148,14 @@ export const KEY_NOTATIONS = [
   ["camelot", "Camelot"],
   ["open_key", "Open Key"],
 ];
-const KEY_NOTATION_KEY = "mdma-key-notation";
 const DEFAULT_KEY_NOTATION = "musical";
-
-function readKeyNotation() {
-  try {
-    const n = localStorage.getItem(KEY_NOTATION_KEY);
-    return KEY_NOTATIONS.some(([id]) => id === n) ? n : DEFAULT_KEY_NOTATION;
-  } catch (e) {
-    return DEFAULT_KEY_NOTATION;
-  }
-}
+// Storage that is off just does not keep the choice: it lasts until the page reloads.
+const keyNotationPref = pref(
+  browserStorage,
+  "mdma-key-notation",
+  KEY_NOTATIONS.map(([id]) => id),
+  DEFAULT_KEY_NOTATION,
+);
 
 let keyNotation = DEFAULT_KEY_NOTATION; // read from localStorage by init()
 
@@ -149,11 +164,7 @@ export const getKeyNotation = () => keyNotation;
 /** Choose the notation keys are shown in and draw the current view again. */
 export function setKeyNotation(n) {
   keyNotation = n;
-  try {
-    localStorage.setItem(KEY_NOTATION_KEY, n);
-  } catch (e) {
-    /* storage is off: the choice lasts until the page reloads */
-  }
+  keyNotationPref.write(n);
   renderRoute();
   emit("notation");
 }
@@ -163,8 +174,37 @@ export const keyText = (k) => (k && k[keyNotation]) || "";
 
 export { plural }; // defined in format.js; the other modules keep importing it via core.js
 export const enc = (s) => encodeURIComponent(s);
+
+/**
+ * One request per key: the promise `make()` returned the first time, kept in `map`. A failed one is dropped, so
+ * the next call asks again. Clear the map to forget what was fetched.
+ * @template T
+ * @param {Map<string, Promise<T>>} map
+ * @param {string} key
+ * @param {() => Promise<T>} make
+ * @returns {Promise<T>}
+ */
+export function cachedPromise(map, key, make) {
+  let p = map.get(key);
+  if (!p) {
+    p = make().catch((e) => {
+      map.delete(key);
+      throw e;
+    });
+    map.set(key, p);
+  }
+  return p;
+}
 /** The address of playlist `name`'s page, or of its sub page (`sub`: "edit"). */
 export const playlistHref = (name, sub) => "#/playlist/" + enc(name) + (sub ? "/" + sub : "");
+export const albumHref = (name) => "#/album/" + enc(name);
+export const artistHref = (name) => "#/artist/" + enc(name);
+
+/** The "Go to album" / "Go to artist" menu items of `track` (only for what it has). */
+export const goToItems = (track) => [
+  ...(track.album ? [["disc", "Go to album", () => (location.hash = albumHref(track.album))]] : []),
+  ...(track.artist ? [["user", "Go to artist", () => (location.hash = artistHref(track.artist))]] : []),
+];
 
 /* ============================================================ toast + confirm */
 
@@ -194,6 +234,12 @@ export function toast(msg, act, label = "Undo", opts = {}) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove("on"), acts.length ? 6000 : 2600);
 }
+
+/**
+ * Run a request and toast what it says: `call("remove it", () => api(...), { done, own, reasons, ignore })`,
+ * see calls.js callOr. Resolves `{ ok: true, value }`, or `{ ok: false, error }` after toasting why not.
+ */
+export const call = (what, perform, opts) => callOr(toast, what, perform, opts);
 
 let confirmOnCancel = null;
 
@@ -244,7 +290,7 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
     open.focus();
     return;
   }
-  let busy = false;
+  const sending = exclusive();
   const close = (refocus) => {
     slot.replaceChildren();
     opener.setAttribute("aria-expanded", "false");
@@ -263,13 +309,10 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
   });
   async function send() {
     const name = input.value.trim();
-    if (!name || busy || !input.reportValidity()) return;
-    busy = true;
-    try {
+    if (!name || sending.busy() || !input.reportValidity()) return;
+    await sending.run(async () => {
       if (await submit(name)) close(false);
-    } finally {
-      busy = false;
-    }
+    });
   }
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
@@ -282,7 +325,7 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
     }
   });
   input.addEventListener("blur", () => {
-    if (!busy && !input.value) close(false);
+    if (!sending.busy() && !input.value) close(false);
   });
   slot.replaceChildren(input);
   opener.setAttribute("aria-expanded", "true");
@@ -293,18 +336,37 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
 /* ============================================================ action menu */
 
 let menuOnClose = null;
+let menuBack = null; // where the focus goes when the open menu closes: { opener, home }
+let homeOf = () => () => null; // lists.js: the row an opener is in is the keyboard focus unit, and its home
+
+/** lists.js says what an opener's home is: `fn(opener)` returns a function giving the row the opener is in (or the one that replaced it), or null. */
+export const setFocusHome = (fn) => {
+  homeOf = fn;
+};
+
+/** Where a closing menu puts the focus: the opener's home (its row, the keyboard focus unit), else the opener if it is still on the page, else nowhere. */
+export const restoreTarget = (opener, home) => (home && home()) || (opener && opener.isConnected ? opener : null);
+
+/** Whether the focus is lost to the menu: nowhere, on the page itself, or inside the menu being closed. Anything else took it and keeps it. */
+export const focusIsLost = (active, body) => !active || active === body || !!(active.closest && active.closest("#menu"));
+
+/** What a closing menu focuses: `back` ({ opener, home }) when the menu still had the focus, else null (an action moved it itself). */
+export const closeFocus = (back, active, body) => (back && focusIsLost(active, body) ? restoreTarget(back.opener, back.home) : null);
 
 /**
  * Open the action menu (#menu): a bottom sheet on phones, a popover anchored to `anchor` from
  * 600px up (anchor may be null: then it stays where the CSS puts it). items: [icon, label, fn,
- * cls?, disabled?] (icon may be null; a disabled item is shown dimmed and does nothing) or the
+ * cls?, disabled?, busy?] (icon may be null; a disabled item is shown dimmed and does nothing; a
+ * busy one is waiting for its request, aria-busy) or the
  * string "-" for a separator. head: [title, subtitle?]. The first enabled item gets the focus
  * (the menu itself when none is enabled). opts.onClose runs once when the menu closes, however
  * it closes.
  */
 export function openMenu(anchor, items, head, opts = {}) {
-  if (menuOnClose) closeMenu(); // a menu opened over a menu: finish the first one's cleanup
+  if (menuIsOpen() || menuOnClose) closeMenu(); // a menu opened over a menu: finish the first one's cleanup
   menuOnClose = opts.onClose || null;
+  const opener = anchor || document.activeElement;
+  menuBack = opener ? { opener, home: homeOf(opener) } : null;
   const m = $("#menu");
   m.innerHTML = "";
   if (head) {
@@ -327,6 +389,7 @@ export function openMenu(anchor, items, head, opts = {}) {
           role: "menuitem",
           class: it[3] || null,
           disabled: it[4] ? "" : null,
+          "aria-busy": it[5] ? "true" : null,
           onclick: (e) => {
             e.stopPropagation();
             closeMenu();
@@ -356,7 +419,12 @@ export function closeMenu() {
   $("#menu").classList.remove("open");
   $("#menu-scrim").classList.remove("on");
   const fn = menuOnClose;
+  const back = menuBack;
   menuOnClose = null;
+  menuBack = null;
+  // Focus goes back before the chosen item runs (it is called after closeMenu), so an action that moves focus itself wins.
+  const to = closeFocus(back, document.activeElement, document.body);
+  if (to) to.focus({ preventScroll: true });
   if (fn) fn();
 }
 
@@ -367,7 +435,7 @@ export function closeMenu() {
  * before every feature module's init(): its capture handlers must be the first ones registered.
  */
 export function init() {
-  keyNotation = readKeyNotation();
+  keyNotation = keyNotationPref.read();
   document.addEventListener(
     "click",
     (e) => {
@@ -408,6 +476,7 @@ export class ApiError extends Error {
  * JSON fetch against the console. Resolves the parsed body of any 2xx response (a 207 partial
  * success resolves; read the body). Rejects with ApiError otherwise. A FormData, Blob, File or ArrayBuffer body
  * goes as it is (`contentType` overrides the Content-Type of a Blob or ArrayBuffer); anything else is JSON.
+ * `as: "bytes"`: a 2xx body resolves as a Uint8Array. `missing: v`: a 404 resolves `v` (null) instead of rejecting.
  */
 export async function api(path, opts = {}) {
   const init = { method: opts.method || (opts.body !== undefined ? "POST" : "GET"), headers: {} };
@@ -427,15 +496,12 @@ export async function api(path, opts = {}) {
   } catch (e) {
     throw new ApiError(0, { error: "offline" });
   }
+  if (res.status === 404 && "missing" in opts) return opts.missing;
+  if (res.ok && opts.as === "bytes") return new Uint8Array(await res.arrayBuffer());
   const text = await res.text();
-  let body = null;
-  try {
-    body = text ? JSON.parse(text) : null;
-  } catch (e) {
-    body = { error: text };
-  }
-  if (!res.ok) throw new ApiError(res.status, body);
-  return body;
+  const answer = answerOf(res.status, res.ok, text);
+  if (!answer.ok) throw new ApiError(answer.status, answer.body);
+  return answer.body;
 }
 
 /** Send the ops (ADR-027 §9) to playlist `name`, read at `version`: the server's answer ({ snapshot, previous?, skipped }). */
@@ -538,13 +604,8 @@ export async function refreshPlayer() {
   }
 }
 
-let catalogueTimer;
-
 /** Reload the catalogue once things have been quiet for 2 s (ACID events come in bursts). */
-function loadCatalogueSoon() {
-  clearTimeout(catalogueTimer);
-  catalogueTimer = setTimeout(loadCatalogue, 2000);
-}
+const loadCatalogueSoon = debounce(loadCatalogue, 2000);
 
 /** Route one server event (SSE JSON) to the store. */
 export function handleServerEvent(ev) {
@@ -718,13 +779,9 @@ async function queueCall(path, body, stale = "Up next changed, try again") {
   }
 }
 
-/** Apply a successful { queue, queued, error?, skipped? } body. Returns true unless it was a partial (207). */
+/** Apply a successful { queue, queued, skipped? } body (every queue change is atomic: a failure is not a 2xx). */
 function settle(body, done) {
   if (Array.isArray(body.queue)) applyQueue(body.queue);
-  if (body.error) {
-    toast("Queued " + body.queued + ", then stopped: " + body.error);
-    return false;
-  }
   return done();
 }
 
@@ -744,16 +801,60 @@ function toastUndo(msg, before, after) {
   toast(msg, () => editQueue(after, before, "undo"));
 }
 
-/** Run a queue action on a set and toast `done`'s sentence (see `said`), with Undo when the server says the change can be undone (`previous`). */
-async function queueAction(action, set, subject, done) {
-  const body = await queueCall(...set(action));
-  if (!body) return false;
-  return settle(body, () => {
-    const msg = said(body, subject, done);
-    if (body.previous) toastUndo(msg, body.previous, body.queue);
-    else toast(msg);
-    return true;
-  });
+// The requests of queue actions that wait for their answer. A repeat of the same action on the same
+// set (a held key, a double click, an impatient tap) is ignored while it is pending: a queue request
+// is not idempotent, so a second one would queue the set twice.
+// The second click of a double click lands after a fast answer (and often on a button the answer
+// redrew), so a request also stays blocked for SETTLE_MS after it was answered.
+export const SETTLE_MS = 600;
+let clock = () => performance.now();
+const requestKey = (set, action) => JSON.stringify(set(action));
+
+const guard = requestGuard({ now: () => clock(), settleMs: SETTLE_MS });
+/** Replace the clock the settle window reads (for tests). Does not forget requests. */
+export const setQueueClock = (now) => {
+  clock = now;
+};
+/** Forget every request, in flight or settling (for tests). */
+export const resetQueueGuard = () => guard.reset();
+
+/** Whether `action` ("next", "last", "replace", "now") on `set` is waiting for its answer: its buttons and menu items show it. The settle window after the answer is not shown. */
+export const queueBusy = (set, action) => guard.inFlight(requestKey(set, action));
+
+/** The toast of a change with `previous`: Undo puts it back. */
+function undoToast(body, msg) {
+  if (body.previous) toastUndo(msg, body.previous, body.queue);
+  else toast(msg);
+}
+
+/**
+ * The toast of a Play now: the sentence, and when the play replaced a non-empty Up next (`previous`) how
+ * many entries, with Restore: one insert-last after the set, as any queue action (with its own Undo).
+ * `say` is the toast (replaceable for tests).
+ */
+export function playNowToast(body, msg, say = toast) {
+  const previous = body.previous || [];
+  if (!previous.length) return say(msg);
+  const restore = () => queueAction("last", ofHashes(previous), null, () => "Restored previous Up next (" + previous.length + ")");
+  say(msg + " · previous Up next (" + previous.length + ")", restore, "Restore");
+}
+
+/** Run a queue action on a set and toast `done`'s sentence (see `said`) as `announce` says (by default with Undo when the server says the change can be undone: `previous`). A repeat while the same one is pending does nothing (false). */
+async function queueAction(action, set, subject, done, announce = undoToast) {
+  const request = set(action);
+  const key = JSON.stringify(request);
+  if (guard.held(key)) return false;
+  guard.begin(key);
+  try {
+    const body = await queueCall(...request);
+    if (!body) return false;
+    return settle(body, () => {
+      announce(body, said(body, subject, done));
+      return true;
+    });
+  } finally {
+    guard.end(key); // a failed request starts the window too, deliberately: a retry is the user's next click, not the double click's
+  }
 }
 
 /**
@@ -795,22 +896,11 @@ export async function loadMarksConfig() {
   }
 }
 
-/** Shift+1..9 as an index into the macros: the macro the key stands for, or null. */
-export function macroForKey(e) {
-  if (!e.shiftKey || e.altKey || e.ctrlKey || e.metaKey) return null;
-  const d = /^Digit([1-9])$/.exec(e.code || "");
-  return d ? store.macros[Number(d[1]) - 1] || null : null;
-}
-
 /** POST one mark change and apply the marks the server returns. The body, or null after toasting why not. */
 async function markCall(action, hash, mark) {
-  let body;
-  try {
-    body = await api("/api/marks", { body: { action, hashes: [hash], mark } });
-  } catch (e) {
-    toast(failure("change the mark", e));
-    return null;
-  }
+  const sent = await call("change the mark", () => api("/api/marks", { body: { action, hashes: [hash], mark } }));
+  if (!sent.ok) return null;
+  const body = sent.value;
   settled(body);
   if (body.error) {
     toast("Couldn't change the mark: " + body.error);
@@ -858,15 +948,10 @@ async function setMark(action, hash, subject, mark) {
 
 /** POST one energy change and apply the tracks the server returns. The body (a 207's carries `error`), or null after toasting why there is none. */
 async function energyCall(hashes, level) {
-  let body;
-  try {
-    body = await api("/api/energy", { body: { hashes, level } });
-  } catch (e) {
-    toast(failure("set the energy", e));
-    return null;
-  }
-  settled(body);
-  return body;
+  const sent = await call("set the energy", () => api("/api/energy", { body: { hashes, level } }));
+  if (!sent.ok) return null;
+  settled(sent.value);
+  return sent.value;
 }
 
 /**
@@ -908,22 +993,27 @@ async function setEnergy(tracks, level, subject) {
 // node, which holds every rule (where a seek lands, what a preview goes back to, what it refuses),
 // and applies the player the node answers with. A refusal (409) is toasted in the node's own words.
 // Each resolves true when the node did it, false after toasting why not. One request at a time:
-// one made while another is out is dropped (false, no toast), as a held key would send many.
+// one made while another is out follows flow.js `sequence`, the one guard of every player POST: "drop"
+// (skip, start: a double click) is refused, DROPPED and no toast; "control" (pause, resume, mute, preview,
+// back) and "seek" wait in a slot each, the newest replacing an older one in its own slot (a seek never
+// replaces a control request, so a held key leaves playback where the last key put it and a stop is never
+// lost to a seek). A request that no longer applies when its turn comes (`still`) is not sent. What a request
+// does once the node has answered (a toast) is its `done`, which only runs for one that was sent.
 
-let transportBusy = false;
+const lane = sequence();
 
-async function playerAction(path, body, what) {
-  if (transportBusy) return false;
-  transportBusy = true;
-  try {
-    applyPlayer(await api(path, { method: "POST", body }));
+/** POST `body` to `path` in the lane and apply the player it answers with, then `done()`. @param {string} path @param {any} body @param {string} what @param {{ when?: "drop" | "control" | "seek", still?: () => boolean, done?: () => void }} [how] */
+function playerAction(path, body, what, { done = () => {}, ...how } = {}) {
+  return lane(async () => {
+    try {
+      applyPlayer(await api(path, { method: "POST", body }));
+    } catch (e) {
+      toast(isConflict(e) ? nodeWords(e) : failure(what, e));
+      return false;
+    }
+    done();
     return true;
-  } catch (e) {
-    toast(isConflict(e) ? nodeWords(e) : failure(what, e));
-    return false;
-  } finally {
-    transportBusy = false;
-  }
+  }, how);
 }
 
 /** What the player says it plays, for a toast. */
@@ -938,20 +1028,32 @@ export const actions = {
   queueLast: (set, subject) => queueAction("last", set, subject, (what) => what + " added to Up next"),
   /** Make the set the whole of Up next; what plays keeps playing. Toast says "Up next replaced with <subject>". */
   replaceQueue: (set, subject) => queueAction("replace", set, subject, (what) => "Up next replaced with " + what),
-  /** Play the set now, whether idle, playing, paused or previewing; Up next is kept behind it. Toast says "Playing <subject>"; no Undo (it could not un-cut the track). */
+  /** Play the set now, whether idle, playing, paused or previewing. Several tracks replace Up next (toast: "· previous Up next (N)", Restore). */
   async playNow(set, subject) {
-    const ok = await queueAction("now", set, subject, (what) => "Playing " + what);
+    const ok = await queueAction("now", set, subject, (what) => "Playing " + what, (body, msg) => playNowToast(body, msg));
     refreshPlayer();
     return ok;
   },
   /** Idle with a non-empty queue: start the queue. */
-  async start() {
-    const body = await queueCall("/api/start", {}, "Already playing");
-    if (!body) return false;
-    if (Array.isArray(body.queue)) applyQueue(body.queue);
-    refreshPlayer();
-    return true;
-  },
+  start: () =>
+    lane(async () => {
+      const body = await queueCall("/api/start", {}, "Already playing");
+      if (!body) return false;
+      if (Array.isArray(body.queue)) applyQueue(body.queue);
+      refreshPlayer();
+      return true;
+    }),
+  /** Skip to the next track (the player is refetched after). */
+  skip: () =>
+    lane(async () => {
+      try {
+        await api("/player/skip", { method: "POST" });
+      } catch (e) {
+        toast(isConflict(e) ? nodeWords(e) : failure("skip", e, { 409: "The player is busy" }));
+      }
+      refreshPlayer();
+      return true;
+    }),
   editQueue,
   /** Mark the track `hash` (named `subject` in the toast) with `mark` ("liked" by default). Toast says "Liked “X”", with Undo when it changed. */
   mark: (hash, subject, mark = LIKED) => setMark("mark", hash, subject, mark),
@@ -960,29 +1062,30 @@ export const actions = {
   /** Set the energy of the catalogue tracks to `level` 1..10, or clear it with null. Toast says "Energy of <subject> set to N", with Undo when it changed. */
   setEnergy,
   /** Pause what plays (the preview, while one runs). The caller says pause or resume from the state it showed. */
-  pause: () => playerAction("/api/pause", {}, "pause"),
+  pause: () => playerAction("/api/pause", {}, "pause", { when: "control" }),
   /** Mute or unmute the node (deckless): it plays on, unheard while muted. */
-  mute: (muted) => playerAction("/api/mute", { muted }, muted ? "mute" : "unmute"),
+  mute: (muted) => playerAction("/api/mute", { muted }, muted ? "mute" : "unmute", { when: "control" }),
   /** Resume what is paused (the preview, while one runs). */
-  resume: () => playerAction("/api/resume", {}, "resume"),
-  /** Play the track `hash` (named `subject`) at once over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */
-  async preview(hash, subject) {
-    const ok = await playerAction("/api/preview", { hash }, "preview");
-    if (ok) toast("Previewing “" + subject + "”", actions.back, "Back");
-    return ok;
-  },
+  resume: () => playerAction("/api/resume", {}, "resume", { when: "control" }),
+  /** Play the track `hash` (named `subject`) at once (from `fromMs` into it when given; a seek before any audio, not a play then seek) over what plays, holding that to go back to; previewing again replaces the preview and keeps the hold. With `click` it ticks along the track's beat grid (the node reads the grid; a track without one is refused). Toast says "Previewing “X”" with a Back action. Not a play, not a queue change. */
+  preview: (hash, subject, fromMs, click = false) =>
+    playerAction("/api/preview", { hash, ...(fromMs == null ? {} : { from_ms: Math.round(fromMs) }), ...(click ? { click: true } : {}) }, "preview", {
+      when: "control",
+      done: () => toast("Previewing “" + subject + "”", actions.back, "Back"),
+    }),
   /** End the preview and go back to what it held (stop, when it held nothing). Toast says where it went. */
-  async back() {
-    const ok = await playerAction("/api/preview/back", {}, "go back");
-    if (ok) toast(store.player.now ? "Back to “" + nowTitle() + "”" : "Preview stopped");
-    return ok;
-  },
+  back: () =>
+    playerAction("/api/preview/back", {}, "go back", {
+      when: "control",
+      done: () => toast(store.player.now ? "Back to “" + nowTitle() + "”" : "Preview stopped"),
+    }),
   /**
    * Move the audible track: { to_ms, placement: "snap"|"free", hash? } or { by_beats, hash? }. The
    * node snaps to the beat or places freely as asked. With `hash` it refuses (409) unless that
-   * track is the audible one, so a seek meant for a preview that just ended moves nothing.
+   * track is the audible one, so a seek meant for a preview that just ended moves nothing. It is also
+   * checked when its turn comes: one for a track that is no longer audible is not sent at all.
    */
-  seek: (body) => playerAction("/api/seek", body, "seek"),
+  seek: (body) => playerAction("/api/seek", body, "seek", { when: "seek", still: () => !body.hash || store.player.now === body.hash }),
 };
 
 /** How many event subscriptions and routes exist, and whether a fallback is set: for tests that importing registers nothing. */

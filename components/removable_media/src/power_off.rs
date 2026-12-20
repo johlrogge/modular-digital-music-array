@@ -1,30 +1,39 @@
-//! Stopping a removable USB disk after it is unmounted, so it is detached from the system and can
-//! be pulled without a doubt (the same two steps udisks2's "power off" takes):
+//! Stopping a USB disk (a stick, an SSD or a spinning drive) after it is unmounted, so it is
+//! detached from the system and can be pulled without a doubt (the steps udisks2's "power off"
+//! takes):
 //!
-//! 1. write `1` to `/sys/block/<disk>/device/delete`: the kernel detaches the SCSI device, which
-//!    syncs and stops it;
-//! 2. write `1` to the `remove` file of the USB device the disk hangs off (kernel ABI
+//! 1. write `1` to `manage_system_start_stop` (`manage_start_stop` on older kernels) of the disk's
+//!    `scsi_disk`: the disk driver then sends the drive a STOP UNIT when the device is detached, so
+//!    a spinning drive spins down (a stick or an SSD ignores it);
+//! 2. write `1` to `/sys/block/<disk>/device/delete`: the kernel detaches the SCSI device, syncing
+//!    the cache and, after step 1, stopping the drive;
+//! 3. write `1` to the `remove` file of the USB device the disk hangs off (kernel ABI
 //!    `sysfs-bus-usb`): the kernel disconnects the device and, where the hub can, cuts the port.
 //!    (The Pi 5 may keep the port powered: on some sticks the light stays on.)
 //!
 //! [`power_off_paths`] decides, from a sysfs root and a disk name alone, whether that may be done
 //! and to which files. It writes nothing, so it is tested against a fake tree; [`power_off`] is the
-//! two writes. What is refused, and why, is in [`PowerOffRefusal`]: a disk that is not removable or
-//! not behind USB (the boot SD card, the NVMe) is not in the scan at all; a USB device that is
-//! more than the one disk (a hub, another interface, a device plugged into it, another block
-//! device under it) is never removed, because removing it would take the rest with it.
+//! writes. What is refused, and why, is in [`PowerOffRefusal`]: a disk that is not behind USB (the
+//! boot SD card, the NVMe) or is the machine's own is not in the scan at all; a disk with anything
+//! mounted from it is not powered off; a USB device that is more than the one disk (a hub, another
+//! interface, a device plugged into it, another block device under it) is never removed, because
+//! removing it would take the rest with it.
 
 use crate::sysfs::{disks, partitions, read_sectors, read_trimmed, Roots};
+use crate::system_disks::{MountTable, SystemDisks};
 use crate::KernelName;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-/// The two files that power a disk off, in the order they are written. Both are canonical (no
-/// symlink left in them) and checked to be where they should be.
+/// The files that power a disk off, in the order they are written. All are canonical (no symlink
+/// left in them) and checked to be where they should be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PowerOffPaths {
+    /// The disk driver's `manage_system_start_stop` (or `manage_start_stop`), which makes the
+    /// detach stop the drive. `None` when the kernel has neither.
+    pub stop: Option<PathBuf>,
     /// The SCSI device's `delete`.
     pub scsi_delete: PathBuf,
     /// The USB device's `remove`.
@@ -35,8 +44,11 @@ pub struct PowerOffPaths {
 /// is not powered off.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PowerOffRefusal {
-    #[error("{0} is not a removable USB disk")]
-    NotRemovableUsb(KernelName),
+    #[error("{0} is not a USB disk")]
+    NotUsbMedia(KernelName),
+    /// Something is mounted from the disk (a partition, or a device stacked on it), wherever.
+    #[error("{disk} is still mounted at {at}")]
+    Mounted { disk: KernelName, at: PathBuf },
     #[error("{disk} has no {file} to write to")]
     NoSwitch { disk: KernelName, file: PathBuf },
     #[error("the USB device of {disk} is not only a storage drive ({class})")]
@@ -45,7 +57,7 @@ pub enum PowerOffRefusal {
     InUse { device: KernelName },
     #[error("{disk}'s {file} is not under its own USB device")]
     Misplaced { disk: KernelName, file: PathBuf },
-    #[error("failed to read the removable media: {0}")]
+    #[error("failed to read the USB media: {0}")]
     Scan(String),
     /// A card reader stays on the bus: the next card is seen without plugging the reader in again.
     #[error("{disk} is a card reader; it stays on the bus for the next card")]
@@ -129,11 +141,14 @@ fn other_block_device(
 
 /// The files to write to power `disk` off, or why not (see [`PowerOffRefusal`]).
 pub fn power_off_paths(roots: &Roots, disk: &KernelName) -> Result<PowerOffPaths, PowerOffRefusal> {
-    let all = disks(roots).map_err(|e| PowerOffRefusal::Scan(e.to_string()))?;
+    let scan = |e: io::Error| PowerOffRefusal::Scan(e.to_string());
+    let table = MountTable::read(roots).map_err(scan)?;
+    let system = SystemDisks::from_table(&table).map_err(scan)?;
+    let all = disks(roots, &system).map_err(scan)?;
     let this = all
         .iter()
         .find(|d| &d.name == disk)
-        .ok_or_else(|| PowerOffRefusal::NotRemovableUsb(disk.clone()))?;
+        .ok_or_else(|| PowerOffRefusal::NotUsbMedia(disk.clone()))?;
     // A reader reports `media_change`: the card goes in and out, and the reader stays.
     if read_trimmed(&this.dir.join("events")).is_some_and(|e| e.contains("media_change")) {
         return Err(PowerOffRefusal::Reader { disk: disk.clone() });
@@ -150,15 +165,28 @@ pub fn power_off_paths(roots: &Roots, disk: &KernelName) -> Result<PowerOffPaths
             device: disk.clone(),
         });
     }
-    let parts = partitions(this).map_err(|e| PowerOffRefusal::Scan(e.to_string()))?;
+    let parts = partitions(this).map_err(scan)?;
     if let Some(held) = parts.iter().find(|p| p.has_holders) {
         return Err(PowerOffRefusal::InUse {
             device: held.name.clone(),
         });
     }
+    // Mounted from any part of the disk, by device number: whatever the source says, and through
+    // device-mapper or md.
+    let devs = this
+        .dev_num()
+        .into_iter()
+        .chain(parts.iter().filter_map(|p| p.dev_num()));
+    if let Some(mount) = devs.into_iter().find_map(|dev| table.mounts_of(dev).next()) {
+        return Err(PowerOffRefusal::Mounted {
+            disk: disk.clone(),
+            at: mount.target.clone(),
+        });
+    }
 
     let scsi_delete = switch(disk, this.dir.join("device/delete"))?;
     let usb_remove = switch(disk, this.usb_dir.join("remove"))?;
+    let stop = stop_file(&scsi_delete);
     // Defence in depth: the files really are the disk's own SCSI device and USB device.
     let sys = fs::canonicalize(&roots.sys).unwrap_or_else(|_| roots.sys.clone());
     let misplaced = |file: &Path| PowerOffRefusal::Misplaced {
@@ -171,9 +199,25 @@ pub fn power_off_paths(roots: &Roots, disk: &KernelName) -> Result<PowerOffPaths
     if !usb_remove.starts_with(&sys) || usb_remove.parent() != Some(this.usb_dir.as_path()) {
         return Err(misplaced(&usb_remove));
     }
+    if let Some(stop) = stop.as_ref().filter(|s| !s.starts_with(&this.usb_dir)) {
+        return Err(misplaced(stop));
+    }
     Ok(PowerOffPaths {
+        stop,
         scsi_delete,
         usb_remove,
+    })
+}
+
+/// The switch of the disk driver that makes a detach stop the drive: in the `scsi_disk` directory
+/// of the SCSI device whose `delete` is `scsi_delete`. `manage_system_start_stop` is the newer
+/// name, `manage_start_stop` the older one.
+fn stop_file(scsi_delete: &Path) -> Option<PathBuf> {
+    let scsi_disk = fs::read_dir(scsi_delete.parent()?.join("scsi_disk")).ok()?;
+    scsi_disk.flatten().find_map(|entry| {
+        ["manage_system_start_stop", "manage_start_stop"]
+            .iter()
+            .find_map(|name| fs::canonicalize(entry.path().join(name)).ok())
     })
 }
 
@@ -182,13 +226,16 @@ fn write_one(path: &Path) -> io::Result<()> {
     OpenOptions::new().write(true).open(path)?.write_all(b"1")
 }
 
-/// Detach the SCSI device, then remove the USB device. The first failing write stops it: a disk
-/// whose SCSI device could not be detached is not pulled off the bus under it. The error says
-/// which step failed.
+/// Make the detach stop the drive, detach the SCSI device, then remove the USB device. The first
+/// failing write stops it: a disk whose SCSI device could not be detached is not pulled off the bus
+/// under it. The error says which step failed.
 pub fn power_off(paths: &PowerOffPaths) -> io::Result<()> {
     let step = |what: &str, path: &Path, e: io::Error| {
         io::Error::new(e.kind(), format!("{what} ({}) failed: {e}", path.display()))
     };
+    if let Some(stop) = &paths.stop {
+        write_one(stop).map_err(|e| step("telling the drive to stop on detach", stop, e))?;
+    }
     write_one(&paths.scsi_delete)
         .map_err(|e| step("detaching the SCSI device", &paths.scsi_delete, e))?;
     write_one(&paths.usb_remove).map_err(|e| step("removing the USB device", &paths.usb_remove, e))
@@ -353,17 +400,131 @@ mod tests {
         // The SD card slot is not behind USB, whatever it says of being removable.
         sys.non_usb_disk("mmcblk0", true, 1000);
         sys.non_usb_disk("sdz", true, 1000);
-        sys.usb_disk("sdc", "0781:5567", None, false, 1000);
-        for refused in ["nvme0n1", "mmcblk0", "sdz", "sdc", "sdq"] {
+        for refused in ["nvme0n1", "mmcblk0", "sdz", "sdq"] {
             assert_eq!(
                 paths(&sys, refused),
-                Err(PowerOffRefusal::NotRemovableUsb(name(refused))),
+                Err(PowerOffRefusal::NotUsbMedia(name(refused))),
                 "{refused}"
             );
         }
         // And nothing was written to anything.
         assert_eq!(contents(&sys.delete_file("nvme0n1")), "");
         assert_eq!(contents(&sys.delete_file("mmcblk0")), "");
+    }
+
+    #[test]
+    fn a_usb_disk_that_says_it_is_not_removable_is_powered_off_like_any_other() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        assert!(paths(&sys, "sda").is_ok());
+    }
+
+    #[test]
+    fn a_usb_disk_the_system_runs_on_is_never_powered_off() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.mount_at("sda1", "/dev/root", "/");
+        assert_eq!(
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::NotUsbMedia(name("sda")))
+        );
+        assert_eq!(contents(&sys.delete_file("sda")), "");
+        assert_eq!(contents(&sys.remove_file("sda")), "");
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_a_refusal_not_a_go_ahead() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        let mut roots = sys.roots();
+        roots.mounts = roots.sys.clone();
+        assert!(matches!(
+            power_off_paths(&roots, &name("sda")),
+            Err(PowerOffRefusal::Scan(_))
+        ));
+    }
+
+    #[test]
+    fn a_disk_with_anything_mounted_from_it_is_not_powered_off_whatever_the_source_says() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.partition("sda", "sda2", 400);
+        sys.mount_at("sda1", "/dev/disk/by-uuid/ABCD-1234", "/media/stick");
+        assert_eq!(
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::Mounted {
+                disk: name("sda"),
+                at: PathBuf::from("/media/stick")
+            })
+        );
+        // Mounted through a device stacked on the other partition.
+        sys.unmount("/media/stick");
+        assert!(paths(&sys, "sda").is_ok());
+        sys.stack_on("dm0", "253:0", "sda2");
+        sys.mount_dev("253:0", "/dev/mapper/data", "/data", "rw");
+        assert_eq!(
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::Mounted {
+                disk: name("sda"),
+                at: PathBuf::from("/data")
+            })
+        );
+    }
+
+    #[test]
+    fn a_spinning_drive_is_told_to_stop_before_it_is_detached() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        let paths = paths(&sys, "sda").unwrap();
+        let stop = paths.stop.clone().expect("the drive's stop switch");
+        assert!(
+            stop.ends_with("scsi_disk/0:0:0:0/manage_system_start_stop"),
+            "{stop:?}"
+        );
+        power_off(&paths).unwrap();
+        assert_eq!(contents(&sys.stop_file("sda")), "1");
+        assert_eq!(contents(&sys.delete_file("sda")), "1");
+    }
+
+    #[test]
+    fn an_older_kernel_has_manage_start_stop_and_one_without_either_stops_nothing() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        let old = sys.stop_file("sda");
+        let dir = fs::canonicalize(old.parent().unwrap()).unwrap();
+        fs::remove_file(dir.join("manage_system_start_stop")).unwrap();
+        assert_eq!(paths(&sys, "sda").unwrap().stop, None);
+        fs::write(dir.join("manage_start_stop"), "").unwrap();
+        let found = paths(&sys, "sda").unwrap().stop.unwrap();
+        assert!(found.ends_with("manage_start_stop"), "{found:?}");
+    }
+
+    #[test]
+    fn a_stop_switch_outside_the_usb_device_is_refused_and_a_failing_one_stops_everything() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "0781:5567", None, false, 1000);
+        let stop = fs::canonicalize(sys.stop_file("sda")).unwrap();
+        let outside = sys.roots().sys.join("elsewhere-stop");
+        fs::write(&outside, "").unwrap();
+        fs::remove_file(&stop).unwrap();
+        std::os::unix::fs::symlink(&outside, &stop).unwrap();
+        assert!(matches!(
+            paths(&sys, "sda"),
+            Err(PowerOffRefusal::Misplaced { .. })
+        ));
+
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sdb", "0781:5567", None, false, 1000);
+        let paths = self::paths(&sys, "sdb").unwrap();
+        fs::remove_file(paths.stop.as_ref().unwrap()).unwrap();
+        let error = power_off(&paths).unwrap_err().to_string();
+        assert!(
+            error.starts_with("telling the drive to stop on detach ("),
+            "{error}"
+        );
+        assert_eq!(contents(&paths.scsi_delete), "", "nothing is detached");
     }
 
     #[test]
@@ -503,8 +664,16 @@ mod tests {
         let disk = name("sda");
         let cases = [
             (
-                PowerOffRefusal::NotRemovableUsb(disk.clone()),
-                "sda is not a removable USB disk",
+                PowerOffRefusal::NotUsbMedia(disk.clone()),
+                "sda is not a USB disk",
+                false,
+            ),
+            (
+                PowerOffRefusal::Mounted {
+                    disk: disk.clone(),
+                    at: PathBuf::from("/media/x"),
+                },
+                "sda is still mounted at /media/x",
                 false,
             ),
             (
@@ -540,7 +709,7 @@ mod tests {
             ),
             (
                 PowerOffRefusal::Scan("boom".into()),
-                "failed to read the removable media: boom",
+                "failed to read the USB media: boom",
                 false,
             ),
             (

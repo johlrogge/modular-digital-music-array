@@ -213,12 +213,7 @@ mod tests {
     }
 
     fn grid_120() -> BeatGridInfo {
-        BeatGridInfo {
-            first_beat_ms: 100,
-            bpm: Bpm::from_u32(120).unwrap(),
-            beats_per_bar: 4,
-            method: None,
-        }
+        BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4)
     }
 
     fn seek_command(position_ms: u64) -> serde_json::Value {

@@ -8,7 +8,8 @@
 //! "Play now" is not guarded: it is a deliberate click and always plays (the console sends one
 //! `QueueNow`, which playback runs atomically). Opening a row never plays anything.
 
-use media_protocol::{CanonicalHash, Command, ContentHash, SourceName};
+use crate::api::queue_entries;
+use media_protocol::{CanonicalHash, Command, ContentHash, QueuePlace};
 
 /// Proof that nothing is loaded. Only [`require_idle`] can make one.
 pub struct Idle(());
@@ -33,33 +34,19 @@ pub fn start_command(_idle: Idle) -> Command {
     Command::PlayQueue
 }
 
-/// `QueueNext` for each hash in reverse order (the set plays in the order given). Only
-/// resolved hashes are taken, so nothing unresolved can be sent.
-pub fn queue_next_commands(hashes: &[CanonicalHash]) -> Vec<Command> {
-    hashes
-        .iter()
-        .rev()
-        .map(|hash| Command::QueueNext {
-            hash: hash.into(),
-            source: SourceName::audio(),
-        })
-        .collect()
-}
-
-/// `QueueAppend` for each hash, in order. Only resolved hashes are taken.
-pub fn queue_last_commands(hashes: &[CanonicalHash]) -> Vec<Command> {
-    hashes
-        .iter()
-        .map(|hash| Command::QueueAppend {
-            hash: hash.into(),
-            source: SourceName::audio(),
-        })
-        .collect()
+/// One `QueueInsert` of the whole set in the order given, which playback applies atomically.
+/// Only resolved hashes are taken, so nothing unresolved can be sent.
+pub fn queue_insert_command(at: QueuePlace, hashes: &[CanonicalHash]) -> Command {
+    Command::QueueInsert {
+        at,
+        entries: queue_entries(hashes.to_vec()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use media_protocol::Deck;
 
     fn h(s: &str) -> ContentHash {
         ContentHash::new(s)
@@ -83,16 +70,14 @@ mod tests {
     }
 
     #[test]
-    fn queue_next_queues_in_reverse() {
-        let commands = queue_next_commands(&[full('a'), full('b'), full('c')]);
-        let got: Vec<_> = commands.iter().map(describe).collect();
+    fn queue_next_is_one_insert_in_the_order_given() {
+        let command = queue_insert_command(
+            QueuePlace::Next { deck: Deck::A },
+            &[full('a'), full('b'), full('c')],
+        );
         assert_eq!(
-            got,
-            [
-                format!("next {}", full('c')),
-                format!("next {}", full('b')),
-                format!("next {}", full('a')),
-            ]
+            describe(&command),
+            format!("insert_next {},{},{}", full('a'), full('b'), full('c'))
         );
     }
 
@@ -103,17 +88,11 @@ mod tests {
     }
 
     #[test]
-    fn queue_last_keeps_order() {
-        let got: Vec<_> = queue_last_commands(&[full('a'), full('b')])
-            .iter()
-            .map(describe)
-            .collect();
+    fn queue_last_is_one_insert_in_the_order_given() {
+        let command = queue_insert_command(QueuePlace::Last, &[full('a'), full('b')]);
         assert_eq!(
-            got,
-            [
-                format!("append {}", full('a')),
-                format!("append {}", full('b')),
-            ]
+            describe(&command),
+            format!("insert_last {},{}", full('a'), full('b'))
         );
     }
 }

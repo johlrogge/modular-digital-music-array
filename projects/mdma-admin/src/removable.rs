@@ -1,10 +1,11 @@
-//! Removable USB media: listing, mounting read-only under a root-owned directory, and the one
-//! marker write (ADR-039 §3).
+//! USB media: listing, mounting read-only under a root-owned directory, and the one marker write
+//! (ADR-039 §3).
 //!
 //! mdma-admin is privileged and mdma-usb is not trusted: the only thing a request contributes is
 //! a [`KernelName`], which cannot hold a separator or a dot. Everything else is decided here:
 //!
-//! - the device must be in a fresh sysfs scan (so removable, behind a USB bus, with a medium),
+//! - the device must be in a fresh sysfs scan (so behind a USB bus and not the machine's own
+//!   disk, with a medium),
 //!   carry vfat or exfat (an explicit import, [`Purpose::Import`], also NTFS and HFS+, ADR-048),
 //!   have nothing stacked on it and have no part of its disk mounted elsewhere;
 //! - the source is `/dev/<name>` and the mount point `<root>/<name>`, both built from the checked
@@ -23,8 +24,8 @@
 use admin_ipc_protocol::{AdminRequest, AdminResponse};
 use device_registry::write_marker as write_marker_file;
 use removable_media::{
-    mount_point, parse_mounts, power_off_paths, scan, validate_mountable, DiskSeq, KernelName,
-    MountEntry, MountIntent, MountMode, MountState, MountType, RemovableDevice, Roots,
+    mount_point, parse_mountinfo, power_off_paths, scan, scan_mounted, validate_mountable, DiskSeq,
+    KernelName, MountEntry, MountIntent, MountMode, MountType, RemovableDevice, Roots,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -60,9 +61,8 @@ impl Pins {
 
 /// Where everything is read from and mounted to.
 pub struct RemovableEnv {
+    /// Sysfs, udev, and the one mount table (`/proc/self/mountinfo`) and swap table.
     pub roots: Roots,
-    /// `/proc/mounts`.
-    pub proc_mounts: PathBuf,
     /// `/dev`.
     pub dev_root: PathBuf,
     /// `/run/mdma-usb`: one directory per mounted device.
@@ -80,7 +80,6 @@ impl RemovableEnv {
     pub fn system(uid: u32, gid: u32) -> Self {
         Self {
             roots: Roots::system(),
-            proc_mounts: PathBuf::from("/proc/mounts"),
             dev_root: PathBuf::from("/dev"),
             mount_root: PathBuf::from("/run/mdma-usb"),
             owner_uid: 0,
@@ -180,7 +179,7 @@ pub fn mount_data(fs_type: MountType, uid: u32, gid: u32, mode: MountMode) -> Op
 /// the option: an import mount is refused for that (ADR-048 §4), the walk's never following a link
 /// being the other lock, not the only one.
 fn mount_has_option(text: &str, target: &Path, option: &str) -> bool {
-    parse_mounts(text)
+    parse_mountinfo(text)
         .iter()
         .any(|entry| entry.target == target && entry.options.iter().any(|o| o == option))
 }
@@ -261,11 +260,11 @@ fn error(message: impl Into<String>) -> AdminResponse {
 }
 
 fn read_mounts_text(env: &RemovableEnv) -> io::Result<String> {
-    fs::read_to_string(&env.proc_mounts)
+    fs::read_to_string(&env.roots.mounts)
 }
 
 fn read_mounts(env: &RemovableEnv) -> io::Result<Vec<MountEntry>> {
-    read_mounts_text(env).map(|text| parse_mounts(&text))
+    read_mounts_text(env).map(|text| parse_mountinfo(&text))
 }
 
 fn source_of(env: &RemovableEnv, name: &KernelName) -> PathBuf {
@@ -325,22 +324,11 @@ fn logged_refusal(device: &KernelName, response: AdminResponse) -> AdminResponse
     response
 }
 
-/// The removable devices of a fresh scan, each with where it is mounted.
+/// The USB devices of a fresh scan, each with where it is mounted, by device number: whatever the
+/// mounter wrote as the source. When the machine's own disks cannot be told apart, this is the
+/// error, and so is every list, mount and power-off.
 fn scan_with_mounts(env: &RemovableEnv) -> Result<Vec<RemovableDevice>, String> {
-    let mut devices =
-        scan(&env.roots).map_err(|e| format!("failed to scan removable media: {e}"))?;
-    let mounts = read_mounts(env).map_err(|e| format!("failed to read the mount table: {e}"))?;
-    for device in &mut devices {
-        let source = source_of(env, &device.device);
-        device.mounted = mounts
-            .iter()
-            .find(|entry| entry.source == source)
-            .map(|entry| MountState {
-                path: entry.target.clone(),
-                mode: entry.mode(),
-            });
-    }
-    Ok(devices)
+    scan_mounted(&env.roots, &env.mount_root).map_err(|e| format!("failed to scan USB media: {e}"))
 }
 
 fn list(env: &RemovableEnv) -> AdminResponse {
@@ -668,10 +656,21 @@ fn unmount(
     }
 }
 
-/// Power the disk `name` off, once nothing on it is mounted: detach its SCSI device and remove its
-/// USB device, so the drive's light goes dark and it can be pulled (what udisks2's "power off"
-/// does). The disk must be in a fresh scan (removable, behind a USB bus: never the boot SD card or
-/// the NVMe) and none of its partitions may be mounted, wherever: unmounting is `Unmount`'s, and
+/// Whether the disk reports itself as spinning (`queue/rotational` is 1).
+fn is_rotational(sys: &Path, name: &KernelName) -> bool {
+    fs::read_to_string(
+        sys.join("block")
+            .join(name.as_str())
+            .join("queue/rotational"),
+    )
+    .is_ok_and(|text| text.trim() == "1")
+}
+
+/// Power the disk `name` off, once nothing on it is mounted: have the drive stop, detach its SCSI
+/// device and remove its USB device, so the drive's light goes dark and it can be pulled (what
+/// udisks2's "power off" does). The disk must be in a fresh scan (behind a USB bus and not the
+/// machine's own: never the boot SD card or the NVMe) and none of its partitions may be mounted,
+/// wherever and under whatever source name, nor anything stacked on them: unmounting is `Unmount`'s, and
 /// a disk is never pulled from under a mount. The kernel name can only be a disk, not a partition,
 /// and the medium in it must be the one (`diskseq`) that was ejected: with nothing remembered of
 /// what mdma mounted once it is unmounted, the person's eject of that medium is the authority.
@@ -684,7 +683,7 @@ fn power_off(env: &RemovableEnv, name: &KernelName, diskseq: DiskSeq) -> AdminRe
     };
     let on_disk: Vec<&RemovableDevice> = devices.iter().filter(|d| &d.disk == name).collect();
     if on_disk.is_empty() {
-        return error(format!("{name} is not a removable USB disk"));
+        return error(format!("{name} is not a USB disk"));
     }
     if let Some(mounted) = on_disk.iter().find(|d| d.mounted.is_some()) {
         return error(format!("{} is still mounted", mounted.device));
@@ -701,6 +700,10 @@ fn power_off(env: &RemovableEnv, name: &KernelName, diskseq: DiskSeq) -> AdminRe
         }
         Err(refusal) => return error(refusal.to_string()),
     };
+    // A spinning drive that cannot be told to stop is detached with its platters turning.
+    if paths.stop.is_none() && is_rotational(&env.roots.sys, name) {
+        tracing::warn!(disk = %name, "the kernel has no switch to stop this spinning drive on detach");
+    }
     match removable_media::power_off(&paths) {
         Ok(()) => {
             tracing::info!(disk = %name, "powered off");
@@ -715,6 +718,7 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use removable_media::fake_sysfs::FakeSysfs;
+    use removable_media::MountState;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
@@ -733,7 +737,7 @@ mod tests {
     }
 
     struct FakeMounter {
-        proc_mounts: PathBuf,
+        sys: Rc<FakeSysfs>,
         calls: RefCell<Vec<String>>,
         fail_mount: bool,
         /// The mount fails with this errno.
@@ -776,19 +780,21 @@ mod tests {
             if let Some(during) = self.during_mount.borrow().as_ref() {
                 during();
             }
-            let mut table = fs::read_to_string(&self.proc_mounts).unwrap_or_default();
-            table.push_str(&format!(
-                "{} {} {fs_type} {access},nosuid,nodev,noexec{} 0 0\n",
-                source.display(),
-                target.display(),
-                // what a kernel before 5.10 does not show: it ignores the flag
-                if self.old_kernel.get() {
-                    ""
-                } else {
-                    ",nosymfollow"
-                }
-            ));
-            fs::write(&self.proc_mounts, table).unwrap();
+            let device = source.file_name().unwrap().to_str().unwrap();
+            self.sys.mount_dev(
+                &self.sys.dev_of(device),
+                source.to_str().unwrap(),
+                target.to_str().unwrap(),
+                &format!(
+                    "{access},nosuid,nodev,noexec{}",
+                    // what a kernel before 5.10 does not show: it ignores the flag
+                    if self.old_kernel.get() {
+                        ""
+                    } else {
+                        ",nosymfollow"
+                    }
+                ),
+            );
             Ok(())
         }
 
@@ -820,13 +826,7 @@ mod tests {
 
     impl FakeMounter {
         fn drop_from_table(&self, target: &Path) {
-            let table = fs::read_to_string(&self.proc_mounts).unwrap_or_default();
-            let kept: String = table
-                .lines()
-                .filter(|line| line.split_whitespace().nth(1) != target.to_str())
-                .map(|line| format!("{line}\n"))
-                .collect();
-            fs::write(&self.proc_mounts, kept).unwrap();
+            self.sys.unmount(target.to_str().unwrap());
         }
     }
 
@@ -845,10 +845,10 @@ mod tests {
         sys.filesystem(&dev, "vfat", None, None);
         sys.usb_disk("sde", "0781:5567", None, true, 0);
 
+        let sys = Rc::new(sys);
         let dir = tempfile::tempdir().unwrap();
         let env = RemovableEnv {
             roots: sys.roots(),
-            proc_mounts: dir.path().join("mounts"),
             dev_root: PathBuf::from("/dev"),
             mount_root: dir.path().join("mdma-usb"),
             // The tests are not root: they say who they are.
@@ -856,9 +856,8 @@ mod tests {
             gid: 977,
             uid: 976,
         };
-        fs::write(&env.proc_mounts, "proc /proc proc rw 0 0\n").unwrap();
         let mounter = FakeMounter {
-            proc_mounts: env.proc_mounts.clone(),
+            sys: Rc::clone(&sys),
             calls: RefCell::new(Vec::new()),
             fail_mount,
             fail_errno: Cell::new(None),
@@ -868,7 +867,7 @@ mod tests {
             old_kernel: Cell::new(false),
         };
         Fixture {
-            sys: Rc::new(sys),
+            sys,
             dir,
             mounter,
             pins: Pins::default(),
@@ -904,18 +903,20 @@ mod tests {
     }
 
     #[test]
-    fn the_removable_usb_media_are_listed_with_their_filesystems_and_nothing_else() {
+    fn the_usb_media_are_listed_with_their_filesystems_and_nothing_else() {
         let fx = fixture(false);
         let AdminResponse::Removable { devices } = fx.ask(AdminRequest::ListRemovable) else {
             panic!("expected Removable");
         };
         let names: Vec<_> = devices.iter().map(|d| d.device.as_str()).collect();
-        assert_eq!(names, ["sda1", "sdb", "sde"]);
+        // sdc is a USB SSD that says it is not removable: media all the same.
+        assert_eq!(names, ["sda1", "sdb", "sdc", "sde"]);
         let card = &devices[0];
         assert_eq!(card.label.as_ref().unwrap().as_str(), "DR-40X");
         assert_eq!(card.disk.as_str(), "sda");
         assert!(card.medium_present && card.mounted.is_none());
-        assert!(!devices[2].medium_present);
+        assert!(devices[2].medium_present);
+        assert!(!devices[3].medium_present);
     }
 
     #[test]
@@ -996,13 +997,13 @@ mod tests {
     }
 
     #[test]
-    fn only_removable_usb_exfat_and_vfat_with_a_medium_is_ever_mounted() {
+    fn only_usb_exfat_and_vfat_with_a_medium_is_ever_mounted() {
         let fx = fixture(false);
-        // Not removable, not USB, the NVMe, not there, a whole disk that has partitions.
-        for not_a_device in ["sdc", "sdd", "nvme0n1", "sdz", "sda"] {
+        // Not USB, the NVMe, not there, a whole disk that has partitions.
+        for not_a_device in ["sdd", "nvme0n1", "sdz", "sda"] {
             assert_eq!(
                 refused(fx.mount(not_a_device)),
-                format!("{not_a_device} is not a removable USB device")
+                format!("{not_a_device} is not a USB media device")
             );
         }
         assert_eq!(refused(fx.mount("sde")), "sde has no medium");
@@ -1011,7 +1012,7 @@ mod tests {
             "sdb has ext4; only vfat and exfat are mounted"
         );
         assert_eq!(fx.calls(), Vec::<String>::new());
-        assert!(!fx.env.mount_root.join("sdc").exists());
+        assert!(!fx.env.mount_root.join("sdd").exists());
     }
 
     #[test]
@@ -1030,7 +1031,7 @@ mod tests {
         let fx = fixture(false);
         let part = fx.sys.partition("sda", "sda2", 100);
         fx.sys.filesystem(&part, "exfat", Some("OTHER"), None);
-        fs::write(&fx.env.proc_mounts, "/dev/sda2 /media/other exfat rw 0 0\n").unwrap();
+        fx.sys.system_mount("sda2", "/media/other");
         assert_eq!(
             refused(fx.mount("sda1")),
             "sda1 is on a disk whose sda2 is mounted at /media/other"
@@ -1279,8 +1280,8 @@ mod tests {
 
     #[test]
     fn nosymfollow_is_found_in_the_mount_table_for_that_mount_only() {
-        let table = "/dev/sda1 /run/mdma/usb/sda1 ntfs3 ro,nosuid,nodev,noexec,nosymfollow 0 0\n\
-                     /dev/sdb1 /run/mdma/usb/sdb1 exfat ro,nosuid,nodev,noexec 0 0\n";
+        let table = "41 29 8:1 / /run/mdma/usb/sda1 ro,nosuid,nodev,noexec,nosymfollow - ntfs3 /dev/sda1 ro\n\
+                     42 29 8:17 / /run/mdma/usb/sdb1 ro,nosuid,nodev,noexec - exfat /dev/sdb1 ro\n";
         let at = |p: &str| mount_has_option(table, Path::new(p), "nosymfollow");
         assert!(at("/run/mdma/usb/sda1"));
         assert!(!at("/run/mdma/usb/sdb1"));
@@ -1467,14 +1468,8 @@ mod tests {
         // the device's own point in the mount table is ever unmounted.
         assert_eq!(libc::UMOUNT_NOFOLLOW, 8);
         let fx = fixture(false);
-        fs::write(
-            &fx.env.proc_mounts,
-            format!(
-                "/dev/sda1 {} exfat ro 0 0\n",
-                fx.dir.path().join("link").display()
-            ),
-        )
-        .unwrap();
+        fx.sys
+            .system_mount("sda1", fx.dir.path().join("link").to_str().unwrap());
         let message = refused(fx.ask(AdminRequest::Unmount {
             device: name("sda1"),
         }));
@@ -1492,11 +1487,7 @@ mod tests {
     #[test]
     fn a_device_mounted_elsewhere_is_not_mounted_again() {
         let fx = fixture(false);
-        fs::write(
-            &fx.env.proc_mounts,
-            "/dev/sda1 /mnt/elsewhere exfat rw 0 0\n",
-        )
-        .unwrap();
+        fx.sys.system_mount("sda1", "/mnt/elsewhere");
         let message = refused(fx.mount("sda1"));
         assert!(
             message.contains("already mounted at /mnt/elsewhere"),
@@ -1508,11 +1499,12 @@ mod tests {
     #[test]
     fn a_mount_point_in_use_by_another_device_is_not_taken() {
         let fx = fixture(false);
-        fs::write(
-            &fx.env.proc_mounts,
-            format!("/dev/sdb9 {} vfat ro 0 0\n", fx.point("sda1").display()),
-        )
-        .unwrap();
+        fx.sys.mount_dev(
+            "8:250",
+            "/dev/sdb9",
+            fx.point("sda1").to_str().unwrap(),
+            "ro",
+        );
         let message = refused(fx.mount("sda1"));
         assert!(message.contains("in use by another mount"), "{message}");
     }
@@ -1539,11 +1531,8 @@ mod tests {
     #[test]
     fn unmount_refuses_what_it_did_not_mount() {
         let fx = fixture(false);
-        fs::write(
-            &fx.env.proc_mounts,
-            "/dev/sda1 /mnt/elsewhere exfat rw 0 0\n/dev/sdz9 /home ext4 rw 0 0\n",
-        )
-        .unwrap();
+        fx.sys.system_mount("sda1", "/mnt/elsewhere");
+        fx.sys.mount_dev("8:251", "/dev/sdz9", "/home", "rw");
         for device in ["sda1", "sdz9", "sdb"] {
             let message = refused(fx.ask(AdminRequest::Unmount {
                 device: name(device),
@@ -1653,10 +1642,10 @@ mod tests {
     #[test]
     fn the_marker_is_refused_for_what_mount_refuses_and_nothing_is_mounted() {
         let fx = fixture(false);
-        for not_a_device in ["sdc", "sdd", "nvme0n1", "sdz", "sda"] {
+        for not_a_device in ["sdd", "nvme0n1", "sdz", "sda"] {
             assert_eq!(
                 refused(fx.write_marker(not_a_device)),
-                format!("{not_a_device} is not a removable USB device")
+                format!("{not_a_device} is not a USB media device")
             );
         }
         assert_eq!(refused(fx.write_marker("sde")), "sde has no medium");
@@ -1809,11 +1798,15 @@ mod tests {
     impl Fixture {
         /// The disk's medium as it is now: what an eject of it just saw.
         fn disk_seq(&self, disk: &str) -> DiskSeq {
+            // A machine that cannot be scanned has no medium to name: the request refuses it.
             scan(&self.env.roots)
-                .unwrap()
-                .iter()
-                .find(|d| d.disk == name(disk))
-                .and_then(|d| d.diskseq)
+                .ok()
+                .and_then(|devices| {
+                    devices
+                        .iter()
+                        .find(|d| d.disk == name(disk))
+                        .and_then(|d| d.diskseq)
+                })
                 .unwrap_or(DiskSeq::new(1))
         }
 
@@ -1875,15 +1868,10 @@ mod tests {
         let fx = fixture(false);
         let part = fx.sys.partition("sda", "sda2", 100);
         fx.sys.filesystem(&part, "exfat", Some("OTHER"), None);
-        fs::write(
-            &fx.env.proc_mounts,
-            format!(
-                "/dev/sda1 {} exfat ro 0 0\n/dev/sda2 {} exfat ro 0 0\n",
-                fx.point("sda1").display(),
-                fx.point("sda2").display()
-            ),
-        )
-        .unwrap();
+        fx.sys
+            .system_mount("sda1", fx.point("sda1").to_str().unwrap());
+        fx.sys
+            .system_mount("sda2", fx.point("sda2").to_str().unwrap());
         assert_eq!(refused(fx.power_off("sda")), "sda1 is still mounted");
         fx.mounter.drop_from_table(&fx.point("sda1"));
         assert_eq!(refused(fx.power_off("sda")), "sda2 is still mounted");
@@ -1898,14 +1886,14 @@ mod tests {
     fn the_nvme_the_sd_card_fixed_and_non_usb_disks_and_partitions_are_never_powered_off() {
         let fx = fixture(false);
         fx.sys.non_usb_disk("mmcblk0", true, 100);
-        for not_removable_usb in ["nvme0n1", "mmcblk0", "sdc", "sdd", "sdz", "sda1"] {
+        for not_usb_disk in ["nvme0n1", "mmcblk0", "sdd", "sdz", "sda1"] {
             assert_eq!(
-                refused(fx.power_off(not_removable_usb)),
-                format!("{not_removable_usb} is not a removable USB disk"),
-                "{not_removable_usb}"
+                refused(fx.power_off(not_usb_disk)),
+                format!("{not_usb_disk} is not a USB disk"),
+                "{not_usb_disk}"
             );
         }
-        for disk in ["nvme0n1", "mmcblk0", "sdc", "sdd"] {
+        for disk in ["nvme0n1", "mmcblk0", "sdd"] {
             assert_eq!(fx.written(fx.sys.delete_file(disk)), "", "{disk}");
         }
         assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
@@ -1972,6 +1960,94 @@ mod tests {
         let message = refused(fx.power_off("sda"));
         assert!(message.contains("sda has no"), "{message}");
         assert_eq!(fx.written(fx.sys.remove_file("sda")), "");
+    }
+
+    fn listed(fx: &Fixture) -> Vec<RemovableDevice> {
+        let AdminResponse::Removable { devices } = fx.ask(AdminRequest::ListRemovable) else {
+            panic!("expected Removable");
+        };
+        devices
+    }
+
+    #[test]
+    fn a_device_mounted_under_another_source_name_is_mounted_all_the_same() {
+        let fx = fixture(false);
+        // A desktop mounted the stick by its UUID alias: the source says nothing of sda1.
+        fx.sys
+            .mount_at("sda1", "/dev/disk/by-uuid/0123-4567", "/media/stick");
+        let devices = listed(&fx);
+        let card = devices.iter().find(|d| d.device == name("sda1")).unwrap();
+        assert_eq!(
+            card.mounted.as_ref().map(|m| m.path.clone()),
+            Some(PathBuf::from("/media/stick"))
+        );
+        assert_eq!(refused(fx.power_off("sda")), "sda1 is still mounted");
+        assert!(refused(fx.mount("sda1")).contains("already mounted at /media/stick"));
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "");
+        assert_eq!(fx.written(fx.sys.stop_file("sda")), "");
+        assert_eq!(fx.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_device_mounted_through_one_stacked_on_it_is_mounted_and_not_powered_off() {
+        let fx = fixture(false);
+        fx.sys.stack_on("dm0", "253:0", "sda1");
+        fx.sys.mount_dev("253:0", "/dev/mapper/data", "/data", "rw");
+        let devices = listed(&fx);
+        let card = devices.iter().find(|d| d.device == name("sda1")).unwrap();
+        assert_eq!(
+            card.mounted.as_ref().map(|m| m.path.clone()),
+            Some(PathBuf::from("/data"))
+        );
+        assert_eq!(refused(fx.power_off("sda")), "sda1 is still mounted");
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "");
+    }
+
+    #[test]
+    fn a_usb_ssd_the_system_runs_on_is_not_listed_mounted_or_powered_off() {
+        let fx = fixture(false);
+        // sdc is a USB SSD (it says it is not removable) holding /music, mounted by its UUID.
+        fx.sys
+            .mount_at("sdc", "/dev/disk/by-uuid/9999-0000", "/music");
+        let names: Vec<_> = listed(&fx).iter().map(|d| d.device.to_string()).collect();
+        assert_eq!(names, ["sda1", "sdb", "sde"]);
+        assert_eq!(refused(fx.mount("sdc")), "sdc is not a USB media device");
+        assert_eq!(
+            refused(fx.write_marker("sdc")),
+            "sdc is not a USB media device"
+        );
+        assert_eq!(refused(fx.power_off("sdc")), "sdc is not a USB disk");
+        assert_eq!(fx.written(fx.sys.delete_file("sdc")), "");
+        assert_eq!(fx.written(fx.sys.stop_file("sdc")), "");
+        assert_eq!(fx.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn when_the_mount_table_cannot_be_read_nothing_is_listed_mounted_or_powered_off() {
+        let mut fx = fixture(false);
+        fx.env.roots.mounts = fx.dir.path().to_path_buf();
+        assert!(
+            refused(fx.ask(AdminRequest::ListRemovable)).starts_with("failed to scan USB media")
+        );
+        assert!(refused(fx.mount("sda1")).starts_with("failed to scan USB media"));
+        assert!(refused(fx.power_off("sda")).starts_with("failed to scan USB media"));
+        assert_eq!(fx.written(fx.sys.delete_file("sda")), "");
+        assert_eq!(fx.calls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_traced_to_a_disk_refuses_every_request() {
+        let fx = fixture(false);
+        fx.sys.unmount("/");
+        fx.sys.mount_dev("0:45", "overlay", "/", "rw");
+        let message = refused(fx.ask(AdminRequest::ListRemovable));
+        assert!(
+            message.ends_with("cannot tell which disk / is on (source overlay)"),
+            "{message}"
+        );
+        assert!(refused(fx.mount("sda1")).contains("cannot tell which disk /"));
+        assert!(refused(fx.power_off("sda")).contains("cannot tell which disk /"));
+        assert_eq!(fx.calls(), Vec::<String>::new());
     }
 
     #[test]

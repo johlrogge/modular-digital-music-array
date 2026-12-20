@@ -5,16 +5,17 @@ use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome}
 use library_ipc_client::{
     content_to_hashes, dotted_service_value, energy_sources, interpret_archive_emptied,
     interpret_archive_listing, interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
-    interpret_identity_backfill, interpret_identity_backfill_status, interpret_known_files,
-    interpret_playlist_entries, interpret_recording, interpret_recordings, resolve_full_hash,
-    resolve_full_hashes, ArchiveEmptyReport, ArchiveListing, CanonicalHash, ClientError,
-    ContentHash, CoverSweepReport, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
-    FactType, FileIdentity, FileMatch, IdentityBackfillScope, IdentityBackfillStart,
-    IdentityBackfillStatus, InboxPath, IngestAllItem, IngestResult, IngestSource, LayerName,
-    LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite, MusicValue,
-    OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
-    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
-    Unmark,
+    interpret_identity_backfill, interpret_identity_backfill_status,
+    interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
+    interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
+    ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
+    CoverSweepReport, CueEdit, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
+    FactType, FileIdentity, FileMatch, GridBy, GridStep, IdentityBackfillScope,
+    IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem,
+    IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
+    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
+    ProtocolError, RecordingId, RecordingInfo, ResolveError, ServiceFactList, ServiceKey,
+    ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -396,6 +397,64 @@ impl LibraryBackend {
         })?)
     }
 
+    /// Set the track's grid as the user's, or revert it with `grid: None` (ADR-059 §5), if the
+    /// grid shown now is the lattice `expect`. Answers the grid shown afterwards and who it is by;
+    /// a stale `expect` is `ProtocolError::GridChanged`, a revert of a track with no grid
+    /// `ProtocolError::NoGrid`.
+    pub fn set_user_grid(
+        &self,
+        hash: &ContentHash,
+        grid: Option<&BeatGridInfo>,
+        expect: Option<&BeatGridInfo>,
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::SetUserGrid {
+            hash: hash.clone(),
+            grid: grid.copied(),
+            expect: expect.copied(),
+        })?)
+    }
+
+    /// Set a hot cue or a memory cue on the beat of the shown grid nearest `position_ms`, or
+    /// delete the user's cues (the beat's, its memory cue, or a hot slot's wherever it is, by the
+    /// delete's target; ADR-059 §3), if `seen` is the cues shown now. Answers like
+    /// [`set_user_grid`](Self::set_user_grid); stale cues are `ProtocolError::CueChanged`, a
+    /// delete naming none of the user's cues `ProtocolError::NoCueHere`, a track with no grid
+    /// `ProtocolError::NoGrid`.
+    pub fn edit_user_cue(
+        &self,
+        hash: &ContentHash,
+        edit: CueEdit,
+        position_ms: u32,
+        seen: &[CueInfo],
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit,
+            position_ms,
+            seen: seen.to_vec(),
+        })?)
+    }
+
+    /// Undo or redo the user's last edit, grid or cue (ADR-059 §6), if the grid shown now is the
+    /// lattice `expect` and the cues shown now are `seen`. The node reads the step from its own
+    /// history; answers like [`set_user_grid`](Self::set_user_grid). A stale grid is
+    /// `ProtocolError::GridChanged`, then stale cues `CueChanged`; at an end of the history the
+    /// refusal is `ProtocolError::NothingToUndo` or `NothingToRedo`.
+    pub fn step_user_grid(
+        &self,
+        hash: &ContentHash,
+        step: GridStep,
+        expect: Option<&BeatGridInfo>,
+        seen: &[CueInfo],
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step,
+            expect: expect.copied(),
+            seen: seen.to_vec(),
+        })?)
+    }
+
     /// Write a single fact for a track under the writer's own `source` (the binary
     /// states it, with its own version; the user's is `user_fact_source`). Used for
     /// importing metadata from external sources.
@@ -646,6 +705,16 @@ impl LibraryBackend {
             ),
         }
     }
+
+    /// Have the node compute what one track still lacks now, ahead of any backfill.
+    pub fn prioritise_identity(&self, hash: &ContentHash) -> Result<IdentityPriority, ClientError> {
+        match self {
+            LibraryBackend::Direct(c) => c.prioritise_identity(hash),
+            LibraryBackend::Gateway(_) => interpret_identity_prioritised(
+                self.request(&LibraryRequest::PrioritiseIdentity { hash: hash.clone() })?,
+            ),
+        }
+    }
 }
 
 impl PlaylistWriteOps for LibraryBackend {
@@ -802,6 +871,23 @@ fn interpret_track_unmarked(response: LibraryResponse) -> Result<Unmark, ClientE
         LibraryResponse::TrackUnmarked(outcome) => Ok(outcome),
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(unexpected("UnmarkTrack")),
+    }
+}
+
+/// The grid a `SetUserGrid` leaves showing, who it is by, and the cues as they show with it
+/// (they follow their beats, ADR-059 §3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserGrid {
+    pub shown: Option<BeatGridInfo>,
+    pub by: Option<GridBy>,
+    pub cues: Vec<CueInfo>,
+}
+
+fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, ClientError> {
+    match response {
+        LibraryResponse::UserGridSet { shown, by, cues } => Ok(UserGrid { shown, by, cues }),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(unexpected("SetUserGrid")),
     }
 }
 
@@ -999,6 +1085,33 @@ mod tests {
     fn interpret_track_unmarked_names_the_operation_on_an_unexpected_response() {
         let err = interpret_track_unmarked(LibraryResponse::Pong).unwrap_err();
         assert!(err.to_string().contains("UnmarkTrack"), "{err}");
+    }
+
+    #[test]
+    fn interpret_user_grid_set_returns_the_shown_grid_and_refusals_propagate() {
+        let got = interpret_user_grid_set(LibraryResponse::UserGridSet {
+            shown: None,
+            by: None,
+            cues: vec![],
+        });
+        assert_eq!(
+            got.unwrap(),
+            UserGrid {
+                shown: None,
+                by: None,
+                cues: vec![]
+            }
+        );
+        assert!(matches!(
+            interpret_user_grid_set(LibraryResponse::Error(ProtocolError::GridChanged {
+                shown: None,
+                by: None,
+                cues: vec![]
+            })),
+            Err(ClientError::Protocol(ProtocolError::GridChanged { .. }))
+        ));
+        let err = interpret_user_grid_set(LibraryResponse::Pong).unwrap_err();
+        assert!(err.to_string().contains("SetUserGrid"), "{err}");
     }
 
     #[test]

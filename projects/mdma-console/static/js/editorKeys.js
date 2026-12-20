@@ -1,0 +1,174 @@
+// Who gets a key while the editor is open, and what the editor does with it (ADR-067 section 9). Nothing here
+// touches the page. The editor listens in the capture phase only while it is open and asks keyRoute about every
+// keydown, so no page handler (player.js, lists.js rowNav, timeline.js) sees a key. Two questions are kept apart:
+// whether a key reaches the page (never, while the editor is open) and whether its default action is taken
+// (only for a key the editor acts on: it calls preventDefault, notably for ', which would open Firefox's
+// quick find). Tab, a control's Enter and Space, and the browser's own shortcuts keep their defaults. Match on
+// e.key, never e.code: the keys the ADR keeps off [ ] { } \ | ~ and backtick are the ones a Swedish layout types
+// with AltGr. The keys that move are one table (KEYMAP); the help lists the same table.
+import { altGr, typedKey } from "./keys.js";
+
+/**
+ * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
+ * documented (its keys are handled by the reducer's own rules). A row with `mode: "grid"` only acts in grid mode.
+ * `label` names the keys in the help when they do not show (Space).
+ * The keymap shown under the editor (keymapOf) is drawn from the same rows: `group` (Move, Cues, Play, Grid, Edit, View)
+ * and `short` (a few words) name a row in it. `always` rows show in every mode.
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { cueEdit: string } | { grid: string, dir?: number, step?: number } }[]}
+ */
+export const KEYMAP = [
+  { keys: ["j"], text: "Beat back", group: "Move", short: "beat back", effect: { move: "beat", dir: -1 } },
+  { keys: ["k"], text: "Beat forward", group: "Move", short: "beat fwd", effect: { move: "beat", dir: 1 } },
+  { keys: ["J"], text: "Bar back", group: "Move", short: "bar back", effect: { move: "bar", dir: -1 } },
+  { keys: ["K"], text: "Bar forward", group: "Move", short: "bar fwd", effect: { move: "bar", dir: 1 } },
+  { keys: ["h"], text: "Phrase back", group: "Move", short: "phrase back", effect: { move: "phrase", dir: -1 } },
+  { keys: ["l"], text: "Phrase forward", group: "Move", short: "phrase fwd", effect: { move: "phrase", dir: 1 } },
+  { keys: ["H"], text: "Previous memory cue", group: "Move", short: "prev memory", effect: { move: "memory", dir: -1 } },
+  { keys: ["L"], text: "Next memory cue", group: "Move", short: "next memory", effect: { move: "memory", dir: 1 } },
+  { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars", group: "Move", short: "count" },
+  { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
+  { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
+  { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", group: "Cues", short: "set cue", effect: "cue" },
+  { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing", group: "Cues", short: "memory cue" },
+  { keys: ["d"], text: "then d, m or A to H: delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
+  { keys: ["dd"], text: "Delete all your cues (hot and memory) on the cursor's beat", group: "Cues", short: "delete on beat" },
+  { keys: ["dm"], text: "Delete your memory cue on the cursor's beat; your hot cue there stays", group: "Cues", short: "delete memory" },
+  { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue A to H (capitals) wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
+  { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and ma to mh act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
+  { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
+  { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
+  { keys: ["-"], text: "Zoom out", group: "View", short: "zoom out", effect: "zoom-out" },
+  { keys: ["?"], text: "This help", group: "View", short: "help", effect: "help" },
+  { keys: ["T"], text: "Grid mode until Esc (status GRID); a count before it carries on: 10T then l is 10 ms", group: "Grid", short: "grid mode" },
+  { keys: ["t"], text: "Grid mode for the next key only (10tl is 10 ms)", group: "Grid", short: "grid once" },
+  { keys: ["h"], mode: "grid", label: "h (grid mode)", text: "Shift the grid 1 ms earlier (a count multiplies: 10h is 10 ms)", group: "Grid", short: "1 ms earlier", effect: { grid: "nudge", dir: -1, step: 1 } },
+  { keys: ["l"], mode: "grid", label: "l (grid mode)", text: "Shift the grid 1 ms later", group: "Grid", short: "1 ms later", effect: { grid: "nudge", dir: 1, step: 1 } },
+  { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid 10 ms earlier (a count multiplies: 5H is 50 ms); the cues move with their beats", group: "Grid", short: "10 ms earlier", effect: { grid: "nudge", dir: -1, step: 10 } },
+  { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid 10 ms later (a count multiplies: 5L is 50 ms); the cues follow", group: "Grid", short: "10 ms later", effect: { grid: "nudge", dir: 1, step: 10 } },
+  { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", group: "Grid", short: "bar start", effect: { grid: "bar" } },
+  { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", group: "Grid", short: "phrase start", effect: { grid: "phrase" } },
+  { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", group: "Grid", short: "revert", effect: { grid: "revert" } },
+  { keys: ["u"], text: "Undo the last edit, as far back as the node remembers it, in or out of grid mode; u undoes grid and cue edits (cues you set or deleted too) in one history", group: "Edit", short: "undo", effect: { grid: "undo" } },
+  { keys: ["U"], text: "Redo the grid or cue edit undone, until you make a new edit (U redoes grid and cue edits in order)", group: "Edit", short: "redo", effect: { grid: "redo" } },
+  { keys: ["Esc"], text: "Clear a count, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
+];
+
+/** The hot cue letters a ' or m waits for: the one source of the keymap's "a-h" and of MARK (either case). */
+const SLOT_RANGE = "a-h";
+const MARK = new RegExp(`^[${SLOT_RANGE}${SLOT_RANGE.toUpperCase()}]$`);
+/** The capital slot letters a d waits for: dA to dH delete a hot cue (lower case after d is dd and dm). */
+const CAPITAL_SLOT = new RegExp(`^[${SLOT_RANGE.toUpperCase()}]$`);
+
+/** Which keymap shows for a key state: grid mode, a pending ', m or d, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m" | "d"} */
+export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
+
+/**
+ * What the keymap under the editor shows for a key state, from KEYMAP: groups of { keys, label } in the table's order.
+ * Normal mode: every row outside grid mode. Grid mode (T or t): the grid-mode keys, and every other row whose key grid
+ * mode does not take over (GRID_EFFECTS), since those still work. After ' or m: the letters that finish it. Esc shows in every mode.
+ * @param {KeyState} state
+ * @returns {{ mode: "normal" | "grid" | "'" | "m" | "d", groups: { name: string, items: { keys: string, label: string }[] }[] }}
+ */
+export function keymapOf(state) {
+  const mode = keymapMode(state);
+  const item = (/** @type {typeof KEYMAP[number]} */ r) => ({ keys: r.mode ? r.keys.join("/") : (r.label ?? r.keys.join("/")), label: r.short });
+  const shortOf = (/** @type {(r: typeof KEYMAP[number]) => boolean} */ is) => /** @type {typeof KEYMAP[number]} */ (KEYMAP.find(is)).short;
+  /** @param {{ name: string, items: { keys: string, label: string }[] }[]} groups */
+  const withAlways = (groups) => ({ mode, groups: [...groups, { name: "Out", items: KEYMAP.filter((r) => r.always).map(item) }] });
+  if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "mark") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
+  if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, { keys: "m", label: shortOf((r) => r.keys[0] === "mm") }] }]);
+  if (mode === "d") return withAlways([{ name: "Then", items: KEYMAP.filter((r) => r.keys[0].length === 2 && r.keys[0][0] === "d").map(item) }]);
+  const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
+  const rows = KEYMAP.filter((r) => !r.always && (mode === "grid" ? r.mode === "grid" || (!r.mode && !taken(r)) : !r.mode));
+  const names = [...new Set(rows.map((r) => r.group))];
+  return withAlways(names.map((name) => ({ name, items: rows.filter((r) => r.group === name).map(item) })));
+}
+
+/** The effect of each single key of the table, outside grid mode (`mode` unset) and in it (`mode: "grid"`, over the other). */
+const effectsOf = (mode) => new Map(KEYMAP.filter((r) => r.effect && r.mode === mode).flatMap((r) => r.keys.map((k) => [k, r.effect])));
+const EFFECTS = effectsOf(undefined);
+const GRID_EFFECTS = effectsOf("grid");
+
+/** A browser or OS shortcut: Ctrl or Meta held. Not when the layout types a symbol with them (AltGr). */
+const isChord = (e) => (e.ctrlKey || e.metaKey) && !altGr(e);
+
+/**
+ * Who gets a keydown. `yielded` is true while a menu or confirm is open over it: the key is theirs.
+ * - "pass": the page's, untouched.
+ * - "browser": a chord. No page handler sees it, and its default (reload, copy, ...) happens.
+ * - "contain": any other key. No page handler sees it; what the editor does with it, and whether its default is
+ *   taken, is editorKey's answer (Tab moves between the editor's controls, Enter and Space press the focused one).
+ * @param {import("./keys.js").KeyLike} e
+ * @param {boolean} [yielded]
+ * @returns {"pass" | "browser" | "contain"}
+ */
+export function keyRoute(e, yielded = false) {
+  if (yielded) return "pass";
+  return isChord(e) ? "browser" : "contain";
+}
+
+/**
+ * A keydown as the reducer takes it. A character typed with AltGr has no modifiers: it is what was typed.
+ * @param {KeyboardEvent} e
+ */
+export function keyOf(e) {
+  const typed = altGr(e);
+  return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
+}
+
+/** @typedef {{ count: string, pending: "'" | "m" | "d" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ', m or d waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
+export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false, grid: null });
+
+/** What the status line shows: GRID in grid mode, then the half-typed command, the count or the '. @param {KeyState} s */
+export const pendingText = (s) => [s.grid && "GRID", s.count || s.pending].filter(Boolean).join(" ");
+
+/** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
+const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
+/** The keys that press a button, link or field the key went to (its activation keys): that control's, not the editor's. */
+const CONTROL_KEYS = new Set([" ", "Enter"]);
+
+/**
+ * One step of the editor's keys: the new state and what to do.
+ * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
+ * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", { move: "beat" | "bar" |
+ * "phrase" | "memory", dir: 1 | -1, n }, { jump: "A".."H" | "back" } or { cue: "A".."H" } (m then the letter). A held key repeats only moves.
+ * @param {KeyState} state
+ * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean }} k control: the key went to a button, link or field
+ * @returns {{ state: KeyState, effect: any }}
+ */
+export function editorKey(state, k) {
+  const out = step(state, k);
+  return k.repeat && !(out.effect && out.effect.move) ? { state, effect: out.effect === "none" ? "none" : "consumed" } : out;
+}
+
+function step(state, k) {
+  const none = { state, effect: "none" };
+  if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta || (k.control && CONTROL_KEYS.has(k.key))) return none;
+  const cleared = { ...state, count: "", pending: null };
+  // After any key but a digit or Esc, acted on or ignored: a one-shot grid mode (t) is over, a sticky one (T) stays until Esc.
+  const after = { ...cleared, grid: state.grid === "sticky" ? state.grid : null };
+  if (k.key === "Escape") {
+    if (state.count || state.pending) return { state: cleared, effect: "consumed" };
+    if (state.grid) return { state: { ...cleared, grid: null }, effect: "consumed" };
+    return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
+  }
+  if (state.pending) {
+    const slot = MARK.test(k.key) ? k.key.toUpperCase() : null;
+    if (state.pending === "m") return { state: after, effect: k.key === "m" ? { cueEdit: "memory" } : slot ? { cue: slot } : "consumed" };
+    if (state.pending === "d") {
+      const target = k.key === "d" ? "beat" : k.key === "m" ? "memory" : CAPITAL_SLOT.test(k.key) && { hot: k.key }; // capitals only: dd and dm are the lower-case ones
+      return { state: after, effect: target ? { cueEdit: "delete", target } : "consumed" };
+    }
+    const jump = k.key === "'" ? "back" : slot;
+    return { state: after, effect: jump ? { jump } : "consumed" };
+  }
+  if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
+  if (k.key === "T" || k.key === "t") return { state: { ...state, grid: k.key === "T" ? "sticky" : "once" }, effect: "consumed" }; // a count typed before it carries on
+  const effect = (state.grid && GRID_EFFECTS.get(k.key)) || EFFECTS.get(k.key);
+  if (!effect) return { state: after, effect: "none" };
+  if (effect === "mark") return { state: { ...after, pending: "'" }, effect: "consumed" };
+  if (effect === "cue") return { state: { ...after, pending: "m" }, effect: "consumed" }; // `after` has no count: one typed before m is ignored
+  if (effect === "delete") return { state: { ...after, pending: "d" }, effect: "consumed" }; // no count either
+  if (effect === "help") return { state: { ...after, help: !state.help }, effect };
+  return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: Number(state.count) || 1 } };
+}

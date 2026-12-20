@@ -28,8 +28,99 @@ export interface ApiTrack {
   added: string | null;
   /** Where to get its cover: `/covers/<hex>`, or the legacy `/cover/<track hash>`; null for none. */
   cover_url: string | null;
+  /** Base of its spectrum routes, `/spectra/v1/<hex>` (add `/meta` or `/<level>/<tile>`); null when it has no AudioHash. The file may still be missing (404). */
+  spectrum_url: string | null;
   /** The marks it carries live; "liked" for the default one. */
   marks: string[];
+}
+
+/**
+ * GET `<spectrum_url>/meta` (spectra.rs; 404 when the node has no spectrum file for the track).
+ * Tiles are GET `<spectrum_url>/<level>/<tile>` for `0 <= tile < levels[level].tiles`: an
+ * `application/octet-stream` body of `entry_bytes * n` bytes, entry-major (per entry the peak,
+ * then one energy code per band), `n <= tile_entries`. 400 for a malformed level or tile, 404
+ * past the end. Both are immutable (cache for good).
+ */
+export interface SpectrumMeta {
+  /** The file format version. */
+  version: number;
+  /** Entries a second at level 0. */
+  per_second: number;
+  sample_rate: number;
+  frames: number;
+  /** Entries at level 0. */
+  entries: number;
+  /** Entries in a full tile, at every level. */
+  tile_entries: number;
+  /** Bytes of an entry: 1 + bands. */
+  entry_bytes: number;
+  bands: number;
+  /** Levels 0 to 8, finest first. */
+  levels: SpectrumLevel[];
+}
+
+export interface SpectrumLevel {
+  level: number;
+  /** `per_second / 2^level` */
+  per_second: number;
+  entries: number;
+  tiles: number;
+}
+
+/**
+ * POST /api/tracks/{hash}/waveform (track_waveform.rs): compute this one track's spectrum now, ahead of
+ * any running backfill. 202 `queued` (queued now, or earlier and not worked yet: poll the
+ * spectrum's `/meta`, 404 until it is there); 200 `complete` (nothing more will be computed for
+ * this track, nothing was queued: read the track's `spectrum_url`, which may still be null, e.g.
+ * a track without a blob); 404 for an unknown track; 502 when the node is too old for it;
+ * other refusals `{error}` with their own status.
+ */
+export interface ApiWaveformRequest {
+  status: "queued" | "complete";
+}
+
+/** One cue of GET /api/tracks/{hash}/timeline (timeline.rs ApiCue). Hot cues have a pad `index` counted from 0 (0 = A). */
+export interface ApiCue {
+  at_ms: number;
+  kind: "memory" | "hot" | "loop";
+  label: string | null;
+  index: number | null;
+}
+
+/** Where a beat grid came from (timeline.rs ApiGridSource). */
+export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";
+
+/** The beat grid of a timeline with its lines worked out (timeline.rs ApiGrid); every list is in ms, within the track. */
+export interface ApiGrid {
+  bpm: number;
+  /** The tempo exactly, in hundredths of a BPM (an edit's expect). */
+  bpm_hundredths: number;
+  beats_per_bar: number;
+  /** The stored anchor (beat 0), signed: negative when it lies before the track. */
+  first_beat_ms: number;
+  /** The exact tempo in billionths of a BPM and the exact anchor in nanoseconds (an edit's expect sends them back). */
+  nano_bpm: number;
+  first_beat_ns: number;
+  /** The lattice index of beat 1 (an edit's expect names it with the anchor). */
+  beat_one: number;
+  /** Where beat 1 is (the time of lattice index beat_one); signed. */
+  beat_one_ms: number;
+  /** The musical beat number of beats_ms[0] counted from beat 1 (0: it is beat 1; negative: beats precede it); null without lines. */
+  first_beat_number: number | null;
+  /** Who the grid is by; null from a node that does not say. */
+  by: "user" | "rekordbox" | "other" | null;
+  /** How the grid was obtained; "unknown" is an older import without a method. */
+  source: ApiGridSource;
+  beats_ms: number[];
+  bars_ms: number[];
+  phrases_ms: number[];
+}
+
+/** GET /api/tracks/{hash}/timeline (timeline.rs ApiTimeline). `grid` is null without a beat grid. */
+export interface ApiTimeline {
+  duration_ms: number | null;
+  cues: ApiCue[];
+  grid: ApiGrid | null;
 }
 
 /** GET /api/player (player.rs). `output` is null when the node cannot say. */
@@ -53,11 +144,13 @@ export interface InboxFileView {
   error?: string;
 }
 
-/** A recent conversion of GET /api/inbox (system.rs InboxDoneView). */
+/** A recent ingest of GET /api/inbox (system.rs InboxDoneView). */
 export interface InboxDoneView {
   path: string;
   hash: string;
   warnings: string[];
+  /** The library had the file already: nothing new was stored, the inbox copy was removed. */
+  already_in_library?: boolean;
 }
 
 /** GET /api/inbox (system.rs InboxView). */
@@ -65,6 +158,19 @@ export interface InboxView {
   files: InboxFileView[];
   done: InboxDoneView[];
   accept: string[];
+  /** The most bytes one uploaded file may have. */
+  max_bytes: number;
+}
+
+/**
+ * The answer of PUT /api/inbox/files/<name>: 201 for a new file, 200 for one that was there
+ * already. For a .zip, `path` is the folder its audio went into (`<folders>/<zip name>`) and
+ * `files` the inbox path of each file there; for an audio file, `path` is the file (named as
+ * the node placed it, which may differ from the one sent) and there is no `files`.
+ */
+export interface PutAnswer {
+  path: string;
+  files?: string[];
 }
 
 /** A playlist of GET /api/playlists, as logic.js reads it (full hashes). */
@@ -135,12 +241,6 @@ export interface AudioOutput {
 /** GET /player/audio-output. */
 export interface AudioOutputConfig {
   device_name?: string | null;
-}
-
-/** A file of POST /upload's answer. */
-export interface UploadedFile {
-  file: string;
-  error?: string | null;
 }
 
 /** An entry of POST /ingest-all's answer. */
@@ -370,8 +470,23 @@ export interface ExportPreset {
   label: string;
   /** The audio_transcoder format as the node reads it, e.g. { flac: { rate, depth } }. */
   format: Record<string, unknown>;
-  /** The level, e.g. { peak: { target: -1 } } or "none". */
-  normalize: Record<string, unknown> | string;
+  /** The level, as a request's `normalize` names it: "peak:-1" or "none". */
+  normalize: string;
+}
+
+/** One level the export can be made at (recordings_view LevelChoice). */
+export interface LevelChoice {
+  /** What a request's `normalize` names it by. */
+  value: string;
+  label: string;
+}
+
+/** The answer of GET /api/recordings/presets (recordings_view ExportOptions). */
+export interface ExportOptions {
+  /** The presets, the default first. */
+  presets: ExportPreset[];
+  /** The levels, "as recorded" last. */
+  levels: LevelChoice[];
 }
 
 export type RenderState = "idle" | "running" | "finished" | "stopped" | "failed";
@@ -397,6 +512,8 @@ export interface RenderView {
 /** The body of POST /api/recordings/:id/export: the key of one of GET /api/recordings/presets. */
 export interface ExportBody {
   preset: string;
+  /** The level: "none", "peak" or "peak:<dBFS>" from -96 to -0.1 (as the CLI's --normalize); absent: the preset's own. */
+  normalize?: string;
 }
 
 /**
@@ -413,9 +530,65 @@ export type ExportStatus = RenderView & {
    * offering download_url.
    */
   preset: string | null;
+  /** The level the render is of, as the body writes it ("none", "peak:-1"); compare it too. */
+  normalize: string | null;
   /** GET this to follow the render. */
   status_url: string;
   /** The file's route (it takes Range and If-Range), once the render has finished. */
   download_url: string | null;
 };
+
+/** One of the 28 narrow bands of a spectrum (waveform.rs ApiNarrowBand). */
+export interface ProfileBand {
+  centre_hz: number;
+  /** The span the profile weights sample; low_hz < centre_hz < high_hz. */
+  low_hz: number;
+  high_hz: number;
+}
+
+/** One coloured display band of a profile (waveform.rs ApiDisplayBand). */
+export interface DisplayBand {
+  name: string;
+  /** "#rrggbb" */
+  colour: string;
+  /** Where the band sits, worded by the node for a colour legend: "< 265 Hz", "265–760 Hz", "> 2.1 kHz", "bell ~320 Hz". */
+  range: string;
+  /** The band's height curve (ADR-054 section 5): height = min(1, gain * E^exponent), as a fraction of full height. */
+  gain: number;
+  exponent: number;
+  /** The stacked overview draws the band at overview_gain * min(1, gain * E^exponent), E the column's mean energy. */
+  overview_gain: number;
+  /** The zoom draws the band twice, in full at the back and this core in front of the bands before it; null: once. */
+  core?: BandCore | null;
+}
+
+/** The darker core of a zoom band: `fraction` of the band's height, in `colour` ("#rrggbb"). */
+export interface BandCore {
+  fraction: number;
+  colour: string;
+}
+
+/** A display profile with its server-computed weights (waveform.rs ApiProfile). */
+export interface WaveformProfile {
+  id: string;
+  name: string;
+  builtin: boolean;
+  normalise: "partition" | "independent";
+  /** Linear energy below which a band draws nothing (-50 dB). The node's constant, the same for every profile. */
+  silence_floor: number;
+  /** The zoom draws every band at most this fraction of the half-height (rekordbox clips there and leaves headroom). The node's constant. */
+  zoom_headroom: number;
+  bands: DisplayBand[];
+  /** One row per display band, one weight per narrow band (28). */
+  weights: number[][];
+}
+
+/** GET /api/waveform/profiles (waveform.rs). Mutable, so not cached for good. */
+export interface WaveformProfiles {
+  /** The id of the node's active profile. */
+  active: string;
+  /** The 28 narrow bands, lowest first. */
+  bands: ProfileBand[];
+  profiles: WaveformProfile[];
+}
 

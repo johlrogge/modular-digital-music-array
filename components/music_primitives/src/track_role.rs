@@ -211,13 +211,10 @@ mod tests {
             TrackRole::Closer,
             TrackRole::Filler,
         ];
-        for window in roles.windows(2) {
-            assert!(
-                window[0].set_arc_rank() < window[1].set_arc_rank(),
-                "{:?} should rank lower than {:?}",
-                window[0],
-                window[1]
-            );
-        }
+        let ranks: Vec<_> = roles.iter().map(|role| role.set_arc_rank()).collect();
+        let mut strictly_increasing = ranks.clone();
+        strictly_increasing.sort_unstable();
+        strictly_increasing.dedup();
+        assert_eq!(ranks, strictly_increasing);
     }
 }

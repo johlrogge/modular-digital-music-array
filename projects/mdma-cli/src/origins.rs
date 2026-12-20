@@ -15,6 +15,14 @@ pub(crate) fn upload_source() -> FactSource {
     FactSource::new(USER_TOOL, env!("CARGO_PKG_VERSION"), UPLOAD_ORIGIN)
 }
 
+/// Origin kind of the placements `mdma cdj stick` records: where it put each track's audio.
+pub(crate) const STICK_ORIGIN: &str = "CdjStick";
+
+/// The source of the placements of a stick export.
+pub(crate) fn stick_source() -> FactSource {
+    FactSource::new(USER_TOOL, env!("CARGO_PKG_VERSION"), STICK_ORIGIN)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24,6 +32,7 @@ mod tests {
     fn upload_and_rekordbox_are_their_own_identities_under_the_user_tool() {
         let user = user_fact_source("0");
         for (source, origin) in [
+            (stick_source(), "CdjStick"),
             (upload_source(), "Upload"),
             (rekordbox_source(env!("CARGO_PKG_VERSION")), "Rekordbox"),
         ] {

@@ -18,7 +18,7 @@ use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
     is_provenance_tracked, parse_lines, project, resolve_prefix, resolve_visible, retain_live,
     retract_matches, search, track_info, unresolved_error, visible, AlbumCovers, IndexedTrackInfo,
-    LineageLog, MusicFact, SkippedLines, Unresolved,
+    LineageLog, MusicFact, ShownGrid, SkippedLines, Unresolved,
 };
 #[cfg(test)]
 use library_projection::{apply_fact_to_track, blob_path_for, parse_fact_line, IndexedCue};
@@ -35,6 +35,10 @@ use std::time::Instant;
 use thiserror::Error;
 
 pub use conversion::{ConversionConfig, RetryPolicy};
+pub use identity_lane::{
+    DutyFactor, IdentityLaneConfig, IdentityPacing, InvalidDutyFactor, DEFAULT_CAPTURE_SPOOL,
+    DEFAULT_IDLE_DUTY_FACTOR, DEFAULT_PLAYBACK_DUTY_FACTOR, DEFAULT_PLAYBACK_SOCKET,
+};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -50,11 +54,12 @@ pub enum ServiceError {
     #[error("ACID client error: {0}")]
     Acid(#[from] acid_client::ClientError),
 
-    /// An AIFF is converted in the background, so there is no hash to answer yet. It
-    /// was queued; only the callers that need the track at once (`track replace`) see
-    /// this.
+    /// An AIFF or WAV is converted by the background worker, so there is no hash to
+    /// answer at once. Nothing was queued: only the callers that need the track at once
+    /// (`track replace`) see this (#244).
     #[error(
-        "the file is an AIFF or WAV, converted in the background: it was queued, not stored yet"
+        "the file is an AIFF or WAV, which is converted in the background; replacing a track \
+         takes a FLAC, MP3 or M4A file (nothing was queued or stored)"
     )]
     ConversionPending,
 }
@@ -108,8 +113,9 @@ pub struct LibraryService {
     /// `drop_non_live` and `refresh_lineage` take it inside `tracks`, the latter after
     /// it has let go of `lineage`).
     ///
-    /// `identity_backfill` is independent: take it alone and never
-    /// together with another lock in this list.
+    /// `identity_backfill` is outermost, not independent (see its field): the run's planning
+    /// holds it while it takes `tracks` (briefly, to snapshot), and nothing in this list
+    /// takes it while holding another lock of the list.
     /// No projection lock may be held while calling `catch_up`.
     position: Mutex<acid_client::LogPosition>,
     /// The play events and the cover art events recorded under every entity key
@@ -138,8 +144,15 @@ pub struct LibraryService {
     /// State and progress of the explicit identity-hash backfill (see `backfill`
     /// module). Lock order: outermost, or held alone; see `position`.
     identity_backfill: Mutex<crate::ipc::IdentityBackfillStatus>,
-    /// Set by `CancelIdentityBackfill`; the worker checks it between tracks.
-    identity_cancel: std::sync::atomic::AtomicBool,
+    /// How much room the disk the spectra go to has (`statvfs`; a test says).
+    free_space: storage_primitives::fs::FreeSpace,
+    /// The identity lane: the one long-lived thread and queue that the identity
+    /// backfill runs on (ADR-013 amendment 2026-12-07 §1); `CancelIdentityBackfill`
+    /// cancels its open run. Lock order: `identity_backfill` may be held while taking
+    /// the lane's lock, never the other way round.
+    identity_lane: Arc<identity_lane::Lane<backfill::Task>>,
+    /// Who starts the lane's thread (the node: the service, on demand; a test drives it).
+    lane_start: identity_lane::LaneStart,
     /// Serialises *retiring* an entity against *out-of-band writers*. ACID has no
     /// conditional write, so "check the entity is live, then write" races with a
     /// retire that has already read the entity's facts: a late write is not in the
@@ -188,6 +201,9 @@ pub struct LibraryService {
     /// the liveness check + write, to inject a concurrent change at that point.
     #[cfg(test)]
     identity_write_hook: Mutex<Option<IdentityWriteHook>>,
+    /// Test-only: an OS error number that every spectrum write fails with (`ENOSPC`).
+    #[cfg(test)]
+    spectrum_put_errno: Mutex<Option<i32>>,
     /// Test-only: called inside `retract_all_entity_facts_locked` (under `retire_gate`) right after it has read
     /// the entity's facts and before it retracts them.
     #[cfg(test)]
@@ -231,6 +247,7 @@ impl Drop for LibraryService {
     /// thread that drops the last handle).
     fn drop(&mut self) {
         self.conversions.request_shutdown();
+        self.identity_lane.shutdown();
     }
 }
 
@@ -393,12 +410,20 @@ mod cover_tests;
 mod dedup;
 #[cfg(test)]
 mod dedup_tests;
+#[cfg(test)]
+mod identity_item_tests;
+mod identity_items;
+mod identity_lane;
 mod known_files;
 #[cfg(test)]
 mod known_files_tests;
+#[cfg(test)]
+mod spectrum_backfill_tests;
 mod track_bin;
 #[cfg(test)]
 mod track_bin_tests;
+mod user_cue;
+mod user_grid;
 
 /// The payload of `retire_gate`. It can only be made by `new_gate`, so a
 /// `MutexGuard<RetireToken>` is proof of holding the real gate.
@@ -959,28 +984,10 @@ fn adopt_recordings_covers(music_dir: &Path) {
 }
 
 impl LibraryService {
-    /// Create a new library service. `version` is the release version of the binary
-    /// hosting it (ADR-020).
-    pub fn new(
-        music_dir: PathBuf,
-        metadata_dir: PathBuf,
-        acid_socket: &str,
-        version: ReleaseVersion,
-    ) -> Result<Arc<Self>, ServiceError> {
-        Self::new_with_events(
-            music_dir,
-            metadata_dir,
-            acid_socket,
-            "ipc:///run/mdma/acid-events.sock",
-            version,
-        )
-    }
-
-    /// Create a new library service with an explicit ACID events socket address.
-    ///
-    /// Returns an `Arc` because the identity backfill worker needs an owning handle
-    /// to the service (`Arc::new_cyclic`).
-    pub fn new_with_events(
+    /// Test-only: a service with the default conversion worker and an identity lane that
+    /// asks no playback and does not sleep (`IdentityLaneConfig::for_tests`).
+    #[cfg(test)]
+    pub(super) fn new_with_events(
         music_dir: PathBuf,
         metadata_dir: PathBuf,
         acid_socket: &str,
@@ -994,11 +1001,16 @@ impl LibraryService {
             acid_events_socket,
             version,
             ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
         )
     }
 
-    /// [`new_with_events`](Self::new_with_events) with the AIFF conversion worker
-    /// built from `conversion`.
+    /// Create a new library service over the ACID sockets, with the AIFF conversion worker
+    /// built from `conversion` and the identity lane from `identity_lane`. `version` is the
+    /// release version of the binary hosting it (ADR-020).
+    ///
+    /// Returns an `Arc` because the identity lane's thread needs an owning handle to the
+    /// service while it works (`Arc::new_cyclic`).
     pub fn new_with_conversion(
         music_dir: PathBuf,
         metadata_dir: PathBuf,
@@ -1006,6 +1018,7 @@ impl LibraryService {
         acid_events_socket: &str,
         version: ReleaseVersion,
         conversion: ConversionConfig,
+        identity_lane: IdentityLaneConfig,
     ) -> Result<Arc<Self>, ServiceError> {
         Self::new_with_startup_retry(
             music_dir,
@@ -1014,6 +1027,7 @@ impl LibraryService {
             acid_events_socket,
             version,
             conversion,
+            identity_lane,
             &acid_startup_backoff(),
             &RealClock::start(),
         )
@@ -1029,6 +1043,7 @@ impl LibraryService {
         acid_events_socket: &str,
         version: ReleaseVersion,
         conversion: ConversionConfig,
+        identity_lane: IdentityLaneConfig,
         backoff: &Backoff,
         clock: &dyn Clock,
     ) -> Result<Arc<Self>, ServiceError> {
@@ -1045,6 +1060,11 @@ impl LibraryService {
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
 
+        let conversions = Arc::new(conversion::Conversions::new(conversion));
+        let free_space = Arc::clone(&identity_lane.free_space);
+        let lane_start = identity_lane.start;
+        let identity_lane = Arc::new(identity_lane::Lane::new(identity_lane, conversions.clone()));
+
         // The fallible bootstrap above runs before `new_cyclic`, whose closure cannot fail.
         let service = Arc::new_cyclic(|self_ref| Self {
             music_dir,
@@ -1059,7 +1079,7 @@ impl LibraryService {
             acid_client,
             album_cover_cache: Mutex::new(album_cover_cache),
             fact_index: Mutex::new(loaded.fact_index),
-            conversions: Arc::new(conversion::Conversions::new(conversion)),
+            conversions,
             position: Mutex::new(position),
             lineage: Mutex::new(loaded.lineage),
             lineage_current: AtomicBool::new(false),
@@ -1067,12 +1087,16 @@ impl LibraryService {
             acid_events_socket: acid_events_socket.to_string(),
             self_ref: self_ref.clone(),
             identity_backfill: Mutex::new(crate::ipc::IdentityBackfillStatus::Idle),
-            identity_cancel: std::sync::atomic::AtomicBool::new(false),
+            free_space,
+            identity_lane,
+            lane_start,
             retire_gate: gate::new_gate(),
             playlists_lock: gate::new_playlists_lock(),
             recordings: Mutex::new(RecordingsView::default()),
             #[cfg(test)]
             identity_write_hook: Mutex::new(None),
+            #[cfg(test)]
+            spectrum_put_errno: Mutex::new(None),
             #[cfg(test)]
             retire_mid_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1137,6 +1161,8 @@ impl LibraryService {
         // AIFFs still in the inbox, then start it.
         service.recover_conversions();
         service.start_conversion_worker();
+        // The ingest items a restart cut short (ADR-013 amendment 2026-12-07 §1).
+        service.recover_identity_items();
 
         Ok(service)
     }
@@ -2118,6 +2144,12 @@ impl LibraryService {
                 }))
             }
 
+            LibraryRequest::RecentPlays { limit, before } => {
+                LibraryResponse::RecentPlays(self.with_lineage(|tracks, lineage| {
+                    lineage.recent_plays(tracks, limit, before.as_ref())
+                }))
+            }
+
             LibraryRequest::GetTrack { hash } => match self.get_track(&hash) {
                 Ok(track) => LibraryResponse::Track(Box::new(track)),
                 Err(e) => LibraryResponse::Error(e),
@@ -2411,6 +2443,11 @@ impl LibraryService {
                 LibraryResponse::IdentityBackfillStatus(self.cancel_identity_backfill())
             }
 
+            LibraryRequest::PrioritiseIdentity { hash } => match self.prioritise_identity(&hash) {
+                Ok(priority) => LibraryResponse::IdentityPrioritised(priority),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
             // Server-side alias of WriteMark for old clients. They can't decode new
             // error variants, so a bad scope is an `Internal` error.
             LibraryRequest::WriteBookmark { hash, scope } => {
@@ -2429,6 +2466,39 @@ impl LibraryService {
 
             LibraryRequest::UnmarkTrack { hash, mark } => match self.unmark(&hash, &mark) {
                 Ok(outcome) => LibraryResponse::TrackUnmarked(outcome),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::SetUserGrid { hash, grid, expect } => {
+                match self.set_user_grid(&hash, grid, expect) {
+                    Ok(ShownGrid { shown, by, cues }) => {
+                        LibraryResponse::UserGridSet { shown, by, cues }
+                    }
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }
+
+            LibraryRequest::EditUserCue {
+                hash,
+                edit,
+                position_ms,
+                seen,
+            } => match self.edit_user_cue(&hash, edit, position_ms, seen) {
+                Ok(ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
+                }
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::StepUserGrid {
+                hash,
+                step,
+                expect,
+                seen,
+            } => match self.step_user_grid(&hash, step, expect, seen) {
+                Ok(ShownGrid { shown, by, cues }) => {
+                    LibraryResponse::UserGridSet { shown, by, cues }
+                }
                 Err(e) => LibraryResponse::Error(e),
             },
 
@@ -3603,6 +3673,16 @@ impl LibraryService {
         read(&tracks, &covers)
     }
 
+    /// Run a read over the track index and the lineage, taking the locks in their
+    /// documented order (`tracks` -> `lineage`). The lineage is caught up first, as for
+    /// every read of the catalogue ([`with_catalog`](Self::with_catalog)).
+    fn with_lineage<R>(&self, read: impl FnOnce(&[IndexedTrackInfo], &LineageLog) -> R) -> R {
+        let _ = self.refresh_lineage();
+        let tracks = self.tracks.lock().unwrap();
+        let lineage = self.lineage.lock().unwrap();
+        read(&tracks, &lineage)
+    }
+
     /// List tracks from in-memory index (hidden tracks excluded)
     fn list_tracks(&self, limit: Option<usize>) -> Vec<TrackInfo> {
         self.with_catalog(|tracks, covers| visible(tracks, covers, limit))
@@ -3815,23 +3895,28 @@ impl LibraryService {
             Err(message) => return IngestResult::Failure { message },
         };
 
-        match self.ingest_file_reporting(&path, writer, facts) {
-            Ok(IngestOutcome::Stored { hash, warnings }) => {
-                let warnings = conversion::wire_warnings(&warnings);
-                IngestResult::Success {
-                    hash: Some(hash),
-                    message: ingest_success_message(&warnings),
-                    warnings,
-                }
-            }
-            Ok(IngestOutcome::Pending) => IngestResult::Pending {
-                message: "Converting to FLAC in the background; the file stays in the inbox \
+        // The request reads none of the file (not even to hash it: that is a whole-file
+        // read, and this runs on the one IPC thread). It says what the name refuses, and
+        // queues the rest, whatever its format and whether or not the library has it:
+        // the worker hashes, dedups and stores, and its end is in the inbox listing
+        // (`conversion_status`).
+        let queued = InboxFile::new(path)
+            .classify()
+            .map_err(|e| e.to_string())
+            .and_then(|classified| {
+                self.enqueue_conversion(conversion::Job::new(
+                    classified.path,
+                    writer.cloned(),
+                    facts.to_vec(),
+                ))
+            });
+        match queued {
+            Ok(()) => IngestResult::Pending {
+                message: "Ingesting in the background; the file stays in the inbox \
                           until it is done"
                     .to_string(),
             },
-            Err(e) => IngestResult::Failure {
-                message: e.to_string(),
-            },
+            Err(message) => IngestResult::Failure { message },
         }
     }
 
@@ -3846,7 +3931,7 @@ impl LibraryService {
         };
         if self.conversions.holds(&path) {
             return failure(format!(
-                "Cannot delete {name} while it is waiting to be converted or converting"
+                "Cannot delete {name} while it is waiting to be ingested or ingesting"
             ));
         }
 
@@ -3884,75 +3969,55 @@ impl LibraryService {
     /// identity hashes) carries the library's own sources. The tags and the
     /// client's own `facts` carry `writer`; with no writer, the library states the
     /// tags itself as it reads them from the file.
+    ///
+    /// This one stores on the calling thread, for a caller that needs the track now (a
+    /// replacement). An ingest request does not: it hands the file to the worker.
+    /// An AIFF or WAV is refused here (`ConversionPending`): the encoder is the worker's,
+    /// and nothing is queued (#244: track replace as an ingest job).
     fn ingest_file_internal(
         &self,
         path: &Path,
         writer: Option<&music_facts::FactSource>,
         facts: &[music_facts::OpenMusicValue],
     ) -> Result<ContentHash, ServiceError> {
-        match self.ingest_file_reporting(path, writer, facts)? {
-            IngestOutcome::Stored { hash, .. } => Ok(hash),
-            IngestOutcome::Pending => Err(ServiceError::ConversionPending),
+        let classified = InboxFile::new(path.to_path_buf()).classify()?;
+        if classified.format.stores_as_flac() {
+            return Err(ServiceError::ConversionPending);
+        }
+        let validated = classified.hash()?;
+        match self.settle(&self.acid_client, validated, writer, facts) {
+            Settled::Duplicate(hash) => Ok(hash),
+            Settled::New(validated) => {
+                let (hash, _) =
+                    self.store_validated(&self.acid_client, validated, writer, facts)?;
+                // AudioHash and ItemId are durable together now. Never fails the ingest.
+                Ok(self.self_heal_after_ingest(&hash))
+            }
         }
     }
 
-    /// [`Self::ingest_file_internal`], with the warnings for the ingest result: what
-    /// the ingest went on without (the tags of an AIFF blob that could not be read).
-    ///
-    /// One path per outcome: validate and hash, answer a duplicate (the file's own
-    /// hash, or an `EncodedFrom` alias of a track), and otherwise store, except that
-    /// an AIFF is queued for the conversion worker, which ends in the same stores.
-    fn ingest_file_reporting(
+    /// The one dedup point of an ingest, before any store: by content hash, then by
+    /// `EncodedFrom` alias. A duplicate is dealt with (its inbox file removed, new facts
+    /// appended to the track) and answers the track it is; a new file is handed back.
+    fn settle(
         &self,
-        path: &Path,
+        client: &AcidClient,
+        validated: crate::pipeline::ValidatedAudio,
         writer: Option<&music_facts::FactSource>,
         facts: &[music_facts::OpenMusicValue],
-    ) -> Result<IngestOutcome, ServiceError> {
-        if !path.exists() {
-            return Err(ServiceError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("File not found: {}", path.display()),
-            )));
-        }
-
-        // Stage 1 and 2: the inbox file, validated, with its hash
-        let validated = InboxFile::new(path.to_path_buf()).validate()?;
+    ) -> Settled {
+        let Some(entity) = self.known_entity(&validated.content_hash) else {
+            return Settled::New(validated);
+        };
         let provenance = self.client_provenance(writer, facts);
-
-        // Dedup before any work: by content hash, then by `EncodedFrom` alias.
-        if let Some(entity) = self.known_entity(&validated.content_hash) {
-            let (entity, gained_item_id) =
-                self.ingest_duplicate(&self.acid_client, validated, &entity, writer, provenance);
-            // A new ItemId may be the last piece the self-heal was waiting for.
-            // (The gate is let go of by now: the self-heal takes it itself.)
-            let hash = if gained_item_id {
-                self.self_heal_after_ingest(&entity)
-            } else {
-                entity
-            };
-            return Ok(IngestOutcome::Stored {
-                hash,
-                warnings: Vec::new(),
-            });
-        }
-
-        // The format decision: a lossless file (AIFF, WAV) converts in the background.
-        // Two requests for the same new file may both get here, which is fine: the job
-        // dedups itself before it encodes, and the queue holds a path once.
-        if validated.format.stores_as_flac() {
-            self.enqueue_conversion(conversion::Job::new(
-                path.to_path_buf(),
-                writer.cloned(),
-                facts.to_vec(),
-            ));
-            return Ok(IngestOutcome::Pending);
-        }
-
-        let (hash, warnings) = self.store_validated(&self.acid_client, validated, writer, facts)?;
-        // AudioHash and ItemId are durable together now. Never fails the ingest.
-        Ok(IngestOutcome::Stored {
-            hash: self.self_heal_after_ingest(&hash),
-            warnings,
+        let (entity, gained_item_id) =
+            self.ingest_duplicate(client, validated, &entity, writer, provenance);
+        // A new ItemId may be the last piece the self-heal was waiting for.
+        // (The gate is let go of by now: the self-heal takes it itself.)
+        Settled::Duplicate(if gained_item_id {
+            self.self_heal_after_ingest_with(client, &entity)
+        } else {
+            entity
         })
     }
 
@@ -4202,8 +4267,9 @@ impl LibraryService {
             facts.extend(self.cover_facts(&cover, true));
         }
 
-        // Identity: AudioHash v1 (PcmHash is left to the explicit backfill, unless the
-        // caller already has it). A failure is logged and simply yields no fact;
+        // Identity: AudioHash v1 here (cheap, no decode); the PcmHash and the spectrum come
+        // from the item this ingest queues on the identity lane, unless the caller already
+        // has the PcmHash (a conversion). A failure is logged and simply yields no fact;
         // ingest continues.
         facts.extend(
             identity_facts_for_blob(&blob_path, BlobFactSet::INGEST, &self.sources.blob_facts())
@@ -4227,8 +4293,15 @@ impl LibraryService {
         //
         // blob_path is derived from the FilePath fact via blob_path_for — always
         // RELATIVE (blobs/<2ch>/<hash>.<ext>), identical to every other projection.
+        //
+        // Every stored ingest, of every format and from every source, ends here: the lane
+        // computes what the track still lacks (PcmHash, the spectrum) in the background.
+        // Its marker is written first, so a crash once the facts are durable still leaves
+        // the item to the next start.
+        self.mark_identity_item(&content_hash);
         self.write_open_and_project_with(client, &content_hash, &facts)
             .map_err(acid_client::ClientError::from)?;
+        self.queue_identity_item(&content_hash);
         Ok((content_hash, warnings))
     }
 }
@@ -4252,26 +4325,12 @@ fn is_ingestible_name(path: &Path) -> bool {
         .is_some_and(|f| f.is_ingestible())
 }
 
-/// How an ingest of one file ended.
-enum IngestOutcome {
-    /// In the library (or a duplicate of what is), with what it went on without.
-    Stored {
-        hash: ContentHash,
-        warnings: Vec<library_ingestion::IngestWarning>,
-    },
-    /// Queued for the conversion worker (an AIFF): the file stays in the inbox.
-    Pending,
-}
-
-/// The message of a successful ingest, with the warnings the ingest went on
-/// with, for clients that do not read the typed warnings of the result.
-fn ingest_success_message(warnings: &[crate::ipc::IngestWarning]) -> String {
-    if warnings.is_empty() {
-        "File ingested successfully".to_string()
-    } else {
-        let texts: Vec<String> = warnings.iter().map(ToString::to_string).collect();
-        format!("File ingested with warnings: {}", texts.join("; "))
-    }
+/// What the dedup of an ingest decides before any store.
+enum Settled {
+    /// A duplicate of this track, already dealt with.
+    Duplicate(ContentHash),
+    /// A new file, validated and hashed, not stored yet.
+    New(crate::pipeline::ValidatedAudio),
 }
 
 // =========================================================================
@@ -5166,17 +5225,43 @@ mod tests {
     fn make_empty_service_over(
         acid: (AcidGuard, AcidAddrs),
     ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
+        make_empty_service_over_lane(acid, IdentityLaneConfig::for_tests())
+    }
+
+    /// [`make_empty_service`] with the identity lane built from `lane` (a test's own free space).
+    pub(super) fn make_empty_service_with_lane(
+        lane: IdentityLaneConfig,
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
+        let (service, metadata_dir, acid_handle, _addrs) =
+            make_empty_service_over_lane(spawn_acid_server(), lane);
+        (service, metadata_dir, acid_handle)
+    }
+
+    /// [`make_empty_service`] whose lane gets a thread of its own, as on the node: for the
+    /// tests of that thread (the others drive the lane, `LaneStart::Driven`).
+    pub(super) fn make_on_demand_service() -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard) {
+        make_empty_service_with_lane(
+            IdentityLaneConfig::for_tests().with_start(identity_lane::LaneStart::OnDemand),
+        )
+    }
+
+    fn make_empty_service_over_lane(
+        acid: (AcidGuard, AcidAddrs),
+        lane: IdentityLaneConfig,
+    ) -> (Arc<LibraryService>, tempfile::TempDir, AcidGuard, AcidAddrs) {
         let metadata_dir = tempfile::tempdir().unwrap();
         let (acid_handle, addrs) = acid;
         // The service goes on writing in its music dir (the cover store) after this
         // returns, so the dir must outlive it: it lives with the ACID guard.
         let music_dir = addrs.scratch_dir();
-        let service = LibraryService::new_with_events(
+        let service = LibraryService::new_with_conversion(
             music_dir,
             metadata_dir.path().to_path_buf(),
             &addrs.facts,
             &addrs.events,
             test_version(),
+            ConversionConfig::default(),
+            lane,
         )
         .unwrap();
         (service, metadata_dir, acid_handle, addrs)
@@ -5201,6 +5286,7 @@ mod tests {
             &addrs.events,
             test_version(),
             conversion,
+            IdentityLaneConfig::for_tests(),
         )
         .unwrap()
     }
@@ -5208,14 +5294,7 @@ mod tests {
     /// A fresh service over the log of a running ACID server: a restart, which
     /// loads the index by bootstrapping from the stream.
     pub(super) fn restart_service(addrs: &AcidAddrs) -> Arc<LibraryService> {
-        LibraryService::new_with_events(
-            addrs.scratch_dir(),
-            addrs.scratch_dir(),
-            &addrs.facts,
-            &addrs.events,
-            test_version(),
-        )
-        .unwrap()
+        service_over(&addrs.scratch_dir(), addrs, ConversionConfig::default())
     }
 
     pub(super) fn make_service_with_playlists_dir(
@@ -5994,6 +6073,58 @@ mod tests {
         );
     }
 
+    /// `RecentPlays` catches the lineage up with the ACID stream before it answers: a play
+    /// another process wrote after the service started is in the next answer, and walking the
+    /// pages by cursor lists every play once.
+    #[test]
+    fn recent_plays_sees_plays_written_after_start_and_pages_by_cursor() {
+        let hash_a = ContentHash::new("sha256:recent_test_a");
+        let hash_b = ContentHash::new("sha256:recent_test_b");
+        let temp = write_facts_file(&[
+            (hash_a.clone(), MusicValue::Title(Title::new("Track A"))),
+            (hash_b.clone(), MusicValue::Title(Title::new("Track B"))),
+        ]);
+        let (service, _metadata_dir, facts_addr) = make_service_with_facts_and_addr(temp.path());
+        let recent = |limit, before| match service
+            .handle_request(LibraryRequest::RecentPlays { limit, before })
+        {
+            LibraryResponse::RecentPlays(plays) => plays,
+            other => panic!("expected RecentPlays, got {other:?}"),
+        };
+        assert!(recent(10, None).is_empty(), "nothing is played yet");
+
+        let source = FactSource::new("test-playback", "1.0.0", "Unknown");
+        let external_client = AcidClient::connect(&facts_addr).unwrap();
+        for hash in [&hash_a, &hash_b] {
+            external_client
+                .write_music_facts(
+                    hash,
+                    &[(
+                        MusicValue::TrackStarted(StartReason::OnRequest),
+                        source.clone(),
+                    )],
+                )
+                .unwrap();
+            let listed = recent(10, None);
+            assert!(
+                listed.iter().any(|p| p.hash.as_str() == hash.as_str()),
+                "the play just written is in the next answer"
+            );
+        }
+
+        let whole = recent(10, None);
+        assert_eq!(whole.len(), 2);
+        let mut walked = Vec::new();
+        let mut before = None;
+        loop {
+            let page = recent(1, before);
+            let Some(last) = page.last() else { break };
+            before = Some(last.cursor());
+            walked.extend(page);
+        }
+        assert_eq!(walked, whole);
+    }
+
     /// An owned log held by the test, answering pinned reads the way ACID does.
     struct FakeOwnedLog {
         epoch: String,
@@ -6493,12 +6624,11 @@ mod tests {
         );
         put(
             "sha256:eq_a1",
-            MusicValue::BeatGrid(music_facts::BeatGrid {
-                first_beat_ms: 500,
-                bpm: BpmValue::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
-                method: None,
-            }),
+            MusicValue::BeatGrid(music_facts::BeatGrid::new(
+                500,
+                BpmValue::from_f32(128.0).unwrap(),
+                4,
+            )),
             1,
         );
         on_album(&mut put, "sha256:eq_a2", "Two", "Zed", "Alpha");
@@ -8009,10 +8139,12 @@ mod tests {
         seed_track(&service, &hash, "Grid");
         let grid = |first_beat_ms, method| {
             MusicValue::BeatGrid(music_facts::BeatGrid {
-                first_beat_ms,
-                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
                 method,
+                ..music_facts::BeatGrid::new(
+                    first_beat_ms,
+                    music_facts::Bpm::from_f32(128.0).unwrap(),
+                    4,
+                )
             })
         };
         let grid_of =
@@ -8043,10 +8175,8 @@ mod tests {
         seed_track(&service, &hash, "Grid");
         let grid = |method| {
             MusicValue::BeatGrid(music_facts::BeatGrid {
-                first_beat_ms: 500,
-                bpm: music_facts::Bpm::from_f32(128.0).unwrap(),
-                beats_per_bar: 4,
                 method,
+                ..music_facts::BeatGrid::new(500, music_facts::Bpm::from_f32(128.0).unwrap(), 4)
             })
         };
         let retract = |method| {
@@ -8074,6 +8204,655 @@ mod tests {
         write_to_layer(&service, LayerName::Library, &hash, grid(None));
         assert!(nothing(retract(Some(GridMethod::RekordboxStick))));
         assert!(retracted(retract(None)));
+    }
+
+    // ---- the user's grid edit (ADR-059 §5) --------------------------------------
+
+    fn bar_grid(first_beat_ms: i32) -> music_facts::BeatGrid {
+        music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_f32(128.0).unwrap(), 4)
+    }
+
+    /// A track with rekordbox's grid at `first_beat_ms`.
+    fn track_with_rekordbox_grid(
+        service: &LibraryService,
+        name: &str,
+        first_beat_ms: i32,
+    ) -> ContentHash {
+        let hash = ContentHash::new(format!("sha256:{name}"));
+        seed_track(service, &hash, "Grid");
+        let response = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::BeatGrid(bar_grid(first_beat_ms)).into(),
+            source: Some(crate::ipc::rekordbox_source("1")),
+            layer: LayerName::Library,
+        });
+        assert!(matches!(response, LibraryResponse::FactWritten));
+        hash
+    }
+
+    fn set_user_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+        grid: Option<music_facts::BeatGrid>,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::SetUserGrid {
+            hash: hash.clone(),
+            grid,
+            expect,
+        })
+    }
+
+    /// The grid `GetTrack` shows and who it is by.
+    fn shown_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+    ) -> (Option<i32>, Option<crate::ipc::GridBy>) {
+        match service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() }) {
+            LibraryResponse::Track(t) => (t.beat_grid.map(|g| g.first_beat_ms), t.beat_grid_by),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn set_user_cue(
+        service: &LibraryService,
+        hash: &ContentHash,
+        slot: u8,
+        position_ms: u32,
+        seen: Vec<crate::ipc::CueInfo>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit: crate::ipc::CueEdit::Hot(music_facts::HotSlot::new(slot).unwrap()),
+            position_ms,
+            seen,
+        })
+    }
+
+    fn hot_cue_info(position_ms: u32, slot: u8) -> crate::ipc::CueInfo {
+        crate::ipc::CueInfo {
+            position_ms,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot),
+        }
+    }
+
+    /// The cues `GetTrack` shows.
+    fn shown_cues(service: &LibraryService, hash: &ContentHash) -> Vec<crate::ipc::CueInfo> {
+        match service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() }) {
+            LibraryResponse::Track(t) => t.memory_cues,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// ADR-059 §3: the user's hot cue is one ACID batch, replaces the one it follows, hides
+    /// rekordbox's claim of the slot and leaves it in the log; a stale expectation writes nothing.
+    #[test]
+    fn a_user_hot_cue_replaces_rekordboxs_and_its_own_in_one_slot() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_a", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        let rekordbox_a = hot_cue_info(beat(2), 0);
+        let wrote = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::MemoryCue {
+                position_ms: rekordbox_a.position_ms,
+                kind: music_facts::CueKind::Hot,
+                label: None,
+                index: Some(0),
+            }
+            .into(),
+            source: Some(crate::ipc::rekordbox_source("1")),
+            layer: LayerName::Library,
+        });
+        assert!(matches!(wrote, LibraryResponse::FactWritten));
+        assert_eq!(shown_cues(&service, &hash), vec![rekordbox_a.clone()]);
+
+        let set = set_user_cue(&service, &hash, 0, beat(5), vec![rekordbox_a.clone()]);
+        assert!(matches!(
+            &set,
+            LibraryResponse::UserGridSet { cues, .. } if *cues == vec![hot_cue_info(beat(5), 0)]
+        ));
+        assert_eq!(shown_cues(&service, &hash), vec![hot_cue_info(beat(5), 0)]);
+
+        // A stale view of the slot (rekordbox's cue is no longer what shows): refused.
+        let stale = set_user_cue(&service, &hash, 0, beat(7), vec![rekordbox_a]);
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
+                if cues == vec![hot_cue_info(beat(5), 0)]
+        ));
+
+        // Replaced, not added: still one cue in the slot, on the new beat.
+        set_user_cue(&service, &hash, 0, beat(7), vec![hot_cue_info(beat(5), 0)]);
+        assert_eq!(shown_cues(&service, &hash), vec![hot_cue_info(beat(7), 0)]);
+
+        // The cue follows its beat through a grid edit.
+        set_user_grid(&service, &hash, Some(bar_grid(130)), Some(bar_grid(100)));
+        assert_eq!(
+            shown_cues(&service, &hash),
+            vec![hot_cue_info(beat(7) + 30, 0)]
+        );
+    }
+
+    fn edit_user_cues(
+        service: &LibraryService,
+        hash: &ContentHash,
+        edit: crate::ipc::CueEdit,
+        position_ms: u32,
+    ) -> LibraryResponse {
+        let seen = shown_cues(service, hash);
+        service.handle_request(LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit,
+            position_ms,
+            seen,
+        })
+    }
+
+    /// ADR-059 §3, C2: a memory cue on the beat, a second one writes nothing, delete takes the
+    /// user's cues of the beat and refuses where there are none.
+    #[test]
+    fn a_memory_cue_is_set_and_deleted_on_its_beat() {
+        use crate::ipc::CueEdit::Memory;
+        const DELETE: crate::ipc::CueEdit =
+            crate::ipc::CueEdit::Delete(crate::ipc::DeleteTarget::OnBeat);
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_c", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        let memory = |at| crate::ipc::CueInfo {
+            position_ms: at,
+            kind: music_facts::CueKind::Memory,
+            label: None,
+            index: None,
+        };
+        let set = edit_user_cues(&service, &hash, Memory, beat(3) + 40);
+        assert!(matches!(
+            &set,
+            LibraryResponse::UserGridSet { cues, .. } if *cues == vec![memory(beat(3))]
+        ));
+        edit_user_cues(&service, &hash, Memory, beat(3));
+        assert_eq!(shown_cues(&service, &hash), vec![memory(beat(3))]);
+        let nothing = edit_user_cues(&service, &hash, DELETE, beat(4));
+        assert!(matches!(
+            nothing,
+            LibraryResponse::Error(ProtocolError::NoCueHere)
+        ));
+        // A client that saw no cue there is refused, with what shows.
+        let stale = service.handle_request(LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit: DELETE,
+            position_ms: beat(3),
+            seen: vec![],
+        });
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
+                if cues == vec![memory(beat(3))]
+        ));
+        let deleted = edit_user_cues(&service, &hash, DELETE, beat(3));
+        assert!(matches!(
+            deleted,
+            LibraryResponse::UserGridSet { cues, .. } if cues.is_empty()
+        ));
+        assert!(shown_cues(&service, &hash).is_empty());
+    }
+
+    #[test]
+    fn a_user_cue_needs_a_grid_and_a_known_track() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let bare = ContentHash::new("sha256:user_cue_b");
+        seed_track(&service, &bare, "Bare");
+        assert!(matches!(
+            set_user_cue(&service, &bare, 0, 1_000, vec![]),
+            LibraryResponse::Error(ProtocolError::NoGrid)
+        ));
+        assert!(matches!(
+            set_user_cue(&service, &ContentHash::new("sha256:nope"), 0, 1_000, vec![]),
+            LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_user_grid_shows_over_rekordboxs_and_a_revert_falls_back_to_it() {
+        use crate::ipc::GridBy;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_a", 100);
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox))
+        );
+
+        let set = set_user_grid(&service, &hash, Some(bar_grid(-20)), Some(bar_grid(100)));
+        assert!(matches!(
+            set,
+            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::User), .. }
+                if g.first_beat_ms == -20
+        ));
+        assert_eq!(shown_grid(&service, &hash), (Some(-20), Some(GridBy::User)));
+
+        let revert = set_user_grid(&service, &hash, None, Some(bar_grid(-20)));
+        assert!(matches!(
+            revert,
+            LibraryResponse::UserGridSet { shown: Some(g), by: Some(GridBy::Rekordbox), .. }
+                if g.first_beat_ms == 100
+        ));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox))
+        );
+    }
+
+    #[test]
+    fn a_second_edit_replaces_the_first_so_one_revert_undoes_both() {
+        use crate::ipc::GridBy;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_b", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+        assert_eq!(shown_grid(&service, &hash), (Some(102), Some(GridBy::User)));
+        // The same grid again leaves one live user grid too.
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(102)));
+        assert_eq!(shown_grid(&service, &hash), (Some(102), Some(GridBy::User)));
+
+        set_user_grid(&service, &hash, None, Some(bar_grid(102)));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox))
+        );
+    }
+
+    #[test]
+    fn an_edit_of_a_grid_that_changed_is_refused_and_writes_nothing() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_c", 100);
+        let stale = set_user_grid(&service, &hash, Some(bar_grid(5)), Some(bar_grid(99)));
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), by: Some(crate::ipc::GridBy::Rekordbox), .. })
+                if g.first_beat_ms == 100
+        ));
+        // Expecting no grid when there is one is as stale.
+        let none = set_user_grid(&service, &hash, Some(bar_grid(5)), None);
+        assert!(matches!(
+            none,
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+        assert_eq!(shown_grid(&service, &hash).0, Some(100));
+    }
+
+    #[test]
+    fn a_grid_is_expected_by_lattice_not_by_method() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_d", 100);
+        let with_method = music_facts::BeatGrid {
+            method: Some(music_facts::GridMethod::RekordboxXml),
+            ..bar_grid(100)
+        };
+        let set = set_user_grid(&service, &hash, Some(bar_grid(110)), Some(with_method));
+        assert!(
+            matches!(set, LibraryResponse::UserGridSet { .. }),
+            "{set:?}"
+        );
+    }
+
+    #[test]
+    fn a_revert_with_no_grid_is_refused_and_an_unknown_track_is_not_found() {
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = ContentHash::new("sha256:user_grid_e");
+        seed_track(&service, &hash, "No grid");
+        assert!(matches!(
+            set_user_grid(&service, &hash, None, None),
+            LibraryResponse::Error(ProtocolError::NoGrid)
+        ));
+        // A grid can be set where there is none, expecting none.
+        assert!(matches!(
+            set_user_grid(&service, &hash, Some(bar_grid(7)), None),
+            LibraryResponse::UserGridSet { .. }
+        ));
+        assert!(matches!(
+            set_user_grid(&service, &ContentHash::new("sha256:nope"), None, None),
+            LibraryResponse::Error(ProtocolError::TrackNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_revert_of_an_unedited_grid_changes_nothing() {
+        use crate::ipc::GridBy;
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_f", 100);
+        assert!(matches!(
+            set_user_grid(&service, &hash, None, Some(bar_grid(100))),
+            LibraryResponse::UserGridSet {
+                by: Some(GridBy::Rekordbox),
+                ..
+            }
+        ));
+    }
+
+    fn step_user_grid(
+        service: &LibraryService,
+        hash: &ContentHash,
+        step: crate::ipc::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+    ) -> LibraryResponse {
+        // The client shows the cues the node shows (the cues are the other tests' business).
+        let seen = shown_cues(service, hash);
+        step_user_grid_seeing(service, hash, step, expect, seen)
+    }
+
+    fn step_user_grid_seeing(
+        service: &LibraryService,
+        hash: &ContentHash,
+        step: crate::ipc::GridStep,
+        expect: Option<music_facts::BeatGrid>,
+        seen: Vec<crate::ipc::CueInfo>,
+    ) -> LibraryResponse {
+        service.handle_request(LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step,
+            expect,
+            seen,
+        })
+    }
+
+    /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and
+    /// redo walk back and forth over the edits, and a new edit ends the redo.
+    #[test]
+    fn undo_and_redo_walk_the_users_grid_edits_from_the_fact_log() {
+        use crate::ipc::{
+            GridBy,
+            GridStep::{Redo, Undo},
+        };
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_g", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+
+        let undone = step_user_grid(&service, &hash, Undo, Some(bar_grid(102)));
+        assert!(
+            matches!(undone, LibraryResponse::UserGridSet { .. }),
+            "{undone:?}"
+        );
+        assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(101)));
+        assert_eq!(
+            shown_grid(&service, &hash),
+            (Some(100), Some(GridBy::Rekordbox)),
+            "the first edit's undo is a revert"
+        );
+        assert!(matches!(
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(100)));
+        assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(5))),
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+
+        set_user_grid(&service, &hash, Some(bar_grid(110)), Some(bar_grid(101)));
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(110))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+    }
+
+    /// The grid facts (and step marks) written since the log had `before` lines, in order, as
+    /// their operation and a name.
+    fn grid_writes_since(
+        addrs: &AcidAddrs,
+        before: usize,
+    ) -> Vec<(stainless_facts::Operation, &'static str)> {
+        let (lines, _, _) = owned_stream(addrs);
+        let (facts, _) = parse_lines(lines[before..].iter().map(String::as_str));
+        facts
+            .iter()
+            .filter_map(|f| match f.value() {
+                MusicValue::BeatGrid(_) => Some((f.operation(), "BeatGrid")),
+                MusicValue::UserGridStep(mark) => Some((
+                    f.operation(),
+                    match mark.step {
+                        crate::ipc::GridStep::Undo => "undo",
+                        crate::ipc::GridStep::Redo => "redo",
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An undo or a redo writes the grid facts, then exactly one mark, last (ADR-059 §6); an
+    /// edit and a revert write no mark.
+    #[test]
+    fn a_step_writes_its_grid_facts_then_one_mark_and_an_edit_writes_none() {
+        use crate::ipc::GridStep::{Redo, Undo};
+        use stainless_facts::Operation::{Assert, Retract};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_h", 100);
+        let len = |addrs: &AcidAddrs| owned_stream(addrs).0.len();
+
+        let before = len(&addrs);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        set_user_grid(&service, &hash, Some(bar_grid(102)), Some(bar_grid(101)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![
+                (Assert, "BeatGrid"),
+                (Assert, "BeatGrid"),
+                (Retract, "BeatGrid")
+            ],
+            "edits are marked by nothing"
+        );
+
+        let before = len(&addrs);
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(102)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![
+                (Assert, "BeatGrid"),
+                (Retract, "BeatGrid"),
+                (Assert, "undo")
+            ]
+        );
+
+        let before = len(&addrs);
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(101)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![
+                (Assert, "BeatGrid"),
+                (Retract, "BeatGrid"),
+                (Assert, "redo")
+            ]
+        );
+
+        let before = len(&addrs);
+        set_user_grid(&service, &hash, None, Some(bar_grid(102)));
+        assert_eq!(
+            grid_writes_since(&addrs, before),
+            vec![(Retract, "BeatGrid")],
+            "a revert is no step"
+        );
+    }
+
+    /// A step that is refused writes nothing, no mark either.
+    #[test]
+    fn a_refused_step_writes_nothing() {
+        use crate::ipc::GridStep::{Redo, Undo};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_i", 100);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        let before = owned_stream(&addrs).0.len();
+        for (step, expect) in [
+            (Undo, Some(bar_grid(5))),
+            (Redo, Some(bar_grid(101))),
+            (Redo, Some(bar_grid(5))),
+        ] {
+            let refused = step_user_grid(&service, &hash, step, expect);
+            assert!(matches!(refused, LibraryResponse::Error(_)), "{refused:?}");
+        }
+        assert_eq!(owned_stream(&addrs).0.len(), before);
+    }
+
+    /// `l l h u` through the real write path: the `h` is an edit though it writes the grid an
+    /// undo would, so `u` goes back to the `l` (not past it) and `U` forward again.
+    #[test]
+    fn editing_back_to_the_previous_grid_is_an_edit_not_an_undo() {
+        use crate::ipc::{
+            GridBy,
+            GridStep::{Redo, Undo},
+        };
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "user_grid_j", 100);
+        for (to, from) in [(110, 100), (111, 110), (112, 111), (111, 112)] {
+            set_user_grid(&service, &hash, Some(bar_grid(to)), Some(bar_grid(from)));
+        }
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(111)));
+        assert_eq!(shown_grid(&service, &hash), (Some(112), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(112)));
+        assert_eq!(shown_grid(&service, &hash), (Some(111), Some(GridBy::User)));
+        step_user_grid(&service, &hash, Redo, Some(bar_grid(111)));
+        assert_eq!(shown_grid(&service, &hash), (Some(112), Some(GridBy::User)));
+    }
+
+    /// The editor facts (user cues, grids and step marks) written since the log had `before`
+    /// lines, in order: the operation, a name and the stamp of the batch they were written in
+    /// (ADR-001 amendment (b): one batch, one stamp).
+    fn editor_writes_since(
+        addrs: &AcidAddrs,
+        before: usize,
+    ) -> Vec<(
+        stainless_facts::Operation,
+        &'static str,
+        chrono::DateTime<chrono::Utc>,
+    )> {
+        let (lines, _, _) = owned_stream(addrs);
+        let (facts, _) = parse_lines(lines[before..].iter().map(String::as_str));
+        facts
+            .iter()
+            .filter_map(|f| {
+                let name = match f.value() {
+                    MusicValue::BeatGrid(_) => "grid",
+                    MusicValue::CueOnBeat { .. } => "cue",
+                    MusicValue::UserGridStep(mark) => match mark.step {
+                        crate::ipc::GridStep::Undo => "undo",
+                        crate::ipc::GridStep::Redo => "redo",
+                    },
+                    _ => return None,
+                };
+                Some((f.operation(), name, *f.timestamp()))
+            })
+            .collect()
+    }
+
+    /// ADR-059 §6, ADR-067 C3a through the real write path (ACID): a hot cue, a nudge, a memory
+    /// cue on the hot cue's beat and a delete of both are four edits, so `u` walks four steps
+    /// back and `U` four forward; the delete is one batch of two retracts and its undo one
+    /// batch of two asserts and then the mark, so each is one step; and the position is the
+    /// log's, so a service that folds the log reads it as the live one does.
+    #[test]
+    fn undo_walks_cue_and_grid_edits_one_batch_per_write_through_acid() {
+        use crate::ipc::{
+            CueEdit::Memory,
+            GridStep::{Redo, Undo},
+        };
+        const DELETE: crate::ipc::CueEdit =
+            crate::ipc::CueEdit::Delete(crate::ipc::DeleteTarget::OnBeat);
+        use stainless_facts::Operation::{Assert, Retract};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_undo", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        let states = |service: &LibraryService| {
+            service
+                .with_track(&hash, |t| t.editor_states.len())
+                .unwrap()
+        };
+        set_user_cue(&service, &hash, 0, beat(5), vec![]);
+        set_user_grid(&service, &hash, Some(bar_grid(101)), Some(bar_grid(100)));
+        edit_user_cues(&service, &hash, Memory, beat(5) + 10);
+        assert_eq!(shown_cues(&service, &hash).len(), 2);
+
+        let before = owned_stream(&addrs).0.len();
+        let deleted = edit_user_cues(&service, &hash, DELETE, beat(5) + 10);
+        assert!(matches!(deleted, LibraryResponse::UserGridSet { .. }));
+        assert!(shown_cues(&service, &hash).is_empty());
+        let writes = editor_writes_since(&addrs, before);
+        assert_eq!(
+            writes.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>(),
+            vec![(Retract, "cue"), (Retract, "cue")]
+        );
+        assert_eq!(writes[0].2, writes[1].2, "d is one retract batch");
+        assert_eq!(states(&service), 4, "four edits, four states");
+
+        let before = owned_stream(&addrs).0.len();
+        step_user_grid(&service, &hash, Undo, Some(bar_grid(101)));
+        let writes = editor_writes_since(&addrs, before);
+        assert_eq!(
+            writes.iter().map(|w| (w.0, w.1)).collect::<Vec<_>>(),
+            vec![(Assert, "cue"), (Assert, "cue"), (Assert, "undo")]
+        );
+        assert_eq!(writes[0].2, writes[1].2, "its undo is one assert batch");
+        assert!(
+            writes[2].2 > writes[1].2,
+            "and the mark, a batch of its own"
+        );
+        assert_eq!(shown_cues(&service, &hash).len(), 2, "one u restores both");
+        assert_eq!(states(&service), 5);
+
+        // The rest of the way back: the memory cue, the nudge, the hot cue.
+        for (seen, cues, grid) in [(101, 1, 101), (101, 1, 100), (100, 0, 100)] {
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(seen)));
+            assert_eq!(shown_cues(&service, &hash).len(), cues);
+            assert_eq!(shown_grid(&service, &hash).0, Some(grid));
+        }
+        assert!(matches!(
+            step_user_grid(&service, &hash, Undo, Some(bar_grid(100))),
+            LibraryResponse::Error(ProtocolError::NothingToUndo)
+        ));
+        // And forward again, in order.
+        for (seen, cues, grid) in [(100, 1, 100), (100, 1, 101), (101, 2, 101), (101, 0, 101)] {
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(seen)));
+            assert_eq!(shown_cues(&service, &hash).len(), cues, "redo to {grid}");
+            assert_eq!(shown_grid(&service, &hash).0, Some(grid));
+        }
+        assert!(matches!(
+            step_user_grid(&service, &hash, Redo, Some(bar_grid(101))),
+            LibraryResponse::Error(ProtocolError::NothingToRedo)
+        ));
+        assert_eq!(states(&service), 12, "four edits, four undos, four redos");
+    }
+
+    /// A write compares what it was computed from with what shows: cues that changed under an
+    /// unchanged grid refuse the step (`CueChanged`, with what shows), and nothing is written.
+    #[test]
+    fn a_step_against_stale_cues_is_refused_and_writes_nothing() {
+        use crate::ipc::GridStep::{Redo, Undo};
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "user_cue_stale", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        set_user_cue(&service, &hash, 0, beat(5), vec![]);
+        let before = owned_stream(&addrs).0.len();
+        for step in [Undo, Redo] {
+            let refused = step_user_grid_seeing(&service, &hash, step, Some(bar_grid(100)), vec![]);
+            assert!(
+                matches!(
+                    &refused,
+                    LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
+                        if *cues == vec![hot_cue_info(beat(5), 0)]
+                ),
+                "{step:?}: {refused:?}"
+            );
+        }
+        // A grid and cues both wrong: the grid is refused first.
+        let both = step_user_grid_seeing(&service, &hash, Undo, Some(bar_grid(5)), vec![]);
+        assert!(matches!(
+            both,
+            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+        ));
+        assert_eq!(owned_stream(&addrs).0.len(), before);
     }
 
     // ---- service facts about a subject (ADR-035 §2, ADR-039 §6.6) ---------------
@@ -8557,25 +9336,6 @@ mod tests {
             layer: LayerName::Library,
         });
         assert!(matches!(resp, LibraryResponse::FactRetracted), "{resp:?}");
-    }
-
-    #[test]
-    fn ingest_message_carries_the_warnings() {
-        use crate::ipc::IngestWarning;
-        assert_eq!(ingest_success_message(&[]), "File ingested successfully");
-        let warnings = [
-            IngestWarning::TagsUnreadable {
-                detail: "no SSND".into(),
-            },
-            IngestWarning::TagsUnreadable {
-                detail: "other".into(),
-            },
-        ];
-        assert_eq!(
-            ingest_success_message(&warnings),
-            "File ingested with warnings: tags unreadable, stored without them (no SSND); \
-             tags unreadable, stored without them (other)"
-        );
     }
 
     /// Facts without a writer have no source to state them: the ingest is refused.
@@ -9788,6 +10548,7 @@ mod tests {
             &nng_transport::unique_inproc("acid-nobody-events"),
             test_version(),
             ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
             &no_retry(),
             &retry::FakeClock::default(),
         );
@@ -9829,6 +10590,7 @@ mod tests {
             &nng_transport::unique_inproc("acid-nobody-events"),
             test_version(),
             ConversionConfig::default(),
+            IdentityLaneConfig::for_tests(),
             &no_retry(),
             &retry::FakeClock::default(),
         );
@@ -11987,12 +12749,7 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid(music_facts::BeatGrid {
-                    first_beat_ms: 500,
-                    bpm: bpm_128,
-                    beats_per_bar: 4,
-                    method: None,
-                }),
+                MusicValue::BeatGrid(music_facts::BeatGrid::new(500, bpm_128, 4)),
                 ts,
                 Operation::Assert,
                 source.clone(),
@@ -12040,12 +12797,7 @@ mod tests {
         );
         assert_eq!(
             file_result.beat_grid,
-            Some(music_facts::BeatGrid {
-                first_beat_ms: 500,
-                bpm: bpm_128,
-                beats_per_bar: 4,
-                method: None,
-            }),
+            Some(music_facts::BeatGrid::new(500, bpm_128, 4)),
             "file path: beat_grid mismatch"
         );
         assert_eq!(
@@ -12132,12 +12884,7 @@ mod tests {
                 &hash,
                 &[(
                     hash.clone(),
-                    MusicValue::BeatGrid(music_facts::BeatGrid {
-                        first_beat_ms: 200,
-                        bpm,
-                        beats_per_bar: 4,
-                        method: None,
-                    }),
+                    MusicValue::BeatGrid(music_facts::BeatGrid::new(200, bpm, 4)),
                     ts,
                     Operation::Assert,
                     source.clone(),
@@ -12145,12 +12892,7 @@ mod tests {
             );
             assert_eq!(
                 track.beat_grid,
-                Some(music_facts::BeatGrid {
-                    first_beat_ms: 200,
-                    bpm,
-                    beats_per_bar: 4,
-                    method: None,
-                })
+                Some(music_facts::BeatGrid::new(200, bpm, 4))
             );
         }
 
@@ -13944,17 +14686,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wav = dir.path().join("in.wav");
         write_test_wav(&wav, seed);
+        write_test_flac_with(path, &wav, &[]);
+    }
+
+    /// Encode the WAV at `wav` to the FLAC at `path` with the real `flac`, with `extra_args`
+    /// (a compression level, say).
+    pub(super) fn write_test_flac_with(
+        path: &std::path::Path,
+        wav: &std::path::Path,
+        extra_args: &[&str],
+    ) {
         let status = std::process::Command::new("flac")
-            .args(["-s", "-f", "-o"])
+            .args(["-s", "-f"])
+            .args(extra_args)
+            .arg("-o")
             .arg(path)
-            .arg(&wav)
+            .arg(wav)
             .status()
             .expect("flac runs");
         assert!(status.success());
     }
 
     /// Minimal valid 16-bit mono PCM WAV (0.1 s), the input of `write_test_flac`.
-    fn write_test_wav(path: &std::path::Path, seed: i16) {
+    pub(super) fn write_test_wav(path: &std::path::Path, seed: i16) {
         let samples: Vec<i16> = (0..4410i32)
             .map(|i| ((i % 100) as i16).wrapping_mul(seed))
             .collect();
@@ -14071,7 +14825,11 @@ mod tests {
     }
 
     /// Create a track whose blob is `bytes` but which has no identity facts.
-    fn seed_blob_track(service: &LibraryService, hex: &str, bytes: &[u8]) -> ContentHash {
+    pub(super) fn seed_blob_track(
+        service: &LibraryService,
+        hex: &str,
+        bytes: &[u8],
+    ) -> ContentHash {
         let hash = ContentHash::new(format!("sha256:{hex}"));
         let file_path = std::path::PathBuf::from("x.flac");
         service
@@ -14104,18 +14862,32 @@ mod tests {
             service,
             IdentityBackfillScope {
                 include_pcm,
-                include_duration: false,
+                ..Default::default()
             },
         )
     }
 
-    fn run_backfill_request_to_end(
+    pub(super) fn run_backfill_request_to_end(
         service: &LibraryService,
         scope: IdentityBackfillScope,
     ) -> IdentityBackfillStatus {
         match service.handle_request(LibraryRequest::IdentityBackfill(scope)) {
             LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::Started(_)) => {}
             other => panic!("expected a started backfill, got {other:?}"),
+        }
+        wait_for_backfill_end(service)
+    }
+
+    /// Wait until the backfill is not running, and answer how it ended (a hang guard of a
+    /// minute, never a measure of time).
+    pub(super) fn wait_for_backfill_end(service: &LibraryService) -> IdentityBackfillStatus {
+        // A driven lane has no thread: the run is worked here, on this one.
+        if service.lane_start == identity_lane::LaneStart::Driven {
+            let mut acid = None;
+            service.identity_lane.work_until_idle(
+                |item| service.work_item(item, &mut acid),
+                |end| service.end_identity_run(end),
+            );
         }
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
         loop {
@@ -14143,8 +14915,8 @@ mod tests {
     /// A run that also backfills the exact duration; it must have completed.
     fn run_duration_backfill(service: &LibraryService) -> IdentityBackfillProgress {
         let scope = IdentityBackfillScope {
-            include_pcm: false,
             include_duration: true,
+            ..Default::default()
         };
         match run_backfill_request_to_end(service, scope) {
             IdentityBackfillStatus::Done(p) => p,
@@ -14370,14 +15142,7 @@ mod tests {
 
         release_tx.send(()).unwrap();
         retire.join().unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        while matches!(
-            service.identity_backfill_status(),
-            IdentityBackfillStatus::Running(_)
-        ) {
-            assert!(Instant::now() < deadline, "backfill did not finish");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        wait_for_backfill_end(&service);
 
         assert!(
             service.resolve_hash(&hash).is_err(),
@@ -14436,6 +15201,134 @@ mod tests {
         );
     }
 
+    /// No backfill item is worked while the conversion worker holds a job: with one held,
+    /// the lane parks at the gate (the wait below returns only once it has), nothing is
+    /// done; when the job is let go the run completes.
+    #[test]
+    fn no_backfill_item_is_worked_while_a_conversion_job_is_in_hand() {
+        let (service, _dir, _acid) = make_on_demand_service();
+        let hash = seed_blob_track(&service, "gate0000000001", FIXTURE_S16_L8);
+        service
+            .conversions
+            .hold_for_test(std::path::Path::new("held.aiff"));
+
+        let started = service.handle_request(LibraryRequest::IdentityBackfill(
+            IdentityBackfillScope::default(),
+        ));
+        assert!(matches!(
+            started,
+            LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::Started(_))
+        ));
+        // A hang guard around the wait for the gate.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conversions = Arc::clone(&service.conversions);
+        std::thread::spawn(move || {
+            conversions.wait_until_gate_waits_for_test();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(120))
+            .expect("the lane never parked at the gate");
+
+        let IdentityBackfillStatus::Running(p) = service.identity_backfill_status() else {
+            panic!("the run must still be running");
+        };
+        assert_eq!((p.total, p.done), (1, 0), "{p:?}");
+        assert!(identity_facts_in_acid(&service, &hash).is_empty());
+
+        service.conversions.release_for_test();
+        let IdentityBackfillStatus::Done(p) = wait_for_backfill_end(&service) else {
+            panic!("expected Done");
+        };
+        assert_eq!((p.total, p.done, p.failed), (1, 1, 0), "{p:?}");
+        assert_eq!(identity_facts_in_acid(&service, &hash).len(), 1);
+    }
+
+    /// A lane thread that died leaves its run open; the next request, which is told the
+    /// backfill is running, starts a thread that finishes the run.
+    #[test]
+    fn a_request_finding_a_run_open_without_a_lane_thread_starts_one() {
+        let (service, _dir, _acid) = make_on_demand_service();
+        // The "dead" thread: the claim is held, so no thread is started meanwhile.
+        let dead_thread = service.identity_lane.claim_thread().unwrap();
+        let progress = IdentityBackfillProgress {
+            scope: IdentityBackfillScope::default(),
+            total: 0,
+            done: 0,
+            failed: 0,
+            skipped: 0,
+            last_error: None,
+        };
+        *service.identity_backfill.lock().unwrap() =
+            IdentityBackfillStatus::Running(progress.clone());
+        service.identity_lane.open_run(vec![]).unwrap();
+        let ask = || {
+            service.handle_request(LibraryRequest::IdentityBackfill(
+                IdentityBackfillScope::default(),
+            ))
+        };
+        assert!(matches!(
+            ask(),
+            LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::AlreadyRunning(_))
+        ));
+        assert!(matches!(
+            service.identity_backfill_status(),
+            IdentityBackfillStatus::Running(_)
+        ));
+
+        drop(dead_thread);
+        assert!(matches!(
+            ask(),
+            LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::AlreadyRunning(_))
+        ));
+        assert_eq!(
+            wait_for_backfill_end(&service),
+            IdentityBackfillStatus::Done(progress)
+        );
+    }
+
+    #[test]
+    fn one_lane_thread_works_every_run() {
+        let (service, _dir, _acid) = make_on_demand_service();
+        seed_blob_track(&service, "lane00000000001", FIXTURE_S16_L8);
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&threads);
+        *service.identity_write_hook.lock().unwrap() = Some(Box::new(move |_, _| {
+            let thread = std::thread::current();
+            seen.lock()
+                .unwrap()
+                .push((thread.id(), thread.name().map(str::to_owned)));
+        }));
+
+        run_backfill(&service, false);
+        run_backfill(&service, true);
+
+        let threads = threads.lock().unwrap();
+        assert_eq!(threads.len(), 2, "one item in each run: {threads:?}");
+        assert_eq!(threads[0], threads[1]);
+        assert_eq!(threads[0].1.as_deref(), Some("identity-lane"));
+    }
+
+    #[test]
+    fn dropping_the_service_ends_an_idle_lane_thread() {
+        let (service, _dir, _acid) = make_on_demand_service();
+        seed_blob_track(&service, "lane00000000002", FIXTURE_S16_L8);
+        run_backfill(&service, false);
+        let lane = Arc::clone(&service.identity_lane);
+
+        drop(service);
+
+        // A hang guard, not a measure of time: the thread ends when the service is gone.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            lane.wait_for_thread_to_end();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(120)).is_ok(),
+            "the lane thread outlived the service"
+        );
+    }
+
     #[test]
     fn backfill_request_while_running_reports_already_running() {
         let (service, _dir, _acid) = make_empty_service();
@@ -14451,7 +15344,7 @@ mod tests {
             IdentityBackfillStatus::Running(running.clone());
         let pcm = IdentityBackfillScope {
             include_pcm: true,
-            include_duration: false,
+            ..Default::default()
         };
         match service.handle_request(LibraryRequest::IdentityBackfill(pcm)) {
             LibraryResponse::IdentityBackfillStarted(IdentityBackfillStart::AlreadyRunning(p)) => {
@@ -15107,12 +16000,7 @@ mod tests {
             ),
             (
                 hash.clone(),
-                MusicValue::BeatGrid(music_facts::BeatGrid {
-                    first_beat_ms: 250,
-                    bpm,
-                    beats_per_bar: 4,
-                    method: None,
-                }),
+                MusicValue::BeatGrid(music_facts::BeatGrid::new(250, bpm, 4)),
             ),
             (
                 hash.clone(),

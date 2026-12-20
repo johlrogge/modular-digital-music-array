@@ -104,7 +104,7 @@ impl RunBudget {
         let playback = self.verdict;
         Self {
             verdict: Box::new(move || {
-                if capture_recording(&spool) {
+                if playback_probe::capture_recording(&spool) {
                     Verdict::Capturing
                 } else {
                     playback()
@@ -137,19 +137,6 @@ impl RunBudget {
         }
         budget
     }
-}
-
-/// Whether a session of `spool` is recording: one whose manifest says so. Cheap (a listing and a
-/// few small files), and conservative: a session whose recorder died and was not repaired yet
-/// counts too, which only keeps the import quiet.
-fn capture_recording(spool: &std::path::Path) -> bool {
-    let Ok(sessions) = std::fs::read_dir(spool) else {
-        return false;
-    };
-    sessions.filter_map(Result::ok).any(|session| {
-        wav_parts::SessionManifest::read(&session.path().join("manifest.json"))
-            .is_ok_and(|manifest| manifest.state == wav_parts::SessionState::Recording)
-    })
 }
 
 #[cfg(test)]
@@ -331,24 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn a_spool_with_a_recording_session_counts_and_one_without_does_not() {
-        let spool = TempDir::new().unwrap();
-        let finished = spool.path().join("a");
-        std::fs::create_dir(&finished).unwrap();
-        session_manifest(wav_parts::SessionState::Finished)
-            .write_atomic(&finished.join("manifest.json"))
-            .unwrap();
-        assert!(!capture_recording(spool.path()));
-
-        let recording = spool.path().join("b");
-        std::fs::create_dir(&recording).unwrap();
-        session_manifest(wav_parts::SessionState::Recording)
-            .write_atomic(&recording.join("manifest.json"))
-            .unwrap();
-        assert!(capture_recording(spool.path()));
-    }
-
-    #[test]
     fn a_budget_over_a_probe_of_a_playback_that_is_not_there_is_quiet() {
         let dir = TempDir::new().unwrap();
         let address = format!("ipc://{}", dir.path().join("no-playback.sock").display());
@@ -360,13 +329,5 @@ mod tests {
             "an unanswered playback counts as playing"
         );
         assert_eq!(run.budget(), CpuBudget::Quiet);
-    }
-
-    #[test]
-    fn a_spool_that_is_missing_or_holds_no_manifest_does_not_count() {
-        let spool = TempDir::new().unwrap();
-        std::fs::create_dir(spool.path().join("junk")).unwrap();
-        assert!(!capture_recording(spool.path()));
-        assert!(!capture_recording(&spool.path().join("no-such-spool")));
     }
 }

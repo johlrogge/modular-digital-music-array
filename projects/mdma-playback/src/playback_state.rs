@@ -1,5 +1,5 @@
 use event_protocol::PlaybackEvent;
-use media_protocol::{CanonicalHash, Transport};
+use media_protocol::{CanonicalHash, Click, Transport, UpNext};
 use music_facts::{MusicValue, StartReason, StopReason};
 use playback_primitives::{Deck, PositionMs, SessionId, SourceName};
 
@@ -106,10 +106,13 @@ pub enum PlaybackEffect {
     },
     /// Start `hash` at `at`, then play it if `then` says so: load, seek, play.
     /// The one way to start a track anywhere but its start.
+    /// `click` ticks along a beat grid while it plays (a preview's metronome);
+    /// `None` clears any earlier one.
     LoadAt {
         hash: CanonicalHash,
         at: PositionMs,
         then: Transport,
+        click: Option<Click>,
     },
     EmitEvent(PlaybackEvent),
     WriteFact {
@@ -214,8 +217,13 @@ impl PlaybackStateMachine {
     /// Play `next` now, whatever is going on (a deliberate Play now): it cannot
     /// be refused. A preview ends without going back (`resumed: None`, the held
     /// track is never reloaded) and the track it held is stopped; a playing or
-    /// paused track is stopped; idle starts a session.
-    pub fn play_now(&mut self, next: (CanonicalHash, SourceName)) -> Vec<PlaybackEffect> {
+    /// paused track is stopped; idle starts a session. With `UpNext::Replace` the
+    /// play session that was active ends and a new one starts, in this one call.
+    pub fn play_now(
+        &mut self,
+        next: (CanonicalHash, SourceName),
+        up_next: UpNext,
+    ) -> Vec<PlaybackEffect> {
         let mut effects = Vec::new();
         let stopped = match self.state.clone() {
             PlaybackState::Idle => None,
@@ -230,8 +238,26 @@ impl PlaybackStateMachine {
             }
         };
         let (hash, source) = next;
-        self.cut_to(stopped, hash, source, &mut effects);
+        if up_next == UpNext::Replace {
+            self.cut_to_new_session(stopped, hash, source, &mut effects);
+        } else {
+            self.cut_to(stopped, hash, source, &mut effects);
+        }
         effects
+    }
+
+    /// Like [`Self::cut_to`], but the session that was active ends first: the stop of the
+    /// old track belongs to it, the start of the new one to the next.
+    fn cut_to_new_session(
+        &mut self,
+        stopped: Option<CanonicalHash>,
+        hash: CanonicalHash,
+        source: SourceName,
+        effects: &mut Vec<PlaybackEffect>,
+    ) {
+        self.record_stop(stopped, effects);
+        self.maybe_end_session(effects);
+        self.start(hash, source, effects);
     }
 
     /// Record the stop of `stopped`, then start `hash` from the queue: Playing,
@@ -243,6 +269,11 @@ impl PlaybackStateMachine {
         source: SourceName,
         effects: &mut Vec<PlaybackEffect>,
     ) {
+        self.record_stop(stopped, effects);
+        self.start(hash, source, effects);
+    }
+
+    fn record_stop(&self, stopped: Option<CanonicalHash>, effects: &mut Vec<PlaybackEffect>) {
         if let Some(h) = stopped {
             // No StopEngine: LoadAndPlay below cuts immediately, and an
             // explicit stop would discard the preloaded next track.
@@ -255,7 +286,14 @@ impl PlaybackStateMachine {
                 deck: self.deck,
             }));
         }
+    }
 
+    fn start(
+        &mut self,
+        hash: CanonicalHash,
+        source: SourceName,
+        effects: &mut Vec<PlaybackEffect>,
+    ) {
         self.state = PlaybackState::Playing { hash: hash.clone() };
         self.maybe_start_session(effects);
 
@@ -310,10 +348,18 @@ impl PlaybackStateMachine {
     /// and a running preview ignore it (nothing to hold, and a second preview
     /// replaces the first and keeps what the first held). A preview is not a
     /// play: no facts, no play events, no session.
-    pub fn preview(
+    ///
+    /// It starts `from` a position (`None`: the start): a load, a seek and
+    /// then play, so no audio is heard from before `from`. That is the one way
+    /// a preview starts, with or without a `click` (the editor's metronome:
+    /// it rides the load and ticks along that grid while the preview plays).
+    /// Going back reloads the held track with no click.
+    pub fn preview_at(
         &mut self,
         hash: CanonicalHash,
         observed: Option<Observed>,
+        from: Option<PositionMs>,
+        click: Option<Click>,
     ) -> Result<Vec<PlaybackEffect>, Refusal> {
         let hold = |held: CanonicalHash, transport| match &observed {
             Some(o) if o.hash == held => Ok(BackTo::Track {
@@ -335,12 +381,14 @@ impl PlaybackStateMachine {
             transport: Transport::Playing,
             back_to,
         };
+        let start = PlaybackEffect::LoadAt {
+            hash: hash.clone(),
+            at: from.unwrap_or(PositionMs::START),
+            then: Transport::Playing,
+            click,
+        };
         Ok(vec![
-            PlaybackEffect::LoadAndPlay {
-                hash: hash.clone(),
-                // Phase 4: single source, always mdma-audio.
-                source: SourceName::audio(),
-            },
+            start,
             PlaybackEffect::EmitEvent(PlaybackEvent::PreviewStarted {
                 hash: hash.into(),
                 back_to: held,
@@ -372,6 +420,7 @@ impl PlaybackStateMachine {
                         hash: held,
                         at,
                         then: transport,
+                        click: None,
                     }],
                 )
             }
@@ -693,12 +742,14 @@ mod tests {
         effects.extend(m.skip(queued(hash_b())).unwrap());
         effects.extend(m.track_advanced(&hash_b(), hash_c()));
         effects.extend(
-            m.preview(
+            m.preview_at(
                 hash_a(),
                 Some(Observed {
                     hash: hash_c(),
                     at: PositionMs::new(5),
                 }),
+                None,
+                None,
             )
             .unwrap(),
         );
@@ -880,7 +931,7 @@ mod tests {
     fn play_now_from_idle_starts_a_session_and_loads() {
         let mut sm = PlaybackStateMachine::new();
 
-        let effects = sm.play_now(queued(hash_b()).unwrap());
+        let effects = sm.play_now(queued(hash_b()).unwrap(), UpNext::Keep);
 
         assert!(has_session_started(&effects));
         assert!(sm.session_id().is_some());
@@ -900,7 +951,7 @@ mod tests {
                 sm.pause();
             }
 
-            let effects = sm.play_now(queued(hash_b()).unwrap());
+            let effects = sm.play_now(queued(hash_b()).unwrap(), UpNext::Keep);
 
             assert!(!has_session_started(&effects), "the session goes on");
             assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_b() });
@@ -916,7 +967,7 @@ mod tests {
     fn play_now_over_a_preview_of_a_held_track_ends_it_without_going_back() {
         let mut sm = previewing_over_a(Transport::Playing);
 
-        let effects = sm.play_now(queued(hash_c()).unwrap());
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Keep);
 
         assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_c() });
         let expected: Vec<_> = [ended(hash_b(), None)]
@@ -937,10 +988,10 @@ mod tests {
     #[test]
     fn play_now_over_a_preview_of_nothing_ends_it_and_starts_a_session() {
         let mut sm = PlaybackStateMachine::new();
-        sm.preview(hash_b(), None).unwrap();
+        sm.preview_at(hash_b(), None, None, None).unwrap();
         assert_eq!(sm.session_id(), None);
 
-        let effects = sm.play_now(queued(hash_c()).unwrap());
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Keep);
 
         assert!(has_session_started(&effects));
         assert!(sm.session_id().is_some());
@@ -950,6 +1001,136 @@ mod tests {
             .chain(started_by_queue(hash_c(), source_b()))
             .collect();
         assert_eq!(without_session_events(effects), expected);
+    }
+
+    fn count_session_events(effects: &[PlaybackEffect]) -> (usize, usize) {
+        let count = |wanted_start: bool| {
+            effects
+                .iter()
+                .filter(|e| match e {
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionStarted { .. }) => wanted_start,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionEnded { .. }) => !wanted_start,
+                    _ => false,
+                })
+                .count()
+        };
+        (count(true), count(false))
+    }
+
+    /// The machine in each state a play now can find it, with a session where there is one.
+    fn machines_with_a_session() -> Vec<(&'static str, PlaybackStateMachine)> {
+        let playing = {
+            let mut sm = PlaybackStateMachine::new();
+            sm.play_queue(queued(hash_a())).unwrap();
+            sm
+        };
+        let paused = {
+            let mut sm = playing_machine();
+            sm.pause();
+            sm
+        };
+        vec![
+            ("playing", playing),
+            ("paused", paused),
+            ("previewing", previewing_over_a(Transport::Playing)),
+        ]
+    }
+
+    fn playing_machine() -> PlaybackStateMachine {
+        let mut sm = PlaybackStateMachine::new();
+        sm.play_queue(queued(hash_a())).unwrap();
+        sm
+    }
+
+    #[test]
+    fn replace_ends_the_session_and_starts_a_new_one_from_every_state_with_one() {
+        for (label, mut sm) in machines_with_a_session() {
+            let before = sm.session_id().cloned();
+            assert!(before.is_some(), "{label}: a session was active");
+
+            let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+
+            assert_eq!(count_session_events(&effects), (1, 1), "{label}");
+            let at = |f: fn(&PlaybackEffect) -> bool| effects.iter().position(f).unwrap();
+            let stopped = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped { .. })
+                )
+            });
+            let ended = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionEnded { .. })
+                )
+            });
+            let started = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::SessionStarted { .. })
+                )
+            });
+            let track_started = at(|e| {
+                matches!(
+                    e,
+                    PlaybackEffect::EmitEvent(PlaybackEvent::TrackStarted { .. })
+                )
+            });
+            assert!(
+                stopped < ended && ended < started && started < track_started,
+                "{label}: stop, session end, session start, track start in that order"
+            );
+            let ended = effects.iter().find_map(|e| match e {
+                PlaybackEffect::EmitEvent(PlaybackEvent::SessionEnded { id }) => Some(id.clone()),
+                _ => None,
+            });
+            assert_eq!(
+                ended, before,
+                "{label}: the old session is the one that ended"
+            );
+            assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_c() });
+        }
+    }
+
+    #[test]
+    fn replace_from_idle_only_starts_a_session() {
+        let mut sm = PlaybackStateMachine::new();
+
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+
+        assert_eq!(count_session_events(&effects), (1, 0));
+        assert!(sm.session_id().is_some());
+    }
+
+    #[test]
+    fn replace_over_a_preview_of_nothing_only_starts_a_session() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.preview_at(hash_b(), None, None, None).unwrap();
+
+        let effects = sm.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+
+        assert_eq!(count_session_events(&effects), (1, 0));
+    }
+
+    #[test]
+    fn replace_leaves_the_same_play_facts_as_keep() {
+        for (label, replacing) in machines_with_a_session() {
+            let mut replacing = replacing;
+            let mut keeping = machines_with_a_session()
+                .into_iter()
+                .find(|(l, _)| *l == label)
+                .unwrap()
+                .1;
+
+            let replaced = replacing.play_now(queued(hash_c()).unwrap(), UpNext::Replace);
+            let kept = keeping.play_now(queued(hash_c()).unwrap(), UpNext::Keep);
+
+            assert_eq!(
+                without_session_events(replaced),
+                without_session_events(kept),
+                "{label}"
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1621,7 +1802,8 @@ mod tests {
         if transport == Transport::Paused {
             sm.pause();
         }
-        sm.preview(hash_b(), seen(hash_a(), 90_000)).unwrap();
+        sm.preview_at(hash_b(), seen(hash_a(), 90_000), None, None)
+            .unwrap();
         sm
     }
 
@@ -1634,7 +1816,7 @@ mod tests {
     fn preview_from_idle_holds_nothing() {
         let mut sm = PlaybackStateMachine::new();
 
-        let effects = sm.preview(hash_b(), None).unwrap();
+        let effects = sm.preview_at(hash_b(), None, None, None).unwrap();
 
         assert_eq!(
             sm.state(),
@@ -1647,9 +1829,11 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                PlaybackEffect::LoadAndPlay {
+                PlaybackEffect::LoadAt {
                     hash: hash_b(),
-                    source: source_b()
+                    at: PositionMs::START,
+                    then: Transport::Playing,
+                    click: None,
                 },
                 started(hash_b(), None),
             ]
@@ -1657,11 +1841,13 @@ mod tests {
     }
 
     #[test]
-    fn preview_from_playing_holds_the_track_its_position_and_that_it_played() {
+    fn preview_at_a_position_loads_seeks_then_plays_and_holds_what_a_plain_preview_holds() {
         let mut sm = PlaybackStateMachine::new();
         sm.play_queue(queued(hash_a())).unwrap();
 
-        let effects = sm.preview(hash_b(), seen(hash_a(), 90_000)).unwrap();
+        let effects = sm
+            .preview_at(hash_b(), seen(hash_a(), 90_000), Some(at(30_000)), None)
+            .unwrap();
 
         assert_eq!(
             sm.state(),
@@ -1674,9 +1860,99 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                PlaybackEffect::LoadAndPlay {
+                PlaybackEffect::LoadAt {
                     hash: hash_b(),
-                    source: source_b()
+                    at: at(30_000),
+                    then: Transport::Playing,
+                    click: None,
+                },
+                started(hash_b(), Some(hash_a())),
+            ]
+        );
+    }
+
+    fn click() -> Click {
+        Click::try_new(250, 12_800, 4).unwrap()
+    }
+
+    #[test]
+    fn a_preview_with_a_click_carries_it_to_the_load_at_the_position() {
+        let mut sm = PlaybackStateMachine::new();
+        let effects = sm
+            .preview_at(hash_b(), None, Some(at(30_000)), Some(click()))
+            .unwrap();
+        assert_eq!(
+            effects[0],
+            PlaybackEffect::LoadAt {
+                hash: hash_b(),
+                at: at(30_000),
+                then: Transport::Playing,
+                click: Some(click()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_preview_with_a_click_and_no_position_starts_at_the_start() {
+        let mut sm = PlaybackStateMachine::new();
+        let effects = sm.preview_at(hash_b(), None, None, Some(click())).unwrap();
+        assert_eq!(
+            effects[0],
+            PlaybackEffect::LoadAt {
+                hash: hash_b(),
+                at: PositionMs::START,
+                then: Transport::Playing,
+                click: Some(click()),
+            }
+        );
+    }
+
+    #[test]
+    fn going_back_from_a_clicking_preview_reloads_the_held_track_without_a_click() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.play_queue(queued(hash_a())).unwrap();
+        sm.preview_at(
+            hash_b(),
+            seen(hash_a(), 90_000),
+            Some(at(1_000)),
+            Some(click()),
+        )
+        .unwrap();
+        let effects = sm.end_preview();
+        assert!(
+            effects.iter().any(|e| matches!(
+                e,
+                PlaybackEffect::LoadAt { hash, click: None, .. } if *hash == hash_a()
+            )),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn preview_from_playing_holds_the_track_its_position_and_that_it_played() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.play_queue(queued(hash_a())).unwrap();
+
+        let effects = sm
+            .preview_at(hash_b(), seen(hash_a(), 90_000), None, None)
+            .unwrap();
+
+        assert_eq!(
+            sm.state(),
+            &PlaybackState::Previewing {
+                hash: hash_b(),
+                transport: Transport::Playing,
+                back_to: held(hash_a(), 90_000, Transport::Playing),
+            }
+        );
+        assert_eq!(
+            effects,
+            vec![
+                PlaybackEffect::LoadAt {
+                    hash: hash_b(),
+                    at: PositionMs::START,
+                    then: Transport::Playing,
+                    click: None,
                 },
                 started(hash_b(), Some(hash_a())),
             ]
@@ -1689,7 +1965,8 @@ mod tests {
         sm.play_queue(queued(hash_a())).unwrap();
         sm.pause();
 
-        sm.preview(hash_b(), seen(hash_a(), 12_000)).unwrap();
+        sm.preview_at(hash_b(), seen(hash_a(), 12_000), None, None)
+            .unwrap();
 
         assert_eq!(
             sm.state(),
@@ -1706,7 +1983,9 @@ mod tests {
         let mut sm = previewing_over_a(Transport::Playing);
 
         // What is observed now is the first preview's, not the held track's.
-        let effects = sm.preview(hash_c(), seen(hash_b(), 5_000)).unwrap();
+        let effects = sm
+            .preview_at(hash_c(), seen(hash_b(), 5_000), None, None)
+            .unwrap();
 
         assert_eq!(
             sm.state(),
@@ -1719,9 +1998,11 @@ mod tests {
         assert_eq!(
             effects,
             vec![
-                PlaybackEffect::LoadAndPlay {
+                PlaybackEffect::LoadAt {
                     hash: hash_c(),
-                    source: source_a()
+                    at: PositionMs::START,
+                    then: Transport::Playing,
+                    click: None,
                 },
                 started(hash_c(), Some(hash_a())),
             ]
@@ -1731,9 +2012,10 @@ mod tests {
     #[test]
     fn previewing_again_over_nothing_still_holds_nothing() {
         let mut sm = PlaybackStateMachine::new();
-        sm.preview(hash_b(), None).unwrap();
+        sm.preview_at(hash_b(), None, None, None).unwrap();
 
-        sm.preview(hash_c(), seen(hash_b(), 7_000)).unwrap();
+        sm.preview_at(hash_c(), seen(hash_b(), 7_000), None, None)
+            .unwrap();
 
         assert!(matches!(
             sm.state(),
@@ -1757,7 +2039,8 @@ mod tests {
                 PlaybackEffect::LoadAt {
                     hash: hash_a(),
                     at: at(90_000),
-                    then: Transport::Playing
+                    then: Transport::Playing,
+                    click: None,
                 },
                 ended(hash_b(), Some(hash_a())),
             ]
@@ -1774,14 +2057,15 @@ mod tests {
         assert!(effects.contains(&PlaybackEffect::LoadAt {
             hash: hash_a(),
             at: at(90_000),
-            then: Transport::Paused
+            then: Transport::Paused,
+            click: None,
         }));
     }
 
     #[test]
     fn back_from_a_preview_over_nothing_stops() {
         let mut sm = PlaybackStateMachine::new();
-        sm.preview(hash_b(), None).unwrap();
+        sm.preview_at(hash_b(), None, None, None).unwrap();
 
         let effects = sm.end_preview();
 
@@ -1818,7 +2102,7 @@ mod tests {
     #[test]
     fn a_stale_end_of_a_replaced_preview_does_nothing() {
         let mut sm = previewing_over_a(Transport::Playing);
-        sm.preview(hash_c(), None).unwrap();
+        sm.preview_at(hash_c(), None, None, None).unwrap();
 
         // The poll saw `b` finish, but `c` is the preview now.
         let effects = sm.preview_finished(&hash_b());
@@ -1860,7 +2144,7 @@ mod tests {
     #[test]
     fn stop_while_previewing_over_nothing_writes_no_facts() {
         let mut sm = PlaybackStateMachine::new();
-        sm.preview(hash_b(), None).unwrap();
+        sm.preview_at(hash_b(), None, None, None).unwrap();
 
         let effects = sm.stop();
 
@@ -1925,7 +2209,10 @@ mod tests {
             }
             let before = sm.state().clone();
 
-            assert_eq!(sm.preview(hash_b(), None), Err(Refusal::PositionUnknown));
+            assert_eq!(
+                sm.preview_at(hash_b(), None, None, None),
+                Err(Refusal::PositionUnknown)
+            );
             assert_eq!(sm.state(), &before);
         }
     }
@@ -1939,7 +2226,7 @@ mod tests {
         let before = sm.state().clone();
 
         assert_eq!(
-            sm.preview(hash_c(), seen(hash_b(), 5_000)),
+            sm.preview_at(hash_c(), seen(hash_b(), 5_000), None, None),
             Err(Refusal::PositionUnknown)
         );
         assert_eq!(sm.state(), &before);
@@ -1948,9 +2235,9 @@ mod tests {
     #[test]
     fn a_preview_over_idle_or_a_preview_needs_no_observation() {
         let mut idle = PlaybackStateMachine::new();
-        assert!(idle.preview(hash_b(), None).is_ok());
+        assert!(idle.preview_at(hash_b(), None, None, None).is_ok());
         assert!(
-            idle.preview(hash_c(), None).is_ok(),
+            idle.preview_at(hash_c(), None, None, None).is_ok(),
             "a preview over a preview"
         );
     }
@@ -1959,8 +2246,10 @@ mod tests {
     fn previews_write_no_play_facts_and_no_play_events() {
         let mut sm = PlaybackStateMachine::new();
         sm.play_queue(queued(hash_a())).unwrap();
-        let mut effects = sm.preview(hash_b(), seen(hash_a(), 90_000)).unwrap();
-        effects.extend(sm.preview(hash_c(), None).unwrap());
+        let mut effects = sm
+            .preview_at(hash_b(), seen(hash_a(), 90_000), None, None)
+            .unwrap();
+        effects.extend(sm.preview_at(hash_c(), None, None, None).unwrap());
         effects.extend(sm.pause());
         effects.extend(sm.resume());
         effects.extend(sm.end_preview());
@@ -1981,7 +2270,7 @@ mod tests {
     fn a_preview_from_idle_starts_no_session() {
         let mut sm = PlaybackStateMachine::new();
 
-        sm.preview(hash_b(), None).unwrap();
+        sm.preview_at(hash_b(), None, None, None).unwrap();
 
         assert_eq!(sm.session_id(), None);
     }
@@ -1992,7 +2281,8 @@ mod tests {
         sm.play_queue(queued(hash_a())).unwrap();
         let session = sm.session_id().cloned();
 
-        sm.preview(hash_b(), seen(hash_a(), 1_000)).unwrap();
+        sm.preview_at(hash_b(), seen(hash_a(), 1_000), None, None)
+            .unwrap();
         assert_eq!(sm.session_id(), session.as_ref());
         sm.end_preview();
         assert_eq!(sm.session_id(), session.as_ref());
@@ -2029,7 +2319,7 @@ mod tests {
         let mut sm = previewing_over_a(Transport::Playing);
         sm.pause();
 
-        sm.preview(hash_c(), None).unwrap();
+        sm.preview_at(hash_c(), None, None, None).unwrap();
 
         assert!(matches!(
             sm.state(),
