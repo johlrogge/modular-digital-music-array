@@ -98,6 +98,9 @@ export interface ApiGrid {
   beats_per_bar: number;
   /** The stored anchor (beat 0), signed: negative when it lies before the track. */
   first_beat_ms: number;
+  /** The exact tempo in billionths of a BPM and the exact anchor in nanoseconds (an edit's expect sends them back). */
+  nano_bpm: number;
+  first_beat_ns: number;
   /** The lattice index of beat 1 (an edit's expect names it with the anchor). */
   beat_one: number;
   /** Where beat 1 is (the time of lattice index beat_one); signed. */

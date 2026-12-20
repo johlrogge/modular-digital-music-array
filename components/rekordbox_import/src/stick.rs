@@ -574,10 +574,7 @@ mod tests {
         let read = read_stick_files(&files).unwrap();
         assert_eq!(read.tracks.len(), 2);
         assert!(read.warnings.is_empty(), "{:?}", read.warnings);
-        assert!(
-            !read.tracks[0].track.tempo.anchors().is_empty(),
-            "the grid is read"
-        );
+        assert!(!read.tracks[0].track.tempo.is_empty(), "the grid is read");
         assert_eq!(
             read.tracks[0].track.my_tags.len(),
             1,

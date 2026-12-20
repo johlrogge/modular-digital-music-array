@@ -85,6 +85,10 @@ pub struct ApiGrid {
     /// The grid's anchor, as stored (beat 0; signed, may lie before the track). It is what an edit's
     /// `expect` sends back.
     pub first_beat_ms: i32,
+    /// The exact tempo, in billionths of a BPM, and the exact anchor, in nanoseconds
+    /// (ADR-069): what an edit's `expect` sends back so a fine grid compares exactly.
+    pub nano_bpm: u64,
+    pub first_beat_ns: i64,
     /// The lattice index of beat 1 (what an edit's `expect` sends back with the anchor).
     pub beat_one: i32,
     /// Where beat 1 (the downbeat bar 1 starts on) is: the time of lattice index `beat_one`. May be
@@ -130,6 +134,8 @@ impl ApiGrid {
             bpm_hundredths: grid.bpm().as_hundredths(),
             beats_per_bar: grid.beats_per_bar().get(),
             first_beat_ms: grid.first_beat_ms(),
+            nano_bpm: grid.nano_bpm().get(),
+            first_beat_ns: grid.first_beat_ns(),
             beat_one: grid.beat_one(),
             beat_one_ms: i32::try_from(beat_one_ms).unwrap_or(if beat_one_ms < 0 {
                 i32::MIN
@@ -267,6 +273,8 @@ mod tests {
                     "bpm_hundredths": 12000,
                     "beats_per_bar": 4,
                     "first_beat_ms": 100,
+                    "nano_bpm": 120_000_000_000_u64,
+                    "first_beat_ns": 100_000_000,
                     "beat_one": 0,
                     "beat_one_ms": 100,
                     "first_beat_number": 0,

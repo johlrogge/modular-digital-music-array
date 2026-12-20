@@ -63,6 +63,7 @@ tempfile = { workspace = true }
 cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.5.0" }
 library-scan = { workspace = true, features = ["test-support"] }
 mdma-client = { workspace = true, features = ["test-support"] }
+music-primitives = { workspace = true }
 nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }

@@ -856,7 +856,8 @@ mod enrich_tests {
                 first_beat_ms,
                 Bpm::from_f32(128.0).unwrap(),
                 4,
-            ))),
+            )))
+            .into(),
             cues: rekordbox_xml::Cues::Stated(vec![PositionMark {
                 name: String::new(),
                 mark_type: 0,
@@ -1118,7 +1119,7 @@ mod enrich_tests {
         ));
         let mut second = first.clone();
         second.inizio_seconds += 60.1;
-        track.tempo = TempoSet::new(vec![first, second]);
+        track.tempo = TempoSet::new(vec![first, second]).into();
         track
     }
 
@@ -2451,11 +2452,8 @@ mod enrich_tests {
             lib.seed(
                 &hash(),
                 MusicValue::BeatGrid(BeatGrid {
-                    first_beat_ms: first,
-                    bpm: Bpm::from_f32(128.0).unwrap(),
-                    beats_per_bar: 4,
                     beat_one,
-                    method: None,
+                    ..BeatGrid::new(first, Bpm::from_f32(128.0).unwrap(), 4)
                 }),
                 library_ipc_client::user_fact_source("0"),
             );

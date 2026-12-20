@@ -6868,6 +6868,7 @@ dependencies = [
  "music-primitives",
  "playback-primitives",
  "pretty_assertions",
+ "proptest",
  "rstest",
  "serde",
  "serde_json",
@@ -7977,6 +7978,7 @@ version = "0.66.0"
 dependencies = [
  "cdj-media",
  "music-facts",
+ "music-primitives",
  "pretty_assertions",
  "proptest",
  "rekordbox-roundtrip",
@@ -8865,6 +8867,7 @@ dependencies = [
  "library-search",
  "mdma-client",
  "music-facts",
+ "music-primitives",
  "nng-transport",
  "pioneer-export",
  "pioneer-import",
@@ -8900,6 +8903,7 @@ name = "rekordbox-roundtrip"
 version = "0.11.1"
 dependencies = [
  "music-facts",
+ "music-primitives",
  "pretty_assertions",
  "proptest",
  "rekordbox-xml",

@@ -14,7 +14,7 @@ use axum::{
 };
 use library_ipc_client::{
     same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind,
-    DeleteTarget, GridBy, GridStep, HotSlot, ProtocolError, TrackInfo,
+    DeleteTarget, FineLattice, GridBy, GridStep, HotSlot, NanoBpm, ProtocolError, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
 use serde::Deserialize;
@@ -31,6 +31,12 @@ pub struct ExpectedGrid {
     /// The lattice index of beat 1; absent is 0 (a browser that predates it).
     #[serde(default)]
     beat_one: i32,
+    /// The exact tempo and anchor (ADR-069) of a grid that states them; absent for a legacy
+    /// grid, which converts exactly.
+    #[serde(default)]
+    nano_bpm: Option<NanoBpm>,
+    #[serde(default)]
+    first_beat_ns: Option<i64>,
 }
 
 impl ExpectedGrid {
@@ -47,6 +53,13 @@ impl ExpectedGrid {
             beats_per_bar: self.beats_per_bar,
             beat_one: self.beat_one,
             method: None,
+            // A page that predates the fine keys sends neither, and compares as legacy.
+            fine: FineLattice::from_parts(
+                self.nano_bpm,
+                self.first_beat_ns,
+                bpm,
+                self.first_beat_ms,
+            ),
         })
     }
 }
@@ -415,6 +428,33 @@ mod tests {
         json!({"first_beat_ms": first_beat_ms, "bpm_hundredths": 12000, "beats_per_bar": 4})
     }
 
+    /// ADR-069: the browser sends the exact tempo and anchor back when the node stated them, and
+    /// a legacy grid (no fine fields) is compared as its exact conversion.
+    #[test]
+    fn an_expected_grid_compares_in_fine_units() {
+        let fine: ExpectedGrid = serde_json::from_value(json!({
+            "first_beat_ms": 520, "bpm_hundredths": 8122, "beats_per_bar": 4,
+            "nano_bpm": 81_216_600_000_u64, "first_beat_ns": 520_300_000_i64,
+        }))
+        .unwrap();
+        let shown = fine.info().unwrap();
+        assert!(same_lattice(Some(&shown), Some(&shown)));
+        let legacy: ExpectedGrid = serde_json::from_value(seen(520)).unwrap();
+        assert!(
+            !same_lattice(Some(&legacy.info().unwrap()), Some(&shown)),
+            "a legacy 520 ms / 81.22 is not the fine 520.3 ms / 81.2166 grid"
+        );
+        let on_ms: ExpectedGrid = serde_json::from_value(json!({
+            "first_beat_ms": 100, "bpm_hundredths": 12000, "beats_per_bar": 4,
+            "nano_bpm": 120_000_000_000_u64, "first_beat_ns": 100_000_000_i64,
+        }))
+        .unwrap();
+        assert!(same_lattice(
+            Some(&on_ms.info().unwrap()),
+            Some(&grid_at(100))
+        ));
+    }
+
     /// A library holding one track, `sha256:aa`, with `shown` as its grid; `set` answers every
     /// `SetUserGrid` (and is told what was sent).
     fn library(
@@ -699,6 +739,37 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(res).await["cues"][0]["at_ms"], 1200);
+    }
+
+    /// ADR-069: a page that sends only the legacy fields has not seen a fine grid's sub-ms
+    /// anchor. Its edit is refused with 409 (and sends nothing), until it echoes the fine keys.
+    #[tokio::test]
+    async fn a_legacy_only_expect_against_a_fine_shown_grid_is_refused_and_sends_nothing() {
+        let fine = BeatGridInfo::from_lattice(
+            &grid_at(100).grid().unwrap().with_first_beat_ns(100_300_000),
+        );
+        let (gw, sent) = library(Some(fine), set_shown(100, GridBy::User));
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": 1, "expect": seen(100)}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(res).await["grid"]["first_beat_ns"], 100_300_000);
+        assert!(sent.lock().unwrap().is_empty(), "nothing is written");
+        // The same edit with the fine keys echoed is the grid shown.
+        let mut saw = seen(100);
+        saw["nano_bpm"] = json!(120_000_000_000_u64);
+        saw["first_beat_ns"] = json!(100_300_000);
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": "nudge", "ms": 1, "expect": saw}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(sent.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -10,8 +10,8 @@ mod value;
 pub use lifecycle::{Lifecycle, LifecycleDecodeError, LIFECYCLE_KEY};
 pub use mark::{Mark, MarkFilter, MarkName, MarkNameError, StoredMark};
 pub use music_primitives::{
-    Bpm, BpmError, CanonicalHash, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, PitchClass,
-    RecordingId, TrackRole, TrackRoleError,
+    Bpm, BpmError, CanonicalHash, EnergyLevel, EnergyLevelError, Key, KeyError, Mode, NanoBpm,
+    PitchClass, RecordingId, TrackRole, TrackRoleError,
 };
 pub use open::{
     display_known, display_open, display_unknown, dotted_service_value, FactTag, OpenMusicFact,
@@ -24,6 +24,7 @@ pub use service::{
 pub use source::{EmptyNameError, FactSource, Origin, OriginKind, SourceIdentity, ToolName};
 pub use subject::{Subject, SubjectParseError};
 pub use value::{
-    AlbumArtPresence, BeatGrid, CueKind, FactKind, GridMethod, GridStep, GridStepMark, HotSlot,
-    MusicFormat, MusicValue, NoSuchHotSlot, StartReason, StopReason, UnknownFactKind,
+    AlbumArtPresence, BeatGrid, CueKind, FactKind, FineLattice, GridMethod, GridPrecision,
+    GridStep, GridStepMark, HotSlot, MusicFormat, MusicValue, NoSuchHotSlot, StartReason,
+    StopReason, UnknownFactKind,
 };

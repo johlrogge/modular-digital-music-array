@@ -2997,7 +2997,7 @@ mod tests {
                 bitrate: None,
                 sample_rate: None,
                 location: loc_mixed.clone(),
-                tempo: TempoSet::default(),
+                tempo: TempoSet::default().into(),
                 rating: 0,
                 cues: Default::default(),
                 ..Default::default()

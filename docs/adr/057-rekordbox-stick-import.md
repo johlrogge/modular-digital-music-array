@@ -17,6 +17,7 @@ Accepted, 2026-12-10 (Joakim).
   - ADR-052: file tags win for title and artist.
   - ADR-056: tests prefer memory over disk.
 - **Issues:** #200 (import rekordbox analysis from a Pioneer USB stick), #205 (finer BPM precision; grids from ANLZ).
+- **Amended by ADR-069 (beat grids at rekordbox precision), 2026-12-20:** the Precision section (decision 8): the stick states whole ms and hundredths per beat, and MDMA stores the fitted grid in ns and nBPM; a grid is constant when one lattice has every listed beat on its ms. Planned for the comparison: beat lists at stick precision (ADR-069 §5).
 - **Amended 2026-12-10 (Joakim): the node is the primary target; one rekordbox source; the grid records its method.** "I want the stick import to work from plugging into mdma, via mdma_usb."
 
   - **Release 2 (node, Drives page) is the main way in; release 1 (laptop CLI) stays, and uploads audio too.** Both run one per-track pipeline over the same component. Release 1 is merged (S0, fe4da806).
