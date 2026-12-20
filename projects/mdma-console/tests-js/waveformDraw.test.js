@@ -69,15 +69,21 @@ Deno.test("zoom: a band below the silence floor draws nothing", () => {
   eq(ctx.ops.length, 2); // the background and the red layer
 });
 
-Deno.test("overview: stacked from the bottom, low first, each band's height times its overview gain", () => {
+Deno.test("overview: stacked from the bottom, low first, the track scaled so its loudest columns fill the strip", () => {
   const ctx = fakeCtx();
-  // E = [0.25, 0.0625]: heights 0.5 and 0.25; x 0.5 = 0.25 and 0.125 of 40 px = 10 and 5 px
+  // E = [0.25, 0.0625]: heights 0.5 and 0.25; x 0.5 = 0.25 and 0.125, total 0.375, scaled to 1: 2/3 and 1/3 of 40 px = 27 and 13 px
   renderColumns(ctx, cols([1], [0.25, 0.0625]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 40 }, "overview");
   eq(ctx.ops, [
     ["fillRect", BG, 0, 0, 1, 40],
-    ["fillRect", "#ff0000", 0, 30, 1, 10],
-    ["fillRect", "#0000ff", 0, 25, 1, 5],
+    ["fillRect", "#ff0000", 0, 13, 1, 27],
+    ["fillRect", "#0000ff", 0, 0, 1, 13],
   ]);
+});
+
+Deno.test("zoom: not normalised per track", () => {
+  const ctx = fakeCtx();
+  renderColumns(ctx, cols([1], [0.25, 0.0625]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 40 }, "zoom");
+  eq(ctx.ops[1], ["fillRect", "#ff0000", 0, 10, 1, 20]); // 0.5 of 40, as before
 });
 
 Deno.test("overview: a silent band takes no room and a column that would overflow is shrunk to fit", () => {

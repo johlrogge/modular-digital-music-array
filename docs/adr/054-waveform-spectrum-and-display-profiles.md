@@ -209,6 +209,22 @@ Each cell is `g / p — CV MAE` (PWV7 bytes of 127, 5-fold by track); **bold** i
 
 **Overview, stacked mono.** The overview draws per column, from the baseline up (low at the bottom, each band on top of the one below), one-sided: each band's height is `overview_gain × h(mean E)`, where `h` is the same curve as the zoom and `E` is the column's mean energy (the spectrum folds a column as the mean of the linear energies of its entries, not a peak-hold, as rekordbox's PWV6 does). There is no other per-band treatment. The `overview_gain` is rekordbox's PWV6 per-band gain, of the rekordbox band the band targets: lows 0.51, mid-region bands 0.64, highs 1.88 (a single least-squares scale for the three would be 1.40; the per-band gains replace the earlier fixed sum of 1.5, which is gone). A column whose stack still passes the strip is shrunk to fit with the proportions kept. In 4-band profiles both middle bands get the mid overview gain (0.64), so the mid region stacks taller than rekordbox's single mid. The zoomed view stays mirrored and layered, low at the back and high in front, for every profile.
 
+### Calibration 2026-12-20: what rekordbox draws
+
+The 2026-12-19 fit reproduces rekordbox's stored bytes, but rekordbox does not draw a byte at byte/127. The scale was measured from real rekordbox screenshots, decoded and aligned to PWV7 by cross-correlation (r 0.92).
+
+- **Zoom (mirrored, layered).** Rekordbox draws low at about 1.4 × byte/127 (clipped at full height, often) and mid at about 1.23 ×. High is a thin core at about 0.7–0.9 × and only loosely tied to the byte, so there is no evidence to change it.
+- **Overview (stacked).** Rekordbox draws per-band weighted stacks (about 1 / 0.56 / 0.4 on PWV6) and normalises per track, so the whole track fills the strip.
+
+MDMA now uses:
+- Zoom gains: every profile's low-region band gain ×1.44 and mid-region band gain ×1.23 (low mid and high mid of 4-band profiles count as mid-region); high gains and all exponents unchanged; the `min(1, …)` clip stays. `cdj-3` becomes low 1.40, mid 2.80, high 11.9. The tables above (and their CV MAE, which is in bytes) show the 2026-12-19 fit; the built gains are scaled as stated.
+- Overview gains on `h(mean E)`, by region for every profile: low 1.0, mid 0.5, high 2.0 (mid 0.5 rather than 0.6: closer to rekordbox's thin amber rim).
+- Per-track overview normalisation: one factor per track so the 99th percentile of the columns' stack totals fills the strip; columns above it shrink proportionally (as overflow already did). It is presentation scaling in the browser (`overviewScale`), using the columns it already has.
+
+This partly supersedes "no per-track normalisation" above: that still holds for the zoom, which stays fixed-scale; the overview is now normalised per track. The CDJ export is untouched.
+
+Open: rekordbox's exact per-track rule, and its white (high) drawing.
+
 **API.** `GET /api/waveform/profiles` adds, per profile, `silence_floor` (1e-5), and per band `gain`, `exponent` and `overview_gain`; the browser derives nothing else.
 
 ## Alternatives considered

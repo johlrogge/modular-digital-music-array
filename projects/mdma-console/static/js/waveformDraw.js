@@ -3,7 +3,7 @@
 // Nothing here touches the page: the functions take a 2D context (a fake one in the tests), a storage
 // getter or plain values. The strip is always dark, like a CDJ screen, in both themes.
 import { browserStorage, pref } from "./storage.js";
-import { displayEnergy, layeredHeights, stackedHeights, durationOf } from "./waveformLogic.js";
+import { displayEnergy, layeredHeights, stackedHeights, stackTotal, overviewScale, durationOf } from "./waveformLogic.js";
 
 /**
  * @typedef {import("./storage.js").Store} Store
@@ -38,12 +38,13 @@ const centred = (h, height) => {
  * @param {WaveformProfile["bands"]} bands
  * @param {"zoom" | "overview"} mode
  * @param {number} height
+ * @param {number} scale the track's overview scale (overview only)
  * @returns {([number, number] | null)[]}
  */
-function columnRects(heights, bands, mode, height) {
+function columnRects(heights, bands, mode, height, scale) {
   if (mode === "zoom") return heights.map((h) => centred(h * height, height));
   let below = 0;
-  return stackedHeights(heights, bands).map((part) => {
+  return stackedHeights(heights, bands, scale).map((part) => {
     const [bottom, top] = [Math.round(below * height), Math.round((below + part) * height)];
     below += part;
     return top > bottom ? [height - top, top - bottom] : null;
@@ -64,11 +65,14 @@ export function renderColumns(ctx, cols, profile, { width, height }, mode) {
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
   const n = Math.min(cols.columns, width);
-  const rects = [];
+  const heights = [];
   for (let c = 0; c < n; c++) {
     const energy = displayEnergy(profile.weights, cols.bands.subarray(c * cols.bandCount, (c + 1) * cols.bandCount));
-    rects.push(columnRects(layeredHeights(energy, profile.bands, profile.silence_floor), profile.bands, mode, height));
+    heights.push(layeredHeights(energy, profile.bands, profile.silence_floor));
   }
+  // Only the overview is normalised per track: its columns are the whole track. The zoom keeps its fixed scale.
+  const scale = mode === "overview" ? overviewScale(heights.map((h) => stackTotal(h, profile.bands))) : 1;
+  const rects = heights.map((h) => columnRects(h, profile.bands, mode, height, scale));
   for (let d = 0; d < profile.bands.length; d++) {
     ctx.fillStyle = profile.bands[d].colour;
     for (let c = 0; c < n; c++) {

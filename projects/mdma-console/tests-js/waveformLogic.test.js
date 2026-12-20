@@ -1,6 +1,6 @@
 // The overview waveform from spectrum tiles (ADR-054 sections 1.3, 4.6, 5): code table, level choice, tile list,
 // columns on one time axis, display energies, the layered heights. Pure; synthetic bytes only.
-import { codeTable, pickLevel, tilesCovering, columnsOf, durationOf, displayEnergy, bandHeight, layeredHeights, stackedHeights } from "../static/js/waveformLogic.js";
+import { codeTable, pickLevel, tilesCovering, columnsOf, durationOf, displayEnergy, bandHeight, layeredHeights, stackedHeights, overviewScale } from "../static/js/waveformLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -285,4 +285,29 @@ Deno.test("stacked heights: a column whose stack would pass the strip is shrunk 
   near(h[0], 0.4);
   near(h[2], 0.2);
   eq(stackedHeights([0, 0, 0], ones), [0, 0, 0]);
+});
+
+Deno.test("stacked heights: a track scale multiplies the stack before the shrink-to-fit", () => {
+  const ones = [{ overview_gain: 1 }, { overview_gain: 1 }];
+  const h = stackedHeights([0.2, 0.1], ones, 2);
+  near(h[0], 0.4);
+  near(h[1], 0.2);
+  const over = stackedHeights([0.4, 0.2], ones, 4); // 2.4 shrunk to 1, proportions kept
+  near(over[0], 2 / 3);
+  near(over[1], 1 / 3);
+});
+
+Deno.test("overview scale: the 99th percentile of the column totals maps to 1, the shape is kept", () => {
+  const totals = Array.from({ length: 100 }, (_, i) => (i + 1) / 1000); // 0.001 .. 0.1
+  const s = overviewScale(totals);
+  near(s * 0.099, 1); // the 99th of 100
+  near((s * 0.05) / (s * 0.1), 0.5);
+  const spike = [...Array.from({ length: 99 }, () => 0.2), 5]; // one loud outlier does not set the scale
+  near(overviewScale(spike), 5);
+});
+
+Deno.test("overview scale: a silent or empty track gives a finite scale", () => {
+  eq(overviewScale([0, 0, 0]), 1);
+  eq(overviewScale([]), 1);
+  eq(Number.isFinite(overviewScale([NaN, 0])), true);
 });

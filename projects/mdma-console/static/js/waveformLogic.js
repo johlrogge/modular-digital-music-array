@@ -133,7 +133,7 @@ export function displayEnergy(weights, column) {
 /**
  * One band's height as a fraction of H (ADR-054 section 5): min(1, gain * E^exponent), and 0 below the silence
  * floor (so a negative or NaN energy, which fail `>=`, draws nothing). The constants are the node's (the
- * profile's band curve); a fixed power law of the band's energy, never normalised per track.
+ * profile's band curve); a fixed power law of the band's energy; the zoom is never normalised per track (the overview is, see overviewScale).
  * @param {{ gain: number, exponent: number }} curve
  * @param {number} energy E_d
  * @param {number} floor the silence floor (linear energy, above zero)
@@ -153,13 +153,31 @@ export const layeredHeights = (energies, curves, floor) => energies.map((e, d) =
  * The overview's stacked column (ADR-054 section 5): the bands' heights stacked low to high from the baseline,
  * each as a fraction of the strip: its height from the column's MEAN energy times its own overview gain (the
  * node's, rekordbox's per-band preview gain), nothing else. A column whose stack would pass the strip is shrunk
- * to fit, keeping the proportions.
+ * to fit, keeping the proportions. `scale` is the track's (overviewScale), applied before the shrink.
  * @param {number[]} heights per display band, from layeredHeights
  * @param {{ overview_gain: number }[]} bands the profile's bands
+ * @param {number} [scale] the track's overview scale, 1 for none
  * @returns {number[]}
  */
-export function stackedHeights(heights, bands) {
-  const parts = heights.map((h, d) => h * bands[d].overview_gain);
+export function stackedHeights(heights, bands, scale = 1) {
+  const parts = heights.map((h, d) => h * bands[d].overview_gain * scale);
   const total = parts.reduce((s, x) => s + x, 0);
   return total > 1 ? parts.map((x) => x / total) : parts;
+}
+
+/** The sum of a column's unscaled stack: what overviewScale looks at. @param {number[]} heights @param {{ overview_gain: number }[]} bands */
+export const stackTotal = (heights, bands) => heights.reduce((s, h, d) => s + h * bands[d].overview_gain, 0);
+
+/**
+ * The one factor that scales a whole track's overview (presentation scaling, not a domain rule): the 99th
+ * percentile of the columns' stack totals maps to the full strip, so a quiet track fills it as a loud one does.
+ * The shape is kept; the few columns above the percentile are shrunk to fit by stackedHeights. A silent or empty
+ * track (percentile 0 or not a number) has nothing to scale: 1. The zoom is never scaled.
+ * @param {ArrayLike<number>} totals each column's stack total (stackTotal)
+ * @returns {number}
+ */
+export function overviewScale(totals) {
+  const sorted = Array.from(totals, (t) => (t > 0 ? t : 0)).sort((a, b) => a - b);
+  const p99 = sorted.length ? sorted[Math.ceil(0.99 * sorted.length) - 1] : 0;
+  return p99 > 0 && Number.isFinite(p99) ? 1 / p99 : 1;
 }
