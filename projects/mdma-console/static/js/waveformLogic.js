@@ -133,7 +133,7 @@ export function displayEnergy(weights, column) {
 /**
  * One band's height as a fraction of H (ADR-054 section 5): min(1, gain * E^exponent), and 0 below the silence
  * floor (so a negative or NaN energy, which fail `>=`, draws nothing). The constants are the node's (the
- * profile's band curve); a fixed power law of the band's energy; the zoom is never normalised per track (the overview is, see overviewScale).
+ * profile's band curve); a fixed power law of the band's energy; the zoom is never normalised per track (the overview is, see medianScale).
  * @param {{ gain: number, exponent: number }} curve
  * @param {number} energy E_d
  * @param {number} floor the silence floor (linear energy, above zero)
@@ -153,7 +153,7 @@ export const layeredHeights = (energies, curves, floor) => energies.map((e, d) =
  * The overview's stacked column (ADR-054 section 5): the bands' heights stacked low to high from the baseline,
  * each as a fraction of the strip: its height from the column's MEAN energy times its own overview gain (the
  * node's, rekordbox's per-band preview gain), nothing else. A column whose stack would pass the strip is shrunk
- * to fit, keeping the proportions. `scale` is the track's (overviewScale), applied before the shrink.
+ * to fit, keeping the proportions. `scale` is the track's (medianScale), applied before the shrink.
  * @param {number[]} heights per display band, from layeredHeights
  * @param {{ overview_gain: number }[]} bands the profile's bands
  * @param {number} [scale] the track's overview scale, 1 for none
@@ -165,19 +165,46 @@ export function stackedHeights(heights, bands, scale = 1) {
   return total > 1 ? parts.map((x) => x / total) : parts;
 }
 
-/** The sum of a column's unscaled stack: what overviewScale looks at. @param {number[]} heights @param {{ overview_gain: number }[]} bands */
+/** The sum of a column's unscaled stack: what medianScale looks at. @param {number[]} heights @param {{ overview_gain: number }[]} bands */
 export const stackTotal = (heights, bands) => heights.reduce((s, h, d) => s + h * bands[d].overview_gain, 0);
 
+/** Where the median column's stack lands, as a fraction of the overview strip (rekordbox's, measured 2026-12-20). */
+export const OVERVIEW_MEDIAN = 0.45;
+
 /**
- * The one factor that scales a whole track's overview (presentation scaling, not a domain rule): the 99th
- * percentile of the columns' stack totals maps to the full strip, so a quiet track fills it as a loud one does.
- * The shape is kept; the few columns above the percentile are shrunk to fit by stackedHeights. A silent or empty
- * track (percentile 0 or not a number) has nothing to scale: 1. The zoom is never scaled.
+ * The one factor that scales a whole track's overview (presentation scaling, not a domain rule): the median
+ * of the columns' stack totals maps to OVERVIEW_MEDIAN of the strip, so a quiet track is drawn as tall as a
+ * loud one. The shape is kept; the columns that then pass the strip are shrunk to fit by stackedHeights. A
+ * silent or empty track (median 0 or not a number) has nothing to scale: 1. The zoom is never scaled.
  * @param {ArrayLike<number>} totals each column's stack total (stackTotal)
  * @returns {number}
  */
-export function overviewScale(totals) {
+export function medianScale(totals) {
   const sorted = Array.from(totals, (t) => (t > 0 ? t : 0)).sort((a, b) => a - b);
-  const p99 = sorted.length ? sorted[Math.ceil(0.99 * sorted.length) - 1] : 0;
-  return p99 > 0 && Number.isFinite(p99) ? 1 / p99 : 1;
+  const mid = sorted.length >> 1;
+  const median = sorted.length === 0 ? 0 : sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return median > 0 && Number.isFinite(median) ? OVERVIEW_MEDIAN / median : 1;
+}
+
+/** The overview has this many columns at most, whatever the width (rekordbox's preview resolution); the canvas stretches them. */
+export const OVERVIEW_COLUMNS = 1200;
+
+/** How many columns the overview of a level with `entries` entries has: OVERVIEW_COLUMNS, or one per entry when there are fewer (at least 1). @param {number} entries */
+export const overviewColumnCount = (entries) => Math.max(1, Math.min(OVERVIEW_COLUMNS, entries));
+
+/**
+ * The layers of one zoom column, back to front, from the bands' heights as fractions of the half strip. Every
+ * height is capped by `headroom` (rekordbox's full scale is a fraction of the strip, so it clips and leaves room).
+ * A band with a `core` is drawn twice: in full at the very back (its rim), and its core (that fraction of its
+ * height, in the core's colour) in the band's own place in the order, so the bands before it cover the rim and the
+ * core shows in front of them. Bands without a core are one layer each, in band order.
+ * @param {number[]} heights per display band, from layeredHeights
+ * @param {{ core?: { fraction: number, colour: string } | null }[]} bands the profile's bands
+ * @param {number} headroom the profile's zoom_headroom
+ * @returns {{ band: number, core: boolean, h: number }[]}
+ */
+export function zoomLayers(heights, bands, headroom) {
+  const rims = bands.flatMap((b, d) => (b.core ? [{ band: d, core: false, h: heights[d] * headroom }] : []));
+  const rest = bands.map((b, d) => ({ band: d, core: !!b.core, h: heights[d] * headroom * (b.core ? b.core.fraction : 1) }));
+  return [...rims, ...rest];
 }

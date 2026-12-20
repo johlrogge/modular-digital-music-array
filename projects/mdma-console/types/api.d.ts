@@ -555,6 +555,14 @@ export interface DisplayBand {
   exponent: number;
   /** The stacked overview draws the band at overview_gain * min(1, gain * E^exponent), E the column's mean energy. */
   overview_gain: number;
+  /** The zoom draws the band twice, in full at the back and this core in front of the bands before it; null: once. */
+  core?: BandCore | null;
+}
+
+/** The darker core of a zoom band: `fraction` of the band's height, in `colour` ("#rrggbb"). */
+export interface BandCore {
+  fraction: number;
+  colour: string;
 }
 
 /** A display profile with its server-computed weights (waveform.rs ApiProfile). */
@@ -565,6 +573,8 @@ export interface WaveformProfile {
   normalise: "partition" | "independent";
   /** Linear energy below which a band draws nothing (-50 dB). The node's constant, the same for every profile. */
   silence_floor: number;
+  /** The zoom draws every band at most this fraction of the half-height (rekordbox clips there and leaves headroom). The node's constant. */
+  zoom_headroom: number;
   bands: DisplayBand[];
   /** One row per display band, one weight per narrow band (28). */
   weights: number[][];

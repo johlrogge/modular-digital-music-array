@@ -227,6 +227,19 @@ Open: rekordbox's exact per-track rule, and its white (high) drawing.
 
 **API.** `GET /api/waveform/profiles` adds, per profile, `silence_floor` (1e-5), and per band `gain`, `exponent` and `overview_gain`; the browser derives nothing else.
 
+### Calibration round 2 (2026-12-20)
+
+Measured by pixel sampling of Joakim's rekordbox screenshots. Display only; the export is untouched.
+
+- **Two-tone mid (measured, not alpha).** Rekordbox draws four opaque colours in the zoom. Mirrored about the centre, back to front: the mid at full height Hm in light amber (242, 170, 60); the low at Hl in blue (33, 82, 217); the mid core at 0.77·Hm in dark amber (169, 106, 38); the high in white (243, 235, 217). When the low is above the mid, blue covers the light rim and the dark core shows in front; when the mid is above the low, the rim shows and blue is only a sliver between 0.77·Hm and Hl. The profile carries this as band data: `core { fraction, colour }` on the cdj-3 mid, served per band (`null` for none). A band with a core is drawn twice: in full at the very back, and its core in the band's own place in the order. No other profile has a core: the Xone:92 EQ is the only other Independent profile and its four bands have no counterpart of rekordbox's mid. The cdj-3 colours are the measured ones.
+- **Mid x1.5, not x1.23.** Round 1 measured the dark core as the mid's height. The core is 0.77 of the mid, so the mid is 1.23 / 0.77 ≈ 1.6 of the stored byte, fitted to x1.5 of the original: cdj-3 mid gain 3.42 (was 2.80). The low stays 1.40 and the high 11.9; exponents unchanged. The other profiles' mid-region gains are scaled by 3.42/2.80.
+- **Headroom 0.62.** Rekordbox's full scale is 0.62 of the half-height: it clips there and leaves headroom. After clipping each band at 1, the zoom multiplies the drawn height by `zoom_headroom` (0.62, served per profile, the same for all), in one place.
+- **1200 overview columns.** The overview has a fixed 1200 columns per track (one per entry for a track with fewer), each the mean linear energy over its entry range (ranges as equal as possible, the remainder spread deterministically), then h(mean E) × overview gain, stacked; the canvas stretches the columns over the width as bars. Before, one column per device pixel averaged only 8 to 14 entries and was spiky.
+- **Overview gains** low 1.0, mid 0.41, high 2.0 (mid was 0.5), by region for every profile.
+- **Median → 0.45.** The per-track normalisation is now the median column stack mapping to 0.45 of the strip (`medianScale`; was the 99th percentile to 1); columns that then pass the strip are shrunk to fit as before.
+
+Open, deferred: rekordbox equalises the overview per band and per track, so on Interhemispheric its amber and white are thicker than any fixed gain gives.
+
 ## Alternatives considered
 
 - **Compute a stored waveform per profile** (option 1, ADR-036's sketch): every new or edited profile means a library-wide recompute. Rejected.
