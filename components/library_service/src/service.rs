@@ -8355,7 +8355,9 @@ mod tests {
     /// user's cues of the beat and refuses where there are none.
     #[test]
     fn a_memory_cue_is_set_and_deleted_on_its_beat() {
-        use crate::ipc::CueEdit::{Delete, Memory};
+        use crate::ipc::CueEdit::Memory;
+        const DELETE: crate::ipc::CueEdit =
+            crate::ipc::CueEdit::Delete(crate::ipc::DeleteTarget::OnBeat);
         let (service, _metadata_dir, _acid) = make_empty_service();
         let hash = track_with_rekordbox_grid(&service, "user_cue_c", 100);
         let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
@@ -8372,7 +8374,7 @@ mod tests {
         ));
         edit_user_cues(&service, &hash, Memory, beat(3));
         assert_eq!(shown_cues(&service, &hash), vec![memory(beat(3))]);
-        let nothing = edit_user_cues(&service, &hash, Delete, beat(4));
+        let nothing = edit_user_cues(&service, &hash, DELETE, beat(4));
         assert!(matches!(
             nothing,
             LibraryResponse::Error(ProtocolError::NoCueHere)
@@ -8380,7 +8382,7 @@ mod tests {
         // A client that saw no cue there is refused, with what shows.
         let stale = service.handle_request(LibraryRequest::EditUserCue {
             hash: hash.clone(),
-            edit: Delete,
+            edit: DELETE,
             position_ms: beat(3),
             seen: vec![],
         });
@@ -8389,7 +8391,7 @@ mod tests {
             LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
                 if cues == vec![memory(beat(3))]
         ));
-        let deleted = edit_user_cues(&service, &hash, Delete, beat(3));
+        let deleted = edit_user_cues(&service, &hash, DELETE, beat(3));
         assert!(matches!(
             deleted,
             LibraryResponse::UserGridSet { cues, .. } if cues.is_empty()
@@ -8754,9 +8756,11 @@ mod tests {
     #[test]
     fn undo_walks_cue_and_grid_edits_one_batch_per_write_through_acid() {
         use crate::ipc::{
-            CueEdit::{Delete, Memory},
+            CueEdit::Memory,
             GridStep::{Redo, Undo},
         };
+        const DELETE: crate::ipc::CueEdit =
+            crate::ipc::CueEdit::Delete(crate::ipc::DeleteTarget::OnBeat);
         use stainless_facts::Operation::{Assert, Retract};
         let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
         let hash = track_with_rekordbox_grid(&service, "user_cue_undo", 100);
@@ -8772,7 +8776,7 @@ mod tests {
         assert_eq!(shown_cues(&service, &hash).len(), 2);
 
         let before = owned_stream(&addrs).0.len();
-        let deleted = edit_user_cues(&service, &hash, Delete, beat(5) + 10);
+        let deleted = edit_user_cues(&service, &hash, DELETE, beat(5) + 10);
         assert!(matches!(deleted, LibraryResponse::UserGridSet { .. }));
         assert!(shown_cues(&service, &hash).is_empty());
         let writes = editor_writes_since(&addrs, before);

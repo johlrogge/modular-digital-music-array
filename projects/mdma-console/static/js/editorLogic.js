@@ -434,16 +434,23 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
   return null;
 }
 
+/** The hot cue slot a letter names, 0 for A to 7 for H: the node's number. @param {string} letter */
+const slotIndex = (letter) => letter.charCodeAt(0) - 65;
+
 /**
  * The request of an edit key: where it goes and what it says. A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
- * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" | "delete" }`
- * (mm, d) is that op. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
+ * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" }` (mm) is
+ * op "memory", `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
  * with 409 when they are no longer what shows. Null when the effect is no edit.
  * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
  */
 export function editRequest(effect, { grid, cues }, cursorMs) {
-  if (typeof effect?.cue === "string") return { path: "cue", body: { op: "hot", slot: effect.cue.charCodeAt(0) - 65, at_ms: Math.round(cursorMs), seen: cues } };
-  if (typeof effect?.cueEdit === "string") return { path: "cue", body: { op: effect.cueEdit, at_ms: Math.round(cursorMs), seen: cues } };
+  const at = { at_ms: Math.round(cursorMs), seen: cues };
+  if (typeof effect?.cue === "string") return { path: "cue", body: { op: "hot", slot: slotIndex(effect.cue), ...at } };
+  if (typeof effect?.cueEdit === "string") {
+    const target = effect.target && typeof effect.target === "object" ? { hot: slotIndex(effect.target.hot) } : effect.target;
+    return { path: "cue", body: { op: effect.cueEdit, ...(target !== undefined && { target }), ...at } };
+  }
   const body = gridEdit(effect, grid, cursorMs, cues);
   return body && { path: "grid", body };
 }
@@ -451,19 +458,19 @@ export function editRequest(effect, { grid, cues }, cursorMs) {
 /** Whether an edit key changes the grid (a preview with the click on is then restarted): a hot cue moves no beat. @param {{ grid?: string }} effect */
 export const changesGrid = (effect) => !!effect.grid;
 
-/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? "delete your cue" : "set the memory cue") : effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any }} effect */
+export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : "set the memory cue") : effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
- * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string }} effect the edit that was refused
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any }} effect the edit that was refused
  */
 export function gridRefusal(e, effect) {
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
-    no_cue_here: "No cue of yours here",
-    no_grid: effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
+    no_cue_here: effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here",
+    no_grid: effect.cueEdit === "delete" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",

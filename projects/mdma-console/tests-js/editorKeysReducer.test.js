@@ -64,7 +64,7 @@ Deno.test("keymap view: after ' or m only the letters that finish it, and it fol
 });
 
 Deno.test("keymap view: every item has a label and it uses only keymap rows", () => {
-  for (const state of ["", "T", "'", "m"].map((s) => press(s).state)) {
+  for (const state of ["", "T", "'", "m", "d"].map((s) => press(s).state)) {
     for (const g of keymapOf(state).groups) for (const i of g.items) same([i.keys, typeof i.label, i.label.length > 0], [i.keys, "string", true]);
   }
   const shorts = new Set(KEYMAP.map((r) => r.short));
@@ -179,22 +179,57 @@ Deno.test("m followed by something that is no slot cancels, and that key does no
   }
 });
 
-Deno.test("mm sets a memory cue on the cursor's beat and d deletes your cues on it; a held key does neither", () => {
+Deno.test("mm sets a memory cue on the cursor's beat; a held key does nothing", () => {
   same(press("mm").last, { cueEdit: "memory" });
   same(press("mm").state, initialKeys());
-  same(press("d").last, { cueEdit: "delete" });
-  same(press("d").state, initialKeys());
-  same(press("16d").last, { cueEdit: "delete" }); // a count is ignored
   same(press(["m", k("m", { repeat: true })]).last, "consumed");
-  same(press([k("d", { repeat: true })]).last, "consumed");
   same(press("md").last, { cue: "D" }); // after m, d is slot D's letter, not a delete
   same(press("'d").last, { jump: "D" });
-  same(press("Td").last, { cueEdit: "delete" }); // grid mode leaves d working
   const then = keymapOf(press("m").state);
   same(flat(then), ["Then:a-h", "Then:m", "Out:Esc"]);
   same(then.groups[0].items[1].label, "memory cue");
   const keys = flat(keymapOf(initialKeys()));
-  for (const want of ["Cues:mm", "Cues:d"]) same([want, keys.includes(want)], [want, true]);
+  for (const want of ["Cues:mm", "Cues:d", "Cues:dd", "Cues:dm", "Cues:dA-dH"]) same([want, keys.includes(want)], [want, true]);
+});
+
+Deno.test("d is a pending prefix like m: dd deletes your cues on the beat, dm your memory cue, dA to dH that hot cue", () => {
+  same(press("d").last, "consumed");
+  same(press("d").state, { count: "", pending: "d", help: false, grid: null });
+  same(pendingText(press("d").state), "d");
+  same(press("dd").last, { cueEdit: "delete", target: "beat" });
+  same(press("dm").last, { cueEdit: "delete", target: "memory" });
+  for (const l of "ABCDEFGH") same(press("d" + l).last, { cueEdit: "delete", target: { hot: l } });
+  // Lower case after d is no hot delete: dd and dm are the beat's and the memory cue's, the rest cancel.
+  for (const l of "abcefgh") same([l, press("d" + l).last, press("d" + l).state], [l, "consumed", initialKeys()]);
+  same(press("dd").last, { cueEdit: "delete", target: "beat" });
+  for (const done of ["dd", "dm", "da"]) same(press(done).state, initialKeys());
+  same(press("16dd").last, { cueEdit: "delete", target: "beat" }); // a count is ignored
+  same(pendingText(press("16d").state), "d");
+  same(press("Tdd").last, { cueEdit: "delete", target: "beat" }); // grid mode leaves d working
+  same(press("dd").effects.length, 2);
+});
+
+Deno.test("d followed by something that is no target cancels and does nothing; Esc cancels; a held key does neither", () => {
+  for (const key of ["i", "l", "z", "j", "5", "?", "+", " ", "'"]) {
+    const out = press(["d", key]);
+    same([key, out.last, out.state], [key, "consumed", initialKeys()]);
+  }
+  same(press(["d", k("Escape")]).state, initialKeys());
+  same(press(["d", k("Escape")]).last, "consumed");
+  same(press([k("d", { repeat: true })]).last, "consumed");
+  same(press([k("d", { repeat: true })]).state, initialKeys());
+  const held = press(["d", k("A", { repeat: true })]);
+  same([held.last, held.state.pending], ["consumed", "d"]);
+  same(press("'d").last, { jump: "D" });
+  same(press("dm").last, { cueEdit: "delete", target: "memory" }); // m after d is no new prefix
+});
+
+Deno.test("keymap view: after d the keys that finish it, drawn from the keymap", () => {
+  const then = keymapOf(press("d").state);
+  same([then.mode, flat(then)], ["d", ["Then:dd", "Then:dm", "Then:dA-dH", "Out:Esc"]]);
+  same(then.groups[0].items.map((i) => i.label), ["delete on beat", "delete memory", "delete hot cue"]);
+  const shorts = new Set(KEYMAP.map((r) => r.short));
+  same(then.groups[0].items.every((i) => shorts.has(i.label)), true);
 });
 
 Deno.test("a held m or slot letter sets nothing; Esc clears a pending m; m does not touch a jump's ' prefix", () => {
@@ -213,7 +248,8 @@ Deno.test("the help lists m and says u and U undo and redo grid and cue edits in
   same(/grid and cue edits/.test(text("u")) && /grid and cue edits/.test(text("U")), true);
   same(/grid edits only|not cues/.test(text("u")), false);
   same(/cue undo comes later/.test(text("d")), false);
-  same(KEYMAP.some((r) => r.keys[0] === "mm") && KEYMAP.some((r) => r.keys[0] === "d"), true);
+  same(KEYMAP.some((r) => r.keys[0] === "mm") && KEYMAP.some((r) => r.keys[0] === "dd") && KEYMAP.some((r) => r.keys[0] === "dm"), true);
+  same(KEYMAP.find((r) => r.keys[0] === "d").effect, "delete");
 });
 
 Deno.test("Esc clears innermost first: a count or ', then the help, then it leaves", () => {
@@ -377,7 +413,7 @@ Deno.test("every key of the keymap, pressed, gives the effect of its row; none i
     for (const key of row.keys) {
       same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
       const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key });
-      const prefix = { mark: "'", cue: "m" }[row.effect]; // a prefix key waits for its letter
+      const prefix = { mark: "'", cue: "m", delete: "d" }[row.effect]; // a prefix key waits for its letter
       const expected = prefix ?? (typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 });
       same([key, prefix ? out.state.pending : out.effect], [key, expected]);
     }

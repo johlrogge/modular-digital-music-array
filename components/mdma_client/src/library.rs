@@ -414,10 +414,11 @@ impl LibraryBackend {
         })?)
     }
 
-    /// Set a hot cue or a memory cue on, or delete the user's cues from, the beat of the shown
-    /// grid nearest `position_ms` (ADR-059 §3), if `seen` is the cues shown now. Answers like
+    /// Set a hot cue or a memory cue on the beat of the shown grid nearest `position_ms`, or
+    /// delete the user's cues (the beat's, its memory cue, or a hot slot's wherever it is, by the
+    /// delete's target; ADR-059 §3), if `seen` is the cues shown now. Answers like
     /// [`set_user_grid`](Self::set_user_grid); stale cues are `ProtocolError::CueChanged`, a
-    /// delete with nothing of the user's there `ProtocolError::NoCueHere`, a track with no grid
+    /// delete naming none of the user's cues `ProtocolError::NoCueHere`, a track with no grid
     /// `ProtocolError::NoGrid`.
     pub fn edit_user_cue(
         &self,
