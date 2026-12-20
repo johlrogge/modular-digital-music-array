@@ -2,7 +2,7 @@
 
 use crate::{KernelName, Snapshot};
 
-/// One change in the removable media.
+/// One change in the USB media.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Change {
     /// A disk with a medium appeared, or a medium went into a disk that was there empty.

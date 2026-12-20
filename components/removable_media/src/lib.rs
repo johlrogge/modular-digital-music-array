@@ -3,11 +3,12 @@
 //!
 //! Three parts, all on plain files so they need no privilege and no libudev:
 //!
-//! - [`sysfs`]: the removable USB block devices of `/sys/block` with their partitions, and
+//! - [`sysfs`]: the USB block devices of `/sys/block` with their partitions, and
 //!   the label, UUID and filesystem the udev database knows for each. [`snapshot`] is the cheap
 //!   read the poll loop diffs; [`scan`] is the full answer of `ListRemovable`.
 //! - [`diff`]: two snapshots become `Inserted`, `Removed` and `MediumChanged`.
-//! - [`mounts`]: `/proc/mounts`, the mount point of a device and the rule for what may be mounted.
+//! - [`mounts`]: `/proc/self/mountinfo`, the mount point of a device and the rule for what may be
+//!   mounted; [`system_disks`]: which disks are the machine's own, by device number.
 //!
 //! The types here are the wire types of the admin API and of the device listing.
 
@@ -18,12 +19,16 @@ pub mod import_fs;
 pub mod mounts;
 pub mod power_off;
 pub mod sysfs;
+pub mod system_disks;
 
 pub use diff::{diff, Change};
 pub use import_fs::{mount_type_for, FsRefusal, MountIntent, MountType};
-pub use mounts::{mount_point, parse_mounts, validate_mountable, MountEntry, MountRefusal};
+pub use mounts::{
+    mount_point, parse_mountinfo, validate_mountable, DevNum, MountEntry, MountRefusal,
+};
 pub use power_off::{power_off, power_off_paths, PowerOffPaths, PowerOffRefusal};
-pub use sysfs::{scan, snapshot, Roots, Snapshot, UdevFacts};
+pub use sysfs::{scan, scan_mounted, snapshot, Roots, Snapshot, UdevFacts};
+pub use system_disks::{MountTable, SystemDisks};
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -306,7 +311,7 @@ pub struct MountState {
     pub mode: MountMode,
 }
 
-/// One mountable thing on a removable USB device: a partition, or a whole disk with no partition
+/// One mountable thing on a USB device: a partition, or a whole disk with no partition
 /// table, or a reader with no medium (`medium_present` false, nothing else known).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovableDevice {
