@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 import { DRAG_PX, NO_GRAB, NO_WHEEL, dragTarget, grabStep, isDrag, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
@@ -728,12 +728,87 @@ Deno.test("smoothPlayhead: a big difference (seek, restart) snaps, and so does a
   eq(smoothPlayhead({ shown: 5100, target: 5000 }, 5000, 100000).shown, 5000); // a hidden tab
 });
 
-Deno.test("windowOf: centred on the playhead while previewing, else on the cursor", () => {
-  const w = (cursorMs, playheadMs) => windowOf({ cursorMs, playheadMs, zoomSec: 4 });
-  eq(w(1000, 9000), viewWindow(9000, 4));
-  eq(w(1000, null), viewWindow(1000, 4));
-  eq(w(1000, undefined), viewWindow(1000, 4));
-  eq(w(1000, 0), viewWindow(0, 4));
+Deno.test("windowOf: centred on the view's centre, nothing else", () => {
+  eq(windowOf({ viewMs: 5000, zoomSec: 4 }), viewWindow(5000, 4));
+  eq(windowOf({ viewMs: 0, zoomSec: 4 }), viewWindow(0, 4));
+});
+
+Deno.test("followPlayhead: only a playing preview writes the view's centre", () => {
+  eq(followPlayhead(30000, 10000, true), 10000);
+  eq(followPlayhead(30000, 10000, false), 30000); // paused: a seek that lands late does not undo a scroll
+  eq(followPlayhead(30000, null, true), 30000);
+  eq(followPlayhead(30000, undefined, false), 30000);
+});
+
+/** The editor's view state: viewMs is the one centre; scrolls write it, the playhead only while it plays (editor.js does the same). */
+function scrolling() {
+  const s = { cursorMs: 10000, viewMs: 10000, head: /** @type {number | null} */ (10000), playing: false, wheel: NO_WHEEL };
+  const centre = () => s.viewMs;
+  const rect = () => overviewRect(windowOf({ viewMs: s.viewMs, zoomSec: 16 }), 200000);
+  const wheel = (deltaY) => {
+    const out = wheelStep(s.wheel, { ...TICK, deltaY, baseMs: centre(), durationMs: 200000 });
+    s.wheel = out.state;
+    s.cursorMs = s.viewMs = out.scrubTo;
+  };
+  const idle = () => (s.wheel = wheelStep(s.wheel, { type: "idle" }).state);
+  const playhead = (ms) => {
+    s.head = ms;
+    s.viewMs = followPlayhead(s.viewMs, ms, s.playing);
+  };
+  return { s, centre, rect, wheel, idle, playhead };
+}
+
+Deno.test("scroll: wheel gestures in a row accumulate and leave the original window", () => {
+  const v = scrolling();
+  for (let i = 0; i < 5; i++) {
+    v.wheel(100); // +1600 ms
+    v.idle();
+  }
+  eq(v.centre(), 18000);
+  eq(v.rect(), { from_ms: 10000, to_ms: 26000 });
+});
+
+Deno.test("scroll: the overview box is the zoom view's range after each scroll", () => {
+  const v = scrolling();
+  for (let i = 1; i <= 4; i++) {
+    v.wheel(100);
+    v.idle();
+    eq(v.rect(), overviewRect(viewWindow(10000 + 1600 * i, 16), 200000));
+  }
+});
+
+Deno.test("scroll: a wheel after a drag continues from the drag's end", () => {
+  const v = scrolling();
+  const [, { scrubTo }] = gesture([{ type: "down", x: 500, baseMs: v.centre() }, move(400)]); // 10000 + 1600
+  v.s.cursorMs = v.s.viewMs = scrubTo;
+  eq(v.centre(), 11600);
+  v.wheel(100);
+  eq(v.centre(), 13200);
+  eq(v.rect(), overviewRect(viewWindow(13200, 16), 200000));
+});
+
+Deno.test("scroll: while playing the view follows the playhead", () => {
+  const v = scrolling();
+  v.s.playing = true;
+  v.playhead(10500);
+  v.playhead(11000);
+  eq(v.centre(), 11000);
+  eq(v.rect(), overviewRect(viewWindow(11000, 16), 200000));
+});
+
+Deno.test("scroll: while paused a late playhead update does not move the view", () => {
+  const v = scrolling(); // paused
+  v.wheel(100);
+  v.idle();
+  v.playhead(10000); // the seek has not landed, or lands late
+  v.playhead(11600);
+  eq(v.centre(), 11600);
+  v.wheel(100);
+  v.playhead(10000);
+  eq(v.centre(), 13200);
+  v.idle();
+  v.wheel(100); // the next gesture continues from the scroll, not from the playhead
+  eq(v.centre(), 14800);
 });
 
 Deno.test("scene: the cursor is placed where it is in the window, and not when the view follows a playhead away from it", () => {
