@@ -1,15 +1,19 @@
-//! The removable USB block devices of `/sys/block`, and what the udev database says is on them.
+//! The USB block devices of `/sys/block`, and what the udev database says is on them.
 //!
 //! Everything takes its roots as a [`Roots`], so tests read a tempdir tree
 //! ([`crate::fake_sysfs::FakeSysfs`]) and never the machine's own devices.
 //!
-//! A block device counts when `removable` says 1 and a USB device (a directory with `idVendor` and
-//! `idProduct`) is among its ancestors in the device tree. A device that is not removable or not
-//! USB is invisible here, so nothing downstream can mount it.
+//! A block device counts when a USB device (a directory with `idVendor` and `idProduct`) is among
+//! its ancestors in the device tree and none of its parts is the machine's own (see
+//! [`SystemDisks`]). The `removable` flag is not asked: USB SSDs say 0. A device that is not USB or
+//! is the system's is invisible here, so nothing downstream can mount it. When the system's disks
+//! cannot be told, nothing is listed: the read is an error.
 
+use crate::mounts::DevNum;
+use crate::system_disks::{disk_in, MountTable, SystemDisks};
 use crate::{
-    ByteSize, DiskSeq, Filesystem, FsUuid, KernelName, RemovableDevice, UsbId, UsbSerial,
-    VolumeLabel,
+    ByteSize, DiskSeq, Filesystem, FsUuid, KernelName, MountState, RemovableDevice, UsbId,
+    UsbSerial, VolumeLabel,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,6 +30,11 @@ pub struct Roots {
     pub sys: PathBuf,
     /// The udev database: `/run/udev/data`, one `b<major>:<minor>` file per block device.
     pub udev_data: PathBuf,
+    /// The mount table: `/proc/self/mountinfo`. Read to tell the machine's own disks from media,
+    /// and what is mounted.
+    pub mounts: PathBuf,
+    /// The swap table: `/proc/swaps`. No file is no swap.
+    pub swaps: PathBuf,
 }
 
 impl Roots {
@@ -34,11 +43,13 @@ impl Roots {
         Self {
             sys: PathBuf::from("/sys"),
             udev_data: PathBuf::from("/run/udev/data"),
+            mounts: PathBuf::from("/proc/self/mountinfo"),
+            swaps: PathBuf::from("/proc/swaps"),
         }
     }
 }
 
-/// A removable USB disk, whole.
+/// A USB disk, whole.
 pub(crate) struct Disk {
     pub(crate) name: KernelName,
     /// The disk's directory in the device tree, symlinks resolved.
@@ -59,6 +70,18 @@ pub(crate) struct Partition {
     sectors: u64,
     dev: Option<String>,
     pub(crate) has_holders: bool,
+}
+
+impl Disk {
+    pub(crate) fn dev_num(&self) -> Option<DevNum> {
+        self.dev.as_deref().and_then(|dev| dev.parse().ok())
+    }
+}
+
+impl Partition {
+    pub(crate) fn dev_num(&self) -> Option<DevNum> {
+        self.dev.as_deref().and_then(|dev| dev.parse().ok())
+    }
 }
 
 /// Whether anything is stacked on the block device whose directory is `dir`: its `holders`
@@ -106,8 +129,9 @@ fn usb_of(dir: &Path, sys: &Path) -> Option<(UsbId, Option<UsbSerial>, PathBuf)>
         })
 }
 
-/// Every removable USB disk, by kernel name. A missing `/sys/block` is no disks.
-pub(crate) fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
+/// Every USB disk that is not the machine's own (`system`), by kernel name. A missing `/sys/block`
+/// is no disks.
+pub(crate) fn disks(roots: &Roots, system: &SystemDisks) -> io::Result<Vec<Disk>> {
     let block = roots.sys.join("block");
     let entries = match fs::read_dir(&block) {
         Ok(entries) => entries,
@@ -124,12 +148,12 @@ pub(crate) fn disks(roots: &Roots) -> io::Result<Vec<Disk>> {
         let Ok(dir) = fs::canonicalize(entry.path()) else {
             continue;
         };
-        if read_trimmed(&dir.join("removable")).as_deref() != Some("1") {
-            continue;
-        }
         let Some((usb_id, usb_serial, usb_dir)) = usb_of(&dir, &sys) else {
             continue;
         };
+        if disk_in(system, &dir) {
+            continue;
+        }
         disks.push(Disk {
             name,
             usb_dir,
@@ -256,17 +280,49 @@ fn device(disk: &Disk, part: Partition, roots: &Roots) -> RemovableDevice {
     }
 }
 
-/// Every removable USB device with its filesystem facts, by kernel name. `mounted` is left
-/// `None`: whether something is mounted is `/proc/mounts`' to say (see [`crate::mounts`]).
-pub fn scan(roots: &Roots) -> io::Result<Vec<RemovableDevice>> {
+/// Every USB device with its filesystem facts, by kernel name, and its device number.
+fn scan_devices(
+    roots: &Roots,
+    system: &SystemDisks,
+) -> io::Result<Vec<(RemovableDevice, Option<DevNum>)>> {
     let mut found = Vec::new();
-    for disk in disks(roots)? {
+    for disk in disks(roots, system)? {
         for part in devices_of(&disk)? {
-            found.push(device(&disk, part, roots));
+            let dev = part.dev_num();
+            found.push((device(&disk, part, roots), dev));
         }
     }
-    found.sort_by(|a, b| a.device.cmp(&b.device));
+    found.sort_by(|a, b| a.0.device.cmp(&b.0.device));
     Ok(found)
+}
+
+/// Every USB device with its filesystem facts, by kernel name. `mounted` is left `None`: see
+/// [`scan_mounted`]. An error when the system's own disks cannot be told (see [`SystemDisks`]).
+pub fn scan(roots: &Roots) -> io::Result<Vec<RemovableDevice>> {
+    let system = SystemDisks::read(roots)?;
+    Ok(scan_devices(roots, &system)?
+        .into_iter()
+        .map(|(device, _)| device)
+        .collect())
+}
+
+/// As [`scan`], with `mounted` filled from the mount table: a device is mounted where any mount
+/// stands on it, by device number whatever the mount's source says, and through a stacked device
+/// (device-mapper, md) as well. A device mounted both under `mount_root` (this service's) and
+/// elsewhere is reported mounted elsewhere.
+pub fn scan_mounted(roots: &Roots, mount_root: &Path) -> io::Result<Vec<RemovableDevice>> {
+    let table = MountTable::read(roots)?;
+    let system = SystemDisks::from_table(&table)?;
+    let mut found = scan_devices(roots, &system)?;
+    for (device, dev) in &mut found {
+        device.mounted = dev
+            .and_then(|dev| table.mount_of(dev, mount_root))
+            .map(|entry| MountState {
+                path: entry.target.clone(),
+                mode: entry.mode(),
+            });
+    }
+    Ok(found.into_iter().map(|(device, _)| device).collect())
 }
 
 /// What tells one inserted medium from another, as far as sysfs alone can say: its size in
@@ -291,7 +347,7 @@ impl Medium {
     }
 }
 
-/// The removable USB disks that have a medium in them, with what makes one medium differ from the
+/// The USB disks that have a medium in them, with what makes one medium differ from the
 /// next, and what the udev database says of their devices. Cheap to read and unprivileged: the
 /// poll loop takes one every couple of seconds and asks for a [`scan`] only when the diff of two
 /// says something changed.
@@ -381,8 +437,9 @@ impl Snapshot {
 /// Read a [`Snapshot`]. A disk with no medium (size 0) is left out: a reader that appears empty
 /// is not an insertion yet, and the card going in is (ADR-039 §2.1).
 pub fn snapshot(roots: &Roots) -> io::Result<Snapshot> {
+    let system = SystemDisks::read(roots)?;
     let mut media = BTreeMap::new();
-    for disk in disks(roots)? {
+    for disk in disks(roots, &system)? {
         if disk.sectors == 0 {
             continue;
         }
@@ -483,8 +540,9 @@ mod tests {
     }
 
     #[test]
-    fn only_removable_usb_disks_are_seen() {
+    fn only_usb_disks_are_seen_whether_or_not_they_say_removable() {
         let sys = FakeSysfs::new();
+        // A USB SSD says it is not removable; a card reader says it is.
         sys.usb_disk("sda", "058f:6335", None, false, 1000);
         sys.non_usb_disk("sdb", true, 1000);
         sys.non_usb_disk("nvme0n1", false, 1000);
@@ -494,22 +552,323 @@ mod tests {
             .into_iter()
             .map(|d| d.device)
             .collect();
-        assert_eq!(seen, [name("sdc")]);
+        assert_eq!(seen, [name("sda"), name("sdc")]);
         assert_eq!(
             snapshot(&sys.roots()).unwrap().disks().collect::<Vec<_>>(),
-            [&name("sdc")]
+            [&name("sda"), &name("sdc")]
         );
     }
 
     #[test]
-    fn a_machine_without_sysfs_block_has_no_removable_media() {
+    fn a_usb_disk_holding_the_system_is_never_media() {
+        let sys = FakeSysfs::new();
+        for (disk, part) in [
+            ("sda", "sda1"),
+            ("sdb", "sdb1"),
+            ("sdc", "sdc1"),
+            ("sdd", "sdd1"),
+            ("sde", "sde1"),
+        ] {
+            sys.usb_disk(disk, "058f:6335", None, false, 1000);
+            sys.partition(disk, part, 900);
+        }
+        sys.system_mount("sda1", "/");
+        sys.system_mount("sdb1", "/music");
+        sys.system_mount("sdc1", "/boot");
+        sys.swap_on("sdd1");
+        // Mounted somewhere that is not the system's own: still media.
+        sys.system_mount("sde1", "/run/mdma-usb/sde1");
+        let seen: Vec<_> = scan(&sys.roots())
+            .unwrap()
+            .into_iter()
+            .map(|d| d.device)
+            .collect();
+        assert_eq!(seen, [name("sde1")]);
+        assert_eq!(
+            snapshot(&sys.roots()).unwrap().disks().collect::<Vec<_>>(),
+            [&name("sde")]
+        );
+    }
+
+    fn names(devices: Vec<RemovableDevice>) -> Vec<String> {
+        devices.iter().map(|d| d.device.to_string()).collect()
+    }
+
+    #[test]
+    fn a_root_the_mounter_called_dev_root_is_found_by_its_device_number() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 900);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.mount_at("sda1", "/dev/root", "/");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdb"]);
+        assert_eq!(
+            snapshot(&sys.roots()).unwrap().disks().collect::<Vec<_>>(),
+            [&name("sdb")]
+        );
+        // And by a stable alias just the same.
+        sys.unmount("/");
+        sys.mount_at("sda1", "/dev/disk/by-uuid/0123-4567", "/");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdb"]);
+    }
+
+    #[test]
+    fn a_root_on_device_mapper_over_a_usb_partition_is_the_system() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.partition("sda", "sda2", 400);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.stack_on("dm0", "253:0", "sda2");
+        sys.mount_dev("253:0", "/dev/mapper/vg-root", "/", "rw");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdb"]);
+        // Stacked twice: a device-mapper device on another.
+        sys.stack_on("dm1", "253:1", "dm0");
+        sys.unmount("/");
+        sys.mount_dev("253:1", "/dev/mapper/vg-crypt", "/", "rw");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdb"]);
+    }
+
+    #[test]
+    fn a_system_mount_that_cannot_be_traced_to_a_disk_offers_no_usb_disk() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.unmount("/");
+        // An overlay root has an anonymous device and no block device as its source.
+        sys.mount_dev("0:45", "overlay", "/", "rw");
+        let refusal = scan(&sys.roots()).unwrap_err().to_string();
+        assert_eq!(refusal, "cannot tell which disk / is on (source overlay)");
+        assert!(snapshot(&sys.roots()).is_err());
+        // A major-0 root whose source is a kernel name that is in sysfs is traced by the name.
+        sys.unmount("/");
+        sys.mount_dev("0:46", "/dev/vda1", "/", "rw");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sda"]);
+        // Another system mount that cannot be traced is as bad.
+        sys.mount_dev("0:47", "nas:/music", "/music", "rw");
+        assert_eq!(
+            scan(&sys.roots()).unwrap_err().to_string(),
+            "cannot tell which disk /music is on (source nas:/music)"
+        );
+    }
+
+    #[test]
+    fn a_swap_that_cannot_be_traced_to_a_disk_offers_no_usb_disk() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        // A swap file on a mount that cannot be traced to a disk.
+        sys.mount_dev("0:50", "tmpfs", "/scratch", "rw");
+        sys.swap_source("/scratch/swapfile");
+        assert_eq!(
+            scan(&sys.roots()).unwrap_err().to_string(),
+            "cannot tell which disk swap is on (source /scratch/swapfile)"
+        );
+        // So is a swap device that is not a kernel name in sysfs.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.swap_source("/dev/mapper/swap");
+        assert!(scan(&sys.roots()).is_err());
+        // A swap device in sysfs is traced, and two swaps are two lines.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.usb_disk("sdc", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 100);
+        sys.partition("sdb", "sdb1", 100);
+        sys.swap_on("sda1");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdb1", "sdc"]);
+        // A second swap is one more line, not a replacement of the first.
+        sys.swap_on("sdb1");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdc"]);
+    }
+
+    #[test]
+    fn a_swap_file_is_on_the_disk_of_the_mount_it_lies_on() {
+        // On a USB disk mounted somewhere the system does not name: the disk is the system's.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.mount_at("sda1", "/dev/disk/by-uuid/ABCD-1234", "/data");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sda1", "sdb"]);
+        sys.swap_source("/data/deep/swapfile");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdb"]);
+        // The longest prefix wins: a nested mount on the other disk is not the first's.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.mount_at("sda", "/dev/x", "/data");
+        sys.mount_at("sdb", "/dev/y", "/data/swaps");
+        sys.swap_source("/data/swaps/file");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sda"]);
+        // A swap file on the (non-USB) root says nothing against a USB disk.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.swap_source("/swapfile");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sda"]);
+    }
+
+    #[test]
+    fn a_chain_that_cannot_be_followed_is_an_error_and_not_a_shorter_chain() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.stack_on("dm0", "253:0", "sda1");
+        sys.mount_dev("253:0", "/dev/mapper/data", "/data", "rw");
+        assert!(scan(&sys.roots()).is_ok());
+        // Its slave is a link to nothing.
+        let slave = sys
+            .roots()
+            .sys
+            .join("devices/virtual/block/dm0/slaves/sda1");
+        fs::remove_file(&slave).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", &slave).unwrap();
+        assert!(scan(&sys.roots()).is_err());
+        assert!(snapshot(&sys.roots()).is_err());
+        // A mount of a device that is not in sysfs at all is no chain: it is skipped.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.mount_dev("8:250", "/dev/gone", "/data", "rw");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sda"]);
+    }
+
+    #[test]
+    fn every_mount_at_a_system_target_is_the_systems() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.usb_disk("sdc", "058f:6335", None, false, 1000);
+        // /music is mounted twice, the USB disk first and the root's disk over it.
+        sys.mount_at("sda1", "/dev/x", "/music");
+        sys.mount_at("sdb", "/dev/y", "/music");
+        sys.mount_dev("254:1", "/dev/vda1", "/music", "rw");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sdc"]);
+        // The initramfs's rootfs under the real root has no disk and does not fail it.
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.mount_dev("0:2", "rootfs", "/", "rw");
+        sys.mount_dev("254:1", "/dev/root", "/", "rw");
+        assert_eq!(names(scan(&sys.roots()).unwrap()), ["sda"]);
+    }
+
+    #[test]
+    fn a_device_mounted_in_and_out_of_the_mount_root_is_reported_mounted_outside_it() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.mount_at("sda1", "/dev/sda1", "/run/mdma-usb/sda1");
+        sys.mount_at("sda1", "/dev/sda1", "/media/stick");
+        let found = scan_mounted(&sys.roots(), Path::new("/run/mdma-usb")).unwrap();
+        assert_eq!(
+            found[0].mounted.as_ref().unwrap().path,
+            PathBuf::from("/media/stick")
+        );
+        // Only ours: ours.
+        sys.unmount("/media/stick");
+        let found = scan_mounted(&sys.roots(), Path::new("/run/mdma-usb")).unwrap();
+        assert_eq!(
+            found[0].mounted.as_ref().unwrap().path,
+            PathBuf::from("/run/mdma-usb/sda1")
+        );
+    }
+
+    #[test]
+    fn a_mount_or_swap_table_that_cannot_be_read_offers_no_usb_disk() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        // Not there at all: the root cannot be told.
+        let mut roots = sys.roots();
+        roots.mounts = roots.mounts.with_file_name("gone");
+        assert!(scan(&roots).is_err());
+        assert!(snapshot(&roots).is_err());
+        // A directory where the table should be.
+        let mut roots = sys.roots();
+        roots.mounts = roots.sys.clone();
+        assert!(scan(&roots).is_err());
+        assert!(snapshot(&roots).is_err());
+        // No swap file is no swap; anything else wrong with it is an error.
+        let mut roots = sys.roots();
+        roots.swaps = roots.swaps.with_file_name("no-swaps-here");
+        assert_eq!(names(scan(&roots).unwrap()), ["sda"]);
+        roots.swaps = roots.sys.clone();
+        assert!(scan(&roots).is_err());
+        assert!(snapshot(&roots).is_err());
+    }
+
+    #[test]
+    fn a_machine_whose_root_is_not_in_the_mount_table_offers_no_usb_disk() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.unmount("/");
+        assert_eq!(
+            scan(&sys.roots()).unwrap_err().to_string(),
+            "cannot tell which disk / is on (no mount of / found)"
+        );
+    }
+
+    #[test]
+    fn a_device_is_mounted_where_a_mount_stands_on_it_whatever_the_source_says() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.partition("sda", "sda1", 400);
+        sys.partition("sda", "sda2", 400);
+        sys.usb_disk("sdb", "058f:6335", None, false, 1000);
+        sys.mount_at("sda1", "/dev/disk/by-uuid/ABCD-1234", "/media/stick");
+        sys.stack_on("dm0", "253:0", "sda2");
+        sys.mount_dev("253:0", "/dev/mapper/data", "/data", "rw");
+        let found = scan_mounted(&sys.roots(), Path::new("/run/mdma-usb")).unwrap();
+        let mounted = |device: &str| {
+            found
+                .iter()
+                .find(|d| d.device.as_str() == device)
+                .unwrap()
+                .mounted
+                .clone()
+                .map(|m| (m.path, m.mode))
+        };
+        assert_eq!(
+            mounted("sda1"),
+            Some((PathBuf::from("/media/stick"), crate::MountMode::ReadOnly))
+        );
+        assert_eq!(
+            mounted("sda2"),
+            Some((PathBuf::from("/data"), crate::MountMode::ReadWrite))
+        );
+        assert_eq!(mounted("sdb"), None);
+        // `scan` alone leaves it for the caller.
+        assert!(scan(&sys.roots())
+            .unwrap()
+            .iter()
+            .all(|d| d.mounted.is_none()));
+    }
+
+    #[test]
+    fn a_whole_usb_disk_without_a_table_mounted_at_root_is_the_system_too() {
+        let sys = FakeSysfs::new();
+        sys.usb_disk("sda", "058f:6335", None, false, 1000);
+        sys.system_mount("sda", "/");
+        assert_eq!(scan(&sys.roots()).unwrap(), []);
+    }
+
+    #[test]
+    fn a_machine_without_sysfs_block_has_no_usb_media() {
+        let sys = FakeSysfs::new();
+        fs::remove_dir_all(sys.roots().sys.join("block")).unwrap();
+        assert_eq!(scan(&sys.roots()).unwrap(), []);
+        assert_eq!(snapshot(&sys.roots()).unwrap(), Snapshot::default());
+    }
+
+    #[test]
+    fn a_machine_that_cannot_tell_its_own_disks_offers_none() {
         let nothing = tempfile::tempdir().unwrap();
         let roots = Roots {
             sys: nothing.path().join("sys"),
             udev_data: nothing.path().join("udev"),
+            mounts: nothing.path().join("mounts"),
+            swaps: nothing.path().join("swaps"),
         };
-        assert_eq!(scan(&roots).unwrap(), []);
-        assert_eq!(snapshot(&roots).unwrap(), Snapshot::default());
+        assert!(scan(&roots).is_err());
+        assert!(snapshot(&roots).is_err());
     }
 
     #[test]

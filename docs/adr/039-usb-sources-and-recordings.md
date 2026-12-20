@@ -685,6 +685,17 @@ The last piece of the recording export: the console serves the file, and the CLI
 - **The node default in mdma-usb's private config only.** Rejected: mdma-audio must resolve it while mdma-usb is down.
 - **A size cap on the render cache.** Rejected for now: 2 TB of NVMe. Time-based eviction of exports plus a free-space guard is enough.
 
+## Amendment, 2026-12-20 (USB SSDs are media)
+
+A disk is media when it is a whole disk behind a USB device and none of its parts is the machine's own. The kernel's `removable` flag no longer decides: USB SSD and HDD enclosures report `removable=0`, so the flag hid the SanDisk SSD PLUS that DJs use as a CDJ stick.
+
+- **The system's disks are found by device number, never by name.** `removable_media::Roots` reads `/proc/self/mountinfo` (field 3, `major:minor`) and `/proc/swaps`. The numbers of the mounts at `/`, `/boot` and `/music`, and of swap, are looked up under `/sys/dev/block`, followed down through `slaves/` (device-mapper, md, LVM) to physical partitions, and from a partition to its disk. A USB disk whose own number or whose partitions' numbers are among them is never offered. A mount source (`/dev/root`, `/dev/mapper/x`, `/dev/disk/by-uuid/...`) says nothing; a major-0 mount (btrfs, overlay) is traced only by a `/dev/<kernel name>` source that is in sysfs.
+- **It fails closed.** An unreadable mount table, no mount of `/`, or a system mount or swap that cannot be traced to a block device (an overlay root, a swap file, a network `/music`) is an error: no USB disk is offered, and admin refuses list, mount and power off, with the reason in the log. No `/proc/swaps` is no swap.
+- **Limit:** only `/`, `/boot` and `/music` (and swap) name the system. A USB disk mounted elsewhere (`/var`, `/home`) is listed, shown as mounted by device number, and refused for mount and power off for as long as anything on it, or stacked on it, is mounted. It is not hidden.
+- **"Mounted" is by device number too.** A device is mounted when any mount stands on it, directly or through a stacked device, whatever the mount's source says; `PowerOff` refuses a disk any of whose parts is.
+- **Power off stops the drive.** Before the SCSI device is deleted, `1` is written to the disk driver's `manage_system_start_stop` (`manage_start_stop` on older kernels), so the detach spins a USB HDD down. USB SSDs and sticks ignore it. The file is checked to lie under the disk's own USB device, like the other two.
+- `NotRemovableUsb` is now `NotUsbMedia` in both refusal enums.
+
 ## Consequences
 
 - **New code:**
