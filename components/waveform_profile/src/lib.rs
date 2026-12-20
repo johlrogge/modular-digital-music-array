@@ -16,8 +16,8 @@ mod weights;
 pub use builtin::{builtin, builtins, default_profile, resolve, DEFAULT_ID};
 pub use error::ProfileError;
 pub use model::{
-    Colour, DisplayBand, Hz, Normalise, Profile, ProfileId, QFactor, Shape, Slope, Style,
-    MAX_BANDS, MAX_FREQUENCY_HZ, MAX_Q, MIN_BANDS, MIN_FREQUENCY_HZ, MIN_Q,
+    Colour, Curve, DisplayBand, Hz, Normalise, Profile, ProfileId, QFactor, Shape, Slope,
+    MAX_BANDS, MAX_FREQUENCY_HZ, MAX_Q, MIN_BANDS, MIN_FREQUENCY_HZ, MIN_Q, SILENCE_FLOOR,
 };
 pub use weights::{Weights, POINTS_PER_BAND};
 

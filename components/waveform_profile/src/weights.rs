@@ -68,13 +68,14 @@ impl Profile {
 mod tests {
     use super::*;
     use crate::builtin::builtins;
-    use crate::model::{Colour, DisplayBand, Hz, ProfileId, Shape, Slope, Style};
+    use crate::model::{Colour, Curve, DisplayBand, Hz, ProfileId, Shape, Slope};
 
     fn display(shape: Shape) -> DisplayBand {
         DisplayBand {
             name: "b".into(),
             colour: Colour::rgb(0, 0, 0),
             shape,
+            curve: Curve::literal(1.0, 0.5, 1.0),
         }
     }
 
@@ -83,7 +84,6 @@ mod tests {
         Profile::new(
             ProfileId::new("two").unwrap(),
             "Two",
-            Style::Layered,
             normalise,
             vec![
                 display(Shape::LowPass {
@@ -137,19 +137,17 @@ mod tests {
 
     #[test]
     fn independent_rows_need_not_add_up_to_one() {
-        let corner = Hz::new(1000.0).unwrap();
         let profile = Profile::new(
             ProfileId::new("overlap").unwrap(),
             "Overlap",
-            Style::Layered,
             Normalise::Independent,
             vec![
                 display(Shape::LowPass {
-                    corner,
+                    corner: Hz::new(1000.0).unwrap(),
                     slope: Slope::Bw12,
                 }),
                 display(Shape::LowPass {
-                    corner,
+                    corner: Hz::new(2000.0).unwrap(),
                     slope: Slope::Bw12,
                 }),
             ],

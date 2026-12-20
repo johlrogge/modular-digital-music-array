@@ -16,19 +16,13 @@
 
 /**
  * @typedef {import("../../types/api.d.ts").SpectrumMeta} SpectrumMeta
- * @typedef {{ centre_hz: number, low_hz: number, high_hz: number }} ProfileBand
- * @typedef {{ name: string, colour: string, range: string }} DisplayBand
- * One display profile of GET /api/waveform/profiles. `weights` has a row of `bands` entries per display band.
- * @typedef {{ id: string, name: string, builtin: boolean, style: "blended" | "layered",
- *   normalise: "partition" | "independent", bands: DisplayBand[], weights: number[][] }} WaveformProfile
- * @typedef {{ active: string, bands: ProfileBand[], profiles: WaveformProfile[] }} WaveformProfiles
+ * @typedef {import("../../types/api.d.ts").ProfileBand} ProfileBand
+ * @typedef {import("../../types/api.d.ts").DisplayBand} DisplayBand
+ * @typedef {import("../../types/api.d.ts").WaveformProfile} WaveformProfile
+ * @typedef {import("../../types/api.d.ts").WaveformProfiles} WaveformProfiles
  * Per column: `peak` in [0, 1] and `bands` (column-major, `bands.length === columns * bandCount`) as linear energy.
  * @typedef {{ columns: number, bandCount: number, peak: Float64Array, bands: Float64Array }} Columns
- * @typedef {[number, number, number] | null} Rgb a parsed colour; null when malformed
  */
-
-/** The colour of a column with no energy (callers may pass one that shows on their background). */
-export const NEUTRAL = "#202020";
 
 /** Code to linear energy: dB = (code - 255) / 2, energy = 10^(dB / 10); code 0 is silence. */
 const CODES = (() => {
@@ -136,43 +130,36 @@ export function displayEnergy(weights, column) {
   return weights.map((row) => row.reduce((s, w, b) => s + w * (column[b] ?? 0), 0));
 }
 
-/** @param {string} hex @returns {Rgb} */
-const parseHex = (hex) =>
-  /^#[0-9a-fA-F]{6}$/.test(hex)
-    ? [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)]
-    : null;
-
-/** Parse a profile's display colours once (null entries are malformed). @param {{ bands: DisplayBand[] }} profile @returns {Rgb[]} */
-export const parseColours = (profile) => profile.bands.map((b) => parseHex(b.colour));
-
 /**
- * The blended colour: the display bands' colours mixed in proportion to sqrt(E_d). All zero, or a malformed
- * colour among the bands in use, gives `neutral`.
- * @param {Rgb[]} colours from parseColours
- * @param {number[]} energies E_d per display band
- * @param {string} [neutral]
- * @returns {string}
+ * One band's height as a fraction of H (ADR-054 section 5): min(1, gain * E^exponent), and 0 below the silence
+ * floor (so a negative or NaN energy, which fail `>=`, draws nothing). The constants are the node's (the
+ * profile's band curve); a fixed power law of the band's energy, never normalised per track.
+ * @param {{ gain: number, exponent: number }} curve
+ * @param {number} energy E_d
+ * @param {number} floor the silence floor (linear energy, above zero)
  */
-export function blend(colours, energies, neutral = NEUTRAL) {
-  const w = energies.map((e) => Math.sqrt(Math.max(0, e)));
-  const total = w.reduce((s, x) => s + x, 0);
-  if (!(total > 0)) return neutral;
-  const mix = [0, 0, 0];
-  for (let d = 0; d < w.length; d++) {
-    if (!(w[d] > 0)) continue;
-    const rgb = colours[d];
-    if (!rgb) return neutral;
-    for (let ch = 0; ch < 3; ch++) mix[ch] += w[d] * rgb[ch];
-  }
-  return "#" + mix.map((v) => Math.round(v / total).toString(16).padStart(2, "0")).join("");
-}
+export const bandHeight = ({ gain, exponent }, energy, floor) => (energy >= floor ? Math.min(1, gain * Math.pow(energy, exponent)) : 0);
 
 /**
- * The layered style (ADR-054 section 5): per display band the bar height as a fraction of H,
- * min(peak, sqrt(2) * sqrt(E_d)).
- * @param {number} peak the column's peak in [0, 1]
+ * Per display band its height as a fraction of H, by the band's own curve.
  * @param {number[]} energies E_d per display band
+ * @param {{ gain: number, exponent: number }[]} curves the profile's bands
+ * @param {number} floor the silence floor (linear energy)
  * @returns {number[]}
  */
-export const layeredHeights = (peak, energies) =>
-  energies.map((e) => Math.min(peak, Math.SQRT2 * Math.sqrt(Math.max(0, e))));
+export const layeredHeights = (energies, curves, floor) => energies.map((e, d) => bandHeight(curves[d], e, floor));
+
+/**
+ * The overview's stacked column (ADR-054 section 5): the bands' heights stacked low to high from the baseline,
+ * each as a fraction of the strip: its height from the column's MEAN energy times its own overview gain (the
+ * node's, rekordbox's per-band preview gain), nothing else. A column whose stack would pass the strip is shrunk
+ * to fit, keeping the proportions.
+ * @param {number[]} heights per display band, from layeredHeights
+ * @param {{ overview_gain: number }[]} bands the profile's bands
+ * @returns {number[]}
+ */
+export function stackedHeights(heights, bands) {
+  const parts = heights.map((h, d) => h * bands[d].overview_gain);
+  const total = parts.reduce((s, x) => s + x, 0);
+  return total > 1 ? parts.map((x) => x / total) : parts;
+}

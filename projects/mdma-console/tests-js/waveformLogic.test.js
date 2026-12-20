@@ -1,6 +1,6 @@
 // The overview waveform from spectrum tiles (ADR-054 sections 1.3, 4.6, 5): code table, level choice, tile list,
-// columns on one time axis, display energies, the blended colour and the layered heights. Pure; synthetic bytes only.
-import { codeTable, pickLevel, tilesCovering, columnsOf, durationOf, displayEnergy, parseColours, blend, layeredHeights, NEUTRAL } from "../static/js/waveformLogic.js";
+// columns on one time axis, display energies, the layered heights. Pure; synthetic bytes only.
+import { codeTable, pickLevel, tilesCovering, columnsOf, durationOf, displayEnergy, bandHeight, layeredHeights, stackedHeights } from "../static/js/waveformLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -34,7 +34,6 @@ function tileOf(entries) {
   return out;
 }
 
-const profileOf = (...colours) => ({ bands: colours.map((colour, i) => ({ name: "b" + i, colour })) });
 
 Deno.test("code table: 0 is silence, 255 is full scale, monotone", () => {
   const t = codeTable();
@@ -247,29 +246,43 @@ Deno.test("partition weights keep the total energy", () => {
   near(e[0] + e[1], col.reduce((s, x) => s + x, 0));
 });
 
-Deno.test("blend: pure low is the low colour, pure high the high colour, silence is neutral", () => {
-  const colours = parseColours(profileOf("#ff0000", "#0000ff"));
-  eq(blend(colours, [1, 0]), "#ff0000");
-  eq(blend(colours, [0, 0.25]), "#0000ff");
-  eq(blend(colours, [0, 0]), NEUTRAL);
-  eq(blend(colours, [0, 0], "#444444"), "#444444");
+const FLOOR = 1e-5; // -50 dB, as the node serves it
+const SQRT = { gain: 2, exponent: 0.5 };
+
+Deno.test("band height: min(1, gain * E^exponent), per band, not capped by the peak", () => {
+  near(bandHeight(SQRT, 0.0625, FLOOR), 0.5); // 2 * 0.25
+  near(bandHeight({ gain: 1, exponent: 1 / 3 }, 0.125, FLOOR), 0.5); // the cube root
+  near(bandHeight(SQRT, 1, FLOOR), 1); // 2 clamped to full height
 });
 
-Deno.test("blend mixes in proportion to the square roots of the energies", () => {
-  // sqrt(0.25) : sqrt(1) = 1 : 2
-  eq(blend(parseColours(profileOf("#ff0000", "#0000ff")), [0.25, 1]), "#5500aa");
+Deno.test("band height: below the silence floor draws nothing, at the floor it draws", () => {
+  eq(bandHeight({ gain: 1, exponent: 1 / 3 }, FLOOR / 10, FLOOR), 0); // the cube root would draw 0.02
+  near(bandHeight(SQRT, FLOOR, FLOOR), 2 * Math.sqrt(FLOOR));
+  eq(bandHeight(SQRT, 0, FLOOR), 0);
+  eq(bandHeight(SQRT, -1, FLOOR), 0);
 });
 
-Deno.test("a malformed colour in use gives the neutral colour", () => {
-  const colours = parseColours(profileOf("#ff0000", "blue"));
-  eq(colours[1], null);
-  eq(blend(colours, [1, 1]), NEUTRAL);
-  eq(blend(colours, [1, 0]), "#ff0000"); // not in use
+Deno.test("layered heights: each band by its own curve", () => {
+  const bands = [{ gain: 1, exponent: 1 }, { gain: 2, exponent: 0.5 }, { gain: 100, exponent: 1 }];
+  const h = layeredHeights([0.25, 0.0625, 0.5], bands, FLOOR);
+  near(h[0], 0.25);
+  near(h[1], 0.5);
+  near(h[2], 1);
 });
 
-Deno.test("layered heights: min of the peak and sqrt(2 E) per display band", () => {
-  const h = layeredHeights(0.5, [0.0, 0.0625, 1]);
-  near(h[0], 0);
-  near(h[1], Math.SQRT2 * 0.25); // 0.354, below the peak
-  near(h[2], 0.5); // capped by the peak
+Deno.test("stacked heights: each band's height times its own overview gain, nothing else", () => {
+  const og = (...gains) => gains.map((overview_gain) => ({ overview_gain }));
+  const h = stackedHeights([0.4, 0.5, 0.1], og(0.5, 0.64, 1.88));
+  near(h[0], 0.2);
+  near(h[1], 0.32);
+  near(h[2], 0.188);
+});
+
+Deno.test("stacked heights: a column whose stack would pass the strip is shrunk to fit, keeping the proportions", () => {
+  const ones = [{ overview_gain: 1 }, { overview_gain: 1 }, { overview_gain: 1 }];
+  const h = stackedHeights([1, 1, 0.5], ones); // 2.5
+  near(h[0] + h[1] + h[2], 1);
+  near(h[0], 0.4);
+  near(h[2], 0.2);
+  eq(stackedHeights([0, 0, 0], ones), [0, 0, 0]);
 });

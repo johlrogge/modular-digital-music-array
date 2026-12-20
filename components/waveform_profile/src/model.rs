@@ -127,15 +127,62 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// The lowest and highest frequency the shape names.
-    fn span(&self) -> (Hz, Hz) {
+    /// The lowest and highest frequency the shape names: a low pass starts at the bottom of the
+    /// range and a high pass runs to the top, so bands that overlap (rekordbox's do) still order.
+    fn span(&self) -> (f64, f64) {
         match *self {
-            Shape::LowPass { corner, .. } | Shape::HighPass { corner, .. } => (corner, corner),
-            Shape::BandPass { low, high, .. } => (low, high),
-            Shape::Bell { centre, .. } => (centre, centre),
+            Shape::LowPass { corner, .. } => (MIN_FREQUENCY_HZ.min(corner.get()), corner.get()),
+            Shape::HighPass { corner, .. } => (corner.get(), MAX_FREQUENCY_HZ.max(corner.get())),
+            Shape::BandPass { low, high, .. } => (low.get(), high.get()),
+            Shape::Bell { centre, .. } => (centre.get(), centre.get()),
         }
     }
 }
+
+/// How tall a band draws, as a fraction of full height, from the band's linear energy `E`:
+/// `min(1, gain * E^exponent)` (ADR-054 §5). A fixed power law, never normalised per track. The
+/// stacked overview draws the same height times `overview_gain` (rekordbox's per-band preview gain).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Curve {
+    gain: f64,
+    exponent: f64,
+    overview_gain: f64,
+}
+
+impl Curve {
+    pub fn new(gain: f64, exponent: f64, overview_gain: f64) -> Result<Self, ProfileError> {
+        Ok(Self {
+            gain: positive(gain)?,
+            exponent: positive(exponent)?,
+            overview_gain: positive(overview_gain)?,
+        })
+    }
+
+    pub fn gain(self) -> f64 {
+        self.gain
+    }
+
+    pub fn exponent(self) -> f64 {
+        self.exponent
+    }
+
+    pub fn overview_gain(self) -> f64 {
+        self.overview_gain
+    }
+
+    pub(crate) const fn literal(gain: f64, exponent: f64, overview_gain: f64) -> Self {
+        Self {
+            gain,
+            exponent,
+            overview_gain,
+        }
+    }
+}
+
+/// Below this linear energy (-50 dB) a band draws nothing: the power-law curves would otherwise
+/// draw a faint line through silent breakdowns where rekordbox draws nothing. The same for every
+/// profile.
+pub const SILENCE_FLOOR: f64 = 1e-5;
 
 /// One coloured display band.
 #[derive(Debug, Clone, PartialEq)]
@@ -143,13 +190,7 @@ pub struct DisplayBand {
     pub name: String,
     pub colour: Colour,
     pub shape: Shape,
-}
-
-/// How display bands are drawn (ADR-054 §5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Style {
-    Layered,
-    Blended,
+    pub curve: Curve,
 }
 
 /// How the narrow bands' weights are normalised (ADR-054 §3.2): `Partition` shares each narrow
@@ -202,19 +243,19 @@ impl fmt::Display for ProfileId {
 pub struct Profile {
     id: ProfileId,
     name: String,
-    style: Style,
     normalise: Normalise,
     bands: Vec<DisplayBand>,
 }
 
 impl Profile {
-    /// Validates per ADR-054 §3.2: 2-4 bands, every frequency in 20 Hz to 20 kHz, ascending
-    /// (a band-pass's low below its high, and each band starting at or above the end of the
-    /// one before), every bell's q in 0.1 to 10, a non-empty name.
+    /// Validates per ADR-054 §3.2: 2-4 bands, every frequency in 20 Hz to 20 kHz, ascending (a
+    /// band-pass's low strictly below its high, and each band starting at or above the previous
+    /// band's start and ending at or above its end, so bands may overlap; a low pass covers 20 Hz
+    /// to its corner and a high pass its corner to 20 kHz), no two bands of the same shape, every
+    /// bell's q in 0.1 to 10, a non-empty name.
     pub fn new(
         id: ProfileId,
         name: impl Into<String>,
-        style: Style,
         normalise: Normalise,
         bands: Vec<DisplayBand>,
     ) -> Result<Self, ProfileError> {
@@ -226,7 +267,6 @@ impl Profile {
         Ok(Self {
             id,
             name,
-            style,
             normalise,
             bands,
         })
@@ -236,14 +276,12 @@ impl Profile {
     pub(crate) fn unchecked(
         id: ProfileId,
         name: &str,
-        style: Style,
         normalise: Normalise,
         bands: Vec<DisplayBand>,
     ) -> Self {
         Self {
             id,
             name: name.to_string(),
-            style,
             normalise,
             bands,
         }
@@ -255,10 +293,6 @@ impl Profile {
 
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    pub fn style(&self) -> Style {
-        self.style
     }
 
     pub fn normalise(&self) -> Normalise {
@@ -274,13 +308,16 @@ fn validate_bands(bands: &[DisplayBand]) -> Result<(), ProfileError> {
     if !(MIN_BANDS..=MAX_BANDS).contains(&bands.len()) {
         return Err(ProfileError::BandCount(bands.len()));
     }
-    let mut previous_end = MIN_FREQUENCY_HZ;
+    let (mut previous_start, mut previous_end) = (MIN_FREQUENCY_HZ, MIN_FREQUENCY_HZ);
     for (band, display) in bands.iter().enumerate() {
         if display.name.trim().is_empty() {
             return Err(ProfileError::EmptyBandName { band });
         }
+        if bands[..band].iter().any(|b| b.shape == display.shape) {
+            return Err(ProfileError::DuplicateBand { band });
+        }
         let (start, end) = display.shape.span();
-        for hz in [start.get(), end.get()] {
+        for hz in [start, end] {
             if !(MIN_FREQUENCY_HZ..=MAX_FREQUENCY_HZ).contains(&hz) {
                 return Err(ProfileError::FrequencyOutOfRange { band, hz });
             }
@@ -290,12 +327,11 @@ fn validate_bands(bands: &[DisplayBand]) -> Result<(), ProfileError> {
                 return Err(ProfileError::QOutOfRange { band, q: q.get() });
             }
         }
-        let band_pass_inverted =
-            matches!(display.shape, Shape::BandPass { .. }) && start.get() >= end.get();
-        if band_pass_inverted || start.get() < previous_end {
+        let band_pass_inverted = matches!(display.shape, Shape::BandPass { .. }) && start >= end;
+        if band_pass_inverted || start < previous_start || end < previous_end {
             return Err(ProfileError::NotAscending { band });
         }
-        previous_end = end.get();
+        (previous_start, previous_end) = (start, end);
     }
     Ok(())
 }
@@ -313,6 +349,7 @@ mod tests {
             name: "b".into(),
             colour: Colour::rgb(1, 2, 3),
             shape,
+            curve: Curve::new(1.0, 0.5, 1.0).unwrap(),
         }
     }
 
@@ -349,7 +386,6 @@ mod tests {
         Profile::new(
             ProfileId::new("test").unwrap(),
             "Test",
-            Style::Layered,
             Normalise::Partition,
             bands,
         )
@@ -428,9 +464,34 @@ mod tests {
                 Err(ProfileError::NotAscending { band: 1 }),
             ),
             (
-                "band starts inside the one before",
-                vec![low(200.0), pass(100.0, 2000.0)],
+                "band starts before the one before",
+                vec![pass(500.0, 1000.0), pass(300.0, 2000.0)],
                 Err(ProfileError::NotAscending { band: 1 }),
+            ),
+            (
+                "band ends before the one before",
+                vec![pass(500.0, 4000.0), pass(600.0, 2000.0)],
+                Err(ProfileError::NotAscending { band: 1 }),
+            ),
+            (
+                "two different low passes overlap",
+                vec![low(200.0), low(300.0)],
+                Ok(()),
+            ),
+            (
+                "two bands of the same shape",
+                vec![low(200.0), low(200.0)],
+                Err(ProfileError::DuplicateBand { band: 1 }),
+            ),
+            (
+                "the same shape twice, not next to each other",
+                vec![low(200.0), pass(200.0, 1000.0), low(200.0)],
+                Err(ProfileError::DuplicateBand { band: 2 }),
+            ),
+            (
+                "bands may overlap (rekordbox's do)",
+                vec![low(300.0), pass(180.0, 1800.0), high(10_000.0)],
+                Ok(()),
             ),
             (
                 "bells ascend",
@@ -478,6 +539,25 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_needs_a_finite_positive_gain_exponent_and_overview_gain() {
+        let curve = Curve::new(0.97, 0.33, 0.51).unwrap();
+        assert_eq!(
+            (curve.gain(), curve.exponent(), curve.overview_gain()),
+            (0.97, 0.33, 0.51)
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(Curve::new(bad, 0.5, 1.0).is_err(), "gain {bad}");
+            assert!(Curve::new(1.0, bad, 1.0).is_err(), "exponent {bad}");
+            assert!(Curve::new(1.0, 0.5, bad).is_err(), "overview gain {bad}");
+        }
+    }
+
+    #[test]
+    fn the_silence_floor_is_minus_50_db_of_energy() {
+        assert!((10.0 * SILENCE_FLOOR.log10() + 50.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_display_band_needs_a_name() {
         let mut unnamed = high(200.0);
         unnamed.name = " ".into();
@@ -492,7 +572,6 @@ mod tests {
         let result = Profile::new(
             ProfileId::new("x").unwrap(),
             "  ",
-            Style::Blended,
             Normalise::Independent,
             vec![low(200.0), high(200.0)],
         );
