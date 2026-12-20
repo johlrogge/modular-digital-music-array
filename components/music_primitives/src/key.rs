@@ -486,6 +486,25 @@ mod tests {
     use rstest::rstest;
 
     #[test]
+    fn an_unknown_pitch_class_is_rejected_with_its_text() {
+        assert!(matches!(
+            PitchClass::from_str("H"),
+            Err(KeyError::UnknownPitchClass(s)) if s == "H"
+        ));
+    }
+
+    #[rstest]
+    #[case("")]
+    #[case("C")]
+    #[case("C Major Extra")]
+    fn traditional_notation_needs_exactly_two_parts(#[case] input: &str) {
+        assert!(matches!(
+            Key::from_traditional(input),
+            Err(KeyError::InvalidNotation(s)) if s == input
+        ));
+    }
+
+    #[test]
     fn all_lists_minor_then_major_in_chromatic_order() {
         let keys: Vec<Key> = Key::all().collect();
         assert_eq!(keys.len(), 24);

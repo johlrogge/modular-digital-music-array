@@ -586,11 +586,45 @@ mod tests {
     }
 
     fn same_fraction(a: Option<Fraction>, b: Option<Fraction>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a.num * b.den == b.num * a.den,
-            _ => false,
+        fn reduced(f: Fraction) -> (i128, i128) {
+            let (mut x, mut y) = (f.num.abs(), f.den);
+            while y != 0 {
+                (x, y) = (y, x % y);
+            }
+            let gcd = x.max(1);
+            (f.num / gcd, f.den / gcd)
         }
+        a.map(reduced) == b.map(reduced)
+    }
+
+    #[test]
+    fn a_pair_running_backwards_leaves_no_tempo_before_the_lower_bound_is_looked_at() {
+        // The flattest raised slope is (0 + 1 - 10) / 1 = -9: no positive beat length.
+        let points = [(0, 10), (1, 0)];
+        assert_eq!(
+            min_slope_to_raised(&points).map(|f| (f.num, f.den)),
+            Some((-9, 1))
+        );
+        assert_eq!(feasible_nano(&points, (MIN_NANO, MAX_NANO)), None);
+    }
+
+    #[test]
+    fn a_normal_lattice_is_bounded_from_both_sides() {
+        // Beats 0 and 10 at 0 and 5000 ms: the beat length is in (499.9, 500.1) ms, so the tempo
+        // is in (6e13 / 500.1, 6e13 / 499.9) nBPM, as whole units 119_976_004_800..=120_024_004_800.
+        assert_eq!(
+            feasible_nano(&[(0, 0), (10, 5000)], (MIN_NANO, MAX_NANO)),
+            Some((119_976_004_800, 120_024_004_800))
+        );
+    }
+
+    #[test]
+    fn the_reduced_form_makes_equal_fractions_compare_equal() {
+        let half = Some(Fraction { num: 1, den: 2 });
+        assert!(same_fraction(half, Some(Fraction { num: 3, den: 6 })));
+        assert!(!same_fraction(half, Some(Fraction { num: 1, den: 3 })));
+        assert!(!same_fraction(half, None));
+        assert!(same_fraction(None, None));
     }
 
     /// Beat numbers: a distinct, ascending subset of `0..80` of 2 to 40 beats.
