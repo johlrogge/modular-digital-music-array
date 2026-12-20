@@ -231,61 +231,199 @@ pub mod xml {
         }
     }
 
-    /// How far a later anchor may sit from a beat of the first anchor's grid and
-    /// still count as on it, in milliseconds.
-    pub const GRID_TOLERANCE_MS: f64 = 5.0;
-
-    /// Why a set of anchors is not one constant grid.
+    /// Why a track's grid evidence is not one constant grid.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum DeviationCause {
-        /// The anchor's `Bpm` differs from the first one's (to 2 decimals).
+        /// The anchor's (or beat's) tempo differs from the first one's (to 2 decimals), or the
+        /// fitted tempo does not round to the stated one.
         Bpm,
         /// The anchor's `Metro` differs from the first one's.
         Meter,
-        /// The anchor is more than [`GRID_TOLERANCE_MS`] from a beat of the first
-        /// anchor's grid.
+        /// No constant-tempo lattice at the stated tempo puts every listed beat on the
+        /// millisecond rekordbox has it (ADR-069 §4).
         OffGrid,
-        /// The anchor's `Battito` is not the bar position extrapolated from the
-        /// first anchor.
+        /// The anchor's `Battito` (the beat's bar position) is not the bar position
+        /// extrapolated from the first.
         BarPosition,
     }
 
-    /// The first anchor that breaks the first anchor's grid, and how far the
-    /// later anchors drift at worst.
+    /// The first anchor (or beat) that breaks the first one's grid, and how far off the grid is.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Deviation {
-        /// Index into the anchors of the first anchor that breaks the rule (>= 1).
+        /// Which anchor breaks the rule: its index among the anchors, or for a stick the
+        /// beat's own index in the `PQTZ` (beats with no tempo count, so it is the number
+        /// rekordbox's beat list has it at).
         pub anchor: usize,
         pub cause: DeviationCause,
-        /// The largest distance of any later anchor from a beat of the first
-        /// anchor's grid, in milliseconds.
-        pub worst_offset_ms: f64,
+        /// For [`DeviationCause::OffGrid`] only: the worst distance, in ms, of an anchor or beat
+        /// from the best constant lattice at the stated tempo (the error of the fit that came
+        /// closest, `NotConstant::worst_ms`, at least 0.5). The other causes have none, and
+        /// neither has an XML's off-grid anchor that a finer lattice than the XML can state
+        /// would reproduce.
+        pub worst_offset_ms: Option<f64>,
     }
 
-    /// What a track's TEMPO set says about its grid.
+    /// A constant grid the evidence reproduces exactly: every listed beat is at the same
+    /// millisecond on the lattice (`BeatGrid::beat_ms`).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ConstantGrid {
+        /// The lattice. Beat 0 is the first listed anchor or beat, so a `CueOnBeat` index
+        /// names the same beat as before; beat 1 is the first downbeat at or after it.
+        pub lattice: music_primitives::BeatGrid,
+        /// Whether the evidence states sub-millisecond anchors and tempos (a stick lists
+        /// every beat) or only the XML's whole ms and hundredths.
+        pub exact: bool,
+        /// A stick's first beat, when its first downbeat is a later one (ADR-059 §8).
+        pub earlier_beat: Option<EarlierBeat>,
+    }
+
+    /// What a track's grid evidence says about its grid.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub enum TempoKind {
-        /// No TEMPO.
+        /// No TEMPO, or no tempo to build a grid from.
         Absent,
-        /// One anchor, or several that the first anchor's grid reproduces: the set
-        /// collapses to a single grid within 5 ms of every anchor.
-        Constant,
-        /// Several anchors the first anchor's grid does not reproduce: no single
-        /// grid describes the track.
+        /// One lattice reproduces every anchor (or beat) to the millisecond.
+        Constant(ConstantGrid),
+        /// No single lattice describes the track.
         Variable(Deviation),
     }
 
-    /// All `<TEMPO>` anchors of a track, in file order. Empty means no TEMPO (on
-    /// export: rekordbox analyses the track itself).
-    #[derive(Clone, Debug, Default, PartialEq)]
-    pub struct TempoSet {
-        anchors: Vec<TempoAnchor>,
-        earlier_beat: Option<EarlierBeat>,
+    /// One beat of a USB stick's `PQTZ`, as the stick states it: whole ms, a bar position
+    /// from 1 to 4 and the tempo in hundredths of a BPM (0 for a beat with no tempo).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct StickBeat {
+        pub time_ms: u32,
+        pub bar_position: u8,
+        pub tempo_centi: u32,
     }
 
-    /// The first beat a USB stick listed, when its reader anchored the grid at the stick's first
-    /// downbeat instead (the beats before it are not anchors). Whole ms, as the stick holds it.
-    /// Pre-V3 imports rebuilt the downbeat from it (`LegacyStickRebuild`, ADR-059 §8).
+    /// What a track says about its beat grid (ADR-069): the XML's `<TEMPO>` anchors, or every
+    /// beat of a USB stick. Both go through the one exact rule ([`classify`](Self::classify)).
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum GridEvidence {
+        Anchors(TempoSet),
+        Beats(Vec<StickBeat>),
+    }
+
+    impl Default for GridEvidence {
+        /// No anchors.
+        fn default() -> Self {
+            Self::Anchors(TempoSet::default())
+        }
+    }
+
+    impl From<TempoSet> for GridEvidence {
+        fn from(set: TempoSet) -> Self {
+            Self::Anchors(set)
+        }
+    }
+
+    /// The usable beats of a stick (those with a tempo) from its first downbeat on, or from its
+    /// first beat when none is a downbeat: the beats the grid is made of, each with its index in
+    /// the `PQTZ` (a beat with no tempo leaves a gap in the indices; the fit handles gaps). What
+    /// comes before is the earlier beat.
+    fn stick_run(beats: &[StickBeat]) -> (Vec<(usize, &StickBeat)>, Option<EarlierBeat>) {
+        let usable: Vec<(usize, &StickBeat)> = beats
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.tempo_centi != 0)
+            .collect();
+        let start = usable
+            .iter()
+            .position(|(_, b)| b.bar_position == 1)
+            .unwrap_or(0);
+        let earlier = usable[..start].first().map(|(_, b)| EarlierBeat {
+            inizio_seconds: f64::from(b.time_ms) / 1000.0,
+            battito: b.bar_position,
+        });
+        (usable[start..].to_vec(), earlier)
+    }
+
+    impl GridEvidence {
+        /// The anchors of an XML's TEMPO; none for a stick's beats.
+        pub fn anchors(&self) -> &[TempoAnchor] {
+            match self {
+                Self::Anchors(set) => set.anchors(),
+                Self::Beats(_) => &[],
+            }
+        }
+
+        /// The first anchor of an XML's TEMPO (as given); none for a stick's beats.
+        pub fn first(&self) -> Option<&TempoAnchor> {
+            self.anchors().first()
+        }
+
+        /// Adds an anchor read from an XML `<TEMPO>`. Only the XML parser does, on a track it
+        /// has just made: a stick's beats are replaced by the anchor.
+        pub fn push(&mut self, anchor: TempoAnchor) {
+            match self {
+                Self::Anchors(set) => set.push(anchor),
+                Self::Beats(_) => *self = Self::Anchors(TempoSet::single(anchor)),
+            }
+        }
+
+        /// No evidence at all: no anchors, no beats.
+        pub fn is_empty(&self) -> bool {
+            match self {
+                Self::Anchors(set) => set.is_empty(),
+                Self::Beats(beats) => beats.is_empty(),
+            }
+        }
+
+        /// The first anchor, or the first beat of a stick's run as the anchor the first
+        /// `Inizio` would be: what an earlier import's truncated grid was made of.
+        pub fn first_anchor(&self) -> Option<TempoAnchor> {
+            match self {
+                Self::Anchors(set) => set.first().cloned(),
+                Self::Beats(beats) => {
+                    let (run, _) = stick_run(beats);
+                    run.first().map(|(_, b)| TempoAnchor {
+                        inizio_seconds: f64::from(b.time_ms) / 1000.0,
+                        bpm: Some(b.tempo_centi as f32 / 100.0),
+                        metro_numerator: std::num::NonZeroU8::new(4),
+                        battito: Some(b.bar_position),
+                    })
+                }
+            }
+        }
+
+        /// The ms of the beats the grid is made of: a stick's run, or an XML's anchors. What two
+        /// copies of a track are compared by (`BeatGrid::reproduces`).
+        pub fn beat_times_ms(&self) -> Vec<i64> {
+            match self {
+                Self::Anchors(set) => set.anchors().iter().map(anchor_ms).collect(),
+                Self::Beats(beats) => stick_run(beats)
+                    .0
+                    .iter()
+                    .map(|(_, b)| i64::from(b.time_ms))
+                    .collect(),
+            }
+        }
+
+        /// How many beats of a stick have no tempo: they are left out of the grid.
+        pub fn beats_without_tempo(&self) -> usize {
+            match self {
+                Self::Anchors(_) => 0,
+                Self::Beats(beats) => beats.iter().filter(|b| b.tempo_centi == 0).count(),
+            }
+        }
+
+        /// Classify the evidence by the one exact rule (ADR-069 §4): the beats are
+        /// [`TempoKind::Constant`] exactly when a constant-tempo lattice puts every one on the
+        /// millisecond the evidence has it, at the stated tempo (to 2 decimals) and with bar
+        /// positions running on from the first. `average_bpm` is the tempo of an anchor with
+        /// no `Bpm`.
+        pub fn classify(&self, average_bpm: Option<f32>) -> TempoKind {
+            match self {
+                Self::Anchors(set) => set.classify(average_bpm),
+                Self::Beats(beats) => classify_beats(beats),
+            }
+        }
+    }
+
+    /// The first beat a USB stick listed, when its first downbeat is a later one (the beats
+    /// before it are not in the grid). Whole ms, as the stick holds it. Pre-V3 imports rebuilt
+    /// the downbeat from it (`LegacyStickRebuild`, ADR-059 §8).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct EarlierBeat {
         /// Where it is, in seconds.
@@ -294,26 +432,97 @@ pub mod xml {
         pub battito: u8,
     }
 
+    /// The legacy lattice (the stated tempo and a whole-ms anchor) that has every sample on its
+    /// very ms: what an XML can state and what its grid is written as. The error is the offset
+    /// of the best lattice when none exists at the stated tempo's hundredth, and `None` when
+    /// one exists only at a finer tempo or anchor than the XML states.
+    fn fit_legacy(
+        samples: &[(i64, i64)],
+        stated: music_primitives::Bpm,
+    ) -> Result<music_primitives::FineGrid, Option<f64>> {
+        match music_primitives::fit_beats_stated(samples, stated) {
+            Ok(fit)
+                if fit.nano_bpm == music_primitives::NanoBpm::from(stated)
+                    && fit.first_beat_ns.rem_euclid(1_000_000) == 0 =>
+            {
+                Ok(fit)
+            }
+            Ok(_) => Err(None),
+            Err(not_constant) => Err(Some(not_constant.worst_ms)),
+        }
+    }
+
+    /// An anchor's `Inizio`, in whole ms.
+    fn anchor_ms(anchor: &TempoAnchor) -> i64 {
+        (anchor.inizio_seconds * 1000.0).round() as i64
+    }
+
+    /// A stick's grid by the one rule (the XML's anchors have their own bar checks, in
+    /// [`TempoSet::classify`]): the same stated tempo on every beat, bar positions running on
+    /// from the first, and one constant lattice at that tempo (`fit_beats_stated`) with every
+    /// beat on its very ms.
+    fn classify_beats(beats: &[StickBeat]) -> TempoKind {
+        let (run, earlier_beat) = stick_run(beats);
+        let Some(&(first_index, first)) = run.first() else {
+            return TempoKind::Absent;
+        };
+        let centi = first.tempo_centi;
+        let variable = |anchor: usize, cause, worst_offset_ms| {
+            TempoKind::Variable(Deviation {
+                anchor,
+                cause,
+                worst_offset_ms,
+            })
+        };
+        if let Some(&(i, _)) = run.iter().find(|(_, b)| b.tempo_centi != centi) {
+            return variable(i, DeviationCause::Bpm, None);
+        }
+        // A stated tempo outside the tempos MDMA holds is not one it can build a grid from.
+        let Ok(stated) = music_primitives::Bpm::try_from(centi) else {
+            return variable(first_index, DeviationCause::Bpm, None);
+        };
+        let position =
+            |i: usize| ((usize::from(first.bar_position) - 1 + (i - first_index)) % 4 + 1) as u8;
+        if let Some(&(i, _)) = run.iter().find(|(i, b)| b.bar_position != position(*i)) {
+            return variable(i, DeviationCause::BarPosition, None);
+        }
+        // Beat numbers are the PQTZ's, from the first of the run: a beat with no tempo is a gap.
+        let samples: Vec<(i64, i64)> = run
+            .iter()
+            .map(|&(i, b)| ((i - first_index) as i64, i64::from(b.time_ms)))
+            .collect();
+        match music_primitives::fit_beats_stated(&samples, stated) {
+            Ok(fit) => {
+                let beats_per_bar = std::num::NonZeroU8::new(4).unwrap_or(std::num::NonZeroU8::MIN);
+                let to_downbeat = (5 - i32::from(first.bar_position)).rem_euclid(4);
+                TempoKind::Constant(ConstantGrid {
+                    lattice: fit.into_grid(beats_per_bar).with_beat_one(to_downbeat),
+                    exact: true,
+                    earlier_beat,
+                })
+            }
+            Err(not_constant) => variable(
+                first_index + usize::try_from(not_constant.worst_index).unwrap_or(0),
+                DeviationCause::OffGrid,
+                Some(not_constant.worst_ms),
+            ),
+        }
+    }
+
+    /// All `<TEMPO>` anchors of a track, in file order. Empty means no TEMPO (on
+    /// export: rekordbox analyses the track itself).
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct TempoSet {
+        anchors: Vec<TempoAnchor>,
+    }
+
     impl TempoSet {
         pub fn new(anchors: Vec<TempoAnchor>) -> Self {
-            Self {
-                anchors,
-                earlier_beat: None,
-            }
+            Self { anchors }
         }
 
         pub fn single(anchor: TempoAnchor) -> Self {
             Self::new(vec![anchor])
-        }
-
-        /// This set, noting the first beat the stick listed before its first downbeat anchor.
-        pub fn with_earlier_beat(mut self, beat: Option<EarlierBeat>) -> Self {
-            self.earlier_beat = beat;
-            self
-        }
-
-        pub fn earlier_beat(&self) -> Option<EarlierBeat> {
-            self.earlier_beat
         }
 
         pub fn push(&mut self, anchor: TempoAnchor) {
@@ -336,11 +545,14 @@ pub mod xml {
             self.anchors.len() == 1
         }
 
-        /// Classify the set. A multi-anchor set is [`TempoKind::Constant`] when every
-        /// later anchor has the first anchor's `Bpm` (to 2 decimals; a missing `Bpm`
-        /// reads as `average_bpm`) and `Metro`, sits within [`GRID_TOLERANCE_MS`] of
-        /// a beat of the first anchor's grid, and has the `Battito` that the bar
-        /// position extrapolated from the first anchor gives.
+        /// Classify the set by the one exact rule (ADR-069 §4; the anchors' `Inizio` in whole ms).
+        /// The set is [`TempoKind::Constant`] when every later anchor has the first anchor's
+        /// `Bpm` (to 2 decimals; a missing `Bpm` reads as `average_bpm`) and `Metro`, has the
+        /// `Battito` that the bar position extrapolated from the first anchor gives, and the
+        /// legacy grid has every anchor on its very millisecond: the stated tempo (hundredths)
+        /// and a whole-ms anchor, which is exactly the grid that is written (an XML's anchors
+        /// are not exact evidence, so no finer lattice is invented for them). Without a tempo
+        /// there is no grid to compare against (nor to import): `Absent`.
         pub fn classify(&self, average_bpm: Option<f32>) -> TempoKind {
             let Some(first) = self.first() else {
                 return TempoKind::Absent;
@@ -350,45 +562,61 @@ pub mod xml {
                     .or(average_bpm)
                     .map(|b| (f64::from(b) * 100.0).round() as i64)
             };
-            // Without a tempo there is no grid to compare against (nor to import).
-            let Some(first_hundredths) = hundredths(first) else {
-                return TempoKind::Constant;
+            let Some((centi, stated)) = hundredths(first)
+                .and_then(|h| u32::try_from(h).ok())
+                .and_then(|c| Some((c, music_primitives::Bpm::try_from(c).ok()?)))
+            else {
+                return TempoKind::Absent;
             };
-            let beat_seconds = 6_000.0 / first_hundredths as f64;
-            let bar = i64::from(first.beats_per_bar());
+            let bar = first.beats_per_bar();
             let first_position = i64::from(first.beat_in_bar()) - 1;
-
-            let mut worst_offset_ms = 0.0_f64;
-            let mut first_break: Option<(usize, DeviationCause)> = None;
-            for (index, anchor) in self.anchors.iter().enumerate().skip(1) {
-                let beats = (anchor.inizio_seconds - first.inizio_seconds) / beat_seconds;
-                let nearest = beats.round();
-                let offset_ms = (beats - nearest).abs() * beat_seconds * 1000.0;
-                worst_offset_ms = worst_offset_ms.max(offset_ms);
-                let expected_beat = (first_position + nearest as i64).rem_euclid(bar) + 1;
-                let cause = if hundredths(anchor) != Some(first_hundredths) {
-                    Some(DeviationCause::Bpm)
-                } else if anchor.beats_per_bar() != first.beats_per_bar() {
-                    Some(DeviationCause::Meter)
-                } else if offset_ms > GRID_TOLERANCE_MS + 1e-6 {
-                    Some(DeviationCause::OffGrid)
-                } else if i64::from(anchor.beat_in_bar()) != expected_beat {
-                    Some(DeviationCause::BarPosition)
-                } else {
-                    None
-                };
-                if first_break.is_none() {
-                    first_break = cause.map(|c| (index, c));
-                }
-            }
-            match first_break {
-                None => TempoKind::Constant,
-                Some((anchor, cause)) => TempoKind::Variable(Deviation {
+            // Each anchor's beat number: the nearest beat of the stated tempo from the first.
+            let beat_ms = 6_000_000.0 / f64::from(centi);
+            let first_ms = anchor_ms(first);
+            let samples: Vec<(i64, i64)> = self
+                .anchors
+                .iter()
+                .map(|a| {
+                    let ms = anchor_ms(a);
+                    (((ms - first_ms) as f64 / beat_ms).round() as i64, ms)
+                })
+                .collect();
+            let variable = |anchor, cause, worst_offset_ms| {
+                TempoKind::Variable(Deviation {
                     anchor,
                     cause,
                     worst_offset_ms,
-                }),
+                })
+            };
+            // The fit of the anchors so far: one anchor is always a lattice at the stated tempo.
+            let mut fit = match fit_legacy(&samples[..1], stated) {
+                Ok(fit) => fit,
+                Err(offset) => return variable(0, DeviationCause::OffGrid, offset),
+            };
+            for (index, anchor) in self.anchors.iter().enumerate().skip(1) {
+                let expected_beat =
+                    (first_position + samples[index].0).rem_euclid(i64::from(bar)) + 1;
+                if hundredths(anchor) != Some(i64::from(centi)) {
+                    return variable(index, DeviationCause::Bpm, None);
+                } else if anchor.beats_per_bar() != bar {
+                    return variable(index, DeviationCause::Meter, None);
+                }
+                match fit_legacy(&samples[..=index], stated) {
+                    Ok(next) => fit = next,
+                    Err(offset) => return variable(index, DeviationCause::OffGrid, offset),
+                }
+                if i64::from(anchor.beat_in_bar()) != expected_beat {
+                    return variable(index, DeviationCause::BarPosition, None);
+                }
             }
+            let beats_per_bar = std::num::NonZeroU8::new(bar).unwrap_or(std::num::NonZeroU8::MIN);
+            let to_downbeat =
+                (i32::from(bar) + 1 - i32::from(first.beat_in_bar())).rem_euclid(i32::from(bar));
+            TempoKind::Constant(ConstantGrid {
+                lattice: fit.into_grid(beats_per_bar).with_beat_one(to_downbeat),
+                exact: false,
+                earlier_beat: None,
+            })
         }
     }
 
@@ -463,8 +691,9 @@ pub mod xml {
         pub play_count: Option<u32>,
         /// The `Rating` attribute: 0, 51, 102, 153, 204 or 255 (0 to 5 stars). 0 when absent.
         pub rating: u32,
-        /// The `<TEMPO>` anchors. Empty writes no `<TEMPO>`.
-        pub tempo: TempoSet,
+        /// What the track says about its beat grid: the `<TEMPO>` anchors (empty writes no
+        /// `<TEMPO>`), or every beat of a USB stick (ADR-069).
+        pub tempo: GridEvidence,
         /// Cue points and loops, as rekordbox states them or not read. No marks produce no
         /// `<POSITION_MARK>` output.
         pub cues: Cues,
@@ -904,7 +1133,7 @@ pub mod xml {
                     bitrate: Some(1411),
                     sample_rate: Some(44100),
                     location: "file://localhost/music/Test%20Track.aiff".to_string(),
-                    tempo: TempoSet::default(),
+                    tempo: GridEvidence::default(),
                     rating: 0,
                     cues: Default::default(),
                     ..Default::default()
@@ -963,7 +1192,8 @@ pub mod xml {
                 bpm: Some(127.5),
                 metro_numerator: std::num::NonZeroU8::new(3),
                 battito: Some(1),
-            });
+            })
+            .into();
             let xml = lib.to_xml();
             assert!(
                 xml.contains(
@@ -989,30 +1219,84 @@ pub mod xml {
             TempoSet::new(vec![at(0.0, 120.0, 4, 1), second])
         }
 
+        /// The constant grid a set has, or a panic.
+        fn constant(set: &TempoSet, average_bpm: Option<f32>) -> ConstantGrid {
+            match set.classify(average_bpm) {
+                TempoKind::Constant(grid) => grid,
+                other => panic!("constant expected, got {other:?}"),
+            }
+        }
+
+        fn is_constant(set: &TempoSet) -> bool {
+            matches!(set.classify(None), TempoKind::Constant(_))
+        }
+
         #[test]
         fn a_single_anchor_at_zero_on_beat_one_is_a_real_grid() {
             // Rekordbox is the source of truth for grids: 0.000, beat 1, 4/4 is a
             // grid like any other (it used to be skipped as an old-export placeholder).
             let set = TempoSet::single(at(0.0, 128.0, 4, 1));
-            assert_eq!(set.classify(None), TempoKind::Constant);
+            let grid = constant(&set, None);
+            assert_eq!(grid.lattice.first_beat_ms(), 0);
+            assert_eq!(grid.lattice.nano_bpm().get(), 128_000_000_000);
             // Missing Metro and Battito, and Battito 0, read as 4/4 and beat 1.
+            assert!(is_constant(&TempoSet::single(at(0.0, 128.0, 4, 0))));
+        }
+
+        #[test]
+        fn a_real_single_anchor_is_constant_at_the_anchors_ms_and_the_stated_tempo() {
+            let set = TempoSet::single(at(0.018, 128.0, 4, 1));
+            assert!(set.is_single());
+            let grid = constant(&set, None);
+            assert_eq!(grid.lattice.first_beat_ns(), 18_000_000);
+            assert_eq!(grid.lattice.bpm().as_hundredths(), 12_800);
+            assert!(!grid.exact, "an XML states whole ms and hundredths only");
+            // On a later beat of the bar: beat 1 is the next downbeat.
             assert_eq!(
-                TempoSet::single(at(0.0, 128.0, 4, 0)).classify(None),
-                TempoKind::Constant
+                constant(&TempoSet::single(at(1.0, 128.0, 4, 3)), None)
+                    .lattice
+                    .beat_one(),
+                2
             );
         }
 
         #[test]
-        fn a_real_single_anchor_is_constant() {
-            let set = TempoSet::single(at(0.018, 128.0, 4, 1));
-            assert!(set.is_single());
-            assert_eq!(set.classify(None), TempoKind::Constant);
+        fn several_anchors_are_constant_when_one_lattice_reproduces_every_ms() {
+            let set = two(at(30.0, 120.0, 4, 1));
+            let grid = constant(&set, None);
+            assert_eq!(grid.lattice.beat_ms(0), 0);
+            assert_eq!(grid.lattice.beat_ms(60), 30_000);
         }
 
+        /// Rekordbox's real tempo is not its stated one: the anchors it carries (Inizio in ms)
+        /// land on a lattice at the exact tempo, which is not the stated hundredth. The XML can
+        /// only state the hundredth, and its grid is written as that, so such a set is variable;
+        /// the stick, which lists every beat, is where the real tempo is read (ADR-069).
         #[test]
-        fn several_anchors_starting_at_zero_are_constant_when_the_grid_reproduces_them() {
-            let set = two(at(30.0, 120.0, 4, 1));
-            assert_eq!(set.classify(None), TempoKind::Constant);
+        fn anchors_that_carry_a_drift_are_variable_for_an_xml() {
+            // Understanding: 81.2166 BPM really, stated as 81.22, first beat at 520 ms. Anchors
+            // 100 and 200 beats on, in whole ms as the XML has them.
+            let real = music_primitives::BeatGrid::from_fine(
+                520_000_000,
+                music_primitives::NanoBpm::new(81_216_600_000).unwrap(),
+                std::num::NonZeroU8::new(4).unwrap(),
+            );
+            let anchor = |n| at(real.beat_ms(n) as f64 / 1000.0, 81.22, 4, 1);
+            let set = TempoSet::new(vec![anchor(0), anchor(100), anchor(200)]);
+            // The stated 81.22 lattice does not have them on their ms (6 ms by beat 200)...
+            let stated = music_primitives::BeatGrid::new(
+                520,
+                music_primitives::Bpm::try_from(8_122).unwrap(),
+                std::num::NonZeroU8::new(4).unwrap(),
+            );
+            assert_ne!(stated.beat_ms(200), real.beat_ms(200));
+            // ...so the XML's anchors are not on the one grid it can state.
+            let d = deviation(&set);
+            assert_eq!(d.cause, DeviationCause::OffGrid);
+            assert_eq!(
+                d.anchor, 1,
+                "already 100 beats on, the stated grid is 4 ms off"
+            );
         }
 
         #[test]
@@ -1023,18 +1307,13 @@ pub mod xml {
         #[test]
         fn later_anchors_on_the_first_anchors_grid_are_constant() {
             // 60 beats on: bar position 1. 62 beats on: bar position 3.
-            assert_eq!(
-                two(at(30.0, 120.0, 4, 1)).classify(None),
-                TempoKind::Constant
-            );
-            assert_eq!(
-                two(at(31.0, 120.0, 4, 3)).classify(None),
-                TempoKind::Constant
-            );
+            assert!(is_constant(&two(at(30.0, 120.0, 4, 1))));
+            assert!(is_constant(&two(at(31.0, 120.0, 4, 3))));
             // A missing Bpm reads as AverageBpm.
             let mut no_bpm = at(30.0, 120.0, 4, 1);
             no_bpm.bpm = None;
-            assert_eq!(two(no_bpm).classify(Some(120.0)), TempoKind::Constant);
+            let grid = constant(&two(no_bpm), Some(120.0));
+            assert_eq!(grid.lattice.bpm().as_hundredths(), 12_000);
         }
 
         fn deviation(set: &TempoSet) -> Deviation {
@@ -1049,7 +1328,10 @@ pub mod xml {
             let d = deviation(&two(at(30.1, 120.0, 4, 1)));
             assert_eq!(d.anchor, 1);
             assert_eq!(d.cause, DeviationCause::OffGrid);
-            assert!((d.worst_offset_ms - 100.0).abs() < 1e-6, "{d:?}");
+            // 100 ms off the stated lattice; the best lattice at a tempo that rounds to 120.00
+            // (up to 0.0208 ms a beat, 60 beats on) leaves 100 − 1.25 ms between the anchors.
+            let offset = d.worst_offset_ms.expect("an off-grid anchor has an offset");
+            assert!((offset - 49.375).abs() < 0.05, "{d:?}");
         }
 
         #[test]
@@ -1060,10 +1342,7 @@ pub mod xml {
 
         #[test]
         fn a_bpm_equal_to_two_decimals_is_the_same_bpm() {
-            assert_eq!(
-                two(at(30.0, 120.004, 4, 1)).classify(None),
-                TempoKind::Constant
-            );
+            assert!(is_constant(&two(at(30.0, 120.004, 4, 1))));
         }
 
         #[test]
@@ -1077,23 +1356,37 @@ pub mod xml {
             // On the grid (62 beats on) but the bar position is 3, not 1.
             let d = deviation(&two(at(31.0, 120.0, 4, 1)));
             assert_eq!((d.anchor, d.cause), (1, DeviationCause::BarPosition));
-            assert!(d.worst_offset_ms < 1e-6);
+            assert_eq!(d.worst_offset_ms, None, "a bar position has no offset");
+        }
+
+        /// The old 5 ms tolerance is gone (ADR-069): an anchor is on the grid when the grid has
+        /// it on its very ms, so one ms off a beat of the first anchor's grid is already off.
+        #[test]
+        fn a_few_milliseconds_off_the_grid_is_off_it() {
+            for off in [30.003, 29.997, 30.005, 29.995] {
+                let d = deviation(&two(at(off, 120.0, 4, 1)));
+                assert_eq!((d.anchor, d.cause), (1, DeviationCause::OffGrid), "{off}");
+            }
+        }
+
+        /// A millisecond over 60 beats would be a real tempo 0.004 BPM off the stated one, which
+        /// a finer lattice could have. An XML's grid is written at the stated hundredths and a
+        /// whole-ms anchor, so it is constant only when that grid has every anchor on its ms:
+        /// a drift of 1 ms or more is variable (the XML import is to be retired).
+        #[test]
+        fn a_millisecond_of_drift_is_variable_because_the_written_grid_would_miss_it() {
+            let d = deviation(&two(at(30.001, 120.0, 4, 1)));
+            assert_eq!((d.anchor, d.cause), (1, DeviationCause::OffGrid));
+            assert_eq!(
+                d.worst_offset_ms, None,
+                "a finer lattice exists: no offset to name"
+            );
         }
 
         #[test]
-        fn five_ms_off_the_grid_is_on_it_and_more_is_not() {
-            assert_eq!(
-                two(at(30.005, 120.0, 4, 1)).classify(None),
-                TempoKind::Constant,
-                "exactly 5 ms"
-            );
-            assert_eq!(
-                two(at(29.995, 120.0, 4, 1)).classify(None),
-                TempoKind::Constant,
-                "5 ms early"
-            );
-            let d = deviation(&two(at(30.0051, 120.0, 4, 1)));
-            assert_eq!(d.cause, DeviationCause::OffGrid);
+        fn a_whole_ms_inizio_is_the_ms_the_lattice_has() {
+            // Inizio has 3 decimals: 30.000 is the ms 30000, and 0.0004 rounds to 0 ms.
+            assert!(is_constant(&two(at(30.0004, 120.0, 4, 1))));
         }
 
         #[test]
@@ -1106,7 +1399,12 @@ pub mod xml {
             ]);
             let d = deviation(&set);
             assert_eq!((d.anchor, d.cause), (2, DeviationCause::OffGrid));
-            assert!((d.worst_offset_ms - 200.0).abs() < 1e-6, "{d:?}");
+            // The offset is the best lattice's error for the anchors up to the one that breaks
+            // it (0, 30 000 and 60 020 ms: 20 ms, less 1.25 ms of tempo, over two).
+            let offset = d.worst_offset_ms.expect("an off-grid anchor has an offset");
+            assert!((offset - 9.375).abs() < 0.05, "{d:?}");
+            // A Bpm or Metro change has none.
+            assert_eq!(deviation(&two(at(30.0, 121.0, 4, 1))).worst_offset_ms, None);
         }
 
         #[test]
@@ -1140,7 +1438,7 @@ pub mod xml {
                     bitrate: None,
                     sample_rate: None,
                     location: "file://localhost/music/nobpm.mp3".to_string(),
-                    tempo: TempoSet::default(),
+                    tempo: GridEvidence::default(),
                     rating: 0,
                     cues: Default::default(),
                     ..Default::default()
@@ -1208,7 +1506,7 @@ pub mod xml {
                     bitrate: None,
                     sample_rate: None,
                     location: "file://localhost/music/track.mp3".to_string(),
-                    tempo: TempoSet::default(),
+                    tempo: GridEvidence::default(),
                     rating: 0,
                     cues: Default::default(),
                     ..Default::default()
@@ -1262,7 +1560,8 @@ pub mod xml {
                     tempo: TempoSet::single(TempoAnchor {
                         inizio_seconds: 1.5,
                         ..Default::default()
-                    }),
+                    })
+                    .into(),
                     rating: 0,
                     cues: Default::default(),
                     ..Default::default()
@@ -1299,7 +1598,7 @@ pub mod xml {
                     bitrate: None,
                     sample_rate: None,
                     location: "file://localhost/music/t.aiff".to_string(),
-                    tempo: TempoSet::default(),
+                    tempo: GridEvidence::default(),
                     rating: 0,
                     cues: Cues::Stated(vec![PositionMark {
                         name: "Loop".to_string(),
@@ -1347,7 +1646,7 @@ pub mod xml {
                     bitrate: None,
                     sample_rate: None,
                     location: "file://localhost/music/t.aiff".to_string(),
-                    tempo: TempoSet::default(),
+                    tempo: GridEvidence::default(),
                     rating: 0,
                     cues: Cues::Stated(vec![PositionMark {
                         name: "Intro".to_string(),
@@ -1392,8 +1691,8 @@ pub mod xml {
 
 pub mod parse {
     use super::xml::{
-        flatten_playlists, PlaylistNode, PositionMark, RekordboxLibrary, RekordboxTrack,
-        TempoAnchor, TempoSet,
+        flatten_playlists, GridEvidence, PlaylistNode, PositionMark, RekordboxLibrary,
+        RekordboxTrack, TempoAnchor,
     };
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
@@ -1740,7 +2039,7 @@ pub mod parse {
             bitrate,
             sample_rate,
             location,
-            tempo: TempoSet::default(),
+            tempo: GridEvidence::default(),
             rating,
             cues: Default::default(),
             ..Default::default()
@@ -2013,7 +2312,7 @@ pub mod parse {
                     bitrate: Some(1411),
                     sample_rate: Some(44100),
                     location: "file://localhost/music/Round%20Trip.flac".to_string(),
-                    tempo: TempoSet::default(),
+                    tempo: GridEvidence::default(),
                     rating: 0,
                     cues: Default::default(),
                     ..Default::default()
@@ -2215,7 +2514,8 @@ pub mod parse {
                             metro_numerator: std::num::NonZeroU8::new(3),
                             battito: Some(1),
                         },
-                    ]),
+                    ])
+                    .into(),
                     rating: 153,
                     cues: Cues::Stated(vec![
                         // memory cue: Num=-1
@@ -2700,7 +3000,7 @@ pub mod merge {
                     let tempo = if r.tempo.is_empty() {
                         existing_tempo
                     } else {
-                        r.tempo
+                        r.tempo.into()
                     };
                     RekordboxTrack {
                         track_id,
@@ -2804,7 +3104,8 @@ pub mod merge {
     #[cfg(test)]
     mod tests {
         use super::super::xml::{
-            RekordboxLibrary, RekordboxPlaylist, RekordboxTrack, TempoAnchor, TempoSet,
+            GridEvidence, RekordboxLibrary, RekordboxPlaylist, RekordboxTrack, TempoAnchor,
+            TempoSet,
         };
         use super::*;
 
@@ -2829,7 +3130,7 @@ pub mod merge {
                 bitrate: None,
                 sample_rate: None,
                 location: location.to_string(),
-                tempo: TempoSet::default(),
+                tempo: GridEvidence::default(),
                 rating: 0,
                 cues: Default::default(),
                 ..Default::default()
@@ -3048,7 +3349,7 @@ pub mod merge {
         #[test]
         fn merge_export_writes_the_grid_of_the_refreshed_track_over_the_existing_one() {
             let mut existing_track = make_track(1, LOC_A);
-            existing_track.tempo = set(0.5);
+            existing_track.tempo = set(0.5).into();
             let mut refreshed = make_refreshed("Track A", LOC_A);
             refreshed.tempo = set(0.018);
             let lib = merge_export(
@@ -3056,13 +3357,13 @@ pub mod merge {
                 vec![refreshed],
                 &[],
             );
-            assert_eq!(lib.tracks[0].tempo, set(0.018));
+            assert_eq!(lib.tracks[0].tempo, set(0.018).into());
         }
 
         #[test]
         fn merge_export_keeps_the_existing_grid_when_mdma_has_none() {
             let mut existing_track = make_track(1, LOC_A);
-            existing_track.tempo = set(0.5);
+            existing_track.tempo = set(0.5).into();
             let refreshed = make_refreshed("Track A", LOC_A);
             assert!(refreshed.tempo.is_empty());
             let lib = merge_export(
@@ -3070,7 +3371,7 @@ pub mod merge {
                 vec![refreshed],
                 &[],
             );
-            assert_eq!(lib.tracks[0].tempo, set(0.5));
+            assert_eq!(lib.tracks[0].tempo, set(0.5).into());
         }
 
         #[test]
@@ -3083,48 +3384,52 @@ pub mod merge {
         fn merge_export_carries_an_existing_grid_at_zero_forward() {
             // 0.000, beat 1, 4/4 is a real grid (rekordbox is the source of truth).
             let mut existing_track = make_track(1, LOC_A);
-            existing_track.tempo = zero_grid();
+            existing_track.tempo = zero_grid().into();
             let refreshed = make_refreshed("Track A", LOC_A);
             let lib = merge_export(
                 Some(make_library(vec![existing_track], vec![])),
                 vec![refreshed],
                 &[],
             );
-            assert_eq!(lib.tracks[0].tempo, zero_grid());
+            assert_eq!(lib.tracks[0].tempo, zero_grid().into());
         }
 
         #[test]
         fn merge_export_passes_a_grid_at_zero_through_too() {
             let mut untouched = make_track(1, LOC_A);
-            untouched.tempo = zero_grid();
+            untouched.tempo = zero_grid().into();
             let mut real = make_track(2, LOC_B);
-            real.tempo = set(0.018);
+            real.tempo = set(0.018).into();
             let lib = merge_export(
                 Some(make_library(vec![untouched, real], vec![])),
                 vec![],
                 &[],
             );
-            assert_eq!(lib.tracks[0].tempo, zero_grid());
-            assert_eq!(lib.tracks[1].tempo, set(0.018));
+            assert_eq!(lib.tracks[0].tempo, zero_grid().into());
+            assert_eq!(lib.tracks[1].tempo, set(0.018).into());
         }
 
         #[test]
         fn merge_export_passes_a_multi_anchor_set_through_whole() {
             let sets = TempoSet::new(vec![anchor(0.018), anchor(30.0)]);
             let mut existing_track = make_track(1, LOC_A);
-            existing_track.tempo = sets.clone();
+            existing_track.tempo = sets.clone().into();
             let kept = merge_export(
                 Some(make_library(vec![existing_track.clone()], vec![])),
                 vec![make_refreshed("Track A", LOC_A)],
                 &[],
             );
-            assert_eq!(kept.tracks[0].tempo, sets, "kept when MDMA has no grid");
+            assert_eq!(
+                kept.tracks[0].tempo,
+                sets.clone().into(),
+                "kept when MDMA has no grid"
+            );
             let passed = merge_export(
                 Some(make_library(vec![existing_track], vec![])),
                 vec![],
                 &[],
             );
-            assert_eq!(passed.tracks[0].tempo, sets);
+            assert_eq!(passed.tracks[0].tempo, sets.into());
         }
 
         #[test]

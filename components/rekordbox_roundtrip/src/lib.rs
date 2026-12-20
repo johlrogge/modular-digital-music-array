@@ -7,7 +7,8 @@
 //! - [`location_to_hash`] — reverse map: location URI → full content hash
 //! - [`grid_from_tempo`] — convert a Rekordbox [`TempoAnchor`] + BPM to a [`BeatGrid`]
 //! - [`tempo_from_grid`] — the inverse, used by the export (the variable-tempo
-//!   check lives on `rekordbox_xml::xml::TempoSet`)
+//!   check lives on `rekordbox_xml::xml::GridEvidence`; [`grid_from_constant`] is the grid
+//!   it finds)
 //! - [`cues_from_position_marks`] — convert Rekordbox [`PositionMark`]s to [`MusicValue::MemoryCue`] facts
 //! - [`position_marks_from_cues`] — exact inverse of `cues_from_position_marks`
 //! - [`Stars`] and [`decide`] — Rekordbox `Rating` ↔ energy, and the three-way merge of
@@ -17,7 +18,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::num::NonZeroU8;
 
 use music_facts::{BeatGrid, Bpm, ContentHash, CueKind, EnergyLevel, MusicValue};
-use rekordbox_xml::xml::{PositionMark, TempoAnchor, TempoSet, RATING_PER_STAR};
+use rekordbox_xml::xml::{ConstantGrid, PositionMark, TempoAnchor, RATING_PER_STAR};
 use sequence_merge::scalar::merge3_scalar;
 use serde::{Deserialize, Serialize};
 
@@ -131,12 +132,9 @@ pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option
         (i32::from(beats_per_bar) + 1 - i32::from(battito)).rem_euclid(i32::from(beats_per_bar));
     let first_beat_ms = (anchor.inizio_seconds * 1000.0).round().max(0.0) as i32;
     Some(BeatGrid {
-        first_beat_ms,
-        bpm,
-        beats_per_bar,
         beat_one: beats_to_downbeat,
         // The importing side knows how the grid was read and stamps it.
-        method: None,
+        ..BeatGrid::new(first_beat_ms, bpm, beats_per_bar)
     })
 }
 
@@ -145,19 +143,35 @@ pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option
 /// the downbeat from that first beat (`F + round(n · beat length)`), which can be 1 ms from the
 /// downbeat the stick itself lists (a stick rounds every beat to whole ms on its own). `None`
 /// when the stick's first beat is its downbeat, or the set is not a stick's.
-pub fn legacy_stick_downbeat_ms(tempo: &TempoSet, average_bpm: Option<Bpm>) -> Option<i32> {
-    let earlier = tempo.earlier_beat()?;
-    let anchor = tempo.first()?;
-    let bpm = anchor
-        .bpm
-        .and_then(|b| Bpm::from_f32(b).ok())
-        .or(average_bpm)?;
-    let beats_per_bar = i32::from(anchor.beats_per_bar());
+pub fn legacy_stick_downbeat_ms(constant: &ConstantGrid) -> Option<i32> {
+    let earlier = constant.earlier_beat?;
+    let beats_per_bar = i32::from(constant.lattice.beats_per_bar().get());
     let beats_to_downbeat =
         (beats_per_bar + 1 - i32::from(earlier.battito)).rem_euclid(beats_per_bar);
-    let beat_len_seconds = 6_000.0 / f64::from(bpm.as_hundredths());
+    let beat_len_seconds = 6_000.0 / f64::from(constant.lattice.bpm().as_hundredths());
     let seconds = earlier.inizio_seconds + f64::from(beats_to_downbeat) * beat_len_seconds;
     Some((seconds * 1000.0).round().max(0.0) as i32)
+}
+
+/// The fact form of a constant grid the evidence reproduces exactly (ADR-069 §4). Only a stick
+/// (`exact`: it lists every beat) writes the fine fields. An XML's anchors are not exact
+/// evidence (whole ms, two decimals of a BPM, and the XML import is to be retired), so its grid
+/// is always the legacy form, rounded to ms and hundredths: `first_beat_ms`, `bpm`, no fine
+/// fields.
+pub fn grid_from_constant(constant: &ConstantGrid) -> BeatGrid {
+    let lattice = &constant.lattice;
+    if constant.exact {
+        BeatGrid::from_lattice(lattice)
+    } else {
+        BeatGrid {
+            beat_one: lattice.beat_one(),
+            ..BeatGrid::new(
+                lattice.first_beat_ms(),
+                lattice.bpm(),
+                lattice.beats_per_bar().get(),
+            )
+        }
+    }
 }
 
 /// The `<TEMPO>` anchor an MDMA `BeatGrid` is written as on export: the exact
@@ -765,6 +779,53 @@ mod tests {
             grid_from_tempo(&anchor, None).map(|g| g.beats_per_bar),
             Some(4)
         );
+    }
+
+    /// ADR-069 §4: only a stick's grid has the fine fields. An XML's anchors are not exact
+    /// evidence: it is constant only when the legacy grid (the stated hundredths and a whole-ms
+    /// anchor) has every anchor on its ms, and that grid is exactly what is written.
+    #[test]
+    fn only_a_stick_grid_is_fine_an_xml_grid_is_the_legacy_grid_that_has_every_anchor() {
+        use music_facts::GridPrecision;
+        // Three anchors, 100 beats apart, on the legacy 81.22 BPM lattice from 520 ms.
+        let legacy = music_primitives::BeatGrid::new(
+            520,
+            Bpm::try_from(8_122).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        let anchor = |n: i64| TempoAnchor {
+            inizio_seconds: legacy.beat_ms(n) as f64 / 1000.0,
+            bpm: Some(81.22),
+            metro_numerator: NonZeroU8::new(4),
+            battito: Some(1),
+        };
+        let set = rekordbox_xml::xml::TempoSet::new(vec![anchor(0), anchor(100), anchor(200)]);
+        let rekordbox_xml::xml::TempoKind::Constant(constant) = set.classify(None) else {
+            panic!("constant expected");
+        };
+        assert!(!constant.exact);
+        assert!(
+            constant.lattice.legacy_units(),
+            "the classified lattice is the written one"
+        );
+        let xml = grid_from_constant(&constant);
+        assert_eq!(xml.precision(), GridPrecision::Hundredths);
+        assert_eq!((xml.first_beat_ms, xml.bpm.as_hundredths()), (520, 8_122));
+        // What is written has every anchor on its very ms.
+        let written = xml.grid().unwrap();
+        let times: Vec<i64> = [0, 100, 200]
+            .into_iter()
+            .map(|n| legacy.beat_ms(n))
+            .collect();
+        assert!(written.reproduces(&times), "{xml} misses an anchor");
+        assert_eq!(written, constant.lattice);
+        // The same lattice from a stick keeps what it states.
+        let stick = grid_from_constant(&ConstantGrid {
+            exact: true,
+            ..constant
+        });
+        assert_eq!(stick.precision(), GridPrecision::Fine);
+        assert_eq!(stick.grid(), Some(constant.lattice));
     }
 
     #[test]

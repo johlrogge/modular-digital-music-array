@@ -2475,7 +2475,8 @@ mod tests {
                     library_ipc_client::Bpm::from_f32(128.0).unwrap(),
                     4,
                 ),
-            )),
+            ))
+            .into(),
             ..RekordboxTrack::default()
         }
     }

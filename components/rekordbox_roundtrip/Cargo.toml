@@ -16,6 +16,7 @@ sequence-merge = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+music-primitives = { workspace = true }
 pretty_assertions = "1"
 proptest = { workspace = true }
 rstest = { workspace = true }

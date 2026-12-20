@@ -13,6 +13,7 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
     - The keys are as in §9.
   - ROADMAP M2: the view resolves cue positions; imports do not convert them.
 - **Shipping before ADR-063:** accepted (§5).
+- **Amended by ADR-069 (beat grids at rekordbox precision), 2026-12-20:** §2 (units: the anchor is nanoseconds and the tempo billionths of a BPM in the model, `nano_bpm` arrives now in place of the reserved `micro_bpm`), §7 (grids compare in fine units) and §8 (the wire carries the fine fields beside the legacy ones; the stick reader hands over every beat, not anchors).
 
 ## Context
 
@@ -38,7 +39,7 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
 
 - **Time:** whole milliseconds (rekordbox's precision). A grid shift is 1 ms.
 - **Tempo:** hundredths of a BPM.
-  - Micro-BPM (key `micro_bpm`) arrives with the ×2/÷2 buttons (halving 127.33 is not exact in hundredths) or with the ADR-063 compaction, whichever comes first.
+  - ~~Micro-BPM (key `micro_bpm`) arrives with the ×2/÷2 buttons (halving 127.33 is not exact in hundredths) or with the ADR-063 compaction, whichever comes first.~~ Superseded by ADR-069: `nano_bpm` (not `micro_bpm`: the measured strip widths need billionths) and `first_beat_ns` are on the wire, beside the legacy fields, for grids at rekordbox precision.
 - No floats in the model or on the wire.
 
 ### 3. Positions

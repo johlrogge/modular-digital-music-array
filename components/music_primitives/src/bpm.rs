@@ -149,6 +149,16 @@ mod tests {
         assert_eq!(bpm.as_u32(), 128);
     }
 
+    #[rstest]
+    #[case(10)]
+    #[case(1000)]
+    fn bpm_from_u32_out_of_range_errors(#[case] bpm: u32) {
+        assert!(matches!(
+            Bpm::from_u32(bpm),
+            Err(BpmError::OutOfRange(v)) if v == bpm as f32
+        ));
+    }
+
     #[test]
     fn bpm_rounding_works() {
         let bpm = Bpm::from_f32(125.456).unwrap();

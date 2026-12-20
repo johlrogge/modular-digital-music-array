@@ -101,10 +101,11 @@ pub(crate) fn same_incoming(
 ) -> bool {
     same_grid(info, grid, precision)
         || legacy_downbeat_ms.is_some_and(|ms| {
+            // What a pre-V3 import stored is a legacy grid: whole ms, hundredths (no fine
+            // fields, which would win over the rebuilt anchor).
             let rebuilt = BeatGrid {
-                first_beat_ms: ms,
                 beat_one: 0,
-                ..*grid
+                ..BeatGrid::new(ms, grid.bpm, grid.beats_per_bar)
             };
             same_grid(info, &rebuilt, precision)
         })
@@ -373,7 +374,7 @@ mod tests {
             deviation: Deviation {
                 anchor: 1,
                 cause: DeviationCause::OffGrid,
-                worst_offset_ms: 20.0,
+                worst_offset_ms: Some(20.0),
             },
             first_anchor_grid: Some(grid_value(1_000)),
         };
@@ -619,7 +620,7 @@ mod tests {
             deviation: Deviation {
                 anchor: 1,
                 cause: DeviationCause::OffGrid,
-                worst_offset_ms: 20.0,
+                worst_offset_ms: Some(20.0),
             },
             first_anchor_grid: Some(grid_value(1_000)),
         };
@@ -668,7 +669,7 @@ mod tests {
             deviation: Deviation {
                 anchor: 1,
                 cause: DeviationCause::OffGrid,
-                worst_offset_ms: 20.0,
+                worst_offset_ms: Some(20.0),
             },
             first_anchor_grid: Some(grid_value(1_230)),
         };

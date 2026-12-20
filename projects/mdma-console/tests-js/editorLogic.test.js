@@ -432,7 +432,8 @@ Deno.test("scene: the preview playhead is placed like a line when it is in the w
 function nodeGrid({ first, bpm, perBar = 4, before = 3, count = 40, source = "rekordbox_stick" }) {
   const period = 60000 / bpm;
   const beats_ms = Array.from({ length: before + count }, (_, i) => first + Math.round((i - before) * period));
-  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths: Math.round(bpm * 100), beat_one: 0, beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
+  const bpm_hundredths = Math.round(bpm * 100);
+  return { bpm, beats_per_bar: perBar, first_beat_ms: first, bpm_hundredths, nano_bpm: bpm_hundredths * 10_000_000, first_beat_ns: first * 1_000_000, beat_one: 0, beat_one_ms: first, first_beat_number: -before, by: "rekordbox", source, beats_ms };
 }
 
 Deno.test("barBeat: beat 1 is 1.1, beats wrap every beats_per_bar, a beat before 1.1 is 0.4, earlier bars go negative", () => {
@@ -497,7 +498,7 @@ Deno.test("gridReadout: the user's own grid says it was edited in MDMA, whatever
 
 Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none; both carry the grid on screen as expect", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
-  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
   eq(gridEdit({ grid: "nudge", dir: -1, n: 1, step: 1 }, grid), { op: "nudge", ms: -1, expect });
   eq(gridEdit({ grid: "nudge", dir: 1, n: 10, step: 1 }, grid), { op: "nudge", ms: 10, expect });
   eq(gridEdit({ grid: "revert" }, grid), { op: "revert", expect });
@@ -516,7 +517,7 @@ Deno.test("gridEdit: a nudge is ms by the count and direction, a revert has none
 
 Deno.test("gridEdit: undo and redo name the grid and the cues on screen; the node reads its history, with words for both ends", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
-  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
   eq(gridEdit({ grid: "undo" }, grid, 0, cues), { op: "undo", expect, seen: cues });
   eq(gridEdit({ grid: "redo" }, grid, 0, cues), { op: "redo", expect, seen: cues });
@@ -530,7 +531,7 @@ Deno.test("gridEdit: undo and redo name the grid and the cues on screen; the nod
 
 Deno.test("editRequest: a grid key goes to the grid route, every cue key to the cue route echoing the cues shown", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
-  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, beats_per_bar: 4, beat_one: 0 };
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: "Drop", index: 0 }, { at_ms: 900, kind: "memory", label: null, index: null }, { at_ms: 2000, kind: "hot", label: null, index: 2 }];
   eq(editRequest({ grid: "nudge", dir: 1, n: 2, step: 1 }, { grid, cues }, 10), { path: "grid", body: { op: "nudge", ms: 2, expect } });
   // Every cue edit is one request: the op, the cursor (the node finds the beat) and the cues shown, echoed.

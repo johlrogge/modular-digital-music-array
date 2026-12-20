@@ -435,7 +435,8 @@ export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, gr
  * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs] @param {import("../../types/api.d.ts").ApiCue[]} [cues]
  */
 export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
-  const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
+  // The exact tempo and anchor (ADR-069) always ride along, so a fine grid compares exactly.
+  const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, nano_bpm: grid.nano_bpm, first_beat_ns: grid.first_beat_ns, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n * effect.step, expect }; // the key's step (1 or 10 ms) times the count
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
   if (effect?.grid === "revert") return { op: effect.grid, expect };

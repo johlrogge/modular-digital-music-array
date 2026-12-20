@@ -550,6 +550,19 @@ impl IndexedTrackInfo {
         self.latest_grid(|b| b == by).map(|(grid, _)| grid)
     }
 
+    /// How finely the shown grid states its anchor and tempo (ADR-069): what a report or the
+    /// console lists legacy-precision tracks by. `None` for no grid.
+    pub fn beat_grid_precision(&self) -> Option<music_facts::GridPrecision> {
+        self.beat_grid.map(|grid| grid.precision())
+    }
+
+    /// How finely rekordbox's own grid (the live one the rekordbox source asserted, beneath
+    /// the user's edits) states its anchor and tempo. `None` when rekordbox has no live grid.
+    pub fn rekordbox_grid_precision(&self) -> Option<music_facts::GridPrecision> {
+        self.latest_grid_by(library_ipc_protocol::GridBy::Rekordbox)
+            .map(|grid| grid.precision())
+    }
+
     /// The latest live grid assertion whose author `keep`s, with its author.
     fn latest_grid(
         &self,
@@ -3755,6 +3768,81 @@ mod tests {
         let mut cleared = reimported;
         cleared.push(retract_fact("sha256:aabbcc", grid(2_500), 5, &rekordbox));
         assert_eq!(track(cleared).beat_grid, None);
+    }
+
+    /// ADR-069: a log of legacy and fine grid facts folds like any other: the latest survivor
+    /// shows, a retract names the value exactly as stored, and the projection says how finely
+    /// the shown grid and rekordbox's own are stated.
+    #[test]
+    fn a_mixed_log_of_legacy_and_fine_grids_folds_and_says_its_precision() {
+        use music_facts::{BeatGrid, GridPrecision, NanoBpm};
+        let ingest = src("ingest", "1.0.0");
+        let rekordbox = FactSource::new("mdma", "1", "Rekordbox");
+        let user = FactSource::new("mdma", "1", "User");
+        let track = |facts: Vec<MusicFact>| {
+            let mut all = vec![
+                assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
+                assert_fact(
+                    "sha256:aabbcc",
+                    MusicValue::FilePath(PathBuf::from("x/y.flac")),
+                    1,
+                    &ingest,
+                ),
+            ];
+            all.extend(facts);
+            project(all).tracks.remove(0)
+        };
+        let legacy = grid_value(1_000, None);
+        let fine = MusicValue::BeatGrid(BeatGrid {
+            fine: Some(music_facts::FineLattice {
+                first_beat_ns: 520_300_000,
+                nano_bpm: NanoBpm::new(81_216_600_000).unwrap(),
+            }),
+            ..BeatGrid::new(520, music_facts::Bpm::try_from(8122).unwrap(), 4)
+        });
+        let nothing = track(vec![]);
+        assert_eq!(nothing.beat_grid_precision(), None);
+        assert_eq!(nothing.rekordbox_grid_precision(), None);
+
+        let legacy_only = track(vec![assert_fact(
+            "sha256:aabbcc",
+            legacy.clone(),
+            2,
+            &rekordbox,
+        )]);
+        assert_eq!(
+            legacy_only.beat_grid_precision(),
+            Some(GridPrecision::Hundredths)
+        );
+        assert_eq!(
+            legacy_only.rekordbox_grid_precision(),
+            Some(GridPrecision::Hundredths)
+        );
+
+        // A fine grid supersedes the legacy one; a fine user edit shows over rekordbox's legacy.
+        let upgraded = track(vec![
+            assert_fact("sha256:aabbcc", legacy.clone(), 2, &rekordbox),
+            retract_fact("sha256:aabbcc", legacy.clone(), 3, &rekordbox),
+            assert_fact("sha256:aabbcc", fine.clone(), 4, &rekordbox),
+        ]);
+        assert_eq!(upgraded.beat_grid_precision(), Some(GridPrecision::Fine));
+        assert_eq!(
+            upgraded
+                .beat_grid
+                .and_then(|g| g.fine)
+                .map(|f| f.first_beat_ns),
+            Some(520_300_000)
+        );
+
+        let edited = track(vec![
+            assert_fact("sha256:aabbcc", legacy, 2, &rekordbox),
+            assert_fact("sha256:aabbcc", fine, 3, &user),
+        ]);
+        assert_eq!(edited.beat_grid_precision(), Some(GridPrecision::Fine));
+        assert_eq!(
+            edited.rekordbox_grid_precision(),
+            Some(GridPrecision::Hundredths)
+        );
     }
 
     /// The shown grid is the latest surviving one, and says who it is by; a revert (a
