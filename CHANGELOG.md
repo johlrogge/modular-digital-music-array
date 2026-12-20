@@ -4,6 +4,29 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.67.0] — 2026-12-20
+
+### Upgrade note
+
+After updating, run the grids-only re-read from the rekordbox stick to get exact beat grids. Do a dry run first: `mdma rekordbox import <stick> --grids-only --dry-run --report grids.tsv`, then run it again without `--dry-run`. Use "Update all" on the node and update the CLI with `mdma self-update`.
+
+### Added
+
+- **Beat grid editor.** Edit cues A–H and memory cues, delete with the `d` prefix, and set loops. A keymap legend shows the keys. Drag or use the wheel to scroll, with the overview following. Click or press space to play/pause.
+- **Exact beat grids (ADR-069).** Grids are stored at rekordbox precision (nano-BPM and nanoseconds). `mdma rekordbox import <stick> --grids-only [--dry-run --report grids.tsv]` re-reads only the grids from a stick.
+- **USB SSDs as media.** USB SSDs can be used as media. System disks are guarded by device number so they are never offered.
+
+### Changed
+
+- **Waveforms match the rekordbox CDJ-3 look.** Calibrated heights, a two-tone mid band and a 1200-column overview.
+- **The console is built from TypeScript with esbuild (ADR-068).**
+
+### Fixed
+
+- Recordings: ZIP handling is safer, uploads no longer time out, and the Saving mark is shown correctly.
+
+---
+
 ## [0.66.0] — 2026-12-16
 
 ### Upgrade note
