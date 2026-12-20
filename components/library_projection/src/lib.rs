@@ -6323,6 +6323,30 @@ mod tests {
     }
 
     #[test]
+    fn aggregator_assert_and_retract_fold_values_but_skip_play_events() {
+        use stainless_facts::FactAggregator;
+        let s = src("tool", "1.0.0");
+        let mut track = IndexedTrackInfo::new_empty("sha256:a1".to_owned());
+        let bpm = MusicValue::Bpm(music_facts::Bpm::from_f32(128.0).unwrap());
+
+        track.assert(&title("T"), &s);
+        track.assert(&bpm, &s);
+        track.assert(&MusicValue::TrackStarted(StartReason::OnRequest), &s);
+        assert_eq!(track.title.as_deref(), Some("T"));
+        assert_eq!(track.bpm, Some(128.0));
+        assert_eq!(
+            track.last_started, None,
+            "play events belong to the lineage log"
+        );
+
+        track.retract(&bpm, &s);
+        track.retract(&MusicValue::TrackStarted(StartReason::OnRequest), &s);
+        assert_eq!(track.bpm, None);
+        assert_eq!(track.title.as_deref(), Some("T"));
+        assert_eq!(track.last_started, None);
+    }
+
+    #[test]
     fn merge_keeps_the_latest_time_per_key() {
         let s = src("playback", "1.0.0");
         let started = MusicValue::TrackStarted(StartReason::OnRequest);

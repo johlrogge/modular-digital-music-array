@@ -255,3 +255,68 @@ pub(crate) struct ParsedDigitalItem {
 pub(crate) struct DigitalItemDownload {
     pub url: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_FORMATS: [AudioFormat; 8] = [
+        AudioFormat::Flac,
+        AudioFormat::Wav,
+        AudioFormat::AacHi,
+        AudioFormat::Mp3_320,
+        AudioFormat::AiffLossless,
+        AudioFormat::Vorbis,
+        AudioFormat::Mp3V0,
+        AudioFormat::Alac,
+    ];
+
+    #[test]
+    fn every_format_parses_back_from_its_bandcamp_name() {
+        for format in ALL_FORMATS {
+            assert_eq!(
+                AudioFormat::from_bandcamp_name(format.bandcamp_name()),
+                Some(format)
+            );
+            assert_eq!(format.to_string(), format.bandcamp_name());
+        }
+    }
+
+    #[test]
+    fn an_unknown_format_name_is_not_a_format() {
+        assert_eq!(AudioFormat::from_bandcamp_name("mp3-128"), None);
+        assert_eq!(AudioFormat::from_bandcamp_name(""), None);
+    }
+
+    #[test]
+    fn formats_have_the_extension_of_their_container() {
+        let extensions: Vec<_> = ALL_FORMATS.iter().map(AudioFormat::extension).collect();
+        assert_eq!(
+            extensions,
+            ["flac", "wav", "m4a", "mp3", "aiff", "ogg", "mp3", "m4a"]
+        );
+    }
+
+    #[test]
+    fn item_ids_and_types_display_as_bandcamp_words() {
+        let id = ItemId::new("p123");
+        assert_eq!(id.as_str(), "p123");
+        assert_eq!(id.to_string(), "p123");
+        assert_eq!(ItemType::Album.to_string(), "album");
+        assert_eq!(ItemType::Track.to_string(), "track");
+    }
+
+    #[test]
+    fn progress_is_a_percentage_only_when_the_total_is_known() {
+        let known = DownloadProgress {
+            downloaded: 25,
+            total: Some(100),
+        };
+        assert_eq!(known.percentage(), Some(25.0));
+        let unknown = DownloadProgress {
+            downloaded: 25,
+            total: None,
+        };
+        assert_eq!(unknown.percentage(), None);
+    }
+}

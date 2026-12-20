@@ -407,6 +407,18 @@ mod tests {
     }
 
     #[test]
+    fn a_member_missing_from_the_tracks_is_left_without_usage() {
+        let facts = [copy(WINNER, "p1", 5), copy(LOSER, "p1", 2)].concat();
+        let lineage = LineageLog::from_facts(&facts);
+        let tracks = project(facts).tracks;
+        let mut groups = duplicate_groups(&tracks);
+        add_usage(&mut groups, &[], &lineage, std::iter::empty());
+        for m in &groups[0].members {
+            assert_eq!(m.usage, None);
+        }
+    }
+
+    #[test]
     fn each_copy_says_its_plays_marks_and_playlists() {
         let liked = MusicValue::Bookmarked {
             scope: None,
