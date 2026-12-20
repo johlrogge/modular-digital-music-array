@@ -1138,6 +1138,26 @@ impl IndexedTrackInfo {
     }
 }
 
+/// A track folded from the assertions that survive (`(value, source)` in log order), by
+/// [`apply_fact_to_track`]: what a store that keeps only live assertions (a fake library) shows
+/// of them, by the one fold (shown grid, its author, rekordbox's own grid).
+pub fn fold_track(
+    entity: &str,
+    surviving: &[(MusicValue, music_facts::FactSource)],
+) -> IndexedTrackInfo {
+    let mut entry = IndexedTrackInfo::new_empty(entity.to_owned());
+    for (value, source) in surviving {
+        apply_fact_to_track(
+            &mut entry,
+            value,
+            chrono::Utc::now(),
+            Operation::Assert,
+            source,
+        );
+    }
+    entry
+}
+
 impl Default for IndexedTrackInfo {
     fn default() -> Self {
         // Default content_hash is a placeholder; aggregate_facts callers must set it
@@ -1544,18 +1564,32 @@ fn current_service_facts_in(
     namespace: &str,
     live_facts: Vec<LiveFact<music_facts::OpenMusicValue>>,
 ) -> library_ipc_protocol::ServiceFactList {
+    fold_service_facts(
+        namespace,
+        live_facts.iter().filter_map(|live| match &live.value {
+            Attr::Unknown(unknown) => Some(unknown),
+            Attr::Known(_) => None,
+        }),
+    )
+}
+
+/// The service facts of `namespace` among the live unknown (open) values `unknowns`, in the
+/// order written: the latest value of each key. The one fold behind
+/// [`current_service_facts`], and what a store that keeps only live values (a fake library)
+/// folds its service facts by, as [`fold_track`] does for track facts.
+pub fn fold_service_facts<'a>(
+    namespace: &str,
+    unknowns: impl IntoIterator<Item = &'a UnknownAttribute>,
+) -> library_ipc_protocol::ServiceFactList {
     let mut current = library_ipc_protocol::ServiceFactList::new();
-    for live in live_facts {
-        let Attr::Unknown(unknown) = live.value else {
-            continue;
-        };
-        let UnknownKind::Service(key) = FactTag::of_unknown(&unknown) else {
+    for unknown in unknowns {
+        let UnknownKind::Service(key) = FactTag::of_unknown(unknown) else {
             continue;
         };
         if key.namespace() != namespace {
             continue;
         }
-        let payload = if FactTag::is_service_wrapper(&unknown) {
+        let payload = if FactTag::is_service_wrapper(unknown) {
             unknown.v.get("v").cloned().unwrap_or_default()
         } else {
             unknown.v.clone()

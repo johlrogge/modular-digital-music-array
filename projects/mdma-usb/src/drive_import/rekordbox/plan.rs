@@ -12,8 +12,8 @@ use pioneer_import::StickCollection;
 use playlist_import::SanitizedPlaylistName;
 use rekordbox_import::ladder::{estimate_of, plan_estimate, Probe};
 use rekordbox_import_report::{
-    Change, ImportReport, Kinds, MissingReason, Orphaned, PlaylistId, PlaylistSelection, Section,
-    Selection, TrackRef,
+    Change, ImportReport, Kinds, MissingReason, Mode, Orphaned, PlaylistId, PlaylistSelection,
+    Section, Selection, TrackRef,
 };
 use usb_protocol::{
     BucketCounts, BucketKind, ImportRefusal, KindCount, LibraryMatch, Page, PlanRows, PlanSection,
@@ -48,10 +48,10 @@ pub(crate) fn everything() -> Selection {
     Selection {
         playlists: PlaylistSelection::default(),
         orphaned: Orphaned::All,
-        kinds: Kinds {
+        mode: Mode::Import(Kinds {
             audio: true,
             ..Kinds::default()
-        },
+        }),
         ..Selection::default()
     }
 }

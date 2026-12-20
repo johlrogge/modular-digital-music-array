@@ -3,7 +3,7 @@
 
 use crate::precision::Precision;
 use library_ipc_client::{ContentHash, TrackInfo};
-use music_facts::BeatGrid;
+use music_facts::{BeatGrid, GridPrecision};
 use rekordbox_import_report::ChangeWhy;
 
 /// What enrich does about the beat grid at one matched rekordbox track.
@@ -52,6 +52,11 @@ pub(crate) enum GridCase {
     /// MDMA's grid and rekordbox's both differ from the last import's: a conflict.
     /// Rekordbox's is taken; MDMA's old value stays in the fact log.
     EditedInBoth,
+    /// The library's rekordbox grid is at legacy precision (whole ms, hundredths of a BPM) and
+    /// the stick's is exact; they agree at the legacy precision. Always written, even when the
+    /// two put every beat on the same ms, so the exact marker spreads (ADR-069 §5). Not an edit
+    /// in rekordbox.
+    FinerPrecision,
 }
 
 /// What the three-way rule decides for one library track.
@@ -89,11 +94,34 @@ pub(crate) fn same_grid(info: &BeatGrid, grid: &BeatGrid, precision: Precision) 
         && info.beats_per_bar == grid.beats_per_bar
 }
 
-/// [`same_grid`], or the same with `LegacyStickRebuild` (ADR-059 §8): a stick's downbeat is
-/// also equal to a stored grid when the downbeat a pre-V3 import rebuilt from the stick's first
-/// beat (`legacy_downbeat_ms`) is. One rule for the library's grid and the last import's alike;
-/// removable once ADR-063 compaction has dropped those stored forms.
-pub(crate) fn same_incoming(
+/// Do the stored grid `info` and the incoming exact grid `grid` put the same ms beats over the
+/// track (`0..=span_ms`) and the same bars (ADR-069 §5)? Every beat of the incoming lattice in
+/// the track is a beat of the stored one to the very ms, and the other way round, and the
+/// incoming beat 1 is a bar start of the stored grid (rekordbox says nothing of phrases).
+pub(crate) fn same_beats(info: &BeatGrid, grid: &BeatGrid, span_ms: i64) -> bool {
+    let (Some(stored), Some(incoming)) = (info.grid(), grid.grid()) else {
+        return info.same_grid_as(grid);
+    };
+    let span = u64::try_from(span_ms).unwrap_or(0);
+    let every = std::num::NonZeroU32::MIN;
+    let beats = |lattice: &music_primitives::BeatGrid| -> Vec<i64> {
+        lattice
+            .lines(span, every)
+            .into_iter()
+            .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX))
+            .collect()
+    };
+    stored.beats_per_bar() == incoming.beats_per_bar()
+        && stored.reproduces(&beats(&incoming))
+        && incoming.reproduces(&beats(&stored))
+        && stored.bar_phase_offset_ms(&incoming) == 0
+}
+
+/// [`same_grid`] at the stored precision, or the same with `LegacyStickRebuild` (ADR-059 §8): a
+/// stick's downbeat is also equal to a stored grid when the downbeat a pre-V3 import rebuilt
+/// from the stick's first beat (`legacy_downbeat_ms`) is. One rule for the library's grid and
+/// the last import's alike; removable once ADR-063 compaction has dropped those stored forms.
+fn same_as_stored(
     info: &BeatGrid,
     grid: &BeatGrid,
     legacy_downbeat_ms: Option<i32>,
@@ -111,6 +139,26 @@ pub(crate) fn same_incoming(
         })
 }
 
+/// Is the stored grid `info` the incoming `grid`: by the beats between exact grids when the input
+/// lists every beat (a stick), else as [`same_as_stored`] (anchor and tempo at the input's
+/// precision). An exact grid read at the XML's precision is its rounding, so an XML import after
+/// a stick import is unchanged.
+pub(crate) fn same_incoming(
+    info: &BeatGrid,
+    grid: &BeatGrid,
+    legacy_downbeat_ms: Option<i32>,
+    precision: Precision,
+    span_ms: i64,
+) -> bool {
+    if precision.compares_beats()
+        && info.precision() == GridPrecision::Fine
+        && grid.precision() == GridPrecision::Fine
+    {
+        return same_beats(info, grid, span_ms);
+    }
+    same_as_stored(info, grid, legacy_downbeat_ms, precision)
+}
+
 /// The three-way rule: `base` is the grid the last rekordbox import wrote (the latest
 /// grid fact with the rekordbox origin), `mdma` the library's grid now, `rekordbox`
 /// the grid of the input, compared at its `precision`. With no `base`, MDMA's grid
@@ -121,11 +169,28 @@ pub(crate) fn decide_grid(
     rekordbox: &BeatGrid,
     legacy_downbeat_ms: Option<i32>,
     precision: Precision,
+    span_ms: i64,
 ) -> GridDecision {
-    let same = |stored: &BeatGrid| same_incoming(stored, rekordbox, legacy_downbeat_ms, precision);
+    let same = |stored: &BeatGrid| {
+        same_incoming(stored, rekordbox, legacy_downbeat_ms, precision, span_ms)
+    };
     let Some(mdma) = mdma else {
         return GridDecision::Take(GridCase::New);
     };
+    // The rekordbox grid the library shows is at legacy precision and the exact one agrees with it
+    // at that precision: the exact one is written, whether or not it moves a beat (ADR-069 §5).
+    // `span_ms` is how far the input's beats reach into the track: exact grids are compared by
+    // their beats over it. An edit in MDMA shown above the rekordbox grid is the three-way rule's.
+    if precision.compares_beats()
+        && rekordbox.precision() == GridPrecision::Fine
+        && base.is_some_and(|base| {
+            base.precision() == GridPrecision::Hundredths
+                && mdma.same_grid_as(base)
+                && same_as_stored(base, rekordbox, legacy_downbeat_ms, precision)
+        })
+    {
+        return GridDecision::Take(GridCase::FinerPrecision);
+    }
     if same(mdma) {
         return GridDecision::Current;
     }
@@ -151,6 +216,13 @@ pub(crate) fn last_import_grid(track: Option<&TrackInfo>) -> Option<BeatGrid> {
     track.and_then(|t| t.rekordbox_beat_grid)
 }
 
+/// Whether the grid the library shows is rekordbox's own. A precision upgrade
+/// ([`GridCase::FinerPrecision`]) replaces that grid; over any other shown grid (a user's that
+/// merely equals it) it would hide it, so it is not made.
+pub(crate) fn shown_by_rekordbox(existing: Option<&TrackInfo>) -> bool {
+    existing.is_some_and(|t| t.beat_grid_by == Some(library_ipc_client::GridBy::Rekordbox))
+}
+
 /// `first beat 156 ms, 128.00 bpm, 4/bar`: a grid as a change shows it, without the
 /// method (the change's `why` says where it comes from, its `via` how it was obtained).
 pub(crate) fn describe(grid: &BeatGrid) -> String {
@@ -169,19 +241,21 @@ impl GridCase {
             Self::EditedInRekordbox => ChangeWhy::EditedInRekordbox,
             Self::NoEarlierImport => ChangeWhy::SourceOfTruth,
             Self::EditedInBoth => ChangeWhy::EditedInBoth,
+            Self::FinerPrecision => ChangeWhy::PrecisionUpgrade,
         }
     }
 }
 
 /// What the import does with `grid`, the one grid the input gives, against the library's.
-fn plan_write(
+pub(crate) fn plan_write(
     base: Option<&BeatGrid>,
     current: Option<&BeatGrid>,
     grid: &BeatGrid,
     legacy_downbeat_ms: Option<i32>,
     precision: Precision,
+    span_ms: i64,
 ) -> GridAction {
-    match decide_grid(base, current, grid, legacy_downbeat_ms, precision) {
+    match decide_grid(base, current, grid, legacy_downbeat_ms, precision, span_ms) {
         GridDecision::Current => GridAction::Unchanged,
         GridDecision::Take(case) => GridAction::Write {
             grid: *grid,
@@ -218,7 +292,15 @@ pub(crate) fn plan_grid_action(
         GridChoice::Write {
             grid,
             legacy_downbeat_ms,
-        } => plan_write(base, current, grid, *legacy_downbeat_ms, precision),
+            span_ms,
+        } => plan_write(
+            base,
+            current,
+            grid,
+            *legacy_downbeat_ms,
+            precision,
+            *span_ms,
+        ),
         GridChoice::Conflict(copies) => GridAction::Conflict {
             copies: copies.len(),
         },
@@ -402,7 +484,8 @@ mod tests {
                 Some(&grid_info(156)),
                 &grid_value(0),
                 None,
-                XML
+                XML,
+                0
             ),
             GridDecision::Take(GridCase::EditedInRekordbox)
         );
@@ -417,6 +500,7 @@ mod tests {
         GridChoice::Write {
             grid,
             legacy_downbeat_ms: None,
+            span_ms: 0,
         }
     }
     use rekordbox_xml::xml::{Deviation, DeviationCause};
@@ -467,6 +551,7 @@ mod tests {
             &grid_value(rekordbox),
             None,
             XML,
+            0,
         )
     }
 
@@ -727,5 +812,175 @@ mod tests {
                 retract: Some(grid_value(1_000))
             }
         );
+    }
+
+    // ── precision: a stick's exact grid against a legacy one (ADR-069 §5) ───────
+
+    const STICK: super::Precision = super::Precision::STICK;
+
+    /// An exact grid (4/4, beat 1 on the anchor) at `anchor_ns` and `nano_bpm`, as a fact.
+    fn exact(anchor_ns: i64, nano_bpm: u64) -> BeatGrid {
+        BeatGrid::from_lattice(&music_primitives::BeatGrid::from_fine(
+            anchor_ns,
+            music_primitives::NanoBpm::new(nano_bpm).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        ))
+    }
+
+    /// Understanding as the stick lists it: 81.2166 BPM from 520.3 ms, 363 beats.
+    fn understanding() -> (BeatGrid, i64) {
+        let grid = exact(520_300_000, 81_216_600_000);
+        let span = grid.grid().unwrap().beat_ms(362);
+        (grid, span)
+    }
+
+    /// What an import before ADR-069 stored for it: 520 ms, 81.22, a stick's method.
+    fn understanding_legacy() -> BeatGrid {
+        BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..BeatGrid::new(520, library_ipc_client::Bpm::try_from(8_122u32).unwrap(), 4)
+        }
+    }
+
+    fn plan(
+        base: Option<&BeatGrid>,
+        current: Option<&BeatGrid>,
+        grid: BeatGrid,
+        span_ms: i64,
+    ) -> GridAction {
+        let choice = GridChoice::Write {
+            grid,
+            legacy_downbeat_ms: None,
+            span_ms,
+        };
+        super::plan_grid_action(
+            &mut std::collections::HashSet::new(),
+            &hash_of('a'),
+            &choice,
+            base,
+            current,
+            STICK,
+        )
+    }
+
+    #[test]
+    fn a_legacy_grid_the_stick_has_in_exact_form_is_a_precision_upgrade() {
+        let (exact, span) = understanding();
+        let legacy = understanding_legacy();
+        // The legacy grid is 11 ms off the exact one by the end: it is not the same beats ...
+        assert!(!super::same_beats(&legacy, &exact, span));
+        // ... but it is what the stick says at the legacy precision: replaced, not "edited".
+        assert_eq!(
+            plan(Some(&legacy), Some(&legacy), exact, span),
+            GridAction::Write {
+                grid: exact,
+                case: GridCase::FinerPrecision,
+                retract: Some(legacy)
+            }
+        );
+        assert_eq!(GridCase::FinerPrecision.why(), ChangeWhy::PrecisionUpgrade);
+    }
+
+    #[test]
+    fn an_exact_grid_equal_at_the_ms_to_the_legacy_one_is_still_written_so_the_marker_spreads() {
+        // 120 BPM from 100 ms: every beat is on a whole ms in both.
+        let exact = exact(100_000_000, 120_000_000_000);
+        let legacy = BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..BeatGrid::new(100, library_ipc_client::Bpm::from_u32(120).unwrap(), 4)
+        };
+        assert!(super::same_beats(&legacy, &exact, 60_000));
+        assert!(matches!(
+            plan(Some(&legacy), Some(&legacy), exact, 60_000),
+            GridAction::Write {
+                case: GridCase::FinerPrecision,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_exact_grid_again_is_unchanged_so_a_rerun_writes_nothing() {
+        let (exact, span) = understanding();
+        let stored = BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..exact
+        };
+        assert_eq!(
+            plan(Some(&stored), Some(&stored), exact, span),
+            GridAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn an_exact_grid_that_moves_a_beat_is_not_the_stored_one_though_it_rounds_to_it() {
+        let (stored, span) = understanding();
+        // 81.2170 BPM rounds to the same 81.22 and the same 520 ms, and puts a beat 1 ms off.
+        let moved = exact(520_300_000, 81_217_000_000);
+        assert_eq!(moved.bpm, stored.bpm);
+        assert!(!super::same_beats(&stored, &moved, span));
+        assert!(matches!(
+            plan(Some(&stored), Some(&stored), moved, span),
+            GridAction::Write {
+                case: GridCase::EditedInRekordbox,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn copies_of_one_beat_list_a_few_nbpm_apart_are_the_same_grid() {
+        let (stored, span) = understanding();
+        let nearly = exact(520_300_000, 81_216_600_010);
+        assert_ne!(stored, nearly);
+        assert!(super::same_beats(&stored, &nearly, span));
+    }
+
+    #[test]
+    fn an_xml_after_a_stick_import_is_unchanged_at_the_xmls_precision() {
+        // The XML states hundredths and an ms anchor: the rounding of the exact grid.
+        let (exact, _) = understanding();
+        let xml = BeatGrid::new(520, exact.bpm, 4);
+        let choice = write(xml);
+        assert_eq!(
+            super::plan_grid_action(
+                &mut std::collections::HashSet::new(),
+                &hash_of('a'),
+                &choice,
+                Some(&exact),
+                Some(&exact),
+                XML
+            ),
+            GridAction::Unchanged
+        );
+    }
+
+    #[test]
+    fn a_track_with_no_grid_takes_the_exact_one_as_new() {
+        let (exact, span) = understanding();
+        assert_eq!(
+            plan(None, None, exact, span),
+            GridAction::Write {
+                grid: exact,
+                case: GridCase::New,
+                retract: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_bars_of_an_exact_grid_are_compared_too() {
+        let (stored, span) = understanding();
+        let other_bar = BeatGrid {
+            beat_one: 1,
+            ..stored
+        };
+        assert!(!super::same_beats(&stored, &other_bar, span));
+        // A bar on (beat 1 four beats on) is the same bars.
+        let a_bar_on = BeatGrid {
+            beat_one: 4,
+            ..stored
+        };
+        assert!(super::same_beats(&stored, &a_bar_on, span));
     }
 }

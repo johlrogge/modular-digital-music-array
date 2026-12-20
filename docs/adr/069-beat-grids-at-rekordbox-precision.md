@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-20 (Joakim's plan, architect-reviewed; slices S1 and S2 built, S3 and S4 planned).
+Accepted, 2026-12-20 (Joakim's plan, architect-reviewed; slices S1, S2 and S3 built, S4 planned).
 
 - **Amends:**
   - ADR-005 (the rekordbox round-trip contract): the grid MDMA holds is rekordbox's to the ms, not to hundredths of a BPM.
@@ -86,27 +86,38 @@ Accepted, 2026-12-20 (Joakim's plan, architect-reviewed; slices S1 and S2 built,
 - **Beat 0 stays the stick's first downbeat**, as `classify_beats` has it (it was the first anchor before), so `CueOnBeat` indices name the same musical beats. A stick whose first beat is not a downbeat keeps that earlier beat for the pre-V3 comparison (`LegacyStickRebuild`, ADR-059 §8).
 - **Copies of a track.** Rekordbox copies of one library track are one grid when each copy's lattice has the other's beats on their very ms and their bars agree (`BeatGrid::reproduces`), not when they are equal in fine units: two copies whose lists differ by a few nBPM are one grid, and conflict only when a beat does not reproduce.
 
-## 5. Comparison *(planned: S3)*
+## 5. Comparison *(built: S3)*
 
-- A stick import compares beat lists at stick precision: the stored grid's `beat_ms(n)` against the stick's beats, not hundredths against hundredths.
-- A new case, `FinerPrecision`: a stored legacy grid and an incoming fine grid that agree at the legacy precision are not "unchanged"; the fine one replaces the legacy one, listed as a precision upgrade, not an edit in rekordbox.
-- `Precision` (rekordbox_import) is untouched by S1 and S2: the comparison there still reads the legacy fields, which are the rounding of the fine ones, so an import of an unchanged stick writes nothing.
+- **Stick precision compares beats** (`Precision::STICK` is `by_beats`). Two exact grids are the same when they put the same ms beats over `0..span` (the stick's last beat) and the same bar phase: `rekordbox_import::grid::same_beats`, by `BeatGrid::reproduces` both ways and `bar_phase_offset_ms`. It no longer compares "the same hundredths": `same_bpm` rounds an exact grid back to hundredths and called it unchanged, so the backfill would have written nothing.
+- **XML precision is unchanged**: hundredths and an ms anchor. An exact grid read at the XML's precision is its rounding, so an XML import after a stick import is `Unchanged`; it does not undo a fine grid.
+- **`GridCase::FinerPrecision`**: the rekordbox grid the library shows (`rekordbox_beat_grid`, with no edit in MDMA above it) is `Hundredths`, the incoming grid is `Fine`, and they agree at the stored precision. It always writes, even when the two put every beat on the same ms, so the marker spreads. It is worded and counted as a *precision upgrade*, never "edited in rekordbox" (`ChangeWhy::PrecisionUpgrade`).
+- **Supersession** is the import's existing order (`plan_write`): retract the legacy grid verbatim, then assert the exact one. A cut after the retract leaves no rekordbox grid, so the re-run sees `New`; a finished track is exact against exact, `Unchanged`. Idempotent and resumable.
 
 ## 6. Export *(planned: S4)*
 
 `Grid::Beats`: the stick export writes every beat of the lattice (`beat_ms(n)` with its bar position and the stated tempo), not a constant grid rebuilt from a whole-ms anchor and hundredths. A CDJ then shows rekordbox's own beats.
 
-## 7. Backfill *(planned: S3)*
+## 7. Backfill *(built: S3, `mdma rekordbox import <stick> --grids-only`)*
 
-Grids already in the library are legacy precision. A facts-only re-read of the stick upgrades them.
+Grids already in the library are legacy precision. A grids-only re-read of the stick upgrades them.
 
-- **Evidence gate.** A stored grid is replaced only when the stick's beats say the same lattice at legacy precision (the beat lists agree within the old rounding) and are exact. Otherwise it is left alone.
-- **A dry-run report** lists what would change, and the tracks that cannot be upgraded.
-- **Idempotent.** A second run changes nothing.
+- **The mode** is `Kinds::grids_only` (the CLI flag `--grids-only`, which does not combine with `--skip`, `--no-audio` or `--verify`; `--only-playlist` still chooses the tracks). It rides the existing selection, so the node's stick job (`mdma-usb`) takes it through `Selection.kinds` unchanged. A CLI run reads the stick's pdb and ANLZ files only: the transport it hands the job refuses every audio read, so nothing is read, hashed or copied (no 76 GB pass, #246), and the audio kind is off.
+- **Joining.** `StickHost::identify_grid` joins a stick track to a library track by the ADR-047 ladder at `Definitive` only, never artist and title alone. There is no `PioneerLocation` fact. A track it cannot join is `NotIdentified`: settled, no failure.
+- **Evidence gate** (`backfill::plan`). A grid is written only when
+  - (a) the library's live rekordbox grid equals the stick's at the stored precision, which shows this copy produced it (`FinerPrecision`); or
+  - (b) the track has no grid at all and the stick file is ADR-066-probable (headers only; checked by identify, so a track that is not is `NotIdentified`) (`New`).
+
+  Everything else is listed and left alone: another rekordbox grid or one of another source (`Differs`), copies that disagree (`Conflict`), a variable tempo (`NowVariable`, no retract), no grid on the stick (`NoGridOnStick`). Only grids are written: no BPM, key, cue, metadata, energy or playlist.
+- **A dry-run report**: `--dry-run --report FILE` runs the same job with nothing written (not the hashing plan) and writes one row per track: artist, title, the case, the old and new grid (BPM to 4 decimals, first downbeat ms, precision), the largest beat drift in ms over the track, whether a user's grid exists, and the cues on beats with the largest shift. The same rows ride the `ImportReport` (`grid_rows`); `words::render` adds a count line per case.
+- **Idempotent.** A second run is `Unchanged` and writes nothing.
 - **Decisions:**
-  - No special handling for user-nudged grids: a user's grid is the user's grid (ADR-059 §5), and a user edit of a legacy grid stays legacy (§3). The backfill replaces the rekordbox source's grid and nothing else.
+  - A user's grid is listed and **not upgraded** until the source tiers of ADR-063 R1 exist. There are no tiers today: the shown grid is the latest surviving one (ADR-059 §5), so asserting the stick's exact grid over a user's nudge would hide the user's edit. The backfill decides with the grid the library really shows (the import's three-way rule): a shown grid that is not rekordbox's gives `Differs` (or `Unchanged` when it equals the stick's), and nothing is written. A user edit of a legacy grid stays legacy (§3).
+  - **One order everywhere: assert, then retract.** `FinerPrecision` (and every grid replacement) asserts the new grid first and retracts the superseded one after, so a run cut between the two leaves the new grid shown and the track found by the re-run, probable file or not. The grids-only re-read finishes such a run: on `Unchanged` of an exact rekordbox grid it retracts every other grid the rekordbox source still has live, whatever its method, bar or rebuild (`TrackInfo::rekordbox_grids`, from the projection's `live_grids_by`). A second run sends retracts that find nothing; the log does not grow. A superseded grid that equals the one just written is never retracted (a retract cancels every equal assertion of the source).
+  - A precision upgrade replaces only rekordbox's own shown grid (`beat_grid_by == Rekordbox`): a user's grid that merely equals it is listed (`Differs`) and a normal import leaves it as it was.
+  - **The wire.** `Selection.mode` is `Import(kinds)` or `GridsOnly`; an import writes `kinds` as ever, a grids-only selection writes `"mode":"grids_only"` and `kinds` with every flag off. **Residual risk:** a node that predates the mode ignores `mode` and applies those kinds: no audio, cues, playlists, energy or metadata, but BPM, key and the beat grid, ungated (an old node has no evidence gate). The mitigation is that no sender exists: the CLI runs the re-read itself against the node's library (it sends no selection to a node) and the console has no grids-only control; a node job started with it runs on `mdma-usb` of this version. A capability advertisement would be needed before a console button.
+  - **One round of cue churn.** The first import after an upgrade rewrites the grid (`rewrites_grid`), so claimed cues and incoming cues are compared by raw position (`states_claim`): the cues are restated once, and the next import is `Unchanged`. The grids-only re-read leaves cues alone and reports how far they move.
   - Declined tracks are listed by re-reading the stick, not by storing a fact about them.
-  - A `CueOnBeat` may move by up to about 10 ms when the grid gets exact. That is a correction: the cue stays on its beat, and the beat is now where rekordbox has it.
+  - A `CueOnBeat` may move by up to about 10 ms when the grid gets exact. That is a correction: the cue stays on its beat, and the beat is now where rekordbox has it. The report shows the largest move; nothing asks per track.
 
 ## 8. Alternatives considered
 
@@ -135,5 +146,5 @@ Grids already in the library are legacy precision. A facts-only re-read of the s
 
 - Understanding classifies as constant and every one of its 363 beats is at the ms rekordbox has it. Many "variable tempo" tracks in #247 become constant grids.
 - A grid is two numbers more on the wire; old readers still see the rounding.
-- A stick import of a legacy grid does not yet upgrade it (S3). Until then new stick grids are fine and old ones are legacy; `precision()` says which.
+- A stick import of a legacy rekordbox grid upgrades it once (`FinerPrecision`, S3); `--grids-only` does that for the library without reading any audio. `precision()` says which grids are still legacy.
 - The beat arithmetic is `i128` and exact, so a long track does not drift.

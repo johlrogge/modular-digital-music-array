@@ -49,7 +49,7 @@ use library_search::TrackQuery;
 use mdma_client::LibraryBackend;
 use pioneer_import::{StickCollection, StickTrack};
 use playlist_import::{write_playlist_lines, LibraryTrackLookup, SanitizedPlaylistName};
-use rekordbox_import_report::{Kinds, MissingReason, TrackRef};
+use rekordbox_import_report::{GridRow, GridVerdict, MissingReason, Mode, TrackRef};
 use rekordbox_xml::RekordboxTrack;
 use stick_files::StickFiles;
 use tracing::debug;
@@ -495,6 +495,9 @@ pub struct StickHost<'a> {
     handed: RefCell<HashMap<TicketId, Handed>>,
     /// How many looks in a row found a handed-over file nowhere (see [`LOST_POLLS`]).
     unseen: RefCell<HashMap<TicketId, u32>>,
+    /// The grids-only re-read: the rows of the tracks identify left out (the others are the
+    /// apply port's).
+    grid_rows: RefCell<Vec<GridRow>>,
 }
 
 /// The bucket of a file by the one classifier, from its stat, the outcome of its hashes and the
@@ -569,6 +572,7 @@ impl<'a> StickHost<'a> {
             saved_at: Cell::new(None),
             handed: RefCell::default(),
             unseen: RefCell::default(),
+            grid_rows: RefCell::default(),
         }
     }
 
@@ -636,6 +640,54 @@ impl<'a> StickHost<'a> {
             });
         }
         Ok(Identified::Unread { bytes: file.size })
+    }
+
+    /// The identify port of the grids-only re-read (ADR-069 §7). The track joins a library track
+    /// by the metadata ladder, definitively and never by artist and title alone; and when that
+    /// library track has no grid at all, only if the stick file is probably it (ADR-066: its
+    /// header, never its audio). No file is read, hashed or copied: the answer is a library
+    /// track to apply the grid to, or [`Identified::NotIdentified`] with its row.
+    pub fn identify_grid(&self, track: &TrackRef) -> Result<Identified, Failure> {
+        let stick_track = self.stick_track(track).map_err(Failure::Broken)?;
+        let entity = match definitive_entity(&self.meta_of(stick_track)?) {
+            Ok(entity) => entity,
+            Err(miss) => {
+                debug!(rekordbox_id = track.rekordbox_id, "not identified: {miss}");
+                return Ok(self.not_identified(track));
+            }
+        };
+        let info = self
+            .library
+            .get_track(&entity)
+            .map_err(|e| library_failure(&e, MissingReason::Refused("get track".to_string())))?;
+        if info.beat_grid.is_none() {
+            let probable = match self.stick_file(&stick_track.audio_path)? {
+                Ok(file) => self.probable(stick_track, &file)?,
+                Err(_) => None,
+            };
+            if probable.is_none() {
+                return Ok(self.not_identified(track));
+            }
+        }
+        Ok(Identified::Judged {
+            bucket: Bucket::SameTrack { entity },
+            bytes: 0,
+        })
+    }
+
+    /// The track is left out of the grids-only re-read: its row says so.
+    fn not_identified(&self, track: &TrackRef) -> Identified {
+        self.grid_rows.borrow_mut().push(GridRow {
+            track: track.clone(),
+            verdict: GridVerdict::NotIdentified,
+            old: None,
+            new: None,
+            drift_ms: None,
+            user_grid: false,
+            cues_on_beat: 0,
+            cue_shift_ms: 0,
+        });
+        Identified::NotIdentified
     }
 
     /// The fetch port: read the track's file once with the host's transport, keep its hashes,
@@ -1037,8 +1089,11 @@ impl<'a> StickHost<'a> {
 
 /// What the host of a run gives the job besides the ports [`StickHost`] keeps.
 pub struct RunWith<'r> {
-    /// The kinds the run applies (the selection's).
-    pub kinds: Kinds,
+    /// What the run applies (the selection's mode).
+    pub mode: Mode,
+    /// Decide and report everything, write nothing: the grids-only re-read's dry run (every
+    /// other dry run is a plan, `plan_report`).
+    pub dry_run: bool,
     pub origin: Origin,
     /// The version the facts are written as.
     pub writer_version: &'r str,
@@ -1057,15 +1112,24 @@ pub fn run(
     with: RunWith<'_>,
 ) -> (Summary, Option<EnergyReport>) {
     let RunWith {
-        kinds,
+        mode,
+        dry_run,
         origin,
         writer_version,
         cancelled,
         sleep,
         progress,
     } = with;
-    let mut energy = EnergySync::new(Bases::unrecorded(), false);
-    let mut identify = |track: &TrackRef| host.identify(track);
+    let kinds = mode.kinds();
+    let mut energy = EnergySync::new(Bases::unrecorded(), dry_run);
+    // The grids-only re-read joins by the metadata alone: no file is read for it.
+    let mut identify = |track: &TrackRef| {
+        if mode.is_grids_only() {
+            host.identify_grid(track)
+        } else {
+            host.identify(track)
+        }
+    };
     let mut fetch = |track: &TrackRef, keep: Keep| host.fetch(track, keep);
     let mut send = |track: &TrackRef, hashes: &Hashes| host.send(track, hashes);
     let mut status = |ticket: &Ticket| host.status(ticket);
@@ -1074,15 +1138,15 @@ pub fn run(
         Ok(apply_entity(
             host.library,
             ImportInput::stick(writer_version),
-            false,
-            kinds,
+            dry_run,
+            mode,
             kinds.energy.then_some(&mut energy),
             entity,
             &host.rekordbox_tracks(settled),
             &host.rekordbox_tracks(fresh),
         ))
     };
-    let summary = job::run(
+    let mut summary = job::run(
         job,
         Ports {
             identify: &mut identify,
@@ -1098,6 +1162,10 @@ pub fn run(
     );
     host.discard_unsent();
     host.keep_hashes();
+    // The grids-only re-read: one row per track, in stick order.
+    let rows = &mut summary.report.grid_rows;
+    rows.append(&mut host.grid_rows.borrow_mut());
+    rows.sort_by_key(|row| row.track.rekordbox_id);
     let energy = kinds.energy.then(|| energy.finish().0);
     (summary, energy)
 }
@@ -1130,10 +1198,10 @@ mod tests {
         Selection {
             playlists: PlaylistSelection::default(),
             orphaned: Orphaned::All,
-            kinds: Kinds {
+            mode: Mode::Import(rekordbox_import_report::Kinds {
                 audio: true,
-                ..Kinds::default()
-            },
+                ..Default::default()
+            }),
             ..Selection::default()
         }
     }
@@ -1250,7 +1318,8 @@ mod tests {
             &host,
             &job,
             RunWith {
-                kinds: selection.kinds,
+                mode: selection.mode,
+                dry_run: false,
                 origin: Origin::Stick {
                     label: LABEL.into(),
                 },
@@ -1270,6 +1339,349 @@ mod tests {
 
     fn never() -> bool {
         false
+    }
+
+    // ── the grids-only re-read (ADR-069 §7) ──────────────────────────────────────
+
+    /// `run_on` for the grids-only re-read, as a dry run or not.
+    fn run_grids(
+        stick: &TestStick,
+        node: &TestNode,
+        inbox: &TestInbox,
+        by_metadata: &ByMetadata<'_>,
+        dry_run: bool,
+    ) -> Ran {
+        let selection = Selection {
+            mode: Mode::GridsOnly,
+            ..Selection::default()
+        };
+        run_grids_with(stick, node, inbox, by_metadata, dry_run, &selection)
+    }
+
+    fn run_grids_with(
+        stick: &TestStick,
+        node: &TestNode,
+        inbox: &TestInbox,
+        by_metadata: &ByMetadata<'_>,
+        dry_run: bool,
+        selection: &Selection,
+    ) -> Ran {
+        let (fetch, deliver, discard) = inbox_ports(inbox);
+        let ingest = ingest_on(node);
+        let host = host_on(
+            stick,
+            node,
+            by_metadata,
+            Transport {
+                fetch: &fetch,
+                deliver: &deliver,
+                discard: &discard,
+                ingest: &ingest,
+            },
+        );
+        let tracks = stick.refs();
+        let job = Job {
+            selection,
+            playlists: &stick.collection.playlists,
+            tracks: &tracks,
+        };
+        let (mut events, mut sleeps) = (Vec::new(), Vec::new());
+        let (summary, energy) = run(
+            &host,
+            &job,
+            RunWith {
+                mode: selection.mode,
+                dry_run,
+                origin: Origin::Stick {
+                    label: LABEL.into(),
+                },
+                writer_version: "0.66.0",
+                cancelled: &never,
+                sleep: &mut |wait| sleeps.push(wait),
+                progress: &mut |event| events.push(event),
+            },
+        );
+        Ran {
+            summary,
+            energy,
+            events,
+            sleeps,
+        }
+    }
+
+    fn matched_as(
+        confidence: MatchConfidence,
+    ) -> impl Fn(&RekordboxTrack) -> Result<MatchResult, String> {
+        move |_: &RekordboxTrack| Ok(MatchResult::Definitive(entity('d'), confidence.clone()))
+    }
+
+    /// A stick of `One` with a constant grid, and the grid a release before ADR-069 stored for
+    /// it: the stick's, at whole ms and hundredths.
+    fn stick_with_a_legacy_library_grid() -> (TestStick, music_facts::BeatGrid) {
+        let stick = TestStick::with_grid(
+            &["One"],
+            library_ipc_client::BeatGridInfo::new(
+                500,
+                library_ipc_client::Bpm::from_f32(128.0).unwrap(),
+                4,
+            ),
+        );
+        let track = &stick.track("One").track;
+        let rekordbox_xml::xml::TempoKind::Constant(constant) =
+            track.tempo.classify(track.average_bpm)
+        else {
+            panic!("the stick has a constant grid");
+        };
+        let legacy = music_facts::BeatGrid {
+            fine: None,
+            method: Some(music_facts::GridMethod::RekordboxStick),
+            ..rekordbox_roundtrip::grid_from_constant(&constant)
+        };
+        (stick, legacy)
+    }
+
+    fn rows_of(ran: &Ran) -> Vec<rekordbox_import_report::GridVerdict> {
+        ran.summary
+            .report
+            .grid_rows
+            .iter()
+            .map(|row| row.verdict)
+            .collect()
+    }
+
+    #[test]
+    fn the_grids_only_reread_upgrades_a_legacy_grid_and_never_reads_the_audio() {
+        use rekordbox_import_report::GridVerdict::{FinerPrecision, Unchanged};
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        let inbox = TestInbox::default();
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleDuration);
+
+        let first = run_grids(&stick, &node, &inbox, &by_metadata, false);
+
+        // the audio is neither read nor hashed nor copied nor ingested
+        assert!(inbox.fetches.borrow().is_empty() && inbox.deliveries.borrow().is_empty());
+        assert!(node.ingested().is_empty());
+        assert_eq!(rows_of(&first), [FinerPrecision]);
+        // a retract and a write of the grid, and nothing else
+        assert_eq!(node.library.write_count(), 2);
+        assert_eq!(node.written_to(), HashSet::from([entity('d')]));
+
+        let second = run_grids(&stick, &node, &inbox, &by_metadata, false);
+        assert_eq!(rows_of(&second), [Unchanged]);
+        // (it only asks again for the legacy twin to go: the grids stay what they were)
+        assert_eq!(node.library.facts_of(&entity('d')).len(), 1);
+    }
+
+    #[test]
+    fn a_grids_only_dry_run_reports_the_rows_and_writes_nothing() {
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleDuration);
+
+        let ran = run_grids(&stick, &node, &TestInbox::default(), &by_metadata, true);
+
+        assert_eq!(node.library.write_count(), 0);
+        let row = &ran.summary.report.grid_rows[0];
+        assert_eq!(
+            row.verdict,
+            rekordbox_import_report::GridVerdict::FinerPrecision
+        );
+        assert!(row.old.as_ref().is_some_and(|old| !old.fine));
+        assert!(row.new.as_ref().is_some_and(|new| new.fine));
+    }
+
+    #[test]
+    fn a_match_by_artist_and_title_alone_is_not_identified_and_nothing_is_written() {
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        let inbox = TestInbox::default();
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleOnly);
+
+        let ran = run_grids(&stick, &node, &inbox, &by_metadata, false);
+
+        assert_eq!(
+            rows_of(&ran),
+            [rekordbox_import_report::GridVerdict::NotIdentified]
+        );
+        assert_eq!(ran.summary.counts.left_out.not_identified, 1);
+        assert_eq!(ran.summary.counts.broken, 0, "no failure");
+        assert_eq!(node.library.write_count(), 0);
+        assert!(inbox.fetches.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_track_with_no_grid_is_written_only_when_its_file_is_probably_the_library_track() {
+        use rekordbox_import_report::GridVerdict::{New, NotIdentified};
+        let (stick, _) = stick_with_a_legacy_library_grid();
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleDuration);
+
+        // the library says nothing of the audio: not probably it
+        let node = TestNode::new(entity('x'));
+        let ran = run_grids(&stick, &node, &TestInbox::default(), &by_metadata, false);
+        assert_eq!(rows_of(&ran), [NotIdentified]);
+        assert_eq!(node.library.write_count(), 0);
+
+        // the library track is as long as the file plays: probably it, by its header alone
+        let node = TestNode::new(entity('x'));
+        node.weighs_as(&stick, "One", entity('d'));
+        let inbox = TestInbox::default();
+        let ran = run_grids(&stick, &node, &inbox, &by_metadata, false);
+        assert_eq!(rows_of(&ran), [New]);
+        assert_eq!(node.written_to(), HashSet::from([entity('d')]));
+        assert!(inbox.fetches.borrow().is_empty() && inbox.deliveries.borrow().is_empty());
+    }
+
+    /// The exact grid the stick lists for its first track, as an upgrade stores it.
+    fn exact_of_stick(stick: &TestStick) -> music_facts::BeatGrid {
+        let track = &stick.track("One").track;
+        let rekordbox_xml::xml::TempoKind::Constant(constant) =
+            track.tempo.classify(track.average_bpm)
+        else {
+            panic!("the stick has a constant grid");
+        };
+        music_facts::BeatGrid {
+            method: Some(music_facts::GridMethod::RekordboxStick),
+            ..rekordbox_roundtrip::grid_from_constant(&constant)
+        }
+    }
+
+    fn grids_in(node: &TestNode) -> Vec<music_facts::BeatGrid> {
+        node.library
+            .facts_of(&entity('d'))
+            .into_iter()
+            .filter_map(|fact| match fact {
+                music_facts::MusicValue::BeatGrid(grid) => Some(grid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_cut_after_the_assert_is_completed_though_the_file_is_not_probable() {
+        use rekordbox_import_report::GridVerdict::Unchanged;
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let exact = exact_of_stick(&stick);
+        let node = TestNode::new(entity('x'));
+        let source = library_ipc_client::rekordbox_source("0.60.0");
+        // the exact grid was asserted, the legacy one not yet retracted
+        for grid in [legacy, exact] {
+            node.library.seed(
+                &entity('d'),
+                music_facts::MusicValue::BeatGrid(grid),
+                source.clone(),
+            );
+        }
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleDuration);
+
+        // (the library says nothing of the audio: the file is not probable, and need not be)
+        let ran = run_grids(&stick, &node, &TestInbox::default(), &by_metadata, false);
+
+        assert_eq!(rows_of(&ran), [Unchanged]);
+        assert_eq!(grids_in(&node), [exact], "the legacy grid is retracted");
+    }
+
+    #[test]
+    fn a_users_grid_is_still_the_shown_one_after_a_run_and_nothing_is_written() {
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        let users = music_facts::BeatGrid::new(530, legacy.bpm, 4);
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(users),
+            library_ipc_client::user_fact_source("0"),
+        );
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleDuration);
+
+        let ran = run_grids(&stick, &node, &TestInbox::default(), &by_metadata, false);
+
+        assert_eq!(
+            rows_of(&ran),
+            [rekordbox_import_report::GridVerdict::Differs]
+        );
+        assert!(ran.summary.report.grid_rows[0].user_grid);
+        assert_eq!(node.library.write_count(), 0);
+        let shown = node.library.backend.get_track(&entity('d')).unwrap();
+        assert_eq!(shown.beat_grid, Some(users));
+    }
+
+    #[test]
+    fn a_partial_wire_selection_in_grids_only_mode_writes_only_grids() {
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        // what a node is sent: the mode and nothing said of the other kinds
+        let selection: Selection =
+            serde_json::from_str(r#"{"mode":"grids_only","kinds":{"cues":true,"playlists":true}}"#)
+                .unwrap();
+        let by_metadata = matched_as(MatchConfidence::ArtistTitleDuration);
+
+        run_grids_with(
+            &stick,
+            &node,
+            &TestInbox::default(),
+            &by_metadata,
+            false,
+            &selection,
+        );
+
+        let facts = node.library.facts_of(&entity('d'));
+        assert!(
+            facts
+                .iter()
+                .all(|fact| matches!(fact, music_facts::MusicValue::BeatGrid(_))),
+            "{facts:?}"
+        );
+        assert!(node.library.playlist("Set").is_none());
+    }
+
+    #[test]
+    fn several_library_tracks_for_one_stick_track_are_not_identified() {
+        let (stick, legacy) = stick_with_a_legacy_library_grid();
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        let ambiguous = |_: &RekordboxTrack| {
+            Ok(MatchResult::Ambiguous(
+                vec![entity('d'), entity('e')],
+                AmbiguityReason::Isrc,
+            ))
+        };
+
+        let ran = run_grids(&stick, &node, &TestInbox::default(), &ambiguous, false);
+
+        assert_eq!(
+            rows_of(&ran),
+            [rekordbox_import_report::GridVerdict::NotIdentified]
+        );
+        assert_eq!(node.library.write_count(), 0);
     }
 
     #[test]
@@ -1394,7 +1806,7 @@ mod tests {
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::default();
         let mut selection = everything();
-        selection.kinds.audio = false;
+        selection.edit_import_kinds(|kinds| kinds.audio = false);
 
         let ran = run_on(&stick, &node, &inbox, &selection, &no_match, &never);
 
@@ -2191,7 +2603,7 @@ mod tests {
         let node = TestNode::new(entity('b'));
         let inbox = TestInbox::staging();
         let mut selection = everything();
-        selection.kinds.audio = false;
+        selection.edit_import_kinds(|kinds| kinds.audio = false);
 
         let ran = run_on(&stick, &node, &inbox, &selection, &no_match, &never);
 

@@ -33,7 +33,7 @@ use rekordbox_import::{
     words, Collection, EnergySync, ImportError, ImportInput, ImportOptions, NameError, Origin,
     Phase, PlanOptions, Progress,
 };
-use rekordbox_import_report::{Kinds, Orphaned, PlaylistSelection, Selection};
+use rekordbox_import_report::{Kinds, Mode, Orphaned, PlaylistSelection, Selection};
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::parse_xml;
 use rekordbox_xml::xml::TempoSet;
@@ -394,6 +394,14 @@ pub(crate) struct NoAudio(pub bool);
 #[arg(long = "verify")]
 pub(crate) struct Verify(pub bool);
 
+/// Re-read only the beat grids of the stick (ADR-069): the tracks join the library by their
+/// metadata, and a grid is replaced only when the library's is the stick's at legacy precision (or
+/// the track has none and is probably the library's). No audio is read, hashed or copied, and
+/// nothing but grids is written. Combine with `--dry-run --report FILE` to see what would change
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Arg)]
+#[arg(long = "grids-only")]
+pub(crate) struct GridsOnly(pub bool);
+
 /// What of a stick `rekordbox import` imports: which playlists (by name, resolved against the
 /// stick when it is read), which orphaned tracks and which kinds. Empty for an XML import.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -404,6 +412,8 @@ pub(crate) struct StickSelectionArgs {
     pub(crate) no_audio: bool,
     /// `--verify`: the probable tracks are read too.
     pub(crate) verify: bool,
+    /// `--grids-only`: only the beat grids are re-read.
+    pub(crate) grids_only: bool,
 }
 
 /// The playlists of a stick the user named, by name or path.
@@ -450,12 +460,16 @@ impl StickSelectionArgs {
         Ok(Selection {
             playlists,
             orphaned,
-            kinds: Kinds {
-                playlists: on(SkipKind::Playlists),
-                cues: on(SkipKind::Cues),
-                energy: on(SkipKind::Energy),
-                metadata: on(SkipKind::Metadata),
-                audio: !self.no_audio,
+            mode: if self.grids_only {
+                Mode::GridsOnly
+            } else {
+                Mode::Import(Kinds {
+                    playlists: on(SkipKind::Playlists),
+                    cues: on(SkipKind::Cues),
+                    energy: on(SkipKind::Energy),
+                    metadata: on(SkipKind::Metadata),
+                    audio: !self.no_audio,
+                })
             },
             // the CLI does not take exclusions yet (E3)
             exclude: Vec::new(),
@@ -473,7 +487,8 @@ impl Arg for StickSelectionArgs {
         let skip = <SkipKinds as Arg>::parser();
         let no_audio = <NoAudio as Arg>::parser();
         let verify = <Verify as Arg>::parser();
-        construct!(only, first, orphaned, skip, no_audio, verify).parse(
+        let grids_only = <GridsOnly as Arg>::parser();
+        construct!(only, first, orphaned, skip, no_audio, verify, grids_only).parse(
             |(
                 OnlyPlaylists(only),
                 FirstPlaylists(first),
@@ -481,7 +496,13 @@ impl Arg for StickSelectionArgs {
                 SkipKinds(skip),
                 NoAudio(no_audio),
                 Verify(verify),
+                GridsOnly(grids_only),
             )| {
+                if grids_only && (!skip.is_empty() || no_audio || verify) {
+                    return Err(
+                        "--grids-only reads no audio and writes only grids: it does not combine with --skip, --no-audio or --verify",
+                    );
+                }
                 let playlists = match (only.is_empty(), first.is_empty()) {
                     (true, true) => PlaylistChoice::Everything,
                     (false, true) => PlaylistChoice::Only(only),
@@ -496,6 +517,7 @@ impl Arg for StickSelectionArgs {
                     skip: skip.into_iter().flat_map(|SkipList(kinds)| kinds).collect(),
                     no_audio,
                     verify,
+                    grids_only,
                 })
             },
         )
@@ -1192,6 +1214,7 @@ pub(crate) fn export(args: RekordboxExportArgs, ctx: &Ctx) -> Result<()> {
 /// mdma rekordbox import /run/media/me/STICK --dry-run
 /// mdma rekordbox import /run/media/me/STICK --only-playlist Friday --skip energy,cues
 /// mdma rekordbox import /run/media/me/STICK --first-playlist Sets/2026/Warm --no-audio
+/// mdma rekordbox import /run/media/me/STICK --grids-only --dry-run --report grids.tsv
 /// ```
 #[hicli::command]
 pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> hicli::Outcome<Success> {
@@ -1208,7 +1231,7 @@ pub(crate) fn import(args: RekordboxImportArgs, ctx: &Ctx) -> hicli::Outcome<Suc
         ImportSource::Xml(path) => {
             if selection.given() {
                 return Err(Failure::usage(
-                    "--only-playlist, --first-playlist, --orphaned, --skip and --no-audio are for a stick",
+                    "--only-playlist, --first-playlist, --orphaned, --skip, --no-audio and --grids-only are for a stick",
                 ));
             }
             let options = ImportOptions {
@@ -1349,6 +1372,12 @@ fn import_stick(
     let selection = warnings_before_error(selection.selection(&stick.playlists), &stick, &mut err)
         .map_err(|e| Failure::usage(e.to_string()))?;
     let label = host::stick_label_of(files.root());
+    // The grids-only re-read is the job itself, a dry run included: a plan would hash every file.
+    if selection.mode.is_grids_only() {
+        return grids_stick(
+            &library, &files, &stick, selection, &label, dry_run, report, ctx,
+        );
+    }
     if dry_run {
         plan_stick(&library, &files, &stick, selection, report, &label, ctx)?;
         return Ok(Success::OK);
@@ -1417,10 +1446,6 @@ fn run_stick(
     let put = |file: &ScanFile, sha256: &CanonicalHash, inbox: &InboxPath| {
         putter.put(file, sha256, inbox, Arc::new(|_| {}))
     };
-    let lookup = node_lookup(ctx);
-    let by_metadata = host::by_lookup(&lookup);
-    // what the host goes on without is said on stderr, as the CLI says its warnings
-    let warn = |line: &str| eprintln!("{line}");
     // hashed here, uploaded only when the library lacks it (see `rekordbox_stick`)
     let fetch = |file: &ScanFile, _: rekordbox_import::job::Keep| {
         host::hash_in_place(file, crate::interrupt::flag())
@@ -1431,18 +1456,89 @@ fn run_stick(
         };
     let discard = |_: &host::Staged| {};
     let ingest = rekordbox_stick::ingest_by_upload(library);
-    let stick_host = StickHost::new(
+    run_job(
         library,
         files,
         stick,
+        selection,
         label,
-        &by_metadata,
+        false,
+        None,
         Transport {
             fetch: &fetch,
             deliver: &deliver,
             discard: &discard,
             ingest: &ingest,
         },
+        ctx,
+    )
+}
+
+/// The grids-only re-read of a stick (`--grids-only`, ADR-069 §7): the per-track job with a
+/// transport that refuses every read of an audio file. Identify joins by the metadata and never
+/// reads a file, and the audio kind is off, so none is asked for; the refusal is the guarantee
+/// that no file is ever hashed, copied or sent. With `dry_run`, nothing is written and `report`
+/// (when given) is the report file of the rows.
+#[allow(clippy::too_many_arguments)]
+fn grids_stick(
+    library: &LibraryBackend,
+    files: &StickFiles,
+    stick: &pioneer_import::StickCollection,
+    selection: Selection,
+    label: &str,
+    dry_run: bool,
+    report: Option<std::path::PathBuf>,
+    ctx: &Ctx,
+) -> hicli::Outcome<Success> {
+    let discard = |_: &host::Staged| {};
+    let (fetch, deliver, ingest) = (
+        rekordbox_stick::refuse_fetch,
+        rekordbox_stick::refuse_deliver,
+        rekordbox_stick::refuse_ingest,
+    );
+    run_job(
+        library,
+        files,
+        stick,
+        selection,
+        label,
+        dry_run,
+        report,
+        Transport {
+            fetch: &fetch,
+            deliver: &deliver,
+            discard: &discard,
+            ingest: &ingest,
+        },
+        ctx,
+    )
+}
+
+/// The per-track job of a stick over `transport`, and its report. With `dry_run` (the grids-only
+/// re-read only) nothing is written; `report` is where the grid rows go as a file.
+#[allow(clippy::too_many_arguments)]
+fn run_job(
+    library: &LibraryBackend,
+    files: &StickFiles,
+    stick: &pioneer_import::StickCollection,
+    selection: Selection,
+    label: &str,
+    dry_run: bool,
+    report: Option<std::path::PathBuf>,
+    transport: Transport<'_>,
+    ctx: &Ctx,
+) -> hicli::Outcome<Success> {
+    let lookup = node_lookup(ctx);
+    let by_metadata = host::by_lookup(&lookup);
+    // what the host goes on without is said on stderr, as the CLI says its warnings
+    let warn = |line: &str| eprintln!("{line}");
+    let stick_host = StickHost::new(
+        library,
+        files,
+        stick,
+        label,
+        &by_metadata,
+        transport,
         &warn,
         HashCache::load(crate::upload_plan::default_cache_file(), KeyScheme::path()),
     );
@@ -1462,7 +1558,8 @@ fn run_stick(
         &stick_host,
         &job,
         RunWith {
-            kinds: selection.kinds,
+            mode: selection.mode,
+            dry_run,
             origin: origin.clone(),
             writer_version: env!("CARGO_PKG_VERSION"),
             cancelled: &crate::interrupt::interrupted,
@@ -1474,15 +1571,41 @@ fn run_stick(
     );
     view.finish();
     Pace::release_interrupt();
-    report_run(
+    Ok(finish_run(
         stick,
         &summary,
         energy,
         &origin,
+        dry_run,
+        report,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
-    )?;
-    Ok(exit_of(&summary))
+    )?)
+}
+
+/// What a run says and how it ends: the report, the grids-only report file when one is asked for
+/// (one row per track), and the exit.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_run(
+    stick: &pioneer_import::StickCollection,
+    summary: &Summary,
+    energy: Option<rekordbox_import::EnergyReport>,
+    origin: &Origin,
+    dry_run: bool,
+    report: Option<std::path::PathBuf>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Success> {
+    report_run(stick, summary, energy, origin, dry_run, out, err)?;
+    if let Some(path) = report {
+        std::fs::write(
+            &path,
+            rekordbox_import::grid_report_tsv(&summary.report.grid_rows),
+        )
+        .map_err(|error| eyre!("Failed to write report {}: {error}", path.display()))?;
+        writeln!(out, "Report: {}", path.display())?;
+    }
+    Ok(exit_of(summary))
 }
 
 /// Print what the run did: the report every import prints, then the job's own lines.
@@ -1491,11 +1614,14 @@ pub(crate) fn report_run(
     summary: &Summary,
     energy: Option<rekordbox_import::EnergyReport>,
     origin: &Origin,
+    dry_run: bool,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> std::io::Result<()> {
     let collection: Vec<&RekordboxTrack> = stick.tracks.iter().map(|t| &t.track).collect();
     let mut report = summary.import_report(&collection, energy);
+    // (only the grids-only re-read runs the job as a dry run)
+    report.dry_run = dry_run;
     // What the reader could not read leads the report.
     report
         .warnings
@@ -1513,6 +1639,11 @@ pub(crate) fn exit_of(summary: &Summary) -> Success {
         Success::code(INTERRUPTED_EXIT_CODE)
     } else {
         let failed = summary.counts.broken > 0
+            || summary
+                .report
+                .grid_rows
+                .iter()
+                .any(|row| row.verdict == rekordbox_import_report::GridVerdict::Unread)
             || summary
                 .playlists
                 .tally
@@ -2504,6 +2635,7 @@ mod tests {
                 skip: [SkipKind::Playlists, SkipKind::Cues, SkipKind::Energy].into(),
                 no_audio: true,
                 verify: true,
+                grids_only: false,
             }
         );
         assert_eq!(
@@ -2523,6 +2655,37 @@ mod tests {
             both.contains("give --only-playlist or --first-playlist, not both"),
             "{both}"
         );
+    }
+
+    #[test]
+    fn grids_only_is_a_mode_that_reads_no_audio_and_does_not_combine_with_the_kinds() {
+        let grids = selection_args(&["--grids-only"]).unwrap();
+        assert!(grids.grids_only);
+        let selection = grids.selection(&[]).unwrap();
+        assert!(selection.mode.is_grids_only());
+        // it still picks the tracks by playlist
+        let lists = [rb_playlist(&["Friday"])];
+        let only = selection_args(&["--grids-only", "--only-playlist", "Friday"])
+            .unwrap()
+            .selection(&lists)
+            .unwrap();
+        assert!(only.mode.is_grids_only());
+        // and refuses what it does not do: skipping kinds, bringing audio, reading to verify
+        for refused in [
+            &["--grids-only", "--skip", "cues"][..],
+            &["--grids-only", "--no-audio"],
+            &["--grids-only", "--verify"],
+        ] {
+            let error = selection_args(refused).unwrap_err();
+            assert!(error.contains("--grids-only reads no audio"), "{error}");
+        }
+        // without it, nothing of the mode is on
+        assert!(!selection_args(&[])
+            .unwrap()
+            .selection(&[])
+            .unwrap()
+            .mode
+            .is_grids_only());
     }
 
     #[test]
@@ -2597,7 +2760,7 @@ mod tests {
         // only chosen playlists: no orphans unless asked for
         assert_eq!(selection.orphaned, Orphaned::None);
         assert_eq!(
-            selection.kinds,
+            selection.kinds(),
             Kinds {
                 audio: true,
                 ..Kinds::default()
@@ -2622,7 +2785,7 @@ mod tests {
         );
         assert_eq!(first.orphaned, Orphaned::All);
         assert_eq!(
-            first.kinds,
+            first.kinds(),
             Kinds {
                 metadata: false,
                 audio: false,

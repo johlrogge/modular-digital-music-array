@@ -4,7 +4,7 @@
 
 use pretty_assertions::assert_eq;
 use rekordbox_import_report::{
-    Change, ChangeAction, ChangeWhy, FactKind, Kinds, MetadataField, MissingReason, Orphaned,
+    Change, ChangeAction, ChangeWhy, FactKind, Kinds, MetadataField, MissingReason, Mode, Orphaned,
     PlaylistId, PlaylistSelection, Section, Selection, SkipKind, TrackRef,
 };
 use serde::{de::DeserializeOwned, Serialize};
@@ -67,11 +67,11 @@ fn the_requests_read_and_write_as_their_fixtures() {
             selection: Selection {
                 playlists: PlaylistSelection::Only(vec![warm(), PlaylistId::new(["Peak"])]),
                 orphaned: Orphaned::Only(vec![3, 9]),
-                kinds: Kinds {
+                mode: Mode::Import(Kinds {
                     cues: false,
                     audio: true,
                     ..Kinds::default()
-                },
+                }),
                 ..Selection::default()
             },
         },
@@ -87,11 +87,11 @@ fn the_requests_read_and_write_as_their_fixtures() {
                     first: vec![PlaylistId::new(["Peak"]), warm()],
                 },
                 orphaned: Orphaned::All,
-                kinds: Kinds {
+                mode: Mode::Import(Kinds {
                     energy: false,
                     audio: false,
                     ..Kinds::default()
-                },
+                }),
                 ..Selection::default()
             },
         },
@@ -114,10 +114,10 @@ fn the_requests_read_and_write_as_their_fixtures() {
             device: "CDJ_RB_HW1".parse().unwrap(),
             plan_id: plan_id(),
             selection: Selection {
-                kinds: Kinds {
+                mode: Mode::Import(Kinds {
                     audio: true,
                     ..Kinds::default()
-                },
+                }),
                 verify_probable: true,
                 ..Selection::default()
             },
@@ -140,10 +140,10 @@ fn the_requests_read_and_write_as_their_fixtures() {
 /// Everything, audio too, with the tracks 42 and 7 left out.
 fn excluding_two() -> Selection {
     Selection {
-        kinds: Kinds {
+        mode: Mode::Import(Kinds {
             audio: true,
             ..Kinds::default()
-        },
+        }),
         exclude: vec![42, 7],
         ..Selection::default()
     }

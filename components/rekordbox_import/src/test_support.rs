@@ -3,13 +3,12 @@
 //! back, the way the real one does.
 
 use library_ipc_client::{
-    user_fact_source, ContentHash, EnergyLevel, FactSource, GridBy, LibraryRequest,
-    LibraryResponse, MusicValue, OpaqueValue, OpenMusicValue, ProtocolError, ServiceFactList,
-    ServiceKey, TrackInfo,
+    user_fact_source, ContentHash, EnergyLevel, FactSource, LibraryRequest, LibraryResponse,
+    MusicValue, OpaqueValue, OpenMusicValue, ProtocolError, ServiceFactList, ServiceKey, TrackInfo,
 };
-use mdma_client::test_support::{serve, track};
+use mdma_client::test_support::serve;
 use mdma_client::LibraryBackend;
-use music_facts::{display_open, FactTag};
+use music_facts::display_open;
 use rekordbox_roundtrip::Stars;
 use rekordbox_xml::RekordboxTrack;
 use std::collections::{HashMap, HashSet};
@@ -37,42 +36,6 @@ type Answer = Box<dyn FnMut(&LibraryRequest) -> Option<LibraryResponse> + Send>;
 /// Projects what was written the way the library does: the last BPM, key, grid, energy and
 /// tag, every distinct cue. A service fact (an unknown attribute) shows in no projection.
 fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
-    let mut t = track(key);
-    for (fact, source) in facts {
-        let OpenMusicValue::Known(fact) = fact else {
-            continue;
-        };
-        match fact.clone() {
-            MusicValue::Title(v) => t.title = Some(v.as_str().to_owned()),
-            MusicValue::Artist(v) => t.artist = Some(v.as_str().to_owned()),
-            MusicValue::Album(v) => t.album = Some(v.as_str().to_owned()),
-            MusicValue::TrackNumber(v) => t.track_number = Some(v.value()),
-            MusicValue::DiscNumber(v) => t.disc_number = Some(v.value()),
-            MusicValue::AlbumArtist(v) => t.album_artist = Some(v.as_str().to_owned()),
-            MusicValue::Year(v) => t.year = Some(v.value()),
-            MusicValue::RecordingYear(v) => t.recording_year = Some(v.value()),
-            MusicValue::MainGenre(v) => t.genre = Some(v),
-            MusicValue::FullGenre(v) => t.full_genre = Some(v),
-            MusicValue::Label(v) => t.label = Some(v),
-            MusicValue::Comment(v) => t.comment = Some(v),
-            MusicValue::Isrc(v) => t.isrc = Some(v.to_string()),
-            MusicValue::Bpm(b) => t.bpm = Some(b),
-            MusicValue::Key(k) => t.key = Some(k),
-            MusicValue::BeatGrid(grid) => {
-                let by = GridBy::of(source);
-                t.beat_grid = Some(grid);
-                t.beat_grid_by = Some(by);
-                if by == GridBy::Rekordbox {
-                    t.rekordbox_beat_grid = Some(grid);
-                }
-            }
-            MusicValue::Energy(energy) => t.energy = Some(energy),
-            _ => {}
-        }
-    }
-    // The view shows each cue on its beat through its claimant's grid, and the user's own cues
-    // over the other sources' in their slots (ADR-059 §3), by the projection's own rule
-    // (`show_cues`) over the same (value, source) assertions.
     let held: Vec<(MusicValue, FactSource)> = facts
         .iter()
         .filter_map(|(fact, source)| match fact {
@@ -80,34 +43,28 @@ fn project(key: &str, facts: &[(OpenMusicValue, FactSource)]) -> TrackInfo {
             OpenMusicValue::Unknown(_) => None,
         })
         .collect();
-    let claimed =
-        library_projection::live_cues_of(&held, &library_ipc_client::rekordbox_source(""));
-    t.rekordbox_cues = library_projection::claimed_with_shown(claimed, &held, t.beat_grid.as_ref());
-    let raw = library_projection::live_cues(&held);
-    t.memory_cues = library_projection::show_cues(&raw, &held, t.beat_grid.as_ref())
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    t
+    // The projection's own fold of the surviving assertions and its own read of the result (the
+    // library service's `track_info`): scalars, the shown grid and who it is by, rekordbox's own
+    // grid, and the cues as shown (ADR-059). Nothing of it is copied here: this fake keeps
+    // only the storage.
+    let folded = library_projection::fold_track(key, &held);
+    library_projection::track_info(
+        &folded,
+        &library_projection::AlbumCovers::build(std::slice::from_ref(&folded)),
+    )
 }
 
 /// The current service facts of `namespace` among live `facts`: the last value of each key,
 /// as the library's `GetServiceFacts` gives them.
 fn current_service(namespace: &str, facts: &[OpenMusicValue]) -> ServiceFactList {
-    let mut current = ServiceFactList::new();
-    for fact in facts {
-        let (FactTag::Service(key), OpenMusicValue::Unknown(unknown)) = (FactTag::of(fact), fact)
-        else {
-            continue;
-        };
-        if key.namespace() != namespace {
-            continue;
-        }
-        let value = OpaqueValue::new(unknown.v.clone()).expect("a small value");
-        current.retain(|(k, _)| *k != key);
-        current.push((key, value));
-    }
-    current
+    // the projection's own fold, not a copy of it
+    library_projection::fold_service_facts(
+        namespace,
+        facts.iter().filter_map(|fact| match fact {
+            OpenMusicValue::Unknown(unknown) => Some(unknown),
+            OpenMusicValue::Known(_) => None,
+        }),
+    )
 }
 
 /// A library that keeps the facts it is sent per track and source, projects them back (the
@@ -262,15 +219,11 @@ impl FakeLibrary {
                 } => {
                     let by = source.unwrap_or_else(|| user_fact_source("0"));
                     let stored = facts.entry(key_of(&hash)).or_default();
-                    match stored
-                        .iter()
-                        .position(|(f, s)| *f == fact && s.same_source(&by))
-                    {
-                        Some(at) => {
-                            stored.remove(at);
-                            LibraryResponse::FactRetracted
-                        }
-                        None => LibraryResponse::NothingToRetract,
+                    // the projection's one retract rule (ADR-018), not a copy of it
+                    if library_projection::remove_cancelled(stored, &fact, &by, |(f, s)| (f, s)) {
+                        LibraryResponse::FactRetracted
+                    } else {
+                        LibraryResponse::NothingToRetract
                     }
                 }
                 LibraryRequest::PlaylistNew { name, content } => {
@@ -517,7 +470,8 @@ pub fn run_stick(
         label: "DJ".to_string(),
     };
     let input = crate::ImportInput::stick(env!("CARGO_PKG_VERSION"));
-    let kinds = selection.kinds;
+    let mode = selection.mode;
+    let kinds = mode.kinds();
     let mut energy = crate::EnergySync::new(crate::Bases::unrecorded(), false);
 
     let mut identify = |track: &TrackRef| {
@@ -553,7 +507,7 @@ pub fn run_stick(
             &lib.backend,
             input.clone(),
             false,
-            kinds,
+            mode,
             kinds.energy.then_some(&mut energy),
             entity,
             &rekordbox(settled),

@@ -16,6 +16,7 @@ library-scan = { workspace = true }
 library-search = { workspace = true }
 mdma-client = { workspace = true }
 music-facts = { workspace = true }
+music-primitives = { workspace = true }
 pioneer-export = { workspace = true }
 pioneer-import = { workspace = true }
 playlist-import = { workspace = true }
@@ -63,7 +64,6 @@ tempfile = { workspace = true }
 cdj-media = { git = "https://github.com/johlrogge/cdj-media", tag = "0.5.0" }
 library-scan = { workspace = true, features = ["test-support"] }
 mdma-client = { workspace = true, features = ["test-support"] }
-music-primitives = { workspace = true }
 nng-transport = { workspace = true, features = ["test-support"] }
 pretty_assertions = { workspace = true }
 proptest = { workspace = true }

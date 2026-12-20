@@ -617,7 +617,8 @@ impl<H: Hardware + 'static> Core<H> {
             &stick_host,
             &job,
             RunWith {
-                kinds: selection.kinds,
+                mode: selection.mode,
+                dry_run: false,
                 origin: origin.clone(),
                 writer_version: env!("CARGO_PKG_VERSION"),
                 cancelled: &|| cancel.load(Ordering::SeqCst),
@@ -683,7 +684,8 @@ impl<H: Hardware + 'static> Core<H> {
                     + left_out.deleted
                     + left_out.purged
                     + left_out.ambiguous
-                    + left_out.audio_off;
+                    + left_out.audio_off
+                    + left_out.not_identified;
                 let now = Instant::now();
                 let rate = pace.rate(counts, now);
                 let line = words::job_counts(counts, rate);

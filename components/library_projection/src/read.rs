@@ -143,6 +143,7 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         beat_grid: t.beat_grid,
         beat_grid_by: t.beat_grid.and(t.beat_grid_by()),
         rekordbox_beat_grid: t.latest_grid_by(library_ipc_protocol::GridBy::Rekordbox),
+        rekordbox_grids: t.live_grids_by(library_ipc_protocol::GridBy::Rekordbox),
         rekordbox_cues: t.claimed_cues_of(&library_ipc_protocol::rekordbox_source("")),
         role: t.role,
         energy: t.energy,

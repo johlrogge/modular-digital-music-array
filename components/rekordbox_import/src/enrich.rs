@@ -6,15 +6,18 @@
 //! The hashes it is given are the library's own (see `canonical_results`): one hash is one
 //! library track, so a grid, a dry-run plan and an energy are each decided once per track.
 
-use crate::grid::{describe, last_import_grid, plan_grid_action, GridAction};
+use crate::backfill;
+use crate::grid::{
+    describe, last_import_grid, plan_grid_action, shown_by_rekordbox, GridAction, GridCase,
+};
 use crate::metadata::{self, Fact};
 use crate::precision::{ImportInput, Precision};
 use crate::report::track_ref;
 use library_ipc_client::{Bpm, ClaimedCue, ContentHash, CueInfo, Key, LayerName, TrackInfo};
 use music_facts::{BeatGrid, MusicValue};
 use rekordbox_import_report::{
-    Change, ChangeAction, ChangeWhy, FactKind, FactTallies, Kinds, Section, TrackRef, Warning,
-    WarningKind,
+    Change, ChangeAction, ChangeWhy, FactKind, FactTallies, GridRow, Mode, Section, TrackRef,
+    Warning, WarningKind,
 };
 use rekordbox_xml::RekordboxTrack;
 use std::cell::RefCell;
@@ -38,6 +41,8 @@ pub struct EnrichReport {
     /// depends on another's place). With `--dry-run`, the ones that would be.
     pub changes: Vec<Change>,
     pub warnings: Vec<Warning>,
+    /// The grids-only re-read: one row per library track (ADR-069 §7).
+    pub grid_rows: Vec<GridRow>,
     /// The first failure of a write or retract that is worth another try: the library was
     /// unreachable. A refusal (an older node that does not know the fact, say) is a counted,
     /// reported failure and never set here.
@@ -95,6 +100,7 @@ impl EnrichReport {
         to.energy.failed += from.energy.failed;
         self.changes.extend(other.changes);
         self.warnings.extend(other.warnings);
+        self.grid_rows.extend(other.grid_rows);
         if self.transient.is_none() {
             self.transient = other.transient;
         }
@@ -171,7 +177,7 @@ pub fn apply_entity(
     library: &mdma_client::LibraryBackend,
     input: ImportInput,
     dry_run: bool,
-    kinds: Kinds,
+    mode: Mode,
     energy: Option<&mut crate::energy::EnergySync>,
     entity: &ContentHash,
     settled: &[&RekordboxTrack],
@@ -180,7 +186,7 @@ pub fn apply_entity(
     let mut report = EnrichReport::default();
     let copies: Vec<&RekordboxTrack> = settled.iter().chain(fresh).copied().collect();
     let choice = crate::report::choose_grid(&copies);
-    Enricher::new(library, input, dry_run, kinds).entity(
+    Enricher::new(library, input, dry_run, mode).entity(
         &mut report,
         entity,
         &copies,
@@ -207,8 +213,9 @@ pub(crate) struct Enricher<'a> {
     /// both chosen by the input stage.
     input: ImportInput,
     dry_run: bool,
-    /// The kinds of the selection: BPM, key and grid are applied whatever it says.
-    kinds: Kinds,
+    /// What the selection imports: BPM, key and grid are applied whatever the kinds say (a
+    /// grids-only re-read applies the grid alone).
+    mode: Mode,
     /// Dry run only: the facts (library track, kind, new value) already counted as written.
     planned: RefCell<HashSet<(ContentHash, FactKind, Option<String>)>>,
 }
@@ -218,13 +225,13 @@ impl<'a> Enricher<'a> {
         library: &'a mdma_client::LibraryBackend,
         input: ImportInput,
         dry_run: bool,
-        kinds: Kinds,
+        mode: Mode,
     ) -> Self {
         Self {
             library,
             input,
             dry_run,
-            kinds,
+            mode,
             planned: Default::default(),
         }
     }
@@ -476,14 +483,43 @@ impl Enricher<'_> {
             let fetched = self.library.get_track(entity);
             let existing = fetched.as_ref().ok();
 
-            let grid_action = plan_grid_action(
-                &mut grid_decided,
-                entity,
-                choice,
-                last_import_grid(existing).as_ref(),
-                existing.and_then(|t| t.beat_grid.as_ref()),
-                self.input.precision,
-            );
+            let grid_action = if self.mode.is_grids_only() {
+                // The grids-only re-read: the evidence gate decides, and the row says what.
+                match backfill::plan(
+                    &mut grid_decided,
+                    entity,
+                    choice,
+                    existing,
+                    self.input.precision,
+                ) {
+                    Some((action, verdict)) => {
+                        if verdict == rekordbox_import_report::GridVerdict::Unread {
+                            report.facts.beat_grid.failed += 1;
+                        }
+                        report
+                            .grid_rows
+                            .push(backfill::row(&group, verdict, existing, choice));
+                        action
+                    }
+                    None => GridAction::Nothing,
+                }
+            } else {
+                match plan_grid_action(
+                    &mut grid_decided,
+                    entity,
+                    choice,
+                    last_import_grid(existing).as_ref(),
+                    existing.and_then(|t| t.beat_grid.as_ref()),
+                    self.input.precision,
+                ) {
+                    // equal to a grid that is not rekordbox's: nothing to upgrade, as before
+                    GridAction::Write {
+                        case: GridCase::FinerPrecision,
+                        ..
+                    } if !shown_by_rekordbox(existing) => GridAction::Unchanged,
+                    action => action,
+                }
+            };
             // Rekordbox's cues are restated once per library track, by its first fresh copy,
             // against the cues of all copies; the later copies see them as retracted.
             if at == settled {
@@ -498,7 +534,7 @@ impl Enricher<'_> {
                 &group,
                 report,
             );
-            if at == settled && self.kinds.includes(Section::Metadata) {
+            if at == settled && self.mode.includes(Section::Metadata) {
                 self.metadata(copies, entity, &fetched, &group, report);
             }
             if let Some(energy) = energy.as_deref_mut() {
@@ -531,7 +567,11 @@ impl Enricher<'_> {
         let rewrites_grid = matches!(grid_action, GridAction::Write { .. });
 
         // rekordbox writes AverageBpm="0.00" for a track it has not analysed: no BPM.
-        if let Some(bpm_f32) = rb_track.average_bpm.filter(|b| *b != 0.0) {
+        // (a grids-only re-read leaves BPM and key alone)
+        if let Some(bpm_f32) = rb_track
+            .average_bpm
+            .filter(|b| *b != 0.0 && self.mode.includes(Section::Bpm))
+        {
             match Bpm::from_f32(bpm_f32) {
                 Err(e) => {
                     report.warnings.push(Warning {
@@ -562,7 +602,7 @@ impl Enricher<'_> {
             .tonality
             .as_deref()
             .map(str::trim)
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && self.mode.includes(Section::Key))
         {
             match parse_tonality(tonality) {
                 None => {
@@ -591,7 +631,7 @@ impl Enricher<'_> {
         // cue without a label matches whatever label the existing cue has (USB sticks
         // carry no cue names). The cues about to be retracted do not count as existing.
         let shown_now = existing.map(|t| shown_without(t, retired));
-        let cues = if self.kinds.includes(Section::Cue) {
+        let cues = if self.mode.includes(Section::Cue) {
             rekordbox_roundtrip::cues_from_position_marks(rb_track.cues.marks())
         } else {
             Vec::new()
@@ -638,7 +678,7 @@ impl Enricher<'_> {
         grid_action: &GridAction,
         copies: &[&RekordboxTrack],
     ) -> Vec<ClaimedCue> {
-        let Some(t) = existing.filter(|_| self.kinds.includes(Section::Cue)) else {
+        let Some(t) = existing.filter(|_| self.mode.includes(Section::Cue)) else {
             return Vec::new();
         };
         let precision = self.input.precision;
@@ -784,6 +824,36 @@ impl Enricher<'_> {
         }
     }
 
+    /// Retract the grid `old` (as stored, as the rekordbox source); true when it was there. A
+    /// failure is a warning and a failed grid.
+    fn retract_grid(
+        &self,
+        report: &mut EnrichReport,
+        hash: &ContentHash,
+        who: &TrackRef,
+        old: BeatGrid,
+    ) -> bool {
+        match self
+            .library
+            .retract_fact_as(hash, MusicValue::BeatGrid(old), &self.input.source)
+        {
+            Ok(retracted) => retracted,
+            Err(e) => {
+                report.note_failure(&e);
+                report.warnings.push(Warning {
+                    track: Some(who.clone()),
+                    kind: WarningKind::FactRetractFailed {
+                        fact: FactKind::BeatGrid,
+                        error: e.to_string(),
+                        before_write: false,
+                    },
+                });
+                report.facts.beat_grid.failed += 1;
+                false
+            }
+        }
+    }
+
     fn beat_grid(
         &self,
         hash: &ContentHash,
@@ -866,7 +936,34 @@ impl Enricher<'_> {
                     }
                 }
             }
-            GridAction::Unchanged => report.facts.beat_grid.unchanged += 1,
+            GridAction::Unchanged => {
+                report.facts.beat_grid.unchanged += 1;
+                // The grids-only re-read finishes a run cut between the assert and the retract:
+                // every other grid the rekordbox source still has live (whatever its method,
+                // bar or rebuild: the library lists them all) goes, beneath the exact one it
+                // shows. A second run sends retracts that find nothing: the log does not grow.
+                let latest = existing
+                    .and_then(|t| t.rekordbox_beat_grid)
+                    .filter(|g| g.precision() == music_facts::GridPrecision::Fine);
+                if let (true, false, Some(latest)) =
+                    (self.mode.is_grids_only(), self.dry_run, latest)
+                {
+                    let superseded: Vec<BeatGrid> = existing
+                        .map(|t| t.rekordbox_grids.clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|grid| *grid != latest)
+                        .collect();
+                    let mut retracted = false;
+                    for old in superseded {
+                        retracted |= self.retract_grid(report, hash, who, old);
+                    }
+                    if retracted {
+                        report.facts.beat_grid.unchanged -= 1;
+                        report.facts.beat_grid.applied += 1;
+                    }
+                }
+            }
             GridAction::KeepMdma { rekordbox } => {
                 report.facts.beat_grid.kept_mdma_edit += 1;
                 report.changes.push(grid_change(
@@ -895,29 +992,19 @@ impl Enricher<'_> {
                 if let Change::Grid { via, .. } = &mut change {
                     *via = new_grid.method.map(|m| m.to_string());
                 }
-                // Retract the superseded grid first, so it cannot resurface when the
-                // new one is retracted later. A dry run retracts nothing.
-                let retracted = match retract {
-                    Some(old) if !self.dry_run => self
-                        .library
-                        .retract_fact_as(hash, MusicValue::BeatGrid(old), &self.input.source)
-                        .map(|_| ()),
-                    _ => Ok(()),
-                };
-                match retracted {
-                    Ok(()) => self.put(report, hash, change, MusicValue::BeatGrid(new_grid)),
-                    Err(e) => {
-                        report.note_failure(&e);
-                        report.warnings.push(Warning {
-                            track: Some(who.clone()),
-                            kind: WarningKind::FactRetractFailed {
-                                fact: FactKind::BeatGrid,
-                                error: e.to_string(),
-                                before_write: true,
-                            },
-                        });
-                        report.facts.beat_grid.failed += 1;
-                    }
+                // Assert the new grid first, then retract the superseded one (one order for
+                // every import). The new grid is the latest, so it is the one shown, and a run
+                // cut between the two leaves a grid: the re-run finds it (and the grids-only
+                // re-read retracts the legacy twin it left). A dry run retracts nothing.
+                let failed = report.facts.beat_grid.failed;
+                self.put(report, hash, change, MusicValue::BeatGrid(new_grid));
+                if report.facts.beat_grid.failed != failed {
+                    return;
+                }
+                // (never the grid just written: a retract cancels every equal assertion of the
+                // source, the new one too)
+                if let (Some(old), false) = (retract.filter(|old| *old != new_grid), self.dry_run) {
+                    self.retract_grid(report, hash, who, old);
                 }
             }
         }
@@ -927,6 +1014,46 @@ impl Enricher<'_> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
+    /// A retract cancels every equal assertion of the source, the one just written too: a
+    /// superseded grid that equals the new one is not retracted.
+    #[test]
+    fn a_superseded_grid_equal_to_the_new_one_is_not_retracted() {
+        use crate::grid::{GridAction, GridCase};
+        use crate::test_support::{hash, FakeLibrary};
+        let lib = FakeLibrary::new();
+        let enricher = super::Enricher::new(
+            &lib.backend,
+            crate::ImportInput::stick("0.66.0"),
+            false,
+            rekordbox_import_report::Mode::default(),
+        );
+        let grid = music_facts::BeatGrid {
+            method: Some(music_facts::GridMethod::RekordboxStick),
+            ..music_facts::BeatGrid::new(500, library_ipc_client::Bpm::from_f32(128.0).unwrap(), 4)
+        };
+        let who = rekordbox_import_report::TrackRef {
+            who: "A - T".into(),
+            artist: None,
+            title: "T".into(),
+            rekordbox_id: 1,
+            location: "/a".into(),
+        };
+        let mut report = super::EnrichReport::default();
+        enricher.beat_grid(
+            &hash('d'),
+            &who,
+            None,
+            GridAction::Write {
+                grid,
+                case: GridCase::NoEarlierImport,
+                retract: Some(grid),
+            },
+            &mut report,
+        );
+        assert_eq!(lib.facts_of(&hash('d')).len(), 1, "{report:?}");
+        assert_eq!(report.facts.beat_grid.applied, 1);
+    }
 
     #[test]
     fn a_refusal_is_not_transient_so_it_is_never_retried() {

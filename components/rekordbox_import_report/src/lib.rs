@@ -34,11 +34,12 @@ pub struct TrackRef {
 /// are visited in selection order. The default is everything but audio, which a planner turns on
 /// only when the stick has tracks the library lacks.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "SelectionWire", into = "SelectionWire")]
 pub struct Selection {
     pub playlists: PlaylistSelection,
     pub orphaned: Orphaned,
-    pub kinds: Kinds,
+    /// What is imported: the optional kinds of an import, or only the beat grids.
+    pub mode: Mode,
     /// Tracks left out by their rekordbox ids (ADR-057 amendment 2026-12-15): never visited, so
     /// no audio is copied and no fact written, whether orphan or in a playlist. A chosen playlist
     /// that lists one keeps its place as a `# missing: … (excluded; …)` line. Written only when
@@ -49,7 +50,6 @@ pub struct Selection {
     /// track whose metadata matches one library track and whose file weighs what that track's
     /// audio would is skipped unread unless this is set; with it, its file is read and compared
     /// like any other. Written only when set, so a selection without it is what it was.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub verify_probable: bool,
 }
 
@@ -57,6 +57,131 @@ impl Selection {
     /// Whether the track with this rekordbox id is left out.
     pub fn excludes(&self, rekordbox_id: u32) -> bool {
         self.exclude.contains(&rekordbox_id)
+    }
+
+    /// The kinds this selection applies: the import's own, none for a grids-only re-read.
+    pub fn kinds(&self) -> Kinds {
+        self.mode.kinds()
+    }
+
+    /// Change the import kinds with `edit`: a grids-only selection becomes an import of the
+    /// default kinds first.
+    pub fn edit_import_kinds(&mut self, edit: impl FnOnce(&mut Kinds)) {
+        let mut kinds = match self.mode {
+            Mode::Import(kinds) => kinds,
+            Mode::GridsOnly => Kinds::default(),
+        };
+        edit(&mut kinds);
+        self.mode = Mode::Import(kinds);
+    }
+}
+
+/// What a selection imports (ADR-069 §7): the optional kinds of an import (BPM, key and beat grid
+/// always), or only the beat grids of the tracks the library has, which reads no audio and
+/// writes nothing else. One or the other, so a grids-only selection with cues, playlists or
+/// energy on cannot be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Import(Kinds),
+    GridsOnly,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Self::Import(Kinds::default())
+    }
+}
+
+impl Mode {
+    /// The kinds applied: none of the optional ones for a grids-only re-read.
+    pub fn kinds(&self) -> Kinds {
+        match self {
+            Self::Import(kinds) => *kinds,
+            Self::GridsOnly => Kinds {
+                playlists: false,
+                cues: false,
+                energy: false,
+                metadata: false,
+                audio: false,
+            },
+        }
+    }
+
+    pub fn is_grids_only(&self) -> bool {
+        matches!(self, Self::GridsOnly)
+    }
+
+    /// Whether this mode imports `section`: the beat grid always; BPM and key as an import.
+    pub fn includes(&self, section: Section) -> bool {
+        match self {
+            Self::Import(kinds) => kinds.includes(section),
+            Self::GridsOnly => section == Section::BeatGrid,
+        }
+    }
+}
+
+/// A selection on the wire: the import's `kinds` as ever (an older node reads them), and `mode`
+/// only to say `grids_only`. A selection without either is the import it was; one that says
+/// `grids_only` is that, whatever kinds it carries.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct SelectionWire {
+    playlists: PlaylistSelection,
+    orphaned: Orphaned,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kinds: Option<Kinds>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<GridsOnlyTag>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    exclude: Vec<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verify_probable: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GridsOnlyTag {
+    GridsOnly,
+}
+
+impl Default for SelectionWire {
+    fn default() -> Self {
+        Selection::default().into()
+    }
+}
+
+impl From<SelectionWire> for Selection {
+    fn from(wire: SelectionWire) -> Self {
+        Self {
+            playlists: wire.playlists,
+            orphaned: wire.orphaned,
+            mode: match wire.mode {
+                Some(GridsOnlyTag::GridsOnly) => Mode::GridsOnly,
+                None => Mode::Import(wire.kinds.unwrap_or_default()),
+            },
+            exclude: wire.exclude,
+            verify_probable: wire.verify_probable,
+        }
+    }
+}
+
+impl From<Selection> for SelectionWire {
+    fn from(selection: Selection) -> Self {
+        // A grids-only selection still says its kinds, every one off: a node that predates the
+        // mode ignores `mode` and applies those (BPM, key and grid are always applied, but never
+        // audio, cues, playlists, energy or metadata).
+        let (kinds, mode) = match selection.mode {
+            Mode::Import(kinds) => (Some(kinds), None),
+            Mode::GridsOnly => (Some(Mode::GridsOnly.kinds()), Some(GridsOnlyTag::GridsOnly)),
+        };
+        Self {
+            playlists: selection.playlists,
+            orphaned: selection.orphaned,
+            kinds,
+            mode,
+            exclude: selection.exclude,
+            verify_probable: selection.verify_probable,
+        }
     }
 }
 
@@ -176,6 +301,69 @@ pub struct ImportReport {
     /// Ratings that disagree with a local energy: MDMA's is kept.
     pub energy_conflicts: Vec<EnergyConflict>,
     pub warnings: Vec<Warning>,
+    /// The grids-only re-read: one row per track (ADR-069 §7). Empty for every other import.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grid_rows: Vec<GridRow>,
+}
+
+/// What the grids-only re-read of a stick found of one track: the case, and what it is to the
+/// grid the library holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GridVerdict {
+    /// The library's rekordbox grid is the stick's at legacy precision: the exact one replaces
+    /// it (written).
+    FinerPrecision,
+    /// The library had no grid, and the stick's constant grid is written.
+    New,
+    /// The library already has the stick's grid.
+    Unchanged,
+    /// The stick's tempo is variable: no grid is written.
+    NowVariable,
+    /// No library track is definitively this one (or none whose file is probably it, for a
+    /// track without a grid): nothing is written.
+    NotIdentified,
+    /// The stick has no grid for the track.
+    NoGridOnStick,
+    /// What the library holds of the track could not be read: a failure, nothing is written.
+    Unread,
+    /// The library's grid is not one this copy of the track produced (it was edited, or came from
+    /// another copy or source): left as it is.
+    Differs,
+    /// Rekordbox copies of the library track disagree: left as it is.
+    Conflict,
+}
+
+/// A grid as a row of the grids-only report shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridView {
+    /// The tempo with 4 decimals (`81.2166`).
+    pub bpm: String,
+    /// The first downbeat, in ms.
+    pub first_downbeat_ms: i64,
+    /// Whether the grid says its anchor and tempo finely (ADR-069 §3).
+    pub fine: bool,
+}
+
+/// One row of the grids-only report: a track, the case, the old and the new grid, how far the
+/// beats move, whether a user grid is left alone, and how far the cues on beats move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridRow {
+    pub track: TrackRef,
+    pub verdict: GridVerdict,
+    /// The library's rekordbox grid.
+    pub old: Option<GridView>,
+    /// The stick's grid.
+    pub new: Option<GridView>,
+    /// The largest distance, in ms, between a beat of the old grid and the same beat of the new,
+    /// over the track's duration; none without both grids.
+    pub drift_ms: Option<i64>,
+    /// The track has a grid of the user's, which is left as it is.
+    pub user_grid: bool,
+    /// The cues the library holds on beats (CueOnBeat) for the track.
+    pub cues_on_beat: usize,
+    /// The largest distance, in ms, a cue on a beat moves when the grid is replaced.
+    pub cue_shift_ms: i64,
 }
 
 /// How the files of a stick resolved.
@@ -824,6 +1012,9 @@ pub enum ChangeWhy {
     EditedInMdma,
     /// Variable tempo: the library's grid was only the first anchor.
     VariableTempo,
+    /// The grid was the stick's at legacy precision: the exact grid replaces it (ADR-069). Not
+    /// an edit in rekordbox.
+    PrecisionUpgrade,
     /// `copies` rekordbox tracks of one library track state different grids (or, for a
     /// metadata field, different values of it).
     CopiesDisagree {
@@ -1102,6 +1293,24 @@ mod tests {
                     },
                 },
             ],
+            grid_rows: vec![GridRow {
+                track: t("A - B"),
+                verdict: GridVerdict::FinerPrecision,
+                old: Some(GridView {
+                    bpm: "81.2200".into(),
+                    first_downbeat_ms: 520,
+                    fine: false,
+                }),
+                new: Some(GridView {
+                    bpm: "81.2166".into(),
+                    first_downbeat_ms: 520,
+                    fine: true,
+                }),
+                drift_ms: Some(11),
+                user_grid: false,
+                cues_on_beat: 2,
+                cue_shift_ms: 3,
+            }],
         }
     }
 
@@ -1197,6 +1406,65 @@ mod tests {
     }
 
     #[test]
+    fn editing_the_import_kinds_of_a_grids_only_selection_makes_it_an_import() {
+        let mut import = Selection::default();
+        import.edit_import_kinds(|kinds| kinds.audio = true);
+        assert!(import.kinds().audio && import.kinds().cues);
+        let mut grids = Selection {
+            mode: Mode::GridsOnly,
+            ..Selection::default()
+        };
+        grids.edit_import_kinds(|kinds| kinds.audio = true);
+        assert!(!grids.mode.is_grids_only());
+        assert_eq!(
+            grids.kinds(),
+            Kinds {
+                audio: true,
+                ..Kinds::default()
+            }
+        );
+    }
+
+    /// The mode (ADR-069 §7) is one or the other: a grids-only selection carries no kinds, a
+    /// selection without a mode is the import it was, and one that says `grids_only` is that
+    /// whatever kinds it carries.
+    #[test]
+    fn a_selection_is_an_import_of_kinds_or_grids_only_and_never_both() {
+        let grids = Selection {
+            mode: Mode::GridsOnly,
+            ..Selection::default()
+        };
+        let json = serde_json::to_value(&grids).unwrap();
+        assert_eq!(json["mode"], serde_json::json!("grids_only"));
+        // (every kind off, for a node that predates the mode and ignores it)
+        assert_eq!(json["kinds"]["cues"], serde_json::json!(false), "{json}");
+        assert_eq!(json["kinds"]["audio"], serde_json::json!(false), "{json}");
+        let read = |json: &str| serde_json::from_str::<Selection>(json).unwrap();
+        assert_eq!(read(&json.to_string()), grids);
+        assert_eq!(read(r#"{"mode":"grids_only"}"#), grids);
+        assert_eq!(
+            read(r#"{"mode":"grids_only","kinds":{"cues":true,"audio":true}}"#),
+            grids
+        );
+        assert!(!(grids.kinds().playlists || grids.kinds().cues || grids.kinds().audio));
+        assert!(grids.mode.includes(Section::BeatGrid));
+        for section in [Section::Bpm, Section::Key, Section::Cue, Section::Energy] {
+            assert!(!grids.mode.includes(section), "{section:?}");
+        }
+        // an import says its kinds as ever (an older node reads them), and says no mode
+        let import = serde_json::to_value(Selection::default()).unwrap();
+        assert!(import.get("mode").is_none() && import["kinds"]["cues"] == true);
+        assert_eq!(
+            read(r#"{"kinds":{"audio":true}}"#).kinds(),
+            Kinds {
+                audio: true,
+                ..Kinds::default()
+            }
+        );
+        assert_eq!(read("{}"), Selection::default());
+    }
+
+    #[test]
     fn a_selection_survives_a_round_trip_through_json() {
         for selection in [
             Selection::default(),
@@ -1205,11 +1473,11 @@ mod tests {
                     first: vec![PlaylistId::new(["Sets", "Warm"])],
                 },
                 orphaned: Orphaned::Only(vec![3, 9]),
-                kinds: Kinds {
+                mode: Mode::Import(Kinds {
                     audio: true,
                     cues: false,
                     ..Kinds::default()
-                },
+                }),
                 exclude: vec![],
                 verify_probable: false,
             },
@@ -1219,7 +1487,7 @@ mod tests {
                     PlaylistId::new(["Sets", "2026", "A"]),
                 ]),
                 orphaned: Orphaned::None,
-                kinds: Kinds::default(),
+                mode: Mode::default(),
                 exclude: vec![12, 4],
                 verify_probable: true,
             },
@@ -1276,13 +1544,13 @@ mod tests {
         );
         assert_eq!(selection.orphaned, Orphaned::All);
         assert_eq!(
-            selection.kinds,
+            selection.kinds(),
             Kinds {
                 playlists: true,
                 cues: true,
                 energy: true,
                 metadata: true,
-                audio: false
+                audio: false,
             }
         );
         // An empty object reads as the default.
@@ -1418,7 +1686,7 @@ mod tests {
 
     #[test]
     fn a_value_change_writes_why_only_when_it_has_one() {
-        let mut change = Change::Value {
+        let change = Change::Value {
             track: t("A"),
             entity: "sha256:aa".into(),
             kind: FactKind::Key,
@@ -1430,9 +1698,15 @@ mod tests {
         let json = serde_json::to_string(&change).unwrap();
         assert!(!json.contains("why"), "{json}");
         round_trips(&change);
-        if let Change::Value { why, .. } = &mut change {
-            *why = Some(ChangeWhy::CopiesDisagree { copies: 3 });
-        }
+        let change = Change::Value {
+            track: t("A"),
+            entity: "sha256:aa".into(),
+            kind: FactKind::Key,
+            action: ChangeAction::Write,
+            old: None,
+            new: Some("8A".into()),
+            why: Some(ChangeWhy::CopiesDisagree { copies: 3 }),
+        };
         let json = serde_json::to_string(&change).unwrap();
         assert!(json.contains(r#""why":{"kind":"copies_disagree","copies":3}"#));
         round_trips(&change);
@@ -1484,6 +1758,7 @@ mod tests {
             ChangeWhy::EditedInBoth,
             ChangeWhy::EditedInMdma,
             ChangeWhy::VariableTempo,
+            ChangeWhy::PrecisionUpgrade,
             ChangeWhy::CopiesDisagree { copies: 2 },
         ] {
             round_trips(&why);

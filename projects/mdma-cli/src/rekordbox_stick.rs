@@ -153,6 +153,45 @@ pub(crate) fn deliver_by_put(
     InboxPath::new(&put.path).map_err(|_| broken(MissingReason::Refused("inbox path".to_string())))
 }
 
+/// What every audio port of the grids-only re-read answers (ADR-069 §7): it reads no audio, so a
+/// read, a delivery or an ingest is refused, never done. Identify joins by the metadata and the
+/// audio kind is off, so the job never asks; the refusal is the guarantee that no file is ever
+/// hashed, copied or sent.
+fn refused() -> SendError {
+    SendError::Failed(Failure::Broken(MissingReason::Refused(
+        "grids only".to_string(),
+    )))
+}
+
+/// The fetch port of the grids-only re-read: refused ([`refused`]).
+pub(crate) fn refuse_fetch(
+    _: &ScanFile,
+    _: rekordbox_import::job::Keep,
+) -> std::result::Result<host::Fetched, SendError> {
+    Err(refused())
+}
+
+/// The deliver port of the grids-only re-read: refused ([`refused`]).
+pub(crate) fn refuse_deliver(
+    _: &ScanFile,
+    _: &ContentHash,
+    _: &InboxPath,
+    _: Option<&host::Staged>,
+) -> std::result::Result<InboxPath, SendError> {
+    Err(refused())
+}
+
+/// The ingest port of the grids-only re-read: refused ([`refused`]).
+pub(crate) fn refuse_ingest(
+    _: &InboxPath,
+) -> std::result::Result<mdma_client::IngestResult, ClientError> {
+    Err(ClientError::Protocol(
+        library_ipc_client::ProtocolError::InvalidRequest {
+            message: "a grids-only re-read ingests nothing".to_string(),
+        },
+    ))
+}
+
 /// What a failed PUT is to the job.
 fn send_error(error: PutError) -> SendError {
     let retryable = error.retryable();
@@ -316,10 +355,10 @@ mod job_tests {
         let selection = Selection {
             playlists: PlaylistSelection::default(),
             orphaned: Orphaned::All,
-            kinds: Kinds {
+            mode: rekordbox_import_report::Mode::Import(Kinds {
                 audio: true,
                 ..Kinds::default()
-            },
+            }),
             ..Selection::default()
         };
         let tracks = stick.refs();
@@ -334,7 +373,8 @@ mod job_tests {
                 tracks: &tracks,
             },
             RunWith {
-                kinds: selection.kinds,
+                mode: selection.mode,
+                dry_run: false,
                 origin: origin.clone(),
                 writer_version: "0.61.0",
                 cancelled: &|| false,
@@ -359,6 +399,7 @@ mod job_tests {
             &summary,
             energy,
             &origin,
+            false,
             &mut out,
             &mut err,
         )
@@ -388,6 +429,181 @@ mod job_tests {
         assert_eq!(exit_of(&summary), Success::code(130));
         summary.cancelled = false;
         assert_eq!(exit_of(&summary), Success::OK);
+    }
+
+    fn grid_row(verdict: rekordbox_import_report::GridVerdict) -> rekordbox_import_report::GridRow {
+        rekordbox_import_report::GridRow {
+            track: rekordbox_import_report::TrackRef {
+                who: "A - T".into(),
+                artist: Some("A".into()),
+                title: "T".into(),
+                rekordbox_id: 1,
+                location: "/a".into(),
+            },
+            verdict,
+            old: None,
+            new: None,
+            drift_ms: None,
+            user_grid: false,
+            cues_on_beat: 0,
+            cue_shift_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_grids_only_run_that_could_not_read_the_library_exits_non_zero() {
+        use rekordbox_import_report::GridVerdict;
+        let mut summary = Summary {
+            counts: job::Counts::default(),
+            cancelled: false,
+            broken: Vec::new(),
+            entries: HashMap::new(),
+            report: Default::default(),
+            playlists: Default::default(),
+        };
+        summary
+            .report
+            .grid_rows
+            .push(grid_row(GridVerdict::Unchanged));
+        assert_eq!(exit_of(&summary), Success::OK);
+        summary.report.grid_rows.push(grid_row(GridVerdict::Unread));
+        assert_eq!(exit_of(&summary), Success::code(1));
+    }
+
+    #[test]
+    fn the_grids_only_ports_refuse_every_read_delivery_and_ingest() {
+        let stick = TestStick::of(&["One"]);
+        let file = host::scanned(&stick.files, &stick.track("One").audio_path).unwrap();
+        let refused =
+            SendError::Failed(Failure::Broken(MissingReason::Refused("grids only".into())));
+        assert_eq!(refuse_fetch(&file, Keep::Hashes).unwrap_err(), refused);
+        let wanted = InboxPath::new("rekordbox-STICK/x/One.aiff").unwrap();
+        assert_eq!(
+            refuse_deliver(&file, &stick.content("One"), &wanted, None).unwrap_err(),
+            refused
+        );
+        assert!(refuse_ingest(&wanted).is_err());
+    }
+
+    /// The grids-only re-read through the CLI's own ports: a dry run writes nothing and says it
+    /// would, the report file has the row, and the real run upgrades the grid, exits 0 and never
+    /// touches an audio port (a refusal would have broken the track).
+    #[test]
+    fn a_grids_only_dry_run_writes_nothing_and_reports_and_the_real_run_upgrades() {
+        use rekordbox_import_report::{GridVerdict, Mode};
+        use track_matcher::MatchConfidence;
+        let stick = TestStick::with_grid(
+            &["One"],
+            library_ipc_client::BeatGridInfo::new(
+                500,
+                library_ipc_client::Bpm::from_f32(128.0).unwrap(),
+                4,
+            ),
+        );
+        // what a release before ADR-069 stored: the stick's grid in hundredths
+        let evidence = &stick.track("One").track;
+        let rekordbox_xml::xml::TempoKind::Constant(constant) =
+            evidence.tempo.classify(evidence.average_bpm)
+        else {
+            panic!("a constant grid");
+        };
+        let legacy = music_facts::BeatGrid {
+            fine: None,
+            method: Some(music_facts::GridMethod::RekordboxStick),
+            ..rekordbox_roundtrip::grid_from_constant(&constant)
+        };
+        let node = TestNode::new(entity('x'));
+        node.library.seed(
+            &entity('d'),
+            music_facts::MusicValue::BeatGrid(legacy),
+            library_ipc_client::rekordbox_source("0.60.0"),
+        );
+        let by_metadata = |_: &RekordboxTrack| {
+            Ok(MatchResult::Definitive(
+                entity('d'),
+                MatchConfidence::ArtistTitleDuration,
+            ))
+        };
+        let discard = |_: &Staged| {};
+        let host = StickHost::new(
+            &node.library.backend,
+            &stick.files,
+            &stick.collection,
+            LABEL,
+            &by_metadata,
+            Transport {
+                fetch: &refuse_fetch,
+                deliver: &refuse_deliver,
+                discard: &discard,
+                ingest: &refuse_ingest,
+            },
+            &|_| {},
+            library_scan::HashCache::load(None, library_scan::KeyScheme::path()),
+        );
+        let selection = Selection {
+            mode: Mode::GridsOnly,
+            ..Selection::default()
+        };
+        let tracks = stick.refs();
+        let origin = Origin::Stick {
+            label: LABEL.into(),
+        };
+        let run = |dry_run: bool| {
+            host::run(
+                &host,
+                &Job {
+                    selection: &selection,
+                    playlists: &stick.collection.playlists,
+                    tracks: &tracks,
+                },
+                RunWith {
+                    mode: selection.mode,
+                    dry_run,
+                    origin: origin.clone(),
+                    writer_version: "0.66.0",
+                    cancelled: &|| false,
+                    sleep: &mut |_| {},
+                    progress: &mut |_| {},
+                },
+            )
+        };
+
+        let (summary, energy) = run(true);
+        assert_eq!(node.library.write_count(), 0, "a dry run writes nothing");
+        assert_eq!(
+            summary.report.grid_rows[0].verdict,
+            GridVerdict::FinerPrecision
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grids.tsv");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = crate::rekordbox::finish_run(
+            &stick.collection,
+            &summary,
+            energy,
+            &origin,
+            true,
+            Some(path.clone()),
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(exit, Success::OK);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("would be written"), "{out}");
+        assert!(out.contains("Report: "), "{out}");
+        let tsv = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(tsv.lines().count(), 2, "{tsv}");
+        assert!(tsv.contains("FinerPrecision"), "{tsv}");
+
+        let (summary, _) = run(false);
+        assert_eq!(exit_of(&summary), Success::OK);
+        assert_eq!(summary.counts.broken, 0);
+        assert_eq!(
+            node.library.write_count(),
+            2,
+            "the grid asserted and the old retracted"
+        );
     }
 
     #[test]

@@ -43,6 +43,24 @@ impl TestStick {
 
     /// The tracks `titles`, and the playlists named with the titles they list.
     pub fn with_playlists(titles: &[&str], playlists: &[(&str, &[&str])]) -> Self {
+        Self::build(titles, playlists, &[])
+    }
+
+    /// Every title in "Set", each with the beat `grid` (what the stick lists as its beats).
+    pub fn with_grid(titles: &[&str], grid: library_ipc_client::BeatGridInfo) -> Self {
+        Self::with_grids(titles, &vec![grid; titles.len()])
+    }
+
+    /// Every title in "Set", the n-th with the n-th of `grids`.
+    pub fn with_grids(titles: &[&str], grids: &[library_ipc_client::BeatGridInfo]) -> Self {
+        Self::build(titles, &[("Set", titles)], grids)
+    }
+
+    fn build(
+        titles: &[&str],
+        playlists: &[(&str, &[&str])],
+        grids: &[library_ipc_client::BeatGridInfo],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(LABEL);
         std::fs::create_dir(&root).unwrap();
@@ -53,6 +71,7 @@ impl TestStick {
                 let mut info = TrackInfo::new(ContentHash::new(format!("sha256:{:064x}", at + 1)));
                 info.title = Some(title.to_string());
                 info.artist = Some("Artist".to_string());
+                info.beat_grid = grids.get(at).copied();
                 export::StickTrack {
                     info,
                     year: None,

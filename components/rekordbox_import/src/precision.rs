@@ -13,11 +13,17 @@ pub struct Precision {
     time_step_ms: u32,
     /// The step of a tempo, in hundredths of a BPM.
     bpm_step_hundredths: u32,
+    /// Whether two exact grids are compared by their beats (ADR-069 §5): the same ms beats over
+    /// the track and the same bar phase, not the same anchor and tempo in hundredths. The input
+    /// lists every beat to the ms (a stick), so a grid that moves a beat is another grid.
+    grid_by_beats: bool,
 }
 
 impl Precision {
-    /// A rekordbox USB stick: whole ms, hundredths of a BPM (ANLZ holds nothing finer).
-    pub const STICK: Self = Self::new(1, 1);
+    /// A rekordbox USB stick: whole ms for every beat, and the tempo of its grid to the nBPM
+    /// (ANLZ lists each beat; its stated tempo is in hundredths). Exact grids are compared by
+    /// their beats.
+    pub const STICK: Self = Self::new(1, 1).by_beats();
 
     /// A rekordbox XML export: `Inizio` and `Start` with 3 decimals of seconds (1 ms),
     /// `Bpm` with 2 decimals (hundredths). These are the decimals this repository's
@@ -40,7 +46,21 @@ impl Precision {
         Self {
             time_step_ms,
             bpm_step_hundredths,
+            grid_by_beats: false,
         }
+    }
+
+    /// The same precision, comparing exact grids by their beats.
+    pub(crate) const fn by_beats(self) -> Self {
+        Self {
+            grid_by_beats: true,
+            ..self
+        }
+    }
+
+    /// Are exact grids compared by their beats (see the field)?
+    pub(crate) const fn compares_beats(self) -> bool {
+        self.grid_by_beats
     }
 
     /// `value` at the nearest multiple of `step` (halves round up).

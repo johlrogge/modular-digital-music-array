@@ -131,6 +131,9 @@ pub enum GridChoice<'a> {
     Write {
         grid: BeatGrid,
         legacy_downbeat_ms: Option<i32>,
+        /// How far into the track the input's beats reach, in ms (its last beat): what a grid
+        /// is compared over (ADR-069 §5).
+        span_ms: i64,
     },
     /// Two or more distinct grids: none is written. The rekordbox tracks that
     /// have a grid, in collection order.
@@ -240,6 +243,11 @@ pub fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
         [one] => GridChoice::Write {
             grid: one.fact,
             legacy_downbeat_ms: one.legacy_downbeat_ms,
+            span_ms: grids
+                .iter()
+                .flat_map(|(_, grid)| grid.times.iter().copied())
+                .max()
+                .unwrap_or(0),
         },
         _ => GridChoice::Conflict(grids.into_iter().map(|(t, _)| t).collect()),
     }
@@ -901,8 +909,42 @@ impl Row {
             candidate_duration_s,
             candidate_path,
         ]
-        .map(|s| s.replace(['\t', '\r', '\n'], " "))
+        .map(|s| cell(s))
     }
+}
+
+/// `text` as one cell of a report file: no tab or line break in it.
+fn cell(text: &str) -> String {
+    text.replace(['\t', '\r', '\n'], " ")
+}
+
+/// The report file of the grids-only re-read, tab-separated, one row per track: the artist and
+/// title, the case, the old and the new grid, the largest drift of a beat, whether a user's grid
+/// exists, and the cues on beats with the largest shift. The same data as the lines of
+/// [`crate::words::render`], for a person to read through.
+pub fn grid_report_tsv(rows: &[rekordbox_import_report::GridRow]) -> String {
+    use crate::words::{grid_case_name, grid_view_words};
+    let view = |view: &Option<rekordbox_import_report::GridView>| {
+        view.as_ref().map(grid_view_words).unwrap_or_default()
+    };
+    let mut tsv = String::from(
+        "artist\ttitle\tcase\told_grid\tnew_grid\tmax_drift_ms\tuser_grid\tcues_on_beat\tmax_cue_shift_ms\n",
+    );
+    for row in rows {
+        let drift = row.drift_ms.map(|ms| ms.to_string()).unwrap_or_default();
+        tsv.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{drift}\t{}\t{}\t{}\n",
+            cell(row.track.artist.as_deref().unwrap_or_default()),
+            cell(&row.track.title),
+            grid_case_name(row.verdict),
+            cell(&view(&row.old)),
+            cell(&view(&row.new)),
+            if row.user_grid { "yes" } else { "no" },
+            row.cues_on_beat,
+            row.cue_shift_ms
+        ));
+    }
+    tsv
 }
 
 /// The decoded file path of a rekordbox `Location`; the raw value if it is not a
@@ -1468,11 +1510,28 @@ mod tests {
         BeatGrid::new(ms, Bpm::from_f32(128.0).unwrap(), 4)
     }
 
-    /// The choice of one grid with no legacy stick downbeat.
+    /// The choice of one grid with no legacy stick downbeat (and no reach: see [`spanless`]).
     fn write(grid: BeatGrid) -> GridChoice<'static> {
         GridChoice::Write {
             grid,
             legacy_downbeat_ms: None,
+            span_ms: 0,
+        }
+    }
+
+    /// `choice` without how far into the track its beats reach, which these tests do not state.
+    fn spanless(choice: GridChoice<'_>) -> GridChoice<'_> {
+        match choice {
+            GridChoice::Write {
+                grid,
+                legacy_downbeat_ms,
+                ..
+            } => GridChoice::Write {
+                grid,
+                legacy_downbeat_ms,
+                span_ms: 0,
+            },
+            other => other,
         }
     }
 
@@ -1484,7 +1543,7 @@ mod tests {
             with_tempo(rb(1, "a", "a"), 0.018, 1),
             with_tempo(rb(2, "a", "a"), 1.893, 1),
         );
-        assert_eq!(choose_grid(&[&a, &b]), write(grid_at(18)));
+        assert_eq!(spanless(choose_grid(&[&a, &b])), write(grid_at(18)));
         // A beat off is another bar phase: a conflict.
         let c = with_tempo(rb(3, "a", "a"), 0.487, 1);
         assert!(matches!(choose_grid(&[&a, &c]), GridChoice::Conflict(_)));
@@ -1497,7 +1556,7 @@ mod tests {
         let t = with_tempo(rb(7, "A", "T"), 0.0, 1);
         let results = [(&t, definitive("sha256:one"))];
         assert!(problems(&results, bare).is_empty());
-        assert_eq!(choose_grid(&[&t]), write(grid_at(0)));
+        assert_eq!(spanless(choose_grid(&[&t])), write(grid_at(0)));
     }
 
     #[test]
@@ -1505,15 +1564,15 @@ mod tests {
         let t = with_tempo(rb(7, "A", "T"), 0.018, 1);
         let results = [(&t, definitive("sha256:one"))];
         assert!(problems(&results, bare).is_empty());
-        assert_eq!(choose_grid(&[&t]), write(grid_at(18)));
+        assert_eq!(spanless(choose_grid(&[&t])), write(grid_at(18)));
     }
 
     #[test]
     fn a_copy_without_tempo_yields_to_the_copy_with_a_grid_whatever_the_order() {
         let real = with_tempo(rb(2, "a", "a"), 0.018, 1);
         let none = rb(3, "a", "a");
-        assert_eq!(choose_grid(&[&none, &real]), write(grid_at(18)));
-        assert_eq!(choose_grid(&[&real, &none]), write(grid_at(18)));
+        assert_eq!(spanless(choose_grid(&[&none, &real])), write(grid_at(18)));
+        assert_eq!(spanless(choose_grid(&[&real, &none])), write(grid_at(18)));
         assert_eq!(choose_grid(&[&none]), GridChoice::Keep);
     }
 
@@ -1533,7 +1592,7 @@ mod tests {
             with_tempo(rb(1, "a", "a"), 0.018, 1),
             with_tempo(rb(2, "a", "a"), 0.018, 1),
         );
-        assert_eq!(choose_grid(&[&a, &b]), write(grid_at(18)));
+        assert_eq!(spanless(choose_grid(&[&a, &b])), write(grid_at(18)));
     }
 
     #[test]
@@ -1582,7 +1641,7 @@ mod tests {
         let t = with_two_anchors(rb(1, "a", "a"), 0.0);
         let results = [(&t, definitive("sha256:one"))];
         assert!(problems(&results, bare).is_empty());
-        assert_eq!(choose_grid(&[&t]), write(grid_at(0)));
+        assert_eq!(spanless(choose_grid(&[&t])), write(grid_at(0)));
     }
 
     #[test]

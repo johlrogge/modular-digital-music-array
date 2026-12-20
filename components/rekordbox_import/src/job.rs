@@ -159,6 +159,9 @@ pub enum Identified {
         /// The size of the file, what a fetch reads.
         bytes: u64,
     },
+    /// No library track is definitively this one, so nothing is applied for it: the grids-only
+    /// re-read (ADR-069 §7) never reads a file to find out. Settled, no failure.
+    NotIdentified,
 }
 
 /// Where the conversion of a sent file is.
@@ -235,7 +238,7 @@ pub enum Keep {
 
 impl Keep {
     pub fn of(selection: &Selection) -> Self {
-        if selection.kinds.audio {
+        if selection.kinds().audio {
             Self::Copy
         } else {
             Self::Hashes
@@ -254,6 +257,8 @@ pub struct LeftOut {
     pub ambiguous: usize,
     /// New audio the selection does not bring along (the audio kind is off).
     pub audio_off: usize,
+    /// No library track is definitively the track (a grids-only re-read, which reads no file).
+    pub not_identified: usize,
 }
 
 /// How far the job is, per stage. Every track is in exactly one of the stages or settled.
@@ -435,6 +440,7 @@ impl Summary {
             changes: self.report.changes.clone(),
             energy_conflicts: Vec::new(),
             warnings: self.report.warnings.clone(),
+            grid_rows: self.report.grid_rows.clone(),
         };
         if let Some(energy) = energy {
             if let Some(facts) = &mut doc.facts {
@@ -458,7 +464,7 @@ pub struct Job<'a> {
 
 /// Run the job to its end, or until it is cancelled.
 pub fn run(job: &Job<'_>, ports: Ports<'_>) -> Summary {
-    let plan = if job.selection.kinds.playlists {
+    let plan = if job.selection.kinds().playlists {
         let chosen = selected_playlists(&job.selection.playlists, job.playlists);
         Some(plan_playlists(job.playlists, &chosen, None))
     } else {
@@ -517,6 +523,7 @@ enum Settled {
     Purged,
     Ambiguous,
     AudioOff,
+    NotIdentified,
 }
 
 struct Runner<'a, 'j> {
@@ -591,7 +598,7 @@ impl<'a, 'j> Runner<'a, 'j> {
 
     fn run(mut self) -> Summary {
         let cancelled = self.work().is_err();
-        if self.job.selection.kinds.playlists {
+        if self.job.selection.kinds().playlists {
             self.playlists.tally = Some(self.tally);
         }
         Summary {
@@ -654,7 +661,8 @@ impl<'a, 'j> Runner<'a, 'j> {
                         Identified::Judged {
                             bucket: Bucket::Broken(_),
                             ..
-                        } => {}
+                        }
+                        | Identified::NotIdentified => {}
                         _ => self.counts.from_cache += 1,
                     }
                     self.counts.identifying -= 1;
@@ -720,7 +728,7 @@ impl<'a, 'j> Runner<'a, 'j> {
             .iter()
             .filter_map(|t| copying.get(&t.rekordbox_id).map(|(j, _)| j.clone()))
             .collect();
-        if !self.job.selection.kinds.audio {
+        if !self.job.selection.kinds().audio {
             for Judged { track, bucket } in &judged {
                 let reason = bucket
                     .missing_reason()
@@ -821,6 +829,16 @@ impl<'a, 'j> Runner<'a, 'j> {
                 return Ok(());
             }
             Identified::Judged { bucket, bytes } => (bucket, bytes),
+            Identified::NotIdentified => {
+                return self.settle(
+                    track,
+                    Entry::Missing {
+                        who: track.who.clone(),
+                        reason: MissingReason::NotInLibrary,
+                    },
+                    Settled::NotIdentified,
+                );
+            }
             // (a fetch never answers unread; a host that does has the file broken, not lost)
             Identified::Unread { .. } => {
                 return self.break_track(track, MissingReason::Unreadable);
@@ -1112,6 +1130,7 @@ impl<'a, 'j> Runner<'a, 'j> {
             Settled::Purged => counts.left_out.purged += 1,
             Settled::Ambiguous => counts.left_out.ambiguous += 1,
             Settled::AudioOff => counts.left_out.audio_off += 1,
+            Settled::NotIdentified => counts.left_out.not_identified += 1,
         }
         self.entries.insert(track.rekordbox_id, entry);
         self.emit_counts();
@@ -1231,11 +1250,11 @@ mod tests {
         Selection {
             playlists: PlaylistSelection::default(),
             orphaned: Orphaned::All,
-            kinds: Kinds {
+            mode: rekordbox_import_report::Mode::Import(Kinds {
                 audio,
                 playlists,
                 ..Kinds::default()
-            },
+            }),
             ..Selection::default()
         }
     }
@@ -2207,7 +2226,8 @@ mod tests {
                 deleted: 1,
                 purged: 1,
                 ambiguous: 1,
-                audio_off: 0
+                audio_off: 0,
+                not_identified: 0
             }
         );
         // the host words the candidates token with the existing writer
@@ -2517,7 +2537,7 @@ mod tests {
                 &library.backend,
                 ImportInput::stick("test"),
                 false,
-                Kinds::default(),
+                rekordbox_import_report::Mode::default(),
                 None,
                 entity,
                 &tracks(settled),

@@ -2108,6 +2108,7 @@ impl TrackInfo {
             beat_grid: None,
             beat_grid_by: None,
             rekordbox_beat_grid: None,
+            rekordbox_grids: Vec::new(),
             rekordbox_cues: Vec::new(),
             role: None,
             energy: None,
@@ -2187,6 +2188,12 @@ pub struct TrackInfo {
     /// predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rekordbox_beat_grid: Option<BeatGridInfo>,
+    /// Every distinct grid the rekordbox source has live, oldest first (the last is
+    /// `rekordbox_beat_grid`): a run cut between an assert and its retract leaves a superseded one
+    /// beneath, which the grids-only re-read retracts (ADR-069 §7). Absent when there is none,
+    /// and from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rekordbox_grids: Vec<BeatGridInfo>,
     /// The cues a rekordbox import claimed, each as it claimed it (raw, in rekordbox's terms)
     /// and as it shows on the beat grid: what an import restates, retracting the ones rekordbox
     /// no longer states (ADR-059 §3). Cues of other sources are not in it. Absent when there
