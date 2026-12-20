@@ -354,14 +354,33 @@ Deno.test("overview binning: a short track has one column per entry", () => {
 const bandsWith = (...cores) => cores.map((core) => ({ core }));
 const CORE = { fraction: 0.77, colour: "#a96a26" };
 
-Deno.test("zoom layers: a band with a core is drawn at the back in full, then its core in its own place; headroom scales every height", () => {
-  // cdj-3: low, mid (with a core), high
-  const layers = zoomLayers([0.5, 0.8, 0.2], bandsWith(null, CORE, null), 0.62);
-  eq(layers.map((l) => [l.band, l.core]), [[1, false], [0, false], [1, true], [2, false]]);
+Deno.test("zoom layers: low taller than the mid is the blue outer, then the core at 0.77 of the mid, then the high", () => {
+  // cdj-3: low, mid (with a core), high. The layer structure is fixed per profile (the draw is per layer);
+  // the one that is not the outer has height 0.
+  const layers = zoomLayers([0.8, 0.5, 0.2], bandsWith(null, CORE, null), 0.62);
+  eq(layers.map((l) => [l.band, l.core]), [[0, false], [1, false], [1, true], [2, false]]);
   near(layers[0].h, 0.8 * 0.62);
-  near(layers[1].h, 0.5 * 0.62);
-  near(layers[2].h, 0.8 * 0.62 * 0.77);
+  eq(layers[1].h, 0);
+  near(layers[2].h, 0.5 * 0.62 * 0.77);
   near(layers[3].h, 0.2 * 0.62);
+});
+
+Deno.test("zoom layers: mid at least as tall as the low is the amber outer with no blue at all", () => {
+  for (const [low, mid] of [[0.5, 0.8], [0.6, 0.6]]) {
+    const layers = zoomLayers([low, mid, 0.2], bandsWith(null, CORE, null), 0.62);
+    eq(layers[0].h, 0);
+    near(layers[1].h, mid * 0.62);
+    near(layers[2].h, mid * 0.62 * 0.77);
+    near(layers[3].h, 0.2 * 0.62);
+  }
+});
+
+Deno.test("zoom layers: headroom is applied after clipping at full scale", () => {
+  const layers = zoomLayers([1, 1, 1], bandsWith(null, CORE, null), 0.62);
+  eq(layers[0].h, 0);
+  near(layers[1].h, 0.62);
+  near(layers[2].h, 0.62 * 0.77);
+  near(layers[3].h, 0.62);
 });
 
 Deno.test("zoom layers: without a core every band is one layer in band order", () => {

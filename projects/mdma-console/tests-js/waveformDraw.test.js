@@ -97,18 +97,25 @@ Deno.test("overview: its columns are stretched over the width as bars, whatever 
   eq(bars.every((o) => o[4] >= 1 && o[2] >= 0 && o[2] + o[4] <= 2), true);
 });
 
-Deno.test("zoom: a band with a core is drawn in full at the back, its core in its own place; the headroom caps every height", () => {
-  const ctx = fakeCtx();
+Deno.test("zoom: the taller of the low and the cored mid is the outer; its core in front; the headroom caps every height", () => {
   const profile = profileOf("p", ["#ff0000", "#0000ff"], TWO);
   profile.zoom_headroom = 0.5;
   profile.bands[1].core = { fraction: 0.5, colour: "#00ff00" };
-  // E = [1, 0.25]: heights 1 and 0.5, x 0.5 headroom = 0.5 and 0.25 of 40 px = 20 and 10 px, the core half of the mid
-  renderColumns(ctx, cols([1], [1, 0.25]), profile, { width: 1, height: 40 }, "zoom");
-  eq(ctx.ops, [
+  // E = [1, 0.25]: heights 1 and 0.5, x 0.5 headroom = 0.5 and 0.25 of 40 px = 20 and 10 px: the low is the outer, no rim
+  const low = fakeCtx();
+  renderColumns(low, cols([1], [1, 0.25]), profile, { width: 1, height: 40 }, "zoom");
+  eq(low.ops, [
     ["fillRect", BG, 0, 0, 1, 40],
-    ["fillRect", "#0000ff", 0, 15, 1, 10],
     ["fillRect", "#ff0000", 0, 10, 1, 20],
     ["fillRect", "#00ff00", 0, 17, 1, 5],
+  ]);
+  // E = [0.25, 1]: the mid is the outer (20 px) and the low is not drawn at all
+  const mid = fakeCtx();
+  renderColumns(mid, cols([1], [0.25, 1]), profile, { width: 1, height: 40 }, "zoom");
+  eq(mid.ops, [
+    ["fillRect", BG, 0, 0, 1, 40],
+    ["fillRect", "#0000ff", 0, 10, 1, 20],
+    ["fillRect", "#00ff00", 0, 15, 1, 10],
   ]);
 });
 
