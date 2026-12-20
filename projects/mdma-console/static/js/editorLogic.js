@@ -241,12 +241,21 @@ export function grabStep(state, event) {
 export const viewWindow = (cursorMs, zoomSec) => ({ fromMs: cursorMs - zoomSec * 500, toMs: cursorMs + zoomSec * 500 });
 
 /**
- * The window the scrolling view shows: centred on the preview playhead while one plays (the track scrolls under it so it
- * stays in view, continuously), else on the cursor. The cursor is then drawn where it is, in the window or not.
- * @param {{ cursorMs: number, playheadMs?: number | null, zoomSec: number }} view
+ * The window the scrolling view shows: centred on `viewMs`, the one centre of the scrolling view, the overview's box and the
+ * next scroll gesture. Readers never choose between sources; the writers keep it (editor.js: a scroll, a drag, a cursor move or
+ * jump sets it, and followPlayhead while a preview plays). The cursor is drawn where it is, in the window or not.
+ * @param {{ viewMs: number, zoomSec: number }} view
  * @returns {Window}
  */
-export const windowOf = ({ cursorMs, playheadMs: head, zoomSec }) => viewWindow(head ?? cursorMs, zoomSec);
+export const windowOf = ({ viewMs, zoomSec }) => viewWindow(viewMs, zoomSec);
+
+/**
+ * The view's centre after the playhead moved: the playhead while a preview plays (the track scrolls under it, continuously),
+ * else unchanged. A paused or stopped preview never writes it, so a scroll is not undone by a seek that lands late.
+ * @param {number} viewMs @param {number | null | undefined} headMs @param {boolean} playing
+ * @returns {number}
+ */
+export const followPlayhead = (viewMs, headMs, playing) => (playing && headMs != null ? headMs : viewMs);
 
 /** Where `ms` is along a view `widthPx` wide showing `win`. @param {number} ms @param {Window} win @param {number} widthPx */
 export const xOf = (ms, win, widthPx) => ((ms - win.fromMs) / (win.toMs - win.fromMs)) * widthPx;

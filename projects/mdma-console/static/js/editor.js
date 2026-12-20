@@ -17,7 +17,7 @@
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
 import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
@@ -79,6 +79,7 @@ export function openEditor(track, returnFocus) {
   let repaint = () => {}; // draws both views and the clock, once there are views
   let paintScroll = () => {}; // draws the scrolling view (cursor and playhead), once there is one
   let smooth = null; // the smoothing state of the playhead (editorLogic smoothPlayhead)
+  let viewMs = 0; // the centre of the scrolling view, of the overview's box and the base of the next scroll: the one place all of them read. Written by scrolls, cursor moves and jumps, and by the playhead while it plays (followPlayhead)
   let head = null; // the preview playhead as last drawn (smooth.shown)
   let raf = 0; // the animation frame that draws it while a preview plays
   let lastFrame = null; // when that frame ran (ms)
@@ -98,6 +99,7 @@ export function openEditor(track, returnFocus) {
     const moved = smooth === null || target !== smooth.target;
     smooth = smoothPlayhead(smooth, target, lastFrame === null ? 0 : t - lastFrame);
     head = smooth && smooth.shown;
+    viewMs = followPlayhead(viewMs, head, head !== null && !paused()); // only a playing preview leads the view
     paintScroll();
     if (smooth !== null && (moved || Math.abs(smooth.shown - target) > SETTLED_MS)) {
       lastFrame = t;
@@ -144,12 +146,13 @@ export function openEditor(track, returnFocus) {
   /** The editor's preview follows the cursor: seek it there (exactly; the node refuses a seek for another track). */
   const followCursor = () => mine && seekTo(cursorMs, { placement: "free", hash: track.hash });
   const moveTo = (ms) => {
-    cursorMs = ms;
+    cursorMs = viewMs = ms; // a scroll, drag or key move: the view is where the cursor goes
     repaint();
     followCursor();
   };
   const jump = (ms) => {
     ({ cursorMs, back } = jumpTo(cursorMs, ms));
+    viewMs = cursorMs;
     repaint();
     followCursor();
   };
@@ -158,6 +161,7 @@ export function openEditor(track, returnFocus) {
     actions.pause().then(() => {
       if (!open()) return;
       ({ cursorMs, back } = afterPause({ cursorMs, back }, store.player, track.hash));
+      viewMs = cursorMs; // paused where the view was
       repaint();
     });
   /** Stop the preview (the editor's intent ends at once, not when the node answers). */
@@ -294,8 +298,8 @@ export function openEditor(track, returnFocus) {
     const span = () => spanMs(spec.meta || null, data.duration_ms);
     const onFail = (e) => show(data, { error: e });
     paintScroll = () => {
-      ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(windowOf({ cursorMs, playheadMs: head, zoomSec }), span()));
-      sv.paint({ cursorMs, zoomSec, playheadMs: head });
+      ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(windowOf({ viewMs, zoomSec }), span()));
+      sv.paint({ cursorMs, zoomSec, playheadMs: head, viewMs });
     };
     repaint = () => {
       paintScroll();
@@ -311,7 +315,7 @@ export function openEditor(track, returnFocus) {
       onPick: (frac) => jump(frac * span()),
       onFail,
     });
-    sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec }, onPick: jump, onScrub: moveTo, onFail });
+    sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec, viewMs }, onPick: jump, onScrub: moveTo, onFail });
     // The profile picker and the colour legend under the waveform: a choice redraws the overview, the scrolling view and the legend.
     const colours = spec.meta ? colourLegend(ov.profile()) : null;
     const picker = profilePicker(spec, ov.profile(), (profile) => {
