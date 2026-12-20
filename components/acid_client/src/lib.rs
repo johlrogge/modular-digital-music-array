@@ -366,6 +366,46 @@ mod tests {
     use fact_store::LogStore;
     use pretty_assertions::assert_eq;
 
+    fn service_message(e: LogError) -> String {
+        match e {
+            LogError::Client(ClientError::Service(m)) => m,
+            other => panic!("expected a service error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_error_reply_is_the_services_own_message() {
+        let e = unexpected(AcidResponse::Error {
+            message: "disk full".into(),
+        });
+        assert_eq!(service_message(e), "disk full");
+    }
+
+    #[test]
+    fn a_reply_of_the_wrong_kind_is_described_as_unexpected() {
+        let message = service_message(unexpected(AcidResponse::Pong));
+        assert!(message.starts_with("unexpected response:"), "{message}");
+    }
+
+    #[test]
+    fn a_read_error_of_the_service_stays_the_services_message() {
+        let e = LogError::from(ReadError::Service("refused".into()));
+        assert_eq!(service_message(e), "refused");
+    }
+
+    #[test]
+    fn a_missing_log_reaches_a_plain_client_as_a_service_error() {
+        let log = LogName::new("recordings").unwrap();
+        let e = ClientError::from(LogError::Missing {
+            log,
+            kind: Missing::Absent,
+        });
+        match e {
+            ClientError::Service(m) => assert!(m.contains("recordings"), "{m}"),
+            other => panic!("expected a service error, got {other:?}"),
+        }
+    }
+
     /// Verify that ClientError::Service variant is constructable and displays correctly.
     #[test]
     fn client_error_service_display() {
