@@ -805,9 +805,12 @@ impl IndexedTrackInfo {
     /// - `Hot(slot)` asserts the user's cue on that beat and retracts the user's other cues of
     ///   the slot; a cue that is already there writes nothing.
     /// - `Memory` asserts the user's memory cue on the beat; one already there writes nothing.
-    /// - `Delete` retracts every cue of the user's on the beat, hot or memory, and with each hot
-    ///   cue the user's older cues of its slot; nothing of another source's (a claim the user's
-    ///   cue hid shows again). `NoCueHere` when there is none.
+    /// - `Delete(target)` retracts the user's cues the target names, by what shows, and with each
+    ///   hot cue the user's older cues of its slot; nothing of another source's (a claim the
+    ///   user's cue hid shows again). `OnBeat`: every cue of theirs on the beat, hot or memory.
+    ///   `Memory`: their memory cues and loops on the beat. `Hot(slot)`: their cue in the slot
+    ///   wherever it is (`position_ms` only has to be checked against `seen`, as for every edit).
+    ///   `NoCueHere` when there is none.
     ///
     /// Refused: `NoGrid` for a track with no grid (a cue sits on a beat of it), `InvalidFact` for
     /// a grid of zero beats per bar.
@@ -864,17 +867,26 @@ impl IndexedTrackInfo {
                     ..UserEdit::default()
                 })
             }
-            library_ipc_protocol::CueEdit::Delete => {
-                // What is on the beat is what shows: a hot cue only if it is its slot's shown
-                // cue (a hidden older one is not), a memory cue as it is.
-                let on_beat: Vec<MusicValue> = live
-                    .into_iter()
-                    .filter(|v| match v {
-                        MusicValue::CueOnBeat { kind, index, .. } => slot_of(kind, *index)
-                            .is_none_or(|slot| self.shown_user_cue_in(slot).as_ref() == Some(v)),
-                        _ => false,
-                    })
-                    .collect();
+            library_ipc_protocol::CueEdit::Delete(target) => {
+                use library_ipc_protocol::DeleteTarget;
+                // What is deleted is what shows: a hot cue only if it is its slot's shown cue
+                // (a hidden older one is not), a memory cue as it is.
+                let shows = |v: &MusicValue| self.user_cue_shows(v);
+                let is_memory = |v: &MusicValue| {
+                    matches!(
+                        v,
+                        MusicValue::CueOnBeat { kind, .. } if *kind != music_facts::CueKind::Hot
+                    )
+                };
+                let on_beat: Vec<MusicValue> = match target {
+                    DeleteTarget::OnBeat => live.into_iter().filter(shows).collect(),
+                    DeleteTarget::Memory => live
+                        .into_iter()
+                        .filter(|v| is_memory(v) && shows(v))
+                        .collect(),
+                    // Wherever it is: the position is irrelevant.
+                    DeleteTarget::Hot(slot) => self.shown_user_cue_in(slot).into_iter().collect(),
+                };
                 if on_beat.is_empty() {
                     return Err(ProtocolError::NoCueHere);
                 }
@@ -992,13 +1004,20 @@ impl IndexedTrackInfo {
         let cues = self
             .live_user_cues(|_, _, _| true)
             .into_iter()
-            .filter(|v| match v {
-                MusicValue::CueOnBeat { kind, index, .. } => slot_of(kind, *index)
-                    .is_none_or(|slot| self.shown_user_cue_in(slot).as_ref() == Some(v)),
-                _ => false,
-            })
+            .filter(|v| self.user_cue_shows(v))
             .collect();
         UserEditor { grid, cues }
+    }
+
+    /// Whether a live user cue shows: a memory cue always, a hot cue only as its slot's shown
+    /// cue (an older one in the slot is hidden under it).
+    fn user_cue_shows(&self, cue: &MusicValue) -> bool {
+        !matches!(
+            cue,
+            MusicValue::CueOnBeat { kind, index, .. }
+                if slot_of(kind, *index)
+                    .is_some_and(|slot| self.shown_user_cue_in(slot).as_ref() != Some(cue))
+        )
     }
 
     /// Record what a grid or user cue fact (assert or retract) does to the user's editor
@@ -3799,27 +3818,7 @@ mod tests {
 
     /// The track after `grids` were asserted in order, each by `user` (true) or rekordbox.
     fn track_with_grids(grids: &[(i32, bool)]) -> IndexedTrackInfo {
-        let ingest = src("ingest", "1.0.0");
-        let mut all = vec![
-            assert_fact("sha256:aabbcc", title("T"), 1, &ingest),
-            assert_fact(
-                "sha256:aabbcc",
-                MusicValue::FilePath(PathBuf::from("x/y.flac")),
-                1,
-                &ingest,
-            ),
-        ];
-        for (at, (ms, user)) in grids.iter().enumerate() {
-            let source = FactSource::new("mdma", "1", if *user { "User" } else { "Rekordbox" });
-            let method = (!user).then_some(music_facts::GridMethod::RekordboxStick);
-            all.push(assert_fact(
-                "sha256:aabbcc",
-                grid_value(*ms, method),
-                2 + at as u32,
-                &source,
-            ));
-        }
-        project(all).tracks.remove(0)
+        reloaded(&track_with_grids_log(grids))
     }
 
     /// The fact a plan writes for the user's grid at `first_beat_ms`.
@@ -3828,10 +3827,7 @@ mod tests {
     }
 
     fn plain_grid(first_beat_ms: i32) -> music_facts::BeatGrid {
-        match grid_value(first_beat_ms, None) {
-            MusicValue::BeatGrid(g) => g,
-            other => panic!("{other:?}"),
-        }
+        music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_u32(120).unwrap(), 4)
     }
 
     #[test]
@@ -4003,7 +3999,7 @@ mod tests {
         log.iter()
             .map(|f| *f.timestamp())
             .max()
-            .unwrap_or_else(|| ts(1))
+            .expect("a log of the history tests has facts")
     }
 
     /// Append what a plan writes, in the order the library writes it: the asserts, the retracts
@@ -4976,6 +4972,16 @@ mod tests {
         );
     }
 
+    /// What a refused cue edit says shows now: the grid and the cues (the refusal is `CueChanged`).
+    fn refused_as_changed(
+        result: Result<UserEdit, ProtocolError>,
+    ) -> (Option<music_facts::BeatGrid>, Vec<CueInfo>) {
+        match result {
+            Err(ProtocolError::CueChanged { shown, cues, .. }) => (shown, cues),
+            other => panic!("a stale view is refused, not {other:?}"),
+        }
+    }
+
     #[test]
     fn a_cue_set_against_a_stale_view_of_its_slot_is_refused_with_what_shows() {
         let track = reloaded(&hot_cue_log());
@@ -4985,11 +4991,7 @@ mod tests {
             vec![cue_info(1_100, music_facts::CueKind::Hot, Some(1))],
             vec![hot(1_100, 0), hot(1_100, 0)],
         ] {
-            let Err(ProtocolError::CueChanged { shown, cues, .. }) =
-                track.plan_user_cue(hot_edit(0), 3_100, stale)
-            else {
-                panic!("a stale expectation is refused");
-            };
+            let (shown, cues) = refused_as_changed(track.plan_user_cue(hot_edit(0), 3_100, stale));
             assert_eq!(shown.map(|g| g.first_beat_ms), Some(100));
             assert_eq!(cues, vec![hot(1_100, 0)]);
         }
@@ -5007,17 +5009,17 @@ mod tests {
         let seen = shown_of(&log);
         edit_to(&mut log, 130);
         let track = reloaded(&log);
-        for edit in [
-            hot_edit(1),
-            library_ipc_protocol::CueEdit::Memory,
-            library_ipc_protocol::CueEdit::Delete,
-        ] {
+        for edit in [hot_edit(1), library_ipc_protocol::CueEdit::Memory, DELETE] {
             assert!(matches!(
                 track.plan_user_cue(edit, 3_100, seen.clone()),
                 Err(ProtocolError::CueChanged { .. })
             ));
         }
     }
+
+    /// `dd`: every cue of the user's on the beat.
+    const DELETE: library_ipc_protocol::CueEdit =
+        library_ipc_protocol::CueEdit::Delete(library_ipc_protocol::DeleteTarget::OnBeat);
 
     fn hot_edit(slot: u8) -> library_ipc_protocol::CueEdit {
         library_ipc_protocol::CueEdit::Hot(slot_of_n(slot))
@@ -5213,13 +5215,13 @@ mod tests {
 
     #[test]
     fn delete_removes_the_users_cues_on_the_beat_and_nothing_else() {
-        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        use library_ipc_protocol::CueEdit::Memory;
         let mut log = hot_cue_log(); // rekordbox's A on beat 2 (1 100 ms)
         set_cue(&mut log, 1, 1_100).unwrap();
         edit_cues(&mut log, Memory, 1_100).unwrap();
         set_cue(&mut log, 2, 3_100).unwrap();
         assert_eq!(shown_of(&log).len(), 4);
-        edit_cues(&mut log, Delete, 1_130).unwrap();
+        edit_cues(&mut log, DELETE, 1_130).unwrap();
         assert_eq!(
             shown_of(&log),
             vec![hot(1_100, 0), hot(3_100, 2)],
@@ -5239,36 +5241,35 @@ mod tests {
         let track = reloaded(&log);
         // Rekordbox's cue is on that beat: it is not the user's to delete.
         assert!(matches!(
-            track.plan_user_cue(
-                library_ipc_protocol::CueEdit::Delete,
-                1_100,
-                track.shown_cues()
-            ),
+            track.plan_user_cue(DELETE, 1_100, track.shown_cues()),
             Err(ProtocolError::NoCueHere)
         ));
     }
 
     #[test]
     fn a_cue_edit_against_a_stale_view_of_its_beat_is_refused_with_what_shows() {
-        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        use library_ipc_protocol::CueEdit::Memory;
         let mut log = hot_cue_log();
         edit_cues(&mut log, Memory, 3_100).unwrap();
         let track = reloaded(&log);
-        for edit in [Memory, Delete] {
+        use library_ipc_protocol::DeleteTarget;
+        // Every edit, every delete target: one compare-and-set.
+        for edit in [
+            Memory,
+            DELETE,
+            delete_of(DeleteTarget::Memory),
+            delete_of(DeleteTarget::Hot(slot_of_n(0))),
+        ] {
             // The browser saw nothing on that beat; another client set a cue there.
             let seen = vec![hot(1_100, 0)];
-            let Err(ProtocolError::CueChanged { shown, cues, .. }) =
-                track.plan_user_cue(edit, 3_100, seen)
-            else {
-                panic!("{edit:?}: a stale view is refused");
-            };
+            let (shown, cues) = refused_as_changed(track.plan_user_cue(edit, 3_100, seen));
             assert_eq!(shown.map(|g| g.first_beat_ms), Some(100));
             assert_eq!(cues, vec![hot(1_100, 0), memory(3_100)]);
         }
         // The cues as shown pass, in any order.
         let mut fresh = track.shown_cues();
         fresh.reverse();
-        assert!(track.plan_user_cue(Delete, 3_100, fresh).is_ok());
+        assert!(track.plan_user_cue(DELETE, 3_100, fresh).is_ok());
     }
 
     /// The console cannot say a loop's length: a loop it shows still passes the compare.
@@ -5313,7 +5314,7 @@ mod tests {
         let mut log = hot_cue_log(); // rekordbox's A at 1 100
         set_cue(&mut log, 0, 3_100).unwrap();
         assert_eq!(shown_of(&log), vec![hot(3_100, 0)]);
-        edit_cues(&mut log, library_ipc_protocol::CueEdit::Delete, 3_100).unwrap();
+        edit_cues(&mut log, DELETE, 3_100).unwrap();
         assert_eq!(shown_of(&log), vec![hot(1_100, 0)], "rekordbox's A shows");
 
         // Two live user A cues, on beats 3 and 6 (a set cut before its retract).
@@ -5328,7 +5329,7 @@ mod tests {
             ));
         }
         assert_eq!(shown_of(&cut), vec![hot(3_100, 0)]);
-        edit_cues(&mut cut, library_ipc_protocol::CueEdit::Delete, 3_100).unwrap();
+        edit_cues(&mut cut, DELETE, 3_100).unwrap();
         assert_eq!(shown_of(&cut), vec![hot(1_100, 0)], "no older A comes back");
         assert!(!reloaded(&cut)
             .provenance
@@ -5353,23 +5354,201 @@ mod tests {
         assert_eq!(track.shown_cues(), vec![hot(3_100, 0)]);
         // Beat 3 is at 1 600 ms: the older A hides under the newer one.
         assert!(matches!(
-            track.plan_user_cue(
-                library_ipc_protocol::CueEdit::Delete,
-                1_600,
-                track.shown_cues()
-            ),
+            track.plan_user_cue(DELETE, 1_600, track.shown_cues()),
             Err(ProtocolError::NoCueHere)
         ));
         assert_eq!(shown_of(&log), vec![hot(3_100, 0)]);
     }
 
+    fn delete_of(target: library_ipc_protocol::DeleteTarget) -> library_ipc_protocol::CueEdit {
+        library_ipc_protocol::CueEdit::Delete(target)
+    }
+
+    /// `dm`: only the memory cue of the beat goes; a hot cue on the same beat stays.
+    #[test]
+    fn delete_memory_removes_the_memory_cue_of_the_beat_and_keeps_its_hot_cue() {
+        use library_ipc_protocol::{CueEdit::Memory, DeleteTarget};
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 1, 3_100).unwrap();
+        edit_cues(&mut log, Memory, 3_100).unwrap();
+        edit_cues(&mut log, Memory, 2_100).unwrap();
+        edit_cues(&mut log, delete_of(DeleteTarget::Memory), 3_130).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(1_100, 0), hot(3_100, 1), memory(2_100)],
+            "only the memory cue on that beat"
+        );
+    }
+
+    #[test]
+    fn delete_memory_with_no_memory_cue_on_the_beat_is_refused() {
+        use library_ipc_protocol::DeleteTarget;
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 1, 3_100).unwrap();
+        // The user's hot cue B and rekordbox's A are on beats, but no memory cue is.
+        for at in [3_100, 1_100] {
+            assert!(matches!(
+                edit_cues(&mut log, delete_of(DeleteTarget::Memory), at),
+                Err(ProtocolError::NoCueHere)
+            ));
+        }
+    }
+
+    /// `da`: the slot's shown cue goes wherever it is, and rekordbox's claim it hid shows again.
+    #[test]
+    fn delete_hot_removes_the_slots_cue_wherever_it_is_and_shows_rekordboxs_again() {
+        use library_ipc_protocol::{CueEdit::Memory, DeleteTarget};
+        let mut log = hot_cue_log();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        set_cue(&mut log, 1, 3_100).unwrap();
+        edit_cues(&mut log, Memory, 3_100).unwrap();
+        let slot_a = delete_of(DeleteTarget::Hot(slot_of_n(0)));
+        // The position is irrelevant: the cursor is nowhere near beat 7.
+        edit_cues(&mut log, slot_a, 0).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(1_100, 0), hot(3_100, 1), memory(3_100)]
+        );
+    }
+
+    #[test]
+    fn delete_hot_clears_the_slots_hidden_mates_too_in_one_state() {
+        use library_ipc_protocol::DeleteTarget;
+        let mut log = hot_cue_log();
+        let user = FactSource::new("mdma", "1", "User");
+        for (at, beat) in [(10, 3), (11, 6)] {
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                user_cue_on_beat(beat, music_facts::CueKind::Hot, None, Some(0)),
+                at,
+                &user,
+            ));
+        }
+        assert_eq!(reloaded(&log).editor_states.len(), 2);
+        edit_cues(&mut log, delete_of(DeleteTarget::Hot(slot_of_n(0))), 0).unwrap();
+        assert!(reloaded(&log).live_user_cues(|_, _, _| true).is_empty());
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0)]);
+        assert_eq!(
+            reloaded(&log).editor_states.len(),
+            3,
+            "two writes and the delete: the cue and its hidden mate go in one state"
+        );
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(3_100, 0)], "one u puts it back");
+    }
+
+    /// A slot the user has no cue in has nothing to delete: rekordbox's cue is not theirs.
+    #[test]
+    fn delete_hot_of_a_slot_the_user_has_no_cue_in_is_refused() {
+        use library_ipc_protocol::DeleteTarget;
+        let mut log = hot_cue_log();
+        for slot in [0, 5] {
+            assert!(matches!(
+                edit_cues(
+                    &mut log,
+                    delete_of(DeleteTarget::Hot(slot_of_n(slot))),
+                    1_100
+                ),
+                Err(ProtocolError::NoCueHere)
+            ));
+        }
+    }
+
+    /// The same cue asserted by two writers of the user's (another tool version) is one cue: a
+    /// delete names it once, and one `u` puts it back.
+    #[test]
+    fn a_cue_both_of_the_users_writers_hold_is_deleted_once() {
+        use library_ipc_protocol::DeleteTarget;
+        let mut log = hot_cue_log();
+        for (at, version) in [(10, "1"), (11, "2")] {
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                user_cue_on_beat(6, music_facts::CueKind::Hot, None, Some(1)),
+                at,
+                &FactSource::new("mdma", version, "User"),
+            ));
+        }
+        let track = reloaded(&log);
+        assert_eq!(track.live_user_cues(|_, _, _| true).len(), 1);
+        for target in [DeleteTarget::OnBeat, DeleteTarget::Hot(slot_of_n(1))] {
+            let plan = track
+                .plan_user_cue(delete_of(target), 3_100, track.shown_cues())
+                .unwrap();
+            assert_eq!(plan.retract.len(), 1, "{target:?}");
+        }
+    }
+
+    /// The raw cues of every source, distinct and oldest first (the import's comparison reads them).
+    #[test]
+    fn live_cues_are_the_distinct_raw_cues_of_every_source_oldest_first() {
+        let mut log = hot_cue_log();
+        let script = FactSource::new("script", "1", "Other");
+        for (at, source) in [(10, &script), (11, &rekordbox())] {
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                hot_cue_at(1_100, 0),
+                at,
+                source,
+            ));
+        }
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            hot_cue_at(2_100, 1),
+            12,
+            &script,
+        ));
+        let track = reloaded(&log);
+        let positions: Vec<u32> = live_cues(&track.provenance)
+            .iter()
+            .map(|c| c.position_ms)
+            .collect();
+        assert_eq!(positions, vec![1_100, 2_100]);
+    }
+
+    /// The editor's state is a grid and a set of cues: their order says nothing, their number and
+    /// identity do.
+    #[test]
+    fn an_editor_state_equals_another_by_its_cues_as_a_set() {
+        let cue = |beat| user_cue_on_beat(beat, music_facts::CueKind::Memory, None, None);
+        let editor = |cues: Vec<MusicValue>| UserEditor { grid: None, cues };
+        assert_eq!(editor(vec![cue(1), cue(2)]), editor(vec![cue(2), cue(1)]));
+        assert_ne!(editor(vec![cue(1), cue(2)]), editor(vec![cue(1)]));
+        assert_ne!(editor(vec![cue(1), cue(2)]), editor(vec![cue(1), cue(3)]));
+        assert_ne!(
+            editor(vec![cue(1)]),
+            UserEditor {
+                grid: Some(plain_grid(100)),
+                cues: vec![cue(1)]
+            }
+        );
+    }
+
+    /// `dm` takes a memory loop of the user's as it takes a memory cue.
+    #[test]
+    fn delete_memory_removes_a_memory_loop_too() {
+        use library_ipc_protocol::DeleteTarget;
+        let mut log = hot_cue_log();
+        let user = FactSource::new("mdma", "1", "User");
+        for kind in [
+            music_facts::CueKind::Loop { length_ms: 500 },
+            music_facts::CueKind::Memory,
+        ] {
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                user_cue_on_beat(6, kind, None, None),
+                10,
+                &user,
+            ));
+        }
+        assert_eq!(shown_of(&log).len(), 3);
+        edit_cues(&mut log, delete_of(DeleteTarget::Memory), 3_100).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0)]);
+    }
+
     #[test]
     fn a_cue_edit_needs_a_grid() {
         let bare = track_of(&[]);
-        for edit in [
-            library_ipc_protocol::CueEdit::Memory,
-            library_ipc_protocol::CueEdit::Delete,
-        ] {
+        for edit in [library_ipc_protocol::CueEdit::Memory, DELETE] {
             assert!(matches!(
                 bare.plan_user_cue(edit, 1_000, vec![]),
                 Err(ProtocolError::NoGrid)
@@ -5484,7 +5663,7 @@ mod tests {
     fn grid_value(first_beat_ms: i32, method: Option<music_facts::GridMethod>) -> MusicValue {
         MusicValue::BeatGrid(music_facts::BeatGrid {
             method,
-            ..music_facts::BeatGrid::new(first_beat_ms, music_facts::Bpm::from_u32(120).unwrap(), 4)
+            ..plain_grid(first_beat_ms)
         })
     }
 
@@ -5814,7 +5993,7 @@ mod tests {
     /// Hot cue A, a 1 ms nudge of the grid, a memory cue, then `d` on A: four edits of the
     /// user's editor, and the cues each of them left on show (by position).
     fn four_edits() -> (Vec<MusicFact>, Vec<Vec<CueInfo>>) {
-        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        use library_ipc_protocol::CueEdit::Memory;
         let mut log = hot_cue_log(); // rekordbox's A on 1 100 ms
         let mut shown = vec![shown_by_position(&log)];
         set_cue(&mut log, 0, 3_100).unwrap();
@@ -5823,7 +6002,7 @@ mod tests {
         shown.push(shown_by_position(&log));
         edit_cues(&mut log, Memory, 2_101).unwrap();
         shown.push(shown_by_position(&log));
-        edit_cues(&mut log, Delete, 3_101).unwrap();
+        edit_cues(&mut log, DELETE, 3_101).unwrap();
         shown.push(shown_by_position(&log));
         (log, shown)
     }
@@ -5995,13 +6174,13 @@ mod tests {
     /// that retracts several cues is one step of the history, not one per cue.
     #[test]
     fn a_delete_of_a_hot_and_a_memory_cue_on_one_beat_is_one_undo_step() {
-        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        use library_ipc_protocol::CueEdit::Memory;
         let mut log = hot_cue_log();
         set_cue(&mut log, 1, 3_100).unwrap();
         edit_cues(&mut log, Memory, 3_100).unwrap();
         let both = shown_by_position(&log);
         assert_eq!(both.len(), 3, "rekordbox's A and the user's B and memory");
-        edit_cues(&mut log, Delete, 3_100).unwrap();
+        edit_cues(&mut log, DELETE, 3_100).unwrap();
         let deleted = shown_by_position(&log);
         assert_eq!(deleted, vec![hot(1_100, 0)]);
         assert_eq!(reloaded(&log).editor_states.len(), 3, "one state per write");
@@ -6037,7 +6216,7 @@ mod tests {
             2,
             "the older cue is live and hidden"
         );
-        edit_cues(&mut log, library_ipc_protocol::CueEdit::Delete, 3_100).unwrap();
+        edit_cues(&mut log, DELETE, 3_100).unwrap();
         let track = reloaded(&log);
         assert!(track.live_user_cues(|_, _, _| true).is_empty());
         assert_eq!(track.editor_states.len(), 3);
@@ -6049,7 +6228,7 @@ mod tests {
     /// (the mark of a step relabels the state the step made): so one user action is one `u`.
     #[test]
     fn every_write_adds_exactly_one_state() {
-        use library_ipc_protocol::CueEdit::{Delete, Memory};
+        use library_ipc_protocol::{CueEdit::Memory, DeleteTarget};
         let mut log = hot_cue_log();
         let states = |log: &[MusicFact]| reloaded(log).editor_states.len();
         let mut expect = 0;
@@ -6063,7 +6242,14 @@ mod tests {
         written(&mut log, &|l| edit_to(l, 101));
         written(&mut log, &|l| edit_cues(l, Memory, 4_101).unwrap());
         written(&mut log, &|l| edit_cues(l, Memory, 2_101).unwrap());
-        written(&mut log, &|l| edit_cues(l, Delete, 4_101).unwrap());
+        written(&mut log, &|l| edit_cues(l, DELETE, 4_101).unwrap());
+        written(&mut log, &|l| {
+            edit_cues(l, delete_of(DeleteTarget::Memory), 2_101).unwrap()
+        });
+        written(&mut log, &|l| set_cue(l, 1, 3_101).unwrap());
+        written(&mut log, &|l| {
+            edit_cues(l, delete_of(DeleteTarget::Hot(slot_of_n(1))), 0).unwrap()
+        });
         for step in [Undo, Undo, Undo, Redo] {
             let before = states(&log);
             step_log(&mut log, step).unwrap();

@@ -115,7 +115,8 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 - **Hot cues as vim marks with CDJ letters.** `ma`–`mh` set hot cue A–H, `'a`–`'h` jump (uppercase accepted), `''` jumps back to where the cursor was before the last jump or pause (one place back for both), `ml` likes.
 - **Listening.** Space starts the preview at the cursor, pauses it in place (the cursor moves to where it paused, so `b`, `p` and `ma`–`mh` act there) and resumes it. Keydown only; no hold behaviour.
 - **Structure.** `r` + letter names a block: i Intro, u Buildup, k Breakdown, d Drop, m Main, b Break, o Outro. `<` / `>` pull or push the block tail one bar (counts work).
-- **Other.** `d` delete, u/U undo/redo, +/- zoom, `?` help.
+- **Deleting: `d` is a prefix, like `m`.** `dd` deletes every cue of yours on the cursor's beat, `dm` your memory cue (or loop) there, `dA`–`dH` your hot cue A–H wherever it is, as `'a` jumps to it from anywhere (capitals only; lower case after `d` is `dd` and `dm`, and any other key cancels the prefix, as after `m`). Esc cancels the prefix; a count before `d` is ignored. Imported rekordbox cues are never deleted (C4); one your hot cue hid shows again. Nothing of yours to delete is a refusal ("No hot cue A of yours"). Any delete is one undo step.
+- **Other.** u/U undo/redo, +/- zoom, `?` help.
 - **Grid mode.** `t` is grid mode for one action, `T` until Esc. In it: b = this beat is a bar start, p = phrase start, h/l nudge phase 1 ms (H/L 10 ms; counts multiply, `5L` = 50 ms). +/- double/halve, c metronome. j/k/J/K still move. The half-beat shift (and its node op) was removed: you fine-tune in ms, not beats.
 - **Keyboard rule.** No frequent action on `[ ] { } \ | ~` or backtick (inaccessible on Swedish/Nordic layouts). Match on `e.key`, and do not drop symbols typed with Alt/Option.
 - **Page-level change.** The `[ ]` step-size cycle moves to `,` and `.` (unshifted on Swedish and US layouts).
@@ -143,7 +144,7 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 | 4 | Cues, patterns and export flags. | 2, 3; CDJ memory-cue limit measured |
 | 5 | Metronome. Moved into slice 1 by ADR-059. | — |
 | C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
-| C2 | `mm` sets a memory cue on the cursor's beat (the cursor is the semi cue point; with a loop set, `mm` will make a memory loop later) and `d` deletes your cues (hot and memory) on it; imported cues stay (C4). `EditUserCue`, ADR-059 §3. **Done.** | C1 |
+| C2 | `mm` sets a memory cue on the cursor's beat (the cursor is the semi cue point; with a loop set, `mm` will make a memory loop later) and the `d` prefix deletes your cues (`dd` on the beat, `dm` its memory cue, `dA`–`dH` a hot cue anywhere, §9); imported cues stay (C4). `EditUserCue`, ADR-059 §3. **Done.** | C1 |
 | C3a | `u` and `U` undo and redo cue edits as well as grid edits, in one editor history, one ACID batch per state (ADR-059 §6). `StepUserGrid` gains `seen`, the cues the client shows, compared like `expect` (`CueChanged`, 409); the facts are unchanged. **Done, pending merge.** | C2 |
 | C3b | Loops (`<n>o`; `ml` stays "like", §9). | C3a |
 

@@ -30,7 +30,10 @@ export const KEYMAP = [
   { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
   { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored)", group: "Cues", short: "set cue", effect: "cue" },
   { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing", group: "Cues", short: "memory cue" },
-  { keys: ["d"], text: "Delete your cues (hot and memory) on the cursor's beat; rekordbox's stay, and one your hot cue hid shows again. Put a deleted cue back with u, or with mm or ma to mh", group: "Cues", short: "delete cue", effect: { cueEdit: "delete" } },
+  { keys: ["d"], text: "then d, m or A to H: delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
+  { keys: ["dd"], text: "Delete all your cues (hot and memory) on the cursor's beat", group: "Cues", short: "delete on beat" },
+  { keys: ["dm"], text: "Delete your memory cue on the cursor's beat; your hot cue there stays", group: "Cues", short: "delete memory" },
+  { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue A to H (capitals) wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and ma to mh act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
@@ -53,8 +56,10 @@ export const KEYMAP = [
 /** The hot cue letters a ' or m waits for: the one source of the keymap's "a-h" and of MARK (either case). */
 const SLOT_RANGE = "a-h";
 const MARK = new RegExp(`^[${SLOT_RANGE}${SLOT_RANGE.toUpperCase()}]$`);
+/** The capital slot letters a d waits for: dA to dH delete a hot cue (lower case after d is dd and dm). */
+const CAPITAL_SLOT = new RegExp(`^[${SLOT_RANGE.toUpperCase()}]$`);
 
-/** Which keymap shows for a key state: grid mode, a pending ' or m, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m"} */
+/** Which keymap shows for a key state: grid mode, a pending ', m or d, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m" | "d"} */
 export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
 
 /**
@@ -62,7 +67,7 @@ export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "no
  * Normal mode: every row outside grid mode. Grid mode (T or t): the grid-mode keys, and every other row whose key grid
  * mode does not take over (GRID_EFFECTS), since those still work. After ' or m: the letters that finish it. Esc shows in every mode.
  * @param {KeyState} state
- * @returns {{ mode: "normal" | "grid" | "'" | "m", groups: { name: string, items: { keys: string, label: string }[] }[] }}
+ * @returns {{ mode: "normal" | "grid" | "'" | "m" | "d", groups: { name: string, items: { keys: string, label: string }[] }[] }}
  */
 export function keymapOf(state) {
   const mode = keymapMode(state);
@@ -72,6 +77,7 @@ export function keymapOf(state) {
   const withAlways = (groups) => ({ mode, groups: [...groups, { name: "Out", items: KEYMAP.filter((r) => r.always).map(item) }] });
   if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "mark") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
   if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, { keys: "m", label: shortOf((r) => r.keys[0] === "mm") }] }]);
+  if (mode === "d") return withAlways([{ name: "Then", items: KEYMAP.filter((r) => r.keys[0].length === 2 && r.keys[0][0] === "d").map(item) }]);
   const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
   const rows = KEYMAP.filter((r) => !r.always && (mode === "grid" ? r.mode === "grid" || (!r.mode && !taken(r)) : !r.mode));
   const names = [...new Set(rows.map((r) => r.group))];
@@ -110,7 +116,7 @@ export function keyOf(e) {
   return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
 }
 
-/** @typedef {{ count: string, pending: "'" | "m" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ' or m waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
+/** @typedef {{ count: string, pending: "'" | "m" | "d" | null, help: boolean, grid: "sticky" | "once" | null }} KeyState a count being typed, a ', m or d waiting for its letter, the help showing, grid mode (T until Esc, t for one action) */
 export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false, grid: null });
 
 /** What the status line shows: GRID in grid mode, then the half-typed command, the count or the '. @param {KeyState} s */
@@ -149,6 +155,10 @@ function step(state, k) {
   if (state.pending) {
     const slot = MARK.test(k.key) ? k.key.toUpperCase() : null;
     if (state.pending === "m") return { state: after, effect: k.key === "m" ? { cueEdit: "memory" } : slot ? { cue: slot } : "consumed" };
+    if (state.pending === "d") {
+      const target = k.key === "d" ? "beat" : k.key === "m" ? "memory" : CAPITAL_SLOT.test(k.key) && { hot: k.key }; // capitals only: dd and dm are the lower-case ones
+      return { state: after, effect: target ? { cueEdit: "delete", target } : "consumed" };
+    }
     const jump = k.key === "'" ? "back" : slot;
     return { state: after, effect: jump ? { jump } : "consumed" };
   }
@@ -158,6 +168,7 @@ function step(state, k) {
   if (!effect) return { state: after, effect: "none" };
   if (effect === "mark") return { state: { ...after, pending: "'" }, effect: "consumed" };
   if (effect === "cue") return { state: { ...after, pending: "m" }, effect: "consumed" }; // `after` has no count: one typed before m is ignored
+  if (effect === "delete") return { state: { ...after, pending: "d" }, effect: "consumed" }; // no count either
   if (effect === "help") return { state: { ...after, help: !state.help }, effect };
   return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: Number(state.count) || 1 } };
 }

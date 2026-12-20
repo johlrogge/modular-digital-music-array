@@ -13,8 +13,8 @@ use axum::{
     Json,
 };
 use library_ipc_client::{
-    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind, GridBy,
-    GridStep, HotSlot, ProtocolError, TrackInfo,
+    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind,
+    DeleteTarget, GridBy, GridStep, HotSlot, ProtocolError, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
 use serde::Deserialize;
@@ -192,8 +192,12 @@ pub enum CueBody {
         #[serde(default)]
         seen: Vec<SeenCue>,
     },
-    /// Delete the user's cues on the cursor's beat.
+    /// Delete the user's cues: `target` is `"beat"` (the default: every cue of theirs on the
+    /// cursor's beat), `"memory"` (their memory cue there) or `{"hot": 0..7}` (their hot cue in
+    /// that slot, wherever it is).
     Delete {
+        #[serde(default)]
+        target: DeleteTarget,
         at_ms: u32,
         #[serde(default)]
         seen: Vec<SeenCue>,
@@ -206,7 +210,11 @@ impl CueBody {
         let (edit, at_ms, seen) = match self {
             Self::Hot { slot, at_ms, seen } => (CueEdit::Hot(slot), at_ms, seen),
             Self::Memory { at_ms, seen } => (CueEdit::Memory, at_ms, seen),
-            Self::Delete { at_ms, seen } => (CueEdit::Delete, at_ms, seen),
+            Self::Delete {
+                target,
+                at_ms,
+                seen,
+            } => (CueEdit::Delete(target), at_ms, seen),
         };
         (edit, at_ms, seen.into_iter().map(Into::into).collect())
     }
@@ -214,13 +222,14 @@ impl CueBody {
 
 /// `POST /api/tracks/{hash}/cue` with `{"op": "hot", "slot": 0, "at_ms": 3100, "seen": [<the cues
 /// shown, as the timeline gives them>]}` (`ma`: hot cue A on the beat nearest the cursor),
-/// `{"op": "memory", "at_ms": ..., "seen": ...}` (`mm`) or `{"op": "delete", ...}` (`d`: delete
-/// the user's cues on it), ADR-059 §3.
+/// `{"op": "memory", "at_ms": ..., "seen": ...}` (`mm`) or `{"op": "delete", "target": "beat" |
+/// "memory" | {"hot": 0}, ...}` (`dd`, `dm`, `dA`: delete the user's cues on the beat, their
+/// memory cue there, or their hot cue A wherever it is), ADR-059 §3.
 ///
 /// Replies as the grid edit does: 200 `{grid, cues}` (what shows now); 409 `{error, reason:
 /// "cue_changed", grid, cues}` when `seen` is not what shows (nothing was written); 422 `{error,
-/// reason: "no_grid"}` for a track with no grid, `"no_cue_here"` for a delete of a beat with no
-/// cue of the user's; 404 for a track the library does not know; otherwise the library
+/// reason: "no_grid"}` for a track with no grid, `"no_cue_here"` for a delete that names no cue
+/// of the user's; 404 for a track the library does not know; otherwise the library
 /// failure's status.
 pub async fn cue(
     State(state): State<Arc<AppState>>,
@@ -512,7 +521,23 @@ mod tests {
                 CueEdit::Hot(HotSlot::new(2).unwrap()),
             ),
             (json!({"op": "memory"}), CueEdit::Memory),
-            (json!({"op": "delete"}), CueEdit::Delete),
+            // The target may be left out: the beat (`dd`).
+            (
+                json!({"op": "delete"}),
+                CueEdit::Delete(DeleteTarget::OnBeat),
+            ),
+            (
+                json!({"op": "delete", "target": "beat"}),
+                CueEdit::Delete(DeleteTarget::OnBeat),
+            ),
+            (
+                json!({"op": "delete", "target": "memory"}),
+                CueEdit::Delete(DeleteTarget::Memory),
+            ),
+            (
+                json!({"op": "delete", "target": {"hot": 3}}),
+                CueEdit::Delete(DeleteTarget::Hot(HotSlot::new(3).unwrap())),
+            ),
         ] {
             let mut body = body;
             body["at_ms"] = json!(3100);
@@ -558,6 +583,8 @@ mod tests {
             json!({"op": "hot", "at_ms": 3100}),
             json!({"slot": 0, "at_ms": 3100}), // the old shape: no op
             json!({"op": "delete", "at_ms": 1, "seen": [{"at_ms": 1, "kind": "wild"}]}),
+            json!({"op": "delete", "at_ms": 1, "target": "everything"}),
+            json!({"op": "delete", "at_ms": 1, "target": {"hot": 8}}),
         ];
         for slot in [json!(8), json!(-1), json!("A"), json!(256)] {
             bad.push(json!({"op": "hot", "slot": slot, "at_ms": 3100}));

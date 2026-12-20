@@ -539,14 +539,22 @@ Deno.test("editRequest: a grid key goes to the grid route, every cue key to the 
   eq(editRequest({ cue: "H" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "hot", slot: 7, at_ms: 5, seen: [] } });
   eq(editRequest({ move: "beat", dir: 1, n: 1 }, { grid, cues }, 0), null);
   eq(editRequest({ cueEdit: "memory" }, { grid, cues }, 3100.4), { path: "cue", body: { op: "memory", at_ms: 3100, seen: cues } });
-  eq(editRequest({ cueEdit: "delete" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "delete", at_ms: 5, seen: [] } });
+  // A delete names its target: the beat, the memory cue there, or a hot slot (the position is still sent).
+  eq(editRequest({ cueEdit: "delete", target: "beat" }, { grid, cues: [] }, 5), { path: "cue", body: { op: "delete", target: "beat", at_ms: 5, seen: [] } });
+  eq(editRequest({ cueEdit: "delete", target: "memory" }, { grid, cues }, 5), { path: "cue", body: { op: "delete", target: "memory", at_ms: 5, seen: cues } });
+  eq(editRequest({ cueEdit: "delete", target: { hot: "A" } }, { grid, cues }, 7.2), { path: "cue", body: { op: "delete", target: { hot: 0 }, at_ms: 7, seen: cues } });
+  eq(editRequest({ cueEdit: "delete", target: { hot: "H" } }, { grid, cues }, 7), { path: "cue", body: { op: "delete", target: { hot: 7 }, at_ms: 7, seen: cues } });
 });
 
-Deno.test("the words of mm and d: what they are called and why they were refused", () => {
-  eq([gridEditWhat({ cueEdit: "memory" }), gridEditWhat({ cueEdit: "delete" })], ["set the memory cue", "delete your cue"]);
-  eq(gridRefusal({ body: { reason: "no_cue_here" } }, { cueEdit: "delete" }), "No cue of yours here");
-  eq(gridRefusal({ body: { reason: "cue_changed" } }, { cueEdit: "delete" }), "The cue changed elsewhere; shown now");
+Deno.test("the words of mm and the d prefix: what they are called and why they were refused", () => {
+  const [beat, memory, hotC] = [{ cueEdit: "delete", target: "beat" }, { cueEdit: "delete", target: "memory" }, { cueEdit: "delete", target: { hot: "C" } }];
+  eq([gridEditWhat({ cueEdit: "memory" }), gridEditWhat(beat), gridEditWhat(memory), gridEditWhat(hotC)], ["set the memory cue", "delete your cue", "delete your memory cue", "delete your hot cue C"]);
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, beat), "No cue of yours here");
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, memory), "No memory cue of yours here");
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotC), "No hot cue C of yours");
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, beat), "The cue changed elsewhere; shown now");
   eq(gridRefusal({ body: { reason: "no_grid" } }, { cueEdit: "memory" }), "No beat grid to set a cue on");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, beat), "No beat grid for cues");
   eq(changesGrid({ cueEdit: "memory" }), false);
 });
 

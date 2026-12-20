@@ -2732,7 +2732,7 @@ mod tests {
             index: None,
         };
         let mem = library_ipc_protocol::CueEdit::Memory;
-        let del = library_ipc_protocol::CueEdit::Delete;
+        let del = library_ipc_protocol::CueEdit::Delete(library_ipc_protocol::DeleteTarget::OnBeat);
         assert_eq!(
             cues(edit(mem, 2_100, vec![hot(4_100, 0)])),
             vec![hot(4_100, 0), memory.clone()]
@@ -2927,7 +2927,7 @@ mod tests {
         set_user_grid(&svc, GRID_TRACK, Some(grid_at(101)), Some(grid_at(100)));
         let mem = library_ipc_protocol::CueEdit::Memory;
         cue_edit(mem, 2_101, vec![moved_a.clone()]);
-        let del = library_ipc_protocol::CueEdit::Delete;
+        let del = library_ipc_protocol::CueEdit::Delete(library_ipc_protocol::DeleteTarget::OnBeat);
         assert_eq!(
             cues(cue_edit(del, 3_101, vec![memory.clone(), moved_a])),
             vec![2_101]

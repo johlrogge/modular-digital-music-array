@@ -6,7 +6,7 @@
 // the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in editorView.js, which owns the input to the zoomed view); + and - zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
 // It edits the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid)
-// and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route), memory cues (mm) and deletes yours (d) on it (the cues route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
+// and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route), memory cues (mm) and deletes yours (dd on the beat, dm its memory cue, dA to dH a hot cue anywhere; the cues route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
 // restarts a preview that plays, with or without a click along the grid): it starts the
 // console's own preview (core.js actions.preview, the node speaker) of the track, seeks it to the cursor, and
 // pauses it in place (the cursor moves to where it paused, '' goes back) and resumes it. While it runs every cursor move seeks it (player.js seekTo), the scrolling view draws its

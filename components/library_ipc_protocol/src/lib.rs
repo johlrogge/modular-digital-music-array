@@ -694,9 +694,9 @@ pub enum ProtocolError {
         cues: Vec<CueInfo>,
     },
 
-    /// An `EditUserCue` delete on a beat where the user has no cue (rekordbox's are not theirs
+    /// An `EditUserCue` delete that names none of the user's cues (rekordbox's are not theirs
     /// to delete). Nothing was written.
-    #[error("you have no cue on that beat")]
+    #[error("you have no such cue")]
     NoCueHere,
 
     /// A `SetUserGrid` revert of a track that has no grid at all, or an
@@ -1490,10 +1490,12 @@ pub enum LibraryRequest {
         expect: Option<BeatGridInfo>,
     },
 
-    /// Edit the user's cues on the beat of the shown grid nearest `position_ms` (and not before
-    /// the track starts), as the user's (ADR-059 §3): set hot cue A to H (it replaces the user's
-    /// cue in that slot and hides any other source's claim there), set a memory cue, or delete
-    /// the user's cues there (imported cues are not theirs; `NoCueHere` when there is none). A
+    /// Edit the user's cues, as the user's (ADR-059 §3). Setting a cue acts on the beat of the
+    /// shown grid nearest `position_ms` (and not before the track starts): set hot cue A to H (it
+    /// replaces the user's cue in that slot and hides any other source's claim there) or a memory
+    /// cue. A delete's target picks what goes: the user's cues on that beat, their memory cue
+    /// there, or their cue in a hot slot wherever it is (imported cues are not theirs;
+    /// `NoCueHere` when the user has none of what the target names). A
     /// cue the user already has writes nothing. `seen` is the cues the client shows: written
     /// only if they are the cues shown now (a multiset of position, kind, index and label), else
     /// refused with `CueChanged`. Refused with `NoGrid` on a track with no grid.
@@ -2000,13 +2002,28 @@ pub use music_facts::GridStep;
 pub use music_facts::HotSlot;
 
 /// What an `EditUserCue` does on a beat (ADR-059 §3): set the user's hot cue in a slot (A to H,
-/// rejected past H when a request is read), set their memory cue, or delete their cues there.
+/// rejected past H when a request is read), set their memory cue, or delete some of their cues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CueEdit {
     Hot(HotSlot),
     Memory,
-    Delete,
+    Delete(DeleteTarget),
+}
+
+/// Which of the user's cues a `CueEdit::Delete` removes (ADR-059 §3). Imported cues are never
+/// deleted; what is deleted is what shows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteTarget {
+    /// Every cue of the user's on the beat nearest the position, hot and memory.
+    #[default]
+    #[serde(rename = "beat")]
+    OnBeat,
+    /// The user's memory cues and loops on the beat nearest the position.
+    Memory,
+    /// The user's cue in a hot slot wherever it is: the position is irrelevant.
+    Hot(HotSlot),
 }
 
 impl GridBy {
@@ -3376,14 +3393,23 @@ mod tests {
             serde_json::from_str::<LibraryRequest>(bare).unwrap(),
             LibraryRequest::EditUserCue { edit: CueEdit::Memory, seen, .. } if seen.is_empty()
         ));
-        let delete = r#"{"type":"EditUserCue","hash":"sha256:aa","edit":"delete","position_ms":0}"#;
-        assert!(matches!(
-            serde_json::from_str::<LibraryRequest>(delete).unwrap(),
-            LibraryRequest::EditUserCue {
-                edit: CueEdit::Delete,
-                ..
-            }
-        ));
+        // A delete names its target; the wire words are "beat", "memory" and {"hot": slot}.
+        let delete = |target: &str| {
+            serde_json::from_str::<CueEdit>(&format!(r#"{{"delete":{target}}}"#)).unwrap()
+        };
+        assert_eq!(delete(r#""beat""#), CueEdit::Delete(DeleteTarget::OnBeat));
+        assert_eq!(delete(r#""memory""#), CueEdit::Delete(DeleteTarget::Memory));
+        assert_eq!(
+            delete(r#"{"hot":3}"#),
+            CueEdit::Delete(DeleteTarget::Hot(HotSlot::new(3).unwrap()))
+        );
+        assert_eq!(
+            serde_json::to_string(&CueEdit::Delete(DeleteTarget::OnBeat)).unwrap(),
+            r#"{"delete":"beat"}"#
+        );
+        assert_eq!(DeleteTarget::default(), DeleteTarget::OnBeat);
+        assert!(serde_json::from_str::<CueEdit>(r#"{"delete":{"hot":8}}"#).is_err());
+        assert!(serde_json::from_str::<CueEdit>(r#""delete""#).is_err());
         let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged {
             shown: Some(grid_at(7)),
             by: Some(GridBy::User),
