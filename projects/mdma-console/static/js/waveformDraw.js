@@ -3,7 +3,7 @@
 // Nothing here touches the page: the functions take a 2D context (a fake one in the tests), a storage
 // getter or plain values. The strip is always dark, like a CDJ screen, in both themes.
 import { browserStorage, pref } from "./storage.js";
-import { blend, displayEnergy, layeredHeights, parseColours, durationOf } from "./waveformLogic.js";
+import { displayEnergy, layeredHeights, stackedHeights, durationOf } from "./waveformLogic.js";
 
 /**
  * @typedef {import("./storage.js").Store} Store
@@ -15,8 +15,6 @@ import { blend, displayEnergy, layeredHeights, parseColours, durationOf } from "
 
 /** The strip's background. The same colour as `--wf-bg` in app.css (the strips' background): change both together. */
 export const BG = "#15171b";
-/** A column with a peak but no energy in any band in use: grey, visible on BG. */
-export const NEUTRAL_ON_DARK = "#8a8f98";
 /** Laid over the played part of the strip. */
 export const DIM = "rgba(0,0,0,0.6)";
 
@@ -33,38 +31,50 @@ const centred = (h, height) => {
 };
 
 /**
- * Draw the columns of one track into `ctx` (width x height device pixels): the background, then per
- * column a centred bar. `blended`: one colour per column, height = peak. `layered`: one layer per display
- * band, low to high (back to front), each in its band colour with the heights of layeredHeights.
+ * The rects `[y, h]` (device px) of one column's bands, low to high, null where a band draws nothing.
+ * `zoom` (the scrolling view): each band a bar centred on the middle, mirrored. `overview`: one-sided and
+ * stacked from the bottom, low at the bottom, each band on top of the one below (stackedHeights).
+ * @param {number[]} heights per band, from layeredHeights
+ * @param {WaveformProfile["bands"]} bands
+ * @param {"zoom" | "overview"} mode
+ * @param {number} height
+ * @returns {([number, number] | null)[]}
+ */
+function columnRects(heights, bands, mode, height) {
+  if (mode === "zoom") return heights.map((h) => centred(h * height, height));
+  let below = 0;
+  return stackedHeights(heights, bands).map((part) => {
+    const [bottom, top] = [Math.round(below * height), Math.round((below + part) * height)];
+    below += part;
+    return top > bottom ? [height - top, top - bottom] : null;
+  });
+}
+
+/**
+ * Draw the columns of one track into `ctx` (width x height device pixels): the background, then one layer
+ * per display band, low to high (back to front), in its band colour. Each band's height comes from its
+ * curve (layeredHeights); `mode` says how the heights become rects (columnRects).
  * @param {any} ctx a 2D context
  * @param {Columns} cols
  * @param {WaveformProfile} profile
  * @param {{ width: number, height: number }} size
+ * @param {"zoom" | "overview"} mode
  */
-export function renderColumns(ctx, cols, profile, { width, height }) {
+export function renderColumns(ctx, cols, profile, { width, height }, mode) {
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
-  const colours = parseColours(profile);
   const n = Math.min(cols.columns, width);
-  /** @type {number[][]} */
-  const energies = [];
-  for (let c = 0; c < n; c++) energies.push(displayEnergy(profile.weights, cols.bands.subarray(c * cols.bandCount, (c + 1) * cols.bandCount)));
-  if (profile.style === "layered") {
-    const heights = energies.map((e, c) => layeredHeights(cols.peak[c], e));
-    for (let d = 0; d < profile.bands.length; d++) {
-      ctx.fillStyle = colours[d] ? profile.bands[d].colour : NEUTRAL_ON_DARK;
-      for (let c = 0; c < n; c++) {
-        const bar = centred((heights[c][d] ?? 0) * height, height);
-        if (bar) ctx.fillRect(c, bar[0], 1, bar[1]);
-      }
-    }
-    return;
-  }
+  const rects = [];
   for (let c = 0; c < n; c++) {
-    const bar = centred(cols.peak[c] * height, height);
-    if (!bar) continue;
-    ctx.fillStyle = blend(colours, energies[c], NEUTRAL_ON_DARK);
-    ctx.fillRect(c, bar[0], 1, bar[1]);
+    const energy = displayEnergy(profile.weights, cols.bands.subarray(c * cols.bandCount, (c + 1) * cols.bandCount));
+    rects.push(columnRects(layeredHeights(energy, profile.bands, profile.silence_floor), profile.bands, mode, height));
+  }
+  for (let d = 0; d < profile.bands.length; d++) {
+    ctx.fillStyle = profile.bands[d].colour;
+    for (let c = 0; c < n; c++) {
+      const rect = rects[c][d];
+      if (rect) ctx.fillRect(c, rect[0], 1, rect[1]);
+    }
   }
 }
 

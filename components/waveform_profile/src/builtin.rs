@@ -3,7 +3,7 @@
 //! Where the ADR marks an edge or a Q as inferred or a placeholder, so is it here.
 
 use crate::model::{
-    Colour, DisplayBand, Hz, Normalise, Profile, ProfileId, QFactor, Shape, Slope, Style,
+    Colour, Curve, DisplayBand, Hz, Normalise, Profile, ProfileId, QFactor, Shape, Slope,
 };
 
 /// The profile used when none is chosen or the chosen id is unknown.
@@ -23,15 +23,35 @@ fn hz(v: f64) -> Hz {
     Hz::literal(v)
 }
 
-fn band(name: &str, colour: Colour, shape: Shape) -> DisplayBand {
+// The height curves (ADR-054, calibration 2026-12-19), fitted against rekordbox's PWV7 data with
+// 5-fold cross-validation by track. A band that roughly matches a rekordbox band has a free fit of
+// (gain, exponent). A mid-region band that does not line up with rekordbox's 180-1800 Hz mid has its
+// exponent fixed at 0.43 and its gain fitted. The overview gain is rekordbox's PWV6 per-band gain
+// (low 0.51, mid 0.64, high 1.88) of the rekordbox band the band targets.
+const OV_LOW: f64 = 0.51;
+const OV_MID: f64 = 0.64;
+const OV_HIGH: f64 = 1.88;
+
+/// A curve: height `min(1, gain * E^exponent)` in the zoom, scaled by `overview_gain` in the overview.
+const fn curve(gain: f64, exponent: f64, overview_gain: f64) -> Curve {
+    Curve::literal(gain, exponent, overview_gain)
+}
+
+/// A mid-region band without a rekordbox counterpart: exponent fixed at 0.43, gain fitted.
+const fn mid_fixed(gain: f64) -> Curve {
+    curve(gain, 0.43, OV_MID)
+}
+
+fn band(name: &str, colour: Colour, shape: Shape, curve: Curve) -> DisplayBand {
     DisplayBand {
         name: name.to_string(),
         colour,
         shape,
+        curve,
     }
 }
 
-fn low_pass(name: &str, colour: Colour, corner: f64, slope: Slope) -> DisplayBand {
+fn low_pass(name: &str, colour: Colour, corner: f64, slope: Slope, curve: Curve) -> DisplayBand {
     band(
         name,
         colour,
@@ -39,10 +59,11 @@ fn low_pass(name: &str, colour: Colour, corner: f64, slope: Slope) -> DisplayBan
             corner: hz(corner),
             slope,
         },
+        curve,
     )
 }
 
-fn high_pass(name: &str, colour: Colour, corner: f64, slope: Slope) -> DisplayBand {
+fn high_pass(name: &str, colour: Colour, corner: f64, slope: Slope, curve: Curve) -> DisplayBand {
     band(
         name,
         colour,
@@ -50,10 +71,17 @@ fn high_pass(name: &str, colour: Colour, corner: f64, slope: Slope) -> DisplayBa
             corner: hz(corner),
             slope,
         },
+        curve,
     )
 }
 
-fn band_pass(name: &str, colour: Colour, low: f64, high: f64, slope: Slope) -> DisplayBand {
+fn band_pass(
+    name: &str,
+    colour: Colour,
+    (low, high): (f64, f64),
+    slope: Slope,
+    curve: Curve,
+) -> DisplayBand {
     band(
         name,
         colour,
@@ -62,10 +90,11 @@ fn band_pass(name: &str, colour: Colour, low: f64, high: f64, slope: Slope) -> D
             high: hz(high),
             slope,
         },
+        curve,
     )
 }
 
-fn bell(name: &str, colour: Colour, centre: f64, q: f64) -> DisplayBand {
+fn bell(name: &str, colour: Colour, centre: f64, q: f64, curve: Curve) -> DisplayBand {
     band(
         name,
         colour,
@@ -73,47 +102,53 @@ fn bell(name: &str, colour: Colour, centre: f64, q: f64) -> DisplayBand {
             centre: hz(centre),
             q: QFactor::literal(q),
         },
+        curve,
     )
 }
 
-fn profile(
-    id: &str,
-    name: &str,
-    style: Style,
-    normalise: Normalise,
-    bands: Vec<DisplayBand>,
-) -> Profile {
-    Profile::unchecked(ProfileId::literal(id), name, style, normalise, bands)
+fn profile(id: &str, name: &str, normalise: Normalise, bands: Vec<DisplayBand>) -> Profile {
+    Profile::unchecked(ProfileId::literal(id), name, normalise, bands)
 }
 
 /// A 3-band isolator: low pass, band pass, high pass at two crossovers.
-fn isolator3(id: &str, name: &str, low: f64, high: f64, slope: Slope) -> Profile {
+fn isolator3(
+    id: &str,
+    name: &str,
+    [low, high]: [f64; 2],
+    slope: Slope,
+    curves: [Curve; 3],
+) -> Profile {
+    let [c_low, c_mid, c_high] = curves;
     profile(
         id,
         name,
-        Style::Layered,
         Normalise::Partition,
         vec![
-            low_pass("Low", RED, low, slope),
-            band_pass("Mid", GREEN, low, high, slope),
-            high_pass("High", BLUE, high, slope),
+            low_pass("Low", RED, low, slope, c_low),
+            band_pass("Mid", GREEN, (low, high), slope, c_mid),
+            high_pass("High", BLUE, high, slope, c_high),
         ],
     )
 }
 
 /// A 4-band isolator at three crossovers.
-fn isolator4(id: &str, name: &str, edges: [f64; 3], slope: Slope) -> Profile {
-    let [low, mid, high] = edges;
+fn isolator4(
+    id: &str,
+    name: &str,
+    [low, mid, high]: [f64; 3],
+    slope: Slope,
+    curves: [Curve; 4],
+) -> Profile {
+    let [c_low, c_low_mid, c_high_mid, c_high] = curves;
     profile(
         id,
         name,
-        Style::Layered,
         Normalise::Partition,
         vec![
-            low_pass("Low", RED, low, slope),
-            band_pass("Low mid", ORANGE, low, mid, slope),
-            band_pass("High mid", GREEN, mid, high, slope),
-            high_pass("High", BLUE, high, slope),
+            low_pass("Low", RED, low, slope, c_low),
+            band_pass("Low mid", ORANGE, (low, mid), slope, c_low_mid),
+            band_pass("High mid", GREEN, (mid, high), slope, c_high_mid),
+            high_pass("High", BLUE, high, slope, c_high),
         ],
     )
 }
@@ -121,77 +156,149 @@ fn isolator4(id: &str, name: &str, edges: [f64; 3], slope: Slope) -> Profile {
 /// Every built-in profile, the default (`cdj-3`) first.
 pub fn builtins() -> Vec<Profile> {
     vec![
-        // The rekordbox look: unblended bands with sharp cutoffs (layered, Lr24, a partition so the
-        // kick does not leak into the mid). Edges 200 Hz / 2.5 kHz are not measured yet (cdj-media#13).
+        // The rekordbox look, fitted to rekordbox's own PWV7 3-band data (ADR-054, calibration
+        // 2026-12-19): independent overlapping bands (low pass 300 Hz, band pass 180-1800 Hz, high
+        // pass 10 kHz), each drawn by its fitted power law.
         profile(
             "cdj-3",
             "3-band (CDJ-like)",
-            Style::Layered,
-            Normalise::Partition,
+            Normalise::Independent,
             vec![
-                low_pass("Low", CDJ_BLUE, 200.0, Slope::Lr24),
-                band_pass("Mid", CDJ_AMBER, 200.0, 2500.0, Slope::Lr24),
-                high_pass("High", CDJ_WHITE, 2500.0, Slope::Lr24),
+                // Within noise of the re-fit (0.98/0.33, 2.09/0.43, 15.0/0.74); re-fit CV MAE 6.92 / 6.52 / 4.12.
+                low_pass(
+                    "Low",
+                    CDJ_BLUE,
+                    300.0,
+                    Slope::Bw6,
+                    curve(0.97, 0.33, OV_LOW),
+                ),
+                band_pass(
+                    "Mid",
+                    CDJ_AMBER,
+                    (180.0, 1800.0),
+                    Slope::Lr12,
+                    curve(2.28, 0.45, OV_MID),
+                ),
+                high_pass(
+                    "High",
+                    CDJ_WHITE,
+                    10_000.0,
+                    Slope::Bw6,
+                    curve(11.9, 0.70, OV_HIGH),
+                ),
             ],
         ),
         // Edges are geometric midpoints of the A&H shelf/bell frequencies (inferred).
+        // Curves, CV MAE: low 6.89, low mid 7.36 (free fit, matches rekordbox's mid), high mid 11.98
+        // (p fixed 0.43, poor), high 4.09.
         isolator4(
             "xone-92",
             "Xone:92 4-band",
             [265.0, 760.0, 2100.0],
             Slope::Bw12,
+            [
+                curve(0.95, 0.32, OV_LOW),
+                curve(1.95, 0.39, OV_MID),
+                mid_fixed(3.09),
+                curve(6.77, 0.82, OV_HIGH),
+            ],
         ),
         // The EQ itself. The bells' Q is not published: 0.7 is a placeholder.
+        // Curves, CV MAE: low 6.91, low mid 8.12 (p fixed 0.43), high mid 10.87 (p fixed 0.43, poor), high 3.97.
         profile(
             "xone-92-eq",
             "Xone:92 EQ (bells)",
-            Style::Layered,
             Normalise::Independent,
             vec![
-                low_pass("Low", RED, 220.0, Slope::Bw12),
-                bell("Low mid", ORANGE, 320.0, 0.7),
-                bell("High mid", GREEN, 1800.0, 0.7),
-                high_pass("High", BLUE, 2400.0, Slope::Bw12),
+                low_pass("Low", RED, 220.0, Slope::Bw12, curve(0.96, 0.32, OV_LOW)),
+                bell("Low mid", ORANGE, 320.0, 0.7, mid_fixed(1.57)),
+                bell("High mid", GREEN, 1800.0, 0.7, mid_fixed(2.74)),
+                high_pass(
+                    "High",
+                    BLUE,
+                    2400.0,
+                    Slope::Bw12,
+                    curve(6.95, 0.80, OV_HIGH),
+                ),
             ],
         ),
         // Slope inferred (24 dB/oct, from A&H's DB-series isolator).
+        // Curves, CV MAE: low 6.95, mid 12.07 (p fixed 0.43, poor), high 3.96.
         isolator3(
             "xone-24",
             "Xone:24 / 24C 3-band",
-            500.0,
-            3500.0,
+            [500.0, 3500.0],
             Slope::Lr24,
+            [
+                curve(0.97, 0.34, OV_LOW),
+                mid_fixed(2.32),
+                curve(6.35, 0.71, OV_HIGH),
+            ],
         ),
         // The 24's split with the mid divided at its stated 1.1 kHz (inferred).
+        // Curves, CV MAE: low 6.96, low mid 11.07 and high mid 15.32 (p fixed 0.43, poor), high 3.95.
         isolator4(
             "xone-24-4",
             "Xone:24 4-colour",
             [500.0, 1100.0, 3500.0],
             Slope::Lr24,
+            [
+                curve(0.97, 0.34, OV_LOW),
+                mid_fixed(3.12),
+                mid_fixed(3.04),
+                curve(5.86, 0.69, OV_HIGH),
+            ],
         ),
-        // Assumed equal to the Xone:24 (Joakim); A&H publishes no 23 frequencies.
+        // Assumed equal to the Xone:24 (Joakim); A&H publishes no 23 frequencies, so its curves (and CV MAE: low 6.95, mid 12.07, high 3.96) are the 24's.
         isolator3(
             "xone-23",
             "Xone:23 / 23C (assumed = Xone:24)",
-            500.0,
-            3500.0,
+            [500.0, 3500.0],
             Slope::Lr24,
+            [
+                curve(0.97, 0.34, OV_LOW),
+                mid_fixed(2.32),
+                curve(6.35, 0.71, OV_HIGH),
+            ],
         ),
-        isolator3("xone-px5", "Xone:PX5 3-band", 400.0, 3500.0, Slope::Lr24),
+        // Curves, CV MAE: low 6.92, mid 11.12 (p fixed 0.43, poor), high 3.95.
+        isolator3(
+            "xone-px5",
+            "Xone:PX5 3-band",
+            [400.0, 3500.0],
+            Slope::Lr24,
+            [
+                curve(0.96, 0.33, OV_LOW),
+                mid_fixed(2.17),
+                curve(6.21, 0.71, OV_HIGH),
+            ],
+        ),
         // Edges are geometric means of Pioneer's reference points (inferred).
+        // Curves, CV MAE: low 6.89, mid 8.97 (free fit, lines up with rekordbox's mid), high 3.96.
         isolator3(
             "pioneer-classic",
             "Pioneer DJM-900NXS / 2000 / 2000NXS 3-band",
-            250.0,
-            3500.0,
+            [250.0, 3500.0],
             Slope::Lr24,
+            [
+                curve(0.94, 0.31, OV_LOW),
+                curve(1.28, 0.34, OV_MID),
+                curve(6.17, 0.70, OV_HIGH),
+            ],
         ),
         // 700 Hz is about the geometric mean of 400 and 1200 (inferred).
+        // Curves, CV MAE: low 6.90, low mid 8.77 (free fit), high mid 12.92 (p fixed 0.43, poor), high 4.08.
         isolator4(
             "pioneer-v10",
             "Pioneer DJM-V10 4-band",
             [250.0, 700.0, 2000.0],
             Slope::Lr24,
+            [
+                curve(0.94, 0.31, OV_LOW),
+                curve(1.61, 0.35, OV_MID),
+                mid_fixed(2.98),
+                curve(5.79, 0.78, OV_HIGH),
+            ],
         ),
     ]
 }
@@ -236,11 +343,21 @@ mod tests {
             let rebuilt = Profile::new(
                 ProfileId::new(p.id().as_str()).unwrap(),
                 p.name(),
-                p.style(),
                 p.normalise(),
                 p.bands().to_vec(),
             );
             assert_eq!(rebuilt.as_ref(), Ok(&p), "{}", p.id());
+            // Curves are built without validation: hold them to Curve::new too.
+            for band in p.bands() {
+                let c = band.curve;
+                assert_eq!(
+                    Curve::new(c.gain(), c.exponent(), c.overview_gain()),
+                    Ok(c),
+                    "{} {}",
+                    p.id(),
+                    band.name
+                );
+            }
         }
     }
 
@@ -282,22 +399,19 @@ mod tests {
         }
     }
 
-    /// Every built-in as ADR-054 §3.3 lists it: (id, normalise, style, shapes).
-    fn adr_table() -> Vec<(&'static str, Normalise, Style, Vec<Shape>)> {
+    /// Every built-in as ADR-054 §3.3 lists it: (id, normalise, shapes).
+    fn adr_table() -> Vec<(&'static str, Normalise, Vec<Shape>)> {
         use Normalise::{Independent, Partition};
-        use Slope::{Bw12, Lr24};
-        use Style::Layered;
+        use Slope::{Bw12, Bw6, Lr12, Lr24};
         vec![
             (
                 "cdj-3",
-                Partition,
-                Layered,
-                vec![lp(200.0, Lr24), bp(200.0, 2500.0, Lr24), hp(2500.0, Lr24)],
+                Independent,
+                vec![lp(300.0, Bw6), bp(180.0, 1800.0, Lr12), hp(10_000.0, Bw6)],
             ),
             (
                 "xone-92",
                 Partition,
-                Layered,
                 vec![
                     lp(265.0, Bw12),
                     bp(265.0, 760.0, Bw12),
@@ -308,7 +422,6 @@ mod tests {
             (
                 "xone-92-eq",
                 Independent,
-                Layered,
                 vec![
                     lp(220.0, Bw12),
                     bell_shape(320.0, 0.7),
@@ -319,13 +432,11 @@ mod tests {
             (
                 "xone-24",
                 Partition,
-                Layered,
                 vec![lp(500.0, Lr24), bp(500.0, 3500.0, Lr24), hp(3500.0, Lr24)],
             ),
             (
                 "xone-24-4",
                 Partition,
-                Layered,
                 vec![
                     lp(500.0, Lr24),
                     bp(500.0, 1100.0, Lr24),
@@ -336,25 +447,21 @@ mod tests {
             (
                 "xone-23",
                 Partition,
-                Layered,
                 vec![lp(500.0, Lr24), bp(500.0, 3500.0, Lr24), hp(3500.0, Lr24)],
             ),
             (
                 "xone-px5",
                 Partition,
-                Layered,
                 vec![lp(400.0, Lr24), bp(400.0, 3500.0, Lr24), hp(3500.0, Lr24)],
             ),
             (
                 "pioneer-classic",
                 Partition,
-                Layered,
                 vec![lp(250.0, Lr24), bp(250.0, 3500.0, Lr24), hp(3500.0, Lr24)],
             ),
             (
                 "pioneer-v10",
                 Partition,
-                Layered,
                 vec![
                     lp(250.0, Lr24),
                     bp(250.0, 700.0, Lr24),
@@ -370,12 +477,93 @@ mod tests {
         let all = builtins();
         let table = adr_table();
         assert_eq!(all.len(), table.len());
-        for (profile, (id, normalise, style, shapes)) in all.iter().zip(table) {
+        for (profile, (id, normalise, shapes)) in all.iter().zip(table) {
             assert_eq!(profile.id().as_str(), id);
             assert_eq!(profile.normalise(), normalise, "{id}");
-            assert_eq!(profile.style(), style, "{id}");
             let actual: Vec<Shape> = profile.bands().iter().map(|b| b.shape).collect();
             assert_eq!(actual, shapes, "{id}");
+        }
+    }
+
+    /// (gain, exponent, overview gain).
+    type Triple = (f64, f64, f64);
+
+    /// Every built-in band's (gain, exponent, overview gain) as ADR-054's calibration table lists it
+    /// (2026-12-19).
+    fn curve_table() -> Vec<(&'static str, Vec<Triple>)> {
+        vec![
+            (
+                "cdj-3",
+                vec![(0.97, 0.33, 0.51), (2.28, 0.45, 0.64), (11.9, 0.70, 1.88)],
+            ),
+            (
+                "xone-92",
+                vec![
+                    (0.95, 0.32, 0.51),
+                    (1.95, 0.39, 0.64),
+                    (3.09, 0.43, 0.64),
+                    (6.77, 0.82, 1.88),
+                ],
+            ),
+            (
+                "xone-92-eq",
+                vec![
+                    (0.96, 0.32, 0.51),
+                    (1.57, 0.43, 0.64),
+                    (2.74, 0.43, 0.64),
+                    (6.95, 0.80, 1.88),
+                ],
+            ),
+            (
+                "xone-24",
+                vec![(0.97, 0.34, 0.51), (2.32, 0.43, 0.64), (6.35, 0.71, 1.88)],
+            ),
+            (
+                "xone-24-4",
+                vec![
+                    (0.97, 0.34, 0.51),
+                    (3.12, 0.43, 0.64),
+                    (3.04, 0.43, 0.64),
+                    (5.86, 0.69, 1.88),
+                ],
+            ),
+            (
+                "xone-23",
+                vec![(0.97, 0.34, 0.51), (2.32, 0.43, 0.64), (6.35, 0.71, 1.88)],
+            ),
+            (
+                "xone-px5",
+                vec![(0.96, 0.33, 0.51), (2.17, 0.43, 0.64), (6.21, 0.71, 1.88)],
+            ),
+            (
+                "pioneer-classic",
+                vec![(0.94, 0.31, 0.51), (1.28, 0.34, 0.64), (6.17, 0.70, 1.88)],
+            ),
+            (
+                "pioneer-v10",
+                vec![
+                    (0.94, 0.31, 0.51),
+                    (1.61, 0.35, 0.64),
+                    (2.98, 0.43, 0.64),
+                    (5.79, 0.78, 1.88),
+                ],
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_builtin_band_has_its_fitted_curve_and_overview_gain() {
+        let all = builtins();
+        let table = curve_table();
+        assert_eq!(all.len(), table.len());
+        for (profile, (id, curves)) in all.iter().zip(table) {
+            assert_eq!(profile.id().as_str(), id);
+            let actual: Vec<(f64, f64, f64)> = profile
+                .bands()
+                .iter()
+                .map(|b| (b.curve.gain(), b.curve.exponent(), b.curve.overview_gain()))
+                .collect();
+            assert_eq!(actual, curves, "{id}");
         }
     }
 

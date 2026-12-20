@@ -18,6 +18,8 @@ pub enum ProfileError {
     FrequencyOutOfRange { band: usize, hz: f64 },
     #[error("band {band}: frequencies must ascend (within the band, then from band to band)")]
     NotAscending { band: usize },
+    #[error("band {band}: another band already has this shape")]
+    DuplicateBand { band: usize },
     #[error("band {band}: q {q} is outside {} to {}", MIN_Q, MAX_Q)]
     QOutOfRange { band: usize, q: f64 },
     #[error("band {band}: a display band needs a name")]

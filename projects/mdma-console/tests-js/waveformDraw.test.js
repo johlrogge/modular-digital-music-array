@@ -6,7 +6,6 @@ import {
   DIM,
   LINE_STYLE,
   lineLeft,
-  NEUTRAL_ON_DARK,
   paintScroll,
   PROFILE_KEY,
   RECHECK_MS,
@@ -48,35 +47,49 @@ function fakeCtx() {
   };
 }
 
-const profileOf = (id, style, colours, weights) => ({ id, name: id, builtin: true, style, normalise: "partition", bands: colours.map((colour, i) => ({ name: "b" + i, colour })), weights });
+// Every band draws sqrt(E) (gain 1, exponent 0.5), silence below 1e-5, the overview at half of that.
+const profileOf = (id, colours, weights) => ({ id, name: id, builtin: true, normalise: "partition", silence_floor: 1e-5, bands: colours.map((colour, i) => ({ name: "b" + i, colour, gain: 1, exponent: 0.5, overview_gain: 0.5 })), weights });
 const TWO = [[1, 0], [0, 1]]; // display band 0 = narrow band 0, display band 1 = narrow band 1
 const cols = (peak, bands) => ({ columns: peak.length, bandCount: 2, peak: Float64Array.from(peak), bands: Float64Array.from(bands) });
 
-Deno.test("blended: one colour per column, centred bar of height peak", () => {
+Deno.test("zoom: one mirrored layer per band, low to high (back to front), heights from each band's curve", () => {
   const ctx = fakeCtx();
-  // column 0: only band 0 (red); column 1: only band 1 (blue); column 2: silent
-  renderColumns(ctx, cols([1, 0.5, 0], [1, 0, 0, 1, 0, 0]), profileOf("p", "blended", ["#ff0000", "#0000ff"], TWO), { width: 3, height: 20 });
-  eq(ctx.ops, [
-    ["fillRect", BG, 0, 0, 3, 20],
-    ["fillRect", "#ff0000", 0, 0, 1, 20],
-    ["fillRect", "#0000ff", 1, 5, 1, 10],
-  ]);
-});
-
-Deno.test("blended: a column with peak but no band energy takes the neutral colour", () => {
-  const ctx = fakeCtx();
-  renderColumns(ctx, cols([1], [0, 0]), profileOf("p", "blended", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 10 });
-  eq(ctx.ops[1], ["fillRect", NEUTRAL_ON_DARK, 0, 0, 1, 10]);
-});
-
-Deno.test("layered: one layer per band, low to high (back to front), in the band colours", () => {
-  const ctx = fakeCtx();
-  // E = [1, 0.25]; peak 1: heights min(1, sqrt2 * 1) = 1 and sqrt2 * 0.5 = 0.7071
-  renderColumns(ctx, cols([1], [1, 0.25]), profileOf("p", "layered", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 20 });
+  // E = [1, 0.25]: heights min(1, 1 * 1) = 1 and 0.5; the peak does not cap them
+  renderColumns(ctx, cols([0.1], [1, 0.25]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 20 }, "zoom");
   eq(ctx.ops, [
     ["fillRect", BG, 0, 0, 1, 20],
     ["fillRect", "#ff0000", 0, 0, 1, 20],
-    ["fillRect", "#0000ff", 0, 3, 1, 14],
+    ["fillRect", "#0000ff", 0, 5, 1, 10],
+  ]);
+});
+
+Deno.test("zoom: a band below the silence floor draws nothing", () => {
+  const ctx = fakeCtx();
+  renderColumns(ctx, cols([1], [1, 1e-7]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 20 }, "zoom");
+  eq(ctx.ops.length, 2); // the background and the red layer
+});
+
+Deno.test("overview: stacked from the bottom, low first, each band's height times its overview gain", () => {
+  const ctx = fakeCtx();
+  // E = [0.25, 0.0625]: heights 0.5 and 0.25; x 0.5 = 0.25 and 0.125 of 40 px = 10 and 5 px
+  renderColumns(ctx, cols([1], [0.25, 0.0625]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 40 }, "overview");
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 1, 40],
+    ["fillRect", "#ff0000", 0, 30, 1, 10],
+    ["fillRect", "#0000ff", 0, 25, 1, 5],
+  ]);
+});
+
+Deno.test("overview: a silent band takes no room and a column that would overflow is shrunk to fit", () => {
+  const ctx = fakeCtx();
+  const profile = profileOf("p", ["#ff0000", "#0000ff"], TWO);
+  profile.bands[0].overview_gain = 1;
+  renderColumns(ctx, cols([1, 1], [1, 1, 0, 1e-9]), profile, { width: 2, height: 30 }, "overview");
+  // column 0: heights 1 and 1, x gains 1 and 0.5 = 1 and 0.5, sum 1.5 shrunk to 2/3 and 1/3: 20 and 10 px; column 1: nothing
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 2, 30],
+    ["fillRect", "#ff0000", 0, 10, 1, 20],
+    ["fillRect", "#0000ff", 0, 0, 1, 10],
   ]);
 });
 
@@ -244,7 +257,7 @@ Deno.test("devicePx: a css length times the pixel ratio, at least 1", () => {
 
 // ---------------------------------------------------------------- profile choice
 
-const profiles = { active: "cdj-3", bands: [], profiles: ["cdj-3", "xone", "other"].map((id) => profileOf(id, "blended", ["#ffffff"], [[1]])) };
+const profiles = { active: "cdj-3", bands: [], profiles: ["cdj-3", "xone", "other"].map((id) => profileOf(id, ["#ffffff"], [[1]])) };
 const memory = (init = {}) => {
   const data = { ...init };
   return { getItem: (k) => data[k] ?? null, setItem: (k, v) => void (data[k] = String(v)), data };
@@ -298,7 +311,7 @@ Deno.test("redraws do not fetch or decode: one fetch round and one render for a 
   await withFetch(serve, async (calls) => {
     let surfaces = 0;
     const make = (w, h) => (surfaces++, { w, h, getContext: () => fakeCtx() });
-    const profile = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+    const profile = profileOf("p", ["#ff0000"], [new Array(BANDS).fill(1)]);
     const first = await prepareSurface("/spectra/v1/abc", profile, 10, 20, make);
     const asked = calls.length;
     const ctx = fakeCtx();
@@ -310,7 +323,7 @@ Deno.test("redraws do not fetch or decode: one fetch round and one render for a 
     eq([calls.length, surfaces], [asked, 1]);
     eq(calls.filter((u) => u.endsWith("/meta")).length, 1);
     // another profile at the same width is another render, but it fetches nothing (same tiles)
-    const other = profileOf("q", "layered", ["#00ff00"], [new Array(BANDS).fill(1)]);
+    const other = profileOf("q", ["#00ff00"], [new Array(BANDS).fill(1)]);
     const before = calls.length;
     await prepareSurface("/spectra/v1/abc", other, 10, 20, make);
     eq([calls.length, surfaces], [before, 2]);
@@ -320,7 +333,7 @@ Deno.test("redraws do not fetch or decode: one fetch round and one render for a 
 Deno.test("only the newest surface of a spectrum is kept: resizing does not pile canvases up", async () => {
   await withFetch(serve, async () => {
     const make = (w, h) => ({ w, h, getContext: () => fakeCtx() });
-    const profile = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+    const profile = profileOf("p", ["#ff0000"], [new Array(BANDS).fill(1)]);
     for (const width of [10, 11, 12, 13, 14]) await prepareSurface("/spectra/v1/abc", profile, width, 20, make);
     eq(surfaceCount(), 1);
     await prepareSurface("/spectra/v1/xyz", profile, 10, 20, make); // another spectrum keeps its own
@@ -363,7 +376,7 @@ Deno.test("a spectrum on screen is not evicted by others, and goes once it is re
 Deno.test("a spectrum evicted while its tiles load leaves nothing behind", async () => {
   await withFetch(serve, async () => {
     const make = (w, h) => ({ w, h, getContext: () => fakeCtx() });
-    const profile = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+    const profile = profileOf("p", ["#ff0000"], [new Array(BANDS).fill(1)]);
     const pending = prepareSurface("/spectra/v1/a", profile, 10, 20, make);
     for (const id of ["b", "c", "d"]) await loadSpectrum("/spectra/v1/" + id); // pushes a out while it loads
     await pending;
@@ -380,7 +393,7 @@ Deno.test("a failed tile is an error, is not cached, and the next ask fetches it
     },
     async () => {
       const make = (w, h) => ({ w, h, getContext: () => fakeCtx() });
-      const profile = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+      const profile = profileOf("p", ["#ff0000"], [new Array(BANDS).fill(1)]);
       const e = await prepareSurface("/spectra/v1/abc", profile, 10, 20, make).then(() => null, (err) => err);
       eq(e.status, 500);
       eq(surfaceCount(), 0);
@@ -418,7 +431,7 @@ Deno.test("a server error loading the spectrum is thrown with its status and ask
 const longMeta = { ...metaBody, frames: Math.round((20000 / 150) * 44100), entries: 20000, levels: Array.from({ length: 9 }, (_, i) => ({ level: i, per_second: 150 / 2 ** i, entries: Math.ceil(20000 / 2 ** i), tiles: Math.ceil(Math.ceil(20000 / 2 ** i) / TILE) })) };
 const serveLong = (url) => (url.endsWith("/meta") ? new Response(JSON.stringify(longMeta)) : new Response(new Uint8Array(TILE * (1 + BANDS)).fill(100)));
 const tileCalls = (calls) => calls.filter((u) => !u.endsWith("/meta"));
-const onePlain = profileOf("p", "blended", ["#ff0000"], [new Array(BANDS).fill(1)]);
+const onePlain = profileOf("p", ["#ff0000"], [new Array(BANDS).fill(1)]);
 const makeSurface = (w, h) => ({ w, h, getContext: () => fakeCtx() });
 
 Deno.test("scrolling pages: each tile is fetched once, however many pages and redraws read it", async () => {

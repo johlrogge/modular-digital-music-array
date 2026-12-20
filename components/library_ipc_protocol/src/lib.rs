@@ -3246,6 +3246,23 @@ mod tests {
     }
 
     #[test]
+    fn the_wire_word_of_an_author_is_the_word_it_serialises_to() {
+        for by in [GridBy::User, GridBy::Rekordbox, GridBy::Other] {
+            assert_eq!(
+                serde_json::to_string(&by).unwrap(),
+                format!("\"{}\"", by.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_playlist_version_displays_as_its_digest() {
+        let version = PlaylistVersion::of(b"a\nb\n");
+        assert_eq!(version.to_string(), version.as_str());
+        assert_eq!(version.to_string().len(), 64);
+    }
+
+    #[test]
     fn a_grid_is_by_the_origin_of_its_source() {
         assert_eq!(GridBy::of(&user_fact_source("1")), GridBy::User);
         assert_eq!(GridBy::of(&rekordbox_source("1")), GridBy::Rekordbox);

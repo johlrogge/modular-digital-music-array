@@ -1505,6 +1505,13 @@ mod tests {
         assert_eq!(info(&t).audio.file_size, None);
     }
 
+    #[test]
+    fn entity_facts_skips_a_line_of_the_entity_that_is_not_a_fact() {
+        let entity = ContentHash::new("sha256:a1");
+        let lines = [r#"["sha256:a1","not a fact"]"#];
+        assert_eq!(entity_facts(lines, &entity), Vec::<(String, String)>::new());
+    }
+
     // ---- order ------------------------------------------------------------------
 
     #[test]

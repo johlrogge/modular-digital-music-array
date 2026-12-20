@@ -233,6 +233,28 @@ mod tests {
     const NO_IDENTITY: &str = r#"[{"name":"js_id","value":"v","domain":".bandcamp.com"}]"#;
 
     #[test]
+    fn a_disk_that_refuses_the_write_is_an_internal_error_without_the_path() {
+        let refused = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let err = write_failed(
+            "cookies",
+            std::path::Path::new("/secret/place/cookies.json"),
+            refused,
+        );
+        assert!(matches!(
+            err,
+            ConfigError::Write {
+                what: "cookies",
+                ..
+            }
+        ));
+        let SourceError::Internal { message } = SourceError::from(err) else {
+            panic!("expected Internal");
+        };
+        assert!(message.contains("cookies"), "{message}");
+        assert!(!message.contains("/secret/place"), "{message}");
+    }
+
+    #[test]
     fn identity_less_cookies_are_rejected_and_the_files_stay_unchanged() {
         let dir = tempfile::tempdir().unwrap();
         let files = files(dir.path());
