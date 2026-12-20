@@ -57,7 +57,7 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
 
 ### 3. The profile model
 
-1. **A profile** has an `id` (slug), a `name`, a `style` (`layered` or `blended`, §5), a `normalise` (`partition` or `independent`) and 2–4 display bands. Each band has a `name`, a `colour` (`#rrggbb`) and **one shape**:
+1. **A profile** has an `id` (slug), a `name`, a `normalise` (`partition` or `independent`) and 2–4 display bands. (A `style` of `layered` or `blended` was part of the profile until 2026-12-19; `blended` was removed, §5, and with one style left the field went.) Each band has a `name`, a `colour` (`#rrggbb`), a `curve` (`gain`, `exponent` and `overview_gain`, §5 and the calibration) and **one shape**:
 
    | Shape | Parameters | Power response |
    |---|---|---|
@@ -72,7 +72,7 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
 
    | id | Name | Bands | Source and notes |
    |---|---|---|---|
-   | `cdj-3` | 3-band (CDJ-like) | `low_pass 200 lr24`, `band_pass 200–2500 lr24`, `high_pass 2500 lr24`; `partition` | The envelope's edges, drawn as unblended layers with steep cutoffs like rekordbox. Edges unmeasured (cdj-media#13). **The default active profile.** |
+   | `cdj-3` | 3-band (CDJ-like) | `low_pass 300 bw6`, `band_pass 180–1800 lr12`, `high_pass 10000 bw6`; `independent` | Fitted to rekordbox's own PWV7 3-band data (calibration 2026-12-19 below). **The default active profile.** |
    | `xone-92` | Xone:92 4-band | LO `low_pass 265 bw12`, LM `band_pass 265–760 bw12`, HM `band_pass 760–2100 bw12`, HI `high_pass 2100 bw12`; `partition` | A&H: LO shelf 220 Hz, LM bell 320 Hz, HM bell 1.8 kHz, HI shelf 2.4 kHz; LO/HI +6/−∞ (12 dB/oct kill), mids +6/−30. Edges = geometric midpoints (inferred). Mk1, Mk2, LE identical. |
    | `xone-92-eq` | Xone:92 EQ (bells) | LO `low_pass 220 bw12`, LM `bell 320 q=Q_LM`, HM `bell 1800 q=Q_HM`, HI `high_pass 2400 bw12`; `independent` | The EQ itself. **Q not published**: placeholder about 0.7 (the cut's wide Q), to be measured or tuned by eye. |
    | `xone-24` | Xone:24 / 24C 3-band | `low_pass 500 lr24`, `band_pass 500–3500 lr24`, `high_pass 3500 lr24`; `partition` | A&H: isolator, LF < 500 Hz, MF 1.1 kHz, HF > 3.5 kHz, +6/total kill (−75 dB). Slope not stated; 24 dB/oct from A&H's DB-series isolator (inferred). |
@@ -87,8 +87,9 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
    - **Colours.** The ADR gave none. `cdj-3` uses the rekordbox/CDJ look: blue low (`#286ff0`), amber mid (`#f2a91c`), white high (`#f5f5f5`). The other eight use red `#e53935` (low), orange `#fb8c00` (low mid), green `#43a047` (mid, or high mid) and blue `#1e88e5` (high).
    - **Style.** All nine are `layered` (`cdj-3` was `blended` until 2026-12-19, below).
    - **2026-12-19:** `cdj-3` changed to `layered`, `lr24`, `partition` after Joakim compared it with rekordbox (unblended bands with cutoffs); the blended bw12 version leaked the kick into the mid and looked too orange. Edges stay unmeasured until cdj-media#13.
+   - **Superseded the same day (2026-12-19, calibration below):** `cdj-3` is `independent`, `low_pass 300 bw6`, `band_pass 180–1800 lr12`, `high_pass 10000 bw6`, with edges fitted to rekordbox's PWV7. The `lr24` / `partition` / "edges unmeasured" of the line above no longer holds.
    - **Sampling.** The open outer bands (0 and 27) are sampled over the same third-octave width around their centre as the inner ones (`Band::nominal_span_hz`, `fc · 10^(±1/20)`).
-   - **"Ascending"** (§3.2) means: a band-pass's low is strictly below its high, and a band may start at the previous band's end (`cdj-3`'s mid starts where its low ends).
+   - **"Ascending"** (§3.2) means: a band-pass's low is strictly below its high, and each band starts at or above the previous band's start and ends at or above its end, so bands may overlap (rekordbox's do, as `cdj-3`). For this a low pass covers 20 Hz to its corner and a high pass its corner to 20 kHz.
    - **Unique ids** are checked across profiles (`ensure_unique_ids`), e.g. a custom profile against the built-ins.
 4. **Measuring a mixer** (proposed follow-up): a sine sweep through a channel, recorded (MDMA capture or a recorder), flat and with each band killed in turn, gives the real crossovers and slopes. This replaces the inferred edges and placeholder Qs, starting with the Xone:23's low split and the Xone:92's bell Qs.
 5. **Custom profiles:** a copy of any built-in, edited in Settings.
@@ -98,7 +99,7 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
 1. **One active profile per node (Decided).** Every browser and, later, the TUI on that node draw with it. A per-device override is an open question.
 2. **Profiles are facts on the node's subject**, as dotted service fact kinds (ADR-053, ADR-035), written through the library: `console.waveform_profile` (a definition keyed by its id; a retract removes it) and `console.waveform_profile_active` (the active id). They survive a reprovision with the fact log, replicas carry them to the TUI and CLI, and their provenance is kept. **Fallback** if ADR-053 can't hold a node subject: a console-owned `<music_dir>/settings/waveform-profiles.json`, written atomically, behind the same API. Built-ins are code, never facts; an active id that names a missing profile falls back to `cdj-3`.
 3. **API** (refusals are error statuses, never 200):
-   - `GET /api/waveform/profiles` → `{active, bands: [{centre_hz, low_hz, high_hz}], profiles: [{id, name, builtin, style, normalise, bands, weights: [[f32; 28]; n]}]}`; weights computed on the server (ADR-040);
+   - `GET /api/waveform/profiles` → `{active, bands: [{centre_hz, low_hz, high_hz}], profiles: [{id, name, builtin, normalise, silence_floor, bands: [{name, colour, range, gain, exponent, overview_gain}], weights: [[f32; 28]; n]}]}`; weights computed on the server (ADR-040);
    - `PUT /api/waveform/profiles/:id` saves a custom profile (422 invalid, with the error; 409 for a built-in id);
    - `DELETE /api/waveform/profiles/:id` (409 for a built-in or the active profile);
    - `PUT /api/waveform/active {id}` (422 for an unknown id).
@@ -114,9 +115,9 @@ Amended 2026-12-16 (Joakim): W1a–W4, W2 (built-ins only), W6 and W7 are accept
 
 ### 5. Display
 
-- **Canvas 2D**, not WebGL. A 256-entry table decodes codes to linear energy; display band energy `E_d = Σ w[d][b] · E_b`; height = `peak · H`.
-- **`layered`** (default for 4 bands): bands drawn low to high, back to front, each with height `H · min(peak, √2 · √E_d)`.
-- **`blended`** (CDJ/Serato look): one shape of height `peak · H`, coloured by the band colours mixed in proportion to `√E_d`.
+- **Canvas 2D**, not WebGL. A 256-entry table decodes codes to linear energy; display band energy `E_d = Σ w[d][b] · E_b`; each band's height is `H · min(1, g · E_d^p)` (below).
+- **`layered`** (default): bands drawn low to high, back to front, each with height `H · h_d`, `h_d = min(1, g_d · E_d^p_d)` and 0 when `E_d` is below the silence floor (1e-5, −50 dB). Every display band carries its own `gain`, `exponent` and `overview_gain` (a `Curve`); the floor is the node's constant. See the calibration (2026-12-19) below; the earlier `min(peak, √2 · √E_d)` is gone. Two drawing modes, not profile properties: the zoomed view is mirrored about the middle; the overview is one-sided and stacked (below).
+- **`blended`** (CDJ/Serato look, one shape of height `peak · H` coloured by the bands mixed in proportion to `√E_d`): blended removed 2026-12-19; W5 may reintroduce it with a calibrated rule. It was unused, uncalibrated and ignored the curves and the overview mode.
 - Colours belong to the profile; the theme changes only the background.
 - Each tile is rendered once per profile and level into an offscreen canvas; scrolling is `drawImage` plus a translate; a profile switch re-renders the visible tiles only (~170k multiply-adds for a 1500-column view, under 2 ms on a phone). Cues and bars from `/api/tracks/:hash/timeline` are drawn on top. The JS stays a thin view under the console's budget (ADR-040).
 
@@ -141,7 +142,7 @@ The display is an **energy sum** over third-octave bands weighted by an idealise
 | W3 | Library: spectrum step on the identity worker, store, GC, `TrackInfo.audio`, CLI `--spectrum`; Pi measurement | W1, ADR-036 §7, the identity worker |
 | W4 | Console spectrum routes, `spectrum_url`, `api.d.ts` | W1; `TrackInfo.audio` (stubbable) |
 | W5 | Profiles: node facts (or the fallback file), `/api/waveform/*`, Settings → Waveforms | W2; ADR-053; W3 for the button |
-| W6 | Console overview waveform: renderer, tile cache, `layered`/`blended`, cues on top | W4; W5 for switching |
+| W6 | Console overview waveform: renderer, tile cache, layered bands (`blended` removed 2026-12-19), cues on top | W4; W5 for switching |
 | W7 | Scrolling waveform for the beatgrid editor | W6 |
 | W8 | TUI spectrum tiles and a terminal renderer | W3, W2 |
 | M1 | Mixer measurement tool (sweep, record, fit crossovers/slopes/Q) | — (independent) |
@@ -161,6 +162,55 @@ The overview waveform in the console's preview (ADR-067 §10) differs from the p
 - The spectrum routes answer 404 with `Cache-Control: no-store`, so a spectrum computed a moment later is seen.
 - **The editor has the picker and a colour legend (2026-12-19).** The beat grid editor shows the same profile picker as the preview timeline (one shared `profilePicker`); choosing a profile changes the overview and the scrolling view together and is remembered per browser as above. Under the waveform a colour legend lists the active profile's bands, a swatch and the band's name and range, generated from the profile (no colour table in the browser). `GET /api/waveform/profiles` gained `range` on each display band, a label worded by the node from the band's shape ("< 265 Hz", "265–760 Hz", "> 2.1 kHz", "bell ~320 Hz"); the browser does not derive it.
 
+### Calibration against rekordbox's own 3-band data (2026-12-19)
+
+Goal: MDMA's waveform looks like rekordbox's. Display only; the CDJ stick export is unchanged (§6).
+
+**Method (redo it once cdj-media reads PWV7; the typed reader is cdj-media#13).**
+1. Take tracks that rekordbox exported to a stick: the ANLZ `.EXT` file holds `PWV7` (3-band waveform detail: per entry three bytes low, mid, high, 0..127, 150 entries a second) and `PWV6` (the overview, 1200 entries). Twelve tracks were used.
+2. Compute MDMA's spectrum of the same audio (§1) and, per time step, the display energy `E_d = Σ w[d][b] · E_b` of a candidate band shape (linear mean-square, the browser's own `displayEnergy`).
+3. Fit the rekordbox byte of each band against `E_d` per band: `h_d = min(1, g_d · E_d^p_d)` as a fraction of 127, searching the shape (corners and slopes) together with `g` and `p`, scoring by the mean absolute error (MAE) of the byte, cross-validated across tracks.
+
+**Findings.**
+- Rekordbox's per-band height is a fixed per-band power law of the band energy. There is no per-track normalisation and no clamp to the full-band peak.
+- The old `min(peak, √2·√E_d)` scored MAE 10.9 / 12.5 / 4.9 (low / mid / high, of 127).
+- A silence floor is needed: the power-law low band would otherwise draw a line through silence. `E` below −50 dB (1e-5) draws nothing. −60 dB (1e-6, the first choice) left a faint centre line through silent breakdowns where rekordbox draws nothing; 1e-5 was chosen on that finding, and 1e-4 was not shown to be clearly better (no scratch render could be made of it).
+- The PWV6 overview is stacked and mono: one-sided from a baseline, low at the bottom, mid on top of it, high on top of that. It is a per-slot MEAN of energy, not a peak-hold, and rekordbox applies a per-band gain on `h(mean E)`: about 0.51 for low, 0.64 for mid and 1.88 for high (a single least-squares scale for all three would be 1.40). The PWV7 zoom is mirrored and layered: low at the back, then mid, then high in front.
+
+**Fitted `cdj-3`** (`independent`, as the fit was made):
+
+| Band | Shape | g | p | CV MAE (of 127) |
+|---|---|---|---|---|
+| low | `low_pass 300 bw6` | 0.97 | 0.33 | 6.8 |
+| mid | `band_pass 180–1800 lr12` | 2.28 | 0.45 | 6.6 |
+| high | `high_pass 10000 bw6` | 11.9 | 0.70 | 4.2 |
+
+High-band shape: the `bw6` at 10 kHz (a +6 dB/oct tilt) is the best fit; `high_pass 4000 lr12` is nearly as good. `bw6` at 10 kHz was chosen. A re-fit matched within noise (low 0.98/0.33, mid 2.09/0.43, high 15.0/0.74); the built values are kept.
+
+**Per-profile curves.** Each profile keeps its own edges, slopes, colours and `normalise`: they model the mixer's EQ split. Every band's `(gain, exponent)` is fitted against rekordbox's PWV7 with 5-fold cross-validation by track (MAE in PWV7 bytes of 127), by one rule:
+- A band that roughly matches a rekordbox band (the lowest band, the highest band, and a mid that lines up with rekordbox's 180–1800 Hz mid) gets a **free fit** of `g` and `p`.
+- A mid-region band that does not line up with rekordbox's mid gets **`p` fixed at 0.43 and `g` fitted**. This keeps the mixer split's dynamics and separates the two middle bands of 4-band profiles.
+- A band with no rekordbox counterpart is best-effort; the fits flagged **poor** (CV MAE ≥ 9.8) are listed below.
+Zoom curves `h = min(1, g · E^p)` (free fit unless marked `p fixed`):
+
+| Profile | Low | Low mid / mid | High mid | High |
+|---|---|---|---|---|
+| `cdj-3` | 0.97 / 0.33 — 6.92 | 2.28 / 0.45 — 6.52 | – | 11.9 / 0.70 — 4.12 |
+| `xone-92` | 0.95 / 0.32 — 6.89 | 1.95 / 0.39 — 7.36 | 3.09 / 0.43 (p fixed) — **11.98** | 6.77 / 0.82 — 4.09 |
+| `xone-92-eq` | 0.96 / 0.32 — 6.91 | 1.57 / 0.43 (p fixed) — 8.12 | 2.74 / 0.43 (p fixed) — **10.87** | 6.95 / 0.80 — 3.97 |
+| `xone-24` | 0.97 / 0.34 — 6.95 | 2.32 / 0.43 (p fixed) — **12.07** | – | 6.35 / 0.71 — 3.96 |
+| `xone-23` (= `xone-24`) | 0.97 / 0.34 — 6.95 | 2.32 / 0.43 (p fixed) — **12.07** | – | 6.35 / 0.71 — 3.96 |
+| `xone-24-4` | 0.97 / 0.34 — 6.96 | 3.12 / 0.43 (p fixed) — **11.07** | 3.04 / 0.43 (p fixed) — **15.32** | 5.86 / 0.69 — 3.95 |
+| `xone-px5` | 0.96 / 0.33 — 6.92 | 2.17 / 0.43 (p fixed) — **11.12** | – | 6.21 / 0.71 — 3.95 |
+| `pioneer-classic` | 0.94 / 0.31 — 6.89 | 1.28 / 0.34 — 8.97 | – | 6.17 / 0.70 — 3.96 |
+| `pioneer-v10` | 0.94 / 0.31 — 6.90 | 1.61 / 0.35 — 8.77 | 2.98 / 0.43 (p fixed) — **12.92** | 5.79 / 0.78 — 4.08 |
+
+Each cell is `g / p — CV MAE` (PWV7 bytes of 127, 5-fold by track); **bold** is a poor fit (≥ 9.8). The `cdj-3` MAE is the re-fit's (the built values are within noise of it). The poor fits are bands with no rekordbox counterpart (the mixer's own splits), so they are best-effort. The curves are data in `waveform_profile::builtin`.
+
+**Overview, stacked mono.** The overview draws per column, from the baseline up (low at the bottom, each band on top of the one below), one-sided: each band's height is `overview_gain × h(mean E)`, where `h` is the same curve as the zoom and `E` is the column's mean energy (the spectrum folds a column as the mean of the linear energies of its entries, not a peak-hold, as rekordbox's PWV6 does). There is no other per-band treatment. The `overview_gain` is rekordbox's PWV6 per-band gain, of the rekordbox band the band targets: lows 0.51, mid-region bands 0.64, highs 1.88 (a single least-squares scale for the three would be 1.40; the per-band gains replace the earlier fixed sum of 1.5, which is gone). A column whose stack still passes the strip is shrunk to fit with the proportions kept. In 4-band profiles both middle bands get the mid overview gain (0.64), so the mid region stacks taller than rekordbox's single mid. The zoomed view stays mirrored and layered, low at the back and high in front, for every profile.
+
+**API.** `GET /api/waveform/profiles` adds, per profile, `silence_floor` (1e-5), and per band `gain`, `exponent` and `overview_gain`; the browser derives nothing else.
+
 ## Alternatives considered
 
 - **Compute a stored waveform per profile** (option 1, ADR-036's sketch): every new or edited profile means a library-wide recompute. Rejected.
@@ -177,4 +227,4 @@ The overview waveform in the console's preview (ADR-067 §10) differs from the p
 1. Can ADR-053's dotted service facts live on a node subject, or does W5 use the fallback file?
 2. A per-device profile override on top of the node's?
 3. The Xone:92 bell Qs and the inferred isolator slopes and edges (Xone:23 low split, Pioneer): measure (M1) or tune by eye.
-4. Does the layered height rule (`√2 · RMS`, clamped to the peak) look right next to rekordbox? Tune in W6 (display only, no version bump).
+4. Does the layered height rule (`√2 · RMS`, clamped to the peak) look right next to rekordbox? **Resolved 2026-12-19:** per-band power law, see the calibration.

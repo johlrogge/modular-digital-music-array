@@ -81,11 +81,11 @@ const loadTiles = async (url, level, wanted) => {
 };
 
 /** Render the window [startSec, endSec) of the spectrum into a new surface of width x height device pixels. */
-async function renderWindow(url, meta, profile, [width, height], makeSurface, startSec, endSec) {
+async function renderWindow(url, meta, profile, [width, height], makeSurface, startSec, endSec, mode) {
   const level = pickLevel(meta, width, endSec - startSec);
   const byIndex = await loadTiles(url, level, tilesCovering(meta, level, startSec, endSec));
   const surface = makeSurface(width, height);
-  renderColumns(surface.getContext("2d"), columnsOf(byIndex, meta, level, width, startSec, endSec), profile, { width, height });
+  renderColumns(surface.getContext("2d"), columnsOf(byIndex, meta, level, width, startSec, endSec), profile, { width, height }, mode);
   return { surface, meta };
 }
 
@@ -106,7 +106,7 @@ export async function prepareSurface(url, profile, width, height, makeSurface) {
   const key = [url, width, height, profile.id].join("|");
   return kept(surfaces, url, key, async () => {
     for (const other of surfaces.keys()) if (other !== key && other.startsWith(url + "|")) surfaces.delete(other);
-    return renderWindow(url, meta, profile, [width, height], makeSurface, 0, durationOf(meta));
+    return renderWindow(url, meta, profile, [width, height], makeSurface, 0, durationOf(meta), "overview");
   });
 }
 
@@ -127,7 +127,7 @@ export async function preparePage(url, profile, width, height, makeSurface, star
   const meta = await loadSpectrum(url);
   if (!meta) return null;
   const key = [url, width, height, profile.id, startSec, endSec].join("|");
-  const page = kept(pages, url, key, () => renderWindow(url, meta, profile, [width, height], makeSurface, startSec, endSec));
+  const page = kept(pages, url, key, () => renderWindow(url, meta, profile, [width, height], makeSurface, startSec, endSec, "zoom"));
   pages.delete(key); // asked for now: the newest
   pages.set(key, page);
   while (pages.size > KEEP_PAGES) pages.delete(/** @type {string} */ (pages.keys().next().value));

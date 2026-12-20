@@ -550,6 +550,11 @@ export interface DisplayBand {
   colour: string;
   /** Where the band sits, worded by the node for a colour legend: "< 265 Hz", "265–760 Hz", "> 2.1 kHz", "bell ~320 Hz". */
   range: string;
+  /** The band's height curve (ADR-054 section 5): height = min(1, gain * E^exponent), as a fraction of full height. */
+  gain: number;
+  exponent: number;
+  /** The stacked overview draws the band at overview_gain * min(1, gain * E^exponent), E the column's mean energy. */
+  overview_gain: number;
 }
 
 /** A display profile with its server-computed weights (waveform.rs ApiProfile). */
@@ -557,8 +562,9 @@ export interface WaveformProfile {
   id: string;
   name: string;
   builtin: boolean;
-  style: "layered" | "blended";
   normalise: "partition" | "independent";
+  /** Linear energy below which a band draws nothing (-50 dB). The node's constant, the same for every profile. */
+  silence_floor: number;
   bands: DisplayBand[];
   /** One row per display band, one weight per narrow band (28). */
   weights: number[][];
