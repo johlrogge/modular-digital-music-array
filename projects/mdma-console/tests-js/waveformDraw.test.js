@@ -48,7 +48,7 @@ function fakeCtx() {
 }
 
 // Every band draws sqrt(E) (gain 1, exponent 0.5), silence below 1e-5, the overview at half of that.
-const profileOf = (id, colours, weights) => ({ id, name: id, builtin: true, normalise: "partition", silence_floor: 1e-5, bands: colours.map((colour, i) => ({ name: "b" + i, colour, gain: 1, exponent: 0.5, overview_gain: 0.5 })), weights });
+const profileOf = (id, colours, weights) => ({ id, name: id, builtin: true, normalise: "partition", silence_floor: 1e-5, zoom_headroom: 1, bands: colours.map((colour, i) => ({ name: "b" + i, colour, gain: 1, exponent: 0.5, overview_gain: 0.5 })), weights });
 const TWO = [[1, 0], [0, 1]]; // display band 0 = narrow band 0, display band 1 = narrow band 1
 const cols = (peak, bands) => ({ columns: peak.length, bandCount: 2, peak: Float64Array.from(peak), bands: Float64Array.from(bands) });
 
@@ -69,14 +69,53 @@ Deno.test("zoom: a band below the silence floor draws nothing", () => {
   eq(ctx.ops.length, 2); // the background and the red layer
 });
 
-Deno.test("overview: stacked from the bottom, low first, the track scaled so its loudest columns fill the strip", () => {
+Deno.test("overview: stacked from the bottom, low first, the track scaled so its median column stack is 0.45 of the strip", () => {
   const ctx = fakeCtx();
-  // E = [0.25, 0.0625]: heights 0.5 and 0.25; x 0.5 = 0.25 and 0.125, total 0.375, scaled to 1: 2/3 and 1/3 of 40 px = 27 and 13 px
+  // E = [0.25, 0.0625]: heights 0.5 and 0.25; x 0.5 = 0.25 and 0.125, total 0.375, scaled to 0.45 (x 1.2): 0.3 and 0.15 of 40 px = 12 and 6 px
   renderColumns(ctx, cols([1], [0.25, 0.0625]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 1, height: 40 }, "overview");
   eq(ctx.ops, [
     ["fillRect", BG, 0, 0, 1, 40],
-    ["fillRect", "#ff0000", 0, 13, 1, 27],
-    ["fillRect", "#0000ff", 0, 0, 1, 13],
+    ["fillRect", "#ff0000", 0, 28, 1, 12],
+    ["fillRect", "#0000ff", 0, 22, 1, 6],
+  ]);
+});
+
+Deno.test("overview: its columns are stretched over the width as bars, whatever the width", () => {
+  const ctx = fakeCtx();
+  renderColumns(ctx, cols([1, 1], [0.25, 0.0625, 0.25, 0.0625]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 4, height: 40 }, "overview");
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 4, 40],
+    ["fillRect", "#ff0000", 0, 28, 2, 12],
+    ["fillRect", "#ff0000", 2, 28, 2, 12],
+    ["fillRect", "#0000ff", 0, 22, 2, 6],
+    ["fillRect", "#0000ff", 2, 22, 2, 6],
+  ]);
+  const narrow = fakeCtx(); // more columns than pixels: every bar is at least a pixel and stays inside the strip
+  renderColumns(narrow, cols([1, 1, 1], [0.25, 0.0625, 0.25, 0.0625, 0.25, 0.0625]), profileOf("p", ["#ff0000", "#0000ff"], TWO), { width: 2, height: 40 }, "overview");
+  const bars = narrow.ops.slice(1);
+  eq(bars.length, 6);
+  eq(bars.every((o) => o[4] >= 1 && o[2] >= 0 && o[2] + o[4] <= 2), true);
+});
+
+Deno.test("zoom: the taller of the low and the cored mid is the outer; its core in front; the headroom caps every height", () => {
+  const profile = profileOf("p", ["#ff0000", "#0000ff"], TWO);
+  profile.zoom_headroom = 0.5;
+  profile.bands[1].core = { fraction: 0.5, colour: "#00ff00" };
+  // E = [1, 0.25]: heights 1 and 0.5, x 0.5 headroom = 0.5 and 0.25 of 40 px = 20 and 10 px: the low is the outer, no rim
+  const low = fakeCtx();
+  renderColumns(low, cols([1], [1, 0.25]), profile, { width: 1, height: 40 }, "zoom");
+  eq(low.ops, [
+    ["fillRect", BG, 0, 0, 1, 40],
+    ["fillRect", "#ff0000", 0, 10, 1, 20],
+    ["fillRect", "#00ff00", 0, 17, 1, 5],
+  ]);
+  // E = [0.25, 1]: the mid is the outer (20 px) and the low is not drawn at all
+  const mid = fakeCtx();
+  renderColumns(mid, cols([1], [0.25, 1]), profile, { width: 1, height: 40 }, "zoom");
+  eq(mid.ops, [
+    ["fillRect", BG, 0, 0, 1, 40],
+    ["fillRect", "#0000ff", 0, 10, 1, 20],
+    ["fillRect", "#00ff00", 0, 15, 1, 10],
   ]);
 });
 
@@ -86,16 +125,20 @@ Deno.test("zoom: not normalised per track", () => {
   eq(ctx.ops[1], ["fillRect", "#ff0000", 0, 10, 1, 20]); // 0.5 of 40, as before
 });
 
-Deno.test("overview: a silent band takes no room and a column that would overflow is shrunk to fit", () => {
+Deno.test("overview: a column that would overflow is shrunk to fit, keeping its proportions", () => {
   const ctx = fakeCtx();
   const profile = profileOf("p", ["#ff0000", "#0000ff"], TWO);
   profile.bands[0].overview_gain = 1;
-  renderColumns(ctx, cols([1, 1], [1, 1, 0, 1e-9]), profile, { width: 2, height: 30 }, "overview");
-  // column 0: heights 1 and 1, x gains 1 and 0.5 = 1 and 0.5, sum 1.5 shrunk to 2/3 and 1/3: 20 and 10 px; column 1: nothing
+  renderColumns(ctx, cols([1, 1, 1], [1, 1, 0.0625, 0.0625, 0.0625, 0.0625]), profile, { width: 3, height: 20 }, "overview");
+  // totals 1.5, 0.375, 0.375: the median 0.375 is scaled to 0.45 (x 1.2). Column 0: 1.8 shrunk to 2/3 and 1/3 (13 and 7 px); the others 0.3 and 0.15 (6 and 3 px)
   eq(ctx.ops, [
-    ["fillRect", BG, 0, 0, 2, 30],
-    ["fillRect", "#ff0000", 0, 10, 1, 20],
-    ["fillRect", "#0000ff", 0, 0, 1, 10],
+    ["fillRect", BG, 0, 0, 3, 20],
+    ["fillRect", "#ff0000", 0, 7, 1, 13],
+    ["fillRect", "#ff0000", 1, 14, 1, 6],
+    ["fillRect", "#ff0000", 2, 14, 1, 6],
+    ["fillRect", "#0000ff", 0, 0, 1, 7],
+    ["fillRect", "#0000ff", 1, 11, 1, 3],
+    ["fillRect", "#0000ff", 2, 11, 1, 3],
   ]);
 });
 

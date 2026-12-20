@@ -14,7 +14,7 @@ import { devicePx, paintScroll } from "./waveformDraw.js";
 
 /**
  * Build the view of a timeline body `data` and its `spec` ({ meta, url, profiles } or { meta: null } or { error }).
- * `span()` is the one duration (ms); `view` is { cursorMs, zoomSec } to begin with; `onPick(ms)` is called for a
+ * `span()` is the one duration (ms); `view` is { cursorMs, zoomSec, viewMs } to begin with (viewMs: the centre of the view); `onPick(ms)` is called for a
  * click (a track time within the track); `onScrub(ms)` for every step of a drag (where the cursor goes); `onFail(e)` when a page fails to load. Returns { el, start, paint, setProfile, stop }:
  * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec, playheadMs }) whenever one
  * changes (playheadMs: the preview's position, null or absent when none runs; its colour is --ed-playhead).
@@ -37,8 +37,8 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
 
   const keyOf = (page) => [profile?.id, size.width, size.height, page.startSec, page.endSec].join("|");
   let dragMs = null; // where a drag has the cursor: the view is drawn there, centred on it, whatever plays
-  const shown = () => (dragMs === null ? view : { ...view, cursorMs: dragMs, playheadMs: null });
-  const winOf = () => windowOf(shown()); // the playhead centres the view while a preview plays
+  const shown = () => (dragMs === null ? view : { ...view, cursorMs: dragMs, playheadMs: null, viewMs: dragMs });
+  const winOf = () => windowOf(shown());
 
   const ask = (page, key) => {
     asked.add(key);
@@ -87,7 +87,7 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
   // pointer goes down (the playhead while one plays), and the cursor follows (editorLogic grabStep: DRAG_PX tells a click from a drag).
   // While dragging the view is drawn at the drag's position, not the lagging seek answers. The wheel and trackpad scroll the same way.
   let grab = NO_GRAB;
-  const centre = () => view.playheadMs ?? view.cursorMs; // what the view is centred on
+  const centre = () => view.viewMs; // what the view is centred on
   const step = (event) => {
     const out = grabStep(grab, event);
     grab = out.state;

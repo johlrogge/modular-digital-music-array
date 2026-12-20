@@ -1,6 +1,6 @@
 // The overview waveform from spectrum tiles (ADR-054 sections 1.3, 4.6, 5): code table, level choice, tile list,
 // columns on one time axis, display energies, the layered heights. Pure; synthetic bytes only.
-import { codeTable, pickLevel, tilesCovering, columnsOf, durationOf, displayEnergy, bandHeight, layeredHeights, stackedHeights, overviewScale } from "../static/js/waveformLogic.js";
+import { codeTable, pickLevel, tilesCovering, columnsOf, durationOf, displayEnergy, bandHeight, layeredHeights, stackedHeights, medianScale, OVERVIEW_MEDIAN, OVERVIEW_COLUMNS, overviewColumnCount, zoomLayers } from "../static/js/waveformLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -297,17 +297,93 @@ Deno.test("stacked heights: a track scale multiplies the stack before the shrink
   near(over[1], 1 / 3);
 });
 
-Deno.test("overview scale: the 99th percentile of the column totals maps to 1, the shape is kept", () => {
-  const totals = Array.from({ length: 100 }, (_, i) => (i + 1) / 1000); // 0.001 .. 0.1
-  const s = overviewScale(totals);
-  near(s * 0.099, 1); // the 99th of 100
-  near((s * 0.05) / (s * 0.1), 0.5);
-  const spike = [...Array.from({ length: 99 }, () => 0.2), 5]; // one loud outlier does not set the scale
-  near(overviewScale(spike), 5);
+Deno.test("median scale: the median column stack maps to 0.45 of the strip, the shape is kept", () => {
+  const totals = [0.01, 0.02, 0.04, 0.3, 0.9]; // the median is 0.04
+  const s = medianScale(totals);
+  near(s * 0.04, OVERVIEW_MEDIAN);
+  eq(OVERVIEW_MEDIAN, 0.45);
+  near((s * 0.02) / (s * 0.04), 0.5);
+  near(medianScale([0.1, 0.3]), 0.45 / 0.2); // an even count: the mean of the two middle ones
+  near(medianScale([5, 0.2, 0.2, 0.2, 0.2]), 0.45 / 0.2); // one loud outlier does not set the scale
 });
 
-Deno.test("overview scale: a silent or empty track gives a finite scale", () => {
-  eq(overviewScale([0, 0, 0]), 1);
-  eq(overviewScale([]), 1);
-  eq(Number.isFinite(overviewScale([NaN, 0])), true);
+Deno.test("median scale: a silent or empty track gives a finite scale", () => {
+  eq(medianScale([0, 0, 0]), 1);
+  eq(medianScale([]), 1);
+  eq(Number.isFinite(medianScale([NaN, 0])), true);
+  eq(Number.isFinite(medianScale([NaN, NaN, NaN])), true);
+});
+
+Deno.test("overview columns: 1200 at most, one per entry for a short track", () => {
+  eq(OVERVIEW_COLUMNS, 1200);
+  eq(overviewColumnCount(100000), 1200);
+  eq(overviewColumnCount(1200), 1200);
+  eq(overviewColumnCount(37), 37);
+  eq(overviewColumnCount(0), 1);
+});
+
+/** A one-level spectrum of `entries` entries, 1 band, 1 entry per second; entry i has the code 100 + i. */
+const ramp = (entries) => {
+  const meta = { frames: entries * 1000, sample_rate: 1000, bands: 1, entry_bytes: 2, tile_entries: 1000, levels: [{ level: 0, per_second: 1, entries }] };
+  const tile = new Uint8Array(entries * 2);
+  for (let i = 0; i < entries; i++) [tile[i * 2], tile[i * 2 + 1]] = [255, 100 + i];
+  return { meta, tiles: [tile] };
+};
+
+Deno.test("overview binning: a column is the mean linear energy over its entries, ranges as equal as possible and deterministic", () => {
+  const { meta, tiles } = ramp(10);
+  const c = columnsOf(tiles, meta, 0, 4, 0, durationOf(meta));
+  const e = (i) => codeTable()[100 + i];
+  // 10 entries in 4 columns: sizes 3, 2, 3, 2 (the remainder goes to the same columns every time)
+  near(c.bands[0], (e(0) + e(1) + e(2)) / 3);
+  near(c.bands[1], (e(3) + e(4)) / 2);
+  near(c.bands[2], (e(5) + e(6) + e(7)) / 3);
+  near(c.bands[3], (e(8) + e(9)) / 2);
+  const again = columnsOf(tiles, meta, 0, 4, 0, durationOf(meta));
+  eq(Array.from(again.bands), Array.from(c.bands));
+});
+
+Deno.test("overview binning: a short track has one column per entry", () => {
+  const { meta, tiles } = ramp(7);
+  const n = overviewColumnCount(7);
+  const c = columnsOf(tiles, meta, 0, n, 0, durationOf(meta));
+  eq(n, 7);
+  for (let i = 0; i < 7; i++) near(c.bands[i], codeTable()[100 + i]);
+});
+
+const bandsWith = (...cores) => cores.map((core) => ({ core }));
+const CORE = { fraction: 0.77, colour: "#a96a26" };
+
+Deno.test("zoom layers: low taller than the mid is the blue outer, then the core at 0.77 of the mid, then the high", () => {
+  // cdj-3: low, mid (with a core), high. The layer structure is fixed per profile (the draw is per layer);
+  // the one that is not the outer has height 0.
+  const layers = zoomLayers([0.8, 0.5, 0.2], bandsWith(null, CORE, null), 0.62);
+  eq(layers.map((l) => [l.band, l.core]), [[0, false], [1, false], [1, true], [2, false]]);
+  near(layers[0].h, 0.8 * 0.62);
+  eq(layers[1].h, 0);
+  near(layers[2].h, 0.5 * 0.62 * 0.77);
+  near(layers[3].h, 0.2 * 0.62);
+});
+
+Deno.test("zoom layers: mid at least as tall as the low is the amber outer with no blue at all", () => {
+  for (const [low, mid] of [[0.5, 0.8], [0.6, 0.6]]) {
+    const layers = zoomLayers([low, mid, 0.2], bandsWith(null, CORE, null), 0.62);
+    eq(layers[0].h, 0);
+    near(layers[1].h, mid * 0.62);
+    near(layers[2].h, mid * 0.62 * 0.77);
+    near(layers[3].h, 0.2 * 0.62);
+  }
+});
+
+Deno.test("zoom layers: headroom is applied after clipping at full scale", () => {
+  const layers = zoomLayers([1, 1, 1], bandsWith(null, CORE, null), 0.62);
+  eq(layers[0].h, 0);
+  near(layers[1].h, 0.62);
+  near(layers[2].h, 0.62 * 0.77);
+  near(layers[3].h, 0.62);
+});
+
+Deno.test("zoom layers: without a core every band is one layer in band order", () => {
+  const layers = zoomLayers([0.5, 0.8], bandsWith(undefined, null), 1);
+  eq(layers.map((l) => [l.band, l.core, l.h]), [[0, false, 0.5], [1, false, 0.8]]);
 });

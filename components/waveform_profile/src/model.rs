@@ -184,6 +184,19 @@ impl Curve {
 /// profile.
 pub const SILENCE_FLOOR: f64 = 1e-5;
 
+/// The zoom draws every band at most this fraction of the half-height: rekordbox clips there and
+/// leaves headroom (ADR-054, calibration round 2). The same for every profile.
+pub const ZOOM_HEADROOM: f64 = 0.62;
+
+/// A darker core drawn inside a zoom band (rekordbox's two-tone mid): `fraction` of the band's
+/// height, in `colour`. The band itself is drawn in full behind the bands before it, its core in
+/// front of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Core {
+    pub fraction: f64,
+    pub colour: Colour,
+}
+
 /// One coloured display band.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayBand {
@@ -191,6 +204,7 @@ pub struct DisplayBand {
     pub colour: Colour,
     pub shape: Shape,
     pub curve: Curve,
+    pub core: Option<Core>,
 }
 
 /// How the narrow bands' weights are normalised (ADR-054 §3.2): `Partition` shares each narrow
@@ -350,6 +364,7 @@ mod tests {
             colour: Colour::rgb(1, 2, 3),
             shape,
             curve: Curve::new(1.0, 0.5, 1.0).unwrap(),
+            core: None,
         }
     }
 

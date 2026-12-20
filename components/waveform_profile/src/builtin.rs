@@ -3,16 +3,22 @@
 //! Where the ADR marks an edge or a Q as inferred or a placeholder, so is it here.
 
 use crate::model::{
-    Colour, Curve, DisplayBand, Hz, Normalise, Profile, ProfileId, QFactor, Shape, Slope,
+    Colour, Core, Curve, DisplayBand, Hz, Normalise, Profile, ProfileId, QFactor, Shape, Slope,
 };
 
 /// The profile used when none is chosen or the chosen id is unknown.
 pub const DEFAULT_ID: &str = "cdj-3";
 
-// The rekordbox/CDJ 3-band look: blue low, amber mid, white high.
-const CDJ_BLUE: Colour = Colour::rgb(0x28, 0x6f, 0xf0);
-const CDJ_AMBER: Colour = Colour::rgb(0xf2, 0xa9, 0x1c);
-const CDJ_WHITE: Colour = Colour::rgb(0xf5, 0xf5, 0xf5);
+// The rekordbox/CDJ 3-band look: blue low, amber mid, white high. Four opaque colours as measured
+// from rekordbox's screenshots (ADR-054, calibration round 2, 2026-12-20): the mid is two-tone, a
+// light amber rim with a dark amber core at 0.77 of its height.
+const CDJ_BLUE: Colour = Colour::rgb(33, 82, 217);
+const CDJ_AMBER: Colour = Colour::rgb(242, 170, 60);
+const CDJ_WHITE: Colour = Colour::rgb(243, 235, 217);
+const CDJ_AMBER_CORE: Core = Core {
+    fraction: 0.77,
+    colour: Colour::rgb(169, 106, 38),
+};
 
 const RED: Colour = Colour::rgb(0xe5, 0x39, 0x35);
 const ORANGE: Colour = Colour::rgb(0xfb, 0x8c, 0x00);
@@ -27,12 +33,14 @@ fn hz(v: f64) -> Hz {
 // 5-fold cross-validation by track. A band that roughly matches a rekordbox band has a free fit of
 // (gain, exponent). A mid-region band that does not line up with rekordbox's 180-1800 Hz mid has its
 // exponent fixed at 0.43 and its gain fitted. The CV MAE figures below are in rekordbox's stored bytes;
-// the low and mid gains are then scaled to rekordbox's drawn height (x1.44 low, x1.23 mid, measured from
-// screenshots 2026-12-20), the high gains and all exponents are unchanged.
+// the low and mid gains are then scaled to rekordbox's drawn height (x1.44 low, x1.5 mid, measured from
+// screenshots 2026-12-20; the mid was x1.23 in round 1, which measured the dark core), the high gains
+// and all exponents are unchanged.
 // The overview gains (ADR-054, 2026-12-20) are per band region, applied to h(mean E) before the
-// per-track normalisation: low 1.0, mid 0.5, high 2.0.
-const OV_LOW: f64 = 1.0;
-const OV_MID: f64 = 0.5;
+// per-track normalisation: low 0.88 (round 3: the overview reuses the zoom curve, whose low rose by 1.6/1.4),
+// mid 0.41, high 2.0. Round 3 also scaled every low-region zoom gain by 1.60/1.40 (cdj-3 low 1.40 -> 1.60).
+const OV_LOW: f64 = 0.88;
+const OV_MID: f64 = 0.41;
 const OV_HIGH: f64 = 2.0;
 
 /// A curve: height `min(1, gain * E^exponent)` in the zoom, scaled by `overview_gain` in the overview.
@@ -51,6 +59,15 @@ fn band(name: &str, colour: Colour, shape: Shape, curve: Curve) -> DisplayBand {
         colour,
         shape,
         curve,
+        core: None,
+    }
+}
+
+/// The band drawn with a darker core in front (the zoom's two-tone mid).
+fn with_core(band: DisplayBand, core: Core) -> DisplayBand {
+    DisplayBand {
+        core: Some(core),
+        ..band
     }
 }
 
@@ -173,14 +190,17 @@ pub fn builtins() -> Vec<Profile> {
                     CDJ_BLUE,
                     300.0,
                     Slope::Bw6,
-                    curve(1.40, 0.33, OV_LOW),
+                    curve(1.60, 0.33, OV_LOW),
                 ),
-                band_pass(
-                    "Mid",
-                    CDJ_AMBER,
-                    (180.0, 1800.0),
-                    Slope::Lr12,
-                    curve(2.80, 0.45, OV_MID),
+                with_core(
+                    band_pass(
+                        "Mid",
+                        CDJ_AMBER,
+                        (180.0, 1800.0),
+                        Slope::Lr12,
+                        curve(3.42, 0.45, OV_MID),
+                    ),
+                    CDJ_AMBER_CORE,
                 ),
                 high_pass(
                     "High",
@@ -200,9 +220,9 @@ pub fn builtins() -> Vec<Profile> {
             [265.0, 760.0, 2100.0],
             Slope::Bw12,
             [
-                curve(1.37, 0.32, OV_LOW),
-                curve(2.40, 0.39, OV_MID),
-                mid_fixed(3.80),
+                curve(1.57, 0.32, OV_LOW),
+                curve(2.93, 0.39, OV_MID),
+                mid_fixed(4.64),
                 curve(6.77, 0.82, OV_HIGH),
             ],
         ),
@@ -213,9 +233,9 @@ pub fn builtins() -> Vec<Profile> {
             "Xone:92 EQ (bells)",
             Normalise::Independent,
             vec![
-                low_pass("Low", RED, 220.0, Slope::Bw12, curve(1.38, 0.32, OV_LOW)),
-                bell("Low mid", ORANGE, 320.0, 0.7, mid_fixed(1.93)),
-                bell("High mid", GREEN, 1800.0, 0.7, mid_fixed(3.37)),
+                low_pass("Low", RED, 220.0, Slope::Bw12, curve(1.58, 0.32, OV_LOW)),
+                bell("Low mid", ORANGE, 320.0, 0.7, mid_fixed(2.36)),
+                bell("High mid", GREEN, 1800.0, 0.7, mid_fixed(4.12)),
                 high_pass(
                     "High",
                     BLUE,
@@ -233,8 +253,8 @@ pub fn builtins() -> Vec<Profile> {
             [500.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.40, 0.34, OV_LOW),
-                mid_fixed(2.85),
+                curve(1.60, 0.34, OV_LOW),
+                mid_fixed(3.48),
                 curve(6.35, 0.71, OV_HIGH),
             ],
         ),
@@ -246,9 +266,9 @@ pub fn builtins() -> Vec<Profile> {
             [500.0, 1100.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.40, 0.34, OV_LOW),
-                mid_fixed(3.84),
-                mid_fixed(3.74),
+                curve(1.60, 0.34, OV_LOW),
+                mid_fixed(4.69),
+                mid_fixed(4.57),
                 curve(5.86, 0.69, OV_HIGH),
             ],
         ),
@@ -259,8 +279,8 @@ pub fn builtins() -> Vec<Profile> {
             [500.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.40, 0.34, OV_LOW),
-                mid_fixed(2.85),
+                curve(1.60, 0.34, OV_LOW),
+                mid_fixed(3.48),
                 curve(6.35, 0.71, OV_HIGH),
             ],
         ),
@@ -271,8 +291,8 @@ pub fn builtins() -> Vec<Profile> {
             [400.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.38, 0.33, OV_LOW),
-                mid_fixed(2.67),
+                curve(1.58, 0.33, OV_LOW),
+                mid_fixed(3.26),
                 curve(6.21, 0.71, OV_HIGH),
             ],
         ),
@@ -284,8 +304,8 @@ pub fn builtins() -> Vec<Profile> {
             [250.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.35, 0.31, OV_LOW),
-                curve(1.57, 0.34, OV_MID),
+                curve(1.54, 0.31, OV_LOW),
+                curve(1.92, 0.34, OV_MID),
                 curve(6.17, 0.70, OV_HIGH),
             ],
         ),
@@ -297,9 +317,9 @@ pub fn builtins() -> Vec<Profile> {
             [250.0, 700.0, 2000.0],
             Slope::Lr24,
             [
-                curve(1.35, 0.31, OV_LOW),
-                curve(1.98, 0.35, OV_MID),
-                mid_fixed(3.67),
+                curve(1.54, 0.31, OV_LOW),
+                curve(2.42, 0.35, OV_MID),
+                mid_fixed(4.48),
                 curve(5.79, 0.78, OV_HIGH),
             ],
         ),
@@ -492,62 +512,62 @@ mod tests {
     type Triple = (f64, f64, f64);
 
     /// Every built-in band's (gain, exponent, overview gain) as ADR-054's calibration table lists it
-    /// (2026-12-20: low/mid zoom gains x1.44/x1.23, overview gains 1.0/0.5/2.0).
+    /// (2026-12-20 round 3: low zoom gains x1.60/1.40 over round 2, overview gains 0.88/0.41/2.0).
     fn curve_table() -> Vec<(&'static str, Vec<Triple>)> {
         vec![
             (
                 "cdj-3",
-                vec![(1.40, 0.33, 1.0), (2.80, 0.45, 0.5), (11.9, 0.70, 2.0)],
+                vec![(1.60, 0.33, 0.88), (3.42, 0.45, 0.41), (11.9, 0.70, 2.0)],
             ),
             (
                 "xone-92",
                 vec![
-                    (1.37, 0.32, 1.0),
-                    (2.40, 0.39, 0.5),
-                    (3.80, 0.43, 0.5),
+                    (1.57, 0.32, 0.88),
+                    (2.93, 0.39, 0.41),
+                    (4.64, 0.43, 0.41),
                     (6.77, 0.82, 2.0),
                 ],
             ),
             (
                 "xone-92-eq",
                 vec![
-                    (1.38, 0.32, 1.0),
-                    (1.93, 0.43, 0.5),
-                    (3.37, 0.43, 0.5),
+                    (1.58, 0.32, 0.88),
+                    (2.36, 0.43, 0.41),
+                    (4.12, 0.43, 0.41),
                     (6.95, 0.80, 2.0),
                 ],
             ),
             (
                 "xone-24",
-                vec![(1.40, 0.34, 1.0), (2.85, 0.43, 0.5), (6.35, 0.71, 2.0)],
+                vec![(1.60, 0.34, 0.88), (3.48, 0.43, 0.41), (6.35, 0.71, 2.0)],
             ),
             (
                 "xone-24-4",
                 vec![
-                    (1.40, 0.34, 1.0),
-                    (3.84, 0.43, 0.5),
-                    (3.74, 0.43, 0.5),
+                    (1.60, 0.34, 0.88),
+                    (4.69, 0.43, 0.41),
+                    (4.57, 0.43, 0.41),
                     (5.86, 0.69, 2.0),
                 ],
             ),
             (
                 "xone-23",
-                vec![(1.40, 0.34, 1.0), (2.85, 0.43, 0.5), (6.35, 0.71, 2.0)],
+                vec![(1.60, 0.34, 0.88), (3.48, 0.43, 0.41), (6.35, 0.71, 2.0)],
             ),
             (
                 "xone-px5",
-                vec![(1.38, 0.33, 1.0), (2.67, 0.43, 0.5), (6.21, 0.71, 2.0)],
+                vec![(1.58, 0.33, 0.88), (3.26, 0.43, 0.41), (6.21, 0.71, 2.0)],
             ),
             (
                 "pioneer-classic",
-                vec![(1.35, 0.31, 1.0), (1.57, 0.34, 0.5), (6.17, 0.70, 2.0)],
+                vec![(1.54, 0.31, 0.88), (1.92, 0.34, 0.41), (6.17, 0.70, 2.0)],
             ),
             (
                 "pioneer-v10",
                 vec![
-                    (1.35, 0.31, 1.0),
-                    (1.98, 0.35, 0.5),
-                    (3.67, 0.43, 0.5),
+                    (1.54, 0.31, 0.88),
+                    (2.42, 0.35, 0.41),
+                    (4.48, 0.43, 0.41),
                     (5.79, 0.78, 2.0),
                 ],
             ),
@@ -579,6 +599,27 @@ mod tests {
             .map(|b| b.colour)
             .collect();
         assert_eq!(colours, vec![CDJ_BLUE, CDJ_AMBER, CDJ_WHITE]);
+        // As measured from rekordbox's screenshots (calibration round 2, 2026-12-20).
+        assert_eq!(CDJ_BLUE.to_string(), "#2152d9");
+        assert_eq!(CDJ_AMBER.to_string(), "#f2aa3c");
+        assert_eq!(CDJ_WHITE.to_string(), "#f3ebd9");
+    }
+
+    /// Only the cdj-3 mid has a core (rekordbox's two-tone mid): 0.77 of the mid in dark amber.
+    #[test]
+    fn only_the_cdj_3_mid_has_a_core() {
+        for p in builtins() {
+            let cores: Vec<Option<(f64, String)>> = p
+                .bands()
+                .iter()
+                .map(|b| b.core.map(|c| (c.fraction, c.colour.to_string())))
+                .collect();
+            if p.id().as_str() == "cdj-3" {
+                assert_eq!(cores, vec![None, Some((0.77, "#a96a26".to_string())), None]);
+            } else {
+                assert!(cores.iter().all(Option::is_none), "{}", p.id());
+            }
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 // Nothing here touches the page: the functions take a 2D context (a fake one in the tests), a storage
 // getter or plain values. The strip is always dark, like a CDJ screen, in both themes.
 import { browserStorage, pref } from "./storage.js";
-import { displayEnergy, layeredHeights, stackedHeights, stackTotal, overviewScale, durationOf } from "./waveformLogic.js";
+import { displayEnergy, layeredHeights, stackedHeights, stackTotal, medianScale, zoomLayers, durationOf } from "./waveformLogic.js";
 
 /**
  * @typedef {import("./storage.js").Store} Store
@@ -31,30 +31,38 @@ const centred = (h, height) => {
 };
 
 /**
- * The rects `[y, h]` (device px) of one column's bands, low to high, null where a band draws nothing.
- * `zoom` (the scrolling view): each band a bar centred on the middle, mirrored. `overview`: one-sided and
- * stacked from the bottom, low at the bottom, each band on top of the one below (stackedHeights).
+ * The layers of one column, back to front, each `{ colour, rect: [y, h] | null }` (device px; null: draws nothing).
+ * `zoom` (the scrolling view): bars centred on the middle, mirrored, capped by the profile's headroom; a band with
+ * a core is a rim at the back and its core in front (zoomLayers). `overview`: one-sided and stacked from the
+ * bottom, low at the bottom, each band on top of the one below (stackedHeights).
  * @param {number[]} heights per band, from layeredHeights
- * @param {WaveformProfile["bands"]} bands
+ * @param {WaveformProfile} profile
  * @param {"zoom" | "overview"} mode
  * @param {number} height
  * @param {number} scale the track's overview scale (overview only)
- * @returns {([number, number] | null)[]}
+ * @returns {{ colour: string, rect: [number, number] | null }[]}
  */
-function columnRects(heights, bands, mode, height, scale) {
-  if (mode === "zoom") return heights.map((h) => centred(h * height, height));
+function columnLayers(heights, profile, mode, height, scale) {
+  const { bands } = profile;
+  if (mode === "zoom") {
+    return zoomLayers(heights, bands, profile.zoom_headroom).map(({ band, core, h }) => ({
+      colour: core ? /** @type {{ colour: string }} */ (bands[band].core).colour : bands[band].colour,
+      rect: centred(h * height, height),
+    }));
+  }
   let below = 0;
-  return stackedHeights(heights, bands, scale).map((part) => {
+  return stackedHeights(heights, bands, scale).map((part, d) => {
     const [bottom, top] = [Math.round(below * height), Math.round((below + part) * height)];
     below += part;
-    return top > bottom ? [height - top, top - bottom] : null;
+    return { colour: bands[d].colour, rect: top > bottom ? [height - top, top - bottom] : null };
   });
 }
 
 /**
- * Draw the columns of one track into `ctx` (width x height device pixels): the background, then one layer
- * per display band, low to high (back to front), in its band colour. Each band's height comes from its
- * curve (layeredHeights); `mode` says how the heights become rects (columnRects).
+ * Draw the columns of one track into `ctx` (width x height device pixels): the background, then the layers
+ * back to front. Each band's height comes from its curve (layeredHeights); `mode` says how the heights become
+ * layers (columnLayers). The zoom draws a column per device pixel; the overview's columns (at most
+ * OVERVIEW_COLUMNS) are stretched over the width as bars, each at least a pixel wide.
  * @param {any} ctx a 2D context
  * @param {Columns} cols
  * @param {WaveformProfile} profile
@@ -64,20 +72,23 @@ function columnRects(heights, bands, mode, height, scale) {
 export function renderColumns(ctx, cols, profile, { width, height }, mode) {
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
-  const n = Math.min(cols.columns, width);
+  const n = mode === "zoom" ? Math.min(cols.columns, width) : cols.columns;
   const heights = [];
   for (let c = 0; c < n; c++) {
     const energy = displayEnergy(profile.weights, cols.bands.subarray(c * cols.bandCount, (c + 1) * cols.bandCount));
     heights.push(layeredHeights(energy, profile.bands, profile.silence_floor));
   }
   // Only the overview is normalised per track: its columns are the whole track. The zoom keeps its fixed scale.
-  const scale = mode === "overview" ? overviewScale(heights.map((h) => stackTotal(h, profile.bands))) : 1;
-  const rects = heights.map((h) => columnRects(h, profile.bands, mode, height, scale));
-  for (let d = 0; d < profile.bands.length; d++) {
-    ctx.fillStyle = profile.bands[d].colour;
+  const scale = mode === "overview" ? medianScale(heights.map((h) => stackTotal(h, profile.bands))) : 1;
+  const layers = heights.map((h) => columnLayers(h, profile, mode, height, scale));
+  const left = (/** @type {number} */ c) => (mode === "zoom" ? c : Math.floor((c * width) / n));
+  for (let l = 0; l < (layers[0] ?? []).length; l++) {
+    ctx.fillStyle = layers[0][l].colour;
     for (let c = 0; c < n; c++) {
-      const rect = rects[c][d];
-      if (rect) ctx.fillRect(c, rect[0], 1, rect[1]);
+      const rect = layers[c][l].rect;
+      if (!rect) continue;
+      const x = left(c);
+      ctx.fillRect(x, rect[0], mode === "zoom" ? 1 : Math.max(1, left(c + 1) - x), rect[1]);
     }
   }
 }

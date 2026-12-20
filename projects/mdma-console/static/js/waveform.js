@@ -7,7 +7,7 @@
 // Only the newest few spectra are kept, with all their tiles and surfaces.
 // forgetSpectra() empties it all (the previewed track changed: a spectrum may have been computed since, so ask again).
 import { api, cachedPromise, enc } from "./core.js";
-import { columnsOf, durationOf, pickLevel, tilesCovering } from "./waveformLogic.js";
+import { columnsOf, durationOf, OVERVIEW_COLUMNS, overviewColumnCount, pickLevel, tilesCovering } from "./waveformLogic.js";
 import { renderColumns } from "./waveformDraw.js";
 
 const metas = new Map(); // url -> Promise<SpectrumMeta | null>
@@ -82,10 +82,12 @@ const loadTiles = async (url, level, wanted) => {
 
 /** Render the window [startSec, endSec) of the spectrum into a new surface of width x height device pixels. */
 async function renderWindow(url, meta, profile, [width, height], makeSurface, startSec, endSec, mode) {
-  const level = pickLevel(meta, width, endSec - startSec);
+  // The overview has a fixed resolution of its own (OVERVIEW_COLUMNS, or one column per entry for a short track), stretched over the width.
+  const level = pickLevel(meta, mode === "overview" ? OVERVIEW_COLUMNS : width, endSec - startSec);
+  const columns = mode === "overview" ? overviewColumnCount(meta.levels[level].entries) : width;
   const byIndex = await loadTiles(url, level, tilesCovering(meta, level, startSec, endSec));
   const surface = makeSurface(width, height);
-  renderColumns(surface.getContext("2d"), columnsOf(byIndex, meta, level, width, startSec, endSec), profile, { width, height }, mode);
+  renderColumns(surface.getContext("2d"), columnsOf(byIndex, meta, level, columns, startSec, endSec), profile, { width, height }, mode);
   return { surface, meta };
 }
 

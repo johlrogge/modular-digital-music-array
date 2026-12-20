@@ -76,6 +76,7 @@ mod tests {
             colour: Colour::rgb(0, 0, 0),
             shape,
             curve: Curve::literal(1.0, 0.5, 1.0),
+            core: None,
         }
     }
 

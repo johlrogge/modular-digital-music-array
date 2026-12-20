@@ -8,7 +8,9 @@
 use axum::response::Json;
 use serde::Serialize;
 use waveform::spectrum::{Band, BAND_COUNT};
-use waveform_profile::{builtins, Hz, Normalise, Profile, Shape, DEFAULT_ID, SILENCE_FLOOR};
+use waveform_profile::{
+    builtins, Hz, Normalise, Profile, Shape, DEFAULT_ID, SILENCE_FLOOR, ZOOM_HEADROOM,
+};
 
 /// One narrow band of the spectrum: its exact centre and the span the weights sample.
 #[derive(Debug, Serialize)]
@@ -31,6 +33,16 @@ pub struct ApiDisplayBand {
     pub exponent: f64,
     /// The stacked overview draws the band at `overview_gain * min(1, gain * E^exponent)`.
     pub overview_gain: f64,
+    /// A darker core the zoom draws in front of the bands before this one (the band itself is drawn
+    /// in full at the back); `null` for none.
+    pub core: Option<ApiCore>,
+}
+
+/// The core of a zoom band: `fraction` of the band's height, in `colour` (`#rrggbb`).
+#[derive(Debug, Serialize)]
+pub struct ApiCore {
+    pub fraction: f64,
+    pub colour: String,
 }
 
 /// A frequency as a number and the unit that reads best: (`265`, `Hz`), (`1.2`, `kHz`), (`5`, `kHz`).
@@ -77,6 +89,8 @@ pub struct ApiProfile {
     pub normalise: &'static str,
     /// Linear energy below which a band draws nothing; the same for every profile.
     pub silence_floor: f64,
+    /// The zoom draws every band at most this fraction of the half-height; the same for every profile.
+    pub zoom_headroom: f64,
     pub bands: Vec<ApiDisplayBand>,
     /// One row per display band, one weight per narrow band.
     pub weights: Vec<[f32; BAND_COUNT]>,
@@ -104,6 +118,7 @@ impl ApiProfile {
             builtin: true,
             normalise: normalise_name(profile.normalise()),
             silence_floor: SILENCE_FLOOR,
+            zoom_headroom: ZOOM_HEADROOM,
             bands: profile
                 .bands()
                 .iter()
@@ -114,6 +129,10 @@ impl ApiProfile {
                     gain: band.curve.gain(),
                     exponent: band.curve.exponent(),
                     overview_gain: band.curve.overview_gain(),
+                    core: band.core.map(|core| ApiCore {
+                        fraction: core.fraction,
+                        colour: core.colour.to_string(),
+                    }),
                 })
                 .collect(),
             weights: profile.weights().rows().to_vec(),
@@ -255,7 +274,25 @@ mod tests {
             .collect();
         assert_eq!(
             cdj,
-            [(1.40, 0.33, 1.0), (2.80, 0.45, 0.5), (11.9, 0.70, 2.0)]
+            [(1.60, 0.33, 0.88), (3.42, 0.45, 0.41), (11.9, 0.70, 2.0)]
+        );
+    }
+
+    /// The zoom's headroom and the cdj-3 mid's core are the node's data, the browser has no literal.
+    #[tokio::test]
+    async fn the_zoom_headroom_and_the_two_tone_core_are_served() {
+        let (_, body) = fetch().await;
+        for profile in body["profiles"].as_array().unwrap() {
+            assert_eq!(profile["zoom_headroom"].as_f64().unwrap(), 0.62);
+        }
+        let cdj = body["profiles"][0]["bands"].as_array().unwrap();
+        assert!(cdj[0]["core"].is_null());
+        assert_eq!(cdj[1]["core"]["fraction"].as_f64().unwrap(), 0.77);
+        assert_eq!(cdj[1]["core"]["colour"], "#a96a26");
+        assert!(cdj[2]["core"].is_null());
+        assert_eq!(
+            body["profiles"][1]["bands"][1]["core"],
+            serde_json::Value::Null
         );
     }
 
@@ -263,7 +300,7 @@ mod tests {
     #[tokio::test]
     async fn colours_are_lowercase_rrggbb_and_builtins_are_marked_so() {
         let (_, body) = fetch().await;
-        assert_eq!(body["profiles"][0]["bands"][0]["colour"], "#286ff0");
+        assert_eq!(body["profiles"][0]["bands"][0]["colour"], "#2152d9");
         for profile in body["profiles"].as_array().unwrap() {
             assert_eq!(profile["builtin"], true);
             for band in profile["bands"].as_array().unwrap() {
