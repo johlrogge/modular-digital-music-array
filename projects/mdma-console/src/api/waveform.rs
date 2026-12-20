@@ -8,7 +8,7 @@
 use axum::response::Json;
 use serde::Serialize;
 use waveform::spectrum::{Band, BAND_COUNT};
-use waveform_profile::{builtins, Hz, Normalise, Profile, Shape, Style, DEFAULT_ID};
+use waveform_profile::{builtins, Hz, Normalise, Profile, Shape, DEFAULT_ID, SILENCE_FLOOR};
 
 /// One narrow band of the spectrum: its exact centre and the span the weights sample.
 #[derive(Debug, Serialize)]
@@ -26,6 +26,11 @@ pub struct ApiDisplayBand {
     pub colour: String,
     /// Where the band sits, for a colour legend: `< 265 Hz`, `265–760 Hz`, `> 5 kHz`, `bell ~320 Hz`.
     pub range: String,
+    /// The band's height as a fraction of full height is `min(1, gain * E^exponent)` (ADR-054 §5).
+    pub gain: f64,
+    pub exponent: f64,
+    /// The stacked overview draws the band at `overview_gain * min(1, gain * E^exponent)`.
+    pub overview_gain: f64,
 }
 
 /// A frequency as a number and the unit that reads best: (`265`, `Hz`), (`1.2`, `kHz`), (`5`, `kHz`).
@@ -68,10 +73,10 @@ pub struct ApiProfile {
     pub id: String,
     pub name: String,
     pub builtin: bool,
-    /// `layered` or `blended`.
-    pub style: &'static str,
     /// `partition` or `independent`.
     pub normalise: &'static str,
+    /// Linear energy below which a band draws nothing; the same for every profile.
+    pub silence_floor: f64,
     pub bands: Vec<ApiDisplayBand>,
     /// One row per display band, one weight per narrow band.
     pub weights: Vec<[f32; BAND_COUNT]>,
@@ -82,13 +87,6 @@ pub struct ApiWaveformProfiles {
     pub active: String,
     pub bands: Vec<ApiNarrowBand>,
     pub profiles: Vec<ApiProfile>,
-}
-
-fn style_name(style: Style) -> &'static str {
-    match style {
-        Style::Layered => "layered",
-        Style::Blended => "blended",
-    }
 }
 
 fn normalise_name(normalise: Normalise) -> &'static str {
@@ -104,8 +102,8 @@ impl ApiProfile {
             id: profile.id().to_string(),
             name: profile.name().to_string(),
             builtin: true,
-            style: style_name(profile.style()),
             normalise: normalise_name(profile.normalise()),
+            silence_floor: SILENCE_FLOOR,
             bands: profile
                 .bands()
                 .iter()
@@ -113,6 +111,9 @@ impl ApiProfile {
                     name: band.name.clone(),
                     colour: band.colour.to_string(),
                     range: range_label(&band.shape),
+                    gain: band.curve.gain(),
+                    exponent: band.curve.exponent(),
+                    overview_gain: band.curve.overview_gain(),
                 })
                 .collect(),
             weights: profile.weights().rows().to_vec(),
@@ -214,6 +215,50 @@ mod tests {
         }
     }
 
+    /// The browser draws heights with these and derives nothing: every band's curve and the
+    /// drawing constants come from the node.
+    #[tokio::test]
+    async fn every_band_carries_its_curve_and_every_profile_the_drawing_constants() {
+        let (_, body) = fetch().await;
+        for (json, profile) in body["profiles"].as_array().unwrap().iter().zip(builtins()) {
+            assert_eq!(
+                json["silence_floor"].as_f64().unwrap(),
+                1e-5,
+                "{}",
+                json["id"]
+            );
+            for (band, want) in json["bands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(profile.bands())
+            {
+                assert_eq!(band["gain"].as_f64().unwrap(), want.curve.gain());
+                assert_eq!(band["exponent"].as_f64().unwrap(), want.curve.exponent());
+                assert_eq!(
+                    band["overview_gain"].as_f64().unwrap(),
+                    want.curve.overview_gain()
+                );
+            }
+        }
+        let cdj: Vec<(f64, f64, f64)> = body["profiles"][0]["bands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["gain"].as_f64().unwrap(),
+                    b["exponent"].as_f64().unwrap(),
+                    b["overview_gain"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            cdj,
+            [(0.97, 0.33, 0.51), (2.28, 0.45, 0.64), (11.9, 0.70, 1.88)]
+        );
+    }
+
     /// The browser reads colours as lowercase `#rrggbb`.
     #[tokio::test]
     async fn colours_are_lowercase_rrggbb_and_builtins_are_marked_so() {
@@ -238,22 +283,19 @@ mod tests {
 
     /// The browser reads these strings as they are: lowercase ADR vocabulary.
     #[tokio::test]
-    async fn style_and_normalise_are_the_lowercase_adr_vocabulary() {
+    async fn normalise_is_the_lowercase_adr_vocabulary_and_no_style_is_served() {
         use std::collections::BTreeSet;
         let (_, body) = fetch().await;
         let profiles = body["profiles"].as_array().unwrap();
-        let field = |name: &str| -> BTreeSet<&str> {
-            profiles.iter().map(|p| p[name].as_str().unwrap()).collect()
-        };
-        assert_eq!(field("style"), BTreeSet::from(["layered"]));
-        assert_eq!(
-            field("normalise"),
-            BTreeSet::from(["independent", "partition"])
-        );
+        let normalise: BTreeSet<&str> = profiles
+            .iter()
+            .map(|p| p["normalise"].as_str().unwrap())
+            .collect();
+        assert_eq!(normalise, BTreeSet::from(["independent", "partition"]));
+        assert!(profiles.iter().all(|p| p.get("style").is_none()));
         let cdj = &body["profiles"][0];
         assert_eq!(cdj["id"], "cdj-3");
-        assert_eq!(cdj["style"], "layered");
-        assert_eq!(cdj["normalise"], "partition");
+        assert_eq!(cdj["normalise"], "independent");
     }
 
     #[test]
@@ -290,7 +332,7 @@ mod tests {
         let (_, body) = fetch().await;
         assert_eq!(
             ranges(&body, "cdj-3"),
-            ["< 200 Hz", "200 Hz–2.5 kHz", "> 2.5 kHz"]
+            ["< 300 Hz", "180 Hz–1.8 kHz", "> 10 kHz"]
         );
         assert_eq!(
             ranges(&body, "xone-92"),
