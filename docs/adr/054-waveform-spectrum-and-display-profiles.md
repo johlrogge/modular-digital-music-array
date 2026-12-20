@@ -240,6 +240,15 @@ Measured by pixel sampling of Joakim's rekordbox screenshots. Display only; the 
 
 Open, deferred: rekordbox equalises the overview per band and per track, so on Interhemispheric its amber and white are thicker than any fixed gain gives.
 
+### Calibration round 3 (2026-12-20)
+
+Measured from Joakim's rekordbox screenshots. Display only.
+
+- **Outer-band rule.** The outer colour of the zoom is the taller of the low and the mid: if Hl > Hm, 0..Hl in blue, otherwise 0..Hm in light amber; then the dark core at 0.77·Hm, then the white high. Blue shows only as the outer envelope, never as a sliver inside the amber (round 2's draw order did). Blue is visible in 9% of columns on Understanding and 95% on Interhemispheric, matching rekordbox. Generic: a band with a core competes with the first band (the low) for the outer layer; profiles without a core are drawn as before. `zoomLayers` keeps the same layers for every column and gives the loser height 0.
+- **Low zoom gain 1.60** (was 1.40; the other profiles' low-region gains scaled by 1.60/1.40, the exponents unchanged). Slightly hot on bass-heavy material: 27% of blue columns clip against rekordbox's 20%, so 1.5-1.55 is the fallback.
+- **Overview low gain 0.88** (was 1.0), mid 0.41 and high 2.0 unchanged, by region for every profile: the overview reuses the zoom curve, so the low drops to keep the overview match. Median 0.45 unchanged.
+- Still open: the overview's per-band normalisation.
+
 ## Alternatives considered
 
 - **Compute a stored waveform per profile** (option 1, ADR-036's sketch): every new or edited profile means a library-wide recompute. Rejected.

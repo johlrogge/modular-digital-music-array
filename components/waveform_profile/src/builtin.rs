@@ -37,8 +37,9 @@ fn hz(v: f64) -> Hz {
 // screenshots 2026-12-20; the mid was x1.23 in round 1, which measured the dark core), the high gains
 // and all exponents are unchanged.
 // The overview gains (ADR-054, 2026-12-20) are per band region, applied to h(mean E) before the
-// per-track normalisation: low 1.0, mid 0.41, high 2.0.
-const OV_LOW: f64 = 1.0;
+// per-track normalisation: low 0.88 (round 3: the overview reuses the zoom curve, whose low rose by 1.6/1.4),
+// mid 0.41, high 2.0. Round 3 also scaled every low-region zoom gain by 1.60/1.40 (cdj-3 low 1.40 -> 1.60).
+const OV_LOW: f64 = 0.88;
 const OV_MID: f64 = 0.41;
 const OV_HIGH: f64 = 2.0;
 
@@ -189,7 +190,7 @@ pub fn builtins() -> Vec<Profile> {
                     CDJ_BLUE,
                     300.0,
                     Slope::Bw6,
-                    curve(1.40, 0.33, OV_LOW),
+                    curve(1.60, 0.33, OV_LOW),
                 ),
                 with_core(
                     band_pass(
@@ -219,7 +220,7 @@ pub fn builtins() -> Vec<Profile> {
             [265.0, 760.0, 2100.0],
             Slope::Bw12,
             [
-                curve(1.37, 0.32, OV_LOW),
+                curve(1.57, 0.32, OV_LOW),
                 curve(2.93, 0.39, OV_MID),
                 mid_fixed(4.64),
                 curve(6.77, 0.82, OV_HIGH),
@@ -232,7 +233,7 @@ pub fn builtins() -> Vec<Profile> {
             "Xone:92 EQ (bells)",
             Normalise::Independent,
             vec![
-                low_pass("Low", RED, 220.0, Slope::Bw12, curve(1.38, 0.32, OV_LOW)),
+                low_pass("Low", RED, 220.0, Slope::Bw12, curve(1.58, 0.32, OV_LOW)),
                 bell("Low mid", ORANGE, 320.0, 0.7, mid_fixed(2.36)),
                 bell("High mid", GREEN, 1800.0, 0.7, mid_fixed(4.12)),
                 high_pass(
@@ -252,7 +253,7 @@ pub fn builtins() -> Vec<Profile> {
             [500.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.40, 0.34, OV_LOW),
+                curve(1.60, 0.34, OV_LOW),
                 mid_fixed(3.48),
                 curve(6.35, 0.71, OV_HIGH),
             ],
@@ -265,7 +266,7 @@ pub fn builtins() -> Vec<Profile> {
             [500.0, 1100.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.40, 0.34, OV_LOW),
+                curve(1.60, 0.34, OV_LOW),
                 mid_fixed(4.69),
                 mid_fixed(4.57),
                 curve(5.86, 0.69, OV_HIGH),
@@ -278,7 +279,7 @@ pub fn builtins() -> Vec<Profile> {
             [500.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.40, 0.34, OV_LOW),
+                curve(1.60, 0.34, OV_LOW),
                 mid_fixed(3.48),
                 curve(6.35, 0.71, OV_HIGH),
             ],
@@ -290,7 +291,7 @@ pub fn builtins() -> Vec<Profile> {
             [400.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.38, 0.33, OV_LOW),
+                curve(1.58, 0.33, OV_LOW),
                 mid_fixed(3.26),
                 curve(6.21, 0.71, OV_HIGH),
             ],
@@ -303,7 +304,7 @@ pub fn builtins() -> Vec<Profile> {
             [250.0, 3500.0],
             Slope::Lr24,
             [
-                curve(1.35, 0.31, OV_LOW),
+                curve(1.54, 0.31, OV_LOW),
                 curve(1.92, 0.34, OV_MID),
                 curve(6.17, 0.70, OV_HIGH),
             ],
@@ -316,7 +317,7 @@ pub fn builtins() -> Vec<Profile> {
             [250.0, 700.0, 2000.0],
             Slope::Lr24,
             [
-                curve(1.35, 0.31, OV_LOW),
+                curve(1.54, 0.31, OV_LOW),
                 curve(2.42, 0.35, OV_MID),
                 mid_fixed(4.48),
                 curve(5.79, 0.78, OV_HIGH),
@@ -511,17 +512,17 @@ mod tests {
     type Triple = (f64, f64, f64);
 
     /// Every built-in band's (gain, exponent, overview gain) as ADR-054's calibration table lists it
-    /// (2026-12-20 round 2: low/mid zoom gains x1.44/x1.5, overview gains 1.0/0.41/2.0).
+    /// (2026-12-20 round 3: low zoom gains x1.60/1.40 over round 2, overview gains 0.88/0.41/2.0).
     fn curve_table() -> Vec<(&'static str, Vec<Triple>)> {
         vec![
             (
                 "cdj-3",
-                vec![(1.40, 0.33, 1.0), (3.42, 0.45, 0.41), (11.9, 0.70, 2.0)],
+                vec![(1.60, 0.33, 0.88), (3.42, 0.45, 0.41), (11.9, 0.70, 2.0)],
             ),
             (
                 "xone-92",
                 vec![
-                    (1.37, 0.32, 1.0),
+                    (1.57, 0.32, 0.88),
                     (2.93, 0.39, 0.41),
                     (4.64, 0.43, 0.41),
                     (6.77, 0.82, 2.0),
@@ -530,7 +531,7 @@ mod tests {
             (
                 "xone-92-eq",
                 vec![
-                    (1.38, 0.32, 1.0),
+                    (1.58, 0.32, 0.88),
                     (2.36, 0.43, 0.41),
                     (4.12, 0.43, 0.41),
                     (6.95, 0.80, 2.0),
@@ -538,12 +539,12 @@ mod tests {
             ),
             (
                 "xone-24",
-                vec![(1.40, 0.34, 1.0), (3.48, 0.43, 0.41), (6.35, 0.71, 2.0)],
+                vec![(1.60, 0.34, 0.88), (3.48, 0.43, 0.41), (6.35, 0.71, 2.0)],
             ),
             (
                 "xone-24-4",
                 vec![
-                    (1.40, 0.34, 1.0),
+                    (1.60, 0.34, 0.88),
                     (4.69, 0.43, 0.41),
                     (4.57, 0.43, 0.41),
                     (5.86, 0.69, 2.0),
@@ -551,20 +552,20 @@ mod tests {
             ),
             (
                 "xone-23",
-                vec![(1.40, 0.34, 1.0), (3.48, 0.43, 0.41), (6.35, 0.71, 2.0)],
+                vec![(1.60, 0.34, 0.88), (3.48, 0.43, 0.41), (6.35, 0.71, 2.0)],
             ),
             (
                 "xone-px5",
-                vec![(1.38, 0.33, 1.0), (3.26, 0.43, 0.41), (6.21, 0.71, 2.0)],
+                vec![(1.58, 0.33, 0.88), (3.26, 0.43, 0.41), (6.21, 0.71, 2.0)],
             ),
             (
                 "pioneer-classic",
-                vec![(1.35, 0.31, 1.0), (1.92, 0.34, 0.41), (6.17, 0.70, 2.0)],
+                vec![(1.54, 0.31, 0.88), (1.92, 0.34, 0.41), (6.17, 0.70, 2.0)],
             ),
             (
                 "pioneer-v10",
                 vec![
-                    (1.35, 0.31, 1.0),
+                    (1.54, 0.31, 0.88),
                     (2.42, 0.35, 0.41),
                     (4.48, 0.43, 0.41),
                     (5.79, 0.78, 2.0),

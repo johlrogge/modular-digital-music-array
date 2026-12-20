@@ -195,16 +195,31 @@ export const overviewColumnCount = (entries) => Math.max(1, Math.min(OVERVIEW_CO
 /**
  * The layers of one zoom column, back to front, from the bands' heights as fractions of the half strip. Every
  * height is capped by `headroom` (rekordbox's full scale is a fraction of the strip, so it clips and leaves room).
- * A band with a `core` is drawn twice: in full at the very back (its rim), and its core (that fraction of its
- * height, in the core's colour) in the band's own place in the order, so the bands before it cover the rim and the
- * core shows in front of them. Bands without a core are one layer each, in band order.
+ * Without any core every band is one layer, in band order. With cores (calibration round 3) the first band (the
+ * low) and the cored bands compete for the outer layer: the taller is drawn in full, the other gets height 0 (the
+ * layers are the same for every column), so the low shows only as the outer envelope, never as a sliver. Then each
+ * core (that fraction of its band's height, in the core's colour), then the remaining bands in order.
  * @param {number[]} heights per display band, from layeredHeights
  * @param {{ core?: { fraction: number, colour: string } | null }[]} bands the profile's bands
  * @param {number} headroom the profile's zoom_headroom
  * @returns {{ band: number, core: boolean, h: number }[]}
  */
 export function zoomLayers(heights, bands, headroom) {
-  const rims = bands.flatMap((b, d) => (b.core ? [{ band: d, core: false, h: heights[d] * headroom }] : []));
-  const rest = bands.map((b, d) => ({ band: d, core: !!b.core, h: heights[d] * headroom * (b.core ? b.core.fraction : 1) }));
-  return [...rims, ...rest];
+  const h = (/** @type {number} */ d) => heights[d] * headroom;
+  const cored = bands.some((b) => b.core);
+  if (!cored || bands[0].core) {
+    const rims = bands.flatMap((b, d) => (b.core ? [{ band: d, core: false, h: h(d) }] : []));
+    const rest = bands.map((b, d) => ({ band: d, core: !!b.core, h: h(d) * (b.core ? b.core.fraction : 1) }));
+    return [...rims, ...rest];
+  }
+  // The outer colour is the taller of the first band (the low) and the bands with a core: the layer structure
+  // stays the same for every column (the draw goes layer by layer), the loser has height 0.
+  const tallest = Math.max(...bands.flatMap((b, d) => (b.core ? [h(d)] : [])));
+  const lowOuter = h(0) > tallest;
+  const outer = [
+    { band: 0, core: false, h: lowOuter ? h(0) : 0 },
+    ...bands.flatMap((b, d) => (b.core ? [{ band: d, core: false, h: lowOuter ? 0 : h(d) }] : [])),
+  ];
+  const rest = bands.flatMap((b, d) => (d === 0 ? [] : [{ band: d, core: !!b.core, h: h(d) * (b.core ? b.core.fraction : 1) }]));
+  return [...outer, ...rest];
 }
