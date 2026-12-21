@@ -30,6 +30,7 @@
 
 use library_ipc_client::{Bpm, ContentHash, PlaylistName, TrackInfo};
 use music_facts::BeatGrid;
+use music_primitives::{BEAT_TOLERANCE_NS, COPY_TOLERANCE_NS};
 use playlist_import::SanitizedPlaylistName;
 use rekordbox_import_report::{
     MissingEntry, MissingReason, NameCollision, SkipKind, SkippedPlaylist, TrackRef,
@@ -95,8 +96,9 @@ pub struct Summary {
     pub shared_groups: usize,
     /// Library tracks whose rekordbox copies disagree on the grid; no grid is imported.
     pub grid_conflicts: usize,
-    /// Matched tracks with a variable tempo (several TEMPO anchors that the first
-    /// anchor's grid does not reproduce); their grid is not imported.
+    /// Library tracks with a variable-tempo copy (beats that no one constant lattice has, or
+    /// several TEMPO anchors that the first anchor's grid does not reproduce); their grid is
+    /// not imported. Counted in library tracks like the conflicts.
     pub variable_tempos: usize,
 }
 
@@ -134,6 +136,8 @@ pub enum GridChoice<'a> {
         /// How far into the track the input's beats reach, in ms (its last beat): what a grid
         /// is compared over (ADR-069 §5).
         span_ms: i64,
+        /// Which copy this is, and the copies within 2 ms of it that it stands for.
+        copies: Copies,
     },
     /// Two or more distinct grids: none is written. The rekordbox tracks that
     /// have a grid, in collection order.
@@ -142,6 +146,104 @@ pub enum GridChoice<'a> {
     /// first anchor's grid would be a truncation): no grid is written, whatever the
     /// other copies say. The variable copies, in collection order.
     Variable(Vec<VariableCopy<'a>>),
+}
+
+impl<'a> GridChoice<'a> {
+    /// The choice to use when the library already holds a grid that is a merged copy's and not
+    /// the kept copy's: that copy is the survivor, so what is stored is not written over
+    /// (ADR-069 §4). `base` is rekordbox's stored grid (what the last import wrote), `shown` the
+    /// grid the library shows: the copy that matches `base` is preferred, then the one that
+    /// matches `shown`, whatever order the copies came in. None when nothing needs to change.
+    pub(crate) fn preferring(
+        &self,
+        base: Option<&BeatGrid>,
+        shown: Option<&BeatGrid>,
+        precision: crate::precision::Precision,
+    ) -> Option<GridChoice<'a>> {
+        let Self::Write {
+            span_ms, copies, ..
+        } = self
+        else {
+            return None;
+        };
+        let kept = copies.kept.as_ref()?;
+        // The kept copy first, then the others (by track id).
+        let held_by = |held: &BeatGrid| {
+            let candidates = std::iter::once((None, kept)).chain(
+                copies
+                    .merged
+                    .iter()
+                    .enumerate()
+                    .map(|(at, c)| (Some(at), c)),
+            );
+            let mut matching = candidates.filter(|(_, c)| {
+                crate::grid::same_incoming(held, &c.grid, c.legacy_downbeat_ms, precision, *span_ms)
+            });
+            matching.next().map(|(at, _)| at)
+        };
+        // The first of base and shown that any copy matches decides.
+        let at = [base, shown].into_iter().flatten().find_map(held_by)??;
+        let mut merged = copies.merged.clone();
+        let chosen = std::mem::replace(&mut merged[at], kept.clone());
+        Some(Self::Write {
+            grid: chosen.grid,
+            legacy_downbeat_ms: chosen.legacy_downbeat_ms,
+            span_ms: *span_ms,
+            copies: Copies {
+                kept: Some(chosen),
+                merged,
+                count: copies.count,
+            },
+        })
+    }
+}
+
+/// One copy of a library track that has a grid: the grid it would write, with the notes the
+/// report gives of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyChoice {
+    /// The rekordbox track id of the copy.
+    pub track_id: u32,
+    pub grid: BeatGrid,
+    pub legacy_downbeat_ms: Option<i32>,
+    /// Its fitted tempo differs from the stated one by more than [`TEMPO_NOTE_BPM`].
+    pub tempo_note: Option<String>,
+}
+
+/// The copies of a library track that are one grid by [`COPY_TOLERANCE_NS`] but not the very
+/// same beats (ADR-069 §4): the copy whose grid is written, and the others it stands for.
+/// Empty (the default) for a single copy, or copies with the very same grid.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Copies {
+    /// The copy written; none when there is one copy only.
+    pub kept: Option<CopyChoice>,
+    /// The other copies with a grid of their own, merged into it, by track id.
+    pub merged: Vec<CopyChoice>,
+    /// How many copies of the library track had a grid, all of them (copies with the very same
+    /// grid count; they are not in `merged`).
+    pub count: usize,
+}
+
+/// A fitted tempo this far from the stated one (BPM) is worth a note: the measured worst is
+/// 0.076.
+pub const TEMPO_NOTE_BPM: f64 = 0.1;
+
+impl Copies {
+    /// What the report row says of the choice: the copies merged and the one kept, and a tempo
+    /// that differs from the stated one by more than [`TEMPO_NOTE_BPM`].
+    pub fn note(&self) -> Option<String> {
+        let kept = self.kept.as_ref()?;
+        let merge = (!self.merged.is_empty()).then(|| {
+            // What `COPY_TOLERANCE_NS` allows over one copy's own `BEAT_TOLERANCE_NS`, in ms.
+            let ms = (COPY_TOLERANCE_NS - BEAT_TOLERANCE_NS) / 1_000_000;
+            format!(
+                "{} copies within {ms} ms, kept #{}",
+                self.count, kept.track_id
+            )
+        });
+        let notes: Vec<String> = merge.into_iter().chain(kept.tempo_note.clone()).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
 }
 
 /// A rekordbox track whose several TEMPO anchors are not one constant grid.
@@ -171,20 +273,21 @@ struct CopyGrid {
     constant: ConstantGrid,
     /// The ms of its beats (a stick's, or an XML's anchors).
     times: Vec<i64>,
+    /// The note of its fitted tempo against the stated one, if it has one.
+    tempo_note: Option<String>,
 }
 
 impl CopyGrid {
-    /// Whether two copies are the same grid: each lattice has the other's beats on their very
-    /// ms (a few nBPM apart is the same grid to a listener), and the bars are the same bars
-    /// (rekordbox says nothing of phrases, so one's beat 1 is a bar start of the other, at
-    /// ms precision). Not a comparison in fine units: two stick copies of one track whose beat
-    /// lists differ by a ms or an nBPM do not disagree.
+    /// Whether two copies are the same grid: each lattice has the other's beats to within
+    /// [`COPY_TOLERANCE_NS`] (a few nBPM apart, or the whole grid a ms later, is the same grid to
+    /// a listener), and the bars are the same bars (rekordbox says nothing of phrases, so one's
+    /// beat 1 is a bar start of the other, to within that). Not a comparison in fine units: two
+    /// stick copies of one track whose beat lists differ by a ms or an nBPM do not disagree.
     fn same_as(&self, other: &Self) -> bool {
         let (a, b) = (&self.constant.lattice, &other.constant.lattice);
-        a.reproduces(&other.times)
-            && b.reproduces(&self.times)
-            && a.beats_per_bar() == b.beats_per_bar()
-            && (a.bar_phase_offset_ms(b) == 0 || b.bar_phase_offset_ms(a) == 0)
+        a.reproduces_within(&other.times, COPY_TOLERANCE_NS)
+            && b.reproduces_within(&self.times, COPY_TOLERANCE_NS)
+            && a.same_bars_within(b, COPY_TOLERANCE_NS)
     }
 }
 
@@ -199,6 +302,7 @@ fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
         TempoKind::Constant(constant) => TrackGrid::Grid(CopyGrid {
             fact: rekordbox_roundtrip::grid_from_constant(&constant),
             legacy_downbeat_ms: rekordbox_roundtrip::legacy_stick_downbeat_ms(&constant),
+            tempo_note: tempo_note(track, &constant),
             constant,
             times: track.tempo.beat_times_ms(),
         }),
@@ -208,6 +312,14 @@ fn track_grid(track: &RekordboxTrack) -> TrackGrid<'_> {
             first_anchor_grid: first_anchor_grid(track),
         }),
     }
+}
+
+/// The note of a grid whose tempo the beats decided and that is far from the stated one.
+fn tempo_note(track: &RekordboxTrack, constant: &ConstantGrid) -> Option<String> {
+    let stated = f64::from(track.tempo.first_anchor()?.bpm?);
+    let fitted = constant.lattice.nano_bpm().get() as f64 / 1e9;
+    ((fitted - stated).abs() > TEMPO_NOTE_BPM)
+        .then(|| format!("tempo {fitted:.3} from the beats, stated {stated:.2}"))
 }
 
 pub(crate) fn variable_deviation(track: &RekordboxTrack) -> Option<Deviation> {
@@ -240,15 +352,45 @@ pub fn choose_grid<'a>(copies: &[&'a RekordboxTrack]) -> GridChoice<'a> {
     }
     match distinct.as_slice() {
         [] => GridChoice::Keep,
-        [one] => GridChoice::Write {
-            grid: one.fact,
-            legacy_downbeat_ms: one.legacy_downbeat_ms,
-            span_ms: grids
+        [_] => {
+            // The copies are one grid: the one with the most beats is written (the most
+            // evidence), else the lowest track id, so the choice is the same however the
+            // copies are ordered. A stored grid that is another copy's is preferred to it
+            // later, where the stored grid is known (`GridChoice::preferring`).
+            let choice = |(track, grid): &(&RekordboxTrack, CopyGrid)| CopyChoice {
+                track_id: track.track_id,
+                grid: grid.fact,
+                legacy_downbeat_ms: grid.legacy_downbeat_ms,
+                tempo_note: grid.tempo_note.clone(),
+            };
+            let Some(kept) = grids
                 .iter()
-                .flat_map(|(_, grid)| grid.times.iter().copied())
-                .max()
-                .unwrap_or(0),
-        },
+                .max_by_key(|(track, grid)| (grid.times.len(), std::cmp::Reverse(track.track_id)))
+                .map(choice)
+            else {
+                return GridChoice::Keep;
+            };
+            let mut merged: Vec<CopyChoice> = grids
+                .iter()
+                .map(choice)
+                .filter(|other| other.grid != kept.grid)
+                .collect();
+            merged.sort_by_key(|c| c.track_id);
+            GridChoice::Write {
+                grid: kept.grid,
+                legacy_downbeat_ms: kept.legacy_downbeat_ms,
+                span_ms: grids
+                    .iter()
+                    .flat_map(|(_, grid)| grid.times.iter().copied())
+                    .max()
+                    .unwrap_or(0),
+                copies: Copies {
+                    kept: Some(kept),
+                    merged,
+                    count: grids.len(),
+                },
+            }
+        }
         _ => GridChoice::Conflict(grids.into_iter().map(|(t, _)| t).collect()),
     }
 }
@@ -264,22 +406,21 @@ pub fn grid_choices<'r, 'a>(results: &'r Results<'a>) -> HashMap<&'r ContentHash
 
 pub fn summarize(results: &Results<'_>) -> Summary {
     let groups = matched_by_hash(results);
+    // Both grid counts are of library tracks, decided once from all their copies.
+    let choices: Vec<GridChoice<'_>> = groups.values().map(|g| choose_grid(g)).collect();
     let mut summary = Summary {
         shared_groups: groups.values().filter(|g| g.len() >= 2).count(),
-        grid_conflicts: groups
-            .values()
-            .filter(|g| matches!(choose_grid(g), GridChoice::Conflict(_)))
+        grid_conflicts: choices
+            .iter()
+            .filter(|c| matches!(c, GridChoice::Conflict(_)))
+            .count(),
+        variable_tempos: choices
+            .iter()
+            .filter(|c| matches!(c, GridChoice::Variable(_)))
             .count(),
         ..Summary::default()
     };
-    for (track, result) in results {
-        if matches!(
-            result,
-            MatchResult::Definitive(..) | MatchResult::Weak { .. }
-        ) && variable_deviation(track).is_some()
-        {
-            summary.variable_tempos += 1;
-        }
+    for (_, result) in results {
         match result {
             MatchResult::Definitive(hash, _) | MatchResult::Weak { hash, .. }
                 if groups[hash].len() >= 2 =>
@@ -918,6 +1059,15 @@ fn cell(text: &str) -> String {
     text.replace(['\t', '\r', '\n'], " ")
 }
 
+/// How many rows of the grids-only re-read have `verdict`: the one count of them, for the console
+/// and the report file alike ([`grid_report_tsv`] lists exactly these rows).
+pub fn count_verdict(
+    rows: &[rekordbox_import_report::GridRow],
+    verdict: rekordbox_import_report::GridVerdict,
+) -> usize {
+    rows.iter().filter(|row| row.verdict == verdict).count()
+}
+
 /// The report file of the grids-only re-read, tab-separated, one row per track: the artist and
 /// title, the case, the old and the new grid, the largest drift of a beat, whether a user's grid
 /// exists, and the cues on beats with the largest shift. The same data as the lines of
@@ -928,12 +1078,12 @@ pub fn grid_report_tsv(rows: &[rekordbox_import_report::GridRow]) -> String {
         view.as_ref().map(grid_view_words).unwrap_or_default()
     };
     let mut tsv = String::from(
-        "artist\ttitle\tcase\told_grid\tnew_grid\tmax_drift_ms\tuser_grid\tcues_on_beat\tmax_cue_shift_ms\n",
+        "artist\ttitle\tcase\told_grid\tnew_grid\tmax_drift_ms\tuser_grid\tcues_on_beat\tmax_cue_shift_ms\tnote\n",
     );
     for row in rows {
         let drift = row.drift_ms.map(|ms| ms.to_string()).unwrap_or_default();
         tsv.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{drift}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{drift}\t{}\t{}\t{}\t{}\n",
             cell(row.track.artist.as_deref().unwrap_or_default()),
             cell(&row.track.title),
             grid_case_name(row.verdict),
@@ -941,7 +1091,8 @@ pub fn grid_report_tsv(rows: &[rekordbox_import_report::GridRow]) -> String {
             cell(&view(&row.new)),
             if row.user_grid { "yes" } else { "no" },
             row.cues_on_beat,
-            row.cue_shift_ms
+            row.cue_shift_ms,
+            cell(row.note.as_deref().unwrap_or_default())
         ));
     }
     tsv
@@ -1516,10 +1667,12 @@ mod tests {
             grid,
             legacy_downbeat_ms: None,
             span_ms: 0,
+            copies: Copies::default(),
         }
     }
 
-    /// `choice` without how far into the track its beats reach, which these tests do not state.
+    /// `choice` without how far into the track its beats reach, nor which copy it is, which
+    /// these tests do not state.
     fn spanless(choice: GridChoice<'_>) -> GridChoice<'_> {
         match choice {
             GridChoice::Write {
@@ -1530,6 +1683,7 @@ mod tests {
                 grid,
                 legacy_downbeat_ms,
                 span_ms: 0,
+                copies: Copies::default(),
             },
             other => other,
         }
@@ -1663,10 +1817,9 @@ mod tests {
             reason.contains("anchor 2 is not on one constant beat grid"),
             "{reason}"
         );
-        assert!(
-            reason.contains("worst offset") && reason.contains("ms from the best constant grid"),
-            "{reason}"
-        );
+        // An XML's anchors are 100 ms off the stated tempo's grid, which a lattice at another
+        // tempo could have: no offset to name.
+        assert!(!reason.contains("worst offset"), "{reason}");
         let summary = summarize(&results);
         assert_eq!(summary.variable_tempos, 1);
         assert_eq!(summary.total(), 1, "an annotation, not a class");
@@ -1707,6 +1860,7 @@ mod tests {
                 earlier_beat: None,
             },
             times: (0..count).map(|n| lattice.beat_ms(n)).collect(),
+            tempo_note: None,
         }
     }
 
@@ -1763,16 +1917,367 @@ mod tests {
     #[test]
     fn stick_copies_that_do_not_reproduce_each_other_conflict() {
         let one = stick_copy(1, stick_beats(81_216_600_000, 100));
-        // The same track with its first beat 2 ms later.
+        // The same track with its first beat 4 ms later (up to 2 ms is a merge, see `copies`).
         let mut later = stick_beats(81_216_600_000, 100);
         for beat in &mut later {
-            beat.time_ms += 2;
+            beat.time_ms += 4;
         }
         let other = stick_copy(2, later);
         assert!(matches!(
             choose_grid(&[&one, &other]),
             GridChoice::Conflict(ref copies) if copies.len() == 2
         ));
+    }
+
+    /// The beats a stick lists for a real lattice at `nano` nBPM from `first_ns`, `count` of them,
+    /// moved `shift_ms` later and `noise` (ns) off, at a stated `centi`, bar positions from 1.
+    fn shifted_stick_beats(
+        first_ns: i64,
+        nano: u64,
+        count: i64,
+        shift_ms: u32,
+        centi: u32,
+    ) -> Vec<rekordbox_xml::xml::StickBeat> {
+        let lattice = music_primitives::BeatGrid::from_fine(
+            first_ns,
+            music_primitives::NanoBpm::new(nano).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        );
+        (0..count)
+            .map(|n| rekordbox_xml::xml::StickBeat {
+                time_ms: lattice.beat_ms(n) as u32 + shift_ms,
+                bar_position: (n % 4 + 1) as u8,
+                tempo_centi: centi,
+            })
+            .collect()
+    }
+
+    mod copies {
+        use super::*;
+        use pretty_assertions::assert_eq;
+        use proptest::prelude::*;
+
+        /// The real beat list of a copy on the stick (ms only, in order), read from its fixture.
+        fn real(text: &str, centi: u32, id: u32, first_bar: usize) -> RekordboxTrack {
+            stick_from_bar(
+                text.split_whitespace().map(|ms| ms.parse().unwrap()),
+                centi,
+                id,
+                first_bar,
+            )
+        }
+
+        /// Sunburst's two real copies at 132 BPM: #451 (865 beats) and #876 (863 beats), one to
+        /// two ms apart along the whole track.
+        fn sunburst(id: u32) -> RekordboxTrack {
+            let text = if id == 451 {
+                include_str!("../../music_primitives/tests/fixtures/sunburst_451_beat_ms.txt")
+            } else {
+                include_str!("../../music_primitives/tests/fixtures/sunburst_876_beat_ms.txt")
+            };
+            real(text, 13_200, id, 1)
+        }
+
+        /// Something Blue's two real copies at 124 BPM: #369 (1153 beats, the first on bar
+        /// position 2) and #880 (1152 beats, the first on bar position 1).
+        fn something_blue(id: u32) -> RekordboxTrack {
+            if id == 369 {
+                let text = include_str!(
+                    "../../music_primitives/tests/fixtures/something_blue_369_beat_ms.txt"
+                );
+                real(text, 12_400, id, 2)
+            } else {
+                let text = include_str!(
+                    "../../music_primitives/tests/fixtures/something_blue_880_beat_ms.txt"
+                );
+                real(text, 12_400, id, 1)
+            }
+        }
+
+        fn stick_of(beats: impl Iterator<Item = u32>, centi: u32, id: u32) -> RekordboxTrack {
+            stick_from_bar(beats, centi, id, 1)
+        }
+
+        /// The beats of a stick whose first beat is on bar position `first_bar`.
+        fn stick_from_bar(
+            beats: impl Iterator<Item = u32>,
+            centi: u32,
+            id: u32,
+            first_bar: usize,
+        ) -> RekordboxTrack {
+            stick_copy(
+                id,
+                beats
+                    .enumerate()
+                    .map(|(n, time_ms)| rekordbox_xml::xml::StickBeat {
+                        time_ms,
+                        bar_position: ((n + first_bar - 1) % 4 + 1) as u8,
+                        tempo_centi: centi,
+                    })
+                    .collect(),
+            )
+        }
+
+        /// How far each lattice is from the other copy's raw beats (the larger of the two, to
+        /// 10 µs) on the real lists: the probe measured 2.18 ms for Sunburst and 2.23 ms for
+        /// Something Blue. Both are over the old 1.75 ms and within `COPY_TOLERANCE_NS`.
+        #[test]
+        fn the_real_pairs_are_further_apart_than_1_75_ms_and_within_the_copy_tolerance() {
+            for (name, a, b, probe_ns) in [
+                ("Sunburst", sunburst(451), sunburst(876), 2_180_000),
+                (
+                    "Something Blue",
+                    something_blue(369),
+                    something_blue(880),
+                    2_230_000,
+                ),
+            ] {
+                let (TrackGrid::Grid(x), TrackGrid::Grid(y)) = (track_grid(&a), track_grid(&b))
+                else {
+                    panic!("grids expected");
+                };
+                let near = |t: i64| {
+                    x.constant.lattice.reproduces_within(&y.times, t)
+                        && y.constant.lattice.reproduces_within(&x.times, t)
+                };
+                let measured = (0..)
+                    .map(|k| k * 10_000)
+                    .find(|t| near(*t))
+                    .expect("within the copy tolerance");
+                assert!(
+                    measured > BEAT_TOLERANCE_NS + 1_000_000,
+                    "{name}: {measured} ns"
+                );
+                assert!(measured <= COPY_TOLERANCE_NS, "{name}: {measured} ns");
+                assert!(
+                    (measured - probe_ns).abs() <= 50_000,
+                    "{name}: measured {measured} ns, the probe said {probe_ns} ns"
+                );
+            }
+        }
+
+        /// Sunburst's and Something Blue's copies, which the probe measured 2.18 and 2.23 ms
+        /// apart, merge at 2.75 ms (and did not at 1.75): kept is the copy with more beats.
+        #[test]
+        fn sunburst_and_something_blue_merge_keeping_the_longer_list() {
+            for (a, b, kept) in [
+                (sunburst(451), sunburst(876), 451),
+                // (#369's grid starts at its first downbeat, so it has 1150 beats to #880's 1152)
+                (something_blue(369), something_blue(880), 880),
+            ] {
+                let note = written(&choose_grid(&[&a, &b]))
+                    .expect("merged, not a conflict")
+                    .1;
+                assert_eq!(
+                    note.as_deref(),
+                    Some(format!("2 copies within 2 ms, kept #{kept}").as_str())
+                );
+            }
+        }
+
+        /// A grid stored from a fit (on the ms with a free tempo, as Obsidian; within the
+        /// tolerance, as Depth and Mutual Core) and the same stick beats read again: the grid
+        /// is the same, `Unchanged`, not a write and not an edit in rekordbox (no churn).
+        #[test]
+        fn the_same_stick_beats_fitted_again_leave_the_stored_grid_unchanged() {
+            let precision = crate::precision::Precision::STICK;
+            for (text, centi) in [
+                (
+                    include_str!("../../music_primitives/tests/fixtures/obsidian_beat_ms.txt"),
+                    15_376,
+                ),
+                (
+                    include_str!("../../music_primitives/tests/fixtures/mutual_core_beat_ms.txt"),
+                    10_300,
+                ),
+                (
+                    include_str!("../../music_primitives/tests/fixtures/depth_beat_ms.txt"),
+                    12_800,
+                ),
+            ] {
+                let beats = || text.split_whitespace().map(|ms| ms.parse::<u32>().unwrap());
+                let first = stick_of(beats(), centi, 1);
+                let again = stick_of(beats(), centi, 1);
+                let (stored, _) = written(&choose_grid(&[&first])).expect("one grid");
+                let choice = choose_grid(&[&again]);
+                let action = crate::grid::plan_grid_action(
+                    &mut std::collections::HashSet::new(),
+                    &hash("sha256:one"),
+                    &choice,
+                    Some(&stored),
+                    Some(&stored),
+                    precision,
+                );
+                assert_eq!(action, crate::grid::GridAction::Unchanged, "{centi}");
+            }
+        }
+
+        fn written(choice: &GridChoice<'_>) -> Option<(BeatGrid, Option<String>)> {
+            match choice {
+                GridChoice::Write { grid, copies, .. } => Some((*grid, copies.note())),
+                _ => None,
+            }
+        }
+
+        /// Copies one to two ms apart are one grid (the probe: the next-smallest real shifts are
+        /// 10 ms or more). The copy kept is the one with the most beats, however they are
+        /// ordered, and the row says so.
+        #[test]
+        fn sunburst_copies_one_to_two_ms_apart_are_merged_keeping_the_one_with_most_beats() {
+            let (a, b) = (sunburst(451), sunburst(876));
+            let one = choose_grid(&[&a, &b]);
+            let other = choose_grid(&[&b, &a]);
+            let (grid, note) = written(&one).expect("one grid, not a conflict");
+            assert_eq!(note.as_deref(), Some("2 copies within 2 ms, kept #451"));
+            assert_eq!(one, other, "the same whichever copy comes first");
+            // The kept grid is #451's own.
+            let GridChoice::Write { copies, .. } = &one else {
+                unreachable!()
+            };
+            assert_eq!(copies.kept.as_ref().map(|c| c.track_id), Some(451));
+            assert_eq!(
+                copies.merged.iter().map(|c| c.track_id).collect::<Vec<_>>(),
+                [876]
+            );
+            assert_eq!(copies.kept.as_ref().map(|c| c.grid), Some(grid));
+        }
+
+        /// A grid whose tempo the beats decided far (over 0.1 BPM) from the stated one says so on
+        /// its row; one near it does not (the measured worst is 0.076).
+        #[test]
+        fn a_tempo_far_from_the_stated_one_is_noted() {
+            let note = |nano, centi| {
+                let copy = stick_copy(7, shifted_stick_beats(500_000_000, nano, 200, 0, centi));
+                written(&choose_grid(&[&copy])).expect("one grid").1
+            };
+            assert_eq!(
+                note(125_000_000_000, 12_000).as_deref(),
+                Some("tempo 125.000 from the beats, stated 120.00")
+            );
+            assert_eq!(
+                note(120_050_000_000, 12_000),
+                None,
+                "0.05 BPM is not worth a note"
+            );
+        }
+
+        /// With the very same beats, the lowest track id is kept (and nothing is merged).
+        #[test]
+        fn copies_with_the_same_beats_keep_the_lowest_track_id_and_say_nothing() {
+            let (a, b) = (
+                sunburst(876),
+                RekordboxTrack {
+                    track_id: 10,
+                    ..sunburst(876)
+                },
+            );
+            let GridChoice::Write { copies, .. } = choose_grid(&[&b, &a]) else {
+                panic!("one grid expected");
+            };
+            assert_eq!(copies.kept.as_ref().map(|c| c.track_id), Some(10));
+            assert_eq!(copies.note(), None);
+        }
+
+        /// When the library holds the grid of the copy that has fewer beats, that copy is the
+        /// survivor: what is stored is not written over.
+        #[test]
+        fn the_copy_the_library_already_holds_is_the_survivor() {
+            let (a, b) = (sunburst(451), sunburst(876));
+            let choice = choose_grid(&[&a, &b]);
+            let GridChoice::Write { copies, .. } = &choice else {
+                panic!("one grid expected");
+            };
+            let stored = copies.merged[0].grid;
+            let precision = crate::precision::Precision::STICK;
+            let preferred = choice
+                .preferring(Some(&stored), None, precision)
+                .expect("the other copy is the stored one");
+            let (grid, note) = written(&preferred).unwrap();
+            assert_eq!(grid, stored);
+            assert_eq!(note.as_deref(), Some("2 copies within 2 ms, kept #876"));
+            // Nothing to prefer when the stored grid is the kept copy's.
+            let kept = copies.kept.as_ref().unwrap().grid;
+            assert_eq!(choice.preferring(Some(&kept), None, precision), None);
+        }
+
+        /// The copy that matches rekordbox's stored grid (`base`) wins over the one that matches
+        /// the shown grid, whichever order the copies came in.
+        #[test]
+        fn the_stored_rekordbox_grid_is_preferred_to_the_shown_one_whatever_the_order() {
+            let (a, b, c) = (
+                stick_of((0..300u32).map(|n| (n * 120_000 + 132) / 264), 13_200, 30),
+                stick_of(
+                    (0..300u32).map(|n| (n * 120_000 + 132) / 264 + 1),
+                    13_200,
+                    20,
+                ),
+                stick_of(
+                    (0..300u32).map(|n| (n * 120_000 + 132) / 264 + 2),
+                    13_200,
+                    10,
+                ),
+            );
+            let precision = crate::precision::Precision::STICK;
+            fn grids<'a>(copies: &[&'a RekordboxTrack]) -> (GridChoice<'a>, Vec<CopyChoice>) {
+                let choice = choose_grid(copies);
+                let GridChoice::Write { copies, .. } = &choice else {
+                    panic!("one grid expected: {choice:?}");
+                };
+                let mut all: Vec<_> = copies.kept.iter().chain(&copies.merged).cloned().collect();
+                all.sort_by_key(|c| c.track_id);
+                (choice.clone(), all)
+            }
+            let (first, all) = grids(&[&a, &b, &c]);
+            let (second, _) = grids(&[&c, &a, &b]);
+            let by_id = |id| all.iter().find(|c| c.track_id == id).unwrap().grid;
+            // base matches #30, shown matches #10: #30's grid is the survivor.
+            let (base, shown) = (by_id(30), by_id(10));
+            for choice in [&first, &second] {
+                let preferred = choice
+                    .preferring(Some(&base), Some(&shown), precision)
+                    .unwrap_or_else(|| choice.clone());
+                assert_eq!(written(&preferred).unwrap().0, base);
+            }
+        }
+
+        fn is_one_grid(
+            a: Vec<rekordbox_xml::xml::StickBeat>,
+            b: Vec<rekordbox_xml::xml::StickBeat>,
+        ) -> bool {
+            let (one, two) = (stick_copy(1, a), stick_copy(2, b));
+            match choose_grid(&[&one, &two]) {
+                GridChoice::Write { .. } => true,
+                GridChoice::Conflict(_) => false,
+                other => panic!("a grid or a conflict expected: {other:?}"),
+            }
+        }
+
+        proptest! {
+            /// Two copies of a track one ms apart over the whole grid (Ängarna) are one grid;
+            /// 20 ms apart, or at half or double the tempo, are two.
+            #[test]
+            fn a_whole_grid_shifted_a_ms_is_the_same_grid_and_a_big_shift_is_not(
+                first_ns in 0i64..3_000_000_000,
+                centi in 9_000u32..=17_500,
+                drift in -4_999_999i64..=4_999_999,
+                count in 40i64..=600,
+            ) {
+                let nano = u64::from(centi) * 10_000_000;
+                let nano = u64::try_from(i64::try_from(nano).unwrap() + drift).unwrap();
+                let beats = |shift| shifted_stick_beats(first_ns, nano, count, shift, centi);
+                prop_assert!(is_one_grid(beats(0), beats(0)));
+                prop_assert!(is_one_grid(beats(0), beats(1)), "1 ms");
+                prop_assert!(is_one_grid(beats(1), beats(0)), "1 ms, the other way");
+                prop_assert!(is_one_grid(beats(0), beats(2)), "2 ms");
+                prop_assert!(!is_one_grid(beats(0), beats(4)), "4 ms");
+                prop_assert!(!is_one_grid(beats(0), beats(20)), "20 ms");
+                // Half the tempo has every second beat of the other, and not the beats between.
+                let half = shifted_stick_beats(first_ns, nano / 2, count, 0, centi / 2);
+                prop_assert!(!is_one_grid(beats(0), half), "half the tempo");
+                let double = shifted_stick_beats(first_ns, nano * 2, count, 0, centi * 2);
+                prop_assert!(!is_one_grid(beats(0), double), "double the tempo");
+            }
+        }
     }
 
     /// A stick's deviation names the beat by its number in rekordbox's list (beats with no

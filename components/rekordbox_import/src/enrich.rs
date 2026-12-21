@@ -482,6 +482,15 @@ impl Enricher<'_> {
             // The current facts; when they cannot be fetched everything is written.
             let fetched = self.library.get_track(entity);
             let existing = fetched.as_ref().ok();
+            // Copies of the track that are one grid within 2 ms: the one the library already
+            // holds survives, else the one with the most beats (ADR-069 §4).
+            let base = last_import_grid(existing);
+            let preferred = choice.preferring(
+                base.as_ref(),
+                existing.and_then(|t| t.beat_grid.as_ref()),
+                self.input.precision,
+            );
+            let choice = preferred.as_ref().unwrap_or(choice);
 
             let grid_action = if self.mode.is_grids_only() {
                 // The grids-only re-read: the evidence gate decides, and the row says what.

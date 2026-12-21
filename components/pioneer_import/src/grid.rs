@@ -171,7 +171,7 @@ mod tests {
     #[rstest]
     #[case::tempo_change(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_450, 4, 13_333), (1_900, 1, 13_333)], 3, DeviationCause::Bpm)]
     #[case::bar_position_break(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 1, 12_000)], 2, DeviationCause::BarPosition)]
-    #[case::two_ms_of_drift(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_502, 4, 12_000), (2_002, 1, 12_000)], 4, DeviationCause::OffGrid)]
+    #[case::three_ms_of_drift(&[(0, 1, 12_000), (500, 2, 12_000), (1_000, 3, 12_000), (1_503, 4, 12_000), (2_003, 1, 12_000)], 4, DeviationCause::OffGrid)]
     #[case::one_ms_either_way_is_not_the_same_ms(&[(0, 1, 12_000), (501, 2, 12_000), (999, 3, 12_000)], 1, DeviationCause::OffGrid)]
     fn beats_off_the_lattice_are_variable(
         #[case] spec: &[(u32, u16, u32)],
@@ -265,6 +265,8 @@ mod tests {
     proptest! {
         /// Whatever tempo rekordbox really used (within its stated hundredth) and however it
         /// rounds, a track is constant and the grid has every beat on rekordbox's millisecond.
+        /// The stated tempo is the grid's when it is feasible, and the beats' own where it is
+        /// not (within a hundredth of the stated one: the real tempo is within its hundredth).
         #[test]
         fn a_track_rekordbox_beat_by_beat_is_constant_and_reproduced(
             first_ns in 0i64..3_000_000_000,
@@ -279,10 +281,51 @@ mod tests {
                     "not constant: {first_ns} {centi} {drift} {count} {floored}"
                 )));
             };
+            // Every beat on rekordbox's very ms: exact-on-the-ms always wins.
             for (n, beat) in spec.iter().enumerate() {
                 prop_assert_eq!(constant.lattice.beat_ms(n as i64), i64::from(beat.0));
             }
-            prop_assert_eq!(constant.lattice.bpm().as_hundredths(), centi);
+            // The stated tempo when it fits on the ms (see `fit_beats_stated`); else the beats'
+            // own: for a short list that is anywhere they allow (the stated BPM stays the label
+            // through the BPM fact), for a long one within a hundredth of the real tempo.
+            if count >= 300 {
+                prop_assert!(constant.lattice.bpm().as_hundredths().abs_diff(centi) <= 1);
+            }
+        }
+
+        /// Noise of up to ±0.25 ms around the rounding (rekordbox's PQTZ is not a clean
+        /// rounding of one lattice) is still one constant grid, every beat within 0.75 ms.
+        #[test]
+        fn a_track_with_noise_around_the_rounding_is_constant_within_the_tolerance(
+            first_ns in 0i64..3_000_000_000,
+            centi in 6_000u32..=20_000,
+            drift in -4_999_999i64..=4_999_999,
+            noise in prop::collection::vec(-250_000i64..=250_000, 8..500),
+        ) {
+            let nano = u64::try_from(i64::from(centi) * 10_000_000 + drift).unwrap();
+            let lattice = music_primitives::BeatGrid::from_fine(
+                first_ns,
+                music_primitives::NanoBpm::new(nano).unwrap(),
+                std::num::NonZeroU8::new(4).unwrap(),
+            );
+            // Beat n, moved by its noise, rounded half up to whole ms.
+            let spec: Vec<(u32, u16, u32)> = noise
+                .iter()
+                .enumerate()
+                .map(|(n, d)| {
+                    let at = i128::from(lattice.first_beat_ns())
+                        + (n as i128) * 60_000_000_000_000_000_000 / i128::from(nano)
+                        + i128::from(*d);
+                    (u32::try_from((at + 500_000).div_euclid(1_000_000)).unwrap(), (n % 4 + 1) as u16, centi)
+                })
+                .collect();
+            let TempoKind::Constant(constant) = classify(&spec) else {
+                return Err(TestCaseError::fail(format!("not constant: {first_ns} {centi} {drift}")));
+            };
+            let times: Vec<i64> = spec.iter().map(|b| i64::from(b.0)).collect();
+            prop_assert!(constant
+                .lattice
+                .reproduces_within(&times, music_primitives::BEAT_TOLERANCE_NS));
         }
 
         /// A beat moved 2 ms or more off its place is not constant.

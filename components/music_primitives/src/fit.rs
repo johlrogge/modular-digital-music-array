@@ -1,9 +1,9 @@
-//! The exact-reproduction fit (ADR-069 §4): which constant-tempo lattice puts every listed beat
-//! on the very millisecond rekordbox has it?
+//! The exact-reproduction fit (ADR-069 §4): which constant-tempo lattice has every listed beat
+//! within [`BEAT_TOLERANCE_NS`] of where rekordbox has it?
 
 use std::num::NonZeroU8;
 
-use crate::beat_grid::BeatGrid;
+use crate::beat_grid::{BeatGrid, BEAT_TOLERANCE_NS};
 use crate::nano_bpm::{MAX_NANO, MIN_NANO};
 use crate::{Bpm, NanoBpm};
 
@@ -11,11 +11,6 @@ use crate::{Bpm, NanoBpm};
 const NS_PER_MS: i128 = 1_000_000;
 /// `60e18`: one beat lasts `NANO_PER_MINUTE / nBPM` nanoseconds.
 const NANO_PER_MINUTE: i128 = 60_000_000_000_000_000_000;
-/// Half a millisecond in ns: a beat at `T` ms is reproduced when `A + n·P` is in `[T − ½, T + ½)`
-/// ms, the very rule [`BeatGrid::beat_ms`] rounds by (half up).
-const HALF_MS_NS: i128 = 500_000;
-/// `6e13`: a beat lasts `BEAT_MS_PER_NANO / nBPM` ms.
-const BEAT_MS_PER_NANO: i128 = 60_000_000_000_000;
 /// The largest beat number or time (ms) a fit takes: 10^12 (a beat list of 10^12 beats, or a time
 /// of 30 years, is not a track) keeps every product below an `i128`.
 const MAX_INPUT: i64 = 1_000_000_000_000;
@@ -44,75 +39,153 @@ impl FineGrid {
 
 /// Why no constant-tempo lattice reproduces the beats.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reason {
+    /// The beats are not on one lattice: the smallest worst distance, in ms, that a constant
+    /// lattice at any tempo has from a listed beat (a float, for the report only, never a
+    /// decision). More than the tolerance.
+    TooFar { worst_ms: f64 },
+    /// A lattice within the tolerance exists, or the beats say nothing of a tempo (one beat), but
+    /// none can be written as a whole-ns anchor and a whole nBPM: the units are too coarse.
+    NotRepresentable,
+    /// The beats are one lattice, but not at the stated tempo with a whole-ms anchor, which is
+    /// all [`fit_legacy`] (an XML's grid) can write.
+    NotAtStatedTempo,
+}
+
+/// The beats are no constant-tempo lattice.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NotConstant {
-    /// The smallest worst distance, in ms, that a constant lattice at an allowed tempo has from a
-    /// listed beat (every tempo for [`fit_beats`], those that round to the stated hundredths for
-    /// [`fit_beats_stated`]): the one measure of how far off the beats are. At least 0.5: a
-    /// lattice that near which still cannot be written as a ns anchor and an nBPM is reported
-    /// as 0.5.
-    pub worst_ms: f64,
-    /// The index of the beat that is farthest from that best lattice.
+    pub reason: Reason,
+    /// The index of the beat that is farthest from the best lattice.
     pub worst_index: i64,
+}
+
+impl NotConstant {
+    /// How far the best lattice is from the worst beat, in ms, when the beats are too far from
+    /// any lattice; none when the fault is the units.
+    pub fn worst_ms(&self) -> Option<f64> {
+        match self.reason {
+            Reason::TooFar { worst_ms } => Some(worst_ms),
+            Reason::NotRepresentable | Reason::NotAtStatedTempo => None,
+        }
+    }
 }
 
 /// Fits one constant lattice to `beats`, `(index, time in ms)` (indices need not be
 /// consecutive: a missing beat is just not listed; both within 10^12).
 ///
 /// The beats are **Constant if and only if** some lattice (a whole-ns anchor `A`, a whole-nBPM
-/// tempo) has `tₙ − ½ ≤ A + n·P < tₙ + ½` ms for every beat, so [`BeatGrid::beat_ms`] gives
-/// exactly `tₙ` for each: rekordbox may round or floor its beats, it does not matter. It is
-/// decided in exact integers, no floats:
+/// tempo) has `|A + n·P − tₙ| ≤` [`BEAT_TOLERANCE_NS`] for every beat: rekordbox's whole-ms beats
+/// are not a clean rounding of one lattice, and its stated tempo is not always the beats'. A
+/// lattice that has every beat on the very ms ([`BeatGrid::beat_ms`] gives `tₙ`, rekordbox may
+/// round or floor) is preferred to one that is only within the tolerance, so a clean list keeps
+/// the grid it always had. It is decided in exact integers, no floats:
 ///
-/// 1. For every pair of beats the constraints give `P ∈ ((Δt−1)/Δn, (Δt+1)/Δn)` ms; the feasible
+/// 1. For every pair of beats the constraints give `P ∈ [(Δt−2τ)/Δn, (Δt+2τ)/Δn]`; the feasible
 ///    tempos are the intersection, an interval whose bounds come from two convex hulls
-///    (`min_slope_to_raised`), in O(N log N).
-/// 2. It is intersected with the allowed tempos and cut to whole nBPM.
-/// 3. The tempo is the stated one if it is feasible, else the nBPM nearest the interval's
-///    centre; if no whole-ns anchor fits that one, the neighbours in the interval are tried,
-///    outward, exhaustively (the interval bounds the count).
-/// 4. The anchor is a whole ms when one is feasible, else the middle of the feasible ns.
+///    (`min_slope_to_raised`), in O(N log N), cut to whole nBPM.
+/// 2. The tempo is the stated one if some anchor fits it (see [`fit_beats_stated`]), else the
+///    nBPM nearest the interval's centre; if no whole-ns anchor fits that one, the neighbours in
+///    the interval are tried, outward, exhaustively (the interval bounds the count).
+/// 3. The anchor is the whole ms nearest the middle of the feasible ns when one is feasible,
+///    else that middle (the minimax centre).
 ///
 /// The same beats always give the same grid. A track is declined only when no lattice
-/// exists at an allowed tempo, or none can be written in whole ns and nBPM (the strip of
-/// feasible lattices is thinner than the units: beyond about 10^5 beats, see the ADR).
+/// exists at any tempo, or none can be written in whole ns and nBPM (the strip of
+/// feasible lattices is thinner than the units, see the ADR).
 pub fn fit_beats(beats: &[(i64, i64)]) -> Result<FineGrid, NotConstant> {
-    fit(beats, None)
+    fit_free(beats, ON_THE_MS).or_else(|_| fit_free(beats, WITHIN_TOLERANCE))
 }
 
-/// [`fit_beats`] for a track whose tempo is stated in hundredths (rekordbox's own): the lattice
-/// must be at a tempo that rounds to `stated` (within ±0.005 BPM), and a track that is exactly
-/// at its stated tempo gets exactly that tempo.
+/// [`fit_beats`] for a track whose tempo is stated in hundredths (rekordbox's own). Every beat on
+/// its very ms always wins over a lattice that is only within the tolerance (rekordbox's grid is
+/// the truth); the stated tempo only breaks the tie within a tier, tried in this order: the
+/// stated tempo on the ms; the beats' own tempo on the ms (a stated 153.76 over beats at
+/// 153.836 is 153.836); the stated tempo within the tolerance; the beats' own tempo within it.
 pub fn fit_beats_stated(beats: &[(i64, i64)], stated: Bpm) -> Result<FineGrid, NotConstant> {
-    fit(beats, Some(stated))
-}
-
-fn fit(beats: &[(i64, i64)], stated: Option<Bpm>) -> Result<FineGrid, NotConstant> {
-    // The tempos allowed, in nBPM: all of them, or those that round to the stated hundredths.
-    let allowed = stated.map_or((MIN_NANO, MAX_NANO), |bpm| {
-        let exact = NanoBpm::from(bpm).get();
-        (
-            (exact - 5_000_000).max(MIN_NANO),
-            (exact + 4_999_999).min(MAX_NANO),
-        )
-    });
-    let decline = || minimax(beats, (beat_ms_of(allowed.1), beat_ms_of(allowed.0))).not_constant();
-    if beats.iter().any(|&(n, t)| {
-        n.unsigned_abs() > MAX_INPUT.unsigned_abs() || t.unsigned_abs() > MAX_INPUT.unsigned_abs()
-    }) {
-        return Err(decline());
-    }
-    if let Some(grid) = stated.and_then(|bpm| canonical(beats, NanoBpm::from(bpm))) {
+    let tempo = NanoBpm::from(stated);
+    if let Some(grid) = fit_at(beats, tempo, ON_THE_MS) {
         return Ok(grid);
     }
+    if let Ok(grid) = fit_free(beats, ON_THE_MS) {
+        return Ok(grid);
+    }
+    fit_at(beats, tempo, WITHIN_TOLERANCE).map_or_else(|| fit_free(beats, WITHIN_TOLERANCE), Ok)
+}
+
+/// The legacy fit of an XML, whose grid is written as the stated hundredths and a whole-ms
+/// anchor: that lattice, if it has every beat within the tolerance. No other tempo or anchor
+/// will do, so the beats of an XML that carry a drift are not constant.
+pub fn fit_legacy(beats: &[(i64, i64)], stated: Bpm) -> Result<FineGrid, NotConstant> {
+    fit_at(beats, NanoBpm::from(stated), WITHIN_TOLERANCE)
+        .filter(|grid| i128::from(grid.first_beat_ns).rem_euclid(NS_PER_MS) == 0)
+        .ok_or_else(|| {
+            let declined = decline(beats);
+            // The beats are a lattice, only not one at the stated tempo with a whole ms.
+            if fit_beats(beats).is_ok() {
+                NotConstant {
+                    reason: Reason::NotAtStatedTempo,
+                    ..declined
+                }
+            } else {
+                declined
+            }
+        })
+}
+
+/// How near a lattice must put a listed beat.
+#[derive(Clone, Copy)]
+struct Reach {
+    /// The distance in ns, inclusive.
+    ns: i128,
+    /// The late edge is not in, and the tempo bounds of a pair are strict: the lattice rounds
+    /// (half up, as [`BeatGrid::beat_ms`] does) to the listed ms, `[T − ½, T + ½)`.
+    half_open: bool,
+}
+
+/// Every beat rounds to its very ms.
+const ON_THE_MS: Reach = Reach {
+    ns: NS_PER_MS / 2,
+    half_open: true,
+};
+/// Every beat within [`BEAT_TOLERANCE_NS`].
+const WITHIN_TOLERANCE: Reach = Reach {
+    ns: BEAT_TOLERANCE_NS as i128,
+    half_open: false,
+};
+
+/// Why the beats are no lattice, measured at the best tempo there is.
+fn decline(beats: &[(i64, i64)]) -> NotConstant {
+    minimax(beats, (beat_ms_of(MAX_NANO), beat_ms_of(MIN_NANO))).not_constant()
+}
+
+/// Whether the beats are within what the exact arithmetic holds.
+fn in_range(beats: &[(i64, i64)]) -> bool {
+    beats.iter().all(|&(n, t)| {
+        n.unsigned_abs() <= MAX_INPUT.unsigned_abs() && t.unsigned_abs() <= MAX_INPUT.unsigned_abs()
+    })
+}
+
+/// The lattice at exactly `tempo` that has every beat as near as `reach` says, if there is one.
+fn fit_at(beats: &[(i64, i64)], tempo: NanoBpm, reach: Reach) -> Option<FineGrid> {
+    in_range(beats).then(|| canonical(beats, tempo, reach))?
+}
+
+/// The lattice at any tempo that has every beat as near as `reach` says.
+fn fit_free(beats: &[(i64, i64)], reach: Reach) -> Result<FineGrid, NotConstant> {
+    let band = (MIN_NANO, MAX_NANO);
+    if !in_range(beats) {
+        return Err(decline(beats));
+    }
     let Some(points) = distinct_beats(beats) else {
-        return Err(decline()); // one beat number with two different times
+        return Err(decline(beats)); // one beat number with two different times
     };
     if points.len() < 2 {
-        return Err(decline()); // one beat says nothing of the tempo (the stated one failed above)
+        return Err(decline(beats)); // one beat says nothing of the tempo
     }
     // Whole nBPM that some real lattice reproduces, from the exact tempo interval and the band.
-    let Some((low, high)) = feasible_nano(&points, (allowed.0, allowed.1)) else {
-        return Err(decline());
+    let Some((low, high)) = feasible_nano(&points, band, reach) else {
+        return Err(decline(beats));
     };
     // Nearest the centre first, outward: the interval holds every candidate that can work.
     let centre = (low + high).div_euclid(2);
@@ -123,10 +196,10 @@ fn fit(beats: &[(i64, i64)], stated: Option<Bpm>) -> Result<FineGrid, NotConstan
     outward
         .filter_map(|nano| {
             let tempo = NanoBpm::new(u64::try_from(nano).ok()?).ok()?;
-            canonical(beats, tempo)
+            canonical(beats, tempo, reach)
         })
         .next()
-        .ok_or_else(decline)
+        .ok_or_else(|| decline(beats))
 }
 
 /// The beats sorted by beat number, one per number: `None` when a number has two different times
@@ -154,11 +227,11 @@ impl Fraction {
     }
 }
 
-/// `min over earlier a, later b of (yᵦ + 1 − yₐ) / (nᵦ − nₐ)` for points with distinct, ascending
-/// `n`: the slope of the flattest line from a point to one raised by 1 at a later `n`. For each
-/// `b` it is the tangent from the raised point to the upper convex hull of the earlier points,
-/// found by binary search, so the whole is O(N log N) in exact integers.
-fn min_slope_to_raised(points: &[(i64, i64)]) -> Option<Fraction> {
+/// `min over earlier a, later b of (yᵦ + raise − yₐ) / (nᵦ − nₐ)` for points with distinct,
+/// ascending `n`: the slope of the flattest line from a point to one raised by `raise` at a
+/// later `n`. For each `b` it is the tangent from the raised point to the upper convex hull of
+/// the earlier points, found by binary search, so the whole is O(N log N) in exact integers.
+fn min_slope_to_raised(points: &[(i64, i64)], raise: i64) -> Option<Fraction> {
     let mut hull: Vec<(i128, i128)> = Vec::new();
     let mut flattest: Option<Fraction> = None;
     // Which side of the directed line `from → to` the point `p` is on: positive is above it.
@@ -168,7 +241,7 @@ fn min_slope_to_raised(points: &[(i64, i64)]) -> Option<Fraction> {
     for &(n, y) in points {
         let point = (i128::from(n), i128::from(y));
         if !hull.is_empty() {
-            let raised = (point.0, point.1 + 1);
+            let raised = (point.0, point.1 + i128::from(raise));
             // The tangent point: the first hull point whose successor is not above the line to
             // the raised point (the slope falls while it is, and rises after).
             let (mut low, mut high) = (0, hull.len() - 1);
@@ -199,30 +272,45 @@ fn min_slope_to_raised(points: &[(i64, i64)]) -> Option<Fraction> {
     flattest
 }
 
-/// The whole nBPM, within `band`, at which some real lattice has every beat on its ms: `None`
-/// when there is none. Exact. Every pair of beats bounds the beat length `P` (ms) to
-/// `((Δt − 1)/Δn, (Δt + 1)/Δn)` (open), so the feasible `P` is `(P_low, P_high)` with `P_high` the
-/// flattest slope from a beat to a later one raised by 1 ms and `P_low` the steepest slope to
-/// one lowered by 1 ms (the same hull routine on the negated times). `ν = 6e13 / P`.
-fn feasible_nano(points: &[(i64, i64)], band: (u64, u64)) -> Option<(i128, i128)> {
+/// The whole nBPM, within `band`, at which some real lattice has every beat within the
+/// tolerance: `None` when there is none. Exact. Every pair of beats bounds the beat length `P`
+/// (ns) to `[(Δt − 2τ)/Δn, (Δt + 2τ)/Δn]`, so the feasible `P` is `[P_low, P_high]` with `P_high` the
+/// flattest slope from a beat to a later one raised by 2τ and `P_low` the steepest slope to
+/// one lowered by 2τ (the same hull routine on the negated times). `ν = 60e18 / P`.
+fn feasible_nano(points: &[(i64, i64)], band: (u64, u64), reach: Reach) -> Option<(i128, i128)> {
     let (mut low, mut high) = (i128::from(band.0), i128::from(band.1));
-    if let Some(p_high) = min_slope_to_raised(points) {
-        // ν > 6e13 / P_high (open), and P must be positive.
+    let window = i64::try_from(2 * reach.ns).ok()?;
+    let strict = i128::from(reach.half_open);
+    // The times in ns: the tolerance is a fraction of a ms.
+    let ns = |sign: i64| -> Vec<(i64, i64)> {
+        points
+            .iter()
+            .map(|&(n, t)| (n, sign * t * NS_PER_MS as i64))
+            .collect()
+    };
+    if let Some(p_high) = min_slope_to_raised(&ns(1), window) {
+        // ν ≥ 60e18 / P_high (ν > when strict), and P must be positive.
         if p_high.num <= 0 {
             return None;
         }
-        low = low.max(BEAT_MS_PER_NANO * p_high.den / p_high.num + 1);
+        let bound = NANO_PER_MINUTE * p_high.den;
+        low = low.max(ceil_div(bound, p_high.num) + strict * i128::from(bound % p_high.num == 0));
     }
-    let negated: Vec<(i64, i64)> = points.iter().map(|&(n, t)| (n, -t)).collect();
-    if let Some(steepest) = min_slope_to_raised(&negated) {
-        // P_low = -steepest; ν < 6e13 / P_low (open) when P_low is positive.
+    if let Some(steepest) = min_slope_to_raised(&ns(-1), window) {
+        // P_low = -steepest; ν ≤ 60e18 / P_low (ν < when strict) when P_low is positive.
         let p_low_num = -steepest.num;
         if p_low_num > 0 {
-            let bound = BEAT_MS_PER_NANO * steepest.den;
-            high = high.min(bound.div_euclid(p_low_num) - i128::from(bound % p_low_num == 0));
+            let bound = NANO_PER_MINUTE * steepest.den;
+            high =
+                high.min(bound.div_euclid(p_low_num) - strict * i128::from(bound % p_low_num == 0));
         }
     }
     (low <= high).then_some((low, high))
+}
+
+/// `⌈a / b⌉` for `b > 0`.
+fn ceil_div(a: i128, b: i128) -> i128 {
+    -((-a).div_euclid(b))
 }
 
 /// The best constant lattice by the minimax error, as reals.
@@ -234,8 +322,16 @@ struct Minimax {
 
 impl Minimax {
     fn not_constant(&self) -> NotConstant {
+        // A best lattice within the tolerance means the fault is the units, not the beats.
+        let reason = if self.worst_ms * 1e6 > BEAT_TOLERANCE_NS as f64 {
+            Reason::TooFar {
+                worst_ms: self.worst_ms,
+            }
+        } else {
+            Reason::NotRepresentable
+        };
         NotConstant {
-            worst_ms: self.worst_ms.max(0.5),
+            reason,
             worst_index: self.worst_index,
         }
     }
@@ -297,28 +393,30 @@ fn minimax(beats: &[(i64, i64)], beat_ms_range: (f64, f64)) -> Minimax {
 }
 
 /// The canonical anchor of the lattice at `nano`, when some whole-ns anchor puts every beat
-/// where [`BeatGrid::beat_ms`] rounds it to its ms (`A + n·P` in `[T − ½, T + ½)` ms): exact
-/// integer arithmetic, no floats.
-fn canonical(beats: &[(i64, i64)], nano: NanoBpm) -> Option<FineGrid> {
+/// as near as `reach` says (`A + n·P` within `reach.ns` of `T`): exact integer arithmetic, no
+/// floats.
+fn canonical(beats: &[(i64, i64)], nano: NanoBpm, reach: Reach) -> Option<FineGrid> {
     let nano_i = i128::from(nano.get());
-    // A·ν + n·60e18 ∈ [(T − ½)·ν, (T + ½)·ν) for every beat, T in ns: A·ν is in [lo, hi).
+    // A·ν + n·60e18 ∈ [T·ν − rν, T·ν + rν] for every beat, T in ns: A·ν is in [lo, hi].
     let residual =
         |&(n, t): &(i64, i64)| i128::from(t) * NS_PER_MS * nano_i - i128::from(n) * NANO_PER_MINUTE;
     let high = beats.iter().map(residual).max()?;
     let low = beats.iter().map(residual).min()?;
-    let (at_least, below) = (high - HALF_MS_NS * nano_i, low + HALF_MS_NS * nano_i);
-    // The smallest A with A·ν ≥ at_least, and the largest with A·ν < below.
-    let first = -((-at_least).div_euclid(nano_i));
-    let last = -((-below).div_euclid(nano_i)) - 1;
+    let (at_least, at_most) = (high - reach.ns * nano_i, low + reach.ns * nano_i);
+    // The smallest A with A·ν ≥ at_least, and the largest with A·ν ≤ at_most (< when half open).
+    let first = ceil_div(at_least, nano_i);
+    let last = (at_most - i128::from(reach.half_open)).div_euclid(nano_i);
     if first > last {
         return None;
     }
-    // A whole millisecond when there is one, else the middle of the feasible ns.
-    let whole_ms = -((-first).div_euclid(NS_PER_MS)) * NS_PER_MS;
-    let anchor = if whole_ms <= last {
+    // The middle of the feasible ns (the minimax centre), or the whole millisecond nearest it
+    // when it is feasible (the nearest to the middle is feasible whenever any whole ms is).
+    let centre = (first + last).div_euclid(2);
+    let whole_ms = (centre + NS_PER_MS / 2).div_euclid(NS_PER_MS) * NS_PER_MS;
+    let anchor = if (first..=last).contains(&whole_ms) {
         whole_ms
     } else {
-        (first + last).div_euclid(2)
+        centre
     };
     Some(FineGrid {
         first_beat_ns: i64::try_from(anchor).ok()?,
@@ -349,6 +447,149 @@ mod tests {
     fn reproduces(fit: FineGrid, beats: &[(i64, i64)]) -> bool {
         let grid = fit.into_grid(bar());
         beats.iter().all(|&(n, t)| grid.beat_ms(n) == t)
+    }
+
+    /// Every beat of `fit` is within [`BEAT_TOLERANCE_NS`] of the listed one, exactly.
+    fn within_tolerance(fit: FineGrid, beats: &[(i64, i64)]) -> bool {
+        let nano = i128::from(fit.nano_bpm.get());
+        beats.iter().all(|&(n, t)| {
+            let off = i128::from(fit.first_beat_ns) * nano + i128::from(n) * NANO_PER_MINUTE
+                - i128::from(t) * NS_PER_MS * nano;
+            off.abs() <= i128::from(BEAT_TOLERANCE_NS) * nano
+        })
+    }
+
+    /// The beat lists of real tracks on a stick (ms, in order; the first beat is number 0).
+    fn fixture(text: &str) -> Vec<(i64, i64)> {
+        text.split_whitespace()
+            .enumerate()
+            .map(|(n, ms)| (n as i64, ms.parse().unwrap()))
+            .collect()
+    }
+
+    /// Depth, stated 128.00: 778 beats, the worst a hair over half a ms from any one lattice.
+    fn depth() -> Vec<(i64, i64)> {
+        fixture(include_str!("../tests/fixtures/depth_beat_ms.txt"))
+    }
+
+    /// Energy Lake, stated 135.00: 1150 beats, the worst 0.535 ms from any one lattice.
+    fn energy_lake() -> Vec<(i64, i64)> {
+        fixture(include_str!("../tests/fixtures/energy_lake_beat_ms.txt"))
+    }
+
+    /// Björk, Mutual Core, stated 103.00: 1197 beats, the worst 0.733 ms from any one lattice.
+    fn mutual_core() -> Vec<(i64, i64)> {
+        fixture(include_str!("../tests/fixtures/mutual_core_beat_ms.txt"))
+    }
+
+    /// Obsidian (Avsluta's Horizontal Mix), stated 153.76 over beats at 153.8357: 1002 beats, the
+    /// first on bar position 2 at 329 ms.
+    fn obsidian() -> Vec<(i64, i64)> {
+        fixture(include_str!("../tests/fixtures/obsidian_beat_ms.txt"))
+    }
+
+    #[test]
+    fn real_stick_tracks_with_a_steady_tempo_are_constant_within_the_tolerance() {
+        for (name, beats, count, centi) in [
+            ("Depth", depth(), 778, 12_800),
+            ("Energy Lake", energy_lake(), 1150, 13_500),
+            ("Mutual Core", mutual_core(), 1197, 10_300),
+        ] {
+            assert_eq!(beats.len(), count, "{name}");
+            let fit = fit_beats_stated(&beats, Bpm::try_from(centi).unwrap());
+            let fit = fit.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert!(within_tolerance(fit, &beats), "{name}: {fit:?}");
+            // The stated tempo is feasible, so it is the grid's.
+            assert_eq!(fit.nano_bpm.to_bpm().as_hundredths(), centi, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stated_tempo_the_beats_do_not_have_gives_the_tempo_the_beats_have() {
+        let beats = obsidian();
+        assert_eq!(beats.len(), 1002);
+        let fit = fit_beats_stated(&beats, Bpm::try_from(15_376).unwrap()).unwrap();
+        assert!(within_tolerance(fit, &beats));
+        let bpm = fit.nano_bpm.get() as f64 / 1e9;
+        assert!((bpm - 153.835_691).abs() < 0.000_5, "{bpm}");
+        assert_eq!(fit.nano_bpm.to_bpm().as_hundredths(), 15_384);
+    }
+
+    /// The probe's case: a clean lattice (rounded to the ms) at a free tempo inside stated ± 0.005
+    /// BPM is fitted on the ms, not snapped to the stated tempo that has it up to 0.75 ms off.
+    #[test]
+    fn a_clean_lattice_near_the_stated_tempo_is_fitted_on_the_ms_not_snapped_to_it() {
+        let stated = Bpm::try_from(12_800).unwrap();
+        let mut free = 0;
+        for first_ns in [
+            0, 130_000, 260_000, 390_000, 520_000, 650_000, 780_000, 910_000,
+        ] {
+            let beats = beats_of(&lattice(first_ns, 128_000_200_000), 1000);
+            let fit = fit_beats_stated(&beats, stated).unwrap();
+            assert!(reproduces(fit, &beats), "{first_ns}: {fit:?}");
+            free += usize::from(fit.nano_bpm.get() != 128_000_000_000);
+        }
+        assert!(
+            free > 0,
+            "the stated tempo is not always on the ms: the test must bite"
+        );
+    }
+
+    #[test]
+    fn the_stated_tempo_is_preferred_to_the_beats_own_within_a_tier_and_to_the_free_one_across() {
+        // On the ms at 120.00 from 100 ms: at the stated 120.00 on the ms, whatever else fits.
+        let beats: Vec<(i64, i64)> = (0..64).map(|n| (n, 100 + n * 500)).collect();
+        let fit = fit_beats_stated(&beats, Bpm::from_u32(120).unwrap()).unwrap();
+        assert_eq!(fit.nano_bpm.get(), 120_000_000_000);
+        // Depth is not on the ms at any tempo, but the stated one fits within the tolerance:
+        // that wins over a free tempo that is on the ms for some of its beats.
+        let depth = depth();
+        let fit = fit_beats_stated(&depth, Bpm::try_from(12_800).unwrap()).unwrap();
+        assert_eq!(fit.nano_bpm.get(), 128_000_000_000);
+    }
+
+    #[test]
+    fn the_legacy_fit_is_the_stated_tempo_and_a_whole_ms_within_the_tolerance() {
+        let stated = Bpm::from_u32(128).unwrap();
+        // 468.75 ms a beat: beat 2 is at 937.5, listed as 937 (half down): 0.5 ms off, within
+        // the tolerance, and not on the ms for a lattice at 0.
+        let fit = fit_legacy(&[(0, 0), (2, 937)], stated).unwrap();
+        assert_eq!(fit.nano_bpm.get(), 128_000_000_000);
+        assert_eq!(fit.first_beat_ns, 0);
+        // A drift the stated tempo cannot hold is declined, though another tempo has it.
+        let drifting: Vec<(i64, i64)> = (0..300).map(|n| (n, n * 469)).collect();
+        assert!(fit_beats(&drifting).is_ok());
+        assert_eq!(
+            fit_legacy(&drifting, stated).unwrap_err().reason,
+            Reason::NotAtStatedTempo
+        );
+        // Beats the stated tempo fits only between two whole ms (1 ms apart: the anchors that
+        // fit are in [0.25, 0.75]) have no whole-ms anchor.
+        assert!(fit_legacy(&[(0, 0), (60, 28_126)], stated).is_err());
+    }
+
+    #[test]
+    fn the_stated_tempo_is_kept_when_the_beats_allow_it_within_the_tolerance() {
+        // 120.01 stated, the beats at 120.00 over 12 beats: 0.01 BPM drifts 0.46 ms by the end.
+        let beats: Vec<(i64, i64)> = (0..12).map(|n| (n, 100 + n * 500)).collect();
+        let fit = fit_beats_stated(&beats, Bpm::try_from(12_001).unwrap()).unwrap();
+        assert_eq!(fit.nano_bpm.get(), 120_010_000_000);
+        assert!(reproduces(fit, &beats));
+    }
+
+    /// Where rekordbox puts a beat of the real lattice `grid`: its position moved by `noise_ns`
+    /// (within ±0.25 ms), rounded half up to whole ms. Never more than 0.75 ms from the lattice.
+    fn noisy_beats(grid: &BeatGrid, noise_ns: &[i64]) -> Vec<(i64, i64)> {
+        noise_ns
+            .iter()
+            .enumerate()
+            .map(|(n, d)| {
+                let at = i128::from(grid.first_beat_ns())
+                    + (n as i128) * NANO_PER_MINUTE / i128::from(grid.nano_bpm().get())
+                    + i128::from(*d);
+                (n as i64, (at + 500_000).div_euclid(NS_PER_MS) as i64)
+            })
+            .collect()
     }
 
     /// The beats of a real lattice as rekordbox has them: the anchor in picoseconds and the tempo
@@ -397,11 +638,13 @@ mod tests {
     }
 
     #[test]
-    fn a_lattice_at_another_hundredth_than_the_stated_one_is_not_constant() {
-        // Beats at 120 BPM over 300 beats cannot be at 120.05, though a lattice exists.
+    fn a_lattice_at_another_hundredth_than_the_stated_one_is_at_the_tempo_the_beats_have() {
+        // Beats at 120 BPM over 300 beats cannot be at 120.05 (it drifts 62 ms): the beats
+        // decide the tempo, the stated one is a label.
         let beats: Vec<(i64, i64)> = (0..300).map(|n| (n, n * 500)).collect();
-        assert!(fit_beats(&beats).is_ok());
-        assert!(fit_beats_stated(&beats, Bpm::try_from(12_005).unwrap()).is_err());
+        let fit = fit_beats_stated(&beats, Bpm::try_from(12_005).unwrap()).unwrap();
+        assert!(reproduces(fit, &beats));
+        assert_eq!(fit.nano_bpm.to_bpm().as_hundredths(), 12_000);
     }
 
     #[test]
@@ -426,7 +669,7 @@ mod tests {
         assert!(reproduces(one, &[(0, 100)]));
         // Two beats at one index that disagree by a ms or more are not.
         let torn = fit_beats_stated(&[(0, 100), (0, 102)], Bpm::from_u32(120).unwrap());
-        assert_eq!(torn.unwrap_err().worst_ms, 1.0);
+        assert_eq!(torn.unwrap_err().worst_ms(), Some(1.0));
         // Nor is a list beyond what the arithmetic holds.
         assert!(fit_beats(&[(0, 0), (1, MAX_INPUT + 1)]).is_err());
     }
@@ -436,7 +679,7 @@ mod tests {
         let mut beats: Vec<(i64, i64)> = (0..40).map(|n| (n, n * 500)).collect();
         beats[20].1 += 2;
         let err = fit_beats(&beats).unwrap_err();
-        assert!(err.worst_ms >= 0.5, "{err:?}");
+        assert!(err.worst_ms().is_some_and(|ms| ms > 0.75), "{err:?}");
         assert!(beats.iter().any(|b| b.0 == err.worst_index));
     }
 
@@ -520,40 +763,56 @@ mod tests {
     #[test]
     fn beats_that_run_backwards_or_stand_still_have_no_tempo() {
         // Later beats earlier in time: the beat length would be negative.
-        assert_eq!(
-            feasible_nano(&[(0, 10), (1, 0)], (MIN_NANO, MAX_NANO)),
-            None
-        );
+        for reach in [ON_THE_MS, WITHIN_TOLERANCE] {
+            assert_eq!(
+                feasible_nano(&[(0, 10), (1, 0)], (MIN_NANO, MAX_NANO), reach),
+                None
+            );
+            // Two beats on one ms: a beat length under 2 ms is a tempo above the allowed ones.
+            assert_eq!(
+                feasible_nano(&[(0, 0), (1, 0)], (MIN_NANO, MAX_NANO), reach),
+                None
+            );
+        }
         assert!(fit_beats(&[(0, 10), (1, 0)]).is_err());
-        // Two beats on one ms: a beat length under 1 ms is a tempo above the allowed ones.
-        assert_eq!(feasible_nano(&[(0, 0), (1, 0)], (MIN_NANO, MAX_NANO)), None);
         assert!(fit_beats(&[(0, 0), (1, 0)]).is_err());
     }
 
     #[test]
     fn a_lattice_too_long_for_whole_units_is_declined_with_a_distance() {
-        // 200 000 beats (some 26 h at 130 BPM) of a real lattice: the strip of tempos that
-        // reproduce it is thinner than a whole nBPM, so there is no tempo, and no grid.
-        let beats = real_beats(
-            1_234_567_891_234,
-            real_tempo(13_000, 3_123_456_789),
-            200_000,
-            true,
+        // Two beats 2·10^9 beats apart (some 29 years at 130 BPM): the strip of tempos within
+        // 0.75 ms of both is a few tenths of an nBPM wide, so most such lists have no whole
+        // nBPM, and no grid.
+        let first = 923_076_923_077;
+        let declined: Vec<i64> = (0..40)
+            .map(|k| first + k)
+            .filter(|&t| {
+                let beats = [(0, 0), (2_000_000_000, t)];
+                let points = distinct_beats(&beats).unwrap();
+                let none = feasible_nano(&points, (MIN_NANO, MAX_NANO), WITHIN_TOLERANCE).is_none();
+                let err = fit_beats(&beats);
+                assert_eq!(none, err.is_err(), "{t}");
+                if let Err(err) = err {
+                    assert_eq!(err.reason, Reason::NotRepresentable, "{t}");
+                }
+                none
+            })
+            .collect();
+        assert!(
+            !declined.is_empty(),
+            "some of 40 lists are thinner than a unit"
         );
-        let points = distinct_beats(&beats).unwrap();
-        assert_eq!(feasible_nano(&points, (MIN_NANO, MAX_NANO)), None);
-        let err = fit_beats(&beats).unwrap_err();
-        assert!(err.worst_ms >= 0.5, "{err:?}");
+        assert!(declined.len() < 40, "and some are not");
     }
 
-    /// `min over a < b of (yᵦ + 1 − yₐ) / (nᵦ − nₐ)`, over every pair: the O(N²) definition that
-    /// `min_slope_to_raised` finds with hulls.
-    fn brute_min_slope(points: &[(i64, i64)]) -> Option<Fraction> {
+    /// `min over a < b of (yᵦ + raise − yₐ) / (nᵦ − nₐ)`, over every pair: the O(N²) definition
+    /// that `min_slope_to_raised` finds with hulls.
+    fn brute_min_slope(points: &[(i64, i64)], raise: i64) -> Option<Fraction> {
         let mut best: Option<Fraction> = None;
         for (i, &(na, ya)) in points.iter().enumerate() {
             for &(nb, yb) in &points[i + 1..] {
                 let slope = Fraction {
-                    num: i128::from(yb + 1 - ya),
+                    num: i128::from(yb + raise - ya),
                     den: i128::from(nb - na),
                 };
                 if best.is_none_or(|b| slope.less_than(b)) {
@@ -564,25 +823,57 @@ mod tests {
         best
     }
 
-    /// The whole nBPM some real lattice reproduces, from the definition: for each pair the beat
-    /// length is in `((Δt − 1)/Δn, (Δt + 1)/Δn)` ms, so `ν = 6e13/P` is above
-    /// `6e13·Δn/(Δt + 1)` and below `6e13·Δn/(Δt − 1)` (no hull, one bound per pair).
-    fn brute_feasible_nano(points: &[(i64, i64)], band: (u64, u64)) -> Option<(i128, i128)> {
+    /// The whole nBPM some real lattice reproduces as near as `reach`, from the definition: for
+    /// each pair the beat length is in `[(Δt − 2r)/Δn, (Δt + 2r)/Δn]` (ns; open when
+    /// half open), so `ν = 60e18/P` is at least `60e18·Δn/(Δt + 2r)` and at most
+    /// `60e18·Δn/(Δt − 2r)` (no hull, one bound per pair).
+    fn brute_feasible_nano(
+        points: &[(i64, i64)],
+        band: (u64, u64),
+        reach: Reach,
+    ) -> Option<(i128, i128)> {
         let (mut low, mut high) = (i128::from(band.0), i128::from(band.1));
+        let window = 2 * reach.ns;
+        let strict = i128::from(reach.half_open);
         for (i, &(na, ta)) in points.iter().enumerate() {
             for &(nb, tb) in &points[i + 1..] {
-                let (dn, dt) = (i128::from(nb - na), i128::from(tb - ta));
-                let scaled = BEAT_MS_PER_NANO * dn;
-                if dt < 0 {
-                    return None; // a beat length of at most 0 ms
+                let (dn, dt) = (i128::from(nb - na), i128::from(tb - ta) * NS_PER_MS);
+                let scaled = NANO_PER_MINUTE * dn;
+                if dt + window <= 0 {
+                    return None; // a beat length of at most 0 ns
                 }
-                low = low.max(scaled / (dt + 1) + 1);
-                if dt - 1 > 0 {
-                    high = high.min(scaled.div_euclid(dt - 1) - i128::from(scaled % (dt - 1) == 0));
+                low = low.max(
+                    ceil_div(scaled, dt + window)
+                        + strict * i128::from(scaled % (dt + window) == 0),
+                );
+                if dt - window > 0 {
+                    high = high.min(
+                        scaled.div_euclid(dt - window)
+                            - strict * i128::from(scaled % (dt - window) == 0),
+                    );
                 }
             }
         }
         (low <= high).then_some((low, high))
+    }
+
+    /// Whether some real anchor puts every beat as near as `reach` says at the tempo `nano`,
+    /// from the definition and nothing else (no hulls, no pair bounds): the anchors that fit a
+    /// beat are `[T·ν − n·60e18 − rν, T·ν − n·60e18 + rν]` (the late edge out when half open),
+    /// and the beats share one when the widest-apart residuals are within `2rν`.
+    fn lattice_exists(points: &[(i64, i64)], nano: i128, reach: Reach) -> bool {
+        let residuals = points
+            .iter()
+            .map(|&(n, t)| i128::from(t) * NS_PER_MS * nano - i128::from(n) * NANO_PER_MINUTE);
+        let (Some(low), Some(high)) = (residuals.clone().min(), residuals.max()) else {
+            return false;
+        };
+        let window = 2 * reach.ns * nano;
+        if reach.half_open {
+            high - low < window
+        } else {
+            high - low <= window
+        }
     }
 
     fn same_fraction(a: Option<Fraction>, b: Option<Fraction>) -> bool {
@@ -602,19 +893,34 @@ mod tests {
         // The flattest raised slope is (0 + 1 - 10) / 1 = -9: no positive beat length.
         let points = [(0, 10), (1, 0)];
         assert_eq!(
-            min_slope_to_raised(&points).map(|f| (f.num, f.den)),
+            min_slope_to_raised(&points, 1).map(|f| (f.num, f.den)),
             Some((-9, 1))
         );
-        assert_eq!(feasible_nano(&points, (MIN_NANO, MAX_NANO)), None);
+        assert_eq!(
+            feasible_nano(&points, (MIN_NANO, MAX_NANO), WITHIN_TOLERANCE),
+            None
+        );
     }
 
     #[test]
     fn a_normal_lattice_is_bounded_from_both_sides() {
-        // Beats 0 and 10 at 0 and 5000 ms: the beat length is in (499.9, 500.1) ms, so the tempo
-        // is in (6e13 / 500.1, 6e13 / 499.9) nBPM, as whole units 119_976_004_800..=120_024_004_800.
+        // Beats 0 and 10 at 0 and 5000 ms: on the very ms the beat length is in (499.9, 500.1)
+        // ms, so the tempo is in (6e13 / 500.1, 6e13 / 499.9) nBPM, as whole units
+        // 119_976_004_800..=120_024_004_800.
         assert_eq!(
-            feasible_nano(&[(0, 0), (10, 5000)], (MIN_NANO, MAX_NANO)),
+            feasible_nano(&[(0, 0), (10, 5000)], (MIN_NANO, MAX_NANO), ON_THE_MS),
             Some((119_976_004_800, 120_024_004_800))
+        );
+        // With ±0.75 ms the beat length is in [499.85, 500.15] ms, so the tempo is in
+        // [60e18 / 500.15e6, 60e18 / 499.85e6] nBPM, as whole units
+        // 119_964_010_797..=120_036_010_803.
+        assert_eq!(
+            feasible_nano(
+                &[(0, 0), (10, 5000)],
+                (MIN_NANO, MAX_NANO),
+                WITHIN_TOLERANCE
+            ),
+            Some((119_964_010_797, 120_036_010_803))
         );
     }
 
@@ -650,11 +956,27 @@ mod tests {
                 .zip(noise.iter().cycle())
                 .map(|(&n, &d)| (n, first + n * beat + d.clamp(-i64::from(noisy), i64::from(noisy))))
                 .collect();
-            prop_assert!(same_fraction(min_slope_to_raised(&points), brute_min_slope(&points)));
+            for raise in [1, 2, 1_500] {
+                prop_assert!(same_fraction(min_slope_to_raised(&points, raise), brute_min_slope(&points, raise)));
+            }
             let negated: Vec<(i64, i64)> = points.iter().map(|&(n, t)| (n, -t)).collect();
-            prop_assert!(same_fraction(min_slope_to_raised(&negated), brute_min_slope(&negated)));
+            prop_assert!(same_fraction(min_slope_to_raised(&negated, 1), brute_min_slope(&negated, 1)));
             for band in [(MIN_NANO, MAX_NANO), (110_000_000_000, 130_000_000_000)] {
-                prop_assert_eq!(feasible_nano(&points, band), brute_feasible_nano(&points, band));
+                for reach in [ON_THE_MS, WITHIN_TOLERANCE] {
+                    let found = feasible_nano(&points, band, reach);
+                    prop_assert_eq!(found, brute_feasible_nano(&points, band, reach));
+                    // And from the definition by rationals, at the edges of the interval.
+                    if let Some((low, high)) = found {
+                        prop_assert!(lattice_exists(&points, low, reach), "at low");
+                        prop_assert!(lattice_exists(&points, high, reach), "at high");
+                        if low > i128::from(band.0) {
+                            prop_assert!(!lattice_exists(&points, low - 1, reach), "below low");
+                        }
+                        if high < i128::from(band.1) {
+                            prop_assert!(!lattice_exists(&points, high + 1, reach), "above high");
+                        }
+                    }
+                }
             }
         }
 
@@ -668,13 +990,15 @@ mod tests {
                 .zip(times.iter())
                 .map(|(&n, &t)| (n, t))
                 .collect();
-            prop_assert!(same_fraction(min_slope_to_raised(&points), brute_min_slope(&points)));
+            prop_assert!(same_fraction(min_slope_to_raised(&points, 1), brute_min_slope(&points, 1)));
             let negated: Vec<(i64, i64)> = points.iter().map(|&(n, t)| (n, -t)).collect();
-            prop_assert!(same_fraction(min_slope_to_raised(&negated), brute_min_slope(&negated)));
-            prop_assert_eq!(
-                feasible_nano(&points, (MIN_NANO, MAX_NANO)),
-                brute_feasible_nano(&points, (MIN_NANO, MAX_NANO))
-            );
+            prop_assert!(same_fraction(min_slope_to_raised(&negated, 1), brute_min_slope(&negated, 1)));
+            for reach in [ON_THE_MS, WITHIN_TOLERANCE] {
+                prop_assert_eq!(
+                    feasible_nano(&points, (MIN_NANO, MAX_NANO), reach),
+                    brute_feasible_nano(&points, (MIN_NANO, MAX_NANO), reach)
+                );
+            }
         }
     }
 
@@ -725,8 +1049,13 @@ mod tests {
             let fit = fit_beats_stated(&beats, stated);
             prop_assert!(fit.is_ok(), "{first_ps} {tempo} {count} {floored}: {fit:?}");
             let fit = fit.unwrap();
+            // A lattice rounded or floored to the ms is reproduced on the ms, always. The
+            // stated tempo breaks the tie; where it does not fit on the ms the beats' own
+            // tempo may round to the next hundredth.
             prop_assert!(reproduces(fit, &beats));
-            prop_assert_eq!(fit.nano_bpm.to_bpm(), stated);
+            if count >= 300 {
+                prop_assert!(fit.nano_bpm.to_bpm().as_hundredths().abs_diff(centi) <= 1);
+            }
         }
 
         /// Whenever the fit says constant it is right about every beat: it never names a lattice
@@ -743,7 +1072,7 @@ mod tests {
                 .map(|(n, d)| (n as i64, base.beat_ms(n as i64) + d))
                 .collect();
             if let Ok(fit) = fit_beats(&beats) {
-                prop_assert!(reproduces(fit, &beats));
+                prop_assert!(within_tolerance(fit, &beats));
             }
         }
 
@@ -774,6 +1103,43 @@ mod tests {
             for b in &mut beats[at as usize..] {
                 b.1 += jump;
             }
+            prop_assert!(fit_beats(&beats).is_err(), "{jump} at {at} of {count}");
+        }
+
+        /// Per-beat noise of up to ±0.25 ms around the rounding (so up to 0.75 ms from the
+        /// lattice) is still one constant grid, at the stated tempo or the beats' own.
+        #[test]
+        fn a_lattice_with_noise_around_the_rounding_is_constant(
+            first_ns in 0i64..5_000_000_000,
+            nano in 60_000_000_000u64..=200_000_000_000,
+            noise in prop::collection::vec(-250_000i64..=250_000, 2..600),
+            stated_off in -80i64..=80,
+        ) {
+            let grid = lattice(first_ns, nano);
+            let beats = noisy_beats(&grid, &noise);
+            let fit = fit_beats(&beats);
+            prop_assert!(fit.is_ok(), "{first_ns} {nano}: {fit:?}");
+            prop_assert!(within_tolerance(fit.unwrap(), &beats));
+            // Whatever a rekordbox stated (the hundredth, or one off by up to 0.08 BPM), the
+            // beats decide.
+            let centi = (nano / 10_000_000) as i64 + stated_off;
+            if let Ok(stated) = Bpm::try_from(centi as u32) {
+                let fit = fit_beats_stated(&beats, stated);
+                prop_assert!(fit.is_ok(), "{first_ns} {nano} {stated:?}: {fit:?}");
+                prop_assert!(within_tolerance(fit.unwrap(), &beats));
+            }
+        }
+
+        /// One beat 2 ms or more off an otherwise perfect list is not noise.
+        #[test]
+        fn a_single_beat_two_ms_off_is_variable(
+            beat in 300i64..800,
+            count in 12i64..80,
+            at in 5i64..7,
+            jump in prop_oneof![2i64..40, -40i64..=-2],
+        ) {
+            let mut beats: Vec<(i64, i64)> = (0..count).map(|n| (n, 1_000 + n * beat)).collect();
+            beats[at as usize].1 += jump;
             prop_assert!(fit_beats(&beats).is_err(), "{jump} at {at} of {count}");
         }
 

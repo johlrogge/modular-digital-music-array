@@ -364,6 +364,10 @@ pub struct GridRow {
     pub cues_on_beat: usize,
     /// The largest distance, in ms, a cue on a beat moves when the grid is replaced.
     pub cue_shift_ms: i64,
+    /// What else is worth knowing of the grid: copies of the track merged ("2 copies within
+    /// 2 ms, kept #451"), a tempo the beats decided far from the stated one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// How the files of a stick resolved.
@@ -1310,6 +1314,7 @@ mod tests {
                 user_grid: false,
                 cues_on_beat: 2,
                 cue_shift_ms: 3,
+                note: None,
             }],
         }
     }
@@ -1673,6 +1678,16 @@ mod tests {
         for json in ["1", "null", "true", "[]", "{}"] {
             assert!(serde_json::from_str::<FactKind>(json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_node_reads_as_an_unknown_field() {
+        let expected = FactKind::Metadata(MetadataField::Unknown);
+        assert_eq!(FactKind::from_wire("from_a_newer_node"), expected);
+        assert_eq!(
+            serde_json::from_str::<FactKind>(r#""from_a_newer_node""#).unwrap(),
+            expected
+        );
     }
 
     #[test]

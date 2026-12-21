@@ -667,6 +667,16 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
     if user > 0 {
         line.push_str(&format!("; {user} with a grid of the user's, left alone"));
     }
+    let noted = report
+        .grid_rows
+        .iter()
+        .filter(|row| row.note.is_some())
+        .count();
+    if noted > 0 {
+        line.push_str(&format!(
+            "; {noted} with a note (copies merged, or a tempo far from the stated one: see the report file)"
+        ));
+    }
     lines.out.push(line);
 }
 
@@ -1127,6 +1137,7 @@ mod tests {
             user_grid: false,
             cues_on_beat: 0,
             cue_shift_ms: 0,
+            note: None,
         }
     }
 
@@ -1146,6 +1157,7 @@ mod tests {
                 user_grid: true,
                 cues_on_beat: 3,
                 cue_shift_ms: 7,
+                note: None,
                 ..row("Understanding", GridVerdict::FinerPrecision)
             },
             row("Same", GridVerdict::Unchanged),
@@ -1183,9 +1195,31 @@ mod tests {
         assert_eq!(
             lines[1],
             "Artist\tUnderstanding\tFinerPrecision\t81.2200 bpm, first downbeat 520 ms, hundredths\t\
-             81.2166 bpm, first downbeat 520 ms, exact\t11\tyes\t3\t7"
+             81.2166 bpm, first downbeat 520 ms, exact\t11\tyes\t3\t7\t"
         );
-        assert_eq!(lines[4], "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0");
+        assert_eq!(lines[4], "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0\t");
+        assert!(lines[0].ends_with("\tmax_cue_shift_ms\tnote"));
+    }
+
+    #[test]
+    fn a_note_on_a_row_is_in_the_report_file_and_counted_on_the_console() {
+        let mut rows = mixed_rows();
+        rows[0].note = Some("2 copies within 2 ms, kept #451".into());
+        let tsv = crate::report::grid_report_tsv(&rows);
+        assert!(tsv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("\t7\t2 copies within 2 ms, kept #451"));
+        let report = ImportReport {
+            grid_rows: rows,
+            ..ImportReport::default()
+        };
+        assert!(render(&report)
+            .out
+            .last()
+            .unwrap()
+            .contains("; 1 with a note"));
     }
 
     #[test]

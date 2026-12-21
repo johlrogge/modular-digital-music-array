@@ -14,13 +14,13 @@ mod recording_id;
 mod track_role;
 
 pub use audio_hash::{AudioHash, AudioHashParseError};
-pub use beat_grid::{BarsPerPhrase, BeatGrid};
+pub use beat_grid::{BarsPerPhrase, BeatGrid, BEAT_TOLERANCE_NS, COPY_TOLERANCE_NS};
 pub use bpm::{Bpm, BpmError};
 // ContentHash is any form of hash; CanonicalHash only the full one.
 pub use content_hash::{CanonicalHash, ContentHash, NotCanonical};
 pub use cover_hash::CoverHash;
 pub use energy_level::{EnergyLevel, EnergyLevelError};
-pub use fit::{fit_beats, fit_beats_stated, FineGrid, NotConstant};
+pub use fit::{fit_beats, fit_beats_stated, fit_legacy, FineGrid, NotConstant, Reason};
 pub use key::{Key, KeyError, Mode, PitchClass};
 pub use match_tier::MatchTier;
 pub use nano_bpm::NanoBpm;

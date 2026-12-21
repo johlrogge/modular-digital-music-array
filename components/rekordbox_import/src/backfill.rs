@@ -153,6 +153,10 @@ pub(crate) fn row(
         user_grid,
         cues_on_beat: cues.len(),
         cue_shift_ms,
+        note: match choice {
+            GridChoice::Write { copies, .. } => copies.note(),
+            _ => None,
+        },
     }
 }
 
@@ -487,10 +491,11 @@ mod tests {
             verdicts(&reread(&lib, &none, false)),
             [GridVerdict::NoGridOnStick]
         );
-        // 363 beats that slow down by a ms every beat are no lattice
+        // 363 beats that slow down more every beat are no lattice (a steady ms more a beat
+        // would be a constant tempo, a little slower)
         let mut slowing = beats(81_216_600_000, 363);
         for (n, beat) in slowing.iter_mut().enumerate() {
-            beat.time_ms += n as u32;
+            beat.time_ms += (n * n / 100) as u32;
         }
         let variable = RekordboxTrack {
             tempo: GridEvidence::Beats(slowing),

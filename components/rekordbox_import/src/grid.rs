@@ -95,9 +95,10 @@ pub(crate) fn same_grid(info: &BeatGrid, grid: &BeatGrid, precision: Precision) 
 }
 
 /// Do the stored grid `info` and the incoming exact grid `grid` put the same ms beats over the
-/// track (`0..=span_ms`) and the same bars (ADR-069 §5)? Every beat of the incoming lattice in
-/// the track is a beat of the stored one to the very ms, and the other way round, and the
-/// incoming beat 1 is a bar start of the stored grid (rekordbox says nothing of phrases).
+/// track (`0..=span_ms`) and the same bars (ADR-069 §5)? The two lists of whole-ms beats are
+/// equal (exactly: a beat a ms off is another grid here, unlike two copies of a track, which
+/// may differ by `COPY_TOLERANCE_NS`), and the incoming beat 1 is a bar start of the stored
+/// grid (rekordbox says nothing of phrases).
 pub(crate) fn same_beats(info: &BeatGrid, grid: &BeatGrid, span_ms: i64) -> bool {
     let (Some(stored), Some(incoming)) = (info.grid(), grid.grid()) else {
         return info.same_grid_as(grid);
@@ -112,8 +113,7 @@ pub(crate) fn same_beats(info: &BeatGrid, grid: &BeatGrid, span_ms: i64) -> bool
             .collect()
     };
     stored.beats_per_bar() == incoming.beats_per_bar()
-        && stored.reproduces(&beats(&incoming))
-        && incoming.reproduces(&beats(&stored))
+        && beats(&stored) == beats(&incoming)
         && stored.bar_phase_offset_ms(&incoming) == 0
 }
 
@@ -293,6 +293,7 @@ pub(crate) fn plan_grid_action(
             grid,
             legacy_downbeat_ms,
             span_ms,
+            ..
         } => plan_write(
             base,
             current,
@@ -501,6 +502,7 @@ mod tests {
             grid,
             legacy_downbeat_ms: None,
             span_ms: 0,
+            copies: Default::default(),
         }
     }
     use rekordbox_xml::xml::{Deviation, DeviationCause};
@@ -852,6 +854,7 @@ mod tests {
             grid,
             legacy_downbeat_ms: None,
             span_ms,
+            copies: Default::default(),
         };
         super::plan_grid_action(
             &mut std::collections::HashSet::new(),
@@ -921,6 +924,23 @@ mod tests {
         assert!(!super::same_beats(&stored, &moved, span));
         assert!(matches!(
             plan(Some(&stored), Some(&stored), moved, span),
+            GridAction::Write {
+                case: GridCase::EditedInRekordbox,
+                ..
+            }
+        ));
+    }
+
+    /// The stored grid is compared to the stick's by the very ms (the tolerance is for fitting
+    /// and for copies of a track, not for what is stored): the same grid a ms later is another
+    /// grid, edited in rekordbox, not unchanged.
+    #[test]
+    fn the_same_grid_a_ms_later_is_not_the_stored_one() {
+        let (stored, span) = understanding();
+        let nudged = exact(521_300_000, 81_216_600_000);
+        assert!(!super::same_beats(&stored, &nudged, span));
+        assert!(matches!(
+            plan(Some(&stored), Some(&stored), nudged, span),
             GridAction::Write {
                 case: GridCase::EditedInRekordbox,
                 ..

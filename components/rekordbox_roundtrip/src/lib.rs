@@ -811,13 +811,16 @@ mod tests {
         let xml = grid_from_constant(&constant);
         assert_eq!(xml.precision(), GridPrecision::Hundredths);
         assert_eq!((xml.first_beat_ms, xml.bpm.as_hundredths()), (520, 8_122));
-        // What is written has every anchor on its very ms.
+        // What is written has every anchor within the beat tolerance (the XML's rule).
         let written = xml.grid().unwrap();
         let times: Vec<i64> = [0, 100, 200]
             .into_iter()
             .map(|n| legacy.beat_ms(n))
             .collect();
-        assert!(written.reproduces(&times), "{xml} misses an anchor");
+        assert!(
+            written.reproduces_within(&times, music_primitives::BEAT_TOLERANCE_NS),
+            "{xml} misses an anchor"
+        );
         assert_eq!(written, constant.lattice);
         // The same lattice from a stick keeps what it states.
         let stick = grid_from_constant(&ConstantGrid {

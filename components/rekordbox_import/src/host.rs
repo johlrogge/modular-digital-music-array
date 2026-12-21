@@ -686,6 +686,7 @@ impl<'a> StickHost<'a> {
             user_grid: false,
             cues_on_beat: 0,
             cue_shift_ms: 0,
+            note: None,
         });
         Identified::NotIdentified
     }
