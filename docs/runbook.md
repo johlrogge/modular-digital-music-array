@@ -61,7 +61,7 @@ Known hangs: #69 (NVMe dropout, blue LED blinks at a fixed rate), #74 (freeze af
 
 Reinstall a Pi from a beacon (SD card), with repartitioning. Wiping is for stage2 only, never production, and only after confirming with Joakim what on it should survive.
 
-1. Release and build a beacon from the current release (unverified: no `just` recipe builds a beacon SD image; `just pkg-beacon` builds only the beacon package).
+1. Release, then build the beacon SD image from the current release with `just create-image` (needs sudo). It runs `pkg-build-all` first and installs the beacon from the local repo, so check out the release tag. The image is `~/mdma-images/output/mdma-beacon-YYYYMMDD-rpi5.img.xz`.
 2. Boot the Pi from the beacon SD and provision it (WipeAll).
 3. Check the EEPROM boots NVMe before SD afterwards. Provisioning sets `BOOT_ORDER_NVME_FIRST` (`0xf164`: USB, NVMe, SD; `stage5_configure.rs:1405`, `routes/boot_order.rs`).
 4. Restore what the node needs from production (for example the Bandcamp login) only with Joakim's OK.
