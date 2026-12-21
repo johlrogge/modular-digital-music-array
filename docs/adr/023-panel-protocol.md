@@ -6,6 +6,7 @@ Proposed, 2026-12-05. Version 1, written from scratch because draft 2 was lost. 
 
 - **Builds on:** ADR-017 (every playback event names a deck, §3.13 as amended 2026-12-05), ADR-028 (output health), ADR-044 (capture status).
 - **Numbering:** 023 fills the existing gap (022 → 026).
+- **Still Proposed, 2026-12-21:** the 101 does not exist yet. Both an ESP32-C3 and a Pico (RP2040) were discussed as its base. For now Joakim leans towards the Pico, built with Embassy. The hardware is open: it is undecided whether the Pico panel and the 101 are one device. The ESP32-C3, UART and TCP parts below stay for a possible ESP32 101; the decisions are not rewritten.
 
 ## Context
 

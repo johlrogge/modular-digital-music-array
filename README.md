@@ -430,7 +430,7 @@ just deploy-library     # deploy one service; optional host, defaults to prod (P
 just deploy-library mdma-stage.local
 ```
 
-Deploy recipes use the project ssh config with BatchMode, so they never hang on a host-key prompt.
+Deploy recipes use the project ssh config with BatchMode, so they never hang on a host-key prompt. Hosts, deploying, power, hangs and reinstall are in the [runbook](docs/runbook.md).
 
 From the laptop on the same network, the CLI finds nodes on its own:
 

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). The nine decisions in §9 are the architect's recommendations: proposed, pending Joakim.
+Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). The nine decisions in §9 are the architect's recommendations: proposed, pending Joakim. Amended 2026-12-21 (view layer in utsikt).
 
 - **Supersedes:**
   - ADR-040 Decision 1, its "no build step" half only ("The front end stays vanilla JS with no build step"). The rest of Decision 1 stands: view models are computed in Rust.
@@ -139,6 +139,18 @@ Plugin `console/` directories stay `.js`. The ADR-049 §5 validator and plugin s
 - **swc or oxc linked into `build.rs`.** No Nix dependency, but compile time grows. Kept as the fallback if esbuild through Nix proves fragile.
 - **Staying with JSDoc `@ts-check`** (the ADR-040 amendment). Comments ship to the browser, and the budget keeps climbing. Rejected.
 - **A Rust UI framework or WASM.** Already rejected or deferred by ADR-040. Unchanged.
+
+## Amendment, 2026-12-21: the view layer lives in its own repo, utsikt
+
+Amends §2 ("in `static/js/ui/`") and slice S1. Decided by Joakim, 2026-12-20: the view layer is its own project, used for all web needs across his projects, and governed by its own architect.
+
+- **Where.** The view layer is **utsikt**, a separate repository (`../utsikt`): "a tiny, typed view layer for web pages, in TypeScript". Views are plain data, drawn top-down from one state; events give actions that make the next state. This is the design of §2.
+- **How a project takes it in.** The files are copied into the project, marked "Copied from utsikt vX.Y.Z", and never edited there. A change is made in utsikt, and a project updates by a recipe at a tag (utsikt `UPDATING.md`). Each `.ts` file compiles to one `.js` file with esbuild and no bundler, which is the build of §1.
+- **Effect on this ADR.**
+  - The `view.ts`, `reconcile.ts`, `focus.ts` and `app.ts` of §2 are utsikt's, not files in `projects/mdma-console/static/js/ui/`.
+  - The content of §2, §3 and §5 is the requirement on utsikt, not a plan for this repo. Its detail now lives there.
+  - S1 means taking in a utsikt version, plus the first consumer in the console. S1 waited for utsikt to exist.
+- **State when written.** Checked in this repo on 2026-12-21: `projects/mdma-console/static/js/ui/` does not exist, and nothing in the console refers to utsikt. Only the S0 build step (`build.rs`, esbuild) is here. utsikt has a recipe to take it in (its issue 0002, done), and the console is named as its next user after Ludwig. It is not yet in the console.
 
 ## Consequences
 
