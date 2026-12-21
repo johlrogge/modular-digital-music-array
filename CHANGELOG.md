@@ -4,6 +4,20 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.67.1] — 2026-12-21
+
+### Upgrade note
+
+Re-run `mdma rekordbox import <stick> --grids-only` to pick up the grids that were previously declined. Do a dry run first: `--dry-run --report grids.tsv`. Use "Update all" on the node and update the CLI with `mdma self-update`.
+
+### Fixed
+
+- **Steady-tempo tracks are no longer declined as variable.** Rekordbox's stick beat positions aren't a clean rounding (up to 0.73 ms off), and its stated BPM can differ from the beat tempo. Grids now fit within 0.75 ms of every rekordbox beat, with exact beats tried first. The beats decide the grid tempo, and the stated BPM stays the label. On a real 869-track stick, 192 copies that were declined now get grids, and no exact grid changed.
+- Stick copies of the same track whose grids are within 2 ms of each other count as one grid. The kept copy is noted in the report.
+- The grids-only console counts (variable, conflicts) now match the report.
+
+---
+
 ## [0.67.0] — 2026-12-20
 
 ### Upgrade note
