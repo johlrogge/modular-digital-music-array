@@ -24,7 +24,7 @@ Production deployment infrastructure for MDMA music system on Raspberry Pi 5 har
 
 **Package-Driven Deployment:** All application changes are delivered via xbps packages built in CI. System configuration is managed via provisioning scripts and beacon, not configuration management tools.
 
-**Official Tools First:** Deploy release packages through the product's own update path: the console Updates page (`POST /check-updates`, `POST /update/<package>` on port 80; python3 `urllib` on the Pi, no curl), or the beacon's update button on an unprovisioned unit. SSH is for read-only verification (`xbps-query -l | grep mdma`, `sv status`, logs). Manual `xbps-install`/`sv restart` is a fallback only when the official path is broken, only with Joakim's OK, and recorded as a workaround. Every deploy, stage2 or prod, is a rehearsal of the release process: a failure or rough edge in the official path is a finding, so stop, report and file an issue. See RELEASING.md step 10. develop builds go to stage2 via the `just deploy-*` recipes (the dev loop).
+**Official Tools First:** Deploy release packages through the product's own update path (the console Updates page, or the beacon's update button on an unprovisioned unit), never by hand over SSH; SSH is for read-only verification. See RELEASING.md step 10 for the routes, the fallback rules and the workaround record. develop builds go to stage2 via the `just deploy-*` recipes (the dev loop).
 
 ## Quick Start - Beacon Provisioning
 
@@ -107,25 +107,18 @@ just pi-wait
 just pi-check 192.168.0.164
 ```
 
-**Requires:** `nmap` (and optionally `arp-scan`)
-
-```bash
-sudo pacman -S nmap arp-scan
-```
+**Requires:** `nmap` (and optionally `arp-scan`), provided by the devenv shell.
 
 ### mDNS Resolution
 
-**On Arch Linux development machine:**
+**On Arch Linux development machine** (`nss-mdns` is a host-level package, not part of devenv):
 
 ```bash
-# Install nss-mdns
-sudo pacman -S nss-mdns
-
 # Configure NSS
 sudo sed -i 's/^hosts:.*/hosts: files mymachines mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] dns/' /etc/nsswitch.conf
 
 # Restart avahi
-sudo systemctl restart avahi-daemon
+sudo sv restart avahi-daemon
 
 # Now .local domains work
 ping welcome-to-mdma.local
@@ -470,7 +463,7 @@ The secondary drive serves transcoded audio to CDJ-900/2000 players over the net
 **Option 1: GitHub Pages Repository (Current)**
 - Free hosting with HTTPS
 - Git-based updates via GitHub Actions
-- Units configured with `repository=https://yourusername.github.io/mdma/aarch64`
+- Units configured with `repository=https://johlrogge.github.io/modular-digital-music-array/aarch64`
 
 **Option 2: Local xbps Repository**
 - Fast on local network
@@ -499,52 +492,13 @@ xbps-create per service) → Upload to repository → Units update through the c
 **INSTALL contract:** see "Package INSTALL Scripts" above and
 `void-packages/srcpkgs/*/INSTALL` for real examples.
 
-## NVMe Provisioning (Future)
+## NVMe Provisioning
 
-### Phase 1: Beacon Mode (SD Card)
-
-Current focus - beacon runs from SD card:
-- Boots as `welcome-to-mdma.local`
-- Shows provisioning web UI
-- User selects unit type (909/101/303)
-- Detects hardware (NVMe, RAM, etc.)
-
-### Phase 2: NVMe Provisioning (Beacon Executes)
-
-Future - beacon will:
-1. Partition NVMe drives
-2. Format filesystems
-3. Install Void Linux base
-4. Create users (mdma-audio, mdma-library, etc.)
-5. Install MDMA packages
-6. Configure services
-7. Set hostname
-8. Reboot into NVMe
-
-**Not implemented yet - deferred until beacon is solid!**
+Implemented: the beacon runs from the SD card (boots as `welcome-to-mdma.local`, serves the provisioning web UI, detects hardware) and provisions the NVMe through its 7-stage pipeline (`projects/mdma-beacon/src/provisioning/stage*.rs`): safety, validate, partition, format, install, configure, finalize. See CLAUDE.md "Beacon Provisioning Pipeline".
 
 ## Updates and Rollback
 
-### Safe Update Workflow
-
-```bash
-mdma-update  # Wrapper script that:
-  1. Checks audio not active
-  2. Snapshots package versions
-  3. Updates packages
-  4. Runs health check
-  5. Auto-rollback on failure
-```
-
-### Manual Rollback
-
-```bash
-# View snapshots
-ls /var/lib/mdma/snapshots/
-
-# Downgrade specific package
-xbps-install -f mdma-909-0.0.9_1
-```
+Updates go through the console Updates page: see RELEASING.md step 10. There is no official rollback yet; see RELEASING.md Troubleshooting, "Rollback a bad deploy".
 
 ## Release Process
 
@@ -627,7 +581,7 @@ If the update button is broken: stop, report, file an issue. Manual `xbps-instal
 7. **Install PiShrink** - Faster flash times, smaller images
 8. **Keep working cards safe** - Use multiple SD cards for testing
 9. **Document what works** - Update this skill with learnings
-10. **Never update during playback** - Audio check is first step
+10. **Updates can stop playback** - check what is playing and ask first
 
 ## Troubleshooting Quick Reference
 
@@ -639,17 +593,16 @@ If the update button is broken: stop, report, file an issue. Manual `xbps-instal
 # Scan again
 just pi-scan
 
-# Try direct IP if known
-ssh root@192.168.0.164  # password: voidlinux
+# Try the name (-4 forces IPv4)
+ssh -4 root@welcome-to-mdma.local  # password: voidlinux
 ```
 
 ### Can't Resolve .local Domains
 
 ```bash
-# On Arch development machine
-sudo pacman -S nss-mdns
+# On Arch development machine (nss-mdns is a host package)
 sudo sed -i 's/^hosts:.*/hosts: files mymachines mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] dns/' /etc/nsswitch.conf
-sudo systemctl restart avahi-daemon
+sudo sv restart avahi-daemon
 ```
 
 ### Service Won't Start
@@ -750,7 +703,6 @@ See [references/bandcamp-setup.md](references/bandcamp-setup.md) for:
 
 - Git push triggers package build
 - Packages auto-published to repository
-- Units check for updates (manual or cron)
 - Deploy time: minutes from commit to live
 
 ## Time Estimates
@@ -817,7 +769,7 @@ Copy into your project's `justfile`:
 This skill assumes:
 - Raspberry Pi 5 hardware
 - Void Linux operating system
-- NVMe drives via M.2 HAT (for future provisioning)
+- NVMe drives via M.2 HAT (provisioned by the beacon)
 - Local network with mDNS support
 - Development machine runs Linux (Arch Linux tested)
 - SD card reader on development machine
@@ -836,10 +788,10 @@ For alternative configurations, adapt accordingly.
 - ✅ Web UI accessible
 - ✅ Services run properly
 - ✅ Package distribution via GitHub Pages
+- ✅ NVMe provisioning (the beacon's 7-stage pipeline)
 
 **Not Yet Implemented:**
 - ⏳ Golden image workflow (works but needs more testing)
-- ⏳ NVMe provisioning (deferred)
 - ⏳ Multi-user security (deferred)
 - ⏳ Auto-updates (deferred)
 - ⏳ Multiple unit types (deferred)
@@ -883,8 +835,10 @@ For alternative configurations, adapt accordingly.
 **Repository:** https://github.com/johlrogge/modular-digital-music-array
 
 **Branches:**
-- `main` - Stable releases
-- `dev` - Development branch
+- `master` - Stable releases
+- `develop` - Development branch
+
+**Remote:** `github`
 
 **CI/CD:**
 - GitHub Actions builds beacon binary on every push
@@ -894,6 +848,6 @@ For alternative configurations, adapt accordingly.
 **Package Repository:**
 - Hosted on GitHub Pages
 - URL: `https://johlrogge.github.io/modular-digital-music-array/aarch64`
-- Units update through the console Updates page (manual `xbps-install -Su` is a fallback, see Official Tools First). The page has one "Update all" button (all MDMA packages in one transaction, no per-package update); the console runs only `sudo -n /usr/libexec/mdma/mdma-pkg sync|list-updates|update-all`; status and log in `/var/log/mdma-update/all.status` and `all.log`. A Pi on 0.43.0 or older needs the first fixed mdma-console installed once with `xbps-install` from the official repo (as admin), recorded as a workaround: the old console can't update itself (see references/packages.md)
+- Units update through the console Updates page: see RELEASING.md step 10.
 
 **Current Status:** Beacon builds and deploys successfully, golden image workflow under development.

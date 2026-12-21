@@ -5,7 +5,7 @@ This document covers how to configure Bandcamp integration on an MDMA unit. Two 
 ## What Needs Configuring
 
 - **Cookies file** - Exported from your browser after logging in to Bandcamp. Required for the MDMA unit to authenticate purchases and access your collection. Accepted formats: JSON (Cookie Quick Manager) or Netscape/txt (get-cookies.txt).
-- **Username** - Your Bandcamp username. Default: `johlyroger`.
+- **Username** - Your Bandcamp username.
 
 ## Exporting Cookies from Browser
 
@@ -33,10 +33,10 @@ Make sure the exported file contains at minimum the `identity` cookie for `bandc
 1. Open `http://mdma-johlyroger.local` (prod) or `http://mdma-stage2.local` (test) in your browser.
 2. Navigate to **Settings > Bandcamp**.
 3. Click **Choose File** (or similar) and select your exported cookie file (`.json` or `.txt`).
-4. Enter your Bandcamp username (default: `johlyroger`).
+4. Enter your Bandcamp username.
 5. Click **Save**.
 
-The console sends the settings to the source via `SetConfig`. The source validates and installs them (cookie file at `/etc/mdma/bandcamp-cookies.json`, mode 0600, owned by mdma) and applies them without a restart. The upload is rejected if the `identity` cookie is missing ("log in to bandcamp.com and export the cookies again").
+The console sends the settings to the source via `SetConfig`. The source validates and installs them (the cookie file configured on the node, mode 0600, owned by mdma) and applies them without a restart. The upload is rejected if the `identity` cookie is missing ("log in to bandcamp.com and export the cookies again").
 
 ## Manual Alternative: SCP to Pi
 
@@ -46,18 +46,18 @@ If the web console is unavailable, copy the cookie file directly:
 # Copy cookie file to Pi
 scp -4 -i ~/.ssh/mdma_pi cookies.json admin@mdma-johlyroger.local:/tmp/
 
-# Move to config location
+# Move to the cookie file configured on the node (<cookie-file>)
 ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
-  sudo mv /tmp/cookies.json /etc/mdma/bandcamp-cookies.json
+  sudo mv /tmp/cookies.json <cookie-file>
 ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
-  sudo chown mdma:mdma /etc/mdma/bandcamp-cookies.json
+  sudo chown mdma:mdma <cookie-file>
 ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
-  sudo chmod 600 /etc/mdma/bandcamp-cookies.json
+  sudo chmod 600 <cookie-file>
 ```
 
 For the test unit, use `mdma-stage2.local`.
 
-The format is detected from the file content, so a Netscape `.txt` export also works when installed at the same fixed path `/etc/mdma/bandcamp-cookies.json`. Do not rename it to `.txt`.
+The format is detected from the file content, so a Netscape `.txt` export also works when installed at the same path. Do not rename the file.
 
 ## Configure Username Manually
 
@@ -71,7 +71,7 @@ sudo nano /etc/mdma/bandcamp.conf
 Set or update the username:
 
 ```
-MDMA_BANDCAMP_USERNAME="johlyroger"
+MDMA_BANDCAMP_USERNAME="<your Bandcamp username>"
 ```
 
 Save and exit. mdma-bandcamp reads this file via `--conf` at start, and starts unconfigured until the username and cookies are both present. Restart the Bandcamp source service to pick up a manual edit (not needed when saving from the console):
