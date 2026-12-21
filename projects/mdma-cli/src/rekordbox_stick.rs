@@ -447,6 +447,7 @@ mod job_tests {
             user_grid: false,
             cues_on_beat: 0,
             cue_shift_ms: 0,
+            note: None,
         }
     }
 

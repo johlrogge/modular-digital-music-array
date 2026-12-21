@@ -5,3 +5,5 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc c3f40f91b34f23dfd262d3570288abea47dcd7c2b5dcad3c7b9028f8f5ce0642 # shrinks to first_us = 593720, centi = 16220, drift = -4281, count = 30, floored = false
+cc b026950e27c793e5cbcfd18fb78b192dc2d4a09af7ae5a0eaf6bef4fac53169f # shrinks to first_ns = 0, centi = 13860, drift = 4897998, count = 49, floored = false
+cc 32e2f651869ba094af19a34e129690a63844b2d27a88089b4404d37cb8bf1a05 # shrinks to first_ns = 273479180, centi = 18098, drift = 1258121, count = 21, floored = true

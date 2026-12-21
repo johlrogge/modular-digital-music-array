@@ -15,6 +15,17 @@ const MAX_BEAT_NUMBER: i64 = 200_000_000_000_000_000;
 /// above 1 MHz is not a sample rate (and would overflow its exact arithmetic), so it finds none.
 const MAX_RATE: u32 = 1_000_000;
 
+/// How far, in ns, a lattice may be from a beat rekordbox lists (ADR-069 §4): half a ms (its
+/// whole-ms rounding) and 0.25 ms more (its PQTZ is not a clean rounding of one lattice: measured
+/// worst 0.728 ms). So every beat is within 0.75 ms of rekordbox's, never more than 1 ms. The one
+/// rule of the exact fit, of [`BeatGrid::reproduces`] and so of what two copies agree on.
+pub const BEAT_TOLERANCE_NS: i64 = 750_000;
+/// What two copies of one track may differ by and still be the same grid: each lattice is within
+/// [`BEAT_TOLERANCE_NS`] of its own copy's beats, and the copies may be shifted up to 2 ms
+/// against each other (measured on a real stick: the next-smallest real shifts are 10 ms or
+/// more), so `BEAT_TOLERANCE_NS + 2 ms` = 2.75 ms.
+pub const COPY_TOLERANCE_NS: i64 = BEAT_TOLERANCE_NS + 2 * NS_PER_MS;
+
 /// `round_half_up(x · mul / div)` for `div > 0`, exactly, without the product `x · mul` (so no
 /// overflow where `x / div` and `div · mul` fit an `i128`).
 fn round_div(x: i128, mul: i128, div: i128) -> i128 {
@@ -87,13 +98,20 @@ impl BeatGrid {
         self.nano_bpm
     }
 
-    /// Whether every one of `times` (ms) is a beat of this lattice to the very millisecond: the
-    /// beat nearest to it is rounded to it. Two lattices that reproduce each other's beats are
-    /// the same grid to a listener, whatever their last nBPM.
-    pub fn reproduces(&self, times: &[i64]) -> bool {
-        times
-            .iter()
-            .all(|&t| self.beat_ms(self.nearest_beat_number_at(t)) == t)
+    /// Whether every one of `times` (ms) is a beat of this lattice within `tolerance_ns`
+    /// (inclusive): the beat nearest to it is at most that far from it. The caller names the
+    /// distance: [`BEAT_TOLERANCE_NS`] for one copy's own beats, [`COPY_TOLERANCE_NS`] for
+    /// what two copies may differ by. Exact, in integers.
+    pub fn reproduces_within(&self, times: &[i64], tolerance_ns: i64) -> bool {
+        let reach = i128::from(tolerance_ns) * self.nano();
+        times.iter().all(|&t| {
+            let n = self.nearest_beat_number_at(t);
+            // |anchor + n·period − t| ≤ tolerance, times the nBPM.
+            n.unsigned_abs() <= MAX_BEAT_NUMBER.unsigned_abs()
+                && (self.position_scaled(n) - i128::from(t) * i128::from(NS_PER_MS) * self.nano())
+                    .abs()
+                    <= reach
+        })
     }
 
     /// Whether this lattice is exactly a legacy grid: a whole-ms anchor and a tempo in whole
@@ -234,6 +252,18 @@ impl BeatGrid {
         self.nano_bpm == other.nano_bpm
             && self.beats_per_bar == other.beats_per_bar
             && (self.bar_phase_offset_ms(other) == 0 || other.bar_phase_offset_ms(self) == 0)
+    }
+
+    /// Whether both grids have the same bars within `tolerance_ns`: the same bar length, and
+    /// the beat 1 of one is a bar start of the other, to within that (the offset of
+    /// [`bar_phase_offset_ms`](Self::bar_phase_offset_ms) is whole ms). What two copies of a
+    /// track agree on when each may be a ms from the other (`COPY_TOLERANCE_NS`).
+    pub fn same_bars_within(&self, other: &Self, tolerance_ns: i64) -> bool {
+        let near = |offset_ms: i64| {
+            i128::from(offset_ms).abs() * i128::from(NS_PER_MS) <= i128::from(tolerance_ns)
+        };
+        self.beats_per_bar == other.beats_per_bar
+            && (near(self.bar_phase_offset_ms(other)) || near(other.bar_phase_offset_ms(self)))
     }
 
     /// How far, in ms, the bar start of this grid nearest to `other`'s beat 1 is from it: 0
@@ -955,16 +985,37 @@ mod tests {
         assert!(grid(-450, 128, 4).legacy_units(), "a negative whole ms too");
     }
 
+    /// Every one of `times` is a beat of `g` within one copy's own tolerance.
+    fn reproduces(g: &BeatGrid, times: &[i64]) -> bool {
+        g.reproduces_within(times, BEAT_TOLERANCE_NS)
+    }
+
     #[test]
-    fn a_lattice_reproduces_the_beats_it_has_to_the_ms_and_not_others() {
+    fn a_lattice_reproduces_the_beats_it_has_and_not_others() {
         let g = grid(100, 128, 4); // 468.75 ms a beat: 100, 569, 1038, 1506, ...
-        assert!(g.reproduces(&[100, 569, 1_038, 1_506]));
-        assert!(!g.reproduces(&[100, 570]));
-        assert!(g.reproduces(&[]));
-        // A few nBPM slower is the same beats here (the half at beat 2 still rounds up).
+        assert!(reproduces(&g, &[100, 569, 1_038, 1_506]));
+        assert!(!reproduces(&g, &[100, 571]));
+        assert!(reproduces(&g, &[]));
+        // A few nBPM slower is the same beats here.
         let near = g.with_nano_bpm(NanoBpm::new(127_999_999_990).unwrap());
-        assert!(near.reproduces(&[100, 569, 1_038, 1_506]));
+        assert!(reproduces(&near, &[100, 569, 1_038, 1_506]));
         assert_ne!(near, g);
+    }
+
+    #[test]
+    fn a_lattice_reproduces_a_beat_within_the_tolerance_and_no_further() {
+        let g = grid(100, 128, 4); // beat 1 is at 568.75 ms
+        assert!(reproduces(&g, &[568, 569]), "0.75 and 0.25 ms away");
+        assert!(!reproduces(&g, &[567]), "1.75 ms away");
+        assert!(!reproduces(&g, &[570]), "1.25 ms away");
+        // The edge is in: exactly BEAT_TOLERANCE_NS away.
+        let on_edge = g.with_first_beat_ns(100_000_000 + BEAT_TOLERANCE_NS);
+        assert!(reproduces(&on_edge, &[100]));
+        let past_edge = g.with_first_beat_ns(100_000_000 + BEAT_TOLERANCE_NS + 1);
+        assert!(!reproduces(&past_edge, &[100]));
+        // A looser tolerance is the caller's to name.
+        assert!(g.reproduces_within(&[571], COPY_TOLERANCE_NS), "2.25 ms");
+        assert!(!g.reproduces_within(&[572], COPY_TOLERANCE_NS), "3.25 ms");
     }
 
     #[test]

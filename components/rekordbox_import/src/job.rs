@@ -56,8 +56,9 @@ use library_ipc_client::ContentHash;
 use library_scan::Hashes;
 use playlist_import::SanitizedPlaylistName;
 use rekordbox_import_report::{
-    Change, ChangeAction, ImportReport, MatchCounts, MissingReason, PlaylistChange, PlaylistReport,
-    PlaylistTally, Problem, Selection, SkippedPlaylist, TrackRef, Warning, WarningKind,
+    Change, ChangeAction, GridVerdict, ImportReport, MatchCounts, MissingReason, PlaylistChange,
+    PlaylistReport, PlaylistTally, Problem, Selection, SkippedPlaylist, TrackRef, Warning,
+    WarningKind,
 };
 use rekordbox_xml::{RekordboxPlaylist, RekordboxTrack};
 
@@ -381,12 +382,16 @@ impl Summary {
         let broken: HashSet<u32> = self.broken.iter().map(|(t, _)| t.rekordbox_id).collect();
         // In collection order, so the lists read as the stick does.
         let mut problems = Vec::new();
-        let mut variable_tempos = 0;
+        // The library tracks with a variable copy: a variable tempo, like a conflict, is counted
+        // once for each library track.
+        let mut variable_tracks: HashSet<&ContentHash> = HashSet::new();
         for track in collection {
             let id = track.track_id;
             match self.entries.get(&id) {
-                Some(Entry::Track(_)) => {
-                    variable_tempos += usize::from(report::variable_deviation(track).is_some());
+                Some(Entry::Track(hash)) => {
+                    if report::variable_deviation(track).is_some() {
+                        variable_tracks.insert(hash);
+                    }
                 }
                 Some(Entry::Ambiguous { candidates, .. }) => problems.push(Problem::Ambiguous {
                     track: report::track_ref(track),
@@ -419,6 +424,17 @@ impl Summary {
                 }
             }
         }
+        // The grids-only re-read decides each library track once, and its rows are what the
+        // report file lists: the counts are those verdicts, so the console and the file agree.
+        let (variable_tempos, grid_conflicts) = if self.report.grid_rows.is_empty() {
+            (variable_tracks.len(), conflicted.len())
+        } else {
+            let rows = &self.report.grid_rows;
+            (
+                report::count_verdict(rows, GridVerdict::NowVariable),
+                report::count_verdict(rows, GridVerdict::Conflict),
+            )
+        };
         let counts = &self.counts;
         let matches = MatchCounts {
             matched: counts.applied,
@@ -427,7 +443,7 @@ impl Summary {
             weak: 0,
             shared: 0,
             variable_tempos,
-            grid_conflicts: conflicted.len(),
+            grid_conflicts,
         };
         let mut doc = ImportReport {
             dry_run: false,
@@ -1612,6 +1628,110 @@ mod tests {
         );
         assert_eq!(report.facts.unwrap().energy.applied, 1);
         assert!(!report.dry_run);
+    }
+
+    /// A stick track whose beats change tempo: a variable copy.
+    fn variable_copy(id: u32) -> RekordboxTrack {
+        use rekordbox_xml::xml::{GridEvidence, StickBeat};
+        let beat = |time_ms, bar_position, tempo_centi| StickBeat {
+            time_ms,
+            bar_position,
+            tempo_centi,
+        };
+        RekordboxTrack {
+            track_id: id,
+            name: format!("T{id}"),
+            tempo: GridEvidence::Beats(vec![beat(0, 1, 12_000), beat(500, 2, 13_000)]),
+            ..RekordboxTrack::default()
+        }
+    }
+
+    /// Library tracks `a` (two variable copies), `b` (one variable copy), `c` (two copies that
+    /// disagree) and `d` (a new grid): six stick tracks and four library tracks.
+    fn mixed_run(rows: Vec<rekordbox_import_report::GridRow>) -> (Summary, Vec<RekordboxTrack>) {
+        let collection: Vec<RekordboxTrack> = (1..=6).map(variable_copy).collect();
+        let entities = [('a', 1), ('a', 2), ('b', 3), ('c', 4), ('c', 5), ('d', 6)];
+        let summary = Summary {
+            counts: Counts::default(),
+            cancelled: false,
+            broken: Vec::new(),
+            entries: entities
+                .iter()
+                .map(|&(e, id)| (id, Entry::Track(entity(e))))
+                .collect(),
+            report: EnrichReport {
+                grid_rows: rows,
+                ..EnrichReport::default()
+            },
+            playlists: PlaylistReport::default(),
+        };
+        (summary, collection)
+    }
+
+    fn grid_row(
+        track: &RekordboxTrack,
+        verdict: rekordbox_import_report::GridVerdict,
+    ) -> rekordbox_import_report::GridRow {
+        rekordbox_import_report::GridRow {
+            track: report::track_ref(track),
+            verdict,
+            old: None,
+            new: None,
+            drift_ms: None,
+            user_grid: false,
+            cues_on_beat: 0,
+            cue_shift_ms: 0,
+            note: None,
+        }
+    }
+
+    /// The grids-only re-read has a verdict for each library track, and the console's counts of
+    /// variable tempos and conflicts are those verdicts, as many as the report file's rows say.
+    #[test]
+    fn the_counts_of_a_grids_only_run_are_the_verdicts_of_its_rows() {
+        use rekordbox_import_report::GridVerdict::{Conflict, New, NowVariable};
+        let (mut summary, collection) = mixed_run(Vec::new());
+        summary.report.grid_rows = vec![
+            grid_row(&collection[0], NowVariable),
+            grid_row(&collection[2], NowVariable),
+            grid_row(&collection[3], Conflict),
+            grid_row(&collection[5], New),
+        ];
+        let collection: Vec<&RekordboxTrack> = collection.iter().collect();
+
+        let report = summary.import_report(&collection, None);
+
+        let tsv = crate::report::grid_report_tsv(&summary.report.grid_rows);
+        let in_tsv = |case: &str| {
+            tsv.lines()
+                .skip(1)
+                .filter(|line| line.split('\t').nth(2) == Some(case))
+                .count()
+        };
+        assert_eq!(in_tsv("NowVariable"), 2);
+        assert_eq!(in_tsv("Conflict"), 1);
+        assert_eq!(
+            (
+                report.matches.variable_tempos,
+                report.matches.grid_conflicts
+            ),
+            (in_tsv("NowVariable"), in_tsv("Conflict")),
+            "the console says what the report file lists"
+        );
+    }
+
+    /// An import counts a library track once however many of its copies are variable, as it
+    /// counts a conflict: both counts are of library tracks.
+    #[test]
+    fn an_imports_variable_tempos_are_library_tracks_not_copies() {
+        let (summary, collection) = mixed_run(Vec::new());
+        let collection: Vec<&RekordboxTrack> = collection.iter().collect();
+
+        let report = summary.import_report(&collection, None);
+
+        // Library tracks a, b, c and d each have a variable copy.
+        assert_eq!(report.matches.variable_tempos, 4);
+        assert_eq!(report.matches.grid_conflicts, 0);
     }
 
     #[test]

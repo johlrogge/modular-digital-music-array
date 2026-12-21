@@ -256,10 +256,10 @@ pub mod xml {
         pub anchor: usize,
         pub cause: DeviationCause,
         /// For [`DeviationCause::OffGrid`] only: the worst distance, in ms, of an anchor or beat
-        /// from the best constant lattice at the stated tempo (the error of the fit that came
-        /// closest, `NotConstant::worst_ms`, at least 0.5). The other causes have none, and
-        /// neither has an XML's off-grid anchor that a finer lattice than the XML can state
-        /// would reproduce.
+        /// from the best constant lattice at any tempo (the error of the fit that came closest,
+        /// `NotConstant::worst_ms`, over 0.75). The other causes have none, and neither has an
+        /// XML's off-grid anchor that a lattice at another tempo or a finer anchor than the XML
+        /// can state would reproduce.
         pub worst_offset_ms: Option<f64>,
     }
 
@@ -388,7 +388,7 @@ pub mod xml {
         }
 
         /// The ms of the beats the grid is made of: a stick's run, or an XML's anchors. What two
-        /// copies of a track are compared by (`BeatGrid::reproduces`).
+        /// copies of a track are compared by (`BeatGrid::reproduces_within`).
         pub fn beat_times_ms(&self) -> Vec<i64> {
             match self {
                 Self::Anchors(set) => set.anchors().iter().map(anchor_ms).collect(),
@@ -432,26 +432,6 @@ pub mod xml {
         pub battito: u8,
     }
 
-    /// The legacy lattice (the stated tempo and a whole-ms anchor) that has every sample on its
-    /// very ms: what an XML can state and what its grid is written as. The error is the offset
-    /// of the best lattice when none exists at the stated tempo's hundredth, and `None` when
-    /// one exists only at a finer tempo or anchor than the XML states.
-    fn fit_legacy(
-        samples: &[(i64, i64)],
-        stated: music_primitives::Bpm,
-    ) -> Result<music_primitives::FineGrid, Option<f64>> {
-        match music_primitives::fit_beats_stated(samples, stated) {
-            Ok(fit)
-                if fit.nano_bpm == music_primitives::NanoBpm::from(stated)
-                    && fit.first_beat_ns.rem_euclid(1_000_000) == 0 =>
-            {
-                Ok(fit)
-            }
-            Ok(_) => Err(None),
-            Err(not_constant) => Err(Some(not_constant.worst_ms)),
-        }
-    }
-
     /// An anchor's `Inizio`, in whole ms.
     fn anchor_ms(anchor: &TempoAnchor) -> i64 {
         (anchor.inizio_seconds * 1000.0).round() as i64
@@ -459,8 +439,8 @@ pub mod xml {
 
     /// A stick's grid by the one rule (the XML's anchors have their own bar checks, in
     /// [`TempoSet::classify`]): the same stated tempo on every beat, bar positions running on
-    /// from the first, and one constant lattice at that tempo (`fit_beats_stated`) with every
-    /// beat on its very ms.
+    /// from the first, and one constant lattice (`fit_beats_stated`) with every beat within the
+    /// tolerance. The stated tempo is the label and a preference: the beats decide the grid's.
     fn classify_beats(beats: &[StickBeat]) -> TempoKind {
         let (run, earlier_beat) = stick_run(beats);
         let Some(&(first_index, first)) = run.first() else {
@@ -504,7 +484,7 @@ pub mod xml {
             Err(not_constant) => variable(
                 first_index + usize::try_from(not_constant.worst_index).unwrap_or(0),
                 DeviationCause::OffGrid,
-                Some(not_constant.worst_ms),
+                not_constant.worst_ms(),
             ),
         }
     }
@@ -589,9 +569,13 @@ pub mod xml {
                 })
             };
             // The fit of the anchors so far: one anchor is always a lattice at the stated tempo.
-            let mut fit = match fit_legacy(&samples[..1], stated) {
+            // (what an XML can state and what its grid is written as: the stated hundredths and
+            // a whole-ms anchor, `music_primitives::fit_legacy`)
+            let mut fit = match music_primitives::fit_legacy(&samples[..1], stated) {
                 Ok(fit) => fit,
-                Err(offset) => return variable(0, DeviationCause::OffGrid, offset),
+                Err(not_constant) => {
+                    return variable(0, DeviationCause::OffGrid, not_constant.worst_ms())
+                }
             };
             for (index, anchor) in self.anchors.iter().enumerate().skip(1) {
                 let expected_beat =
@@ -601,9 +585,11 @@ pub mod xml {
                 } else if anchor.beats_per_bar() != bar {
                     return variable(index, DeviationCause::Meter, None);
                 }
-                match fit_legacy(&samples[..=index], stated) {
+                match music_primitives::fit_legacy(&samples[..=index], stated) {
                     Ok(next) => fit = next,
-                    Err(offset) => return variable(index, DeviationCause::OffGrid, offset),
+                    Err(not_constant) => {
+                        return variable(index, DeviationCause::OffGrid, not_constant.worst_ms())
+                    }
                 }
                 if i64::from(anchor.beat_in_bar()) != expected_beat {
                     return variable(index, DeviationCause::BarPosition, None);
@@ -1299,6 +1285,18 @@ pub mod xml {
             );
         }
 
+        /// The case the legacy rule is for: 128 BPM is 468.75 ms a beat, so the second bar's
+        /// 937.5 ms is stated as 0.937. The stated tempo with a whole-ms anchor at 0 has it
+        /// half a ms off, within the tolerance: constant at 128.00 from 0, not a lattice at
+        /// another tempo or a fractional anchor.
+        #[test]
+        fn anchors_half_a_ms_from_the_stated_lattice_are_constant_at_the_stated_tempo() {
+            let set = TempoSet::new(vec![at(0.0, 128.0, 4, 1), at(0.937, 128.0, 4, 3)]);
+            let grid = constant(&set, None);
+            assert_eq!(grid.lattice.first_beat_ns(), 0);
+            assert_eq!(grid.lattice.nano_bpm().get(), 128_000_000_000);
+        }
+
         #[test]
         fn no_anchors_is_absent() {
             assert_eq!(TempoSet::default().classify(Some(128.0)), TempoKind::Absent);
@@ -1328,10 +1326,9 @@ pub mod xml {
             let d = deviation(&two(at(30.1, 120.0, 4, 1)));
             assert_eq!(d.anchor, 1);
             assert_eq!(d.cause, DeviationCause::OffGrid);
-            // 100 ms off the stated lattice; the best lattice at a tempo that rounds to 120.00
-            // (up to 0.0208 ms a beat, 60 beats on) leaves 100 − 1.25 ms between the anchors.
-            let offset = d.worst_offset_ms.expect("an off-grid anchor has an offset");
-            assert!((offset - 49.375).abs() < 0.05, "{d:?}");
+            // 100 ms off the stated lattice, which a lattice at another tempo has (the beats
+            // decide the tempo): the XML's grid, at the stated one, is off it, with no offset.
+            assert_eq!(d.worst_offset_ms, None, "{d:?}");
         }
 
         #[test]
@@ -1399,10 +1396,11 @@ pub mod xml {
             ]);
             let d = deviation(&set);
             assert_eq!((d.anchor, d.cause), (2, DeviationCause::OffGrid));
-            // The offset is the best lattice's error for the anchors up to the one that breaks
-            // it (0, 30 000 and 60 020 ms: 20 ms, less 1.25 ms of tempo, over two).
+            // The offset is the best lattice's error at any tempo for the anchors up to the one
+            // that breaks it (0, 30 000 and 60 020 ms: the middle is 10 ms off the line through
+            // the ends, so 5 ms from the best one).
             let offset = d.worst_offset_ms.expect("an off-grid anchor has an offset");
-            assert!((offset - 9.375).abs() < 0.05, "{d:?}");
+            assert!((offset - 5.0).abs() < 0.05, "{d:?}");
             // A Bpm or Metro change has none.
             assert_eq!(deviation(&two(at(30.0, 121.0, 4, 1))).worst_offset_ms, None);
         }
