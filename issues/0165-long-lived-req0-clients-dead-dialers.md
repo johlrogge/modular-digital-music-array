@@ -16,4 +16,4 @@ After an IPC listener restart, NNG's dialer can die with `ECLOSED` and never red
 
 Done when each moves to `ReqSlot` (or an equivalent re-subscribe slot for Sub0), each tested with nng_transport's dead-dialer hook.
 
-Related, outside this: a restarted mdma-audio has nothing loaded while playback's state says loaded; check how the poll loop handles `Ok(None)` while playing. Listener-side twin: #168.
+Related, outside this: a restarted mdma-audio has nothing loaded while playback's state says loaded; check how the poll loop handles `Ok(None)` while playing. Listener-side twin: #168 (added in the move).

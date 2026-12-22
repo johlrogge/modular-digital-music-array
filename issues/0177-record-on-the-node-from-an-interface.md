@@ -12,7 +12,7 @@ Joakim (2026-12-03): record straight to the Pi from a USB class-compliant interf
 
 Decisions (Joakim):
 
-- Record WAV, raw PCM: the capture thread only copies PCM into a buffer, a writer thread appends it. After stop, the WAV goes through the existing import pipeline (stage, flac encode, verify, facts) at background priority, with no second code path.
+- Record WAV, raw PCM: the capture thread only copies PCM into a buffer, a writer thread appends it. After stop, the WAV goes through the existing import pipeline (stage, flac encode, verify, facts) at background priority, with no second code path. The WAV stays in staging until it is verified, then is discarded like an imported take's staging copy; if the encode refuses, the WAV is kept through the existing `keep_wav` path.
 - Cap each WAV at 2 GB as the DR-40X does (data chunk 2,146,404,096 bytes), the next part following without a gap, so the existing chain rules join them. Node-recorded parts get their own recorder profile (like `--profile dr-40x`).
 - Rewrite the RIFF sizes and fsync every few seconds; a partial WAV found at startup is repaired and offered for import.
 
