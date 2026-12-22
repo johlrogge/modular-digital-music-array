@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Agents use the sandbox, not metadev MCPs
@@ -22,3 +22,12 @@ Done when:
 - Retire all of metadev and rebuild from the ground up. Work out the needs and their replacements together with Ludwig.
 
 So the scope grows: not only metadev's MCP servers, but its agents, skills, boundary text and generated settings too. glenn-c's first plan (dropping MCPs slice by slice inside metadev) is replaced by working out the needs with Ludwig first.
+
+## Done (2026-12-22)
+
+Merged into develop as 1b467f2f, reviewed. Checked after the session restart:
+- devenv starts without metadev, and every tool is on PATH.
+- No `.mcp.json`; the agents are the eight plain files.
+- `git push` is denied.
+- ssh to stage2 uses the new `restrict` key (mdma-stage2-agent), and `just deploy-console mdma-stage2.local` works with it.
+- Production answers `hostname` (read-only).
