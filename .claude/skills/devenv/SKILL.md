@@ -99,13 +99,15 @@ cargo clippy            # Lint
 
 ```bash
 just deploy-dev         # Cross-compile beacon and deploy to welcome-to-mdma.local
-just deploy-library     # Cross-compile and deploy mdma-library to mdma-909.local
-just deploy-console     # Cross-compile and deploy mdma-console to mdma-909.local
-just deploy-playback    # Cross-compile and deploy mdma-playback to mdma-909.local
-just deploy-gateway     # Cross-compile and deploy mdma-gateway to mdma-909.local
-just deploy-bandcamp    # Cross-compile and deploy mdma-bandcamp to mdma-909.local
-just deploy-cli         # Cross-compile and deploy mdma CLI to mdma-909.local
+just deploy-library mdma-stage2.local   # Cross-compile and deploy mdma-library to stage2
+just deploy-console mdma-stage2.local   # Cross-compile and deploy mdma-console to stage2
+just deploy-playback mdma-stage2.local  # Cross-compile and deploy mdma-playback to stage2
+just deploy-gateway mdma-stage2.local   # Cross-compile and deploy mdma-gateway to stage2
+just deploy-bandcamp mdma-stage2.local  # Cross-compile and deploy mdma-bandcamp to stage2
+just deploy-cli mdma-stage2.local       # Cross-compile and deploy mdma CLI to stage2
 ```
+
+The host is required (argument or `PI_HOST`, no default). Production (`mdma-johlyroger.local`, alias `pi`) needs `--production` after the host.
 
 ### Package Building
 

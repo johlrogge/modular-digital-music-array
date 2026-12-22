@@ -32,7 +32,7 @@ The rule "never wipe or delete `/music`" is in [CLAUDE.md](../CLAUDE.md).
 
 ## 3. Deploying
 
-- **While developing:** `just deploy-<service>` builds a develop build and installs it on a host (`deploy-console`, `-library`, `-playback`, `-audio`, `-capture`, `-gateway`, `-bandcamp`, `-acid`, `-admin`, `-usb`, `-cli`, `-tui`). The host is the `host` argument or `PI_HOST`, and defaults to production, so pass `mdma-stage2.local` explicitly. Release packages never go this way.
+- **While developing:** `just deploy-<service>` builds a develop build and installs it on a host (`deploy-console`, `-library`, `-playback`, `-audio`, `-capture`, `-gateway`, `-bandcamp`, `-acid`, `-admin`, `-usb`, `-cli`, `-tui`). There is no default host: give it as the `host` argument or `PI_HOST`, e.g. `just deploy-console mdma-stage2.local`. Without one the recipe stops with an error. Production (`mdma-johlyroger.local`, alias `pi`) needs `--production` after the host. The recipe refuses without; the check runs before the cross build and again before the copy. `PI_HOST` can't carry production: give the host on the command line, `just deploy-console mdma-johlyroger.local --production`. Release packages never go this way.
 - **Releases:** through the console's Updates page (Settings > Updates): Check for updates, then Update all. Stage2 first, then production. Never imitate it with `xbps-install` and `sv restart` over SSH; verify read-only afterwards. See RELEASING.md step 10 for the routes, the status file and the one-time bootstrap for old nodes.
 - If the Updates page is broken or rough, that is a finding: stop, report, file an issue. A manual fallback needs Joakim's OK and is recorded as a workaround.
 
