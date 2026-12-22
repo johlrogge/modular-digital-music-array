@@ -41,17 +41,20 @@ MDMA uses [Semantic Versioning](https://semver.org/):
 
 Normal development happens on feature branches off `develop`.
 
-Use `mcp__git-write__git_flow` with `action: "feature start"` / `"feature finish"`.
+```bash
+git flow feature start <name>
+git flow feature finish <name>
+```
 
-Dispatch agents in this order for each feature:
+The coordinator follows this document and dispatches agents in this order for each feature:
 
 1. **glenn-c** — validate the feature aligns with the roadmap and product vision
-2. **code-minion** — implement the feature (uses `mcp__rust-codebase__hygiene_report` before reporting)
-3. **architect** — review all changed files for duplication, fragility, missed reuse
-4. If architect finds issues → **code-minion** to fix, re-run architect until clean
-5. **commit** — commit with conventional commit message
+2. **minion** — implement and commit the feature in its own worktree, once `just check`,
+   `just test` and `just lint` pass
+3. **reviewer** — read the diff before the merge: duplication, fragility, missed reuse
+4. If reviewer finds issues → **minion** to fix, review again until it says merge
 
-Push develop:
+Agents never push. Joakim pushes develop:
 ```bash
 git push github develop
 ```
@@ -62,7 +65,9 @@ git push github develop
 
 ### 1. Start the release branch
 
-Use `mcp__git-flow-release__gitflow_release_start` with the target version.
+```bash
+git flow release start <version>
+```
 
 ### 2. Bump the workspace version
 
@@ -107,11 +112,11 @@ the others.
 
 ### 5. Update documentation
 
-Dispatch **documenter** to update all README.md files with the new version.
+Dispatch a **minion** to update all README.md files with the new version.
 
 ### 6. Commit the version bumps
 
-Dispatch **commit** with message:
+The minion commits the version bumps and README updates with the message:
 
 ```
 chore(release): bump to <version>
@@ -119,11 +124,16 @@ chore(release): bump to <version>
 
 ### 7. Finish the release
 
-Use `mcp__git-flow-release__gitflow_release_finish` with the version and a tag annotation
-message summarising what the release contains. This merges to `master` and `develop` and
-creates the tag.
+```bash
+git flow release finish -m "<tag annotation>" <version>
+```
+
+The tag annotation summarises what the release contains. This merges to `master` and
+`develop` and creates the tag.
 
 ### 8. Push everything
+
+Agents never push: Joakim runs this.
 
 ```bash
 git push github master develop vX.Y.Z
@@ -281,8 +291,8 @@ Breaking-protocol releases (major bump, or an upgrade note in the changelog) nee
 `mdma-*` packages updated together before judging health; mixed versions fail until the
 last package is in. Update all does exactly that.
 
-**Verify over SSH, read-only** (`mcp__ssh__ssh_run`, host `pi` for prod, stage2 host for
-stage2):
+**Verify over SSH, read-only** (`ssh -4 admin@mdma-johlyroger.local` for prod, with
+Joakim's OK; `ssh -4 admin@mdma-stage2.local` for stage2; run `hostname` first):
 
 ```
 xbps-query -l | grep mdma
@@ -316,12 +326,15 @@ For urgent fixes that cannot wait for a normal release cycle.
 
 ### 1. Start the hotfix branch
 
-Use `mcp__git-flow-release__gitflow_hotfix_start` with the patch version.
+```bash
+git flow hotfix start <version>
+```
+
 Hotfix branches cut from `master`, not `develop`.
 
 ### 2. Implement the fix
 
-Dispatch **code-minion** with a focused, minimal fix. Then dispatch **architect** to review.
+Dispatch a **minion** with a focused, minimal fix. Then dispatch **reviewer** to read the diff.
 
 ### 3. Bump versions
 
@@ -330,7 +343,7 @@ packages that changed, and the corresponding xbps templates.
 
 ### 4. Commit
 
-Dispatch **commit** with a conventional commit message describing the fix:
+The minion commits with a conventional commit message describing the fix:
 
 ```
 fix(<scope>): <description of the fix>
@@ -344,10 +357,15 @@ chore(release): bump to <version>
 
 ### 5. Finish the hotfix
 
-Use `mcp__git-flow-release__gitflow_hotfix_finish` with the version and a tag annotation
-message. Merges to `master` AND `develop`, creates the tag.
+```bash
+git flow hotfix finish -m "<tag annotation>" <version>
+```
+
+Merges to `master` AND `develop`, creates the tag.
 
 ### 6. Push and deploy
+
+Agents never push: Joakim runs this.
 
 ```bash
 git push github master develop vX.Y.Z
@@ -361,15 +379,16 @@ SSH `xbps-install`. A hotfix deploy is a rehearsal too.
 
 ## Agent Dispatch Summary
 
-| Step | Agent | MCP / Tool |
-|------|-------|------------|
+The coordinator follows this document and dispatches:
+
+| Step | Agent | Tool |
+|------|-------|------|
 | Planning | **glenn-c** | Validate feature scope against roadmap |
-| Implementation | **code-minion** | `mcp__rust-codebase__hygiene_report` |
-| Review | **architect** | Read-only; repeat until clean |
-| Documentation | **documenter** | Update READMEs with new version |
-| Commit | **commit** | `mcp__git-write__git_commit` |
-| Deploy | **devops** | `mcp__just-deploy__just_run`, `mcp__ssh__ssh_run` |
+| Implementation, docs, commit | **minion** | `just check`, `just test`, `just lint`, `git` |
+| Review | **reviewer** | Read-only; repeat until it says merge |
+| Deploy | **devops** | Console Updates page; read-only `ssh -4 admin@<host>` |
 | Packaging (CI) | **ci** | Triggered automatically on `master` push |
+| Push | Joakim | Agents never push |
 
 ---
 
@@ -414,7 +433,7 @@ package that installed but whose service did not restart is a finding in the off
 file an issue.
 
 Fallback, only with Joakim's OK and recorded as a workaround: restart by hand via
-`mcp__ssh__ssh_run` with host `pi`, in order library → audio → playback → gateway →
+`ssh -4 admin@mdma-johlyroger.local`, in order library → audio → playback → gateway →
 bandcamp → acid → admin → console (console last).
 
 ### Package build fails in CI
@@ -428,7 +447,7 @@ Check the GitHub Actions run log. Common causes:
 
 ### Version mismatch between Pi and expected
 
-Diagnosis (read-only) via `mcp__ssh__ssh_run` with host `pi`:
+Diagnosis (read-only, with Joakim's OK) via `ssh -4 admin@mdma-johlyroger.local`:
 
 ```
 xbps-query -S mdma-playback   # show installed version and details
@@ -445,7 +464,7 @@ xbps-install -Su              # update to latest
 ### Rollback a bad deploy
 
 There is no official rollback yet, so this is a **fallback**: needs Joakim's OK, and the
-missing rollback is itself worth an issue. Via `mcp__ssh__ssh_run` with host `pi`:
+missing rollback is itself worth an issue. Via `ssh -4 admin@mdma-johlyroger.local`:
 
 ```
 sudo xbps-install -f mdma-playback-0.7.0_1

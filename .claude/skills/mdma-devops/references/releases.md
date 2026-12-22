@@ -81,7 +81,7 @@ failure in the official path is an issue to file. See RELEASING.md step 10.
 Verify read-only over SSH:
 
 ```bash
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-909.local
+ssh -4 admin@mdma-909.local
 xbps-query -l | grep mdma
 ```
 

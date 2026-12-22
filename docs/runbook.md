@@ -10,14 +10,14 @@ Back to the [root README](../README.md). Rules for agents are in [CLAUDE.md](../
 | `mdma-stage2.local` | Test | Verify provisioning and deploy changes here first. |
 | `welcome-to-mdma.local` | Any unprovisioned Pi in beacon mode | Both Pis report this name until provisioned. |
 
-SSH key: `/home/johlrogge/.ssh/mdma_pi`.
+The ssh agent holds the key: in a session, Ludwig's ssh agent. Never name a key file.
 
 ```
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-stage2.local
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local
+ssh -4 admin@mdma-stage2.local
+ssh -4 admin@mdma-johlyroger.local
 ```
 
-A beacon-mode Pi takes `ssh root@welcome-to-mdma.local` (see CLAUDE.md for the password).
+A beacon-mode Pi takes `ssh root@welcome-to-mdma.local`. Its password is a secret in Bitwarden Secrets Manager: the documented default unless the node was given another.
 
 The `.local` names resolve to an IPv6 address and an IPv4 address, IPv6 listed first. Always use `-4`, and check IPv4 explicitly (`getent ahostsv4`, `ping -4`) before concluding a name doesn't resolve. Use the name, not the IP. The CLI takes its node from `MDMA_NODE`, for example `mdma --node mdma-stage2.local ping`.
 
