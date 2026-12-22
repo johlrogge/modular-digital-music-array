@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 ---
 
 # Settings > Speakers on utsikt
@@ -78,3 +78,9 @@ Add `speakers`, `ui/app`, `ui/reconcile` and `ui/view` to `MODULES` in `imports.
 - Enter and Space switch, and focus stays on the button after success and refusal
 - a screen reader says which speaker is pressed
 - leaving during a switch gives the toast and no console error
+
+## Notes
+
+- Installed utsikt v0.2.1, which is v0.2.0 plus a reconcile fix, giving an option its empty value on the first draw.
+- `refused` carries the error, `{ type: "refused"; error: Failure }`, not `why: string`. That lets `update` build the toast with `failure(...)`, as the text above asks; the type above contradicted it.
+- The buttons have `type="button"`, which utsikt's `view.ts` types require. It does nothing outside a form.

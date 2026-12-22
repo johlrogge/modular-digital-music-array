@@ -1,11 +1,9 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
-import { KEY_NOTATIONS, api, call, getKeyNotation, h, icon, route, setKeyNotation, toast } from "./core.js";
+import { KEY_NOTATIONS, getKeyNotation, h, icon, route, setKeyNotation } from "./core.js";
 import { SETTINGS_LINK } from "./links.js";
-import { emptyNote, holding, loadInto, pageHead, sectionHead, segmented, settingsPage, titleCell, topbar } from "./lists.js";
-import { exclusive } from "./flow.js";
+import { pageHead, sectionHead, segmented, settingsPage, titleCell, topbar } from "./lists.js";
 import { browserStorage, pref } from "./storage.js";
-import { lifetime } from "./poll.js";
-import { speakerRows } from "./logic.js";
+import { viewSpeakers } from "./speakers.js";
 import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
@@ -39,52 +37,6 @@ function setTheme(t) {
 }
 
 /* ------------------------------------------------------------ pages */
-
-const inUse = (on) => (on ? [h("span", { text: "In use" }), icon("check", "sm")] : []);
-
-function viewSpeakers(root) {
-  const body = h("div", { class: "section" });
-  settingsPage(root, "Speakers", [body]);
-  const life = lifetime();
-
-  function speakers(rows) {
-    if (!rows.length) return [emptyNote("No speakers found", "The node reports no audio output devices.")];
-    const list = h(
-      "div",
-      { class: "list", role: "group", "aria-label": "Audio output" },
-      rows.map((r) =>
-        h("button", { "data-name": r.name, "aria-pressed": String(r.current), onclick: (e) => pick(r, e.currentTarget) }, [
-          h("span", { class: "ico" }, [icon("speaker")]),
-          titleCell(r.label),
-          h("span", { class: "val" }, inUse(r.current)),
-        ]),
-      ),
-    );
-    const switching = exclusive(holding(list));
-
-    async function pick(r, btn) {
-      if (btn.getAttribute("aria-pressed") === "true") return; // already the output: do not send it again
-      const switched = await switching.run(() => call("switch to " + r.label, () => api("/player/audio-output", { body: { device_name: r.name } })));
-      if (!switched || !switched.ok) return;
-      // The POST answers { success: true } only, so the pick itself is what gets painted.
-      list.querySelectorAll("button").forEach((b) => {
-        const on = b.dataset.name === r.name;
-        b.setAttribute("aria-pressed", String(on));
-        b.querySelector(".val").replaceChildren(...inUse(on));
-      });
-      toast("Audio output changed to " + r.label);
-    }
-    return [list];
-  }
-
-  loadInto(body, {
-    life,
-    load: async () => speakerRows(...(await Promise.all([api("/player/audio-outputs"), api("/player/audio-output")]))),
-    failTitle: "Couldn't load speakers",
-    render: speakers,
-  }).reload();
-  return life.end;
-}
 
 function viewKeyNotation(root) {
   pageHead(root, SETTINGS_LINK, "Key notation");

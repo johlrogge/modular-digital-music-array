@@ -178,7 +178,8 @@ mod tests {
     // Raised 147 to 148 KiB with the editor's drag-to-scrub, wheel scrolling and cue markers in the overview; measured 150737 B
     // Raised 148 to 149 KiB with the per-band height curves, the silence floor and the stacked overview; measured 151730 B
     // Raised 148 to 149 KiB with the editor's d prefix (dd, dm, dA to dH); measured 151701 B
-    const JS_BUDGET_GZ: usize = 149 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 149 to 152 KiB with utsikt (the view layer, ADR-068 S1) and Settings > Speakers on it; measured 154850 B
+    const JS_BUDGET_GZ: usize = 152 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

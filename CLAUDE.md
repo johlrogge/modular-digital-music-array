@@ -32,6 +32,14 @@ Don't run plain `cargo` against the root manifest: it resolves a different membe
 
 `cargo polylith profile list` shows profile contents; `change-profile` is for local development only.
 
+The console's view layer is utsikt, copied in at a tag and never edited here (the copies say so on their first line). To install or update it, from the repo root (from a worktree, use utsikt's real path):
+
+```bash
+just --justfile ../utsikt/justfile install v0.2.1 projects/mdma-console static/js/ui tests-js/ui
+```
+
+How to update, find local edits and go back: `../utsikt/UPDATING.md`. Our `deno.json` is ours: don't copy utsikt's compiler options (our JS fails its stricter ones).
+
 Other tasks via `just` (use `just --list` or `mcp__just__just_list` to see all):
 ```bash
 just watch              # Watch mode: check → test → build → clippy

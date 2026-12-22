@@ -74,7 +74,7 @@ console-js-check:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/*/console/*.js
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/mdma-console/tests-js/*.ts projects/*/console/*.js
 
 # Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
 [group('test')]
