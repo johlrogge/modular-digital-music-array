@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Import rekordbox analysis from a Pioneer USB stick
@@ -18,3 +18,5 @@ Sketch:
 - Later: read play history (ADR-045 Phase C) and regenerate the stick from MDMA (ties to #167).
 
 Depends on ADR-048 and cdj-media's ANLZ support. Done when a stick's analysis can be imported on the node.
+
+Done: 2674b24c (feat(usb): import a rekordbox stick plugged into the node) / components/rekordbox_import/src/host.rs

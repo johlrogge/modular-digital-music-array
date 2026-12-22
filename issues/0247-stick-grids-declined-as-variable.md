@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Stick import declines constant-tempo grids as "variable" when the true BPM falls between hundredths
@@ -12,3 +12,5 @@ Found on 2026-12-20 with "Understanding (Original Mix)" by Will You: BPM and key
 The drift is about (0.005 / BPM) × duration: about 16 ms on a 4.5-minute 81 BPM track, 10 ms at 128 BPM, so long or slow tracks hit it routinely. Rekordbox's grid is the truth, so accepting a rounded 81.22 grid with 10 ms drift contradicts it.
 
 Options, for Joakim: store tempo finer than hundredths (#205), deriving the period from the first and last beat; or treat steady drift that a tempo within ±0.005 BPM explains as constant, anchored mid-track (worst error about 5 ms). Either way, when an import declines a grid, the editor says why. Done when such tracks get a grid that puts beats where rekordbox does.
+
+Done: 65e41582 (fix(grids): fit steady stick grids within 0.75 ms (#247)) / components/music_primitives/src/fit.rs

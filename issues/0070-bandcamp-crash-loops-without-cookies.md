@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # mdma-bandcamp crash-loops every second when no cookie file exists
@@ -12,3 +12,5 @@ On a fresh node (mdma-stage, 0.27.1) mdma-bandcamp exits with `Cookie file not f
 A fresh install without Bandcamp credentials is a normal state. Done when the service stays up without the file, in a "not configured" state reported to the gateway and console (or waits for the file with a long backoff), and the message names no stale host.
 
 Also check who writes `/etc/mdma/bandcamp.conf` first: a WipeAll install logged "already exists, skipping seed", and `xbps-query -o` finds no owning package.
+
+Done: 5502f666 (fix(bandcamp): stay up in not-configured state when cookie file is missing (#70)) / projects/mdma-bandcamp/src/service.rs
