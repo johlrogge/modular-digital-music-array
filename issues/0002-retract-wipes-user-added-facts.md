@@ -11,4 +11,4 @@ Labels: enhancement
 
 Options: on retract of a single-valued field, re-apply the winning surviving assert; or keep per-source values in `IndexedTrackInfo` with a presentation policy ("user wins, else most recent source"). Done when a retract by one source leaves another source's value in place, with a test.
 
-Done: 0490c847 (fix(library): value+source-matched fact retraction via FactAggregator (closes #96, #2)) / components/library_projection/src/lib.rs
+Done: 0490c847 (fix(library): value+source-matched fact retraction via FactAggregator (closes #96, #2)) / components/library_service/src/service.rs; no test yet for different values from two sources (the issue's own case).

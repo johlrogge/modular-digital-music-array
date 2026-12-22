@@ -11,4 +11,4 @@ Since rustc 1.99.1 (c50d54a), clippy with all targets fails on untouched code in
 
 Done when these lints are fixed; then consider gating CI on clippy.
 
-Done: 4cfb2e37 (chore(lint): fix Rust 1.99 clippy lints across workspace) / justfile
+Done: 4cfb2e37 (chore(lint): fix Rust 1.99 clippy lints across workspace), 91ac416e (chore(lint): fix remaining clippy lints in bevy-app and mdma-cli tests); `just lint` (-D warnings) clean on develop 2026-12-22.

@@ -11,4 +11,4 @@ Labels: bug
 
 Done when applying the same cue fact twice gives one projected cue, with a test. Afterwards, optionally, `WriteFact` can apply to the projection synchronously; that touches the subscriber's cursor and needs its own design.
 
-Done: e520d4dc (fix(library): project all writes through a single catch-up path) / components/library_projection/src/lib.rs
+Done: 5eafae18 (fix(library): match retracts on source identity and declare Bandcamp origin on ingest) / components/library_service/src/service.rs (push_unique, now in components/library_projection/src/lib.rs; test equivalence_retract_rebuilds_styles_and_cues_without_duplicates_all_paths); e520d4dc (fix(library): project all writes through a single catch-up path) / components/library_service/src/service.rs

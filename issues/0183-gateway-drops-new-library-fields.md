@@ -12,4 +12,4 @@ Options: the gateway relays service responses as opaque bytes or JSON values, as
 
 Done when a library response field added in a release reaches clients through the gateway without depending on deploy order.
 
-Done: 9012797b (chore(release): bump to 0.52.0) / void-packages/srcpkgs/mdma-library/template
+Done: d31c9248 (feat(library): track bin with purge, and mdma bin across kinds) / void-packages/srcpkgs/mdma-library/template:9 (`mdma-gateway>=${version}`)

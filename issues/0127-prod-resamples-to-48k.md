@@ -13,4 +13,4 @@ Direction from Joakim (2026-11-19, not scheduled): single-track listening plays 
 
 Done when it's decided what the output's `sample_rate` means, the allowed rates match what the DAC supports (extended, or derived from `max_sample_rate`), and mdma-audio requests the track's rate (`node.rate` / `node.force-rate`), so `pw-top` shows sink and stream at the track's rate. Related: #126 (configured output not connected).
 
-Done: aee662c9 (fix(audio): plan stream rate per track and sink, set node.rate) / docs/adr/041-stream-rate-follows-the-track.md
+Done: aee662c9 (fix(audio): plan stream rate per track and sink, set node.rate) / void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf; policy in 7550f01b (docs(adr): record stream rate policy in ADR-041) / docs/adr/041-stream-rate-follows-the-track.md

@@ -18,4 +18,4 @@ Done when:
 - `PlaylistLinkInfo` gains `source_id: Option<String>` (serde default, additive), joined to `SourcePlaylistSummary.id`, before a second `PlaylistSync` source such as mdma-ytdlp;
 - then `bandcamp_id` is retired and `BandcampPlaylistId` leaves `source_protocol`.
 
-Done: eddb00f3 (feat(source)!: replace GetStatus with Purchases GetQueueStatus) / components/source_protocol/src/lib.rs
+Done: eddb00f3 (feat(source)!: replace GetStatus with Purchases GetQueueStatus), 3f822c2d (feat(source): derive configured from ConfigPage and GetConfig), 45ac7bd5 (refactor(source): opaque source playlist ids on links) / components/source_protocol/src/lib.rs
