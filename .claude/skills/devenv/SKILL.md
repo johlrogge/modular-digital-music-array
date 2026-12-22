@@ -50,8 +50,7 @@ These are set automatically by devenv in every shell session:
 
 | Variable | Value | Purpose |
 |----------|-------|---------|
-| `MDMA_NODE` | `mdma-909.local` | Target Pi hostname; CLI derives gateway from this |
-| `MDMA_SSH_KEY` | `/home/johlrogge/.ssh/mdma_pi` | SSH key for Pi access |
+| `MDMA_NODE` | `mdma-stage2.local` | Target Pi hostname; CLI derives gateway from this |
 | `MDMA_PROJECT_ROOT` | `$PWD` at shell entry | Live checkout path (not the Nix store) |
 | `LIBCLANG_PATH` | Nix store path | Required by bindgen |
 | `PATH` | includes `$MDMA_PROJECT_ROOT/target/debug` | `mdma` CLI available directly |

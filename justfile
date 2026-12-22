@@ -2,11 +2,9 @@
 # -Wl,--fix-cortex-a53-843419 flag passed by newer rustc (see script header).
 export CARGO_ZIGBUILD_ZIG_PATH := `realpath scripts/ci/zig-filter.sh`
 
-# Project ssh config (holds stage hosts + known_hosts); used if present
-deploy_ssh_config := env_var('HOME') + "/.metadev/projects/modular-digital-music-array/.ssh/config"
-
-# Shared ssh/scp options for deploy recipes: never prompt, fail fast
-deploy_ssh_opts := "-4 -o BatchMode=yes -o ConnectTimeout=10" + if path_exists(deploy_ssh_config) == "true" { " -F " + deploy_ssh_config } else { "" }
+# Shared ssh/scp options for deploy recipes: never prompt, fail fast.
+# Plain ssh: ~/.ssh/config, known_hosts and the ssh agent.
+deploy_ssh_opts := "-4 -o BatchMode=yes -o ConnectTimeout=10"
 
 default:
     just --list
@@ -708,14 +706,14 @@ pi-scan-quick:
 
 # SSH into the provisioned Pi (mdma-johlyroger.local)
 pi-ssh:
-    ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local
+    ssh -4 admin@mdma-johlyroger.local
 
 # SSH into the unprovisioned beacon Pi (welcome-to-mdma.local)
 pi-ssh-beacon:
     ssh -4 root@welcome-to-mdma.local
 
 # Authorize the mdma_pi SSH key on the beacon Pi (welcome-to-mdma.local)
-# Enables passwordless SSH access for MCP tools and scripts after first-time setup
+# Enables passwordless SSH access for scripts after first-time setup
 beacon-authorize-key:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -926,7 +924,7 @@ library-cross:
 [group('dev')]
 [positional-arguments]
 _check-deploy-host recipe host *flags:
-    @DEPLOY_SSH_CONFIG={{quote(deploy_ssh_config)}} bash scripts/deploy/check-host.sh "$@"
+    @bash scripts/deploy/check-host.sh "$@"
 
 # Internal: deploy a standard MDMA service to the provisioned Pi
 [group('dev')]

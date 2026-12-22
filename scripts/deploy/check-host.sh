@@ -7,8 +7,7 @@
 #   - production needs an explicit --production flag after the host
 #   - --production for a non-production host is rejected
 #
-# Optional env: DEPLOY_SSH_CONFIG, the ssh config the deploy recipes use. If the
-# file exists, ssh aliases are resolved offline with `ssh -G` (no connection).
+# ssh aliases are resolved offline with `ssh -G` (no connection), from ~/.ssh/config.
 set -euo pipefail
 # No globbing: flags are split into words below and must not expand (e.g. '*').
 set -f
@@ -39,12 +38,8 @@ is_production_name() {
 # True if the host, or what ssh resolves it to, is production.
 is_production() {
     is_production_name "$1" && return 0
-    local ssh_args=(-G)
-    if [ -n "${DEPLOY_SSH_CONFIG:-}" ] && [ -f "$DEPLOY_SSH_CONFIG" ]; then
-        ssh_args+=(-F "$DEPLOY_SSH_CONFIG")
-    fi
     local resolved
-    resolved="$(ssh "${ssh_args[@]}" -- "$1" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || resolved=""
+    resolved="$(ssh -G -- "$1" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || resolved=""
     if [ -n "$resolved" ] && is_production_name "$resolved"; then
         return 0
     fi
