@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Selecting a speaker sets its max rate (768 kHz), so playback is noise
@@ -17,3 +17,5 @@ Done when:
 - the RT callback never allocates (scratch buffer sized for the worst case up front).
 
 Workaround: set the speaker's rate to 44100 or 48000.
+
+Done: aee662c9 (fix(audio): plan stream rate per track and sink, set node.rate) / components/playback_engine/src/audio_config.rs

@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Generalise SourceStatus and playlist-link ids before a second source
@@ -17,3 +17,5 @@ Done when:
 - `SourceStatus` is split into a generic core (name, version, auth or configured) and capability parts such as a downloads block under `Purchases` (or `GetStatus` moves under `Purchases`), before S3b builds UI on it;
 - `PlaylistLinkInfo` gains `source_id: Option<String>` (serde default, additive), joined to `SourcePlaylistSummary.id`, before a second `PlaylistSync` source such as mdma-ytdlp;
 - then `bandcamp_id` is retired and `BandcampPlaylistId` leaves `source_protocol`.
+
+Done: eddb00f3 (feat(source)!: replace GetStatus with Purchases GetQueueStatus), 3f822c2d (feat(source): derive configured from ConfigPage and GetConfig), 45ac7bd5 (refactor(source): opaque source playlist ids on links) / components/source_protocol/src/lib.rs

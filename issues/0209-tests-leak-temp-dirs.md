@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Tests leak temp dirs in /tmp until it runs out of inodes
@@ -15,3 +15,5 @@ Direction (Joakim, 2026-12-08): test as much as possible without touching disk, 
 2. Longer term: an inventory of disk-touching tests (gateway sockets, inbox, blob store, scan cache, …) and a plan to move them in memory (ADR-056 has since made in-memory tests the rule).
 
 Done when a test run leaves nothing behind in `/tmp`.
+
+Done: 5ce02063 (ci(quality): fail the test run when tests leave files in TMPDIR) / scripts/ci/test-baseline.ts

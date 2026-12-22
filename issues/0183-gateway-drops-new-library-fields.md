@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Gateway drops new library response fields until redeployed
@@ -11,3 +11,5 @@ In the stage2 rehearsal of the cover migration (#173, S2b, 2026-12-05), the libr
 Options: the gateway relays service responses as opaque bytes or JSON values, as it already does for source payloads (ADR-039 §14), removing the coupling; or packaging pins `mdma-gateway` to the library version.
 
 Done when a library response field added in a release reaches clients through the gateway without depending on deploy order.
+
+Done: d31c9248 (feat(library): track bin with purge, and mdma bin across kinds) / void-packages/srcpkgs/mdma-library/template:9 (`mdma-gateway>=${version}`)
