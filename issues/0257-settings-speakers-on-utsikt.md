@@ -1,5 +1,6 @@
 ---
 status: doing
+needs: [ludwig#30]
 ---
 
 # Settings > Speakers on utsikt
