@@ -41,6 +41,8 @@ in
     picocom               # Pi serial console (ttyAMA10, 115200) for boot/hang debugging
     gh
     gitflow               # Git-flow branching workflow
+    adr-tools             # ADRs in docs/adr (was supplied by metadev)
+    babashka              # bb runs the MCP servers still imported from metadev (was supplied by metadev)
     # Fixture regeneration for components/audio_hash/testdata/pcm (ADR-012);
     # flac itself is in nix/ci-base.nix (lossless-encoder tests need it in CI)
     sox
@@ -61,8 +63,9 @@ in
 
   # Pi service sockets — available in every devenv shell automatically
   # MDMA_NODE identifies the target Pi; gateway and event gateway are derived from it.
-  env.MDMA_NODE            = "mdma-johlyroger.local";
-  env.MDMA_SSH_KEY         = "/home/johlrogge/.ssh/mdma_pi";
+  # Default is the test Pi; production needs `--production` at deploy (scripts/deploy/check-host.sh).
+  # ssh authenticates through the ssh agent: no key path is set here.
+  env.MDMA_NODE            = "mdma-stage2.local";
   env.METADEV_PROJECT      = "modular-digital-music-array";
 
   # Git hooks
@@ -102,7 +105,7 @@ in
       set -euo pipefail
       vol="''${1:-1.0}"
       echo "Setting sink volume to $vol on $MDMA_NODE"
-      ssh -4 -i "$MDMA_SSH_KEY" "admin@$MDMA_NODE" \
+      ssh -4 "admin@$MDMA_NODE" \
         "sudo -u _pipewire PIPEWIRE_RUNTIME_DIR=/run/pipewire wpctl set-volume @DEFAULT_AUDIO_SINK@ $vol"
     '';
 
@@ -129,7 +132,7 @@ in
       fi
       echo ""
       echo "PipeWire stream:"
-      ssh -4 -i "$MDMA_SSH_KEY" "admin@$MDMA_NODE" \
+      ssh -4 "admin@$MDMA_NODE" \
         "sudo -u _pipewire PIPEWIRE_RUNTIME_DIR=/run/pipewire wpctl status 2>/dev/null" \
         | grep -E 'Sink|Stream|mdma|vol' | sed 's/^/  /'
     '';

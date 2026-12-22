@@ -934,7 +934,6 @@ _deploy-svc svc bin host flags *extra_scp: (_check-deploy-host "deploy-" + trim_
     #!/usr/bin/env bash
     set -euo pipefail
     HOST={{quote(host)}}
-    SSH_KEY="$HOME/.ssh/mdma_pi"
     BINARY="target/aarch64-unknown-linux-gnu/release/{{bin}}"
     RUN_SCRIPT="void-packages/srcpkgs/{{svc}}/files/{{svc}}/run"
     POST_INSTALL="scripts/deploy/post-install-{{svc}}.sh"
@@ -942,7 +941,7 @@ _deploy-svc svc bin host flags *extra_scp: (_check-deploy-host "deploy-" + trim_
     echo "Deploying {{svc}} to $HOST..."
 
     # Upload binary, run script, and any extra files
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "$RUN_SCRIPT" {{extra_scp}} "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo sv stop {{svc}} 2>/dev/null || true
@@ -1179,11 +1178,10 @@ deploy-cli host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "d
 
     HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
 
     echo "Deploying mdma CLI to $HOST..."
 
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo mv /tmp/mdma /usr/bin/mdma
@@ -1266,11 +1264,10 @@ deploy-tui host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "d
 
     HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma-tui"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
 
     echo "Deploying mdma-tui to $HOST..."
 
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo mv /tmp/mdma-tui /usr/bin/mdma-tui
