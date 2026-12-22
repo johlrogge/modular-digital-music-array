@@ -44,14 +44,14 @@ If the web console is unavailable, copy the cookie file directly:
 
 ```bash
 # Copy cookie file to Pi
-scp -4 -i ~/.ssh/mdma_pi cookies.json admin@mdma-johlyroger.local:/tmp/
+scp -4 cookies.json admin@mdma-johlyroger.local:/tmp/
 
 # Move to the cookie file configured on the node (<cookie-file>)
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
+ssh -4 admin@mdma-johlyroger.local \
   sudo mv /tmp/cookies.json <cookie-file>
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
+ssh -4 admin@mdma-johlyroger.local \
   sudo chown mdma:mdma <cookie-file>
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local \
+ssh -4 admin@mdma-johlyroger.local \
   sudo chmod 600 <cookie-file>
 ```
 
@@ -64,7 +64,7 @@ The format is detected from the file content, so a Netscape `.txt` export also w
 Edit the Bandcamp configuration file on the Pi:
 
 ```bash
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local
+ssh -4 admin@mdma-johlyroger.local
 sudo nano /etc/mdma/bandcamp.conf
 ```
 

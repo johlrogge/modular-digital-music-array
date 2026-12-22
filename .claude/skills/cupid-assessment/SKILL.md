@@ -93,7 +93,7 @@ The properties reinforce each other. Improving one typically helps others:
 
 ## When to Use
 
-- Code reviews (dispatch rust-architect with CUPID lens)
+- Code reviews (dispatch architect with CUPID lens)
 - Before refactoring — identify which property to improve for highest impact
 - After implementing a new component — sanity check
 - Periodic codebase health checks

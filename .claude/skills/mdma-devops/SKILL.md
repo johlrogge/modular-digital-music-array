@@ -557,7 +557,7 @@ ssh root@<IP>
 ```bash
 # On development machine
 git commit -m "feat: Update beacon"
-# Joakim pushes. Agents never push (the settings deny `git push` in Bash; the git MCP tools can't push)
+# Joakim pushes. Agents never push (the settings deny `git push`)
 
 # Wait for GitHub Actions (~3 min)
 

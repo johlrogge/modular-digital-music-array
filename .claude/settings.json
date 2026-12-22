@@ -1,0 +1,20 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "cd \"$DEVENV_ROOT\" && prek run",
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Edit|MultiEdit|Write)$"
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Bash(git push:*)"
+    ]
+  }
+}

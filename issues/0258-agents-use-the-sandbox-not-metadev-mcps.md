@@ -11,5 +11,14 @@ Done when:
 - The ssh, git, just, rust-codebase and other metadev MCP servers are dropped from this project. Agents run `ssh`, `git`, `just` and `cargo polylith` themselves, inside the sandbox.
 - Secrets come from the secrets manager, never from files an agent can read.
 - CLAUDE.md's "Tool Usage Policy" and "Coordinator Rules" say so. The rule "no Bash fallback for a failing MCP tool" goes away with the MCPs.
-- The agent definitions in `devenv.nix` (devops, code-minion, commit, test and the rest) list the tools they now need instead of the MCP tools.
+- The agent definitions, plain committed files in `.claude/agents/` (Ludwig's architect, minion, product-owner and reviewer; MDMA's own devops, glenn-c, ci and test), list the tools they now need instead of the MCP tools.
 - The rules that still hold stay: agents never push, production needs Joakim's OK, and `hostname` comes before any command on a Pi.
+
+## Joakim's answers (Ludwig question 240, 2026-12-22)
+
+- MDMA gets every key it needs from Bitwarden Secrets Manager. If it lacks a secret, it asks Ludwig for it.
+- `voidlinux` is a secret. It is the default and documented, but nodes may get another password, and that goes in the secrets manager.
+- Outside the sandbox he picks the node with `mdma node select`. just recipes should always name the node, perhaps through environment variables.
+- Retire all of metadev and rebuild from the ground up. Work out the needs and their replacements together with Ludwig.
+
+So the scope grows: not only metadev's MCP servers, but its agents, skills, boundary text and generated settings too. glenn-c's first plan (dropping MCPs slice by slice inside metadev) is replaced by working out the needs with Ludwig first.

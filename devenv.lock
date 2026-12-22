@@ -131,22 +131,6 @@
         "type": "github"
       }
     },
-    "metadev": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1792753022,
-        "narHash": "sha256-HNH1ago0Mq0MK1DcXsNys0SSRfzeNcnzjVwT+zzw6R4=",
-        "owner": "johlrogge",
-        "repo": "metadev",
-        "rev": "1dad5b6b01346c0fbfba02bcf6c25ab6e9a161af",
-        "type": "github"
-      },
-      "original": {
-        "owner": "johlrogge",
-        "repo": "metadev",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1782847189,
@@ -169,7 +153,6 @@
         "ctx": "ctx",
         "devenv": "devenv",
         "git-hooks": "git-hooks",
-        "metadev": "metadev",
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay"
       }

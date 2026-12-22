@@ -50,8 +50,7 @@ These are set automatically by devenv in every shell session:
 
 | Variable | Value | Purpose |
 |----------|-------|---------|
-| `MDMA_NODE` | `mdma-909.local` | Target Pi hostname; CLI derives gateway from this |
-| `MDMA_SSH_KEY` | `/home/johlrogge/.ssh/mdma_pi` | SSH key for Pi access |
+| `MDMA_NODE` | `mdma-stage2.local` | Target Pi hostname; CLI derives gateway from this |
 | `MDMA_PROJECT_ROOT` | `$PWD` at shell entry | Live checkout path (not the Nix store) |
 | `LIBCLANG_PATH` | Nix store path | Required by bindgen |
 | `PATH` | includes `$MDMA_PROJECT_ROOT/target/debug` | `mdma` CLI available directly |
@@ -162,7 +161,7 @@ exit
 devenv shell
 ```
 
-Agent definitions also live in `devenv.nix` under `claude.code.agents`. Never edit `.claude/agents/*.md` files directly — they are regenerated from `devenv.nix` when the shell restarts.
+Agent definitions are plain committed files in `.claude/agents/*.md`; nothing in `devenv.nix` generates them. `architect`, `minion`, `product-owner` and `reviewer` are copies of Ludwig's templates and are never edited here. `devops`, `glenn-c`, `ci` and `test` are MDMA's own.
 
 ## Cross-Compilation Notes
 

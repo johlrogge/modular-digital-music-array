@@ -2,11 +2,9 @@
 # -Wl,--fix-cortex-a53-843419 flag passed by newer rustc (see script header).
 export CARGO_ZIGBUILD_ZIG_PATH := `realpath scripts/ci/zig-filter.sh`
 
-# Project ssh config (holds stage hosts + known_hosts); used if present
-deploy_ssh_config := env_var('HOME') + "/.metadev/projects/modular-digital-music-array/.ssh/config"
-
-# Shared ssh/scp options for deploy recipes: never prompt, fail fast
-deploy_ssh_opts := "-4 -o BatchMode=yes -o ConnectTimeout=10" + if path_exists(deploy_ssh_config) == "true" { " -F " + deploy_ssh_config } else { "" }
+# Shared ssh/scp options for deploy recipes: never prompt, fail fast.
+# Plain ssh: ~/.ssh/config, known_hosts and the ssh agent.
+deploy_ssh_opts := "-4 -o BatchMode=yes -o ConnectTimeout=10"
 
 default:
     just --list
@@ -15,6 +13,25 @@ default:
 [group('setup')]
 check-prereqs:
     ./scripts/utils/check-prerequisites.sh
+
+# Compile-check the workspace (dev profile) and type-check the console JS
+[group('build')]
+check: console-js-check
+    cargo polylith cargo --profile dev check
+
+# Run the workspace tests (dev profile) and the console's JS unit tests
+[group('test')]
+test: console-js-test
+    cargo polylith cargo --profile dev test
+
+# Lint the workspace and its tests with clippy (dev profile); any warning fails
+[group('build')]
+lint:
+    cargo polylith cargo --profile dev clippy --all-targets -- -D warnings
+
+# List the local issues in issues/
+issues:
+    ludwig issues
 
 # watch and run check, test, build and clippy when files change
 [group('build')]
@@ -708,14 +725,14 @@ pi-scan-quick:
 
 # SSH into the provisioned Pi (mdma-johlyroger.local)
 pi-ssh:
-    ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local
+    ssh -4 admin@mdma-johlyroger.local
 
 # SSH into the unprovisioned beacon Pi (welcome-to-mdma.local)
 pi-ssh-beacon:
     ssh -4 root@welcome-to-mdma.local
 
 # Authorize the mdma_pi SSH key on the beacon Pi (welcome-to-mdma.local)
-# Enables passwordless SSH access for MCP tools and scripts after first-time setup
+# Enables passwordless SSH access for scripts after first-time setup
 beacon-authorize-key:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -926,7 +943,7 @@ library-cross:
 [group('dev')]
 [positional-arguments]
 _check-deploy-host recipe host *flags:
-    @DEPLOY_SSH_CONFIG={{quote(deploy_ssh_config)}} bash scripts/deploy/check-host.sh "$@"
+    @bash scripts/deploy/check-host.sh "$@"
 
 # Internal: deploy a standard MDMA service to the provisioned Pi
 [group('dev')]
@@ -934,7 +951,6 @@ _deploy-svc svc bin host flags *extra_scp: (_check-deploy-host "deploy-" + trim_
     #!/usr/bin/env bash
     set -euo pipefail
     HOST={{quote(host)}}
-    SSH_KEY="$HOME/.ssh/mdma_pi"
     BINARY="target/aarch64-unknown-linux-gnu/release/{{bin}}"
     RUN_SCRIPT="void-packages/srcpkgs/{{svc}}/files/{{svc}}/run"
     POST_INSTALL="scripts/deploy/post-install-{{svc}}.sh"
@@ -942,7 +958,7 @@ _deploy-svc svc bin host flags *extra_scp: (_check-deploy-host "deploy-" + trim_
     echo "Deploying {{svc}} to $HOST..."
 
     # Upload binary, run script, and any extra files
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "$RUN_SCRIPT" {{extra_scp}} "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo sv stop {{svc}} 2>/dev/null || true
@@ -1179,11 +1195,10 @@ deploy-cli host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "d
 
     HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
 
     echo "Deploying mdma CLI to $HOST..."
 
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo mv /tmp/mdma /usr/bin/mdma
@@ -1266,11 +1281,10 @@ deploy-tui host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "d
 
     HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma-tui"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
 
     echo "Deploying mdma-tui to $HOST..."
 
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo mv /tmp/mdma-tui /usr/bin/mdma-tui
