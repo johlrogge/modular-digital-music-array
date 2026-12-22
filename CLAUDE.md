@@ -230,6 +230,7 @@ When an MCP tool exists but misbehaves:
 - Pair every issue number with a few words: "#224 (stick drop reads as cancelled)". The words are the issue's title.
 - Give commands as short separate lines, or a script's path. No long `&&` chains.
 - Commit subjects are at most 72 characters including `type(scope)`; details go in the body.
+- When the Ludwig daemon stops ("the ludwig daemon isn't running"), wait for it to come up again, then restart `ludwig inbox` and any `ludwig answer` you were waiting on. Don't ask Joakim to start it.
 
 ### GitHub and other repos
 
