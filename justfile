@@ -14,6 +14,25 @@ default:
 check-prereqs:
     ./scripts/utils/check-prerequisites.sh
 
+# Compile-check the workspace (dev profile) and type-check the console JS
+[group('build')]
+check: console-js-check
+    cargo polylith cargo --profile dev check
+
+# Run the workspace tests (dev profile) and the console's JS unit tests
+[group('test')]
+test: console-js-test
+    cargo polylith cargo --profile dev test
+
+# Lint the workspace and its tests with clippy (dev profile); any warning fails
+[group('build')]
+lint:
+    cargo polylith cargo --profile dev clippy --all-targets -- -D warnings
+
+# List the local issues in issues/
+issues:
+    ludwig issues
+
 # watch and run check, test, build and clippy when files change
 [group('build')]
 watch:
