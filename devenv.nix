@@ -254,6 +254,9 @@ in
   # Claude Code integration
   claude.code.enable = true;
 
+  # Agents never push: Joakim pushes. A deny overrides any local allow.
+  claude.code.permissions.rules.Bash.deny = [ "git push:*" ];
+
   # just MCP servers — scoped allowlists per agent role
   claude.code.mcpServers.just-dev = {
     type = "stdio";

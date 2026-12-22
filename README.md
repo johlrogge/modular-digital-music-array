@@ -426,8 +426,8 @@ Cross-compile and deploy to a Raspberry Pi:
 ```bash
 just beacon-cross       # cross-compile beacon for aarch64
 just deploy-dev         # build and deploy all services to welcome-to-mdma.local
-just deploy-library     # deploy one service; optional host, defaults to prod (PI_HOST)
-just deploy-library mdma-stage.local
+just deploy-library mdma-stage2.local   # deploy one service; the host is required (argument or PI_HOST)
+just deploy-library mdma-johlyroger.local --production   # production (alias pi) needs --production after the host
 ```
 
 Deploy recipes use the project ssh config with BatchMode, so they never hang on a host-key prompt. Hosts, deploying, power, hangs and reinstall are in the [runbook](docs/runbook.md).
@@ -856,7 +856,7 @@ PcmHash v1 (ADR-012) is a container-independent identity hash over decoded lossl
 
 Merged-away files go to `/music/archive/`, never deleted directly. `mdma library archive` lists them; `mdma library archive empty [--yes]` is the only way to delete them permanently, and it deletes only what was listed.
 
-Bandcamp sync defers, and resync and check refuse, when the library is unreachable, instead of re-downloading everything. `just deploy-<svc> [host]` takes an optional host (default prod / `PI_HOST`) and never hangs on a host-key prompt.
+Bandcamp sync defers, and resync and check refuse, when the library is unreachable, instead of re-downloading everything. `just deploy-<svc> <host> [--production]` takes a required host (no default; production, `mdma-johlyroger.local`, alias `pi`, needs `--production` after it) and never hangs on a host-key prompt.
 
 Provisioned nodes now run socklog as the syslog daemon; logs go under `/var/log/socklog/`. avahi-daemon is enabled on upgrade, which fixes mDNS discovery on nodes where it was missing.
 

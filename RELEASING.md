@@ -208,7 +208,9 @@ that bypasses the path users rely on.
 
 **Stage2 first.** Install the release on stage2 through the console Updates path as a
 rehearsal, then do the same on prod. (develop builds reach stage2 through the `just deploy-*`
-recipes, the dev loop; release packages never do.)
+recipes, the dev loop, e.g. `just deploy-console mdma-stage2.local`; release packages never do.
+`just deploy-*` has no default host. Production (`mdma-johlyroger.local`, alias `pi`) needs
+`--production` after the host. Full rule: docs/runbook.md section 3.)
 
 Deploy through the console, in this order:
 

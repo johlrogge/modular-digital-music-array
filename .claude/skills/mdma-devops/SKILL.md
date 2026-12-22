@@ -24,7 +24,7 @@ Production deployment infrastructure for MDMA music system on Raspberry Pi 5 har
 
 **Package-Driven Deployment:** All application changes are delivered via xbps packages built in CI. System configuration is managed via provisioning scripts and beacon, not configuration management tools.
 
-**Official Tools First:** Deploy release packages through the product's own update path (the console Updates page, or the beacon's update button on an unprovisioned unit), never by hand over SSH; SSH is for read-only verification. See RELEASING.md step 10 for the routes, the fallback rules and the workaround record. develop builds go to stage2 via the `just deploy-*` recipes (the dev loop).
+**Official Tools First:** Deploy release packages through the product's own update path (the console Updates page, or the beacon's update button on an unprovisioned unit), never by hand over SSH; SSH is for read-only verification. See RELEASING.md step 10 for the routes, the fallback rules and the workaround record. develop builds go to stage2 via the `just deploy-*` recipes (the dev loop), e.g. `just deploy-console mdma-stage2.local`. `just deploy-*` has no default host. Production (`mdma-johlyroger.local`, alias `pi`) needs `--production` after the host. Full rule: docs/runbook.md section 3.
 
 ## Quick Start - Beacon Provisioning
 
@@ -557,7 +557,7 @@ ssh root@<IP>
 ```bash
 # On development machine
 git commit -m "feat: Update beacon"
-git push
+# Joakim pushes. Agents never push (the settings deny `git push` in Bash; the git MCP tools can't push)
 
 # Wait for GitHub Actions (~3 min)
 

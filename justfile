@@ -922,12 +922,18 @@ library-cross:
     file target/aarch64-unknown-linux-gnu/release/mdma-library
     ls -lh target/aarch64-unknown-linux-gnu/release/mdma-library
 
+# Internal: the one host guard every deploy-* recipe runs first (before the cross build)
+[group('dev')]
+[positional-arguments]
+_check-deploy-host recipe host *flags:
+    @DEPLOY_SSH_CONFIG={{quote(deploy_ssh_config)}} bash scripts/deploy/check-host.sh "$@"
+
 # Internal: deploy a standard MDMA service to the provisioned Pi
 [group('dev')]
-_deploy-svc svc bin host *extra_scp:
+_deploy-svc svc bin host flags *extra_scp: (_check-deploy-host "deploy-" + trim_start_match(svc, "mdma-") host flags)
     #!/usr/bin/env bash
     set -euo pipefail
-    HOST="{{host}}"
+    HOST={{quote(host)}}
     SSH_KEY="$HOME/.ssh/mdma_pi"
     BINARY="target/aarch64-unknown-linux-gnu/release/{{bin}}"
     RUN_SCRIPT="void-packages/srcpkgs/{{svc}}/files/{{svc}}/run"
@@ -963,28 +969,28 @@ _deploy-svc svc bin host *extra_scp:
 
 # Deploy console to Pi
 [group('dev')]
-deploy-console host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): console-cross
-    @just _deploy-svc mdma-console mdma-console {{host}}
+deploy-console host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-console" host flags) console-cross
+    @just _deploy-svc mdma-console mdma-console {{quote(host)}} {{quote(flags)}}
 
 # Deploy library to Pi
 [group('dev')]
-deploy-library host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): library-cross
-    @just _deploy-svc mdma-library mdma-library {{host}}
+deploy-library host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-library" host flags) library-cross
+    @just _deploy-svc mdma-library mdma-library {{quote(host)}} {{quote(flags)}}
 
 # Deploy playback to Pi
 [group('dev')]
-deploy-playback host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): playback-cross
-    @just _deploy-svc mdma-playback mdma-playback {{host}}
+deploy-playback host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-playback" host flags) playback-cross
+    @just _deploy-svc mdma-playback mdma-playback {{quote(host)}} {{quote(flags)}}
 
 # Deploy audio source to Pi
 [group('dev')]
-deploy-audio host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): audio-cross
-    @just _deploy-svc mdma-audio mdma-audio {{host}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
+deploy-audio host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-audio" host flags) audio-cross
+    @just _deploy-svc mdma-audio mdma-audio {{quote(host)}} {{quote(flags)}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
 
 # Deploy capture source to Pi
 [group('dev')]
-deploy-capture host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): capture-cross
-    @just _deploy-svc mdma-capture mdma-capture {{host}}
+deploy-capture host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-capture" host flags) capture-cross
+    @just _deploy-svc mdma-capture mdma-capture {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile gateway for aarch64 (dev profile workspace)
 [group('build')]
@@ -1121,8 +1127,8 @@ bandcamp-cross:
 
 # Deploy gateway to Pi (single external TCP port)
 [group('dev')]
-deploy-gateway host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): gateway-cross
-    @just _deploy-svc mdma-gateway mdma-gateway {{host}}
+deploy-gateway host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-gateway" host flags) gateway-cross
+    @just _deploy-svc mdma-gateway mdma-gateway {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile CLI for aarch64 (dev profile workspace)
 [group('build')]
@@ -1167,11 +1173,11 @@ cli-linux-portable glibc="2.31":
 
 # Deploy CLI (mdma) to Pi - installs as /usr/bin/mdma, no service required
 [group('dev')]
-deploy-cli host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): cli-cross
+deploy-cli host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-cli" host flags) cli-cross
     #!/usr/bin/env bash
     set -euo pipefail
 
-    HOST="{{host}}"
+    HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma"
     SSH_KEY="$HOME/.ssh/mdma_pi"
 
@@ -1189,13 +1195,13 @@ deploy-cli host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): cli-cros
 
 # Deploy bandcamp service to Pi (includes conf file)
 [group('dev')]
-deploy-bandcamp host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): bandcamp-cross
-    @just _deploy-svc mdma-bandcamp mdma-bandcamp {{host}} "void-packages/srcpkgs/mdma-bandcamp/files/rootfs/etc/mdma/bandcamp.conf.example"
+deploy-bandcamp host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-bandcamp" host flags) bandcamp-cross
+    @just _deploy-svc mdma-bandcamp mdma-bandcamp {{quote(host)}} {{quote(flags)}} "void-packages/srcpkgs/mdma-bandcamp/files/rootfs/etc/mdma/bandcamp.conf.example"
 
 # Deploy acid service to Pi
 [group('dev')]
-deploy-acid host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): acid-cross
-    @just _deploy-svc mdma-acid mdma-acid {{host}}
+deploy-acid host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-acid" host flags) acid-cross
+    @just _deploy-svc mdma-acid mdma-acid {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile admin service for aarch64 (dev profile workspace)
 [group('build')]
@@ -1214,8 +1220,8 @@ admin-cross:
 
 # Deploy admin service to Pi
 [group('dev')]
-deploy-admin host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): admin-cross
-    @just _deploy-svc mdma-admin mdma-admin {{host}}
+deploy-admin host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-admin" host flags) admin-cross
+    @just _deploy-svc mdma-admin mdma-admin {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile USB service for aarch64 (dev profile workspace)
 [group('build')]
@@ -1234,8 +1240,8 @@ usb-cross:
 
 # Deploy USB service to Pi
 [group('dev')]
-deploy-usb host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): usb-cross
-    @just _deploy-svc mdma-usb mdma-usb {{host}}
+deploy-usb host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-usb" host flags) usb-cross
+    @just _deploy-svc mdma-usb mdma-usb {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile TUI for aarch64 (dev profile workspace)
 [group('build')]
@@ -1254,11 +1260,11 @@ tui-cross:
 
 # Deploy TUI (mdma-tui) to Pi - installs as /usr/bin/mdma-tui, no service required
 [group('dev')]
-deploy-tui host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): tui-cross
+deploy-tui host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-tui" host flags) tui-cross
     #!/usr/bin/env bash
     set -euo pipefail
 
-    HOST="{{host}}"
+    HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma-tui"
     SSH_KEY="$HOME/.ssh/mdma_pi"
 
