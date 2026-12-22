@@ -32,6 +32,14 @@ Don't run plain `cargo` against the root manifest: it resolves a different membe
 
 `cargo polylith profile list` shows profile contents; `change-profile` is for local development only.
 
+The console's view layer is utsikt, copied in at a tag and never edited here (the copies say so on their first line). To install or update it, from the repo root (from a worktree, use utsikt's real path):
+
+```bash
+just --justfile ../utsikt/justfile install v0.2.1 projects/mdma-console static/js/ui tests-js/ui
+```
+
+How to update, find local edits and go back: `../utsikt/UPDATING.md`. Our `deno.json` is ours: don't copy utsikt's compiler options (our JS fails its stricter ones).
+
 Other tasks via `just` (use `just --list` or `mcp__just__just_list` to see all):
 ```bash
 just watch              # Watch mode: check → test → build → clippy
@@ -222,6 +230,7 @@ When an MCP tool exists but misbehaves:
 - Pair every issue number with a few words: "#224 (stick drop reads as cancelled)". The words are the issue's title.
 - Give commands as short separate lines, or a script's path. No long `&&` chains.
 - Commit subjects are at most 72 characters including `type(scope)`; details go in the body.
+- When the Ludwig daemon stops ("the ludwig daemon isn't running"), wait for it to come up again, then restart `ludwig inbox` and any `ludwig answer` you were waiting on. Don't ask Joakim to start it.
 
 ### GitHub and other repos
 

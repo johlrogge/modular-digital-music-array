@@ -68,6 +68,10 @@ const MODULES = {
   keys: () => import("../static/js/keys.js"),
   storage: () => import("../static/js/storage.js"),
   pointer: () => import("../static/js/pointer.js"),
+  speakers: () => import("../static/js/speakers.js"),
+  "ui/app": () => import("../static/js/ui/app.js"),
+  "ui/reconcile": () => import("../static/js/ui/reconcile.js"),
+  "ui/view": () => import("../static/js/ui/view.js"),
 };
 
 /** Run `fn` with fetch, timers, storage, EventSource and global listeners replaced by traps; resolves to what was touched. */

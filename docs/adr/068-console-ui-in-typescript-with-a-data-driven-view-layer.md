@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). The nine decisions in §9 are the architect's recommendations: proposed, pending Joakim. Amended 2026-12-21 (view layer in utsikt).
+Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). D1-D5 in §9 are accepted (the operator said so on 2026-12-21); D6-D9 are the architect's recommendations: proposed, pending Joakim. Amended 2026-12-21 (view layer in utsikt).
 
 - **Supersedes:**
   - ADR-040 Decision 1, its "no build step" half only ("The front end stays vanilla JS with no build step"). The rest of Decision 1 stands: view models are computed in Rust.
@@ -47,7 +47,7 @@ Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). The n
 
 ### 2. The view layer (Decided: our own, no JSX)
 
-About 550 lines of TS, about 4–5 KB gzipped, in `static/js/ui/` (`view.ts`, `reconcile.ts`, `focus.ts`, `app.ts`).
+The view layer lives in utsikt (`../utsikt`). The console has a marked copy of it in `static/js/ui/` (`view.ts`, `reconcile.ts`, `app.ts`), never edited there. Not built yet: `focusAfter`, the overlay stack, canvas hooks and memoised parts. Each waits for a page that needs it.
 
 - **Taken from Replicant:**
   - views are data;
@@ -63,7 +63,7 @@ About 550 lines of TS, about 4–5 KB gzipped, in `static/js/ui/` (`view.ts`, `r
 - **Actions are discriminated unions.** An event names an action, or a pure `(event) → action` extractor (D5).
 - **Hooks for canvases.** Mount, update and unmount hooks handle canvases. The editor's `editorView` and `waveform` objects become hook memory, which covers fine-grained updates where they matter.
 - **One delegated listener per node and event type.** No `window` listener depends on registration order.
-- **`mount(el, app, init, run)` coexists with legacy pages,** so modules move one at a time.
+- **`start(app, host)` coexists with legacy pages,** so modules move one at a time. It replaces the `mount(el, app, init, run)` first planned.
 
 ### 3. Focus and overlays
 
@@ -97,13 +97,13 @@ ADR-067 §9 holds: no frequent action on `[ ] { } \ | ~` or backtick. A key bind
 
 ### 7. Slices
 
-- **S0 (done, pending merge; D1–D3 still proposed):** the TS build step (§1), plus one leaf module converted. Pick a pure, already-typed, tested leaf that is not an editor file.
+- **S0 (done, pending merge; D1–D3 accepted 2026-12-21):** the TS build step (§1), plus one leaf module converted. Pick a pure, already-typed, tested leaf that is not an editor file.
   - `projects/mdma-console/build.rs` runs one esbuild process over every script in `static/` (`--format=esm --target=es2022`, no bundling, `--charset=utf8`, `--legal-comments=none`) and generates the asset table that `assets.rs` includes. The stylesheet is listed in the same table; one walk of `static/` is the only list.
   - Converted leaf: `storage.js` became `storage.ts` with real types. Importers still write `./storage.js`; Deno resolves it with sloppy imports (`deno.json`).
   - Measured JS gzip (each file on its own): 259547 B before, 149759 B after esbuild (most comments dropped). `JS_BUDGET_GZ` is lowered 254 to 147 KiB.
   - No minification, not even of whitespace. esbuild keeps some short comments and adds `/* @__PURE__ */` markers, and whitespace minification would gain little under gzip. Readable output is worth keeping. Decided by Joakim, 2026-12-19.
   - `scan_imports` needed no change: it accepts what esbuild prints.
-- **S1:** the view layer core (§2, §3), tested with the in-memory shim, plus one small first consumer that is not part of the editor.
+- **S1 (done):** utsikt v0.2.1 is in the console, with Settings > Speakers (`speakers.ts`) as the first consumer. Settings > Updates is next.
 - **S3:** menus and dialogs move onto the overlay stack, behind a shim compatible with today's callers.
 - **S2:** the editor becomes an App, and a page at `#/edit/<hash>` with Back (D6). This comes after the editor's first usable release, and after S3 if D7 applies.
 - **S4:** plugin pages (#243, amends ADR-049 §4); a keymap registry with conflict detection and user rebinding (D9); host v2 `host.ui` (D8). Host v1 stays supported.
@@ -113,7 +113,7 @@ ADR-067 §9 holds: no frequent action on `[ ] { } \ | ~` or backtick. A key bind
 
 Plugin `console/` directories stay `.js`. The ADR-049 §5 validator and plugin size cap are unchanged until S4 decides how plugin sources are emitted.
 
-### 9. Decisions (recommendation first; all proposed, pending Joakim)
+### 9. Decisions (recommendation first; D1-D5 accepted 2026-12-21, D6-D9 proposed, pending Joakim)
 
 | # | Question | Proposed |
 |---|----------|----------|
@@ -158,5 +158,6 @@ Amends §2 ("in `static/js/ui/`") and slice S1. Decided by Joakim, 2026-12-20: t
 - **The asset table is generated,** and `assets.rs` stops listing files by hand.
 - **The gzipped budget drops** by about the size of the dropped comments, and is re-baselined to the measured size.
 - **Two kinds of source during the migration.** `deno check` covers both `.ts` and `@ts-check` `.js`.
+- **Pages on utsikt need `Map.groupBy`** (Safari 17.4, Chrome 117, Firefox 119). Older browsers are not supported.
 - **Focus, Esc and redraw behaviour get one owner** (§3) instead of one per module.
 - **The editor is not touched until its first usable release.**
