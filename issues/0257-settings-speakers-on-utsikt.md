@@ -1,5 +1,5 @@
 ---
-status: doing
+status: done
 needs: [ludwig#30]
 ---
 
@@ -85,3 +85,4 @@ Add `speakers`, `ui/app`, `ui/reconcile` and `ui/view` to `MODULES` in `imports.
 - Installed utsikt v0.2.1, which is v0.2.0 plus a reconcile fix, giving an option its empty value on the first draw.
 - `refused` carries the error, `{ type: "refused"; error: Failure }`, not `why: string`. That lets `update` build the toast with `failure(...)`, as the text above asks; the type above contradicted it.
 - The buttons have `type="button"`, which utsikt's `view.ts` types require. It does nothing outside a form.
+- Seen in a browser on mdma-stage2.local on 2026-12-22: Joakim answered "works" (Ludwig question 230). Stage2 has one output, so a real switch and leaving during one weren't tried on hardware; the tests in `tests-js/speakers.test.ts` cover both.
