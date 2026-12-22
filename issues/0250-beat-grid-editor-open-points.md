@@ -1,0 +1,18 @@
+---
+status: open
+---
+
+# Beat grid editor: open points after slices 1-2
+
+Moved from GitHub #250.
+Labels: enhancement
+
+The beat grid editor (ADR-067, ADR-069) has slice 1 (view) and most of slice 2 (grid editing) on develop. Still open:
+
+- Navigation and view: mouse and trackpad scrolling doesn't move the waveform and grid; cue points in the overview strip; a colour legend and profile switch (e.g. Xone:92-style); `''` also returns to the cursor's place after a pause-in-place moved it.
+- Cues and loops: loop mode `v` (C3b: start at the cursor, extend with moves, `v`/Enter sets, Esc leaves; `mm` saves a memory loop, `ma`-`mh` a hot loop); jumping to a saved loop activates it and playing loops (needs node-side looping in the audio engine); `d` as a prefix (`dd`, `dm`, `da`-`dh`); hot cues D-H export as memory cues until cdj-media writes PCO2 (johlrogge/cdj-media#12).
+- Grid editing: ×2 and ÷2 buttons (V6) after slice 4; grid comparison must include absolute bar phase (lattices a bar apart compare equal but shift positions by a bar); 28 tracks where rekordbox copies really disagree need a manual pick.
+- Later slices: 3, structure blocks (Intro, Buildup, Breakdown, Drop, Main, Break, Outro); 4, cues from structure and export flags (`--auto-hot-cues`, `--auto-memory-cues`); 5, a metronome on the node.
+- Storage: every edit is a fact, so compaction will be wanted (ADR-063); ACID can't mix retract and assert in one WriteFacts, so a user grid is two writes and the worst case is a lost edit.
+
+Related: #205, #203, #247, #242. Done when each point is built or split into its own issue.
