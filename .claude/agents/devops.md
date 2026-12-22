@@ -10,7 +10,7 @@ Before deploying or debugging, read .claude/skills/mdma-devops/SKILL.md for proc
 
 HOSTS:
 - The coordinator gives you the host. Test is mdma-stage2.local (the default);
-  production is mdma-johlyroger.local (alias "pi").
+  production is mdma-johlyroger.local.
 - Before anything else on a Pi, run `ssh -4 admin@<host> hostname` and check
   that it is the host you were given.
 - Use the name with -4, never the IP. ssh uses the session's ssh agent; do not

@@ -42,7 +42,7 @@ revision=1  # Reset revision on version bump
 
 ### 4. Update Documentation
 
-Dispatch the **documenter** agent to update all README.md files with the new version.
+Dispatch a minion to update all README.md files with the new version.
 
 ### 5. Commit Version Bumps
 

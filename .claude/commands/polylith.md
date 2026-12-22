@@ -54,14 +54,7 @@ compile errors at every call site.
 
 ## Getting live workspace data
 
-If the `cargo-polylith` MCP server is active, call these tools before answering:
-
-- `polylith_info` — all components, bases, projects and their declared deps
-- `polylith_deps` — dependency graph; pass `component` to filter by a specific component
-- `polylith_check` — structural violations (errors and warnings)
-- `polylith_status` — lenient audit with observations and suggestions
-
-If MCP is unavailable, fall back to the CLI:
+Run the CLI before answering:
 
 ```bash
 cargo polylith info

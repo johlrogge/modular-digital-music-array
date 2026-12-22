@@ -161,7 +161,7 @@ exit
 devenv shell
 ```
 
-Agent definitions also live in `devenv.nix` under `claude.code.agents`. Never edit `.claude/agents/*.md` files directly — they are regenerated from `devenv.nix` when the shell restarts.
+Agent definitions are plain committed files in `.claude/agents/*.md`; nothing in `devenv.nix` generates them. `architect`, `minion`, `product-owner` and `reviewer` are copies of Ludwig's templates and are never edited here. `devops`, `glenn-c`, `ci` and `test` are MDMA's own.
 
 ## Cross-Compilation Notes
 

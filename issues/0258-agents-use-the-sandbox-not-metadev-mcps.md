@@ -11,7 +11,7 @@ Done when:
 - The ssh, git, just, rust-codebase and other metadev MCP servers are dropped from this project. Agents run `ssh`, `git`, `just` and `cargo polylith` themselves, inside the sandbox.
 - Secrets come from the secrets manager, never from files an agent can read.
 - CLAUDE.md's "Tool Usage Policy" and "Coordinator Rules" say so. The rule "no Bash fallback for a failing MCP tool" goes away with the MCPs.
-- The agent definitions in `devenv.nix` (devops, code-minion, commit, test and the rest) list the tools they now need instead of the MCP tools.
+- The agent definitions, plain committed files in `.claude/agents/` (Ludwig's architect, minion, product-owner and reviewer; MDMA's own devops, glenn-c, ci and test), list the tools they now need instead of the MCP tools.
 - The rules that still hold stay: agents never push, production needs Joakim's OK, and `hostname` comes before any command on a Pi.
 
 ## Joakim's answers (Ludwig question 240, 2026-12-22)
