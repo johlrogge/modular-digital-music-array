@@ -66,12 +66,15 @@ function page() {
   root.insertBefore(body, null);
   const draws: (() => void)[] = [];
   const said: string[] = [];
-  speakersPage(body, doc, (draw) => draws.push(draw), (text) => said.push(text));
+  const reported: unknown[] = [];
+  speakersPage(body, doc, (draw) => draws.push(draw), (text) => said.push(text), (error) => reported.push(error));
   const draw = () => draws.splice(0).forEach((d) => d());
+  /** What the loop caught being thrown, as text. A page that works reports nothing. */
+  const reports = () => reported.map(String);
   const buttons = (): FakeElement[] => body.all("button").filter((b) => b.getAttribute("data-name") !== null);
   const pressed = () => buttons().filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.getAttribute("data-name"));
   const busy = () => body.all("div")[0]!.getAttribute("aria-busy");
-  return { doc, root, body, draw, said, buttons, pressed, busy };
+  return { doc, root, body, draw, said, reports, buttons, pressed, busy };
 }
 
 const OK_POST: Answer = { status: 200, body: { success: true } };
@@ -89,6 +92,7 @@ Deno.test("speakers: loading, then the speakers with the current one pressed", a
     assertEquals(p.pressed(), ["alsa_a"]);
     assertEquals(p.body.all("div")[0]!.getAttribute("aria-label"), "Audio output");
     assertEquals(p.busy(), null);
+    assertEquals(p.reports(), []);
   } finally {
     node.restore();
   }
@@ -101,6 +105,7 @@ Deno.test("speakers: no speakers says so", async () => {
     await settle();
     p.draw();
     assertEquals(p.body.text, "No speakers foundThe node reports no audio output devices.");
+    assertEquals(p.reports(), []);
   } finally {
     node.restore();
   }
@@ -120,6 +125,7 @@ Deno.test("speakers: a failed load says why and Try again loads again", async ()
     await settle();
     p.draw();
     assertEquals(p.pressed(), ["alsa_a"]);
+    assertEquals(p.reports(), []);
   } finally {
     node.restore();
   }
@@ -138,6 +144,7 @@ Deno.test("speakers: a switch sends one POST however often it is pressed", async
     current!.fire("click");
     await settle();
     assertEquals(node.posts(), [{ path: "/player/audio-output", method: "POST", body: { device_name: "alsa_b" } }]);
+    assertEquals(p.reports(), []);
   } finally {
     node.restore();
   }
@@ -161,6 +168,7 @@ Deno.test("speakers: a refusal leaves the old speaker pressed, the focus on the 
     assertEquals(p.doc.activeElement === other, true);
     assertEquals(p.buttons()[1] === other, true);
     assertEquals(p.said, ["Couldn't switch to alsa_b: no such device"]);
+    assertEquals(p.reports(), []);
   } finally {
     node.restore();
   }
@@ -181,6 +189,24 @@ Deno.test("speakers: success moves the mark and keeps the focus", async () => {
     assertEquals(p.buttons().map((b) => b.text), ["Headphones", "alsa_bIn use"]);
     assertEquals(p.doc.activeElement === other, true);
     assertEquals(p.said, ["Audio output changed to alsa_b"]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("speakers: what a draw throws goes to report, not out of the loop", async () => {
+  const node = fakeNode(LISTING);
+  try {
+    const p = page();
+    p.draw();
+    assertEquals(p.body.text, "Loading…");
+    p.doc.createElementNS = () => {
+      throw new Error("no elements today");
+    };
+    await settle();
+    p.draw();
+    assertEquals(p.reports(), ["Error: no elements today"]);
   } finally {
     node.restore();
   }
@@ -199,6 +225,7 @@ Deno.test("speakers: an answer after leaving throws nothing and still toasts", a
     await settle();
     p.draw();
     assertEquals(p.said, ["Audio output changed to alsa_b"]);
+    assertEquals(p.reports(), []);
   } finally {
     node.restore();
   }
