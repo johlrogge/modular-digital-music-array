@@ -6,7 +6,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { api, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { settingsPage } from "./lists.js";
-import { failedNote, loadingNote, note } from "./listViews.js";
+import { failedNote, glyph, loadingNote, note } from "./listViews.js";
 import { speakerRows } from "./logic.js";
 
 export interface Speaker {
@@ -74,9 +74,6 @@ export function update(state: State, action: Action): Step<State, Effect> {
 
 const v = viewsOf<Action>();
 
-/** An svg symbol; not core.js's `icon`, which builds a DOM node. */
-const glyph = (id: string, cls: string) => v("svg", { class: cls }, v("use", { href: "#i-" + id }));
-
 export function view(state: State): View<Action>[] {
   switch (state.kind) {
     case "loading":
@@ -101,9 +98,9 @@ export function view(state: State): View<Action>[] {
                 "aria-pressed": on ? "true" : "false",
                 on: { click: { type: "chosen", speaker } },
               },
-              v("span", { class: "ico" }, glyph("speaker", "i")),
+              v("span", { class: "ico" }, glyph<Action>("speaker", "i")),
               v("span", { class: "ttl" }, speaker.label),
-              v("span", { class: "val" }, on ? [v("span", {}, "In use"), glyph("check", "i sm")] : []),
+              v("span", { class: "val" }, on ? [v("span", {}, "In use"), glyph<Action>("check", "i sm")] : []),
             );
           }),
         ),

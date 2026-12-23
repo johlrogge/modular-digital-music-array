@@ -183,7 +183,8 @@ mod tests {
     // Raised 153 to 155 KiB with Settings > Updates on utsikt (#261: updates.js out, updates.ts and listViews.ts in); measured 157969 B
     // Raised 155 to 156 KiB with Settings > About on utsikt (#263) merged with Command line (#266); measured 159140 B
     // Raised 156 to 157 KiB with Settings > Key notation on utsikt (#264: keyNotation.ts, segmentedView in listViews.ts) merged in; measured 159858 B, 159765 B with About and Command line on reportFault
-    // Raised 157 to 158 KiB with utsikt v0.9.0 (forms) and Settings > Bandcamp on utsikt (#268: bandcamp.js out, bandcamp.ts in); measured 161299 B
+    // Raised 157 to 158 KiB with Settings > Advanced on utsikt (#270: advanced.ts, glyph in listViews.ts) merged with Rekordbox (#267); measured 161004 B
+    // Settings > Bandcamp on utsikt (#268: bandcamp.js out, bandcamp.ts in) with utsikt v0.9.0 merged in: measured 161721 B, so 158 KiB holds
     const JS_BUDGET_GZ: usize = 158 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
