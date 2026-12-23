@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Settings > Rekordbox on utsikt
@@ -12,3 +12,7 @@ On the model of `keyNotation.ts`, `updates.ts` and `about.ts` (state, pure `upda
 
 - Tests: every command and its copy; a failed copy says so.
 - `just check`, `just test`, `just lint` pass; on stage2 the page renders and a copy toasts.
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from develop 891fca5e (asset tag be67ad25), headless chromium over DevTools with real mouse events, no console errors. Steps, headings and the seven commands render; a Copy toasts "Copied".

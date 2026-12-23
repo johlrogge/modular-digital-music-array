@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Settings > Advanced on utsikt
@@ -12,3 +12,7 @@ On the model of `keyNotation.ts`, `updates.ts` and `about.ts` (state, pure `upda
 
 - Tests: the note and the link.
 - `just check`, `just test`, `just lint` pass; on stage2 the page renders and the link opens `/admin` (nothing on it is pressed).
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from develop 891fca5e (asset tag be67ad25), headless chromium over DevTools with real mouse events, no console errors. The note and "Open the admin page" with its icon render; the link is `/admin`, which loads (nothing pressed on it).
