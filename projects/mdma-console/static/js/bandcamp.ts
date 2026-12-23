@@ -27,8 +27,13 @@ export type Task = "pause" | "resume" | "sync" | "save";
 export interface State {
   readonly look: Look;
   readonly busy: Task | null;
-  /** The username as typed; null until the field is typed in, and then it shows the configured one. */
+  /** The username as typed; null until the field is typed in, and then it shows the known one. */
   readonly typed: string | null;
+  /**
+   * The configured username from the last connected read that had one: an outage, or a Bandcamp that
+   * says "", leaves it, so the field neither blanks nor is written until the name really changes.
+   */
+  readonly known: string;
   /** The cookie file chosen, sent with the next save. */
   readonly cookies: File | null;
   /** Saves done: the file field's key, so a save clears its choice. */
@@ -62,15 +67,15 @@ const WHAT: Record<Task, string> = {
 
 export function init(): Step<State, Effect> {
   return {
-    state: { look: { kind: "loading" }, busy: null, typed: null, cookies: null, saves: 0 },
+    state: { look: { kind: "loading" }, busy: null, typed: null, known: "", cookies: null, saves: 0 },
     effects: [{ type: "watch" }],
   };
 }
 
 const statusOf = ({ look }: State): BandcampStatus | null => (look.kind === "read" ? look.status : null);
 
-/** The username in the field: what was typed, else the configured one. */
-export const username = (state: State): string => state.typed ?? statusOf(state)?.configured_username ?? "";
+/** The username in the field: what was typed, else the known one. */
+export const username = (state: State): string => state.typed ?? state.known;
 
 function said(task: Task, answer: unknown): string {
   if (task === "sync") {
@@ -86,8 +91,11 @@ export function update(state: State, action: Action): Step<State, Effect> {
   const run = (task: Task, effect: Effect): Step<State, Effect> =>
     busy ? stay : { state: { ...state, busy: task }, effects: [effect] };
   switch (action.type) {
-    case "read":
-      return { state: { ...state, look: { kind: "read", status: action.status } }, effects: [] };
+    case "read": {
+      const { status } = action;
+      const known = (status.connected && status.configured_username) || state.known;
+      return { state: { ...state, look: { kind: "read", status }, known }, effects: [] };
+    }
     case "readFailed":
       return { state: { ...state, look: { kind: "failed", error: action.error } }, effects: [] };
     case "pausePressed": {

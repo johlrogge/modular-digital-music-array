@@ -356,6 +356,79 @@ Deno.test("bandcamp: a refused save says why and keeps the file and the text", a
   }
 });
 
+Deno.test("bandcamp: an untyped username follows a changed configured name", async () => {
+  const node = fakeNode({ [STATUS]: ok(SIGNED_IN) });
+  try {
+    const p = page();
+    await p.after();
+    assertEquals(p.username().value, "johlrogge");
+    node.answers[STATUS] = ok({ ...SIGNED_IN, configured_username: "someone" });
+    await p.time.pass(POLL_MS);
+    p.draw();
+    assertEquals(p.username().value, "someone");
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bandcamp: the configured name stays through an outage, with no value write", async () => {
+  const node = fakeNode({ [STATUS]: ok(SIGNED_IN) });
+  try {
+    const p = page();
+    await p.after();
+    const field = p.username();
+    const writes = field.valueWrites;
+    const outages: [Answer, string][] = [
+      ["offline", "The node did not answer."],
+      [{ status: 503, body: { error: "bandcamp is down" } }, "Bandcamp is not running"],
+      [ok({ connected: false, configured_username: "" }), "Bandcamp is not running"],
+      [ok({ ...SIGNED_IN, configured_username: "" }), "Signed in"],
+    ];
+    for (const [answer, status] of outages) {
+      node.answers[STATUS] = answer;
+      await p.time.pass(POLL_MS);
+      p.draw();
+      assertEquals(p.status(), status);
+      assertEquals(p.username() === field, true);
+      assertEquals(field.value, "johlrogge");
+      assertEquals(field.valueWrites, writes);
+    }
+    node.answers[STATUS] = ok(SIGNED_IN);
+    await p.time.pass(POLL_MS);
+    p.draw();
+    assertEquals(field.valueWrites, writes);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bandcamp: a save with only a new cookie file works while Bandcamp is down", async () => {
+  const SAVE = "POST /bandcamp/configure";
+  const node = fakeNode({ [STATUS]: ok(SIGNED_IN), [SAVE]: ok({}) });
+  try {
+    const p = page();
+    await p.after();
+    node.answers[STATUS] = { status: 503, body: { error: "bandcamp is down" } };
+    await p.time.pass(POLL_MS);
+    p.draw();
+    assertEquals(p.status(), "Bandcamp is not running");
+    assertEquals(p.username().value, "johlrogge"); // what `required` checks before the browser submits
+    p.choose(new File(["{}"], "cookies.json", { type: "application/json" }));
+    p.submit();
+    await p.after();
+    assertEquals(node.posts().map((s) => [s.path, s.body]), [[
+      "/bandcamp/configure",
+      { cookies: "file cookies.json", username: "johlrogge" },
+    ]]);
+    assertEquals(p.said, ["Configuration saved"]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
 /* ------------------------------------------------------------ leaving */
 
 Deno.test("bandcamp: leaving stops the poll, and a later answer changes nothing", async () => {
@@ -404,4 +477,18 @@ Deno.test("update: the typed username wins over the configured one, and is what 
   assertEquals(update(signedIn(), { type: "savePressed" }).effects, [
     { type: "configure", username: "johlrogge", cookies: null },
   ]);
+});
+
+Deno.test("update: only a connected read with a name changes the known name", () => {
+  const known = (s: State) => update(s, { type: "savePressed" }).effects;
+  const reads: Action[] = [
+    { type: "read", status: { connected: false, configured_username: "" } },
+    { type: "read", status: { ...SIGNED_IN, configured_username: "" } },
+    { type: "readFailed", error: { status: 503 } },
+  ];
+  for (const action of reads) {
+    assertEquals(known(update(signedIn(), action).state), known(signedIn()));
+  }
+  const renamed = update(signedIn(), { type: "read", status: { ...SIGNED_IN, configured_username: "other" } }).state;
+  assertEquals(known(renamed), [{ type: "configure", username: "other", cookies: null }]);
 });
