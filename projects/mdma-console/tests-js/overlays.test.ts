@@ -2,46 +2,10 @@
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The confirm dialogs and the action menu on utsikt's overlay stack: the overlay layer's loop, run
 // against an in-memory DOM and a schedule that draws when the test says so.
-import { FakeDocument, FakeElement } from "./ui/dom.ts";
+import { FakeElement } from "./ui/dom.ts";
+import { Browser, type El } from "./fakeBrowser.ts";
 import { assertEquals } from "./fakeNode.ts";
 import { type Ask, type Effect, type Entry, escape, INIT, type MenuAsk, overlaysLayer, type State, update } from "../static/js/overlays.ts";
-
-/**
- * dom.ts's document with what a browser has and the focus and anchor code read: the body,
- * `isConnected`, `closest` by id and `classList.toggle`.
- */
-class Browser extends FakeDocument {
-  readonly body = new Page(this, "body");
-  override createElement(tag: string): Page {
-    return new Page(this, tag);
-  }
-  override createElementNS(namespace: string | null, tag: string): Page {
-    return new Page(this, tag, namespace);
-  }
-}
-
-class Page extends FakeElement {
-  readonly classList = {
-    toggle: (name: string, on?: boolean): boolean => {
-      const classes = new Set((this.getAttribute("class") ?? "").split(" ").filter(Boolean));
-      const want = on ?? !classes.has(name);
-      if (want) classes.add(name);
-      else classes.delete(name);
-      this.setAttribute("class", [...classes].join(" "));
-      return want;
-    },
-  };
-  get isConnected(): boolean {
-    return (this.doc as Browser).body.contains(this);
-  }
-  closest(selector: string): Page | null {
-    const ids = selector.split(",").map((s) => s.slice(1));
-    for (let at: FakeElement | null = this; at; at = at.parent) {
-      if (ids.includes(at.getAttribute("id") ?? "")) return at as Page;
-    }
-    return null;
-  }
-}
 
 function layer() {
   const doc = new Browser();
@@ -89,9 +53,9 @@ function layer() {
   const menu = (
     title: string,
     entries: Entry[],
-    from: Page = opener,
-    home: Page | null = null,
-    follow: () => Page | null = () => (from.isConnected ? from : null),
+    from: El = opener,
+    home: El | null = null,
+    follow: () => El | null = () => (from.isConnected ? from : null),
   ) => {
     shim.menu({
       head: [title, "by someone"],
@@ -104,7 +68,7 @@ function layer() {
     draw();
   };
   /** A menu item that logs its label, and whether the focus was on `home` when it ran. */
-  const item = (label: string, more: Partial<Exclude<Entry, "-">> = {}, home: Page | null = null): Entry => ({
+  const item = (label: string, more: Partial<Exclude<Entry, "-">> = {}, home: El | null = null): Entry => ({
     icon: "play",
     label,
     fn: () => log.push("ran " + label + (home && doc.activeElement === home ? " from home" : "")),
@@ -188,7 +152,7 @@ Deno.test("overlays: Esc calls no once, nothing behind sees it, and the focus go
 Deno.test("overlays: with a menu open over a confirm, Esc closes the menu only", () => {
   const l = layer();
   l.ask("Clear");
-  l.menu("Track", [l.item("Play")], l.button("OK Clear") as Page);
+  l.menu("Track", [l.item("Play")], l.button("OK Clear") as El);
   assertEquals(l.menus().length, 1);
   l.esc();
   l.draw();
@@ -402,12 +366,12 @@ Deno.test("menu: an item that opens a menu (Set energy) leaves that one open, an
 
 Deno.test("menu: a redraw that replaces the opener moves the anchor class to its replacement, and the menu stays open", () => {
   const l = layer();
-  let twin: Page | null = null;
+  let twin: El | null = null;
   l.menu("Track", [l.item("Play")], l.opener, null, () => (l.opener.isConnected ? l.opener : twin));
   assertEquals(l.watching(), 1);
   l.changed(); // a change elsewhere on the page: nothing moves
   assertEquals(l.opener.getAttribute("class"), "opening");
-  const fresh = l.onPage() as Page;
+  const fresh = l.onPage() as El;
   twin = fresh;
   l.page.removeChild(l.opener); // the Up next panel drawn anew
   l.changed();

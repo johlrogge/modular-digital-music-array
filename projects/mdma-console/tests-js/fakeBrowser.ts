@@ -1,0 +1,235 @@
+// utsikt's in-memory DOM (ui/dom.ts) grown to what the DOM-world rows need: trackList.js, lists.js's
+// rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
+// [attr], [attr="value"] and :focus-within, joined by spaces or listed with commas. Nothing is laid out
+// (every box is 0 by 0), frames and timers run only when the test says, and the page watchers
+// (MutationObserver) are told by `mutated()`, as a browser would after a change.
+import { FakeDocument, FakeElement, FakeText } from "./ui/dom.ts";
+
+type Compound = { tag: string | null; id: string | null; classes: string[]; attrs: [string, string | null][]; focusWithin: boolean };
+
+function compound(text: string): Compound {
+  const c: Compound = { tag: null, id: null, classes: [], attrs: [], focusWithin: false };
+  const re = /^([a-z][a-z0-9-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="([^"]*)")?\]|(:focus-within)/gy;
+  re.lastIndex = 0;
+  for (let m = re.exec(text); m && m[0]; m = re.exec(text)) {
+    if (m[1]) c.tag = m[1];
+    else if (m[2]) c.id = m[2];
+    else if (m[3]) c.classes.push(m[3]);
+    else if (m[4]) c.attrs.push([m[4], m[5] ?? null]);
+    else c.focusWithin = true;
+    if (re.lastIndex === text.length) return c;
+  }
+  throw new Error("fakeBrowser: a selector it doesn't know: " + text);
+}
+
+const parse = (selector: string): Compound[][] => selector.split(",").map((s) => s.trim().split(/\s+/).map(compound));
+
+function fits(e: El, c: Compound): boolean {
+  if (c.tag && e.tag !== c.tag) return false;
+  if (c.id && e.getAttribute("id") !== c.id) return false;
+  if (c.classes.some((k) => !e.classList.contains(k))) return false;
+  if (c.attrs.some(([n, v]) => (v === null ? e.getAttribute(n) === null : e.getAttribute(n) !== v))) return false;
+  return !c.focusWithin || e.contains(e.doc.activeElement);
+}
+
+function matches(e: El, chain: Compound[]): boolean {
+  if (!fits(e, chain.at(-1)!)) return false;
+  let rest = chain.length - 2;
+  for (let at = e.parent; at && rest >= 0; at = at.parent) if (at instanceof El && fits(at, chain[rest]!)) rest--;
+  return rest < 0;
+}
+
+const camel = (name: string) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+const kebab = (name: string) => name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+
+export class Txt extends FakeText {
+  get textContent(): string {
+    return this.data;
+  }
+}
+
+export class El extends FakeElement {
+  [prop: string]: unknown;
+  readonly style: Record<string, unknown> = { setProperty(k: string, v: string) { this[k] = v; } };
+  readonly classList = {
+    contains: (k: string) => this.#classes().includes(k),
+    add: (...ks: string[]) => this.#setClasses([...new Set([...this.#classes(), ...ks])]),
+    remove: (...ks: string[]) => this.#setClasses(this.#classes().filter((k) => !ks.includes(k))),
+    toggle: (k: string, on?: boolean) => {
+      const want = on ?? !this.#classes().includes(k);
+      if (want) this.classList.add(k);
+      else this.classList.remove(k);
+      return want;
+    },
+  };
+  readonly dataset: Record<string, string | undefined> = new Proxy({}, {
+    get: (_, name: string) => this.getAttribute("data-" + kebab(name)) ?? undefined,
+    set: (_, name: string, value: string) => (this.setAttribute("data-" + kebab(name), String(value)), true),
+  });
+  #classes = () => (this.getAttribute("class") ?? "").split(" ").filter(Boolean);
+  #setClasses = (ks: string[]) => this.setAttribute("class", ks.join(" "));
+
+  get tagName(): string {
+    return this.tag.toUpperCase();
+  }
+  get hidden(): boolean {
+    return this.getAttribute("hidden") !== null;
+  }
+  set hidden(on: boolean) {
+    if (on) this.setAttribute("hidden", "");
+    else this.removeAttribute("hidden");
+  }
+  get disabled(): boolean {
+    return this.getAttribute("disabled") !== null;
+  }
+  set disabled(on: boolean) {
+    if (on) this.setAttribute("disabled", "");
+    else this.removeAttribute("disabled");
+  }
+  get title(): string {
+    return this.getAttribute("title") ?? "";
+  }
+  set title(text: string) {
+    this.setAttribute("title", text);
+  }
+  get textContent(): string {
+    return this.text;
+  }
+  set textContent(text: string) {
+    this.replaceChildren(new Txt(text));
+  }
+  set innerHTML(html: string) {
+    if (html !== "") throw new Error("fakeBrowser: innerHTML is only ever cleared");
+    this.replaceChildren();
+  }
+  get isConnected(): boolean {
+    return (this.doc as Browser).body.contains(this);
+  }
+  get parentElement(): El | null {
+    return this.parent as El | null;
+  }
+  get firstChild() {
+    return this.children[0] ?? null;
+  }
+  #sibling(by: number): El | null {
+    const kids = this.parent?.children.filter((c) => c instanceof El) ?? [];
+    return (kids[kids.indexOf(this) + by] as El | undefined) ?? null;
+  }
+  get previousElementSibling(): El | null {
+    return this.#sibling(-1);
+  }
+  get nextElementSibling(): El | null {
+    return this.#sibling(1);
+  }
+  appendChild<N extends FakeText | FakeElement>(node: N): N {
+    this.insertBefore(node, null);
+    return node;
+  }
+  append(...nodes: (FakeText | FakeElement | string)[]): void {
+    for (const n of nodes) this.appendChild(typeof n === "string" ? new Txt(n) : n);
+  }
+  replaceChildren(...nodes: (FakeText | FakeElement | string)[]): void {
+    for (const c of [...this.children]) this.removeChild(c);
+    this.append(...nodes);
+  }
+  remove(): void {
+    this.parent?.removeChild(this);
+  }
+  removeEventListener(type: string, listener: (event: Event) => void): void {
+    const at = this.listeners.findIndex((l) => l.type === type && l.listener === listener);
+    if (at >= 0) this.listeners.splice(at, 1);
+  }
+  hasAttribute(name: string): boolean {
+    return this.getAttribute(name) !== null;
+  }
+  matches(selector: string): boolean {
+    return parse(selector).some((chain) => matches(this, chain));
+  }
+  closest(selector: string): El | null {
+    for (let at: FakeElement | null = this; at; at = at.parent) if (at instanceof El && at.matches(selector)) return at;
+    return null;
+  }
+  querySelectorAll(selector: string): El[] {
+    const chains = parse(selector);
+    const below = (e: FakeElement): El[] =>
+      e.children.flatMap((c) => (c instanceof El ? [...(chains.some((ch) => matches(c, ch)) ? [c] : []), ...below(c)] : []));
+    return below(this);
+  }
+  querySelector(selector: string): El | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  getBoundingClientRect() {
+    return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+  }
+  get clientWidth(): number {
+    return 0;
+  }
+  override focus(_options?: FocusOptions): void {
+    super.focus();
+  }
+  blur(): void {
+    if (this.doc.activeElement === this) this.doc.activeElement = null;
+  }
+  scrollIntoView(): void {}
+}
+
+export class Browser extends FakeDocument {
+  readonly body: El = new El(this, "body");
+  readonly frames: (() => void)[] = [];
+  readonly watchers = new Set<() => void>();
+  override createElement(tag: string): El {
+    return new El(this, tag);
+  }
+  override createElementNS(namespace: string | null, tag: string): El {
+    return new El(this, tag, namespace);
+  }
+  override createTextNode(data: string): Txt {
+    return new Txt(data);
+  }
+  querySelector(selector: string): El | null {
+    return this.body.matches(selector) ? this.body : this.body.querySelector(selector);
+  }
+  querySelectorAll(selector: string): El[] {
+    return this.body.querySelectorAll(selector);
+  }
+  /** Runs the frames asked for, and those they ask for. */
+  frame(): void {
+    while (this.frames.length) this.frames.splice(0).forEach((f) => f());
+  }
+  /** Tells the page watchers that the page changed, then runs the frames. */
+  mutated(): void {
+    [...this.watchers].forEach((w) => w());
+    this.frame();
+  }
+  /** Element `tag` with `attrs` and `kids`, as markup would make it. */
+  el(tag: string, attrs: Record<string, string> = {}, ...kids: El[]): El {
+    const e = this.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  }
+}
+
+/** Makes `doc` the page's document, with the window, frames, timers (never run) and watchers it needs. */
+export function install(doc: Browser): void {
+  const g = globalThis as Record<string, unknown>;
+  g.document = doc;
+  g.Node = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
+  g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
+  g.requestAnimationFrame = (f: () => void) => doc.frames.push(f);
+  g.cancelAnimationFrame = () => {};
+  g.setTimeout = () => 0;
+  g.clearTimeout = () => {};
+  g.MutationObserver = class {
+    #changed: () => void;
+    constructor(changed: () => void) {
+      this.#changed = changed;
+    }
+    observe() {
+      doc.watchers.add(this.#changed);
+    }
+    disconnect() {
+      doc.watchers.delete(this.#changed);
+    }
+  };
+}
