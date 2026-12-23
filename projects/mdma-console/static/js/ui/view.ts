@@ -1,4 +1,4 @@
-// Copied from utsikt v0.7.1. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.8.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -50,6 +50,9 @@ interface Tags extends SvgTags {
   ul: Plain;
   ol: Plain;
   li: Plain;
+  dl: Plain;
+  dt: Plain;
+  dd: Plain;
   /** The browser opens and closes it, and tells with `toggle`. */
   details: { attrs: { open: boolean }; events: "toggle" };
   summary: Plain;

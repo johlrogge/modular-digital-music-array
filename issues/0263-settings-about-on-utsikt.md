@@ -1,5 +1,6 @@
 ---
 status: open
+needs: [utsikt#15]
 ---
 
 # Settings > About on utsikt
@@ -8,7 +9,7 @@ Part of #262 (the console's web UI on utsikt), the small Settings pages Joakim c
 
 On the model of `speakers.ts` and `updates.ts` (state, pure `update`, pure `view`, an effect runner with `report`), with view helpers in `listViews.ts`. Same markup, classes, texts and routes as today. Tests first, in memory (`tests-js/`, on `tests-js/ui/dom.ts` and `fakeNode.ts`). Never edit a copied utsikt file; ask utsikt for what is missing. Raise the JS budget only to the measured size, in the commit that needs it.
 
-utsikt v0.7.1 has no `dl`, `dt` or `dd`, which the page's `dl.kv` uses; asked of utsikt. `aria-live` is dropped where `role="status"` already implies it.
+utsikt v0.7.1 has no `dl`, `dt` or `dd`, which the page's `dl.kv` uses: utsikt#15 adds them. `aria-live` is dropped where `role="status"` already implies it.
 
 ## Done when
 
