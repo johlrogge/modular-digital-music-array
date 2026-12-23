@@ -174,7 +174,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
       if (!action.anchor) return { state: { ...state, menu: null }, effects: menuCloses(menu, true) };
       const back = menu.back && { ...menu.back, opener: action.anchor };
       const moved = { ...menu, anchor: action.anchor, back };
-      return { state: { ...state, menu: moved }, effects: anchors(moved, true) };
+      return { state: { ...state, menu: moved }, effects: [...anchors(menu, false), ...anchors(moved, true)] };
     }
   }
 }

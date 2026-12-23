@@ -73,40 +73,55 @@ Deno.test("a row that is gone with nothing in its place, or no row at all, has n
   same(rowHomeIn(null, null)(), null);
 });
 
-/** An element with classes, which finds its children by a class selector. */
-const el = (classes, kids = []) => ({
+/**
+ * An element with classes and attributes. Its querySelector matches as a real DOM does: `.a.b` is any
+ * child with at least those classes, `[name="value"]` any child with that attribute; the first in order.
+ */
+const el = (classes, kids = [], attrs = {}) => ({
   classList: classes,
   isConnected: true,
-  querySelector: (sel) => kids.find((k) => sel === "." + k.classList.join(".")) || null,
+  getAttribute: (name) => attrs[name] ?? null,
+  querySelector: (sel) => {
+    const attr = sel.match(/^\[([\w-]+)="([^"]*)"\]$/);
+    const fits = attr
+      ? (k) => k.getAttribute(attr[1]) === attr[2]
+      : (k) => sel.split(".").filter(Boolean).every((c) => k.classList.includes(c));
+    return kids.find(fits) || null;
+  },
 });
 
+/** A row's buttons as lists.js draws them: the heart and, while previewing, the preview button carry more-btn too. */
+const moreBtn = (...extra) => el(["icon-btn", "more-btn", ...extra], [], { "aria-haspopup": "menu" });
+const heartBtn = () => el(["icon-btn", "more-btn", "heart-btn"]);
+const previewBtn = () => el(["icon-btn", "more-btn", "pv-btn", "on"]);
+
 Deno.test("an open menu's anchor is its opener while it is on the page", () => {
-  const more = el(["icon-btn", "more-btn"]);
-  const row = el(["trow"], [more]);
+  const more = moreBtn();
+  const row = el(["trow"], [heartBtn(), more]);
   same(anchorIn(more, () => row)() === more, true);
 });
 
-Deno.test("a redrawn row's more button is the anchor of the menu the old one opened", () => {
-  const more = el(["icon-btn", "more-btn", "opening"]);
-  let row = el(["trow"], [more]);
+Deno.test("a redrawn row's more button is the anchor of the menu the old one opened, not its heart or preview button", () => {
+  const more = moreBtn("opening");
+  let row = el(["trow"], [heartBtn(), more]);
   const anchor = anchorIn(more, () => row);
-  const fresh = el(["icon-btn", "more-btn"]);
-  row = el(["trow"], [el(["heart"]), fresh]);
+  const fresh = moreBtn();
+  row = el(["trow"], [previewBtn(), heartBtn(), fresh]); // drawn anew, previewing now
   more.isConnected = false;
   same(anchor() === fresh, true);
 });
 
 Deno.test("a menu opened from a row itself is anchored on the row in its place", () => {
-  const row = el(["trow", "sel"]);
+  const row = el(["trow", "sel"], [], { "aria-haspopup": "menu" });
   let home = row;
   const anchor = anchorIn(row, () => home);
-  home = el(["trow"]);
+  home = el(["trow"], [heartBtn(), moreBtn()], { "aria-haspopup": "menu" });
   row.isConnected = false;
   same(anchor() === home, true);
 });
 
-Deno.test("an opener gone with no row in its place, or not in a row, has no anchor", () => {
-  const more = el(["more-btn"]);
+Deno.test("an opener gone with no row in its place, or not in a row, or not a menu button, has no anchor", () => {
+  const more = moreBtn();
   let row = el(["trow"], [more]);
   const anchor = anchorIn(more, () => row);
   more.isConnected = false;
@@ -116,4 +131,10 @@ Deno.test("an opener gone with no row in its place, or not in a row, has no anch
   const alone = anchorIn(sort, () => null);
   sort.isConnected = false;
   same(alone(), null);
+  const heart = heartBtn(); // no aria-haspopup: no twin is guessed
+  let its = el(["trow"], [heart]);
+  const unmarked = anchorIn(heart, () => its);
+  heart.isConnected = false;
+  its = el(["trow"], [heartBtn(), moreBtn()]);
+  same(unmarked(), null);
 });

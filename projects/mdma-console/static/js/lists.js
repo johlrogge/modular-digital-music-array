@@ -395,7 +395,7 @@ function resolvedRow(t, opts, index) {
   const current = opts.markCurrent !== false && now === t.hash && !isIdle(store.player);
   const title = trackTitle(t);
   const tech = techLine(t, CELL_FMT); // under the title of a compact row
-  const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
+  const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
   // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
   const qn = h("button", { class: "qa", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
@@ -900,13 +900,14 @@ export function rowHome(opener) {
 
 /**
  * What an open menu is placed next to when a redraw has replaced its `opener`: a function giving the opener
- * while it is on the page, else its twin in the row `home` gives (the row itself, or the control with the
- * opener's classes in it, such as the more button), else null.
+ * while it is on the page, else its twin in the row `home` gives (the row itself, or the row's menu button
+ * when the opener was one: MENU_BUTTON, the more button), else null.
  */
+const MENU_BUTTON = '[aria-haspopup="menu"]';
 export function anchorIn(opener, home) {
-  const classes = [...opener.classList].filter((c) => c !== "opening");
   const isRow = home() === opener;
-  const twin = isRow || classes.length === 0 ? null : "." + classes.join(".");
+  // The mark of a row's menu button: classes would also match the heart and preview buttons (all more-btn).
+  const twin = !isRow && opener.getAttribute("aria-haspopup") === "menu" ? MENU_BUTTON : null;
   return () => {
     if (opener.isConnected) return opener;
     const row = home();

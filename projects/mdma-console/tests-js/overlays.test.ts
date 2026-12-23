@@ -412,7 +412,7 @@ Deno.test("menu: a redraw that replaces the opener moves the anchor class to its
   l.page.removeChild(l.opener); // the Up next panel drawn anew
   l.changed();
   l.draw();
-  assertEquals(fresh.getAttribute("class"), "opening");
+  assertEquals([fresh.getAttribute("class"), l.opener.getAttribute("class")], ["opening", ""]); // on exactly one
   assertEquals(l.menus().length, 1);
   assertEquals(l.focused(), "Play");
   assertEquals(l.log, []);
@@ -573,7 +573,8 @@ Deno.test("update: a moved anchor moves the menu; none in its place closes it; a
   const open = opened(INIT, { ...MENU, onClose, back: { opener: old, home: null }, anchor: old }).state;
   const moved = update(open, { type: "moved", id: 0, anchor: twin });
   assertEquals([moved.state.menu?.anchor === twin, moved.state.menu?.back?.opener === twin], [true, true]);
-  assertEquals(moved.effects.map((e) => e.type === "anchor" && e.anchor === twin && e.on), [true]);
+  // The class leaves the old one first, so exactly one element has it.
+  assertEquals(moved.effects.map((e) => e.type === "anchor" && [e.anchor === old ? "old" : e.anchor === twin ? "twin" : "?", e.on]), [["old", false], ["twin", true]]);
   const gone = update(open, { type: "moved", id: 0, anchor: null });
   assertEquals(gone.state.menu, null);
   assertEquals(gone.effects.map((e) => e.type === "call" ? (e.fn === onClose ? "onClose" : "?") : e.type), ["anchor", "focus", "onClose"]);
