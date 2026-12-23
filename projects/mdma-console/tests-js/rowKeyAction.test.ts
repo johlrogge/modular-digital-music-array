@@ -9,7 +9,7 @@ import { ownsKey, rowKeyAction } from "../static/js/lists.js";
 type Held = { shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean; repeat?: boolean };
 const press = (key: string, held: Held = {}) => ({ key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, ...held });
 type Ctx = Parameters<typeof rowKeyAction>[1];
-const onRow: Ctx = { place: "row", previews: false, reorder: false, macros: ["banger", "warmup"] };
+const onRow: Ctx = { place: "row", previews: false, reorder: null, macros: ["banger", "warmup"] };
 const act = (key: string, held: Held = {}, ctx: Partial<Ctx> = {}) => rowKeyAction(press(key, held), { ...onRow, ...ctx });
 
 Deno.test("rowKeyAction: Enter opens the menu, Shift+Enter plays now, Space opens it on a plain row", () => {
@@ -60,10 +60,17 @@ Deno.test("rowKeyAction: a held key that plays, previews, edits or marks is take
   assertEquals(act("N", { shiftKey: true, repeat: true }), null);
 });
 
-Deno.test("rowKeyAction: Alt+Up / Alt+Down move the row while the list can be reordered, else nothing", () => {
-  assertEquals(act("ArrowUp", { altKey: true }, { reorder: true }), { type: "move", step: -1 });
-  assertEquals(act("ArrowDown", { altKey: true }, { reorder: true }), { type: "move", step: 1 });
+Deno.test("rowKeyAction: Alt+Up / Alt+Down move the row a step while the list can be reordered, else nothing", () => {
+  const third = { reorder: { at: 2, count: 5 } };
+  assertEquals(act("ArrowUp", { altKey: true }, third), { type: "move", to: 1 });
+  assertEquals(act("ArrowDown", { altKey: true }, third), { type: "move", to: 3 });
   assertEquals(act("ArrowUp", { altKey: true }), null);
+});
+
+Deno.test("rowKeyAction: Alt+Up on the first row and Alt+Down on the last are not the row's: the browser keeps them", () => {
+  assertEquals(act("ArrowUp", { altKey: true }, { reorder: { at: 0, count: 3 } }), null);
+  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 2, count: 3 } }), null);
+  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 0, count: 1 } }), null);
 });
 
 Deno.test("rowKeyAction: Ctrl, Alt and Meta make a key the browser's or the system's, not the row's", () => {

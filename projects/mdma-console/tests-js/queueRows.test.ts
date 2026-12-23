@@ -119,6 +119,18 @@ Deno.test("Alt+Down moves the row, and the focus follows it to where it landed",
   });
 });
 
+Deno.test("Alt+Up on the first row and Alt+Down on the last move nothing and keep the browser's default", async () => {
+  await withNode({ status: 200, body: { queue: [A, B, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    rowAt(0)!.focus();
+    const up = doc.press("ArrowUp", { altKey: true });
+    rowAt(2)!.focus();
+    const down = doc.press("ArrowDown", { altKey: true });
+    await settle();
+    assertEquals([edits(node), up.defaultPrevented, down.defaultPrevented], [[], false, false]);
+  });
+});
+
 Deno.test("a move the node refuses is said, and a later change of Up next leaves the focus where it was", async () => {
   await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
     queued([A, B, C]);

@@ -1,4 +1,4 @@
-// Copied from utsikt v0.15.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.16.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -37,6 +37,7 @@ export interface Element<A extends Tagged> {
   readonly overlay: Overlay<A> | undefined;
   readonly focus: Focus | undefined;
   readonly capture: Capture | undefined;
+  readonly keys: Keys | undefined;
   readonly watch: Watch<A> | undefined;
   readonly style: Style;
   readonly children: readonly View<A>[];
@@ -269,8 +270,22 @@ type Focusable = "input" | "textarea" | "button";
  */
 export type Capture = "pointer";
 
+/** The tags that give the event `E`, read from the table of tags. */
+type Giving<E extends string> = {
+  [T in Tag]: E extends Tags[T]["events"] ? T : never;
+}[Tag];
+
 /** The tags that can capture the pointer. */
-type Capturing = "div" | "li" | "span" | "button";
+type Capturing = Giving<"pointerdown">;
+
+/**
+ * A `keydown` that gives an action stops the key's default, such as Space scrolling the
+ * page. One that gives `null` leaves it.
+ */
+export type Keys = "own";
+
+/** The tags that give `keydown`. */
+type Keyed = Giving<"keydown">;
 
 /** The tags that can be an overlay. */
 type Overlaid = "div" | "section";
@@ -292,6 +307,7 @@ export type Attrs<T extends Tag, A extends Tagged> =
     overlay?: T extends Overlaid ? Overlay<A> : never;
     focus?: T extends Focusable ? Focus : never;
     capture?: T extends Capturing ? Capture : never;
+    keys?: T extends Keyed ? Keys : never;
     watch?: Watch<A>;
   };
 
@@ -307,7 +323,7 @@ export type H<A extends Tagged> = <T extends Tag>(
 export function viewsOf<A extends Tagged>(): H<A> {
   return (
     tag,
-    { key, on, overlay, focus, capture, watch, style, ...attrs },
+    { key, on, overlay, focus, capture, keys, watch, style, ...attrs },
     ...children
   ) => ({
     tag,
@@ -317,6 +333,7 @@ export function viewsOf<A extends Tagged>(): H<A> {
     overlay: overlay as Overlay<A> | undefined,
     focus: focus as Focus | undefined,
     capture: capture as Capture | undefined,
+    keys: keys as Keys | undefined,
     watch,
     style: style ?? {},
     children: children.flat().filter((child) => child !== null),

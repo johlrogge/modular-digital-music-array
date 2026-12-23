@@ -35,6 +35,6 @@ Shared row built (2026-12-23, `feature/track-row`; Joakim, Ludwig question 807: 
 
 Before Up next switches onto `trackRow.ts` (from the review of `feature/track-row`):
 
-- The row's keydown handler calls `event.preventDefault()` inside an utsikt handler, which is impure, and it stops Alt+Up on the first row (and Alt+Down on the last), where the DOM row lets the key through. Settle it first: through utsikt (asked), or with the row's index and the list's length in the context, so that `rowKeyAction` gives null at the edge.
+- Settled (2026-12-24, `feature/row-keys`, utsikt v0.16.0): the row's keydown handler called `event.preventDefault()` inside an utsikt handler, which is impure, and it stopped Alt+Up on the first row (and Alt+Down on the last), where the DOM row lets the key through. Now the row sets `keys: "own"`, so utsikt stops the default of a key the handler gives an action for and keeps it for null; `rowKeyAction` takes `reorder: { at, count }` and gives null for a move with no room, for both rows (trackList.js's own room check on a key is gone). Tests: `rowKeyAction.test.ts`, `trackRow.test.ts` and `queueRows.test.ts`.
 - A click on a button inside an utsikt row also reaches the document (utsikt doesn't stop it; the row's own handler ignores it). Check that no click listener on the document outside utsikt reacts to it.
 - Unavailable lines and `opts.end` buttons aren't drawn yet. History and playlists need them; Up next doesn't.

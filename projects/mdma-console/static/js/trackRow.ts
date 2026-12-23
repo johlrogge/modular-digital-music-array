@@ -133,6 +133,8 @@ export interface ListCtx {
   readonly macros: readonly string[];
   /** Each row tells its height (row-resized), for a drag's drop position: utsikt's `watch.resized`. */
   readonly measure: boolean;
+  /** How many rows the list has: a row at either end has no room to move past it (rowKeyAction). */
+  readonly count: number;
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
@@ -319,6 +321,7 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       "data-mid": r.hash,
       tabindex: r.tabStop ? "0" : "-1",
       role: "button",
+      keys: "own",
       "aria-keyshortcuts": keys,
       ...(c.previews ? {} : { "aria-haspopup": "menu" as const }),
       "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
@@ -326,12 +329,16 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       ...(r.swipe ? { style: { "--swipe-dx": (c.quick.dir === "left" ? -r.swipe.dx : r.swipe.dx) + "px" } } : {}),
       on: {
         click: (event) => (fromControl(event) ? null : press),
+        // The row owns the keys it acts on (utsikt stops their default); a key it gives null for, such as
+        // Alt+Up on the first row, stays the browser's.
         keydown: (event) => {
-          const act = rowKeyAction(event, { place: keyPlace(event.target, event.currentTarget), previews: c.previews, reorder: reorders, macros: c.macros });
-          if (!act) return null;
-          // utsikt leaves a key's default to the browser: a key the row takes is not also a scroll.
-          event.preventDefault();
-          return { type: "row-key", key, act };
+          const act = rowKeyAction(event, {
+            place: keyPlace(event.target, event.currentTarget),
+            previews: c.previews,
+            reorder: reorders ? { at: r.at, count: c.count } : null,
+            macros: c.macros,
+          });
+          return act ? { type: "row-key", key, act } : null;
         },
         focusin: { type: "row-focus", key },
       },

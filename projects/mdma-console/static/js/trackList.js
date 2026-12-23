@@ -110,13 +110,11 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
     raf = requestAnimationFrame(tick);
   });
   row.addEventListener("keydown", (e) => {
-    const key = rowKeyAction(e, { place: keyPlace(e.target, row), reorder: reorder.enabled() });
-    if (!key || key.type !== "move") return;
     const at = items().indexOf(li);
-    const to = stepTarget(at, key.step, items().length);
-    if (to === null) return;
+    const key = rowKeyAction(e, { place: keyPlace(e.target, row), reorder: reorder.enabled() ? { at, count: items().length } : null });
+    if (!key || key.type !== "move") return;
     e.preventDefault();
-    reorder.onMove(...moveTargets(rows, at, to), { focus: true });
+    reorder.onMove(...moveTargets(rows, at, key.to), { focus: true });
   });
 }
 

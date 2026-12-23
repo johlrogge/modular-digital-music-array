@@ -16,7 +16,7 @@ import { art } from "./art.js";
 import { openEditor } from "./editor.js";
 import { bpmText, fmt, songCounts } from "./format.js";
 import { isIdle, isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, markKeyAction, likeView, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
-import { COLUMNS, columnsFor, techLine } from "./trackListLogic.js";
+import { COLUMNS, columnsFor, stepTarget, techLine } from "./trackListLogic.js";
 import { lockAxis, shouldCommit } from "./swipeLogic.js";
 
 const PAGE = 60;
@@ -322,22 +322,27 @@ const REPEAT = { type: "repeat" };
 
 /**
  * What a key does to a track row, from the key's fields alone: one rule for lists.js's DOM rows and trackRow.ts's.
- * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now), macros (the node's macro marks).
+ * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now: its index `at` in the list's `count`
+ * rows; null while it can't), macros (the node's macro marks).
  * Null when it is not the row's key; otherwise the row takes it (its default is stopped), and:
- * "move" (Alt+Up/Down, step; the list moves it when there is room), "play-now" (Shift+Enter), "open" (Enter,
+ * "move" (Alt+Up/Down, to the index a step away; with no room there, as on the first row's Alt+Up, the key is
+ * not the row's and the browser keeps it), "play-now" (Shift+Enter), "open" (Enter,
  * Space but on a preview row, where Space is the page's play/pause), "preview" (P), "edit" (E), "preview-step"
  * (Shift+Up/Down on a preview row, step), "queue" (Shift+N / Shift+L, which), "mark" (M, Shift+1..9), or "repeat":
  * a held key that plays, previews, edits or marks, which does nothing again. A held Shift+N is not taken: each
  * queue request adds the track again.
- * @typedef {{ type: "move" | "preview-step", step: number } | { type: "play-now" | "open" | "preview" | "edit" | "repeat" } | { type: "queue", which: "next" | "last" } | { type: "mark", mark: string }} RowKeyAct
+ * @typedef {{ type: "move", to: number } | { type: "preview-step", step: number } | { type: "play-now" | "open" | "preview" | "edit" | "repeat" } | { type: "queue", which: "next" | "last" } | { type: "mark", mark: string }} RowKeyAct
  * @param {import("./keys.js").KeyLike & { repeat?: boolean }} e
- * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: boolean, macros?: readonly string[] }} ctx
+ * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: { at: number, count: number } | null, macros?: readonly string[] }} ctx
  * @returns {RowKeyAct | null}
  */
-export function rowKeyAction(e, { place, previews = false, reorder = false, macros = [] }) {
+export function rowKeyAction(e, { place, previews = false, reorder = null, macros = [] }) {
   if (!ownsKey(place, e.key)) return null;
   const step = reorder ? MOVE_STEP[chord(e)] : undefined;
-  if (step) return { type: "move", step };
+  if (step) {
+    const to = stepTarget(reorder.at, step, reorder.count);
+    return to === null ? null : { type: "move", to };
+  }
   if (!noModifiers(e)) return null;
   const once = (act) => (e.repeat ? REPEAT : act);
   if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") return once({ type: "play-now" });
@@ -575,7 +580,7 @@ function resolvedRow(t, opts, index) {
   });
   row.addEventListener("keydown", (e) => {
     // rowKeyAction decides (trackRow.ts asks it too); a move is trackList.js's (its reorder), not this handler's.
-    const key = rowKeyAction(e, { place: keyPlace(e.target, row), previews: !!activate, reorder: false, macros: store.macros });
+    const key = rowKeyAction(e, { place: keyPlace(e.target, row), previews: !!activate, reorder: null, macros: store.macros });
     if (!key) return;
     e.preventDefault();
     switch (key.type) {
