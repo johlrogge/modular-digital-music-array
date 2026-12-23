@@ -33,4 +33,6 @@ On stage2 by devops, 2026-12-23: console 0.67.1 from feature/confirm-overlay (as
 - Add music, remove: Esc keeps the file, OK removes it.
 - The beat grid editor opens from the track menu and by E, its keys work, and Esc returns to the row.
 
-Not checked on stage2: Update all (no update was offered), Queue > Clear (the queue was empty), and a stacked confirm (it can't be triggered through the UI; the tests cover it).
+Queue > Clear, checked afterwards on the same deploy with six tracks queued (nothing played): the dialog "Clear Up next? This removes 6 songs from Up next." opens with Cancel focused; Cancel and Esc keep the 6 and return focus to Clear; its Clear button empties the queue and focus lands on Clear; playback stayed paused on the same track.
+
+Not checked on stage2: Update all (no update was offered), and a stacked confirm (it can't be triggered through the UI; the tests cover it).
