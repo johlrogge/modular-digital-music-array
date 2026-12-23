@@ -1,10 +1,9 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
 import { h, icon, route } from "./core.js";
-import { SETTINGS_LINK } from "./links.js";
-import { pageHead, sectionHead, segmented, settingsPage, titleCell, topbar } from "./lists.js";
-import { browserStorage, pref } from "./storage.js";
+import { sectionHead, settingsPage, titleCell, topbar } from "./lists.js";
 import { viewSpeakers } from "./speakers.js";
 import { viewKeyNotation } from "./keyNotation.js";
+import { viewTheme } from "./theme.js";
 import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
@@ -13,36 +12,7 @@ import { onExtensionsChange, settingsSections } from "./extensionsUi.js";
 import { viewRekordbox } from "./rekordbox.js";
 import { viewUpdates } from "./updates.js";
 
-/* ------------------------------------------------------------ theme */
-
-// Dark is the default whatever the OS prefers; light is an opt-in kept per device. app.html applies it
-// before the first paint (same key), this keeps the two in step when it is changed.
-const THEME_KEY = "mdma-theme";
-const THEMES = [
-  ["dark", "Dark"],
-  ["light", "Light"],
-];
-
-// Storage that is off does not keep the choice: it lasts until the page reloads.
-const themePref = pref(
-  browserStorage,
-  THEME_KEY,
-  THEMES.map(([id]) => id),
-  "dark",
-);
-
-function setTheme(t) {
-  if (t === "light") document.documentElement.dataset.theme = "light";
-  else delete document.documentElement.dataset.theme;
-  themePref.write(t);
-}
-
 /* ------------------------------------------------------------ pages */
-
-function viewTheme(root) {
-  pageHead(root, SETTINGS_LINK, "Theme");
-  root.appendChild(h("div", { class: "section" }, [segmented("Theme", THEMES, themePref.read(), setTheme)]));
-}
 
 // Service mode and reboot live on a page of their own (/admin), which comes back here.
 function viewAdvanced(root) {

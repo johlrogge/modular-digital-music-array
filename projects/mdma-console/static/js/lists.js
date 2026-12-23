@@ -759,22 +759,6 @@ export function loadInto(region, { life, load, render, failTitle, failed = (e, r
   return { reload: (arg) => view.reload(arg) };
 }
 
-/** A segmented control: one button per item ([id, text]), the one of `current` pressed; a press calls `pick(id)` and moves the mark. */
-export function segmented(label, items, current, pick) {
-  const press = (now) => pressOnly(buttons, (_, i) => items[i][0] === now);
-  const buttons = items.map(([id, text]) =>
-    h("button", {
-      text,
-      onclick: () => {
-        pick(id);
-        press(id);
-      },
-    }),
-  );
-  press(current);
-  return h("div", { class: "seg", role: "group", "aria-label": label }, buttons);
-}
-
 /** The onChange for flow.js exclusive that only says so: while a run is out `el` is aria-busy. */
 export const markBusy = (el) => (on) => el.setAttribute("aria-busy", String(on));
 
