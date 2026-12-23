@@ -15,3 +15,7 @@ Watch: the panel redraws on `player`, `queue`, `tracks` and `notation` events, a
 
 - Tests: the view and the panel, empty and with rows; Clear with Cancel and OK (over 5 songs) and without a confirm (5 or fewer); remove, reorder and their refusals; counts; a redraw on each event keeps focus and an open menu.
 - `just check`, `just test`, `just lint` pass; on stage2 devops queues a few tracks (nothing plays), reorders, removes and clears them, in the view and the panel.
+
+## Frame-only slice declined (2026-12-23)
+
+A slice put only the frame on utsikt and kept the rows as DOM inside an element utsikt draws with no children (branch `feature/queue-utsikt`, reviewed, not merged). It relied on utsikt leaving that DOM alone, which Joakim declined to make a contract (utsikt#31, his question 776). So Up next moves onto utsikt with its rows, after the track list core (`lists.js`, `trackList.js`, `narrow.js`). Kept on the unmerged branch for that work: `tests-js/fakeBrowser.ts`, `tests-js/queueRows.test.ts` (real rows, menus and focus across the four events), and the pure queue edits in `upNext.ts`.
