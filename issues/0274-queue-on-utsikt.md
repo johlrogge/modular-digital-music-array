@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 needs: [utsikt#34]
 
 ---
