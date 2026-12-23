@@ -1,5 +1,15 @@
 // What the page tests on utsikt share: a node faked behind a stubbed fetch, a wait for promises, timers
-// that run when the test says so, and a check that compares as JSON.
+// that run when the test says so, a check that compares as JSON and a page's markup as text.
+import { FakeElement } from "./ui/dom.ts";
+
+/** The element's tags, classes and roles, its children's in brackets. */
+export function markup(e: FakeElement): string {
+  const cls = e.getAttribute("class");
+  const role = e.getAttribute("role");
+  const kids = e.children.filter((c): c is FakeElement => c instanceof FakeElement).map(markup);
+  return e.tag + (cls ? "." + cls.replace(/ /g, ".") : "") + (role ? "[" + role + "]" : "") +
+    (kids.length ? "(" + kids.join(" ") + ")" : "");
+}
 
 export function assertEquals(actual: unknown, expected: unknown): void {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];

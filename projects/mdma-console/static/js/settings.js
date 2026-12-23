@@ -1,28 +1,17 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
 import { h, icon, route } from "./core.js";
-import { sectionHead, settingsPage, titleCell, topbar } from "./lists.js";
+import { sectionHead, titleCell, topbar } from "./lists.js";
 import { viewSpeakers } from "./speakers.js";
 import { viewKeyNotation } from "./keyNotation.js";
 import { viewTheme } from "./theme.js";
 import { viewAbout } from "./about.js";
+import { viewAdvanced } from "./advanced.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
 import { viewCli } from "./cli.js";
 import { onExtensionsChange, settingsSections } from "./extensionsUi.js";
 import { viewRekordbox } from "./rekordbox.js";
 import { viewUpdates } from "./updates.js";
-
-/* ------------------------------------------------------------ pages */
-
-// Service mode and reboot live on a page of their own (/admin), which comes back here.
-function viewAdvanced(root) {
-  settingsPage(root, "Advanced", [
-    h("div", { class: "section" }, [
-      h("p", { class: "sub", text: "Service mode and rebooting the node. Music stops while the node restarts." }),
-      h("a", { class: "btn", href: "/admin" }, ["Open the admin page", icon("right", "sm")]),
-    ]),
-  ]);
-}
 
 /* ------------------------------------------------------------ index */
 
