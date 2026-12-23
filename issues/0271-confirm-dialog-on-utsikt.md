@@ -1,6 +1,5 @@
 ---
-status: open
-needs: [utsikt#22]
+status: done
 ---
 
 # The confirm dialog on utsikt's overlay stack
@@ -23,4 +22,15 @@ What changes for the user: Tab stays inside the dialog, focus returns to the but
 - `just check`, `just test`, `just lint` pass; the JS budget raised to the measured size (about +1 KiB).
 - On stage2 (devops): Queue > Clear (more than 5 songs) with Cancel, Esc and OK; Updates' Update all Cancel; Bin delete-forever Cancel; Add music remove of a test file; Tab cycles; Esc returns focus to the button; `#overlays > #confirm` exists and no static `#confirm` is left.
 
-The Esc tests through the DOM need `stopPropagation` in utsikt's `tests/dom.ts`: utsikt#22. Joakim said go before it (question 748): build now with `escape(state)` tested pure; the issue is done once the DOM test is added on that release.
+The Esc tests through the DOM need `stopPropagation` in utsikt's `tests/dom.ts`: utsikt#22. Joakim said go before it (question 748): build now with `escape(state)` tested pure; the issue is done once the DOM test is added on that release. Both are in: utsikt v0.11.0 has utsikt#22, and `overlays.test.ts` presses Esc through the DOM.
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from feature/confirm-overlay (asset tag e28d1779), headless chromium, real events, no console errors.
+
+- No static `#confirm` is left.
+- Bin, Purge and Empty bin: Cancel is focused on open; Cancel and Esc close the confirm and return the focus to the button; Tab and Shift+Tab stay inside.
+- Add music, remove: Esc keeps the file, OK removes it.
+- The beat grid editor opens from the track menu and by E, its keys work, and Esc returns to the row.
+
+Not checked on stage2: Update all (no update was offered), Queue > Clear (the queue was empty), and a stacked confirm (it can't be triggered through the UI; the tests cover it).
