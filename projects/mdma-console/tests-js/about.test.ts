@@ -2,8 +2,8 @@
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // Settings > About on utsikt: the page's loop, run against an in-memory DOM, a stubbed fetch, broken
 // extension lines the test gives, and a schedule that draws when the test says so.
-import { FakeDocument, FakeElement } from "./ui/dom.ts";
-import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
+import { FakeDocument, type FakeElement } from "./ui/dom.ts";
+import { type Answer, assertEquals, fakeNode, markup, settle } from "./fakeNode.ts";
 import { aboutPage, type Action, init, type State, update } from "../static/js/about.ts";
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
@@ -57,15 +57,6 @@ function page(broken: Promise<string[]> = Promise.resolve([])) {
     /** What the loop caught being thrown, as text. A page that works reports nothing. */
     reports: () => reported.map(String),
   };
-}
-
-/** The element's tags, classes and roles, its children's in brackets. */
-function markup(e: FakeElement): string {
-  const cls = e.getAttribute("class");
-  const role = e.getAttribute("role");
-  const kids = e.children.filter((c): c is FakeElement => c instanceof FakeElement).map(markup);
-  return e.tag + (cls ? "." + cls.replace(/ /g, ".") : "") + (role ? "[" + role + "]" : "") +
-    (kids.length ? "(" + kids.join(" ") + ")" : "");
 }
 
 Deno.test("about: loading, then the node, the version and the Bandcamp line", async () => {
