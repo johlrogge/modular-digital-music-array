@@ -1,10 +1,11 @@
-// Copied from utsikt v0.11.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.12.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
 import { closed, keyed, type Opened } from "./overlay.js";
 import {
   type Element,
+  type Style,
   type SvgTags,
   type Tag,
   type Tagged,
@@ -30,8 +31,16 @@ export interface HostElement extends HostNode {
   addEventListener(type: string, listener: (event: Event) => void): void;
   insertBefore(node: HostNode, before: HostNode | null): unknown;
   removeChild(node: HostNode): unknown;
+  /** Custom properties, for the page's CSS. */
+  readonly style: {
+    getPropertyValue(name: string): string;
+    setProperty(name: string, value: string): void;
+    removeProperty(name: string): unknown;
+  };
   /** Takes the focus, if the element can have it. */
   focus(): void;
+  /** Selects a field's text; other elements have none. */
+  select?(): void;
 }
 
 export interface HostDocument {
@@ -84,6 +93,7 @@ interface MountedElement<A extends Tagged> {
   attrs: Element<A>["attrs"];
   on: Element<A>["on"];
   overlay: Element<A>["overlay"];
+  style: Style;
   children: readonly Mounted<A>[];
 }
 
@@ -102,6 +112,10 @@ export function renderer<A extends Tagged>(
   // The open overlays, the top one last, and those that this draw opened.
   let stack: Open<A>[] = [];
   let opened: Open<A>[] = [];
+  // The element that this draw created to take the focus, the last one if many.
+  let focusing: { node: HostElement; select: boolean } | null = null;
+  // Counts the draws, so that one that a blur started inside another can be told.
+  let draws = 0;
   // The events that a node's own listener turned into an action.
   const handled = new WeakSet<Event>();
   // A click outside the top menu closes it, judged when the click begins, so that a
@@ -144,8 +158,11 @@ export function renderer<A extends Tagged>(
     doc[change]("click", onClickBegins, { capture: true });
   }
   return (views) => {
+    const draw = ++draws;
     trail = [];
+    lost = null;
     opened = [];
+    focusing = null;
     patchChildren(top, views);
     const { kept, dropped } = closed(
       stack,
@@ -153,13 +170,28 @@ export function renderer<A extends Tagged>(
     );
     stack = kept;
     listen(stack.length > 0);
-    if (lost && !root.contains(doc.activeElement)) {
-      if (!dropped.toReversed().some(focusOpener)) refocus(lost);
-    }
-    lost = null;
+    // One move of the focus per draw, since each move gives the element it leaves a
+    // blur, and a blur may draw again: read all first, and then move it once.
+    const created = focusing;
     const last = opened.at(-1);
-    if (last) focusFirst(last.mounted);
+    const restore = lost && !root.contains(doc.activeElement) ? lost : null;
+    lost = null;
+    // A blur that drew again has put the focus where the newer draw wants it.
+    const newer = () => draws !== draw;
+    if (created && (focusCreated(created) || newer())) return;
+    if (last && (focusFirst(last.mounted) || newer())) return;
+    if (restore && !dropped.toReversed().some(focusOpener)) refocus(restore);
   };
+
+  function focusCreated(
+    { node, select }: { node: HostElement; select: boolean },
+  ): boolean {
+    if (!root.contains(node)) return false;
+    node.focus();
+    if (doc.activeElement !== node) return false;
+    if (select) node.select?.();
+    return true;
+  }
 
   function focusOpener({ opener }: Open<A>): boolean {
     if (!opener || !root.contains(opener)) return false;
@@ -224,6 +256,7 @@ export function renderer<A extends Tagged>(
       attrs: {},
       on: {},
       overlay: undefined,
+      style: {},
       children: [],
     };
   }
@@ -238,6 +271,12 @@ export function renderer<A extends Tagged>(
       identity,
       doc.createElementNS(namespace, view.tag),
     );
+    if (view.focus) {
+      focusing = {
+        node: mounted.node,
+        select: view.focus === "select-on-create",
+      };
+    }
     if (view.overlay) {
       const open = { mounted, opener: doc.activeElement };
       stack.push(open);
@@ -256,6 +295,7 @@ export function renderer<A extends Tagged>(
     // Children first: an option without a value of its own has its text as value.
     patchChildren(element, view.children);
     patchAttrs(element, view.attrs);
+    patchStyle(element, view.style);
     patchEvents(element, view.on);
     element.overlay = view.overlay;
   }
@@ -271,6 +311,26 @@ export function renderer<A extends Tagged>(
       writeAttr(mounted.node, name, attrs[name]);
     }
     mounted.attrs = attrs;
+  }
+
+  // As with attributes: until every write is done, the record holds both.
+  function patchStyle(mounted: MountedElement<A>, style: Style): void {
+    mounted.style = { ...mounted.style, ...style };
+    const { style: node } = mounted.node;
+    for (const name of Object.keys(mounted.style) as (keyof Style)[]) {
+      // The type stops a literal with other properties, but not one in a variable.
+      if (!name.startsWith("--")) {
+        throw new Error(`style: ${name} is not a custom property`);
+      }
+      // A browser trims a value, and leaves the old one for a value it can't parse.
+      const wanted = style[name]?.trim() ?? "";
+      if (node.getPropertyValue(name) === wanted) continue;
+      node.setProperty(name, wanted);
+      if (node.getPropertyValue(name) !== wanted) {
+        throw new Error(`style: the browser refused ${name}: ${wanted}`);
+      }
+    }
+    mounted.style = style;
   }
 
   // One listener per node and event type. It looks the handler up when the event comes,
