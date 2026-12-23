@@ -1,5 +1,6 @@
 ---
 status: open
+needs: [utsikt#34]
 
 ---
 
@@ -21,3 +22,11 @@ Watch: the panel redraws on `player`, `queue`, `tracks` and `notation` events, a
 A slice put only the frame on utsikt and kept the rows as DOM inside an element utsikt draws with no children (branch `feature/queue-utsikt`, reviewed, not merged). It relied on utsikt leaving that DOM alone, which Joakim declined to make a contract (utsikt#31, his question 776). So Up next moves onto utsikt with its rows, after the track list core (`lists.js`, `trackList.js`, `narrow.js`). Kept on the unmerged branch for that work: `tests-js/fakeBrowser.ts`, `tests-js/queueRows.test.ts` (real rows, menus and focus across the four events), and the pure queue edits in `upNext.ts`.
 
 Salvaged into develop (`feature/queue-tests`, f18910cc and 12195064): `fakeBrowser.ts`, `overlays.test.ts` on it, `queueRows.test.ts` on today's DOM `queue.js` (plus Clear's Cancel), and `queueCount.test.ts` on the same page. Not taken: `upNext.ts` and its tests, and the pure edits (develop's `queue.js` already edits through `logic.js`, and its reorder rule is already the one `reorderAllowed`, with no silent refusal).
+
+## Plan: rows as utsikt views (2026-12-23)
+
+Joakim approved (Ludwig questions 789, 794): track rows become utsikt views, one shared `trackRow(row, ctx) → View` in `trackRow.ts` inside `trackListView.ts`, one utsikt root per list, rows keyed `hash#nth`, Up next first (S1: the full player's panel and the phone sheet), then the queue view (S2), the other lists (S3) and the workbench (S4), where lists.js's DOM rows are deleted. Meanwhile both row implementations share the cell formatters, `keyText`, `trackMenuItems` and a pure `rowKeyAction`, and a parity test draws a track both ways. Deliberate differences: cells that don't fit are left out (not `hidden`); a busy quick button shows `aria-busy`; after an Alt-move with duplicates the focus stays on the same nth copy.
+
+Gestures are utsikt's way, not page code writing on its nodes (Joakim, 794): a gesture is state; pointer events give actions through pure handlers that capture the pointer; continuous values live in the state and the view draws them; observers are utsikt events; autoscroll is an effect. utsikt#34 (focusable rows, button attributes) gates S1; #35 (pointer events, swipe), #36 (separators), #37 (size and visibility), #38 (Esc cancels a gesture), #39 (drag to reorder) gate the gestures. Rows keep varying heights: the list's handler reads its children's rects for the drop position (utsikt's option (a), pending Joakim's answer there).
+
+Measure on stage2 (approved): fill Up next through the real edit route at 60, stage2's library count, 1,000 and 10,000, then restore; 20 runs each of a first draw, a no-change redraw, a one-row change and an Alt-move, median and p95, against today's rows; utsikt's `memo` (utsikt#33) if a redraw's p95 is over 16 ms at the largest count a user reaches.
