@@ -1,6 +1,6 @@
 ---
 status: open
-needs: [268, utsikt#18]
+needs: [268, utsikt#19]
 ---
 
 # Settings > Add music on utsikt
@@ -17,3 +17,5 @@ On the model of `keyNotation.ts`, `updates.ts` and `about.ts` (state, pure `upda
 ## Waits for utsikt
 
 The file input (`type="file"`, `accept`, `multiple`, `change` with the files, clearing the choice) is utsikt#18.
+
+Found when building (2026-12-23): v0.9.0 has the file input (utsikt#18), but no `disabled` on it, which the page sets while a batch uploads: utsikt#19. `aria-live` on the results becomes `role="status"`, and the Ingest all row's inline margin becomes `btn-row spaced`. `tests-js/fakeNode.ts` `sentBody` must learn to record a PUT of a file.
