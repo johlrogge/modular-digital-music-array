@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Update the console's utsikt from v0.2.1 to v0.6.0
