@@ -8,7 +8,7 @@ import { api, appInfo, confirmDlg, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { type Env, followJob } from "./poll.js";
-import { failedNote, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
+import { disabledWhen, failedNote, labelledList, listRow, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
 import { settingsPage } from "./lists.js";
 import {
   consoleChanged,
@@ -221,14 +221,11 @@ function packagesView(state: State, held: boolean): View<Action>[] {
     case "ready":
       if (!shows.rows.length) return [note("No MDMA packages installed", "Nothing on this node can be updated.")];
       return [
-        v(
-          "div",
-          { class: "list", role: "list", "aria-label": "Packages" },
+        labelledList(
+          "Packages",
           shows.rows.map((r) => {
             const badge = packageBadge(r);
-            return v(
-              "div",
-              { role: "listitem" },
+            return listRow([
               titleCell(
                 r.name,
                 r.update
@@ -236,7 +233,7 @@ function packagesView(state: State, held: boolean): View<Action>[] {
                   : v("span", {}, r.version),
               ),
               badge ? v("span", { class: "pill" }, badge) : null,
-            );
+            ]);
           }),
         ),
       ];
@@ -255,13 +252,10 @@ function pluginsView(state: State, held: boolean): View<Action>[] {
       if (!shows.rows.length) return [];
       return [
         head,
-        v(
-          "div",
-          { class: "list", role: "list", "aria-label": "Optional plugins" },
+        labelledList(
+          "Optional plugins",
           shows.rows.map((p) =>
-            v(
-              "div",
-              { role: "listitem" },
+            listRow([
               titleCell(p.name, p.note),
               v(
                 "div",
@@ -270,11 +264,11 @@ function pluginsView(state: State, held: boolean): View<Action>[] {
                   type: "button",
                   class: "btn",
                   "aria-label": "Install " + p.name,
-                  disabled: held,
+                  disabled: disabledWhen(held),
                   on: { click: { type: "installPressed", name: p.name } },
                 }, "Install"),
               ),
-            )
+            ])
           ),
         ),
       ];
@@ -303,12 +297,12 @@ export function view(state: State): View<Action>[] {
         v(
           "div",
           { class: "btn-row spaced" },
-          v("button", { type: "button", class: "btn", disabled: held, on: { click: { type: "checkPressed" } } }, "Check for updates"),
+          v("button", { type: "button", class: "btn", disabled: disabledWhen(held), on: { click: { type: "checkPressed" } } }, "Check for updates"),
           any
             ? v("button", {
               type: "button",
               class: "btn primary",
-              disabled: held,
+              disabled: disabledWhen(held),
               on: { click: { type: "updateAllPressed" } },
             }, "Update all")
             : null,

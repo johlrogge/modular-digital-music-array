@@ -8,7 +8,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { api, reportFault, toast } from "./core.js";
 import { type Failure, failure } from "./errors.js";
 import { createPoller, type Env } from "./poll.js";
-import { sectionHead } from "./listViews.js";
+import { disabledWhen, sectionHead } from "./listViews.js";
 import { settingsPage } from "./lists.js";
 import { bandcampLine, bandcampSummary } from "./logic.js";
 import type { BandcampStatus, BandcampSync } from "../../types/api.d.ts";
@@ -162,13 +162,13 @@ export function view(state: State): View<Action>[] {
           class: "btn",
           type: "button",
           "data-paused": String(s.paused),
-          disabled: !s.connected || held,
+          disabled: disabledWhen(!s.connected || held),
           on: { click: { type: "pausePressed" } },
         }, s.pauseLabel),
         v("button", {
           class: "btn primary",
           type: "button",
-          disabled: !s.connected || held,
+          disabled: disabledWhen(!s.connected || held),
           on: { click: { type: "syncPressed" } },
         }, "Sync collection"),
       ),
@@ -206,13 +206,13 @@ export function view(state: State): View<Action>[] {
             value: username(state),
             autocomplete: "username",
             spellcheck: "false",
-            required: true,
+            required: "required",
             pattern: "[A-Za-z0-9_\\-]+",
             title: "Letters, digits, _ and - only",
             on: { input: (e) => ({ type: "typed", text: e.currentTarget.value }) },
           }),
         ),
-        v("div", { class: "btn-row" }, v("button", { class: "btn", type: "submit", disabled: held }, "Save")),
+        v("div", { class: "btn-row" }, v("button", { class: "btn", type: "submit", disabled: disabledWhen(held) }, "Save")),
       ),
     ),
   ];

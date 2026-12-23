@@ -1,4 +1,4 @@
-// Copied from utsikt v0.9.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.10.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -9,7 +9,22 @@ export interface Tagged {
 }
 
 type Key = string | number;
-type Value = string | number | boolean;
+type Value = string | number;
+
+/**
+ * The attributes that are on or off, each with the word that means off. The word that
+ * means on is the attribute's own name, as in `disabled: "disabled"`. Read by
+ * reconcile.ts; a page writes the words, never this table.
+ */
+export const toggles = {
+  disabled: "enabled",
+  readonly: "editable",
+  required: "optional",
+  multiple: "single",
+  open: "closed",
+} as const;
+
+type Toggle<N extends keyof typeof toggles> = N | (typeof toggles)[N];
 
 /** What an event does. A function that returns null ignores the event. */
 export type Handler<A extends Tagged, Ev> = A | ((event: Ev) => A | null);
@@ -54,7 +69,7 @@ interface Tags extends SvgTags {
   dt: Plain;
   dd: Plain;
   /** The browser opens and closes it, and tells with `toggle`. */
-  details: { attrs: { open: boolean }; events: "toggle" };
+  details: { attrs: { open: Toggle<"open"> }; events: "toggle" };
   summary: Plain;
   label: { attrs: { for: string }; events: never };
   /** With `rel` and `referrerpolicy`, a link to another site tells it nothing. */
@@ -81,13 +96,18 @@ interface Tags extends SvgTags {
   datalist: Plain;
   option: { attrs: { value: string }; events: never };
   textarea: {
-    attrs: { name: string; value: string; rows?: number; readonly?: boolean };
+    attrs: {
+      name: string;
+      value: string;
+      rows?: number;
+      readonly?: Toggle<"readonly">;
+    };
     events: "input" | "keydown";
   };
   button: {
     attrs: {
       type: "button" | "submit";
-      disabled?: boolean;
+      disabled?: Toggle<"disabled">;
       "aria-pressed"?: AriaState;
     };
     events: "click";
@@ -119,11 +139,12 @@ interface TextInput {
   /** The id of a datalist with suggestions. */
   list?: string;
   autocomplete?: "off" | "username" | "current-password" | "new-password";
-  readonly?: boolean;
-  required?: boolean;
+  readonly?: Toggle<"readonly">;
+  disabled?: Toggle<"disabled">;
+  required?: Toggle<"required">;
   pattern?: string;
   title?: string;
-  /** Text, since a missing `spellcheck` means on. */
+  /** HTML's own words, since a missing `spellcheck` means on. */
   spellcheck?: `${boolean}`;
 }
 
@@ -132,8 +153,9 @@ interface FileInput {
   type: "file";
   name: string;
   accept?: string;
-  multiple?: boolean;
-  required?: boolean;
+  multiple?: Toggle<"multiple">;
+  disabled?: Toggle<"disabled">;
+  required?: Toggle<"required">;
 }
 
 interface Plain {
@@ -141,7 +163,7 @@ interface Plain {
   events: never;
 }
 
-/** Text, since boolean `false` removes an attribute and "false" must be written out. */
+/** HTML's own words for an aria state, which must be written out when false. */
 type AriaState = `${boolean}`;
 
 interface CommonAttrs {

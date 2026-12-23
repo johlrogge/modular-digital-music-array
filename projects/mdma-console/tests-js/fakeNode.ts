@@ -25,11 +25,15 @@ export interface Sent {
   body: unknown;
 }
 
-/** A JSON body as its value; a form as its fields, a file by its name ("file cookies.json"). */
+/** A file by its name ("file cookies.json"). */
+const fileNamed = (file: File): string => "file " + file.name;
+
+/** A JSON body as its value; a form as its fields; a file, sent alone or in a form, by its name. */
 function sentBody(body: RequestInit["body"]): unknown {
   if (body === undefined || body === null) return null;
+  if (body instanceof File) return fileNamed(body);
   if (!(body instanceof FormData)) return JSON.parse(String(body));
-  return Object.fromEntries([...body].map(([k, v]) => [k, typeof v === "string" ? v : "file " + v.name]));
+  return Object.fromEntries([...body].map(([k, v]) => [k, typeof v === "string" ? v : fileNamed(v)]));
 }
 
 /**

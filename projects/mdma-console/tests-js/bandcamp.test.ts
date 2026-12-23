@@ -128,7 +128,7 @@ Deno.test("bandcamp: the fields keep their names, types and checks", async () =>
       name: "username",
       autocomplete: "username",
       spellcheck: "false",
-      required: "",
+      required: "required", // utsikt v0.10.0 writes the word; HTML reads any value as on
       pattern: "[A-Za-z0-9_\\-]+",
       title: "Letters, digits, _ and - only",
     }));
