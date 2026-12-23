@@ -2,6 +2,8 @@
 // DOM nodes. One place for each, for every page on utsikt (ADR-068).
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 import { paddedCount } from "./format.js";
+import { artBg } from "./art.js";
+import { initials } from "./logic.js";
 
 /** `disabled` as utsikt takes it, a word: "disabled" when `off`, else "enabled". */
 export function disabledWhen(off: boolean): "disabled" | "enabled" {
@@ -28,11 +30,11 @@ export function failedNote<A extends Tagged>(title: string, why: string, retry: 
   ];
 }
 
-/** A section's head, with its `count` as a kicker ("07") when there is one. */
-export function sectionHead<A extends Tagged>(title: string, count: number | null = null): View<A> {
+/** A section's head, with its `count` as a kicker ("07") when there is one; `spaced` sets space above it (a section below others). */
+export function sectionHead<A extends Tagged>(title: string, count: number | null = null, { spaced = false } = {}): View<A> {
   const v = viewsOf<A>();
   const kicker = count === null ? [] : [" ", v("span", { class: "kicker" }, paddedCount(count))];
-  return v("div", { class: "section-head" }, v("h2", {}, title, ...kicker));
+  return v("div", { class: "section-head" + (spaced ? " spaced" : "") }, v("h2", {}, title, ...kicker));
 }
 
 /**
@@ -60,27 +62,60 @@ export function listRow<A extends Tagged>(cells: (View<A> | null)[], key?: strin
   return viewsOf<A>()("div", { key, role: "listitem" }, ...cells);
 }
 
-/** A button with an icon before its label: lists.js's `btn`. `cls` is added to "btn"; `aria` labels it for a screen reader. */
+/**
+ * A button with an icon before its label: lists.js's `btn`. `cls` is added to "btn"; `aria` labels it for a screen reader;
+ * `expanded` says whether the field it opens is open; `focus` gives it the focus when a draw creates it (a new `key` does).
+ */
 export function iconButton<A extends Tagged>(
   icon: string,
   label: string,
   cls: string,
   click: A,
-  { held = false, aria }: { held?: boolean; aria?: string } = {},
+  { held = false, aria, expanded, key, focus = false }: {
+    held?: boolean;
+    aria?: string;
+    expanded?: boolean;
+    key?: string;
+    focus?: boolean;
+  } = {},
 ): View<A> {
   const v = viewsOf<A>();
   return v(
     "button",
-    { type: "button", class: "btn " + cls, ...(aria ? { "aria-label": aria } : {}), disabled: disabledWhen(held), on: { click } },
+    {
+      key,
+      type: "button",
+      class: cls ? "btn " + cls : "btn",
+      ...(aria ? { "aria-label": aria } : {}),
+      ...(expanded === undefined ? {} : { "aria-expanded": expanded ? "true" as const : "false" as const }),
+      ...(focus ? { focus: "on-create" as const } : {}),
+      disabled: disabledWhen(held),
+      on: { click },
+    },
     glyph<A>(icon, "i sm"),
     label,
   );
 }
 
-/** A row's title, and a smaller line below it when there is one. */
-export function titleCell<A extends Tagged>(title: string, sub: View<A> | null): View<A> {
+/** A row's title, and a smaller line below it when there is one; `keepSmall` keeps that line on a phone. */
+export function titleCell<A extends Tagged>(title: string, sub: View<A> | null, { keepSmall = false } = {}): View<A> {
   const v = viewsOf<A>();
-  return v("span", { class: "ttl" }, title, sub ? v("small", {}, sub) : null);
+  return v("span", { class: "ttl" + (keepSmall ? " keep-small" : "") }, title, sub ? v("small", {}, sub) : null);
+}
+
+/**
+ * art.js's sleeve as a view: the placeholder for `name` (its colours as `--art-bg`, which the CSS
+ * paints), with the real cover on top when there is one. A cover that fails to load gives `failed`,
+ * and the placeholder shows once the state drops it.
+ */
+export function sleeve<A extends Tagged>(name: string, cover: { readonly src: string; readonly failed: A } | null): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "div",
+    { class: "art", "aria-hidden": "true", style: { "--art-bg": artBg(name) } },
+    initials(name),
+    cover ? v("img", { src: cover.src, alt: "", loading: "lazy", on: { error: cover.failed } }) : null,
+  );
 }
 
 /**

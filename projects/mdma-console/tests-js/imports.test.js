@@ -30,7 +30,6 @@ const MODULES = {
   collections: () => import("../static/js/collections.js"),
   binLogic: () => import("../static/js/binLogic.js"),
   bin: () => import("../static/js/bin.js"),
-  binView: () => import("../static/js/binView.js"),
   duplicatesLogic: () => import("../static/js/duplicatesLogic.js"),
   manage: () => import("../static/js/manage.js"),
   playlist: () => import("../static/js/playlist.js"),
