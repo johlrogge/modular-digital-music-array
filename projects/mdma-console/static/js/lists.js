@@ -121,6 +121,8 @@ function editFrom(anchor, track) {
  * What Preview (P) does to `track`, from the player as it is: start the preview, or, when this track
  * is the one previewing, pause or resume it. One rule for every menu, row and key. Sends nothing.
  * `previewing` says whether this track is the preview now.
+ * @param {{ hash: string, title?: string | null }} track
+ * @param {import("../../types/api.d.ts").ApiPlayer & { preview?: unknown }} [player]
  */
 export function previewAction(track, player = store.player) {
   const is = (previewing, icon, verb, run) => ({ previewing, icon, verb, label: verb + " (" + PREVIEW_KEY + ")", run });
