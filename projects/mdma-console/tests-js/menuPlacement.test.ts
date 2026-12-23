@@ -1,7 +1,8 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// Where the CSS puts the action menu (#272): no script measures it, so its rules in app.css are what
-// places it. No layout runs here: this reads the rules that decide it, as the browser would get them.
+// A tripwire against deleting or changing the CSS that places the action menu (#272): no script
+// measures it, so these rules in app.css are all that places it. It checks the text of the rules,
+// not where a browser puts the menu (no layout runs here); that was checked on stage2.
 import { assertEquals } from "./fakeNode.ts";
 
 const css = Deno.readTextFileSync(new URL("../static/app.css", import.meta.url));
