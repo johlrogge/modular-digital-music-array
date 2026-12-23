@@ -1,5 +1,15 @@
 // What the page tests on utsikt share: a node faked behind a stubbed fetch, a wait for promises, timers
-// that run when the test says so, and a check that compares as JSON.
+// that run when the test says so, a check that compares as JSON and a page's markup as text.
+import { FakeElement } from "./ui/dom.ts";
+
+/** The element's tags, classes and roles, its children's in brackets. */
+export function markup(e: FakeElement): string {
+  const cls = e.getAttribute("class");
+  const role = e.getAttribute("role");
+  const kids = e.children.filter((c): c is FakeElement => c instanceof FakeElement).map(markup);
+  return e.tag + (cls ? "." + cls.replace(/ /g, ".") : "") + (role ? "[" + role + "]" : "") +
+    (kids.length ? "(" + kids.join(" ") + ")" : "");
+}
 
 export function assertEquals(actual: unknown, expected: unknown): void {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -15,6 +25,13 @@ export interface Sent {
   body: unknown;
 }
 
+/** A JSON body as its value; a form as its fields, a file by its name ("file cookies.json"). */
+function sentBody(body: RequestInit["body"]): unknown {
+  if (body === undefined || body === null) return null;
+  if (!(body instanceof FormData)) return JSON.parse(String(body));
+  return Object.fromEntries([...body].map(([k, v]) => [k, typeof v === "string" ? v : "file " + v.name]));
+}
+
 /**
  * A node that answers each request, by "<METHOD> <path>", from a copy of `answers` that the test may
  * change. One in `held` waits until `release(key)`. A key without an answer is offline.
@@ -26,7 +43,7 @@ export function fakeNode(answers: Record<string, Answer>, held: string[] = []) {
   const original = globalThis.fetch;
   globalThis.fetch = ((path: string, init: RequestInit = {}) => {
     const method = init.method ?? "GET";
-    sent.push({ path, method, body: init.body === undefined ? null : JSON.parse(String(init.body)) });
+    sent.push({ path, method, body: sentBody(init.body) });
     const key = method + " " + path;
     const answer = () => {
       const a = mine[key];

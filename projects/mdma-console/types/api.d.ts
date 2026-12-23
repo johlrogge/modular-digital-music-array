@@ -230,6 +230,14 @@ export interface BandcampStatus {
   downloads_queued?: number | null;
   downloads_completed?: number | null;
   downloads_failed?: number | null;
+  /** The configured Bandcamp username, "" when none is. */
+  configured_username?: string;
+}
+
+/** POST /bandcamp/sync. */
+export interface BandcampSync {
+  total_items?: number | null;
+  new_items?: number | null;
 }
 
 /** An audio output of GET /player/audio-outputs. */
