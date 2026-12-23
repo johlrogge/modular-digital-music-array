@@ -1,4 +1,4 @@
-// Copied from utsikt v0.8.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.9.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -57,6 +57,11 @@ export class FakeElement extends FakeNode implements HostElement {
   }
 
   set value(value: string) {
+    if (this.getAttribute("type") === "file" && value !== "") {
+      throw new Error(
+        "InvalidStateError: a file field's value can only be cleared",
+      );
+    }
     if (this.tag === "option") this.setAttribute("value", value);
     else this.#value = value;
     this.valueWrites++;

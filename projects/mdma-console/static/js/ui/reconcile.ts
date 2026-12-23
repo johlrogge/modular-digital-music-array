@@ -1,4 +1,4 @@
-// Copied from utsikt v0.8.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.9.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -259,6 +259,8 @@ export function renderer<A extends Tagged>(
       if (mounted.listening.has(type)) continue;
       mounted.listening.add(type);
       mounted.node.addEventListener(type, (event) => {
+        // A form submits by its action alone, even when it is ignored.
+        if (type === "submit") event.preventDefault();
         if (behind(mounted.node)) return;
         const handler = mounted.on[type];
         const action = typeof handler === "function"
@@ -335,9 +337,11 @@ function writeAttr(
   name: string,
   value: string | number | boolean,
 ): void {
+  // A value left out is cleared, the one value a file field takes.
   if (name === "value") {
     const field = node as HostElement & { value: string };
-    if (field.value !== value) field.value = String(value);
+    const wanted = value === false ? "" : String(value);
+    if (field.value !== wanted) field.value = wanted;
     return;
   }
   const wanted = value === false ? null : value === true ? "" : String(value);
