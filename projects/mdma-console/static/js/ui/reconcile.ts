@@ -1,10 +1,11 @@
-// Copied from utsikt v0.12.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.15.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
 import { closed, keyed, type Opened } from "./overlay.js";
 import {
   type Element,
+  type Size,
   type Style,
   type SvgTags,
   type Tag,
@@ -41,6 +42,8 @@ export interface HostElement extends HostNode {
   focus(): void;
   /** Selects a field's text; other elements have none. */
   select?(): void;
+  /** Sends the pointer's next events to the element, until it is up. */
+  setPointerCapture(pointerId: number): void;
 }
 
 export interface HostDocument {
@@ -58,7 +61,31 @@ export interface HostDocument {
   ): void;
   createElementNS(namespace: string | null, tag: string): HostElement;
   createTextNode(data: string): HostText;
+  /** Without them, the browser's ResizeObserver and IntersectionObserver. */
+  readonly observers?: HostObservers;
 }
+
+/** Makes the observers for `watch`, one of each per renderer, on first use. */
+export interface HostObservers {
+  resize(
+    seen: (entries: readonly { target: object; contentRect: Size }[]) => void,
+  ): HostObserver;
+  intersect(
+    seen: (
+      entries: readonly { target: object; isIntersecting: boolean }[],
+    ) => void,
+  ): HostObserver;
+}
+
+export interface HostObserver {
+  observe(node: HostNode): void;
+  unobserve(node: HostNode): void;
+}
+
+const browserObservers: HostObservers = {
+  resize: (seen) => new ResizeObserver(seen),
+  intersect: (seen) => new IntersectionObserver(seen),
+};
 
 /** The namespace of each tag that doesn't have the root's. */
 const namespaces:
@@ -93,9 +120,16 @@ interface MountedElement<A extends Tagged> {
   attrs: Element<A>["attrs"];
   on: Element<A>["on"];
   overlay: Element<A>["overlay"];
+  capture: Element<A>["capture"];
+  watch: Element<A>["watch"];
   style: Style;
   children: readonly Mounted<A>[];
 }
+
+/** An entry that an observer of the kind gives. */
+type Entry<K extends keyof HostObservers> = Parameters<
+  Parameters<HostObservers[K]>[0]
+>[0][number];
 
 type Open<A extends Tagged> = Opened<HostNode, MountedElement<A>>;
 
@@ -156,6 +190,45 @@ export function renderer<A extends Tagged>(
     const change = on ? "addEventListener" : "removeEventListener";
     doc[change]("keydown", onKeydown);
     doc[change]("click", onClickBegins, { capture: true });
+  }
+  // The elements whose view has `resized` or `shown`, each observed until it is
+  // removed or the field goes away, so a page drawn empty leaves nothing observed.
+  const observers = doc.observers ?? browserObservers;
+  const resizing = watching(
+    "resize",
+    (m, { contentRect: { width, height } }) =>
+      m.watch?.resized?.({ width, height }) ?? null,
+  );
+  const showing = watching(
+    "intersect",
+    (m, entry) => entry.isIntersecting ? m.watch?.shown ?? null : null,
+  );
+  function watching<K extends keyof HostObservers>(
+    kind: K,
+    actionOf: (mounted: MountedElement<A>, entry: Entry<K>) => A | null,
+  ): (mounted: MountedElement<A>, on: boolean) => void {
+    const nodes = new Map<object, MountedElement<A>>();
+    let observer: HostObserver | null = null;
+    // An entry may be for a node that an earlier entry's action has drawn away.
+    const seen = (entries: readonly Entry<K>[]) => {
+      for (const entry of entries) {
+        const mounted = nodes.get(entry.target);
+        const action = mounted ? actionOf(mounted, entry) : null;
+        if (action) dispatch(action);
+      }
+    };
+    return (mounted, on) => {
+      if (on === nodes.has(mounted.node)) return;
+      observer ??= observers[kind](seen);
+      if (on) nodes.set(mounted.node, mounted);
+      else nodes.delete(mounted.node);
+      observer[on ? "observe" : "unobserve"](mounted.node);
+    };
+  }
+  function watch(mounted: MountedElement<A>, view: Element<A>["watch"]): void {
+    mounted.watch = view;
+    resizing(mounted, view?.resized !== undefined);
+    showing(mounted, view?.shown !== undefined);
   }
   return (views) => {
     const draw = ++draws;
@@ -238,11 +311,21 @@ export function renderer<A extends Tagged>(
 
   // What is inside comes first: a menu that can have the focus itself, with
   // tabindex -1, has it only when nothing in it can.
+  // The first element in the Tab order, in document order, as Tab would reach it. Only
+  // when there is none, one that only a script may focus (tabindex -1), what is inside
+  // first: a menu with nothing enabled, not a row's own hidden button.
   function focusFirst(mounted: Mounted<A>): boolean {
+    return focusIn(mounted, "tab") || focusIn(mounted, "script");
+  }
+
+  function focusIn(mounted: Mounted<A>, order: "tab" | "script"): boolean {
     if (!("children" in mounted)) return false;
-    if (mounted.children.some(focusFirst)) return true;
-    mounted.node.focus();
-    return doc.activeElement === mounted.node;
+    const { node } = mounted;
+    const tabbable = node.getAttribute("tabindex") !== "-1";
+    const self = () => (node.focus(), doc.activeElement === node);
+    if (order === "tab" && tabbable && self()) return true;
+    if (mounted.children.some((child) => focusIn(child, order))) return true;
+    return order === "script" && !tabbable && self();
   }
 
   function emptyElement(
@@ -256,6 +339,8 @@ export function renderer<A extends Tagged>(
       attrs: {},
       on: {},
       overlay: undefined,
+      capture: undefined,
+      watch: undefined,
       style: {},
       children: [],
     };
@@ -298,6 +383,8 @@ export function renderer<A extends Tagged>(
     patchStyle(element, view.style);
     patchEvents(element, view.on);
     element.overlay = view.overlay;
+    element.capture = view.capture;
+    watch(element, view.watch);
   }
 
   function patchAttrs(
@@ -346,17 +433,25 @@ export function renderer<A extends Tagged>(
       mounted.node.addEventListener(type, (event) => {
         // A form submits by its action alone, even when it is ignored.
         if (type === "submit") event.preventDefault();
-        if (!behind(mounted.node)) {
-          const handler = mounted.on[type];
-          const action = typeof handler === "function"
-            ? handler(event as never)
-            : handler;
+        const handler = behind(mounted.node) ? undefined : mounted.on[type];
+        const action = typeof handler === "function"
+          ? handler(event as never)
+          : handler;
+        try {
+          // The gesture that the action begins follows the pointer outside the node,
+          // even when the action takes the node away.
+          if (
+            action && type === "pointerdown" && mounted.capture === "pointer"
+          ) {
+            mounted.node.setPointerCapture((event as PointerEvent).pointerId);
+          }
+        } finally {
           if (action) {
             handled.add(event);
             dispatch(action);
           }
+          closeOutside(event);
         }
-        closeOutside(event);
       });
     }
   }
@@ -375,6 +470,7 @@ export function renderer<A extends Tagged>(
         lost = [...trail, { parent, before: at - 1, after: at }];
       }
       parent.node.removeChild(child.node);
+      if ("children" in child) elements(child).forEach((m) => watch(m, {}));
     }
     place(parent.node, children.map((child) => child.node));
     parent.children = children;

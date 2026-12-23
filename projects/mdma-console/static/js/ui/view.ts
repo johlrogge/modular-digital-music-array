@@ -1,4 +1,4 @@
-// Copied from utsikt v0.12.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.15.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -36,6 +36,8 @@ export interface Element<A extends Tagged> {
   readonly on: Readonly<Record<string, Handler<A, never>>>;
   readonly overlay: Overlay<A> | undefined;
   readonly focus: Focus | undefined;
+  readonly capture: Capture | undefined;
+  readonly watch: Watch<A> | undefined;
   readonly style: Style;
   readonly children: readonly View<A>[];
 }
@@ -45,7 +47,7 @@ export type View<A extends Tagged> = Element<A> | string;
 /** The tags in use, with the attributes and events each one takes. */
 interface Tags extends SvgTags {
   /** With tabindex -1, a menu with nothing enabled in it can still have the focus. */
-  div: { attrs: { tabindex?: "-1" }; events: never };
+  div: Row;
   header: Plain;
   section: { attrs: { tabindex?: "-1" }; events: never };
   article: Plain;
@@ -56,10 +58,12 @@ interface Tags extends SvgTags {
   h5: Plain;
   h6: Plain;
   p: Plain;
-  span: Plain;
+  span: { attrs: unknown; events: Pointer };
   b: Plain;
   small: Plain;
   em: Plain;
+  /** Text in another voice, such as a term or a title. */
+  i: Plain;
   strong: Plain;
   code: Plain;
   pre: Plain;
@@ -67,7 +71,7 @@ interface Tags extends SvgTags {
   hr: Plain;
   ul: Plain;
   ol: Plain;
-  li: Plain;
+  li: Row;
   dl: Plain;
   dt: Plain;
   dd: Plain;
@@ -116,8 +120,11 @@ interface Tags extends SvgTags {
       "aria-pressed"?: AriaState;
       /** Whether the field or panel that the button opens is open. */
       "aria-expanded"?: AriaState;
+      "aria-disabled"?: AriaState;
+      /** Out of the Tab order, as a button inside a row that is a focus unit. */
+      tabindex?: "-1";
     };
-    events: "click";
+    events: "click" | Pointer;
   };
 }
 
@@ -151,7 +158,6 @@ interface TextInput {
   required?: Toggle<"required">;
   pattern?: string;
   placeholder?: string;
-  title?: string;
   /** HTML's own words, since a missing `spellcheck` means on. */
   spellcheck?: `${boolean}`;
 }
@@ -165,6 +171,23 @@ interface FileInput {
   disabled?: Toggle<"disabled">;
   required?: Toggle<"required">;
 }
+
+/**
+ * An element that can be a focus unit, as a track row: in the Tab order with
+ * tabindex 0, or focusable by script only with -1, such as a menu with nothing enabled.
+ */
+interface Row {
+  attrs: { tabindex?: "0" | "-1" };
+  events: "click" | "keydown" | "focusin" | Pointer;
+}
+
+/** The events of a pointer, for a gesture such as a swipe or a drag. */
+type Pointer =
+  | "pointerdown"
+  | "pointermove"
+  | "pointerup"
+  | "pointercancel"
+  | "lostpointercapture";
 
 interface Plain {
   attrs: unknown;
@@ -188,8 +211,14 @@ interface CommonAttrs {
     | "dialog"
     | "alertdialog"
     | "menu"
-    | "menuitem";
+    | "menuitem"
+    | "button";
   "aria-modal"?: "true";
+  /** What a press opens. */
+  "aria-haspopup"?: "menu" | "dialog";
+  /** The keys that act on the element, as "Delete" or "Control+Enter". */
+  "aria-keyshortcuts"?: string;
+  title?: string;
   "aria-label"?: string;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
@@ -214,8 +243,34 @@ export type Tag = keyof Tags;
  */
 export type Focus = "on-create" | "select-on-create";
 
+/** The size of an element's content box, in CSS pixels. */
+export interface Size {
+  readonly width: number;
+  readonly height: number;
+}
+
+/** What the renderer tells, as actions, of an element's size and whether it is seen. */
+export interface Watch<A extends Tagged> {
+  /** When it is first observed, and whenever its size changes. */
+  readonly resized?: (size: Size) => A | null;
+  /**
+   * When it comes into view, not when it leaves; when first observed if in view. A
+   * new node, as for a new key, or `shown` dropped and put back, is observed anew.
+   */
+  readonly shown?: A;
+}
+
 /** The tags that can take the focus when created. */
 type Focusable = "input" | "textarea" | "button";
+
+/**
+ * A `pointerdown` that gives an action captures the pointer on the element, so that
+ * its moves come to it even outside it, until the pointer is up.
+ */
+export type Capture = "pointer";
+
+/** The tags that can capture the pointer. */
+type Capturing = "div" | "li" | "span" | "button";
 
 /** The tags that can be an overlay. */
 type Overlaid = "div" | "section";
@@ -236,6 +291,8 @@ export type Attrs<T extends Tag, A extends Tagged> =
     /** Puts the element on top of the page, until the view leaves it out. */
     overlay?: T extends Overlaid ? Overlay<A> : never;
     focus?: T extends Focusable ? Focus : never;
+    capture?: T extends Capturing ? Capture : never;
+    watch?: Watch<A>;
   };
 
 type Child<A extends Tagged> = View<A> | readonly View<A>[] | null;
@@ -248,13 +305,19 @@ export type H<A extends Tagged> = <T extends Tag>(
 
 /** `h` for views whose events give actions of type `A`. */
 export function viewsOf<A extends Tagged>(): H<A> {
-  return (tag, { key, on, overlay, focus, style, ...attrs }, ...children) => ({
+  return (
+    tag,
+    { key, on, overlay, focus, capture, watch, style, ...attrs },
+    ...children
+  ) => ({
     tag,
     key,
     attrs: attrs as Element<A>["attrs"],
     on: (on ?? {}) as Element<A>["on"],
     overlay: overlay as Overlay<A> | undefined,
     focus: focus as Focus | undefined,
+    capture: capture as Capture | undefined,
+    watch,
     style: style ?? {},
     children: children.flat().filter((child) => child !== null),
   });
