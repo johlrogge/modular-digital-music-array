@@ -1,10 +1,11 @@
 // @ts-check
-// What the recordings pages decide and say, with no page: which preset to offer, how an export or a
+// What the recordings pages decide and say, with no page (except `followJobView`, which runs a poll through poll.js): which preset to offer, how an export or a
 // restore job reads against what was asked, the refusals of the bin routes in words, and the lines
 // of a row. Pure: recordings.js is the thin DOM view over it. Tested in tests-js/recordings.test.js.
 import { failure } from "./errors.js";
 import { refusalsFrom, restoreRefused } from "./destructive.js";
 import { formatDuration, plural } from "./format.js";
+import { followJob } from "./poll.js";
 
 /**
  * @typedef {import("../../types/api.d.ts").ApiRecording} ApiRecording
@@ -117,6 +118,34 @@ export function lostText(why, what) {
   if (why === "missing") return "The node no longer has that " + what + ". Start it again.";
   if (why === "timeout") return "The " + what + " is taking too long. Check on it later.";
   return "Lost touch with the node while the " + what + " ran.";
+}
+
+/** How often a followed export or restore is asked again, and how many failed asks in a row lose it. */
+const JOB_POLL_MS = 1000;
+const JOB_MAX_FAILS = 5;
+
+/**
+ * Follow an export or a restore to its end (poll.js followJob), telling `show(view)` its JobView each
+ * time: `read` maps an answer to it, `fetch` asks again, `what` names the job when it is lost.
+ * `onDone(answer)` runs after the last show of a job that finished. Returns the follower (stop it
+ * with the page); `env` gives the timers, the browser's when null.
+ * @param {{ fetch: () => Promise<any>, read: (answer: any) => JobView, what: string, show: (view: JobView) => void, onDone?: (answer: any) => void, env?: import("./poll.js").Env | null }} opts
+ */
+export function followJobView({ fetch, read, what, show, onDone, env = null }) {
+  return followJob({
+    fetch,
+    classify: (answer) => read(answer).kind,
+    intervalMs: JOB_POLL_MS,
+    maxFails: JOB_MAX_FAILS,
+    env,
+    onProgress: (a) => show(read(a)),
+    onDone: (a) => {
+      show(read(a));
+      if (onDone) onDone(a);
+    },
+    onFailed: (a) => show(read(a)),
+    onLost: (why) => show({ kind: "lost", text: lostText(why, what) }),
+  });
 }
 
 /**

@@ -277,8 +277,12 @@ export function confirmDlg(title, text, ok, fn, opts = {}) {
   });
 }
 
+/** The pattern a playlist name has, and the field's hint for it. */
+export const NAME_PATTERN = "[A-Za-z0-9_\\-]+";
+export const NAME_HINT = "Letters, digits, _ and - only";
+
 /** Ask for a playlist name: askText with a name's pattern. */
-export const askName = (slot, opener, cfg) => askText(slot, opener, { pattern: "[A-Za-z0-9_\\-]+", hint: "Letters, digits, _ and - only", ...cfg });
+export const askName = (slot, opener, cfg) => askText(slot, opener, { pattern: NAME_PATTERN, hint: NAME_HINT, ...cfg });
 
 /**
  * Ask for a text with an input in `slot` (no browser prompt); `opener` is the button that asked

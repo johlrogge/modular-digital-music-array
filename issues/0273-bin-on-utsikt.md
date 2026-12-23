@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 needs: [utsikt#25, utsikt#26, utsikt#27, utsikt#28, utsikt#29]
 ---
 
@@ -19,3 +19,16 @@ On the model of the Settings pages and `overlays.ts` (state, pure `update`, pure
 ## Waits for utsikt
 
 Found when building (2026-12-23): v0.11.0 has no `placeholder` (utsikt#25), no `aria-expanded` on button (#26), no focus on a newly drawn field with its text selected (#27), no `blur` on inputs (#28), and no cover placeholder for the Recordings rows (`style` or class, `aria-hidden` on div, `error` on img: #29). Handled here without utsikt: Empty bin left out of the view instead of `hidden`, the bar's inline margin as a class, Enter through a form, Esc on keydown. `playlist.js` imports `restoreRequest` and `PLAYLIST_RESTORE_OWN` from `bin.js`: keep them exported.
+
+## Checked
+
+On stage2 by devops, 2026-12-23: the branch at 0b689815. No JS errors.
+
+- The sections show Tracks 3, Playlists 1, and Recordings 0 with the recordings source present.
+- A test playlist was deleted and restored. Then "Restore as…" after a 409: the field has its placeholder and the focus, Restore has `aria-expanded`, Esc gives the focus back to Restore, and Enter restored it as `-2`.
+- Both test playlists were purged: Cancel first, then OK.
+- Empty bin's confirm: Cancel only.
+- Sleeves elsewhere are unchanged, in light and dark.
+- Stage2's state was byte-identical afterwards.
+
+Not checked on stage2: the recording rows (none in the bin there), and where the focus goes after a Purge or Restore on the review fixes (0fb56b13): the h1 refocus when a disabled button lost the focus is checked only in tests.

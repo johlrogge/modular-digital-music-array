@@ -1,4 +1,4 @@
-// Copied from utsikt v0.11.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.12.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -37,6 +37,8 @@ export class FakeElement extends FakeNode implements HostElement {
   readonly children: FakeNode[] = [];
   readonly attributes = new Map<string, string>();
   readonly listeners: Listeners = [];
+  /** Custom properties, as `style.setProperty` leaves them. */
+  readonly style = new FakeStyle();
   /** How often `value` was written by the page, as opposed to `type`. */
   valueWrites = 0;
   #value = "";
@@ -114,7 +116,24 @@ export class FakeElement extends FakeNode implements HostElement {
     const can = this.parent !== null && !this.attributes.has("disabled") &&
       (field || this.attributes.has("tabindex") ||
         (this.tag === "a" && this.attributes.has("href")));
-    if (can) this.doc.activeElement = this;
+    if (!can || this.doc.activeElement === this) return;
+    const left = this.doc.activeElement;
+    this.doc.activeElement = this;
+    if (left instanceof FakeElement) left.fire("blur");
+  }
+
+  /** What a user does: leave the field, so that nothing has the focus. */
+  blur(): void {
+    if (this.doc.activeElement !== this) return;
+    this.doc.activeElement = null;
+    this.fire("blur");
+  }
+
+  /** The selected part of a field's text, as start and end, once `select` ran. */
+  selection: readonly [number, number] | null = null;
+
+  select(): void {
+    this.selection = [0, this.value.length];
   }
 
   /** What a user does: click the element. The focus stays where it is. */
@@ -130,7 +149,7 @@ export class FakeElement extends FakeNode implements HostElement {
 
   /** What a user does: focus the field and change its text. */
   type(text: string): void {
-    this.doc.activeElement = this;
+    this.focus();
     this.#value = text;
     this.fire("input");
   }
@@ -149,6 +168,50 @@ export class FakeElement extends FakeNode implements HostElement {
         : []
     );
   }
+}
+
+/**
+ * The custom properties of an element. As in a browser, a value is trimmed, an empty one
+ * removes the property, and one that can't be parsed (a `;` or a bracket that is not
+ * closed, outside quotes, or `!important`) is ignored.
+ */
+export class FakeStyle {
+  readonly properties = new Map<string, string>();
+  /** How often a value was set, ignored ones too. */
+  writes = 0;
+  getPropertyValue(name: string): string {
+    return this.properties.get(name) ?? "";
+  }
+  setProperty(name: string, value: string): void {
+    this.writes++;
+    const trimmed = value.trim();
+    if (trimmed === "") this.properties.delete(name);
+    else if (parses(trimmed)) this.properties.set(name, trimmed);
+  }
+  removeProperty(name: string): string {
+    const value = this.getPropertyValue(name);
+    this.properties.delete(name);
+    return value;
+  }
+}
+
+function parses(value: string): boolean {
+  const open: string[] = [];
+  if (/!\s*important$/i.test(value)) return false;
+  let quote: string | null = null;
+  let escaped = false;
+  for (const c of value) {
+    if (escaped) escaped = false;
+    else if (c === "\\") escaped = true;
+    else if (quote) {
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") quote = c;
+    else if ("([{".includes(c)) open.push(c);
+    else if (")]}".includes(c)) {
+      if (open.pop() !== "([{"[")]}".indexOf(c)]) return false;
+    } else if (c === ";" && open.length === 0) return false;
+  }
+  return quote === null && open.length === 0;
 }
 
 /** The part of an event that listeners read, with what they did to it. */
