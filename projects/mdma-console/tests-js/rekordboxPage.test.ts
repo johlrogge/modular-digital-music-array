@@ -15,9 +15,11 @@ interface Given {
   hostname?: string;
   /** What the clipboard says: whether the copy worked. */
   copies?: boolean;
+  /** What the clipboard does instead, after the copy is noted. */
+  copy?: (text: string) => Promise<boolean>;
 }
 
-function page({ hostname = "mdma-stage2.local", copies = true }: Given = {}) {
+function page({ hostname = "mdma-stage2.local", copies = true, copy = () => Promise.resolve(copies) }: Given = {}) {
   const doc = new FakeDocument();
   const body = doc.createElement("div");
   const draws: (() => void)[] = [];
@@ -29,7 +31,7 @@ function page({ hostname = "mdma-stage2.local", copies = true }: Given = {}) {
     schedule: (draw) => draws.push(draw),
     say: (text) => said.push(text),
     report: (error) => reported.push(error),
-    copy: (text) => (copied.push(text), Promise.resolve(copies)),
+    copy: (text) => (copied.push(text), copy(text)),
     hostname,
   });
   const draw = () => draws.splice(0).forEach((d) => d());
@@ -130,20 +132,10 @@ Deno.test("rekordbox: a failed copy says so", async () => {
 });
 
 Deno.test("rekordbox: a clipboard that throws says the copy failed", async () => {
-  const doc = new FakeDocument();
-  const body = doc.createElement("div");
-  const draws: (() => void)[] = [];
-  const said: string[] = [];
-  rekordboxPage(body, {
-    doc,
-    schedule: (draw) => draws.push(draw),
-    say: (text) => said.push(text),
-    report: () => {},
-    copy: () => Promise.reject(new Error("denied")),
-    hostname: "mdma-stage2.local",
-  });
-  draws.splice(0).forEach((d) => d());
-  body.all("button")[0]!.fire("click");
+  const p = page({ copy: () => Promise.reject(new Error("denied")) });
+  p.copyButtons()[0]!.fire("click");
   await settle();
-  assertEquals(said, ["Couldn't copy, select the command and copy it by hand"]);
+  assertEquals(p.copied, ["smb://mdma-stage2.local/inbox"]);
+  assertEquals(p.said, ["Couldn't copy, select the command and copy it by hand"]);
+  assertEquals(p.reports(), []);
 });

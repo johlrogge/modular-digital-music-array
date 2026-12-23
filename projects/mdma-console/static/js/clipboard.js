@@ -1,7 +1,7 @@
 // @ts-check
 // Copy text to the clipboard, for the pages that show a command to paste. The console is often served
 // over plain http, where the clipboard API is missing, so a hidden textarea and execCommand are the fallback.
-// The Copy button and its toast are copying.ts's loop and listViews.ts's copyButton.
+// Only the clipboard: the Copy button is listViews.ts's copyButton, its loop and toast are copying.ts's.
 
 /**
  * Put `text` on the clipboard. Resolves to whether it worked.
@@ -30,10 +30,3 @@ export async function copyText(text) {
     area.remove();
   }
 }
-
-/**
- * What the toast says after a copy: `done` when it worked.
- * @param {boolean} ok
- * @param {string} [done]
- */
-export const copySaid = (ok, done = "Copied") => (ok ? done : "Couldn't copy, select the command and copy it by hand");
