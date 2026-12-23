@@ -8,7 +8,7 @@ import { api, appInfo, confirmDlg, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { type Env, followJob } from "./poll.js";
-import { failedNote, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
+import { disabledWhen, failedNote, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
 import { settingsPage } from "./lists.js";
 import {
   consoleChanged,
@@ -270,7 +270,7 @@ function pluginsView(state: State, held: boolean): View<Action>[] {
                   type: "button",
                   class: "btn",
                   "aria-label": "Install " + p.name,
-                  disabled: held,
+                  disabled: disabledWhen(held),
                   on: { click: { type: "installPressed", name: p.name } },
                 }, "Install"),
               ),
@@ -303,12 +303,12 @@ export function view(state: State): View<Action>[] {
         v(
           "div",
           { class: "btn-row spaced" },
-          v("button", { type: "button", class: "btn", disabled: held, on: { click: { type: "checkPressed" } } }, "Check for updates"),
+          v("button", { type: "button", class: "btn", disabled: disabledWhen(held), on: { click: { type: "checkPressed" } } }, "Check for updates"),
           any
             ? v("button", {
               type: "button",
               class: "btn primary",
-              disabled: held,
+              disabled: disabledWhen(held),
               on: { click: { type: "updateAllPressed" } },
             }, "Update all")
             : null,

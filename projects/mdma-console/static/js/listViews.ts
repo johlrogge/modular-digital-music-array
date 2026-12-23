@@ -2,6 +2,11 @@
 // DOM nodes. One place for each, for every page on utsikt (ADR-068).
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 
+/** `disabled` as utsikt takes it, a word: "disabled" when `off`, else "enabled". */
+export function disabledWhen(off: boolean): "disabled" | "enabled" {
+  return off ? "disabled" : "enabled";
+}
+
 /** A note in place of rows. */
 export function note<A extends Tagged>(title: string, text: string): View<A> {
   const v = viewsOf<A>();
@@ -18,7 +23,7 @@ export function failedNote<A extends Tagged>(title: string, why: string, retry: 
   const v = viewsOf<A>();
   return [
     note(title, why),
-    v("button", { type: "button", class: "link", disabled: held, on: { click: retry } }, "Try again"),
+    v("button", { type: "button", class: "link", disabled: disabledWhen(held), on: { click: retry } }, "Try again"),
   ];
 }
 
