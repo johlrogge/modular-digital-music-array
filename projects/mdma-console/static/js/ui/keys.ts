@@ -1,4 +1,4 @@
-// Copied from utsikt v0.8.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.9.0. Change it there, not here. To update, read UPDATING.md there.
 // Keyboard shortcuts, the same on every page. A shortcut is a key with the modifiers that
 // must be held, such as "Mod+Enter". `Mod` is Ctrl or Cmd, either one on every system, so a
 // shortcut works on a Mac without the page knowing what it runs on.

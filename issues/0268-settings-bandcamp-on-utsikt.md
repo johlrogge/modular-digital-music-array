@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 needs: [267, utsikt#16, utsikt#17, utsikt#18]
 ---
 
@@ -17,3 +17,7 @@ On the model of `keyNotation.ts`, `updates.ts` and `about.ts` (state, pure `upda
 ## Waits for utsikt
 
 Found when building (2026-12-23): utsikt v0.8.0 has no `form` with `submit` (utsikt#16), no text-input `type`, `required`, `pattern`, `title`, `spellcheck` or `autocomplete="username"` (utsikt#17), and no file input (utsikt#18). Typing across a poll redraw already keeps text and focus: a spike showed no value write. `aria-live` on the status line is dropped, since `role="status"` implies it.
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from this branch before 8aff244a (asset tag e4cfdda8), headless chromium over DevTools with real key events, no console errors. Status line, buttons and form render. Typing in the username field and moving the cursor, then two polls: value, selection (19/19) and focus unchanged. Nothing pressed that changes Bandcamp. Not checked on hardware: the username kept through an outage (8aff244a), since stage2's Bandcamp was connected; covered by `tests-js/bandcamp.test.ts`.

@@ -7,7 +7,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { api, appInfo, confirmDlg, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
-import { followJob } from "./poll.js";
+import { type Env, followJob } from "./poll.js";
 import { failedNote, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
 import { settingsPage } from "./lists.js";
 import {
@@ -319,14 +319,6 @@ export function view(state: State): View<Action>[] {
   ];
 }
 
-/** Timers for the job's polling, as poll.js takes them; the browser's when not given. */
-export interface Env {
-  setTimer(fn: () => void, ms: number): unknown;
-  clearTimer(timer: unknown): void;
-  hidden(): boolean;
-  onVisibility(fn: () => void): () => void;
-}
-
 /** What the page needs from around it, so that tests can supply it. */
 export interface World {
   readonly doc: HostDocument;
@@ -342,6 +334,7 @@ export interface World {
   readonly refreshExtensions: () => unknown;
   /** The console version the page came from. */
   readonly version: string;
+  /** Timers for the polling; the browser's when not given. */
   readonly env?: Env;
   readonly now?: () => number;
 }
