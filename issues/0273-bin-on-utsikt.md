@@ -1,0 +1,16 @@
+---
+status: open
+---
+
+# The Bin on utsikt
+
+Part of #262 (the console's web UI on utsikt); Joakim chose Bin and Queue next (Ludwig question 761). `binView.js` (the Bin page, ADR-055: tracks, playlists and recordings sections, Restore, Purge, Empty bin) and `bin.js` (`binSection`, the playlist rows, "Restore as…" with `askName` on a 409) become TypeScript on utsikt. Everything decided or said stays in `binLogic.js`; reuse it. `playlist.js` uses `restoreBinned`: keep that working. The Recordings section shows only when the node has a recordings source.
+
+On the model of the Settings pages and `overlays.ts` (state, pure `update`, pure `view`, an effect runner, `reportFault`, view helpers in `listViews.ts`, confirms through `confirmDlg` as an effect). Same markup, classes, texts and routes. Tests first, in memory. Never edit a copied utsikt file; ask utsikt for what is missing. JS budget only to the measured size, with its history line. Checked on stage2 by devops; nothing purged, cleared or deleted there except test data it made itself.
+
+"Restore as…" today puts an inline input in the row (`askText`): on utsikt it is a field in the row's state, with Enter to send and Esc to cancel.
+
+## Done when
+
+- Tests: the three sections, empty and failed; Restore, Restore as… after a 409 (and a refused name), Purge through the confirm, Empty bin through the confirm, Cancel; held while one runs; no Recordings section without the source.
+- `just check`, `just test`, `just lint` pass; on stage2 the page renders, and a playlist devops makes, deletes, restores and purges goes through.
