@@ -262,12 +262,6 @@ Deno.test("update: closing one over another leaves the focus to the stack; no `n
   assertEquals(top.effects, []);
 });
 
-Deno.test("update: a confirm over a confirm returns the focus where the first came from", () => {
-  const first = { opener: null, home: () => null };
-  const two = asked(asked(INIT, { ...ASK, back: first }).state, { ...ASK, back: { opener: null, home: null } }).state;
-  assertEquals(two.confirms[1]!.back === first, true);
-});
-
 Deno.test("update: a stale close, for an id already closed or never opened, does nothing", () => {
   const open = asked(INIT, ASK).state;
   const closed = update(open, { type: "answered", id: 0, yes: true }).state;

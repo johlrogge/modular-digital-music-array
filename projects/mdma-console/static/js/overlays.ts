@@ -72,9 +72,7 @@ export const INIT: State = { confirms: [], next: 0 };
 export function update(state: State, action: Action): Step<State, Effect> {
   switch (action.type) {
     case "asked": {
-      // Over a confirm, the focus goes back where the first one came from when the last one closes.
-      const back = state.confirms[0]?.back ?? action.ask.back;
-      const confirm = { ...action.ask, back, id: state.next };
+      const confirm = { ...action.ask, id: state.next };
       return { state: { confirms: [...state.confirms, confirm], next: state.next + 1 }, effects: [] };
     }
     case "answered": {
