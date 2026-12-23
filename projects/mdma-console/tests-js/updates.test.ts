@@ -3,8 +3,8 @@
 // Settings > Updates on utsikt: the page's loop, run against an in-memory DOM, a stubbed fetch, timers
 // that run when the test says so and a schedule that draws when the test says so.
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
-import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
-import { type Action, type Env, init, type State, update, updatesPage } from "../static/js/updates.ts";
+import { type Answer, assertEquals, clock, fakeNode, settle } from "./fakeNode.ts";
+import { type Action, init, type State, update, updatesPage } from "../static/js/updates.ts";
 
 const PACKAGES = [
   { name: "mdma-console", version: "0.60.0_1", update_version: "0.61.0_1" },
@@ -17,7 +17,7 @@ const UPDATED = [
 const PLUGINS = [{ name: "mdma-bandcamp", version: "0.2.0", description: "Your Bandcamp collection" }];
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
-const IDLE = ok({ state: "done", job: { kind: "update" } });
+const IDLE = ok({ state: "ok", job: { kind: "update" } });
 const RUNNING = ok({ state: "running", job: { kind: "update" } });
 
 /** The node's answers, by "<METHOD> <path>". A POST is answered in each test. */
@@ -26,37 +26,6 @@ const LISTING: Record<string, Answer> = {
   "GET /api/plugins": ok(PLUGINS),
   "GET /api/update-status": IDLE,
 };
-
-/** Timers that fire only when the test moves the clock, and the clock they read. */
-function clock() {
-  let now = 0;
-  let next = 0;
-  const timers = new Map<number, { at: number; fn: () => void }>();
-  const env: Env = {
-    setTimer: (fn, ms) => (timers.set(++next, { at: now + ms, fn }), next),
-    clearTimer: (timer) => void timers.delete(timer as number),
-    hidden: () => false,
-    onVisibility: () => () => {},
-  };
-  return {
-    env,
-    now: () => now,
-    /** Moves the clock by `ms`, firing each timer that comes due, and lets what it starts settle. */
-    async pass(ms: number): Promise<void> {
-      const end = now + ms;
-      for (;;) {
-        const due = [...timers].filter(([, t]) => t.at <= end).sort(([, a], [, b]) => a.at - b.at)[0];
-        if (!due) break;
-        timers.delete(due[0]);
-        now = due[1].at;
-        due[1].fn();
-        await settle();
-      }
-      now = end;
-    },
-    waiting: () => timers.size,
-  };
-}
 
 function page(version = "0.60.0") {
   const doc = new FakeDocument();
@@ -374,7 +343,7 @@ Deno.test("updates: a plugin install that leaves the console as it was refreshes
     assertEquals(p.summary(), "Installing mdma-bandcamp…");
     assertEquals(p.held(), [true, true, true]);
     node.answers["GET /api/packages"] = ok(WITH_PLUGIN);
-    node.answers["GET /api/update-status"] = ok({ state: "done", job: { kind: "install", package: "mdma-bandcamp" } });
+    node.answers["GET /api/update-status"] = ok({ state: "ok", job: { kind: "install", package: "mdma-bandcamp" } });
     node.answers["GET /api/plugins"] = ok([]);
     await p.time.pass(1500);
     await p.after();
@@ -391,12 +360,13 @@ Deno.test("updates: a plugin install that leaves the console as it was refreshes
 Deno.test("updates: a plugin install that updated the console reloads the page", async () => {
   const node = fakeNode({ ...LISTING, [INSTALL]: ok({}) });
   try {
-    const p = page("0.59.0");
+    const p = page("0.60.0");
     await p.after();
     p.press("Install");
     await p.after();
-    node.answers["GET /api/packages"] = ok(WITH_PLUGIN);
-    node.answers["GET /api/update-status"] = ok({ state: "done", job: { kind: "install", package: "mdma-bandcamp" } });
+    // The install pulled in a newer console: the list of the poll that says done shows it.
+    node.answers["GET /api/packages"] = ok([...UPDATED, WITH_PLUGIN[2]]);
+    node.answers["GET /api/update-status"] = ok({ state: "ok", job: { kind: "install", package: "mdma-bandcamp" } });
     await p.time.pass(1500);
     assertEquals([p.reloads(), p.refreshes()], [1, 0]);
     assertEquals(p.reports(), []);
@@ -441,7 +411,49 @@ Deno.test("updates: a last job that failed is said on load, with its log", async
   }
 });
 
+Deno.test("updates: a failed ask for the last job on load is said, not dropped", async () => {
+  const node = fakeNode({ ...LISTING, "GET /api/update-status": { status: 500, body: { error: "no status file" } } });
+  try {
+    const p = page();
+    await p.after();
+    assertEquals(p.problem(), "Couldn't read how the last job went: no status file");
+    assertEquals(p.held(), [false, false, false]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("updates: a node where no job has run (null) says nothing about one", async () => {
+  const node = fakeNode({ ...LISTING, "GET /api/update-status": ok(null) });
+  try {
+    const p = page();
+    await p.after();
+    assertEquals([p.problem(), p.summary()], ["", "1 update available"]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
 /* ------------------------------------------------------------ leaving */
+
+Deno.test("updates: a click after leaving sends nothing", async () => {
+  const node = fakeNode({ ...LISTING, "POST /check-updates": ok({}) });
+  try {
+    const p = page();
+    await p.after();
+    const check = p.button("Check for updates")!;
+    p.leave();
+    check.fire("click");
+    await p.after();
+    assertEquals(node.posts(), []);
+    assertEquals(p.held(), [false, false, false]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
 
 Deno.test("updates: leaving the page stops the polling", async () => {
   const node = fakeNode({ ...LISTING, "POST /update-all": ok({}) });
@@ -528,13 +540,16 @@ Deno.test("update: an answer to an older load is dropped", () => {
   assertStays(reloading, { type: "loadFailed", list: "plugins", gen: 0, why: "x" });
 });
 
-Deno.test("update: while an action runs, a press, a confirm or a retry does nothing", () => {
+Deno.test("update: while an action runs, a press, a confirm, a retry or a resumed job does nothing", () => {
   const busy = update(loaded(), { type: "checkPressed" }).state;
   assertStays(busy, { type: "checkPressed" });
   assertStays(busy, { type: "updateAllPressed" });
   assertStays(busy, { type: "confirmed" });
   assertStays(busy, { type: "installPressed", name: "x" });
   assertStays(busy, { type: "status", last: { state: "running" } });
+  const failed = update(loaded(), { type: "loadFailed", list: "plugins", gen: 0, why: "x" }).state;
+  assertEquals(update(failed, { type: "retried", list: "plugins" }).effects, [{ type: "load", list: "plugins", gen: 1 }]);
+  assertStays(update(failed, { type: "checkPressed" }).state, { type: "retried", list: "plugins" });
 });
 
 Deno.test("update: the outcome of a job with no job running changes nothing", () => {

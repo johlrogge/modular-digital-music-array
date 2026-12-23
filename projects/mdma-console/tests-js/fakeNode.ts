@@ -1,5 +1,5 @@
-// What the page tests on utsikt share: a node faked behind a stubbed fetch, a wait for promises, and a
-// check that compares as JSON.
+// What the page tests on utsikt share: a node faked behind a stubbed fetch, a wait for promises, timers
+// that run when the test says so, and a check that compares as JSON.
 
 export function assertEquals(actual: unknown, expected: unknown): void {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -57,4 +57,35 @@ export function fakeNode(answers: Record<string, Answer>, held: string[] = []) {
 /** Lets every promise that can settle settle: only microtasks are involved, so no timer is waited for. */
 export async function settle(): Promise<void> {
   for (let i = 0; i < 50; i++) await Promise.resolve();
+}
+
+/** Timers as poll.js takes them (`env`), firing only when the test moves the clock, and the clock they read. */
+export function clock() {
+  let now = 0;
+  let next = 0;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const env = {
+    setTimer: (fn: () => void, ms: number) => (timers.set(++next, { at: now + ms, fn }), next),
+    clearTimer: (timer: unknown) => void timers.delete(timer as number),
+    hidden: () => false,
+    onVisibility: () => () => {},
+  };
+  return {
+    env,
+    now: () => now,
+    /** Moves the clock by `ms`, firing each timer that comes due, and lets what it starts settle. */
+    async pass(ms: number): Promise<void> {
+      const end = now + ms;
+      for (;;) {
+        const due = [...timers].filter(([, t]) => t.at <= end).sort(([, a], [, b]) => a.at - b.at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].fn();
+        await settle();
+      }
+      now = end;
+    },
+    waiting: () => timers.size,
+  };
 }

@@ -79,6 +79,7 @@ export type Action =
   | { type: "loadFailed"; list: Lists; gen: number; why: string }
   | { type: "retried"; list: Lists }
   | { type: "status"; last: LastUpdate }
+  | { type: "statusFailed"; why: string }
   | { type: "checkPressed" }
   | { type: "updateAllPressed" }
   | { type: "confirmed" }
@@ -174,6 +175,8 @@ export function update(state: State, action: Action): Step<State, Effect> {
         effects: [],
       };
     }
+    case "statusFailed":
+      return { state: { ...state, problem: "Couldn't read how the last job went: " + action.why }, effects: [] };
     case "checkPressed":
       return busy ? stay : { state: { ...state, busy: { kind: "check" } }, effects: [{ type: "post", path: "/check-updates" }] };
     case "updateAllPressed":
@@ -371,7 +374,10 @@ export function updatesPage(body: HostElement, world: World): () => void {
           break;
         }
         case "askStatus":
-          api("/api/update-status").then((last: LastUpdate) => last && act({ type: "status", last }), () => {});
+          api("/api/update-status").then(
+            (last: LastUpdate | null) => last && act({ type: "status", last }), // null: no job has run
+            (e) => act({ type: "statusFailed", why: reason(e) }),
+          );
           break;
         case "post":
           api(effect.path, { method: "POST" }).then(() => act({ type: "sent" }), (error) => act({ type: "refused", error }));
