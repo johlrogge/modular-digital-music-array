@@ -143,6 +143,7 @@ function ctxOf(c: Case): ListCtx {
     quick: c.quick ?? DEFAULT_QUICK,
     macros: core.store.macros,
     measure: false,
+    count: c.hashes.length,
   };
 }
 
@@ -333,9 +334,32 @@ Deno.test("trackRow: a key the row takes gives rowKeyAction's answer, and the br
   const other = doc.press("x");
   assertEquals(acts.filter((a) => a.type !== "row-focus"), [
     { type: "row-key", key: B + "#0", act: { type: "queue", which: "next" } },
-    { type: "row-key", key: B + "#0", act: { type: "move", step: -1 } },
+    { type: "row-key", key: B + "#0", act: { type: "move", to: 0 } },
   ]);
   assertEquals([shift.defaultPrevented, alt.defaultPrevented, other.defaultPrevented], [true, true, false]);
+});
+
+Deno.test("trackRow: Alt+Up on the first row and Alt+Down on the last give nothing and keep the browser's default", () => {
+  const { row, acts } = drawn(CASES[5]);
+  row(0).focus();
+  const up = doc.press("ArrowUp", { altKey: true });
+  row(2).focus();
+  const down = doc.press("ArrowDown", { altKey: true });
+  assertEquals(acts.filter((a) => a.type !== "row-focus"), []);
+  assertEquals([up.defaultPrevented, down.defaultPrevented], [false, false]);
+});
+
+Deno.test("trackRow: with room, Alt+Up and Alt+Down move the row and stop the default", () => {
+  const { row, acts } = drawn(CASES[5]);
+  row(0).focus();
+  const down = doc.press("ArrowDown", { altKey: true });
+  row(2).focus();
+  const up = doc.press("ArrowUp", { altKey: true });
+  assertEquals(acts.filter((a) => a.type !== "row-focus"), [
+    { type: "row-key", key: A + "#0", act: { type: "move", to: 1 } },
+    { type: "row-key", key: A + "#1", act: { type: "move", to: 1 } },
+  ]);
+  assertEquals([down.defaultPrevented, up.defaultPrevented], [true, true]);
 });
 
 Deno.test("trackRow: the focus coming into a row says which, so the list can make it the Tab stop", () => {
