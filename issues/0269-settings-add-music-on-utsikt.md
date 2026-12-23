@@ -1,6 +1,6 @@
 ---
 status: open
-needs: [268]
+needs: [268, utsikt#18]
 ---
 
 # Settings > Add music on utsikt
@@ -13,3 +13,7 @@ On the model of `keyNotation.ts`, `updates.ts` and `about.ts` (state, pure `upda
 
 - Tests: an upload, too large, a failed upload; the inbox list, converting rows, done rows; ingest one and all, held while one runs; remove through the confirm, and a cancel; leaving stops the poll.
 - `just check`, `just test`, `just lint` pass; on stage2 (devops) a small test file uploads, shows in the inbox and is removed again, without ingesting into the library unless Joakim says so.
+
+## Waits for utsikt
+
+The file input (`type="file"`, `accept`, `multiple`, `change` with the files, clearing the choice) is utsikt#18.
