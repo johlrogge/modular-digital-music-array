@@ -395,7 +395,7 @@ function resolvedRow(t, opts, index) {
   const current = opts.markCurrent !== false && now === t.hash && !isIdle(store.player);
   const title = trackTitle(t);
   const tech = techLine(t, CELL_FMT); // under the title of a compact row
-  const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, tabindex: "-1" }, [icon("more", "sm")]);
+  const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
   // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
   const qn = h("button", { class: "qa", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
@@ -852,7 +852,7 @@ function rowNav(e) {
 /** Repaint hearts and chips on every mark change, and wire row keyboard navigation. app.js calls it. */
 export function init() {
   on("marks", () => $$("[data-mid]").forEach((e) => e._msync && e._msync()));
-  setFocusHome(rowHome);
+  setFocusHome(rowHome, rowAnchor);
   document.addEventListener("keydown", rowNav);
   document.addEventListener("focusin", (e) => {
     const r = e.target.closest && e.target.closest(NAV);
@@ -891,12 +891,32 @@ export function rowHomeIn(row, region) {
 
 /**
  * Where the focus goes back to for an `opener` (a row's more button, the row itself, or something that is not
- * in a row): the row it is in, the keyboard focus unit. Menus (core.js closeMenu) and the editor share it.
+ * in a row): the row it is in, the keyboard focus unit. Menus (overlays.ts) and the editor share it.
  */
 export function rowHome(opener) {
   const row = opener && opener.closest && opener.closest(".trow");
   return rowHomeIn(row, row && (row.closest("main") || document.body));
 }
+
+/**
+ * What an open menu is placed next to when a redraw has replaced its `opener`: a function giving the opener
+ * while it is on the page, else its twin in the row `home` gives (the row itself, or the row's menu button
+ * when the opener was one: MENU_BUTTON, the more button), else null.
+ */
+const MENU_BUTTON = '[aria-haspopup="menu"]';
+export function anchorIn(opener, home) {
+  const isRow = home() === opener;
+  // The mark of a row's menu button: classes would also match the heart and preview buttons (all more-btn).
+  const twin = !isRow && opener.getAttribute("aria-haspopup") === "menu" ? MENU_BUTTON : null;
+  return () => {
+    if (opener.isConnected) return opener;
+    const row = home();
+    return !row ? null : isRow ? row : twin ? row.querySelector(twin) : null;
+  };
+}
+
+/** anchorIn for an opener in a row: core.js openMenu asks it. */
+export const rowAnchor = (opener) => anchorIn(opener, rowHome(opener));
 
 /** The row of `region` that has the focus or a control in it (the heart, the more button), or null: what a redraw gives the focus back to. */
 export const focusedRow = (region) => region.querySelector(".trow:focus-within");

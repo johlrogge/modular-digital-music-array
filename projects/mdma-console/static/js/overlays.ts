@@ -1,11 +1,15 @@
 // The overlay layer: one small utsikt App on #overlays, outside the page the beat grid editor makes
 // inert. It draws the confirm dialogs, a stack: a confirm asked over another opens on top of it,
-// and each is answered on its own (#271). core.js's confirmDlg asks it. Esc is the layer's one
-// capture-phase listener: it closes core.js's menu first, else the top confirm, and stops there, so
+// and each is answered on its own (#271); and the action menu, one at a time: a menu opened over a
+// menu replaces it (#272). core.js's confirmDlg and openMenu ask it. Esc is the layer's one
+// capture-phase listener: it closes the menu first, else the top confirm, and stops there, so
 // nothing behind sees it (utsikt hears Esc last, at the document). utsikt keeps Tab inside the top
-// one and ignores the page behind it; the focus goes back to the opener here, since utsikt only returns it inside
-// its root. Every close carries the overlay's id, so a stale one does nothing; menus join the same
-// state later (#272).
+// confirm, closes the menu on a click outside it and ignores the page behind a confirm; the focus
+// goes back to the opener here, since utsikt only returns it inside its root. Every close carries
+// the overlay's id, so a stale one does nothing. The menu's opener has the class `opening` while it
+// is open, and the CSS places the menu next to it (anchor positioning): nothing is measured here.
+// When a redraw of the page replaces the opener, the class moves to its replacement, or the menu
+// closes when there is none. A confirm asked while a menu is open takes its place.
 
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
@@ -52,28 +56,87 @@ export interface Confirm extends Ask {
   readonly id: number;
 }
 
-/** The open confirms, the top one last, and the id the next overlay gets. */
+/** A menu item: a disabled one is dimmed and does nothing, a busy one waits for its request. */
+export interface Item {
+  readonly icon: string | null;
+  readonly label: string;
+  readonly fn: () => unknown;
+  readonly cls: string | null;
+  readonly disabled: boolean;
+  readonly busy: boolean;
+}
+
+/** An item, or "-" for a separator. */
+export type Entry = Item | "-";
+
+/** The element a menu is placed next to: it has the class `opening` while its menu is open. */
+export interface Anchor extends Focusable {
+  readonly classList: { toggle(token: string, force?: boolean): unknown };
+}
+
+/** A menu as asked: `onClose` runs once when it closes, however it closes. */
+export interface MenuAsk {
+  /** The title, and a line under it. */
+  readonly head: readonly string[] | null;
+  readonly entries: readonly Entry[];
+  readonly onClose: (() => unknown) | null;
+  readonly back: Back | null;
+  /** None: the menu stays where the CSS puts it. */
+  readonly anchor: Anchor | null;
+  /** Gives the anchor, or what a redraw of the page put in its place, or null when it is gone. */
+  readonly follow: (() => Anchor | null) | null;
+}
+
+export interface Menu extends MenuAsk {
+  readonly id: number;
+}
+
+/** The open confirms, the top one last, the open menu, and the id the next overlay gets. */
 export interface State {
   readonly confirms: readonly Confirm[];
+  readonly menu: Menu | null;
   readonly next: number;
 }
 
 export type Action =
   | { type: "asked"; ask: Ask }
-  | { type: "answered"; id: number; yes: boolean };
+  | { type: "answered"; id: number; yes: boolean }
+  | { type: "menuOpened"; menu: MenuAsk }
+  | { type: "menuClosed"; id: number }
+  | { type: "chosen"; id: number; at: number }
+  /** A redraw took the menu's anchor off the page; `anchor` is what is in its place, or null. */
+  | { type: "moved"; id: number; anchor: Anchor | null };
 
-/** The caller's callbacks, and the focus going back, are effects: `update` never calls them. */
+/** The caller's callbacks, the focus going back and the anchor class are effects: `update` never calls them. */
 export type Effect =
   | { type: "call"; fn: () => unknown }
-  | { type: "focus"; back: Back };
+  | { type: "focus"; back: Back }
+  | { type: "anchor"; anchor: Anchor; on: boolean };
 
-export const INIT: State = { confirms: [], next: 0 };
+export const INIT: State = { confirms: [], menu: null, next: 0 };
+
+const calls = (fn: (() => unknown) | null): Effect[] => (fn ? [{ type: "call", fn }] : []);
+const anchors = (menu: MenuAsk, on: boolean): Effect[] => (menu.anchor ? [{ type: "anchor", anchor: menu.anchor, on }] : []);
+
+/** What closing `menu` does: its opener loses the anchor class, the focus goes back (unless the next menu takes it), and then `onClose` runs. */
+const menuCloses = (menu: Menu, back: boolean): Effect[] => [
+  ...anchors(menu, false),
+  ...(back && menu.back ? [{ type: "focus" as const, back: menu.back }] : []),
+  ...calls(menu.onClose),
+];
+
+/** The open menu when it is `id`'s, else null: a stale close finds nothing. */
+const menuOf = (state: State, id: number): Menu | null => (state.menu?.id === id ? state.menu : null);
 
 export function update(state: State, action: Action): Step<State, Effect> {
   switch (action.type) {
     case "asked": {
-      const confirm = { ...action.ask, id: state.next };
-      return { state: { confirms: [...state.confirms, confirm], next: state.next + 1 }, effects: [] };
+      // A confirm asked while a menu is open (z-index above it) takes its place, and the focus goes
+      // back where the menu's would have: the menu had it.
+      const menu = state.menu;
+      const confirm = { ...action.ask, ...(menu ? { back: menu.back } : {}), id: state.next };
+      const effects = menu ? menuCloses(menu, false) : [];
+      return { state: { ...state, menu: null, confirms: [...state.confirms, confirm], next: state.next + 1 }, effects };
     }
     case "answered": {
       const confirm = state.confirms.find((c) => c.id === action.id);
@@ -84,15 +147,41 @@ export function update(state: State, action: Action): Step<State, Effect> {
       // callback runs, so a callback that moves it itself wins.
       const effects: Effect[] = [
         ...(confirms.length === 0 && confirm.back ? [{ type: "focus" as const, back: confirm.back }] : []),
-        ...(fn ? [{ type: "call" as const, fn }] : []),
+        ...calls(fn),
       ];
       return { state: { ...state, confirms }, effects };
+    }
+    case "menuOpened": {
+      const menu = { ...action.menu, id: state.next };
+      const effects = [...(state.menu ? menuCloses(state.menu, false) : []), ...anchors(menu, true)];
+      return { state: { ...state, menu, next: state.next + 1 }, effects };
+    }
+    case "menuClosed": {
+      const menu = menuOf(state, action.id);
+      if (!menu) return { state, effects: [] };
+      return { state: { ...state, menu: null }, effects: menuCloses(menu, true) };
+    }
+    case "chosen": {
+      // The focus goes back before the item runs, so an item that moves it itself wins.
+      const menu = menuOf(state, action.id);
+      const item = menu?.entries[action.at];
+      if (!menu || !item || item === "-" || item.disabled) return { state, effects: [] };
+      return { state: { ...state, menu: null }, effects: [...menuCloses(menu, true), ...calls(item.fn)] };
+    }
+    case "moved": {
+      const menu = menuOf(state, action.id);
+      if (!menu) return { state, effects: [] };
+      if (!action.anchor) return { state: { ...state, menu: null }, effects: menuCloses(menu, true) };
+      const back = menu.back && { ...menu.back, opener: action.anchor };
+      const moved = { ...menu, anchor: action.anchor, back };
+      return { state: { ...state, menu: moved }, effects: [...anchors(menu, false), ...anchors(moved, true)] };
     }
   }
 }
 
-/** What Esc does: answers the top confirm "no", or nothing when none is open. */
+/** What Esc does: closes the menu, else answers the top confirm "no", or nothing when neither is open. */
 export function escape(state: State): Action | null {
+  if (state.menu) return { type: "menuClosed", id: state.menu.id };
   const top = state.confirms.at(-1);
   return top ? { type: "answered", id: top.id, yes: false } : null;
 }
@@ -133,8 +222,51 @@ function dialog(c: Confirm, top: boolean): View<Action> {
   );
 }
 
+function entry(menu: Menu, e: Entry, at: number): View<Action> {
+  if (e === "-") return v("div", { class: "sep" });
+  return v(
+    "button",
+    {
+      type: "button",
+      role: "menuitem",
+      ...(e.cls ? { class: e.cls } : {}),
+      disabled: e.disabled ? "disabled" : "enabled",
+      ...(e.busy ? { "aria-busy": "true" as const } : {}),
+      on: { click: { type: "chosen", id: menu.id, at } },
+    },
+    e.icon ? v("svg", { class: "i sm" }, v("use", { href: "#i-" + e.icon })) : null,
+    e.label,
+  );
+}
+
+// A bottom sheet on phones, over the scrim; from 600px up the CSS places it next to its anchor and
+// hides the scrim. A click on the scrim is outside the menu: utsikt closes it. With nothing enabled
+// in it, the menu itself has the focus.
+function menuView(menu: Menu): View<Action>[] {
+  const [title, line] = menu.head ?? [];
+  return [
+    v("div", { id: "menu-scrim", class: "menu-scrim" }),
+    v(
+      "div",
+      {
+        key: menu.id,
+        id: "menu",
+        class: "menu",
+        role: "menu",
+        tabindex: "-1",
+        overlay: { kind: "menu", close: { type: "menuClosed", id: menu.id } },
+      },
+      title === undefined ? null : v("div", { class: "mh" }, v("div", { class: "t" }, title), line ? v("div", { class: "m" }, line) : null),
+      menu.entries.map((e, at) => entry(menu, e, at)),
+    ),
+  ];
+}
+
 export function view(state: State): View<Action>[] {
-  return state.confirms.map((c, i) => dialog(c, i === state.confirms.length - 1));
+  return [
+    ...state.confirms.map((c, i) => dialog(c, i === state.confirms.length - 1)),
+    ...(state.menu ? menuView(state.menu) : []),
+  ];
 }
 
 /** What the layer needs from around it, so that tests can supply it. */
@@ -146,24 +278,30 @@ export interface World {
   readonly schedule: (draw: () => void) => void;
   /** Gets what an update, view or draw threw. */
   readonly report: (error: unknown) => void;
-  /** What Esc closes before the top confirm: core.js's menu, until it joins the state (#272). True when it closed one. */
-  readonly first: () => boolean;
+  /** Calls `changed` after each change of the page's elements, until the function it returns is called. */
+  readonly watch: (changed: () => void) => () => void;
 }
 
 /** The layer, as core.js uses it. */
 export interface Overlays {
   /** Opens a confirm on top. */
   readonly ask: (ask: Ask) => void;
+  /** Opens a menu, in place of the open one. */
+  readonly menu: (menu: MenuAsk) => void;
+  /** Closes the open menu, if any. */
+  readonly closeMenu: () => void;
 }
 
 /** Runs the overlay layer on `root`. */
 export function overlaysLayer(root: HostElement, world: World): Overlays {
   let current = INIT;
+  let unwatch: (() => void) | null = null; // see watchFor
   const dispatch = start({
     init: { state: INIT, effects: [] },
     update: (state: State, action: Action) => {
       const step = update(state, action);
       current = step.state;
+      watchFor(current.menu);
       return step;
     },
     view,
@@ -181,6 +319,9 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
           closeFocus(effect.back, active, world.body)?.focus({ preventScroll: true });
           break;
         }
+        case "anchor":
+          effect.anchor.classList.toggle("opening", effect.on);
+          break;
       }
     },
   });
@@ -188,12 +329,31 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
   // other Esc handler. An Esc nothing here took goes on to the page.
   world.doc.addEventListener("keydown", (event) => {
     if ((event as KeyboardEvent).key !== "Escape") return;
-    if (world.first() || answerTop()) event.stopPropagation();
-  }, { capture: true });
-  function answerTop(): boolean {
     const action = escape(current);
-    if (action) dispatch(action);
-    return action !== null;
+    if (!action) return;
+    dispatch(action);
+    event.stopPropagation();
+  }, { capture: true });
+  // The page is watched only while a menu with an anchor is open. A change of it is seen before the
+  // browser paints, so the menu is never drawn away from its anchor.
+  function watchFor(menu: Menu | null): void {
+    if (menu?.anchor && !unwatch) unwatch = world.watch(follow);
+    if (!menu?.anchor && unwatch) {
+      unwatch();
+      unwatch = null;
+    }
   }
-  return { ask: (ask) => dispatch({ type: "asked", ask }) };
+  function follow(): void {
+    const menu = current.menu;
+    if (!menu?.anchor || menu.anchor.isConnected) return;
+    const next = menu.follow?.() ?? null;
+    dispatch({ type: "moved", id: menu.id, anchor: next?.isConnected ? next : null });
+  }
+  return {
+    ask: (ask) => dispatch({ type: "asked", ask }),
+    menu: (menu) => dispatch({ type: "menuOpened", menu }),
+    closeMenu: () => {
+      if (current.menu) dispatch({ type: "menuClosed", id: current.menu.id });
+    },
+  };
 }

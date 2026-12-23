@@ -34,7 +34,7 @@ import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
 import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
-import { closeFocus, overlaysLayer } from "./overlays.js";
+import { overlaysLayer } from "./overlays.js";
 
 /* ============================================================ store + events */
 
@@ -339,115 +339,66 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
 
 /* ============================================================ action menu */
 
-let menuOnClose = null;
-let menuBack = null; // where the focus goes when the open menu closes: { opener, home }
 let homeOf = () => () => null; // lists.js: the row an opener is in is the keyboard focus unit, and its home
+let anchorOf = (anchor) => () => (anchor.isConnected ? anchor : null); // lists.js: a row's anchor follows the row
 
-/** lists.js says what an opener's home is: `fn(opener)` returns a function giving the row the opener is in (or the one that replaced it), or null. */
-export const setFocusHome = (fn) => {
-  homeOf = fn;
+/**
+ * lists.js says what an opener's home is: `home(opener)` returns a function giving the row the opener is in (or
+ * the one that replaced it), or null; and `follow(anchor)` one giving the anchor, or what replaced it, or null.
+ */
+export const setFocusHome = (home, follow) => {
+  homeOf = home;
+  anchorOf = follow;
 };
 
 /**
- * Open the action menu (#menu): a bottom sheet on phones, a popover anchored to `anchor` from
- * 600px up (anchor may be null: then it stays where the CSS puts it). items: [icon, label, fn,
- * cls?, disabled?, busy?] (icon may be null; a disabled item is shown dimmed and does nothing; a
- * busy one is waiting for its request, aria-busy) or the
- * string "-" for a separator. head: [title, subtitle?]. The first enabled item gets the focus
- * (the menu itself when none is enabled). opts.onClose runs once when the menu closes, however
- * it closes.
+ * Open the action menu (#menu, drawn by overlays.ts) in place of any open one: a bottom sheet on
+ * phones, from 600px up placed by the CSS next to `anchor`, which has the class `opening` while it
+ * is open (anchor may be null: then it stays where the CSS puts it). items: [icon, label, fn, cls?,
+ * disabled?, busy?] (icon may be null; a disabled item is shown dimmed and does nothing; a busy one
+ * is waiting for its request, aria-busy) or the string "-" for a separator. head: [title,
+ * subtitle?]. The first enabled item gets the focus (the menu itself when none is enabled).
+ * opts.onClose runs once when the menu closes, however it closes; on a choice the focus goes back
+ * to the opener's home first, then onClose runs, then the item's fn. When a redraw replaces
+ * `anchor`, the menu moves to what is in its place, and closes when nothing is.
  */
 export function openMenu(anchor, items, head, opts = {}) {
-  if (menuIsOpen() || menuOnClose) closeMenu(); // a menu opened over a menu: finish the first one's cleanup
-  menuOnClose = opts.onClose || null;
   const opener = anchor || document.activeElement;
-  menuBack = opener ? { opener, home: homeOf(opener) } : null;
-  const m = $("#menu");
-  m.innerHTML = "";
-  if (head) {
-    m.appendChild(
-      h("div", { class: "mh" }, [
-        h("div", { class: "t", text: head[0] }),
-        head[1] ? h("div", { class: "m", text: head[1] }) : null,
-      ]),
-    );
-  }
-  for (const it of items) {
-    if (it === "-") {
-      m.appendChild(h("div", { class: "sep" }));
-      continue;
-    }
-    m.appendChild(
-      h(
-        "button",
-        {
-          role: "menuitem",
-          class: it[3] || null,
-          disabled: it[4] ? "" : null,
-          "aria-busy": it[5] ? "true" : null,
-          onclick: (e) => {
-            e.stopPropagation();
-            closeMenu();
-            it[2]();
-          },
-        },
-        [it[0] ? icon(it[0], "sm") : null, it[1]],
-      ),
-    );
-  }
-  m.classList.add("open");
-  $("#menu-scrim").classList.add("on");
-  if (window.innerWidth >= 600 && anchor) {
-    const r = anchor.getBoundingClientRect();
-    const mw = Math.max(240, m.offsetWidth);
-    const mh = m.offsetHeight;
-    m.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw)) + "px";
-    m.style.top = (r.bottom + mh + 8 > window.innerHeight ? Math.max(8, r.top - mh - 4) : r.bottom + 4) + "px";
-  }
-  m.setAttribute("tabindex", "-1");
-  (m.querySelector('[role="menuitem"]:not(:disabled)') || m).focus({ preventScroll: true });
+  overlays.menu({
+    head: head || null,
+    entries: items.map((it) =>
+      it === "-" ? it : { icon: it[0] || null, label: it[1], fn: it[2], cls: it[3] || null, disabled: !!it[4], busy: !!it[5] },
+    ),
+    onClose: opts.onClose || null,
+    back: opener ? { opener, home: homeOf(opener) } : null,
+    anchor: anchor || null,
+    follow: anchor ? anchorOf(anchor) : null,
+  });
 }
 
-const menuIsOpen = () => $("#menu").classList.contains("open");
-
-export function closeMenu() {
-  $("#menu").classList.remove("open");
-  $("#menu-scrim").classList.remove("on");
-  const fn = menuOnClose;
-  const back = menuBack;
-  menuOnClose = null;
-  menuBack = null;
-  // Focus goes back before the chosen item runs (it is called after closeMenu), so an action that moves focus itself wins.
-  const to = closeFocus(back, document.activeElement, document.body);
-  if (to) to.focus({ preventScroll: true });
-  if (fn) fn();
-}
+/** Close the open menu, if any. */
+export const closeMenu = () => overlays.closeMenu();
 
 /* ============================================================ init */
 
 /**
- * Read the key notation, start the overlay layer and wire the menu to the page. app.js calls it first,
- * before every feature module's init(): its capture handlers must be the first ones registered.
+ * Read the key notation and start the overlay layer (the confirms and the menu). app.js calls it
+ * first, before every feature module's init(): the layer's capture-phase Esc handler must be the
+ * first one registered, so that Esc closes the topmost overlay (the menu, then the top confirm) and
+ * the player or sheet behind it stays.
  */
 export function init() {
   keyNotation = keyNotationPref.read();
-  document.addEventListener(
-    "click",
-    (e) => {
-      if (menuIsOpen() && !e.target.closest("#menu")) closeMenu();
-    },
-    true,
-  );
-  $("#menu-scrim").addEventListener("click", closeMenu);
-
-  // Esc closes the topmost core overlay (the menu, then the top confirm) and goes no further, so the
-  // player or sheet behind it stays: the layer's capture-phase listener, before every other Esc handler.
   overlays = overlaysLayer($("#overlays"), {
     doc: document,
     body: document.body,
     schedule: (draw) => requestAnimationFrame(draw),
     report: reportFault,
-    first: () => menuIsOpen() && (closeMenu(), true),
+    watch: (changed) => {
+      const seen = new MutationObserver(changed);
+      seen.observe(document.body, { childList: true, subtree: true });
+      return () => seen.disconnect();
+    },
   });
 }
 

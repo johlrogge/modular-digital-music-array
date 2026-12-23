@@ -325,13 +325,17 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
 
 /* ================= MENU / TOAST ================= */
 .menu:focus{outline:none}
-.menu{position:fixed;z-index:90;min-width:220px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);box-shadow:var(--shadow-2);padding:6px;display:none}
-.menu.open{display:block}
+/* Drawn only while open (overlays.ts). Next to the element that opened it, which has .opening (CSS anchor
+   positioning, ADR-068): below it or above it, whichever has more room (position-try-order), ending at its
+   right edge, flipped to start at its left edge when it doesn't fit. Its area is its containing block, so
+   max-height 100% keeps it there, scrolling inside, and the opener stays in sight. */
+.opening{anchor-name:--menu}
+.menu{position:fixed;z-index:90;min-width:220px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);box-shadow:var(--shadow-2);padding:6px;position-anchor:--menu;position-area:block-end span-inline-start;position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline;position-try-order:most-block-size;margin:4px}
 .menu button{display:flex;width:100%;align-items:center;gap:var(--s-3);min-height:44px;padding:0 var(--s-3);border-radius:var(--r-sm);font-size:var(--fs-sm);font-weight:500;text-align:left}
 .menu button:hover{background:var(--surface-2)}
 .menu button:disabled{color:var(--text-3);cursor:default}
 .menu button:disabled:hover{background:none}
-.menu{max-height:70dvh;overflow:auto}
+.menu{max-height:min(70dvh,calc(100% - 8px));overflow:auto}
 .toast{border-radius:var(--r-sm)!important;position:fixed;z-index:95;left:50%;bottom:calc(var(--tabbar-h) + var(--bar-h) + 28px + env(safe-area-inset-bottom));transform:translate(-50%,12px);background:var(--text);color:var(--bg);border-radius:var(--r-pill);padding:10px 10px 10px 18px;font-size:var(--fs-sm);font-weight:500;display:flex;align-items:center;gap:var(--s-3);opacity:0;pointer-events:none;transition:all .24s var(--ease);max-width:calc(100% - 32px)}
 .toast.on{opacity:1;transform:translate(-50%,0);pointer-events:auto}
 .toast.warn{box-shadow:inset 4px 0 0 var(--warn)}
@@ -526,11 +530,11 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .menu .mh .m{font-size:var(--fs-xs);color:var(--text-3);font-family:var(--font-mono)}
 .menu button.primary{background:var(--accent);color:var(--accent-ink)}
 .menu .sep{height:1px;background:var(--line);margin:4px 0}
-.menu-scrim{position:fixed;inset:0;z-index:89;background:rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .2s}
+.menu-scrim{position:fixed;inset:0;z-index:89;background:rgba(0,0,0,.5);display:none}
 @media (max-width:599px){
-  .menu{left:0!important;right:0;top:auto!important;bottom:0;border-radius:var(--r-lg) var(--r-lg) 0 0;padding:6px 8px calc(10px + env(safe-area-inset-bottom));min-width:0}
+  .menu{position-area:none;position-try-fallbacks:none;position-try-order:normal;max-height:70dvh;margin:0;left:0;right:0;top:auto;bottom:0;border-radius:var(--r-lg) var(--r-lg) 0 0;padding:6px 8px calc(10px + env(safe-area-inset-bottom));min-width:0}
   .menu button{min-height:52px;font-size:var(--fs-md)}
-  .menu-scrim.on{opacity:1;pointer-events:auto}
+  .menu-scrim{display:block}
 }
 
 /* ================= CONFIRM DIALOG ================= */
