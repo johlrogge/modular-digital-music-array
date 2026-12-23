@@ -1,4 +1,4 @@
-// Copied from utsikt v0.10.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.11.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -104,20 +104,35 @@ export function renderer<A extends Tagged>(
   let opened: Open<A>[] = [];
   // The events that a node's own listener turned into an action.
   const handled = new WeakSet<Event>();
-  // Only a menu that was on top when the click began: a host may draw between the
-  // listeners, so the click that opened a menu could otherwise close it.
-  const clickedOver = new WeakMap<Event, Open<A> | undefined>();
+  // A click outside the top menu closes it, judged when the click begins, so that a
+  // page that stops the click can't keep the menu open. The close comes after the
+  // action of the element of the page that hears the click, as a toggle needs, and at
+  // once when there is none. With click actions nested, the innermost one's comes
+  // before the close, and the others' after it: the inner one may stop the click.
+  const outside = new WeakMap<Event, Open<A>>();
   const onClickBegins = (event: Event) => {
-    clickedOver.set(event, stack.at(-1));
-  };
-  const onClick = (event: Event) => {
-    const open = clickedOver.get(event);
+    const open = stack.at(-1);
     const menu = open?.mounted;
-    const inside = menu?.node.contains(event.target as HostNode | null);
-    if (open === stack.at(-1) && menu?.overlay?.kind === "menu" && !inside) {
-      dispatch(menu.overlay.close);
-    }
+    const target = event.target as HostNode | null;
+    if (menu?.overlay?.kind !== "menu" || menu.node.contains(target)) return;
+    outside.set(event, open!);
+    if (!heardOnTheWay(target)) closeOutside(event);
   };
+  // Whether an element with a click action is on the way down to the target.
+  function heardOnTheWay(target: HostNode | null): boolean {
+    let at: Mounted<A> | undefined = top;
+    while (at && "children" in at) {
+      if (at !== top && at.on.click) return true;
+      at = at.children.find((child) => child.node.contains(target));
+    }
+    return false;
+  }
+  function closeOutside(event: Event): void {
+    const open = outside.get(event);
+    outside.delete(event);
+    const close = open?.mounted.overlay?.close;
+    if (open === stack.at(-1) && close) dispatch(close);
+  }
   // The document hears from this renderer only while an overlay is open, so a page
   // that is dropped, or drawn empty first, leaves nothing behind.
   let listening = false;
@@ -127,7 +142,6 @@ export function renderer<A extends Tagged>(
     const change = on ? "addEventListener" : "removeEventListener";
     doc[change]("keydown", onKeydown);
     doc[change]("click", onClickBegins, { capture: true });
-    doc[change]("click", onClick);
   }
   return (views) => {
     trail = [];
@@ -165,6 +179,8 @@ export function renderer<A extends Tagged>(
     if (at < 0) return void focusFirst(open);
     for (let step = 1; step <= order.length; step++) {
       const next = order[(at + key.by * step + order.length) % order.length]!;
+      // As in a browser, Tab passes by what only a script may focus.
+      if (next.node.getAttribute("tabindex") === "-1") continue;
       next.node.focus();
       if (doc.activeElement !== order[at]!.node) return;
     }
@@ -188,11 +204,13 @@ export function renderer<A extends Tagged>(
     }
   }
 
+  // What is inside comes first: a menu that can have the focus itself, with
+  // tabindex -1, has it only when nothing in it can.
   function focusFirst(mounted: Mounted<A>): boolean {
     if (!("children" in mounted)) return false;
+    if (mounted.children.some(focusFirst)) return true;
     mounted.node.focus();
-    return doc.activeElement === mounted.node ||
-      mounted.children.some(focusFirst);
+    return doc.activeElement === mounted.node;
   }
 
   function emptyElement(
@@ -268,14 +286,17 @@ export function renderer<A extends Tagged>(
       mounted.node.addEventListener(type, (event) => {
         // A form submits by its action alone, even when it is ignored.
         if (type === "submit") event.preventDefault();
-        if (behind(mounted.node)) return;
-        const handler = mounted.on[type];
-        const action = typeof handler === "function"
-          ? handler(event as never)
-          : handler;
-        if (!action) return;
-        handled.add(event);
-        dispatch(action);
+        if (!behind(mounted.node)) {
+          const handler = mounted.on[type];
+          const action = typeof handler === "function"
+            ? handler(event as never)
+            : handler;
+          if (action) {
+            handled.add(event);
+            dispatch(action);
+          }
+        }
+        closeOutside(event);
       });
     }
   }

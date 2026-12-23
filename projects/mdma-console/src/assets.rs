@@ -187,7 +187,8 @@ mod tests {
     // Settings > Bandcamp on utsikt (#268: bandcamp.js out, bandcamp.ts in) with utsikt v0.9.0 merged in: measured 161721 B, so 158 KiB holds
     // Raised 158 to 159 KiB with utsikt v0.10.0 (on/off attributes as words; disabled on text and file inputs) and disabledWhen in listViews.ts; measured 161924 B
     // Raised 159 to 160 KiB with Settings > Add music on utsikt (#269: addmusic.js out, addmusic.ts in); measured 162972 B
-    const JS_BUDGET_GZ: usize = 160 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 160 to 161 KiB with utsikt v0.11.0 and the confirm on the overlay stack (#271: overlays.ts); measured 164394 B
+    const JS_BUDGET_GZ: usize = 161 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

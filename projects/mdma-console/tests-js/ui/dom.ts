@@ -1,4 +1,4 @@
-// Copied from utsikt v0.10.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.11.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -158,6 +158,11 @@ export interface FakeEvent {
   currentTarget: FakeElement | FakeDocument;
   defaultPrevented: boolean;
   preventDefault(): void;
+  /** Set by both stops: the event goes to no node after the one it is at. */
+  propagationStopped: boolean;
+  stopPropagation(): void;
+  /** Also keeps the event from the rest of the listeners where it is. */
+  stopImmediatePropagation(): void;
 }
 
 /** The keys held with a press. */
@@ -206,6 +211,7 @@ export class FakeDocument implements HostDocument {
     type: string,
     props: object = {},
   ): FakeEvent {
+    let immediate = false;
     const event: FakeEvent = {
       type,
       target,
@@ -213,6 +219,14 @@ export class FakeDocument implements HostDocument {
       defaultPrevented: false,
       preventDefault() {
         this.defaultPrevented = true;
+      },
+      propagationStopped: false,
+      stopPropagation() {
+        this.propagationStopped = true;
+      },
+      stopImmediatePropagation() {
+        this.propagationStopped = true;
+        immediate = true;
       },
       ...props,
     };
@@ -227,9 +241,15 @@ export class FakeDocument implements HostDocument {
     ];
     for (const [at, listeners] of phases) {
       event.currentTarget = at;
-      for (const l of listeners) {
-        if (l.type === type) l.listener(event as unknown as Event);
+      // As in a browser: a listener removed during the event is skipped, and the
+      // others are all heard.
+      for (const l of [...listeners]) {
+        if (immediate) break;
+        if (l.type === type && listeners.includes(l)) {
+          l.listener(event as unknown as Event);
+        }
       }
+      if (event.propagationStopped) break;
     }
     return event;
   }

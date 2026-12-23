@@ -34,6 +34,7 @@ import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
 import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
+import { closeFocus, overlaysLayer } from "./overlays.js";
 
 /* ============================================================ store + events */
 
@@ -256,36 +257,24 @@ export function reportFault(error) {
  */
 export const call = (what, perform, opts) => callOr(toast, what, perform, opts);
 
-let confirmOnCancel = null;
-
-/** Close the confirm without an answer (Cancel, Esc, or another confirm taking its place) and tell `onCancel`. */
-function closeConfirm() {
-  $("#confirm").classList.remove("open");
-  const fn = confirmOnCancel;
-  confirmOnCancel = null;
-  if (fn) fn();
-}
+let overlays = null; // overlays.ts on #overlays, from init()
 
 /**
- * Modal confirm. Runs `fn` only on the OK button. opts.onCancel runs when it closes any other way;
- * opts.destructive: false drops the OK button's warning colour (default: it keeps it).
+ * Modal confirm, on top of any open one (each is answered on its own). Runs `fn` only on the OK
+ * button. opts.onCancel runs when it closes any other way; opts.destructive: false drops the OK
+ * button's warning colour (default: it keeps it). The focus goes back to the opener on close.
  */
 export function confirmDlg(title, text, ok, fn, opts = {}) {
-  if (confirmOnCancel) closeConfirm(); // a confirm opened over a confirm: the first one is answered "no"
-  const c = $("#confirm");
-  $("#cf-t").textContent = title;
-  $("#cf-p").textContent = text;
-  $("#cf-ok").textContent = ok;
-  $("#cf-ok").classList.toggle("danger", opts.destructive !== false);
-  confirmOnCancel = opts.onCancel || null;
-  c.classList.add("open");
-  $("#cf-cancel").focus();
-  $("#cf-ok").onclick = () => {
-    confirmOnCancel = null;
-    c.classList.remove("open");
-    fn();
-  };
-  $("#cf-cancel").onclick = closeConfirm;
+  const opener = document.activeElement;
+  overlays.ask({
+    title,
+    text,
+    ok,
+    destructive: opts.destructive !== false,
+    yes: fn,
+    no: opts.onCancel || null,
+    back: opener ? { opener, home: homeOf(opener) } : null,
+  });
 }
 
 /** Ask for a playlist name: askText with a name's pattern. */
@@ -358,15 +347,6 @@ let homeOf = () => () => null; // lists.js: the row an opener is in is the keybo
 export const setFocusHome = (fn) => {
   homeOf = fn;
 };
-
-/** Where a closing menu puts the focus: the opener's home (its row, the keyboard focus unit), else the opener if it is still on the page, else nowhere. */
-export const restoreTarget = (opener, home) => (home && home()) || (opener && opener.isConnected ? opener : null);
-
-/** Whether the focus is lost to the menu: nowhere, on the page itself, or inside the menu being closed. Anything else took it and keeps it. */
-export const focusIsLost = (active, body) => !active || active === body || !!(active.closest && active.closest("#menu"));
-
-/** What a closing menu focuses: `back` ({ opener, home }) when the menu still had the focus, else null (an action moved it itself). */
-export const closeFocus = (back, active, body) => (back && focusIsLost(active, body) ? restoreTarget(back.opener, back.home) : null);
 
 /**
  * Open the action menu (#menu): a bottom sheet on phones, a popover anchored to `anchor` from
@@ -446,7 +426,7 @@ export function closeMenu() {
 /* ============================================================ init */
 
 /**
- * Read the key notation and wire the menu and confirm overlays to the page. app.js calls it first,
+ * Read the key notation, start the overlay layer and wire the menu to the page. app.js calls it first,
  * before every feature module's init(): its capture handlers must be the first ones registered.
  */
 export function init() {
@@ -460,20 +440,15 @@ export function init() {
   );
   $("#menu-scrim").addEventListener("click", closeMenu);
 
-  // Esc closes the topmost core overlay (menu, then confirm) and goes no further, so the player
-  // or sheet behind it stays. Capture phase: it runs before every other Esc handler.
-  document.addEventListener(
-    "keydown",
-    (e) => {
-      if (e.key !== "Escape") return;
-      const cf = $("#confirm");
-      if (menuIsOpen()) closeMenu();
-      else if (cf.classList.contains("open")) closeConfirm();
-      else return;
-      e.stopPropagation();
-    },
-    true,
-  );
+  // Esc closes the topmost core overlay (the menu, then the top confirm) and goes no further, so the
+  // player or sheet behind it stays: the layer's capture-phase listener, before every other Esc handler.
+  overlays = overlaysLayer($("#overlays"), {
+    doc: document,
+    body: document.body,
+    schedule: (draw) => requestAnimationFrame(draw),
+    report: reportFault,
+    first: () => menuIsOpen() && (closeMenu(), true),
+  });
 }
 
 /* ============================================================ API client */
