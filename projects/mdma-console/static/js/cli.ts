@@ -1,11 +1,12 @@
 // Settings > System > Command line, on utsikt (ADR-068): install mdma and mdma-tui on the computer the
-// browser runs on. A state, a pure update, a pure view. The copy and its toast are effects, as data;
-// `cliPage` runs them.
+// browser runs on. A state, a pure update, a pure view. The copy and its toast are effects, as data
+// (copying.ts); `cliPage` runs them.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { appInfo, h, reportFault, toast } from "./core.js";
-import { copySaid, copyText } from "./clipboard.js";
+import { copyText } from "./clipboard.js";
+import { type Copier, type CopyAction, copyEffects, type CopyEffect, runCopy } from "./copying.js";
 import { settingsPage } from "./lists.js";
 import { copyButton, sectionHead } from "./listViews.js";
 import { pageModel, platform, SCOPES, scopeNote } from "./cliLogic.js";
@@ -20,13 +21,8 @@ export interface State {
   readonly model: ReturnType<typeof pageModel>;
 }
 
-export type Action =
-  | { type: "copyPressed"; text: string }
-  | { type: "copied"; ok: boolean };
-
-export type Effect =
-  | { type: "copy"; text: string }
-  | { type: "say"; text: string }; // a toast
+export type Action = CopyAction;
+export type Effect = CopyEffect;
 
 const COPIED = "Command copied";
 
@@ -42,12 +38,7 @@ export function init({ version, node, ua }: Given): Step<State, Effect> {
 }
 
 export function update(state: State, action: Action): Step<State, Effect> {
-  switch (action.type) {
-    case "copyPressed":
-      return { state, effects: [{ type: "copy", text: action.text }] };
-    case "copied":
-      return { state, effects: [{ type: "say", text: copySaid(action.ok, COPIED) }] };
-  }
+  return { state, effects: copyEffects(action, COPIED) };
 }
 
 const v = viewsOf<Action>();
@@ -109,16 +100,12 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World extends Given {
+export interface World extends Given, Copier {
   readonly doc: HostDocument;
   /** Calls a draw later. */
   readonly schedule: (draw: () => void) => void;
-  /** A toast. */
-  readonly say: (text: string) => void;
   /** Gets what an update, view or draw threw. */
   readonly report: (error: unknown) => void;
-  /** Puts the text on the clipboard; resolves to whether it worked. */
-  readonly copy: (text: string) => Promise<boolean>;
 }
 
 /**
@@ -130,19 +117,7 @@ export function cliPage(body: HostElement, world: World): void {
     mount: (dispatch) => renderer(body, world.doc, dispatch),
     schedule: world.schedule,
     report: world.report,
-    run(effect, dispatch) {
-      switch (effect.type) {
-        case "copy":
-          world.copy(effect.text).then(
-            (ok) => dispatch({ type: "copied", ok }),
-            () => dispatch({ type: "copied", ok: false }),
-          );
-          break;
-        case "say":
-          world.say(effect.text);
-          break;
-      }
-    },
+    run: (effect, dispatch) => runCopy(effect, dispatch, world),
   });
 }
 
