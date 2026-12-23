@@ -71,6 +71,7 @@ const MODULES = {
   speakers: () => import("../static/js/speakers.js"),
   "ui/app": () => import("../static/js/ui/app.js"),
   "ui/keys": () => import("../static/js/ui/keys.js"),
+  "ui/overlay": () => import("../static/js/ui/overlay.js"),
   "ui/reconcile": () => import("../static/js/ui/reconcile.js"),
   "ui/view": () => import("../static/js/ui/view.js"),
 };
