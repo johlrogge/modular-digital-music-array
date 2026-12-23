@@ -1,0 +1,35 @@
+// The settings pages' building blocks as utsikt views: the same markup as lists.js's builders, which make
+// DOM nodes. One place for each, for every page on utsikt (ADR-068).
+import { type Tagged, type View, viewsOf } from "./ui/view.js";
+
+/** A note in place of rows. */
+export function note<A extends Tagged>(title: string, text: string): View<A> {
+  const v = viewsOf<A>();
+  return v("div", { class: "empty" }, v("b", {}, title), text);
+}
+
+/** A note in place of rows while they load. */
+export function loadingNote<A extends Tagged>(): View<A> {
+  return viewsOf<A>()("div", { class: "empty" }, "Loading…");
+}
+
+/** What a failed load shows: the note, and a "Try again" that gives `retry`; `held` while an action runs. */
+export function failedNote<A extends Tagged>(title: string, why: string, retry: A, held = false): View<A>[] {
+  const v = viewsOf<A>();
+  return [
+    note(title, why),
+    v("button", { type: "button", class: "link", disabled: held, on: { click: retry } }, "Try again"),
+  ];
+}
+
+/** A section's head. */
+export function sectionHead<A extends Tagged>(title: string): View<A> {
+  const v = viewsOf<A>();
+  return v("div", { class: "section-head" }, v("h2", {}, title));
+}
+
+/** A row's title, and a smaller line below it when there is one. */
+export function titleCell<A extends Tagged>(title: string, sub: View<A> | null): View<A> {
+  const v = viewsOf<A>();
+  return v("span", { class: "ttl" }, title, sub ? v("small", {}, sub) : null);
+}

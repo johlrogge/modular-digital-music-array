@@ -179,7 +179,9 @@ mod tests {
     // Raised 148 to 149 KiB with the per-band height curves, the silence floor and the stacked overview; measured 151730 B
     // Raised 148 to 149 KiB with the editor's d prefix (dd, dm, dA to dH); measured 151701 B
     // Raised 149 to 152 KiB with utsikt (the view layer, ADR-068 S1) and Settings > Speakers on it; measured 154850 B
-    const JS_BUDGET_GZ: usize = 152 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 152 to 153 KiB with utsikt v0.7.0 (the overlay stack, ADR-068); measured 156558 B
+    // Raised 153 to 155 KiB with Settings > Updates on utsikt (#261: updates.js out, updates.ts and listViews.ts in); measured 157969 B
+    const JS_BUDGET_GZ: usize = 155 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

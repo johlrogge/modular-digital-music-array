@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 needs: [260, utsikt#13]
 ---
 
@@ -33,3 +33,8 @@ Today's focus workaround (`summary.focus()` when the pressed button is about to 
 ## Waits for utsikt#13
 
 Found when building (2026-12-23): utsikt v0.6.0 has no `role="list"`/`"listitem"` and no `small` tag, which this page's markup uses. utsikt#13 adds them. Without `tabindex` and `hidden` (not asked for): leave Update all out of the view when nothing has an update, and test whether v0.5.0's focus-to-neighbour replaces the summary-focus workaround; if not, ask utsikt for `tabindex`. The inline `style` on the button row becomes a CSS class. The `lists.js` helpers build DOM, so the page needs view versions of `titleCell`, `emptyNote`, `failedNote` and `sectionHead`, in one shared module with `speakers.ts`'s `note`.
+
+## Checked
+
+- On stage2 (by devops): console 0.67.1 from `feature/updates-utsikt` on mdma-stage2. The packages list of 11 rendered. Check for updates found 11 updates (0.67.0_1 → 0.67.1_1). With nothing playing, Update all went through the confirm and "Updating…", the page was blank for about 1.5 s during the restart, then it reloaded by itself to "No updates found". No JS errors: only the favicon 404 and `/player/events` cut by the restart.
+- Not checked on stage2: a plugin install, since none was offered. It is covered by the in-memory tests in `tests-js/updates.test.ts`.

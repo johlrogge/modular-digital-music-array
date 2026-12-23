@@ -69,8 +69,10 @@ const MODULES = {
   storage: () => import("../static/js/storage.js"),
   pointer: () => import("../static/js/pointer.js"),
   speakers: () => import("../static/js/speakers.js"),
+  listViews: () => import("../static/js/listViews.js"),
   "ui/app": () => import("../static/js/ui/app.js"),
   "ui/keys": () => import("../static/js/ui/keys.js"),
+  "ui/overlay": () => import("../static/js/ui/overlay.js"),
   "ui/reconcile": () => import("../static/js/ui/reconcile.js"),
   "ui/view": () => import("../static/js/ui/view.js"),
 };

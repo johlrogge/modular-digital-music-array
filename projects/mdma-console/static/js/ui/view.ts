@@ -1,6 +1,8 @@
-// Copied from utsikt v0.6.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.7.1. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
+
+import type { Overlay } from "./overlay.js";
 
 export interface Tagged {
   readonly type: string;
@@ -17,6 +19,7 @@ export interface Element<A extends Tagged> {
   readonly key: Key | undefined;
   readonly attrs: Readonly<Record<string, Value>>;
   readonly on: Readonly<Record<string, Handler<A, never>>>;
+  readonly overlay: Overlay<A> | undefined;
   readonly children: readonly View<A>[];
 }
 
@@ -37,6 +40,7 @@ interface Tags extends SvgTags {
   p: Plain;
   span: Plain;
   b: Plain;
+  small: Plain;
   em: Plain;
   strong: Plain;
   code: Plain;
@@ -122,7 +126,17 @@ interface CommonAttrs {
   key?: Key;
   id?: string;
   class?: string;
-  role?: "alert" | "status" | "group";
+  role?:
+    | "alert"
+    | "status"
+    | "group"
+    | "list"
+    | "listitem"
+    | "dialog"
+    | "alertdialog"
+    | "menu"
+    | "menuitem";
+  "aria-modal"?: "true";
   "aria-label"?: string;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
@@ -131,6 +145,9 @@ interface CommonAttrs {
 }
 
 export type Tag = keyof Tags;
+
+/** The tags that can be an overlay. */
+type Overlaid = "div" | "section";
 
 type NodeOf =
   & HTMLElementTagNameMap
@@ -143,7 +160,11 @@ export type EventOn<T extends Tag, E extends Tags[T]["events"]> =
 export type Attrs<T extends Tag, A extends Tagged> =
   & CommonAttrs
   & Tags[T]["attrs"]
-  & { on?: { [E in Tags[T]["events"]]?: Handler<A, EventOn<T, E>> } };
+  & {
+    on?: { [E in Tags[T]["events"]]?: Handler<A, EventOn<T, E>> };
+    /** Puts the element on top of the page, until the view leaves it out. */
+    overlay?: T extends Overlaid ? Overlay<A> : never;
+  };
 
 type Child<A extends Tagged> = View<A> | readonly View<A>[] | null;
 
@@ -155,11 +176,12 @@ export type H<A extends Tagged> = <T extends Tag>(
 
 /** `h` for views whose events give actions of type `A`. */
 export function viewsOf<A extends Tagged>(): H<A> {
-  return (tag, { key, on, ...attrs }, ...children) => ({
+  return (tag, { key, on, overlay, ...attrs }, ...children) => ({
     tag,
     key,
     attrs: attrs as Element<A>["attrs"],
     on: (on ?? {}) as Element<A>["on"],
+    overlay: overlay as Overlay<A> | undefined,
     children: children.flat().filter((child) => child !== null),
   });
 }
