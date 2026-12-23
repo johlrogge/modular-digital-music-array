@@ -144,8 +144,8 @@ export function trackMenuItems(anchor, track, extra) {
   // An item whose request is still pending is disabled and aria-busy: a second choice would queue the track again.
   const busy = (action) => queueBusy(set, action);
   items.push(["play", "Play now", () => actions.playNow(set, label), "primary", busy("now"), busy("now")]);
-  items.push(["next-up", "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
-  items.push(["plus", "Queue last (Shift+" + QUEUE_LAST_KEY + ")", () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
+  items.push(["next-up", QUEUE_NEXT_QUICK.title, () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
+  items.push(["plus", QUEUE_LAST_QUICK.title, () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
   items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
   items.push(previewItem(track)); // in every track menu: it never touches Up next (ADR-031 A6)
   items.push(["sliders", "Open in editor (" + EDIT_KEY + ")", () => editFrom(anchor, track)]);
@@ -367,6 +367,26 @@ export function queueKeyAction(e) {
 
 /** The Play now quick button of a row: what it says and its hint. */
 export const PLAY_NOW_QUICK = { label: "Play now", title: "Play now (Shift+Enter)" };
+/** The Queue next and Queue last quick buttons of a row: what they say and their hints. */
+export const QUEUE_NEXT_QUICK = { label: "Queue next", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")" };
+export const QUEUE_LAST_QUICK = { label: "Queue last", title: "Queue last (Shift+" + QUEUE_LAST_KEY + ")" };
+
+/** The accessible name of a row's more button, for the track titled `title`. */
+export const actionsLabel = (title) => "Actions for " + title;
+
+/** The hint of a row's drag handle: how to use it, or why it is off (`disabledHint`). */
+export const handleTitle = (enabled, disabledHint) => (enabled ? "Drag to reorder" : disabledHint || "");
+
+/**
+ * A track row's accessible name: the track (`title`, by `artist` when there is one) and what a press does: open the
+ * actions, or on a preview row (`previews`) preview the track, or pause or resume it while it is the preview.
+ * @param {{ title: string, artist?: string | null, previews: boolean, previewing: boolean, playing: boolean }} row
+ */
+export function rowLabel({ title, artist, previews, previewing, playing }) {
+  const who = title + (artist ? " by " + artist : "");
+  if (!previews) return who + ". Opens actions.";
+  return who + (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.");
+}
 
 /* ============================================================ track row */
 
@@ -385,7 +405,7 @@ function shown(cell, id, opts) {
 /** The drag handle cell, first in the row of a list that can be reordered; dimmed while it cannot. */
 function handleCell(reorder) {
   const on = reorder.enabled();
-  return h("span", { class: "handle" + (on ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: on ? "Drag to reorder" : reorder.disabledHint || "" }, [icon("drag", "sm")]);
+  return h("span", { class: "handle" + (on ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: handleTitle(on, reorder.disabledHint) }, [icon("drag", "sm")]);
 }
 
 /**
@@ -443,11 +463,11 @@ function resolvedRow(t, opts, index) {
   const current = opts.markCurrent !== false && now === t.hash && !isIdle(store.player);
   const title = trackTitle(t);
   const tech = techLine(t, CELL_FMT); // under the title of a compact row
-  const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
+  const more = h("button", { class: "icon-btn more-btn", "aria-label": actionsLabel(title), "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
   // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
-  const qn = h("button", { class: "qa", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
-  const ql = h("button", { class: "qa", title: "Queue last (Shift+" + QUEUE_LAST_KEY + ")", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
+  const qn = h("button", { class: "qa", title: QUEUE_NEXT_QUICK.title, "aria-label": QUEUE_NEXT_QUICK.label, tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: QUEUE_NEXT_QUICK.label })]);
+  const ql = h("button", { class: "qa", title: QUEUE_LAST_QUICK.title, "aria-label": QUEUE_LAST_QUICK.label, tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: QUEUE_LAST_QUICK.label })]);
   const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" }, [icon("heart", "sm")]);
   const mks = h("span", { class: "mks" });
   const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
@@ -496,7 +516,7 @@ function resolvedRow(t, opts, index) {
       role: "button",
       "aria-keyshortcuts": ROW_KEYS + " " + ROW_ACTION_KEYS,
       "aria-haspopup": activate ? null : "menu",
-      "aria-label": title + (t.artist ? " by " + t.artist : "") + (activate ? (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.") : ". Opens actions."),
+      "aria-label": rowLabel({ title, artist: t.artist, previews: !!activate, previewing, playing }),
     },
     [...(opts.reorder ? [handleCell(opts.reorder)] : []), ...columnsOf(opts).map((c) => shown(cell(c), c.id, opts))],
   );

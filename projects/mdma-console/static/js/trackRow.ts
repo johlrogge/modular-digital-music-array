@@ -12,16 +12,19 @@
 import { type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
 import {
+  actionsLabel,
   CELL_FMT,
+  handleTitle,
   keyPlace,
   PLAY_NOW_QUICK,
   previewAction,
-  QUEUE_LAST_KEY,
-  QUEUE_NEXT_KEY,
+  QUEUE_LAST_QUICK,
+  QUEUE_NEXT_QUICK,
   REORDER_KEYS,
   ROW_ACTION_KEYS,
   ROW_KEYS,
   rowKeyAction,
+  rowLabel,
 } from "./lists.js";
 import { COLUMNS, techLine } from "./trackListLogic.js";
 import { isIdle, LIKED, likeView, markLabel, trackTitle } from "./logic.js";
@@ -257,8 +260,8 @@ function cell(r: RowIn, id: string): View<RowAct> {
           { class: "qas" },
           pv,
           quickButton(r, "now", "qa play-now", "play", "fill sm", PLAY_NOW_QUICK.label, PLAY_NOW_QUICK.title),
-          quickButton(r, "next", "qa", "next-up", "sm", "Queue next", "Queue next (Shift+" + QUEUE_NEXT_KEY + ")"),
-          quickButton(r, "last", "qa", "plus", "sm", "Queue last", "Queue last (Shift+" + QUEUE_LAST_KEY + ")"),
+          quickButton(r, "next", "qa", "next-up", "sm", QUEUE_NEXT_QUICK.label, QUEUE_NEXT_QUICK.title),
+          quickButton(r, "last", "qa", "plus", "sm", QUEUE_LAST_QUICK.label, QUEUE_LAST_QUICK.title),
         ),
       );
     }
@@ -280,7 +283,7 @@ function cell(r: RowIn, id: string): View<RowAct> {
         v("button", {
           type: "button",
           class: "icon-btn more-btn",
-          "aria-label": "Actions for " + r.title,
+          "aria-label": actionsLabel(r.title),
           "aria-haspopup": "menu",
           tabindex: "-1",
           on: { click: { type: "row-open", key, anchor: "more" } },
@@ -297,16 +300,9 @@ function cell(r: RowIn, id: string): View<RowAct> {
 function handle(reorder: { readonly enabled: boolean; readonly hint: string }): View<RowAct> {
   return v(
     "span",
-    { class: "handle" + (reorder.enabled ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: reorder.enabled ? "Drag to reorder" : reorder.hint },
+    { class: "handle" + (reorder.enabled ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: handleTitle(reorder.enabled, reorder.hint) },
     icon("drag"),
   );
-}
-
-/** The row's accessible name: the track, and what a press does. */
-function rowLabel(r: RowIn, c: ListCtx): string {
-  const who = r.title + (r.artist ? " by " + r.artist : "");
-  if (!c.previews) return who + ". Opens actions.";
-  return who + (r.preview.previewing ? ". Previewing. Click to " + (r.playing ? "pause" : "resume") + "." : ". Click to preview.");
 }
 
 /** One track as an li of a ul.trows: lists.js's trackRow, for a track the catalogue can name. */
@@ -325,7 +321,7 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       role: "button",
       "aria-keyshortcuts": keys,
       ...(c.previews ? {} : { "aria-haspopup": "menu" as const }),
-      "aria-label": rowLabel(r, c),
+      "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
       // Where a swipe has the row, signed, for the CSS to translate it by (the gesture slice adds that rule).
       ...(r.swipe ? { style: { "--swipe-dx": (c.quick.dir === "left" ? -r.swipe.dx : r.swipe.dx) + "px" } } : {}),
       on: {
