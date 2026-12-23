@@ -27,7 +27,7 @@ import {
   chooseLevel,
   exportStartText,
   exportView,
-  lostText,
+  followJobView,
   titleOf,
   subLine,
   partLines,
@@ -45,28 +45,10 @@ import {
 } from "./recordingsLogic.js";
 
 const BASE = "/api/recordings";
-const POLL_MS = 1000;
 const MAX_FAILS = 5;
 
 /** A recording's address under the recordings routes. */
 const at = (id, sub) => BASE + "/" + enc(id) + (sub ? "/" + sub : "");
-
-/** Follow a job to its end, telling `show(view)` the line each time. `read` maps an answer to a JobView, `fetch` asks again. Returns the follower (stop it with the page). */
-function follow({ fetch, read, what, show, onDone }) {
-  return followJob({
-    fetch,
-    classify: (answer) => read(answer).kind,
-    intervalMs: POLL_MS,
-    maxFails: MAX_FAILS,
-    onProgress: (a) => show(read(a)),
-    onDone: (a) => {
-      show(read(a));
-      if (onDone) onDone(a);
-    },
-    onFailed: (a) => show(read(a)),
-    onLost: (why) => show({ kind: "lost", text: lostText(why, what) }),
-  });
-}
 
 /** The cover and the lines every recording row starts with. */
 function rowHead(rec, sub) {
@@ -447,7 +429,7 @@ function viewRecordings(root) {
       // What the node says it started is what later statuses are compared with.
       const read = (s) => exportView(s, { preset: status.preset, normalize: status.normalize });
       show(read(status));
-      if (read(status).kind === "progress") stops.push(follow({ fetch: () => api(status.status_url), read, what: "export", show }).stop);
+      if (read(status).kind === "progress") stops.push(followJobView({ fetch: () => api(status.status_url), read, what: "export", show }).stop);
     };
   }
 

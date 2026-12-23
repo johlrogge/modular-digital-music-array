@@ -14,7 +14,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { api, confirmDlg, enc, loadPlaylists, NAME_HINT, NAME_PATTERN, reportFault, route, toast } from "./core.js";
 import { type Failure, isGone, reason } from "./errors.js";
 import { attempt, confirmText, restoreRefused, runRestore } from "./destructive.js";
-import { type Env, followJob } from "./poll.js";
+import type { Env } from "./poll.js";
 import { ago, formatBytes, plural } from "./format.js";
 import { pageHead, reloadAfterBin } from "./lists.js";
 import { failedNote, iconButton, loadingNote, note, sectionHead, sleeve, titleCell } from "./listViews.js";
@@ -41,14 +41,14 @@ import {
   BIN_REFUSALS,
   binSub,
   EMPTY_BIN,
+  followJobView,
   importView,
-  lostText,
   purgeText,
   RECORDING_RESTORE_OWN,
   RESTORE_REFUSED,
   titleOf,
 } from "./recordingsLogic.js";
-import type { ApiRecording, ImportView, RestoreAnswer } from "../../types/api.d.ts";
+import type { ApiRecording, RestoreAnswer } from "../../types/api.d.ts";
 
 /* ------------------------------------------------------------ the playlist restore, for playlist.js too */
 
@@ -97,6 +97,8 @@ type Sections = { readonly [K in Kind]: Section<Lists[K]> };
 export interface Asking {
   readonly text: string;
   readonly sending: boolean;
+  /** How often Restore sent the focus back to it: a new key draws it anew, with the focus. */
+  readonly back: number;
 }
 
 export interface State {
@@ -157,7 +159,9 @@ export type Effect =
   | { type: "restoreRecording"; row: ApiRecording }
   | { type: "purge"; kind: Kind; row: BinnedTrack | BinnedPlaylist | ApiRecording }
   | { type: "empty"; kinds: readonly Kind[] }
-  | { type: "say"; text: string };
+  | { type: "say"; text: string }
+  /** After the draw, the heading takes the focus if the page lost it (a row that had it went). */
+  | { type: "refocus" };
 
 /** The page as it opens: every section loading. */
 export function initial(): Step<State, Effect> {
@@ -239,7 +243,12 @@ export function update(state: State, action: Action): Step<State, Effect> {
       const says = action.kind === "recordings"
         ? Object.fromEntries(Object.entries(state.says).filter(([id]) => action.list.some((r) => (r as ApiRecording).id === id)))
         : state.says;
-      return { state: { ...state, sections: { ...state.sections, [action.kind]: section }, now: action.now, says }, effects: [] };
+      // A row that went may have had the focus: utsikt gives it to a neighbour, and when there is none,
+      // or the focus was already lost (a browser drops it from a button it disables), the heading takes it.
+      const before = listOf(state, action.kind).map((r) => idOf(action.kind, r));
+      const after = new Set(action.list.map((r) => idOf(action.kind, r as BinnedTrack | BinnedPlaylist | ApiRecording)));
+      const effects: Effect[] = before.some((id) => !after.has(id)) ? [{ type: "refocus" }] : [];
+      return { state: { ...state, sections: { ...state.sections, [action.kind]: section }, now: action.now, says }, effects };
     }
     case "readFailed": {
       if (action.at !== state.reads[action.kind]) return stay;
@@ -258,8 +267,9 @@ export function update(state: State, action: Action): Step<State, Effect> {
       if (kind === "playlists") {
         const row = rowOf(state, "playlists", id);
         if (!row) return stay;
-        // Pressed again while it asks: the field is where the name goes.
-        if (state.asking[id]) return stay;
+        // Pressed again while it asks: the field is where the name goes, and it gets the focus back.
+        const ask = state.asking[id];
+        if (ask) return { state: { ...state, asking: { ...state.asking, [id]: { ...ask, back: ask.back + 1 } } }, effects: [] };
         return hold(kind, id, { type: "restorePlaylist", row });
       }
       const row = rowOf(state, "recordings", id);
@@ -286,7 +296,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
     }
     case "taken":
       return {
-        state: { ...state, busy: release("playlists", action.id), asking: { ...state.asking, [action.id]: { text: "", sending: false } } },
+        state: { ...state, busy: release("playlists", action.id), asking: { ...state.asking, [action.id]: { text: "", sending: false, back: 0 } } },
         effects: [],
       };
     case "askTyped": {
@@ -397,7 +407,7 @@ function trackRow(state: State, row: BinnedTrack): View<Action> {
 function askField(id: string, ask: Asking): View<Action> {
   return v(
     "form",
-    { on: { submit: { type: "askSent", id } } },
+    { key: "ask-" + ask.back, on: { submit: { type: "askSent", id } } },
     v("input", {
       class: "newpl",
       type: "text",
@@ -409,7 +419,7 @@ function askField(id: string, ask: Asking): View<Action> {
       "aria-label": "Restore as",
       autocomplete: "off",
       spellcheck: "false",
-      focus: "select-on-create",
+      focus: "on-create",
       on: {
         input: (e) => ({ type: "askTyped", id, text: e.currentTarget.value }),
         keydown: (e) => (e.key === "Escape" ? { type: "askCancelled", id } : null),
@@ -505,13 +515,21 @@ export interface World {
   readonly now?: () => number;
   /** Timers for following an import; the browser's when not given. */
   readonly env?: Env;
+  /** The page's h1, outside the app: the focus goes there when a row that had it went and nothing else took it. */
+  readonly heading: { focus(): void };
+  /** What has the focus when nothing does (the browser's body), besides null. */
+  readonly page: unknown;
 }
+
+/** What a section says when the node answered its list with something that is not one. */
+const NOT_A_LIST = "The node's answer is not a list.";
+
+/** What a restore says that runs on the node with no address to follow it at. */
+const NO_JOB_URL = "Couldn't follow the restore: the node did not say where it runs. Check the bin again in a while.";
 
 /** A binned track's address under the track bin routes. */
 const trackAt = (hash: string, sub?: string) => "/api/bin/tracks/" + enc(hash) + (sub ? "/" + sub : "");
 const RECORDINGS = "/api/recordings";
-const POLL_MS = 1000;
-const MAX_FAILS = 5;
 
 /** What emptying each kind asks of the node. */
 const EMPTY: Record<Kind, () => Promise<unknown>> = {
@@ -575,7 +593,13 @@ export function binPage(body: HostElement, world: World): () => void {
         case "load": {
           const { kind, at } = effect;
           LOADS[kind]().then(
-            (list) => act({ type: "read", kind, at, list: Array.isArray(list) ? list : [], now: now() }),
+            (list) =>
+              act(
+                Array.isArray(list)
+                  ? { type: "read", kind, at, list, now: now() }
+                  // never read as an empty bin: Empty bin would count it as nothing
+                  : { type: "readFailed", kind, at, why: NOT_A_LIST, absent: null },
+              ),
             (error) => act({ type: "readFailed", kind, at, why: reason(error as Failure), absent: kind === "recordings" ? recordingsAbsent(error) : null }),
           ).catch(fail);
           break;
@@ -662,25 +686,19 @@ export function binPage(body: HostElement, world: World): () => void {
             // The audio is copied back from the card: the row says how the import goes, and is held while it runs.
             const first = importView(answer.import);
             act({ type: "restoring", id, text: first.text, running: first.kind === "progress" });
-            if (first.kind !== "progress" || !answer.import_url) return;
+            if (first.kind !== "progress") return;
             const url = answer.import_url;
-            const show = (a: ImportView) => {
-              const view = importView(a);
-              act({ type: "restoring", id, text: view.text, running: view.kind === "progress" });
-            };
-            const follower = followJob({
+            if (!url) {
+              world.say(NO_JOB_URL);
+              return act({ type: "restoring", id, text: first.text, running: false });
+            }
+            const follower = followJobView({
               fetch: () => api(url),
-              classify: (a: ImportView) => importView(a).kind,
-              intervalMs: POLL_MS,
-              maxFails: MAX_FAILS,
+              read: importView,
+              what: "restore",
+              show: (view: { kind: string; text: string }) => act({ type: "restoring", id, text: view.text, running: view.kind === "progress" }),
+              onDone: restored,
               env: world.env ?? null,
-              onProgress: show,
-              onDone: (a: ImportView) => {
-                show(a);
-                restored();
-              },
-              onFailed: show,
-              onLost: (why: Parameters<typeof lostText>[0]) => act({ type: "restoring", id, text: lostText(why, "restore"), running: false }),
             });
             stops.push(follower.stop);
           })().catch(fail);
@@ -723,6 +741,13 @@ export function binPage(body: HostElement, world: World): () => void {
         case "say":
           world.say(effect.text);
           break;
+        case "refocus":
+          // Scheduled after the draw that start() scheduled before running the effects.
+          world.schedule(() => {
+            const active = world.doc.activeElement;
+            if (!gone && (active === null || active === world.page)) world.heading.focus();
+          });
+          break;
       }
     },
   });
@@ -734,7 +759,7 @@ export function binPage(body: HostElement, world: World): () => void {
 
 /** The Bin page; the router calls what it returns when the page is left. */
 function viewBin(root: HTMLElement): () => void {
-  pageHead(root, { href: "#/library", text: "Library" }, "Bin");
+  const heading = pageHead(root, { href: "#/library", text: "Library" }, "Bin").querySelector("h1")!;
   const body = document.createElement("div");
   root.append(body);
   return binPage(body, {
@@ -745,6 +770,8 @@ function viewBin(root: HTMLElement): () => void {
     confirm: confirmDlg,
     library: reloadAfterBin,
     playlists: loadPlaylists,
+    heading,
+    page: document.body,
   });
 }
 

@@ -56,6 +56,10 @@ interface Asked {
 function page() {
   const doc = new FakeDocument();
   const root = doc.createElement("div");
+  // The page's h1 (pageHead, outside the app): the focus goes there when a removed row had it and nothing else does.
+  const heading = doc.createElement("h1");
+  heading.setAttribute("tabindex", "-1");
+  root.insertBefore(heading, null);
   const body = doc.createElement("div");
   root.insertBefore(body, null);
   const draws: (() => void)[] = [];
@@ -74,6 +78,8 @@ function page() {
     playlists: () => (reads.playlists++, Promise.resolve()),
     now: () => NOW,
     env: time.env,
+    heading,
+    page: null,
   });
   const draw = () => draws.splice(0).forEach((d) => d());
   const button = (label: string): FakeElement | undefined =>
@@ -82,6 +88,7 @@ function page() {
   return {
     doc,
     body,
+    heading,
     draw,
     /** Settles and draws. */
     after: async () => {
@@ -336,7 +343,7 @@ Deno.test("bin: a taken name asks Restore as…, a name taken too keeps it open,
     assertEquals(p.said, ["There is already a playlist called “set”. Type another name."]);
     const field = p.field()!;
     assertEquals(p.doc.activeElement === field, true);
-    assertEquals(field.selection, [0, 0]);
+    assertEquals(field.value, ""); // the console never suggests a name
     assertEquals(
       [...field.attributes].sort(),
       [
@@ -352,8 +359,6 @@ Deno.test("bin: a taken name asks Restore as…, a name taken too keeps it open,
       ],
     );
     assertEquals(p.button("Restore “set”")!.getAttribute("aria-expanded"), "true");
-    p.press("Restore “set”"); // pressed again while it asks: the name goes in the field
-    assertEquals(requests(node).length, 1);
 
     p.doc.dispatch(p.form()!, "submit"); // nothing typed: nothing is sent
     field.type("other");
@@ -489,7 +494,220 @@ Deno.test("bin: leaving the page stops following a restore", async () => {
   }
 });
 
+Deno.test("bin: Restore pressed while Restore as… is open puts the focus back in the field, with its text", async () => {
+  const RESTORE = "POST /api/bin/p1/restore";
+  const node = fakeNode({ ...FULL, [RESTORE]: refused(409) });
+  try {
+    const p = page();
+    await p.after();
+    p.press("Restore “set”");
+    await p.after();
+    p.field()!.type("half");
+    p.button("Restore “set”")!.focus(); // the field is left with text in it: it stays
+    p.draw();
+    p.press("Restore “set”");
+    p.draw();
+    assertEquals(p.doc.activeElement === p.field(), true);
+    assertEquals(p.field()!.value, "half");
+    assertEquals(requests(node).length, 1);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bin: an answer that is not a list is a failure: it says so and blocks Empty bin", async () => {
+  const node = fakeNode({ ...FULL, [TRACKS]: ok({ tracks: [] }) });
+  try {
+    const p = page();
+    await p.after();
+    assertEquals(p.shown()[0], ["Tracks", "Couldn't load tracksThe node's answer is not a list."]);
+    assertEquals(p.bar(), []);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+/* ------------------------------------------------------------ the focus after a row goes */
+
+Deno.test("bin: when the row with the focus goes, the focus moves to the next row's Restore", async () => {
+  const RESTORE = "POST /api/bin/tracks/h1/restore";
+  const other = { ...track, hash: "h2", title: "Two" };
+  const node = fakeNode({ ...FULL, [TRACKS]: ok([track, other]), [RESTORE]: ok({}) });
+  try {
+    const p = page();
+    await p.after();
+    p.button("Restore “One – Ann”")!.focus();
+    node.answers[TRACKS] = ok([other]);
+    p.press("Restore “One – Ann”");
+    await p.after();
+    await p.after();
+    assertEquals(p.shown()[0], ["Tracks 01", "TwoAnn · 5 min ago · 2.0 kB · in 2 playlists"]);
+    assertEquals(p.doc.activeElement === p.button("Restore “Two – Ann”"), true);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bin: when the focus was lost while the row's request ran, the heading gets it once the row goes", async () => {
+  const PURGE = "DELETE /api/bin/p1";
+  const node = fakeNode({ ...FULL, [PURGE]: ok({ deleted: true }) }, [PURGE]);
+  try {
+    const p = page();
+    await p.after();
+    p.button("Purge “set”")!.focus();
+    p.press("Purge “set”");
+    p.asked[0]!.yes();
+    p.draw();
+    assertEquals(p.held("Purge “set”"), true);
+    p.button("Purge “set”")!.blur(); // a browser drops the focus of a button it disables
+    node.answers[PLAYLISTS] = ok([]);
+    node.release(PURGE);
+    await p.after();
+    await p.after();
+    assertEquals(p.shown()[1]![0], "Playlists 00");
+    assertEquals(p.doc.activeElement === p.heading, true);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bin: a row that goes while the focus is elsewhere leaves the focus where it is", async () => {
+  const RESTORE = "POST /api/bin/tracks/h1/restore";
+  const node = fakeNode({ ...FULL, [RESTORE]: ok({}) });
+  try {
+    const p = page();
+    await p.after();
+    const elsewhere = p.button("Restore “set”")!;
+    p.press("Restore “One – Ann”");
+    elsewhere.focus();
+    node.answers[TRACKS] = ok([]);
+    await p.after();
+    await p.after();
+    assertEquals(p.shown()[0]![0], "Tracks 00");
+    assertEquals(p.doc.activeElement === elsewhere, true);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+/* ------------------------------------------------------------ the recordings' restore */
+
+Deno.test("bin: a recording restore the node refuses with a 409 says so and releases the row", async () => {
+  const node = fakeNode({ ...FULL, "POST /api/recordings/r1/restore": refused(409) });
+  try {
+    const p = page();
+    await p.after();
+    p.press("Restore “Live”");
+    await p.after();
+    assertEquals(p.said, ["The node could not restore that recording right now."]);
+    assertEquals([p.held("Restore “Live”"), p.held("Empty bin")], [false, false]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bin: a recording that was not purged is restored at once and read again", async () => {
+  const node = fakeNode({
+    ...FULL,
+    "POST /api/recordings/r1/restore": ok({ ...recording, state: "active", restoring: false, import_url: null, import: null }),
+  });
+  try {
+    const p = page();
+    await p.after();
+    node.answers[RECORDINGS] = ok([]);
+    p.press("Restore “Live”");
+    await p.after();
+    assertEquals(p.said, ["Restored “Live”"]);
+    assertEquals(p.shown()[2]![0], "Recordings 00");
+    assertEquals(p.time.waiting(), 0);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("bin: a restore import that fails, or is lost, says why in the row and releases it", async () => {
+  const running = { state: "running", restoring: true, text: "Copying" };
+  for (
+    const [answer, text] of [
+      [ok({ state: "failed", restoring: true, failed: "The card was removed." }), "The card was removed."],
+      [ok({ state: "running", restoring: false }), "Another job took the node's slot. Check the bin and try again."],
+      [refused(404), "The node no longer has that restore. Start it again."],
+    ] as const
+  ) {
+    const node = fakeNode({
+      ...FULL,
+      "POST /api/recordings/r1/restore": { status: 202, body: { ...recording, restoring: true, import_url: "/api/recordings/import", import: running } },
+      "GET /api/recordings/import": answer,
+    });
+    try {
+      const p = page();
+      await p.after();
+      p.press("Restore “Live”");
+      await p.after();
+      assertEquals(p.held("Restore “Live”"), true);
+      await p.time.pass(1000);
+      p.draw();
+      assertEquals(p.body.all("div").find((d) => d.getAttribute("role") === "status")!.text, text);
+      assertEquals([p.held("Restore “Live”"), p.held("Empty bin")], [false, false]);
+      assertEquals(p.time.waiting(), 0);
+      assertEquals(p.said, []);
+      assertEquals(p.reports(), []);
+    } finally {
+      node.restore();
+    }
+  }
+});
+
+Deno.test("bin: a restore that runs with no job to follow says so and releases the row", async () => {
+  const running = { state: "running", restoring: true, text: "Copying" };
+  const node = fakeNode({
+    ...FULL,
+    "POST /api/recordings/r1/restore": { status: 202, body: { ...recording, restoring: true, import_url: null, import: running } },
+  });
+  try {
+    const p = page();
+    await p.after();
+    p.press("Restore “Live”");
+    await p.after();
+    assertEquals(p.said, ["Couldn't follow the restore: the node did not say where it runs. Check the bin again in a while."]);
+    assertEquals(p.body.all("div").find((d) => d.getAttribute("role") === "status")!.text, "Copying");
+    assertEquals([p.held("Restore “Live”"), p.held("Empty bin")], [false, false]);
+    assertEquals(p.time.waiting(), 0);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
 /* ------------------------------------------------------------ purge and empty */
+
+Deno.test("bin: a track purge the node refuses says why and keeps the row", async () => {
+  const node = fakeNode({
+    ...FULL,
+    "DELETE /api/bin/tracks/h1": refused(500, { error: "x", reason: "purge_failed", message: "disk full", done: { deleted: 0, freed: 0 } }),
+  });
+  try {
+    const p = page();
+    await p.after();
+    p.press("Purge “One – Ann”");
+    p.asked[0]!.yes();
+    await p.after();
+    await p.after();
+    assertEquals(p.said, ["The purge stopped after 0 tracks (0 B): disk full. Run it again to finish."]);
+    assertEquals(p.shown()[0]![0], "Tracks 01");
+    assertEquals(p.held("Purge “One – Ann”"), false);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
 
 Deno.test("bin: Purge asks first; Cancel sends nothing, OK purges, says what it freed and reads again", async () => {
   const PURGE = "DELETE /api/bin/tracks/h1";
@@ -503,10 +721,14 @@ Deno.test("bin: Purge asks first; Cancel sends nothing, OK purges, says what it 
       "The audio file (2.0 kB) is deleted for good and cannot be undone. It is in 2 playlists; those lines will show as unavailable.",
       "Purge",
     ]]);
-    await p.after(); // Cancel: the confirm never calls yes
+    // Cancel: the confirm never calls yes. Nothing is sent, and asking held nothing: every button gives again.
+    await p.after();
     assertEquals(requests(node), []);
+    assertEquals(p.body.all("button").filter((b) => b.getAttribute("disabled") !== null).length, 0);
+    p.press("Purge “One – Ann”");
+    assertEquals(p.asked.length, 2);
     node.answers[TRACKS] = ok([]);
-    p.asked[0]!.yes();
+    p.asked[1]!.yes();
     await p.after();
     assertEquals(requests(node), [["DELETE /api/bin/tracks/h1", null]]);
     assertEquals(p.said, ["Purged “One – Ann”: freed 2.0 kB"]);
