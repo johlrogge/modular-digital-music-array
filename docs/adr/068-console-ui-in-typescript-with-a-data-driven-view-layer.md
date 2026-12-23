@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). D1-D5 in §9 are accepted (the operator said so on 2026-12-21); D6-D9 are the architect's recommendations: proposed, pending Joakim. Amended 2026-12-21 (view layer in utsikt).
+Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). D1-D5 in §9 are accepted (the operator said so on 2026-12-21); D6-D9 were decided by Joakim on 2026-12-23 (Ludwig questions 537-540): D7 and D8 as proposed, D6 and D9 not. Amended 2026-12-21 (view layer in utsikt).
 
 - **Supersedes:**
   - ADR-040 Decision 1, its "no build step" half only ("The front end stays vanilla JS with no build step"). The rest of Decision 1 stands: view models are computed in Rust.
@@ -11,7 +11,6 @@ Proposed, 2026-12-19. Points marked **Decided** are Joakim's (2026-12-19). D1-D5
   - ADR-049 Context ("JS is vanilla with no build step", under "Constraints already in force").
   - ADR-049 §6 (host v1 stays; host v2 adds `host.ui`, D8, slice S4).
   - ADR-049 §4 (plugin pages on the framework, #243, S4).
-  - ADR-067 §1, if D6 is accepted (the editor becomes a page, not a mode).
 - **Keeps:** ADR-040 Decisions 1 (server view models), 3 (drift tests) and 4 (no import-time DOM); ADR-056 (tests in memory); ADR-067 §9 (keyboard rule).
 - **Builds on:** ADR-040, ADR-049, ADR-056, ADR-067.
 
@@ -105,7 +104,7 @@ ADR-067 §9 holds: no frequent action on `[ ] { } \ | ~` or backtick. A key bind
   - `scan_imports` needed no change: it accepts what esbuild prints.
 - **S1 (done):** utsikt v0.2.1 is in the console, with Settings > Speakers (`speakers.ts`) as the first consumer. Settings > Updates is next.
 - **S3:** menus and dialogs move onto the overlay stack, behind a shim compatible with today's callers.
-- **S2:** the editor becomes an App, and a page at `#/edit/<hash>` with Back (D6). This comes after the editor's first usable release, and after S3 if D7 applies.
+- **S2:** the editor becomes an App, and stays a mode, not a page (D6). This comes after the editor's first usable release, and after S3 if D7 applies.
 - **S4:** plugin pages (#243, amends ADR-049 §4); a keymap registry with conflict detection and user rebinding (D9); host v2 `host.ui` (D8). Host v1 stays supported.
 - **S5:** the remaining files convert as they are touched.
 
@@ -113,7 +112,7 @@ ADR-067 §9 holds: no frequent action on `[ ] { } \ | ~` or backtick. A key bind
 
 Plugin `console/` directories stay `.js`. The ADR-049 §5 validator and plugin size cap are unchanged until S4 decides how plugin sources are emitted.
 
-### 9. Decisions (recommendation first; D1-D5 accepted 2026-12-21, D6-D9 proposed, pending Joakim)
+### 9. Decisions (D1-D5 accepted 2026-12-21, D6-D9 decided 2026-12-23)
 
 | # | Question | Proposed |
 |---|----------|----------|
@@ -122,10 +121,10 @@ Plugin `console/` directories stay `.js`. The ADR-049 §5 validator and plugin s
 | D3 | Import specifiers | `./x.js` with Deno sloppy imports |
 | D4 | View syntax | Typed `h()`, not literal tuples |
 | D5 | Event handlers | Pure `(event) → action` extractors allowed |
-| D6 | The editor's place | A page at `#/edit/<hash>` with Back (amends ADR-067 §1) |
+| D6 | The editor's place | Stays a mode (ADR-067 §1 unchanged). Proposed was a page at `#/edit/<hash>` with Back; Joakim: "No, keep it a mode" |
 | D7 | S2/S3 order | S3 before S2 if focus loss hurts |
 | D8 | Plugins | The view layer exposed as host v2 `host.ui`, in S4 |
-| D9 | User keybindings | Stored per browser |
+| D9 | User keybindings | Stored on the node, shared by all browsers. Proposed was per browser |
 
 ## Alternatives considered
 
