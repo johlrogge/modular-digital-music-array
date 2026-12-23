@@ -1,0 +1,23 @@
+---
+status: open
+---
+
+# The confirm dialog on utsikt's overlay stack
+
+Part of #262 (the console's web UI on utsikt), slice S3a of ADR-068 §7. Designed by the architect (2026-12-23).
+
+One small utsikt App, the overlay layer, in a new `static/js/overlays.ts`, mounted on a `<div id="overlays">` at the end of `templates/app.html`'s body, outside `#app, #player, #fsheet` (the editor makes those inert). It replaces the static `#confirm`. `core.js`'s `confirmDlg(title, text, ok, fn, opts)` keeps its signature and dispatches into the App, so every caller (pages, `destructive.js`, `host.js`'s plugin API, utsikt pages' `world.confirm`) is untouched.
+
+- The drawn dialog keeps `id="confirm"` and `role="alertdialog"`, so `typing()`, the CSS and `editor.js`'s `overlayOnTop` keep working. The beat grid editor is not touched.
+- State: `{ confirm: Confirm | null, next: number }`; every close carries the overlay's id, so a stale close does nothing. Callers' callbacks are returned as effects, never called by `update`. A second confirm replaces the first and answers it "no" (`onCancel`), as today.
+- Esc stays the shim's: one capture-phase keydown listener, from a pure `escape(state)`, which stops propagation so nothing behind sees it. Tab trapping is utsikt's.
+- Focus back to the opener on close is the shim's own effect (`restoreTarget`/`closeFocus` move from `core.js`), since utsikt only returns focus inside its root.
+- `inert` on the page behind is left out until S2: the backdrop blocks the mouse and the Tab trap covers the keyboard.
+
+What changes for the user: Tab stays inside the dialog, and focus returns to the button that opened it. Focus still starts on Cancel; Esc and the backdrop behave as today.
+
+## Done when
+
+- Tests in `tests-js/overlays.test.ts`: Cancel focused on open; OK calls `fn` once and never `onCancel`; Esc calls `onCancel` once; a confirm over a confirm answers the first no; Tab wraps; focus back to the opener; `escape(state)`. `host.test.js` keeps its promise test.
+- `just check`, `just test`, `just lint` pass; the JS budget raised to the measured size (about +1 KiB).
+- On stage2 (devops): Queue > Clear (more than 5 songs) with Cancel, Esc and OK; Updates' Update all Cancel; Bin delete-forever Cancel; Add music remove of a test file; Tab cycles; Esc returns focus to the button; `#overlays > #confirm` exists and no static `#confirm` is left.
