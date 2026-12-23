@@ -40,7 +40,7 @@ function queued(hashes: string[]): void {
 }
 
 /** The row of the panel at queue index `at`. */
-const rowAt = (at: number) => panel.querySelector('li[data-at="' + at + '"] .trow');
+const rowAt = (at: number) => lists.rowAt(panel, at) as El | null;
 const active = () => doc.activeElement as El | null;
 const toastText = () => doc.querySelector("#toast-msg")!.textContent;
 
