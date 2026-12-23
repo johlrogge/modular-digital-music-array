@@ -25,4 +25,5 @@ What changes for us, from utsikt's `UPDATING.md`:
 ## Checked
 
 - On stage2 (by devops): console v0.67.1 deployed to mdma-stage2 (asset tag 7125981c), HTTP 200; `/player/audio-outputs` and `/player/audio-output` answer. Headless chromium over DevTools rendered #/settings/speakers with the iFi button `aria-pressed=true` and no console errors.
-- Not checked: the focus across a redraw from outside. Stage2 has one speaker, and the page has no text field.
+- Not checked on stage2, because it has one audio output: switch, toast, and the focus across a redraw from outside (the page has no text field). They are covered by the in-memory tests in `tests-js/speakers.test.ts`.
+- Not checked on hardware: the error report (`console.error` and a toast, a7553286), since the stage2 build is from before it. It only fires on an error; the in-memory test shows the path runs.
