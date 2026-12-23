@@ -31,4 +31,4 @@ On stage2 by devops, 2026-12-23: the branch at 0b689815. No JS errors.
 - Sleeves elsewhere are unchanged, in light and dark.
 - Stage2's state was byte-identical afterwards.
 
-Not checked on stage2: the recording rows (none in the bin there).
+Not checked on stage2: the recording rows (none in the bin there), and where the focus goes after a Purge or Restore on the review fixes (0fb56b13): the h1 refocus when a disabled button lost the focus is checked only in tests.

@@ -1,5 +1,5 @@
 // @ts-check
-// What the recordings pages decide and say, with no page: which preset to offer, how an export or a
+// What the recordings pages decide and say, with no page (except `followJobView`, which runs a poll through poll.js): which preset to offer, how an export or a
 // restore job reads against what was asked, the refusals of the bin routes in words, and the lines
 // of a row. Pure: recordings.js is the thin DOM view over it. Tested in tests-js/recordings.test.js.
 import { failure } from "./errors.js";
