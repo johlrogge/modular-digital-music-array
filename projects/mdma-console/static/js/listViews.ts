@@ -28,6 +28,15 @@ export function sectionHead<A extends Tagged>(title: string): View<A> {
   return v("div", { class: "section-head" }, v("h2", {}, title));
 }
 
+/**
+ * A button that gives `pressed`, to copy `text`: clipboard.js's `copyButton` as a view. Its label is the
+ * button's words; the screen reader hears the text it copies too.
+ */
+export function copyButton<A extends Tagged>(text: string, pressed: A, label = "Copy"): View<A> {
+  const v = viewsOf<A>();
+  return v("button", { class: "btn", type: "button", "aria-label": label + ": " + text, on: { click: pressed } }, label);
+}
+
 /** A row's title, and a smaller line below it when there is one. */
 export function titleCell<A extends Tagged>(title: string, sub: View<A> | null): View<A> {
   const v = viewsOf<A>();
