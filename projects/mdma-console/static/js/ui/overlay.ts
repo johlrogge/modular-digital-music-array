@@ -1,4 +1,4 @@
-// Copied from utsikt v0.7.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.7.1. Change it there, not here. To update, read UPDATING.md there.
 // Menus and dialogs, as state: the page's view marks an element as an overlay, and says
 // which action closes it. The renderer keeps the open ones in a stack, in the order they
 // were opened. Esc closes the top one, Tab stays inside a modal, a click outside a menu

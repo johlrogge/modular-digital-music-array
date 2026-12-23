@@ -1,4 +1,4 @@
-// Copied from utsikt v0.7.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.7.1. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -178,6 +178,18 @@ export class FakeDocument implements HostDocument {
       type,
       listener,
     });
+  }
+
+  removeEventListener(
+    type: string,
+    listener: (event: Event) => void,
+    options?: { capture: true },
+  ): void {
+    const list = options?.capture ? this.capturing : this.listeners;
+    const at = list.findIndex((l) =>
+      l.type === type && l.listener === listener
+    );
+    if (at >= 0) list.splice(at, 1);
   }
 
   /**

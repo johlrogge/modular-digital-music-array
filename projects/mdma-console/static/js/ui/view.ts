@@ -1,4 +1,4 @@
-// Copied from utsikt v0.7.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.7.1. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
