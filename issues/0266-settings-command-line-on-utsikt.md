@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Settings > Command line on utsikt
@@ -16,3 +16,7 @@ On the model of `speakers.ts` and `updates.ts` (state, pure `update`, pure `view
 
 - Tests: macOS, Linux and an unsupported platform; pinned and unpinned builds; a copy press copies and toasts, and a failed copy says so.
 - `just check`, `just test`, `just lint` pass; the page renders on stage2 (devops).
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from feature/theme-utsikt (asset tag 8b8313ef), headless chromium over DevTools, no console errors. Linux x86_64 commands pinned to v0.67.1 with `--node mdma-stage2`, copy shows "Command copied", manual download links point at the v0.67.1 release.

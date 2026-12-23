@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 needs: [utsikt#15]
 ---
 
@@ -15,3 +15,7 @@ utsikt v0.7.1 has no `dl`, `dt` or `dd`, which the page's `dl.kv` uses: utsikt#1
 
 - Tests: loading, the Bandcamp line, a failed Bandcamp status, broken extensions, leaving before an answer.
 - `just check`, `just test`, `just lint` pass; the page renders on stage2 (devops).
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from feature/theme-utsikt (asset tag 8b8313ef), headless chromium over DevTools, no console errors. Node, console version and the Bandcamp line ("Signed in · 0 active · …") render; no broken extensions.

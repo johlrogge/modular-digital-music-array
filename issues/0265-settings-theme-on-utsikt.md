@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 needs: [264]
 ---
 
@@ -13,3 +13,7 @@ On the model of `speakers.ts` and `updates.ts` (state, pure `update`, pure `view
 
 - Tests: the current theme is pressed; a press applies and stores it.
 - `just check`, `just test`, `just lint` pass; on stage2 (devops) the theme changes and survives a reload.
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from feature/theme-utsikt (asset tag 8b8313ef), headless chromium over DevTools, no console errors. Light sets `data-theme=light`, focus stays on the button, and it survives a reload; Dark removes it again.

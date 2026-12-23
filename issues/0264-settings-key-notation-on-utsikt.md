@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Settings > Key notation on utsikt
@@ -14,3 +14,7 @@ The segmented control (`segmented` in `lists.js`, a `div.seg role=group` of butt
 
 - Tests: the current choice is pressed; a press stores it and moves the pressed state; focus stays on the pressed button.
 - `just check`, `just test`, `just lint` pass; the page works on stage2 (devops), and a key shown elsewhere follows the choice.
+
+## Checked
+
+On stage2 by devops, 2026-12-23: console 0.67.1 from feature/theme-utsikt (asset tag 8b8313ef), headless chromium over DevTools, no console errors. Camelot pressed with real mouse events: it is pressed, focus stays, the library list shows Camelot keys; set back to Musical. Not checked: the Up next panel's Key column, since the queue was empty (covered by `queueCount.test.js` and `notation.test.js`).
