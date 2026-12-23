@@ -32,12 +32,19 @@ export async function copyText(text) {
 }
 
 /**
+ * What the toast says after a copy: `done` when it worked.
+ * @param {boolean} ok
+ * @param {string} [done]
+ */
+export const copySaid = (ok, done = "Copied") => (ok ? done : "Couldn't copy, select the command and copy it by hand");
+
+/**
  * Copy `text` and say how it went in a toast.
  * @param {string} text
  * @param {string} [done] what the toast says on success
  */
-export async function copyWithToast(text, done = "Copied") {
-  toast((await copyText(text)) ? done : "Couldn't copy, select the command and copy it by hand");
+export async function copyWithToast(text, done) {
+  toast(copySaid(await copyText(text), done));
 }
 
 /**
