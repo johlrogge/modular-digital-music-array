@@ -26,6 +26,7 @@ const MODULES = {
   queue: () => import("../static/js/queue.js"),
   historyLogic: () => import("../static/js/historyLogic.js"),
   trackList: () => import("../static/js/trackList.js"),
+  trackRow: () => import("../static/js/trackRow.ts"),
   trackListLogic: () => import("../static/js/trackListLogic.js"),
   collections: () => import("../static/js/collections.js"),
   binLogic: () => import("../static/js/binLogic.js"),

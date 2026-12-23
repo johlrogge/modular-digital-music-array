@@ -1,0 +1,88 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// What a key pressed in a track row does, as a value (#274): lists.js's DOM rows and trackRow.ts's
+// utsikt rows both ask rowKeyAction, so the two can't answer a key differently. Pure: a key is its
+// fields, and where it was pressed is a word.
+import { assertEquals } from "./fakeNode.ts";
+import { ownsKey, rowKeyAction } from "../static/js/lists.js";
+
+type Held = { shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean; repeat?: boolean };
+const press = (key: string, held: Held = {}) => ({ key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, ...held });
+type Ctx = Parameters<typeof rowKeyAction>[1];
+const onRow: Ctx = { place: "row", previews: false, reorder: false, macros: ["banger", "warmup"] };
+const act = (key: string, held: Held = {}, ctx: Partial<Ctx> = {}) => rowKeyAction(press(key, held), { ...onRow, ...ctx });
+
+Deno.test("rowKeyAction: Enter opens the menu, Shift+Enter plays now, Space opens it on a plain row", () => {
+  assertEquals(act("Enter"), { type: "open" });
+  assertEquals(act("Enter", { shiftKey: true }), { type: "play-now" });
+  assertEquals(act(" "), { type: "open" });
+});
+
+Deno.test("rowKeyAction: Space on a preview row is the page's (play or pause), not the row's", () => {
+  assertEquals(act(" ", {}, { previews: true }), null);
+  assertEquals(act("Enter", {}, { previews: true }), { type: "open" });
+});
+
+Deno.test("rowKeyAction: P previews and E opens the editor, in either case; with Shift they are not", () => {
+  for (const k of ["p", "P"]) assertEquals(act(k), { type: "preview" });
+  for (const k of ["e", "E"]) assertEquals(act(k), { type: "edit" });
+  assertEquals(act("P", { shiftKey: true }), null);
+  assertEquals(act("E", { shiftKey: true }), null);
+});
+
+Deno.test("rowKeyAction: Shift+N and Shift+L queue next and last; bare n and l do nothing", () => {
+  assertEquals(act("N", { shiftKey: true }), { type: "queue", which: "next" });
+  assertEquals(act("L", { shiftKey: true }), { type: "queue", which: "last" });
+  assertEquals(act("n"), null);
+  assertEquals(act("l"), null);
+});
+
+Deno.test("rowKeyAction: M likes, Shift+1..9 set the node's macro marks in their order", () => {
+  assertEquals(act("m"), { type: "mark", mark: "liked" });
+  // The physical digit key, whatever symbol the layout gives it with Shift.
+  const digit = (code: string) => rowKeyAction({ ...press('"', { shiftKey: true }), code }, onRow);
+  assertEquals(digit("Digit2"), { type: "mark", mark: "warmup" });
+  assertEquals(digit("Digit3"), null); // no third macro
+});
+
+Deno.test("rowKeyAction: Shift+Up / Shift+Down preview the row above or below, on a preview row only", () => {
+  assertEquals(act("ArrowUp", { shiftKey: true }, { previews: true }), { type: "preview-step", step: -1 });
+  assertEquals(act("ArrowDown", { shiftKey: true }, { previews: true }), { type: "preview-step", step: 1 });
+  assertEquals(act("ArrowDown", { shiftKey: true }), null);
+});
+
+Deno.test("rowKeyAction: a held key that plays, previews, edits or marks is taken but does nothing again", () => {
+  for (const [k, held] of [["Enter", { shiftKey: true }], ["p", {}], ["e", {}], ["m", {}]] as const) {
+    assertEquals([k, act(k, { ...held, repeat: true })], [k, { type: "repeat" }]);
+  }
+  // A held Enter opens the menu as before; a held Shift+N is not a queue request (each one adds the track again).
+  assertEquals(act("Enter", { repeat: true }), { type: "open" });
+  assertEquals(act("N", { shiftKey: true, repeat: true }), null);
+});
+
+Deno.test("rowKeyAction: Alt+Up / Alt+Down move the row while the list can be reordered, else nothing", () => {
+  assertEquals(act("ArrowUp", { altKey: true }, { reorder: true }), { type: "move", step: -1 });
+  assertEquals(act("ArrowDown", { altKey: true }, { reorder: true }), { type: "move", step: 1 });
+  assertEquals(act("ArrowUp", { altKey: true }), null);
+});
+
+Deno.test("rowKeyAction: Ctrl, Alt and Meta make a key the browser's or the system's, not the row's", () => {
+  for (const mod of ["ctrlKey", "altKey", "metaKey"] as const) {
+    for (const k of ["Enter", "p", "e", "m"]) assertEquals([mod, k, act(k, { [mod]: true })], [mod, k, null]);
+  }
+});
+
+Deno.test("rowKeyAction: on a button inside the row the letters are the row's, Enter and Space press the button", () => {
+  const ctx = { place: "control" } as const;
+  assertEquals(act("e", {}, ctx), { type: "edit" });
+  assertEquals(act("N", { shiftKey: true }, ctx), { type: "queue", which: "next" });
+  assertEquals(act("Enter", {}, ctx), null);
+  assertEquals(act(" ", {}, ctx), null);
+  assertEquals(act("e", {}, { place: "outside" }), null);
+});
+
+Deno.test("ownsKey: the row's own keys, by where they were pressed", () => {
+  assertEquals([ownsKey("row", "Enter"), ownsKey("row", " "), ownsKey("row", "e")], [true, true, true]);
+  assertEquals([ownsKey("control", "Enter"), ownsKey("control", " "), ownsKey("control", "e")], [false, false, true]);
+  assertEquals([ownsKey("outside", "e"), ownsKey("outside", "Enter")], [false, false]);
+});

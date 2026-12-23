@@ -1,9 +1,14 @@
 // utsikt's in-memory DOM (ui/dom.ts) grown to what the DOM-world rows need: trackList.js, lists.js's
 // rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
 // [attr], [attr="value"] and :focus-within, joined by spaces or listed with commas. Nothing is laid out
-// (every box is 0 by 0), frames and timers run only when the test says, and the page watchers
+// (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
 // (MutationObserver) are told by `mutated()`, as a browser would after a change.
-import { FakeDocument, FakeElement, FakeText } from "./ui/dom.ts";
+import { FakeDocument, FakeElement, FakeStyle, FakeText } from "./ui/dom.ts";
+
+/** utsikt's custom properties, plus the plain ones (`opacity`, `transform`) the DOM-world rows write. */
+class PageStyle extends FakeStyle {
+  [prop: string]: unknown;
+}
 
 type Compound = { tag: string | null; id: string | null; classes: string[]; attrs: [string, string | null][]; focusWithin: boolean };
 
@@ -50,7 +55,7 @@ export class Txt extends FakeText {
 
 export class El extends FakeElement {
   [prop: string]: unknown;
-  readonly style: Record<string, unknown> = { setProperty(k: string, v: string) { this[k] = v; } };
+  override readonly style: PageStyle = new PageStyle();
   readonly classList = {
     contains: (k: string) => this.#classes().includes(k),
     add: (...ks: string[]) => this.#setClasses([...new Set([...this.#classes(), ...ks])]),
@@ -158,17 +163,11 @@ export class El extends FakeElement {
   querySelector(selector: string): El | null {
     return this.querySelectorAll(selector)[0] ?? null;
   }
-  getBoundingClientRect() {
-    return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
-  }
   get clientWidth(): number {
     return 0;
   }
   override focus(_options?: FocusOptions): void {
     super.focus();
-  }
-  blur(): void {
-    if (this.doc.activeElement === this) this.doc.activeElement = null;
   }
   scrollIntoView(): void {}
 }

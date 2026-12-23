@@ -106,13 +106,17 @@ export function titleCell<A extends Tagged>(title: string, sub: View<A> | null, 
 /**
  * art.js's sleeve as a view: the placeholder for `name` (its colours as `--art-bg`, which the CSS
  * paints), with the real cover on top when there is one. A cover that fails to load gives `failed`,
- * and the placeholder shows once the state drops it.
+ * and the placeholder shows once the state drops it. `data` are its data-* attributes (a row's `data-col`).
  */
-export function sleeve<A extends Tagged>(name: string, cover: { readonly src: string; readonly failed: A } | null): View<A> {
+export function sleeve<A extends Tagged>(
+  name: string,
+  cover: { readonly src: string; readonly failed: A } | null,
+  data: { readonly [name: `data-${string}`]: string } = {},
+): View<A> {
   const v = viewsOf<A>();
   return v(
     "div",
-    { class: "art", "aria-hidden": "true", style: { "--art-bg": artBg(name) } },
+    { ...data, class: "art", "aria-hidden": "true", style: { "--art-bg": artBg(name) } },
     initials(name),
     cover ? v("img", { src: cover.src, alt: "", loading: "lazy", on: { error: cover.failed } }) : null,
   );

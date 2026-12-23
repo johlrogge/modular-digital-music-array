@@ -13,17 +13,15 @@
 import { h, store, onView } from "./core.js";
 import { sortTracks } from "./logic.js";
 import { browserStorage } from "./storage.js";
-import { chord } from "./keys.js";
 import { captureDrag } from "./pointer.js";
-import { pagedList, emptyNote, addKeys, setRove, rowFocus, rowOwnsKey, rowRove, rowsOfKey, STEP } from "./lists.js";
+import { pagedList, emptyNote, addKeys, setRove, rowFocus, keyPlace, rowKeyAction, rowRove, rowsOfKey, REORDER_KEYS } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
 import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, MAX_PX } from "./trackListLogic.js";
 
 /** How far one arrow key press moves a column's edge, in px. */
 const KEY_STEP = 8;
-/** What a reorderable row answers to besides the row keys (aria-keyshortcuts), and the menu's two moves. */
-const REORDER_KEYS = "Alt+ArrowUp Alt+ArrowDown";
-const ALT_STEP = { "Alt+ArrowUp": STEP.ArrowUp, "Alt+ArrowDown": STEP.ArrowDown };const MOVE_ITEMS = [
+/** The menu's two moves (the keys are lists.js's REORDER_KEYS). */
+const MOVE_ITEMS = [
   [-1, "up", "Move up (Alt+↑)"],
   [1, "down", "Move down (Alt+↓)"],
 ];
@@ -112,10 +110,10 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
     raf = requestAnimationFrame(tick);
   });
   row.addEventListener("keydown", (e) => {
-    const step = ALT_STEP[chord(e)];
-    if (!rowOwnsKey(e, row) || !step || !reorder.enabled()) return;
+    const key = rowKeyAction(e, { place: keyPlace(e.target, row), reorder: reorder.enabled() });
+    if (!key || key.type !== "move") return;
     const at = items().indexOf(li);
-    const to = stepTarget(at, step, items().length);
+    const to = stepTarget(at, key.step, items().length);
     if (to === null) return;
     e.preventDefault();
     reorder.onMove(...moveTargets(rows, at, to), { focus: true });

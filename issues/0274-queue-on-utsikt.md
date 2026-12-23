@@ -30,3 +30,11 @@ Joakim approved (Ludwig questions 789, 794): track rows become utsikt views, one
 Gestures are utsikt's way, not page code writing on its nodes (Joakim, 794): a gesture is state; pointer events give actions through pure handlers that capture the pointer; continuous values live in the state and the view draws them; observers are utsikt events; autoscroll is an effect. utsikt#34 (focusable rows, button attributes) gates S1; #35 (pointer events, swipe), #36 (separators), #37 (size and visibility), #38 (Esc cancels a gesture), #39 (drag to reorder) gate the gestures. Rows keep varying heights: the list's handler reads its children's rects for the drop position (utsikt's option (a), pending Joakim's answer there).
 
 Measure on stage2 (approved): fill Up next through the real edit route at 60, stage2's library count, 1,000 and 10,000, then restore; 20 runs each of a first draw, a no-change redraw, a one-row change and an Alt-move, median and p95, against today's rows; utsikt's `memo` (utsikt#33) if a redraw's p95 is over 16 ms at the largest count a user reaches.
+
+Shared row built (2026-12-23, `feature/track-row`; Joakim, Ludwig question 807: the row now, Up next onto it once utsikt's gestures land): utsikt v0.15.0, `trackRow.ts` (`trackRow(RowIn, ListCtx)`, keyed `hash#nth`, frozen `RowIn` kept by `stableRow`, swipe, drag and row heights from the state), and `rowKeyAction` in `lists.js` for both rows. Nothing imports `trackRow.ts` yet; the parity tests in `trackRow.test.ts` draw tracks both ways and find only the approved differences, plus `type="button"`, which utsikt requires.
+
+Before Up next switches onto `trackRow.ts` (from the review of `feature/track-row`):
+
+- The row's keydown handler calls `event.preventDefault()` inside an utsikt handler, which is impure, and it stops Alt+Up on the first row (and Alt+Down on the last), where the DOM row lets the key through. Settle it first: through utsikt (asked), or with the row's index and the list's length in the context, so that `rowKeyAction` gives null at the edge.
+- A click on a button inside an utsikt row also reaches the document (utsikt doesn't stop it; the row's own handler ignores it). Check that no click listener on the document outside utsikt reacts to it.
+- Unavailable lines and `opts.end` buttons aren't drawn yet. History and playlists need them; Up next doesn't.

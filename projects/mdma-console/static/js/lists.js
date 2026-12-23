@@ -8,7 +8,7 @@ import { setFocusHome, $$, albumHref, artistHref, goToItems, paintToggle, fill, 
 import { restoreTarget } from "./overlays.js";
 import { conflictCurrent, reason } from "./errors.js";
 import { exclusive, loader } from "./flow.js";
-import { noModifiers } from "./keys.js";
+import { chord, noModifiers } from "./keys.js";
 import { SETTINGS_LINK } from "./links.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
@@ -121,6 +121,8 @@ function editFrom(anchor, track) {
  * What Preview (P) does to `track`, from the player as it is: start the preview, or, when this track
  * is the one previewing, pause or resume it. One rule for every menu, row and key. Sends nothing.
  * `previewing` says whether this track is the preview now.
+ * @param {{ hash: string, title?: string | null }} track
+ * @param {import("../../types/api.d.ts").ApiPlayer & { preview?: unknown }} [player]
  */
 export function previewAction(track, player = store.player) {
   const is = (previewing, icon, verb, run) => ({ previewing, icon, verb, label: verb + " (" + PREVIEW_KEY + ")", run });
@@ -142,8 +144,8 @@ export function trackMenuItems(anchor, track, extra) {
   // An item whose request is still pending is disabled and aria-busy: a second choice would queue the track again.
   const busy = (action) => queueBusy(set, action);
   items.push(["play", "Play now", () => actions.playNow(set, label), "primary", busy("now"), busy("now")]);
-  items.push(["next-up", "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
-  items.push(["plus", "Queue last (Shift+" + QUEUE_LAST_KEY + ")", () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
+  items.push(["next-up", QUEUE_NEXT_QUICK.title, () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
+  items.push(["plus", QUEUE_LAST_QUICK.title, () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
   items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
   items.push(previewItem(track)); // in every track menu: it never touches Up next (ADR-031 A6)
   items.push(["sliders", "Open in editor (" + EDIT_KEY + ")", () => editFrom(anchor, track)]);
@@ -293,14 +295,60 @@ export function playlistMenu(anchor, tracks, label) {
 export const enterAction = (shiftKey) => (shiftKey ? "play-now" : "open");
 
 /**
- * Whether a keydown is the row's: it was pressed on the row, or on a button inside it (a click on the heart, a
- * quick button or the more button leaves the focus there, and rowNav already counts that as being on the row).
- * Enter and Space on a button press that button, so they stay its own.
+ * Where a key was pressed, for a row: "row" on the row itself, "control" on a button inside it (a click on the
+ * heart, a quick button or the more button leaves the focus there), else "outside". Reads the nodes only.
+ * @param {EventTarget | null} target @param {EventTarget | null} row @returns {"row" | "control" | "outside"}
  */
-export function rowOwnsKey(e, row) {
-  if (e.target === row) return true;
-  const control = e.target.closest && e.target.closest("button");
-  return !!control && row.contains(control) && e.key !== "Enter" && e.key !== " ";
+export function keyPlace(target, row) {
+  if (target === row) return "row";
+  const control = target && target.closest && target.closest("button");
+  return control && row.contains(control) ? "control" : "outside";
+}
+
+/**
+ * Whether a key pressed at `place` (keyPlace) is the row's: on the row, or on a button inside it (rowNav already
+ * counts that as being on the row). Enter and Space on a button press that button, so they stay its own.
+ * @param {"row" | "control" | "outside"} place @param {string} key
+ */
+export const ownsKey = (place, key) => place === "row" || (place === "control" && key !== "Enter" && key !== " ");
+
+/** Whether a keydown is the row's (ownsKey, where keyPlace says it was pressed). */
+export const rowOwnsKey = (e, row) => ownsKey(keyPlace(e.target, row), e.key);
+
+/** What a reorderable row answers to besides the row keys (aria-keyshortcuts): Alt+Up / Alt+Down move it a step. */
+export const REORDER_KEYS = "Alt+ArrowUp Alt+ArrowDown";
+const MOVE_STEP = { "Alt+ArrowUp": -1, "Alt+ArrowDown": 1 };
+const REPEAT = { type: "repeat" };
+
+/**
+ * What a key does to a track row, from the key's fields alone: one rule for lists.js's DOM rows and trackRow.ts's.
+ * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now), macros (the node's macro marks).
+ * Null when it is not the row's key; otherwise the row takes it (its default is stopped), and:
+ * "move" (Alt+Up/Down, step; the list moves it when there is room), "play-now" (Shift+Enter), "open" (Enter,
+ * Space but on a preview row, where Space is the page's play/pause), "preview" (P), "edit" (E), "preview-step"
+ * (Shift+Up/Down on a preview row, step), "queue" (Shift+N / Shift+L, which), "mark" (M, Shift+1..9), or "repeat":
+ * a held key that plays, previews, edits or marks, which does nothing again. A held Shift+N is not taken: each
+ * queue request adds the track again.
+ * @typedef {{ type: "move" | "preview-step", step: number } | { type: "play-now" | "open" | "preview" | "edit" | "repeat" } | { type: "queue", which: "next" | "last" } | { type: "mark", mark: string }} RowKeyAct
+ * @param {import("./keys.js").KeyLike & { repeat?: boolean }} e
+ * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: boolean, macros?: readonly string[] }} ctx
+ * @returns {RowKeyAct | null}
+ */
+export function rowKeyAction(e, { place, previews = false, reorder = false, macros = [] }) {
+  if (!ownsKey(place, e.key)) return null;
+  const step = reorder ? MOVE_STEP[chord(e)] : undefined;
+  if (step) return { type: "move", step };
+  if (!noModifiers(e)) return null;
+  const once = (act) => (e.repeat ? REPEAT : act);
+  if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") return once({ type: "play-now" });
+  if (e.key === "Enter" || (e.key === " " && !previews)) return { type: "open" };
+  if (e.key.toUpperCase() === PREVIEW_KEY && !e.shiftKey) return once({ type: "preview" });
+  if (e.key.toUpperCase() === EDIT_KEY && !e.shiftKey) return once({ type: "edit" });
+  if (previews && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) return once({ type: "preview-step", step: STEP[e.key] });
+  const queue = queueKeyAction(e);
+  if (queue) return { type: "queue", which: queue };
+  const mark = markKeyAction(e, macros);
+  return mark ? once({ type: "mark", mark }) : null;
 }
 
 /**
@@ -319,11 +367,31 @@ export function queueKeyAction(e) {
 
 /** The Play now quick button of a row: what it says and its hint. */
 export const PLAY_NOW_QUICK = { label: "Play now", title: "Play now (Shift+Enter)" };
+/** The Queue next and Queue last quick buttons of a row: what they say and their hints. */
+export const QUEUE_NEXT_QUICK = { label: "Queue next", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")" };
+export const QUEUE_LAST_QUICK = { label: "Queue last", title: "Queue last (Shift+" + QUEUE_LAST_KEY + ")" };
+
+/** The accessible name of a row's more button, for the track titled `title`. */
+export const actionsLabel = (title) => "Actions for " + title;
+
+/** The hint of a row's drag handle: how to use it, or why it is off (`disabledHint`). */
+export const handleTitle = (enabled, disabledHint) => (enabled ? "Drag to reorder" : disabledHint || "");
+
+/**
+ * A track row's accessible name: the track (`title`, by `artist` when there is one) and what a press does: open the
+ * actions, or on a preview row (`previews`) preview the track, or pause or resume it while it is the preview.
+ * @param {{ title: string, artist?: string | null, previews: boolean, previewing: boolean, playing: boolean }} row
+ */
+export function rowLabel({ title, artist, previews, previewing, playing }) {
+  const who = title + (artist ? " by " + artist : "");
+  if (!previews) return who + ". Opens actions.";
+  return who + (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.");
+}
 
 /* ============================================================ track row */
 
-/** What the cells of a row show: the console's own formatting, handed to the column registry's text(). */
-const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
+/** What the cells of a row show: the console's own formatting, handed to the column registry's text(). trackRow.ts reads it too. */
+export const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
 
 /** The cells every row of a list has, as the list's columns (trackListLogic.columnsFor) say. */
 const columnsOf = (opts) => opts.columns || columnsFor("library");
@@ -337,7 +405,7 @@ function shown(cell, id, opts) {
 /** The drag handle cell, first in the row of a list that can be reordered; dimmed while it cannot. */
 function handleCell(reorder) {
   const on = reorder.enabled();
-  return h("span", { class: "handle" + (on ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: on ? "Drag to reorder" : reorder.disabledHint || "" }, [icon("drag", "sm")]);
+  return h("span", { class: "handle" + (on ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: handleTitle(on, reorder.disabledHint) }, [icon("drag", "sm")]);
 }
 
 /**
@@ -395,11 +463,11 @@ function resolvedRow(t, opts, index) {
   const current = opts.markCurrent !== false && now === t.hash && !isIdle(store.player);
   const title = trackTitle(t);
   const tech = techLine(t, CELL_FMT); // under the title of a compact row
-  const more = h("button", { class: "icon-btn more-btn", "aria-label": "Actions for " + title, "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
+  const more = h("button", { class: "icon-btn more-btn", "aria-label": actionsLabel(title), "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
   // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
   const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
-  const qn = h("button", { class: "qa", title: "Queue next (Shift+" + QUEUE_NEXT_KEY + ")", "aria-label": "Queue next", tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: "Queue next" })]);
-  const ql = h("button", { class: "qa", title: "Queue last (Shift+" + QUEUE_LAST_KEY + ")", "aria-label": "Queue last", tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: "Queue last" })]);
+  const qn = h("button", { class: "qa", title: QUEUE_NEXT_QUICK.title, "aria-label": QUEUE_NEXT_QUICK.label, tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: QUEUE_NEXT_QUICK.label })]);
+  const ql = h("button", { class: "qa", title: QUEUE_LAST_QUICK.title, "aria-label": QUEUE_LAST_QUICK.label, tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: QUEUE_LAST_QUICK.label })]);
   const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" }, [icon("heart", "sm")]);
   const mks = h("span", { class: "mks" });
   const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
@@ -448,7 +516,7 @@ function resolvedRow(t, opts, index) {
       role: "button",
       "aria-keyshortcuts": ROW_KEYS + " " + ROW_ACTION_KEYS,
       "aria-haspopup": activate ? null : "menu",
-      "aria-label": title + (t.artist ? " by " + t.artist : "") + (activate ? (previewing ? ". Previewing. Click to " + (playing ? "pause" : "resume") + "." : ". Click to preview.") : ". Opens actions."),
+      "aria-label": rowLabel({ title, artist: t.artist, previews: !!activate, previewing, playing }),
     },
     [...(opts.reorder ? [handleCell(opts.reorder)] : []), ...columnsOf(opts).map((c) => shown(cell(c), c.id, opts))],
   );
@@ -506,48 +574,44 @@ function resolvedRow(t, opts, index) {
     else open(e);
   });
   row.addEventListener("keydown", (e) => {
-    if (!rowOwnsKey(e, row) || !noModifiers(e)) return;
-    const queueKey = queueKeyAction(e);
-    // Shift+Enter is the one key that plays: a deliberate Play now. Enter only opens the menu.
-    if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") {
-      e.preventDefault();
-      if (!e.repeat) playNow();
-    } else if (e.key === "Enter" || (e.key === " " && !activate)) {
-      // Space on a preview row is the page's (it plays or pauses, see player.js), not the menu's.
-      e.preventDefault();
-      open(e);
-    } else if (e.key.toUpperCase() === PREVIEW_KEY && !e.shiftKey) {
-      // P previews on every row; a preview row's own activate is the same rule drawn with its state.
-      e.preventDefault();
-      if (!e.repeat) pa.run();
-    } else if (e.key.toUpperCase() === EDIT_KEY && !e.shiftKey) {
-      e.preventDefault();
-      if (!e.repeat) editFrom(row, t);
-    } else if (activate && e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-      e.preventDefault();
-      if (e.repeat) return;
-      // The next row that is a track: an unavailable line has none to preview.
-      const side = e.key === "ArrowUp" ? "previousElementSibling" : "nextElementSibling";
-      for (let item = li[side]; item; item = item[side]) {
-        const r = item.querySelector(".trow[data-mid]");
-        if (r) {
-          r.focus();
-          r._preview();
-          break;
+    // rowKeyAction decides (trackRow.ts asks it too); a move is trackList.js's (its reorder), not this handler's.
+    const key = rowKeyAction(e, { place: keyPlace(e.target, row), previews: !!activate, reorder: false, macros: store.macros });
+    if (!key) return;
+    e.preventDefault();
+    switch (key.type) {
+      case "play-now":
+        playNow();
+        break;
+      case "open":
+        open(e);
+        break;
+      case "preview":
+        pa.run();
+        break;
+      case "edit":
+        editFrom(row, t);
+        break;
+      case "preview-step": {
+        // The next row that is a track: an unavailable line has none to preview.
+        const side = key.step < 0 ? "previousElementSibling" : "nextElementSibling";
+        for (let item = li[side]; item; item = item[side]) {
+          const r = item.querySelector(".trow[data-mid]");
+          if (r) {
+            r.focus();
+            r._preview();
+            break;
+          }
         }
+        break;
       }
-    } else if (queueKey) {
-      // Shift+N / Shift+L: a deliberate chord, never a brush of a bare letter, and not repeated by a held key.
-      e.preventDefault();
-      if (queueKey === "next") queueNext();
-      else queueLast();
-    } else {
-      // M likes; Shift+1..9 sets the node's macro marks.
-      const mark = markKeyAction(e, store.macros);
-      if (mark) {
-        e.preventDefault();
-        if (!e.repeat) flip(mark);
-      }
+      case "queue":
+        if (key.which === "next") queueNext();
+        else queueLast();
+        break;
+      case "mark":
+        flip(key.mark);
+        break;
+      // "repeat": a held key that plays, previews, edits or marks is taken, and does nothing again.
     }
   });
 

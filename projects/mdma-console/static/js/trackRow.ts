@@ -1,0 +1,353 @@
+// The track row as an utsikt view (#274, S1): what lists.js's trackRow draws as DOM nodes, drawn from
+// plain data. Up next moves onto it once utsikt has gestures (swipe, drag to reorder); until then
+// nothing imports it but its tests, which draw a track both ways and compare (trackRow.test.ts).
+// What both ways read is in one place: the cell texts (CELL_FMT, COLUMNS, techLine), the preview rule
+// (previewAction), the keys (rowKeyAction, the key lists) and the menu (trackMenuItems, which the page
+// opens on a row-open action).
+//
+// Deliberate differences from the DOM row (approved, Ludwig questions 789 and 794): a cell that does not
+// fit is left out, not `hidden`; a busy quick button is dimmed by the CSS (`.qa[aria-busy="true"]`), not
+// by an inline opacity. The li's position and the title cell's min-width are app.css rules too, since
+// utsikt takes no inline style.
+import { type View, viewsOf } from "./ui/view.js";
+import { glyph, sleeve } from "./listViews.js";
+import {
+  actionsLabel,
+  CELL_FMT,
+  handleTitle,
+  keyPlace,
+  PLAY_NOW_QUICK,
+  previewAction,
+  QUEUE_LAST_QUICK,
+  QUEUE_NEXT_QUICK,
+  REORDER_KEYS,
+  ROW_ACTION_KEYS,
+  ROW_KEYS,
+  rowKeyAction,
+  rowLabel,
+} from "./lists.js";
+import { COLUMNS, techLine } from "./trackListLogic.js";
+import { isIdle, LIKED, likeView, markLabel, trackTitle } from "./logic.js";
+import type { ApiPlayer, ApiTrack } from "../../types/api.d.ts";
+
+/** A row's identity in its list: the track's hash and which copy of it, `hash#nth` (a list may hold a track twice). */
+export type RowKey = string;
+
+/** The keys of the rows of `hashes`, in order: the nth copy of a hash is `hash#n`. */
+export function rowKeys(hashes: readonly string[]): RowKey[] {
+  const seen = new Map<string, number>();
+  return hashes.map((hash) => {
+    const nth = seen.get(hash) ?? 0;
+    seen.set(hash, nth + 1);
+    return hash + "#" + nth;
+  });
+}
+
+/** A row's quick buttons: Play now, Queue next, Queue last. */
+export type QuickId = "now" | "next" | "last";
+
+/** What a key in a row does: lists.js's rowKeyAction. */
+export type RowKeyAct = NonNullable<ReturnType<typeof rowKeyAction>>;
+
+/** What a row gives. The page runs them: the menu (trackMenuItems), the queue actions, the editor. */
+export type RowAct =
+  | { readonly type: "row-open"; readonly key: RowKey; readonly anchor: "row" | "more" }
+  | { readonly type: "row-preview"; readonly key: RowKey }
+  | { readonly type: "row-quick"; readonly key: RowKey; readonly quick: QuickId }
+  | { readonly type: "row-like"; readonly key: RowKey }
+  | { readonly type: "row-key"; readonly key: RowKey; readonly act: RowKeyAct }
+  | { readonly type: "row-focus"; readonly key: RowKey }
+  | { readonly type: "row-cover-failed"; readonly key: RowKey }
+  /** The row's height, when the list measures its rows (ListCtx.measure): a drag's drop position reads it. */
+  | { readonly type: "row-resized"; readonly key: RowKey; readonly height: number };
+
+/** A swipe on a row, from the page's state: how far it is (px, in the swipe's direction), and whether letting go commits. */
+export interface RowSwipe {
+  readonly dx: number;
+  readonly armed: boolean;
+}
+
+/** The preview button and the preview row's words: previewAction without its run. */
+export interface RowPreview {
+  readonly previewing: boolean;
+  readonly icon: string;
+  readonly verb: string;
+  readonly label: string;
+}
+
+/**
+ * One row, as plain frozen data: no function in it, so an unchanged row can be the same object from one
+ * draw to the next (stableRow), as utsikt's memo will need (utsikt#33).
+ */
+export interface RowIn {
+  readonly key: RowKey;
+  /** The row's index in its list's rows (Up next: its queue index), `data-at`. */
+  readonly at: number;
+  readonly hash: string;
+  readonly title: string;
+  readonly artist: string;
+  /** The line under the title: the artist or the album. */
+  readonly sub: string;
+  /** BPM, key and energy under the title of a compact row. */
+  readonly tech: string;
+  /** The text of each text column (album, bpm, key, energy, added, duration), by column id. */
+  readonly cells: Readonly<Record<string, string>>;
+  /** What the num column shows (a playlist's line number, an album's track number). */
+  readonly number: string;
+  /** The name the placeholder sleeve is drawn from. */
+  readonly art: string;
+  /** The cover's URL; null for none, or once it failed to load. */
+  readonly cover: string | null;
+  /** The marks as the catalogue has them: the heart and the chips. */
+  readonly marks: readonly string[];
+  /** It is what plays (the ▶ and the accent). */
+  readonly current: boolean;
+  readonly preview: RowPreview;
+  /** The player plays (a preview row says it would pause). */
+  readonly playing: boolean;
+  /** The quick buttons whose request is out. */
+  readonly busy: readonly QuickId[];
+  /** The list's one row in the Tab order (the roving tabindex). */
+  readonly tabStop: boolean;
+  /** Its menu is open (`.sel`). */
+  readonly open: boolean;
+  /** The swipe on it, from the page's state (utsikt's pointer events); null at rest. */
+  readonly swipe: RowSwipe | null;
+  /** It is being dragged to a new place (`.dragging`), from the page's state. */
+  readonly dragging: boolean;
+}
+
+/** How a list draws its rows, the same for each of them: plain data too. */
+export interface ListCtx {
+  /** The ids of the columns that fit, in order (trackListLogic: columnsFor, visibleColumns). */
+  readonly columns: readonly string[];
+  /** A narrow list: the menu opens at the row, not at the more button. */
+  readonly compact: boolean;
+  /** A drag handle first, dimmed with `hint` while the list can't be reordered. */
+  readonly reorder: { readonly enabled: boolean; readonly hint: string } | null;
+  /** The workbench's preview rows: a click previews. */
+  readonly previews: boolean;
+  /** The swipe's action (Up next: Remove, to the left). */
+  readonly quick: { readonly label: string; readonly icon: string; readonly dir: "left" | "right" };
+  /** The node's macro marks, in key order (Shift+1, ...). */
+  readonly macros: readonly string[];
+  /** Each row tells its height (row-resized), for a drag's drop position: utsikt's `watch.resized`. */
+  readonly measure: boolean;
+}
+
+/** The player as the console keeps it: the node's, with the preview it is in, if any. */
+export type RowPlayer = ApiPlayer & { readonly preview?: unknown };
+
+/** What the list knows of a row that the track doesn't say. */
+export interface RowHow {
+  readonly sub: "artist" | "album";
+  /** Whether the row of what plays is marked (Up next doesn't). */
+  readonly markCurrent: boolean;
+  readonly number: string;
+  readonly tabStop: boolean;
+  readonly open: boolean;
+  readonly busy: readonly QuickId[];
+  readonly coverFailed: boolean;
+  readonly swipe: RowSwipe | null;
+  readonly dragging: boolean;
+}
+
+/** The columns whose text is the column registry's. */
+const TEXT_COLUMNS = Object.values(COLUMNS).filter((c) => !["art", "num", "title", "actions"].includes(c.id));
+
+/**
+ * The row of `t` at `at`, keyed `key`, from the player and the catalogue's copy of the track
+ * (`catalogued`): the energy and the marks are the catalogue's, as lists.js repaints them on a marks event.
+ */
+export function rowIn(
+  t: ApiTrack,
+  key: RowKey,
+  at: number,
+  how: RowHow,
+  player: RowPlayer,
+  catalogued: ApiTrack | undefined,
+): RowIn {
+  const title = trackTitle(t);
+  const now = catalogued ?? t;
+  const pa = previewAction(t, player);
+  const cells: Record<string, string> = {};
+  for (const c of TEXT_COLUMNS) cells[c.id] = c.text(c.id === "energy" ? now : t, CELL_FMT);
+  return Object.freeze({
+    key,
+    at,
+    hash: t.hash,
+    title,
+    artist: t.artist || "",
+    sub: (how.sub === "album" ? t.album : t.artist) || "",
+    tech: techLine(t, CELL_FMT),
+    cells: Object.freeze(cells),
+    number: how.number,
+    art: t.album || title,
+    cover: how.coverFailed ? null : t.cover_url,
+    marks: Object.freeze([...(now.marks || [])]),
+    current: how.markCurrent && player.now === t.hash && !isIdle(player),
+    preview: Object.freeze({ previewing: pa.previewing, icon: pa.icon, verb: pa.verb, label: pa.label }),
+    playing: player.state === "playing",
+    busy: Object.freeze([...how.busy]),
+    tabStop: how.tabStop,
+    open: how.open,
+    swipe: how.swipe ? Object.freeze({ dx: how.swipe.dx, armed: how.swipe.armed }) : null,
+    dragging: how.dragging,
+  });
+}
+
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  const [ka, kb] = [Object.keys(a), Object.keys(b)];
+  return ka.length === kb.length && ka.every((k) => same((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+}
+
+/** `next`, or `prev` when nothing in it changed: an unchanged row stays the same object from draw to draw. */
+export function stableRow(prev: RowIn | undefined, next: RowIn): RowIn {
+  return prev && same(prev, next) ? prev : next;
+}
+
+const v = viewsOf<RowAct>();
+
+/** Whether a click on the row came from one of its buttons or its handle, which have their own. */
+function fromControl(event: Event): boolean {
+  const target = event.target as Element | null;
+  const control = target && target.closest ? target.closest("button, .handle") : null;
+  return !!control && control !== event.currentTarget && (event.currentTarget as Element).contains(control);
+}
+
+const icon = (id: string, cls = "sm") => glyph<RowAct>(id, "i " + cls);
+
+/** A quick button: what it says, its hint and its icon; aria-busy and aria-disabled while its request is out. */
+function quickButton(r: RowIn, quick: QuickId, cls: string, iconId: string, iconCls: string, label: string, hint: string): View<RowAct> {
+  const busy = r.busy.includes(quick);
+  return v("button", {
+    type: "button",
+    class: cls,
+    title: hint,
+    "aria-label": label,
+    tabindex: "-1",
+    ...(busy ? { "aria-busy": "true" as const, "aria-disabled": "true" as const } : {}),
+    on: { click: busy ? () => null : { type: "row-quick", key: r.key, quick } },
+  }, icon(iconId, iconCls), v("span", { class: "lbl" }, label));
+}
+
+function cell(r: RowIn, id: string): View<RowAct> {
+  const key = r.key;
+  switch (id) {
+    case "num":
+      return v("span", { class: "no", "data-col": "num" }, r.current ? "▶" : r.number);
+    case "art":
+      return sleeve<RowAct>(r.art, r.cover ? { src: r.cover, failed: { type: "row-cover-failed", key } } : null, { "data-col": "art" });
+    case "title": {
+      const pv = r.preview.previewing
+        ? v("button", { type: "button", class: "icon-btn more-btn pv-btn on", "aria-label": r.preview.verb, title: r.preview.label, tabindex: "-1", on: { click: { type: "row-preview", key } } }, icon(r.preview.icon, "fill sm"))
+        : null;
+      return v(
+        "div",
+        { "data-col": "title" },
+        v("div", { class: "t", title: r.title }, r.title),
+        v(
+          "div",
+          { class: "m", title: r.sub },
+          r.sub,
+          r.tech ? v("span", { class: "tech" }, r.tech) : null,
+          v("span", { class: "mks" }, r.marks.filter((m) => m !== LIKED).map((m) => v("span", { class: "mk" }, markLabel(m)))),
+        ),
+        v(
+          "span",
+          { class: "qas" },
+          pv,
+          quickButton(r, "now", "qa play-now", "play", "fill sm", PLAY_NOW_QUICK.label, PLAY_NOW_QUICK.title),
+          quickButton(r, "next", "qa", "next-up", "sm", QUEUE_NEXT_QUICK.label, QUEUE_NEXT_QUICK.title),
+          quickButton(r, "last", "qa", "plus", "sm", QUEUE_LAST_QUICK.label, QUEUE_LAST_QUICK.title),
+        ),
+      );
+    }
+    case "actions": {
+      const like = likeView(r.marks.includes(LIKED), r.title);
+      return v(
+        "div",
+        { class: "end", "data-col": "actions" },
+        v("button", {
+          type: "button",
+          class: "icon-btn more-btn heart-btn" + (like.pressed ? " on" : ""),
+          tabindex: "-1",
+          "aria-pressed": like.pressed ? "true" : "false",
+          "aria-label": like.label,
+          title: like.title,
+          "aria-keyshortcuts": like.keys,
+          on: { click: { type: "row-like", key } },
+        }, icon(like.icon)),
+        v("button", {
+          type: "button",
+          class: "icon-btn more-btn",
+          "aria-label": actionsLabel(r.title),
+          "aria-haspopup": "menu",
+          tabindex: "-1",
+          on: { click: { type: "row-open", key, anchor: "more" } },
+        }, icon("more")),
+      );
+    }
+    default: {
+      const text = r.cells[id] ?? "";
+      return v("span", { class: id === "album" ? "c" : "c num", "data-col": id, ...(id === "album" ? { title: text } : {}) }, text);
+    }
+  }
+}
+
+function handle(reorder: { readonly enabled: boolean; readonly hint: string }): View<RowAct> {
+  return v(
+    "span",
+    { class: "handle" + (reorder.enabled ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: handleTitle(reorder.enabled, reorder.hint) },
+    icon("drag"),
+  );
+}
+
+/** One track as an li of a ul.trows: lists.js's trackRow, for a track the catalogue can name. */
+export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
+  const key = r.key;
+  const open: RowAct = { type: "row-open", key, anchor: c.compact ? "row" : "more" };
+  const press: RowAct = c.previews ? { type: "row-preview", key } : open;
+  const reorders = !!c.reorder && c.reorder.enabled;
+  const keys = ROW_KEYS + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
+  const row = v(
+    "div",
+    {
+      class: "trow" + (r.current ? " current" : "") + (r.preview.previewing ? " previewing" : "") + (r.open ? " sel" : ""),
+      "data-mid": r.hash,
+      tabindex: r.tabStop ? "0" : "-1",
+      role: "button",
+      "aria-keyshortcuts": keys,
+      ...(c.previews ? {} : { "aria-haspopup": "menu" as const }),
+      "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
+      // Where a swipe has the row, signed, for the CSS to translate it by (the gesture slice adds that rule).
+      ...(r.swipe ? { style: { "--swipe-dx": (c.quick.dir === "left" ? -r.swipe.dx : r.swipe.dx) + "px" } } : {}),
+      on: {
+        click: (event) => (fromControl(event) ? null : press),
+        keydown: (event) => {
+          const act = rowKeyAction(event, { place: keyPlace(event.target, event.currentTarget), previews: c.previews, reorder: reorders, macros: c.macros });
+          if (!act) return null;
+          // utsikt leaves a key's default to the browser: a key the row takes is not also a scroll.
+          event.preventDefault();
+          return { type: "row-key", key, act };
+        },
+        focusin: { type: "row-focus", key },
+      },
+    },
+    c.reorder ? handle(c.reorder) : null,
+    c.columns.map((id) => cell(r, id)),
+  );
+  return v(
+    "li",
+    {
+      key,
+      "data-at": String(r.at),
+      ...(r.dragging ? { class: "dragging" } : {}),
+      ...(c.measure ? { watch: { resized: (size) => ({ type: "row-resized", key, height: size.height }) } } : {}),
+    },
+    v("div", { class: "swipe" + (c.quick.dir === "left" ? " left" : "") + (r.swipe?.armed ? " armed" : ""), "aria-hidden": "true" }, icon(c.quick.icon), c.quick.label),
+    row,
+  );
+}

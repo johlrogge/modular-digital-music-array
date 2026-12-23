@@ -191,7 +191,10 @@ mod tests {
     // Menus on the overlay stack (#272: openMenu's DOM, placement and outside click out of core.js, into overlays.ts and CSS anchor positioning): measured 164470 B, so 161 KiB holds
     // Raised 161 to 162 KiB with the menu following a redrawn opener and a confirm taking an open menu's place (#272: anchorIn in lists.js, the moved action and the page watch in overlays.ts; nothing removed from core.js); measured 164942 B
     // Raised 162 to 164 KiB with utsikt v0.12.0 and the Bin on utsikt (#273: bin.js, binView.js and recordings.js's bin rows out, bin.ts and sleeve in listViews.ts in); measured 167402 B
-    const JS_BUDGET_GZ: usize = 164 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 164 to 165 KiB with utsikt v0.15.0 (focusable rows, pointer events and capture, watch from one ResizeObserver and one IntersectionObserver); measured 168241 B
+    // Raised 165 to 168 KiB with the shared track row on utsikt (#274 S1: trackRow.ts, rowKeyAction in lists.js); measured 171396 B.
+    // trackRow.js is in the table but no page imports it yet, so no page loads it until Up next moves onto it
+    const JS_BUDGET_GZ: usize = 168 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

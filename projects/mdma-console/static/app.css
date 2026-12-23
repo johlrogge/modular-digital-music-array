@@ -486,7 +486,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 /* The quick buttons (in the title cell) take no room: on hover, focus or selection they overlay the right end of the
    title, which is flexible and already truncated, on the row's own hover colour so they cover the text under them.
    They are icons only (the title says what each does), so they fit the narrowest title and never reach another column. */
-.trow [data-col="title"]{position:relative}
+.trow [data-col="title"]{position:relative;min-width:0}
 .qas{display:none}
 .tlist:not(.compact) .trow:hover .qa,.tlist:not(.compact) .trow:focus-within .qa,.tlist:not(.compact) .trow.sel .qa{display:inline-flex}
 /* The preview button lives in the overlay too and keeps it up, without hover, while its row previews (compact lists as well: there it is the only button the overlay holds). */
@@ -496,6 +496,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .qas .pv-btn{width:36px;height:36px}
 .qa{min-height:36px;padding:0 10px;border-radius:var(--r-sm);font-size:var(--fs-xs);font-weight:600;align-items:center;gap:6px;color:var(--text);box-shadow:inset 0 0 0 1px var(--line);background:var(--surface)}
 .qa:hover{box-shadow:inset 0 0 0 1px var(--text-2)}
+.qa[aria-busy="true"]{opacity:.55}
 .more-btn{width:40px;height:40px}
 .loadmore{padding:var(--s-5) 0;text-align:center;font-family:var(--font-mono);font-size:var(--fs-xs);letter-spacing:.06em;text-transform:uppercase;color:var(--text-3)}
 
