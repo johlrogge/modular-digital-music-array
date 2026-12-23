@@ -1,6 +1,7 @@
 // The settings pages' building blocks as utsikt views: the same markup as lists.js's builders, which make
 // DOM nodes. One place for each, for every page on utsikt (ADR-068).
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
+import { paddedCount } from "./format.js";
 
 /** `disabled` as utsikt takes it, a word: "disabled" when `off`, else "enabled". */
 export function disabledWhen(off: boolean): "disabled" | "enabled" {
@@ -13,9 +14,9 @@ export function note<A extends Tagged>(title: string, text: string): View<A> {
   return v("div", { class: "empty" }, v("b", {}, title), text);
 }
 
-/** A note in place of rows while they load. */
-export function loadingNote<A extends Tagged>(): View<A> {
-  return viewsOf<A>()("div", { class: "empty" }, "Loading…");
+/** A note in place of rows while they load, or while something else is under way. */
+export function loadingNote<A extends Tagged>(text = "Loading…"): View<A> {
+  return viewsOf<A>()("div", { class: "empty" }, text);
 }
 
 /** What a failed load shows: the note, and a "Try again" that gives `retry`; `held` while an action runs. */
@@ -27,10 +28,11 @@ export function failedNote<A extends Tagged>(title: string, why: string, retry: 
   ];
 }
 
-/** A section's head. */
-export function sectionHead<A extends Tagged>(title: string): View<A> {
+/** A section's head, with its `count` as a kicker ("07") when there is one. */
+export function sectionHead<A extends Tagged>(title: string, count: number | null = null): View<A> {
   const v = viewsOf<A>();
-  return v("div", { class: "section-head" }, v("h2", {}, title));
+  const kicker = count === null ? [] : [" ", v("span", { class: "kicker" }, paddedCount(count))];
+  return v("div", { class: "section-head" }, v("h2", {}, title, ...kicker));
 }
 
 /**
