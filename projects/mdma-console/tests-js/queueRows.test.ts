@@ -131,7 +131,7 @@ Deno.test("Alt+Up on the first row and Alt+Down on the last move nothing and kee
   });
 });
 
-Deno.test("a move the node refuses is said,and a later change of Up next leaves the focus where it was", async () => {
+Deno.test("a move the node refuses is said, and a later change of Up next leaves the focus where it was", async () => {
   await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
     queued([A, B, C]);
     rowAt(0)!.focus();
