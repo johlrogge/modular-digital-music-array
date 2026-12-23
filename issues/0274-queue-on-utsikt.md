@@ -19,3 +19,5 @@ Watch: the panel redraws on `player`, `queue`, `tracks` and `notation` events, a
 ## Frame-only slice declined (2026-12-23)
 
 A slice put only the frame on utsikt and kept the rows as DOM inside an element utsikt draws with no children (branch `feature/queue-utsikt`, reviewed, not merged). It relied on utsikt leaving that DOM alone, which Joakim declined to make a contract (utsikt#31, his question 776). So Up next moves onto utsikt with its rows, after the track list core (`lists.js`, `trackList.js`, `narrow.js`). Kept on the unmerged branch for that work: `tests-js/fakeBrowser.ts`, `tests-js/queueRows.test.ts` (real rows, menus and focus across the four events), and the pure queue edits in `upNext.ts`.
+
+Salvaged into develop (`feature/queue-tests`, f18910cc and 12195064): `fakeBrowser.ts`, `overlays.test.ts` on it, `queueRows.test.ts` on today's DOM `queue.js` (plus Clear's Cancel), and `queueCount.test.ts` on the same page. Not taken: `upNext.ts` and its tests, and the pure edits (develop's `queue.js` already edits through `logic.js`, and its reorder rule is already the one `reorderAllowed`, with no silent refusal).
