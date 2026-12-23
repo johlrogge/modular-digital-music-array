@@ -1,6 +1,6 @@
 ---
 status: open
-needs: [271]
+needs: [271, utsikt#20, utsikt#21]
 ---
 
 # Menus on utsikt's overlay stack
@@ -11,7 +11,7 @@ Part of #262 (the console's web UI on utsikt), slice S3b of ADR-068 §7, on the 
 - Placement: the host draws, then `place(anchor)` measures `#menu` and sets its position, the same arithmetic as today, as a pure function. utsikt has no `style` or mount hook yet.
 - Esc closes the menu and leaves a confirm under it open. Outside clicks are utsikt's.
 
-Known differences until utsikt changes (asked of utsikt):
+Known differences until utsikt changes (utsikt#20 and utsikt#21):
 - A menu with no enabled item (e.g. "Loading your Bandcamp playlists…") leaves focus on its opener: utsikt has no `tabindex`.
 - On desktop, a click on a track list's drag handle (`trackList.js`, which stops propagation) no longer closes an open menu, since utsikt decides "outside" in the bubble phase.
 

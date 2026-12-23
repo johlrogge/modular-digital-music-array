@@ -1,5 +1,6 @@
 ---
 status: open
+needs: [utsikt#22]
 ---
 
 # The confirm dialog on utsikt's overlay stack
@@ -21,3 +22,5 @@ What changes for the user: Tab stays inside the dialog, and focus returns to the
 - Tests in `tests-js/overlays.test.ts`: Cancel focused on open; OK calls `fn` once and never `onCancel`; Esc calls `onCancel` once; a confirm over a confirm answers the first no; Tab wraps; focus back to the opener; `escape(state)`. `host.test.js` keeps its promise test.
 - `just check`, `just test`, `just lint` pass; the JS budget raised to the measured size (about +1 KiB).
 - On stage2 (devops): Queue > Clear (more than 5 songs) with Cancel, Esc and OK; Updates' Update all Cancel; Bin delete-forever Cancel; Add music remove of a test file; Tab cycles; Esc returns focus to the button; `#overlays > #confirm` exists and no static `#confirm` is left.
+
+The Esc tests through the DOM need `stopPropagation` in utsikt's `tests/dom.ts`: utsikt#22.
