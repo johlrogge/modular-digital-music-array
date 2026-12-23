@@ -1,6 +1,7 @@
-// Copied from utsikt v0.2.1. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.6.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
-// node out of the document drops the focus inside it, even when it is put straight back.
+// node out of the document drops the focus inside it, even when it is put straight back,
+// and only a field, a button, a link or an element with a tabindex can have the focus.
 
 import type {
   HostDocument,
@@ -97,6 +98,14 @@ export class FakeElement extends FakeNode implements HostElement {
     if (node.contains(this.doc.activeElement)) this.doc.activeElement = null;
     this.children.splice(at, 1);
     node.parent = null;
+  }
+
+  focus(): void {
+    const field = ["input", "textarea", "button", "select"].includes(this.tag);
+    const can = this.parent !== null && !this.attributes.has("disabled") &&
+      (field || this.attributes.has("tabindex") ||
+        (this.tag === "a" && this.attributes.has("href")));
+    if (can) this.doc.activeElement = this;
   }
 
   /** Sends an event to the node's own listeners. */

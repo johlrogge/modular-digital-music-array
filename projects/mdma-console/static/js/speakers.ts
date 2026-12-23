@@ -127,18 +127,20 @@ async function load(): Promise<Action> {
 }
 
 /**
- * Runs the page on `body`. `schedule` calls a draw later, `say` shows a toast. It exists so tests can
- * supply the document, schedule and toast.
+ * Runs the page on `body`. `schedule` calls a draw later, `say` shows a toast, `report` gets what an
+ * update, view or draw threw. It exists so tests can supply the document, schedule, toast and report.
  */
 export function speakersPage(
   body: HostElement,
   doc: HostDocument,
   schedule: (draw: () => void) => void,
   say: (text: string) => void,
+  report: (error: unknown) => void,
 ): void {
   start({ init: LOAD, update, view }, {
     mount: (dispatch) => renderer(body, doc, dispatch),
     schedule,
+    report,
     run(effect, dispatch) {
       switch (effect.type) {
         case "load":
@@ -166,5 +168,8 @@ export function speakersPage(
 export function viewSpeakers(root: HTMLElement): void {
   const body = h("div", { class: "section" });
   settingsPage(root, "Speakers", [body]);
-  speakersPage(body, document, (draw) => requestAnimationFrame(draw), toast);
+  speakersPage(body, document, (draw) => requestAnimationFrame(draw), toast, (error) => {
+    console.error(error);
+    toast("Something went wrong; the page may be out of date.");
+  });
 }

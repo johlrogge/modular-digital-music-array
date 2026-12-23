@@ -1,4 +1,4 @@
-// Copied from utsikt v0.2.1. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.6.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -22,6 +22,8 @@ export interface HostElement extends HostNode {
   addEventListener(type: string, listener: (event: Event) => void): void;
   insertBefore(node: HostNode, before: HostNode | null): unknown;
   removeChild(node: HostNode): unknown;
+  /** Takes the focus, if the element can have it. */
+  focus(): void;
 }
 
 export interface HostDocument {
@@ -36,9 +38,20 @@ const namespaces:
   & { readonly [T in Tag]?: string } = {
     svg: "http://www.w3.org/2000/svg",
     use: "http://www.w3.org/2000/svg",
+    rect: "http://www.w3.org/2000/svg",
   };
 
 type Mounted<A extends Tagged> = MountedElement<A> | MountedText;
+
+/**
+ * A place among the children of `parent`, between the child at `before` and the one at
+ * `after`. A list of them, from the root down, tells where a removed node was.
+ */
+interface Place<A extends Tagged> {
+  readonly parent: MountedElement<A>;
+  readonly before: number;
+  readonly after: number;
+}
 
 interface MountedText {
   readonly identity: string;
@@ -61,7 +74,34 @@ export function renderer<A extends Tagged>(
   dispatch: (action: A) => void,
 ): (views: readonly View<A>[]) => void {
   const top = emptyElement("root", root);
-  return (views) => patchChildren(top, views);
+  // Where the draw is, and where the node with the focus was if the draw removed it.
+  let trail: Place<A>[] = [];
+  let lost: Place<A>[] | null = null;
+  return (views) => {
+    trail = [];
+    patchChildren(top, views);
+    if (lost && !root.contains(doc.activeElement)) refocus(lost);
+    lost = null;
+  };
+
+  // The browser would put the focus on the body. Instead it goes to the nearest element
+  // that can have it: after the place, then before it, and then the same one level up.
+  function refocus(places: readonly Place<A>[]): void {
+    for (const { parent, before, after } of places.toReversed()) {
+      const near = [
+        ...parent.children.slice(after),
+        ...parent.children.slice(0, before + 1).toReversed(),
+      ];
+      if (near.some(focusFirst)) return;
+    }
+  }
+
+  function focusFirst(mounted: Mounted<A>): boolean {
+    if (!("children" in mounted)) return false;
+    mounted.node.focus();
+    return doc.activeElement === mounted.node ||
+      mounted.children.some(focusFirst);
+  }
 
   function emptyElement(
     identity: string,
@@ -103,7 +143,10 @@ export function renderer<A extends Tagged>(
     mounted: MountedElement<A>,
     attrs: Element<A>["attrs"],
   ): void {
-    for (const name of Object.keys({ ...mounted.attrs, ...attrs })) {
+    // Until every write is done, the record holds both: if one throws, the next draw
+    // still knows of all the attributes the node may have.
+    mounted.attrs = { ...mounted.attrs, ...attrs };
+    for (const name of Object.keys(mounted.attrs)) {
       writeAttr(mounted.node, name, attrs[name] ?? false);
     }
     mounted.attrs = attrs;
@@ -138,11 +181,19 @@ export function renderer<A extends Tagged>(
       unclaimed.get(identityOf(view))?.shift() ?? create(view)
     );
     for (const child of [...unclaimed.values()].flat()) {
+      if (child.node.contains(doc.activeElement)) {
+        const at = parent.children.indexOf(child);
+        lost = [...trail, { parent, before: at - 1, after: at }];
+      }
       parent.node.removeChild(child.node);
     }
     place(parent.node, children.map((child) => child.node));
     parent.children = children;
-    views.forEach((view, i) => patch(children[i]!, view));
+    views.forEach((view, i) => {
+      trail.push({ parent, before: i - 1, after: i + 1 });
+      patch(children[i]!, view);
+      trail.pop();
+    });
   }
 
   // Taking a node out of the document drops its focus, even to put it straight back. So
