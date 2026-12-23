@@ -1,4 +1,4 @@
-// Copied from utsikt v0.7.1. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.8.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
