@@ -6,6 +6,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { api, h, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { settingsPage } from "./lists.js";
+import { failedNote, loadingNote, note } from "./listViews.js";
 import { speakerRows } from "./logic.js";
 
 export interface Speaker {
@@ -73,23 +74,18 @@ export function update(state: State, action: Action): Step<State, Effect> {
 
 const v = viewsOf<Action>();
 
-const note = (title: string, text: string) => v("div", { class: "empty" }, v("b", {}, title), text);
-
 /** An svg symbol; not core.js's `icon`, which builds a DOM node. */
 const glyph = (id: string, cls: string) => v("svg", { class: cls }, v("use", { href: "#i-" + id }));
 
 export function view(state: State): View<Action>[] {
   switch (state.kind) {
     case "loading":
-      return [v("div", { class: "empty" }, "Loading…")];
+      return [loadingNote()];
     case "failed":
-      return [
-        note("Couldn't load speakers", state.why),
-        v("button", { type: "button", class: "link", on: { click: { type: "retried" } } }, "Try again"),
-      ];
+      return failedNote<Action>("Couldn't load speakers", state.why, { type: "retried" });
     case "ready": {
       const { speakers, current, switching } = state;
-      if (!speakers.length) return [note("No speakers found", "The node reports no audio output devices.")];
+      if (!speakers.length) return [note<Action>("No speakers found", "The node reports no audio output devices.")];
       return [
         v(
           "div",

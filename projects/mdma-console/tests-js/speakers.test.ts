@@ -3,61 +3,19 @@
 // Settings > Speakers on utsikt: the page's loop, run against an in-memory DOM, a stubbed fetch and a
 // schedule that draws when the test says so.
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
+import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import { type Action, speakersPage, type Speaker, type State, update } from "../static/js/speakers.ts";
-
-function assertEquals(actual: unknown, expected: unknown): void {
-  const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
-  if (a !== e) throw new Error("expected " + e + ", got " + a);
-}
 
 const OUTPUTS = [
   { name: "alsa_a", description: "Headphones" },
   { name: "alsa_b", description: null },
 ];
 
-/** An answer, or "offline" for a request that never reaches the node. */
-type Answer = { status: number; body: unknown } | "offline";
-
 /** The node's answers, by "<METHOD> <path>". A POST is answered in each test. */
 const LISTING: Record<string, Answer> = {
   "GET /player/audio-outputs": { status: 200, body: OUTPUTS },
   "GET /player/audio-output": { status: 200, body: { device_name: "alsa_a" } },
 };
-
-/** A node that answers each request from a copy of `answers`; one in `held` waits until `release(key)`. */
-function fakeNode(answers: Record<string, Answer>, held: string[] = []) {
-  const mine = { ...answers };
-  const sent: { path: string; method: string; body: unknown }[] = [];
-  const waiting = new Map<string, () => void>();
-  const original = globalThis.fetch;
-  globalThis.fetch = ((path: string, init: RequestInit = {}) => {
-    const method = init.method ?? "GET";
-    sent.push({ path, method, body: init.body === undefined ? null : JSON.parse(String(init.body)) });
-    const key = method + " " + path;
-    const answer = () => {
-      const a = mine[key];
-      if (a === undefined || a === "offline") return Promise.reject(new TypeError("offline"));
-      return Promise.resolve({
-        ok: a.status >= 200 && a.status < 300,
-        status: a.status,
-        text: () => Promise.resolve(JSON.stringify(a.body)),
-      } as Response);
-    };
-    if (!held.includes(key)) return answer();
-    return new Promise<Response>((resolve, reject) => waiting.set(key, () => answer().then(resolve, reject)));
-  }) as typeof fetch;
-  return {
-    posts: () => sent.filter((s) => s.method === "POST"),
-    release: (key: string) => waiting.get(key)?.(),
-    answers: mine,
-    restore: () => (globalThis.fetch = original),
-  };
-}
-
-/** Lets every promise that can settle settle: only microtasks are involved, so no timer is waited for. */
-async function settle(): Promise<void> {
-  for (let i = 0; i < 50; i++) await Promise.resolve();
-}
 
 function page() {
   const doc = new FakeDocument();
