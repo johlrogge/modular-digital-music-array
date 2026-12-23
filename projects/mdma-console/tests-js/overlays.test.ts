@@ -1,14 +1,14 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// The confirm dialog on utsikt's overlay stack: the overlay layer's loop, run against an in-memory DOM
-// and a schedule that draws when the test says so.
+// The confirm dialogs and the action menu on utsikt's overlay stack: the overlay layer's loop, run
+// against an in-memory DOM and a schedule that draws when the test says so.
 import { FakeDocument, FakeElement } from "./ui/dom.ts";
 import { assertEquals } from "./fakeNode.ts";
-import { type Ask, escape, INIT, overlaysLayer, type State, update } from "../static/js/overlays.ts";
+import { type Ask, type Effect, type Entry, escape, INIT, type MenuAsk, overlaysLayer, type State, update } from "../static/js/overlays.ts";
 
 /**
- * dom.ts's document with what a browser has and the focus code reads: the body, `isConnected` and
- * `closest` by id.
+ * dom.ts's document with what a browser has and the focus and anchor code read: the body,
+ * `isConnected`, `closest` by id and `classList.toggle`.
  */
 class Browser extends FakeDocument {
   readonly body = new Page(this, "body");
@@ -21,6 +21,16 @@ class Browser extends FakeDocument {
 }
 
 class Page extends FakeElement {
+  readonly classList = {
+    toggle: (name: string, on?: boolean): boolean => {
+      const classes = new Set((this.getAttribute("class") ?? "").split(" ").filter(Boolean));
+      const want = on ?? !classes.has(name);
+      if (want) classes.add(name);
+      else classes.delete(name);
+      this.setAttribute("class", [...classes].join(" "));
+      return want;
+    },
+  };
   get isConnected(): boolean {
     return (this.doc as Browser).body.contains(this);
   }
@@ -44,15 +54,7 @@ function layer() {
   const draws: (() => void)[] = [];
   const reported: unknown[] = [];
   const log: string[] = [];
-  // core.js's menu, which Esc closes first.
-  let menu = false;
-  const first = () => {
-    if (!menu) return false;
-    menu = false;
-    log.push("menu closed");
-    return true;
-  };
-  const shim = overlaysLayer(root, { doc, body: doc.body, schedule: (d) => draws.push(d), report: (e) => reported.push(e), first });
+  const shim = overlaysLayer(root, { doc, body: doc.body, schedule: (d) => draws.push(d), report: (e) => reported.push(e) });
   const draw = () => draws.splice(0).forEach((d) => d());
   // The page behind: the opener's own Esc handler, and one on the document as the player's.
   opener.addEventListener("keydown", (e) => log.push("page heard " + (e as KeyboardEvent).key));
@@ -76,8 +78,34 @@ function layer() {
   const dialogs = () => root.all("div").filter((d) => d.getAttribute("role") === "alertdialog");
   const button = (text: string) => root.all("button").find((b) => b.text === text)!;
   const focused = () => (doc.activeElement instanceof FakeElement ? doc.activeElement.text : null);
-  const openMenu = () => (menu = true);
-  return { doc, root, opener, draw, ask, shim, esc, openMenu, log, dialogs, button, focused, reports: () => reported.map(String) };
+  /** A menu of `entries` opened from `from` (default: the page's button), drawn; the focus goes back to `home` when it has one. */
+  const menu = (title: string, entries: Entry[], from: Page = opener, home: Page | null = null) => {
+    shim.menu({
+      head: [title, "by someone"],
+      entries,
+      onClose: () => log.push("closed " + title),
+      back: { opener: from, home: home ? () => home : null },
+      anchor: from,
+    });
+    draw();
+  };
+  /** A menu item that logs its label, and whether the focus was on `home` when it ran. */
+  const item = (label: string, more: Partial<Exclude<Entry, "-">> = {}, home: Page | null = null): Entry => ({
+    icon: "play",
+    label,
+    fn: () => log.push("ran " + label + (home && doc.activeElement === home ? " from home" : "")),
+    cls: null,
+    disabled: false,
+    busy: false,
+    ...more,
+  });
+  const menus = () => root.all("div").filter((d) => d.getAttribute("role") === "menu");
+  const onPage = (tag = "button") => {
+    const el = doc.createElement(tag);
+    page.insertBefore(el, null);
+    return el;
+  };
+  return { doc, root, opener, draw, ask, shim, esc, menu, item, menus, onPage, log, dialogs, button, focused, reports: () => reported.map(String) };
 }
 
 const ASK: Ask = { title: "t", text: "x", ok: "OK", destructive: true, yes: () => {}, no: null, back: null };
@@ -146,13 +174,14 @@ Deno.test("overlays: Esc calls no once, nothing behind sees it, and the focus go
 Deno.test("overlays: with a menu open over a confirm, Esc closes the menu only", () => {
   const l = layer();
   l.ask("Clear");
-  l.openMenu();
+  l.menu("Track", [l.item("Play")], l.button("OK Clear") as Page);
+  assertEquals(l.menus().length, 1);
   l.esc();
   l.draw();
-  assertEquals(l.log, ["menu closed"]);
-  assertEquals(l.dialogs().length, 1);
+  assertEquals(l.log, ["closed Track"]);
+  assertEquals([l.menus().length, l.dialogs().length], [0, 1]);
   l.esc();
-  assertEquals(l.log, ["menu closed", "no Clear"]);
+  assertEquals(l.log, ["closed Track", "no Clear"]);
 });
 
 Deno.test("overlays: another key goes on to the page", () => {
@@ -229,6 +258,143 @@ Deno.test("overlays: two asked before a draw stack too, the second on top with t
   assertEquals(l.dialogs()[1]!.contains(l.doc.activeElement), true);
 });
 
+Deno.test("menu: drawn as #menu with its head, items and separators, the first enabled item focused", () => {
+  const l = layer();
+  l.menu("Track", [l.item("Play", { disabled: true }), "-", l.item("Queue", { cls: "primary", busy: true })]);
+  const m = l.menus();
+  assertEquals(m.map((d) => [d.getAttribute("id"), d.getAttribute("class"), d.getAttribute("tabindex")]), [["menu", "menu", "-1"]]);
+  assertEquals(l.root.all("div").filter((d) => d.getAttribute("class") === "mh").map((d) => d.text), ["Trackby someone"]);
+  assertEquals(l.root.all("button").map((b) => [b.text, b.getAttribute("role"), b.getAttribute("class"), b.getAttribute("disabled"), b.getAttribute("aria-busy")]), [
+    ["Play", "menuitem", null, "disabled", null],
+    ["Queue", "menuitem", "primary", null, "true"],
+  ]);
+  assertEquals(l.root.all("div").filter((d) => d.getAttribute("class") === "sep").length, 1);
+  assertEquals(l.root.all("use").map((u) => u.getAttribute("href")), ["#i-play", "#i-play"]);
+  assertEquals(l.focused(), "Queue");
+  assertEquals(l.reports(), []);
+});
+
+Deno.test("menu: with no enabled item the menu itself has the focus", () => {
+  const l = layer();
+  l.menu("Bandcamp", [l.item("Loading…", { disabled: true })]);
+  assertEquals(l.doc.activeElement === l.menus()[0], true);
+});
+
+Deno.test("menu: the opener has the anchor class while its menu is open, and loses it when it closes", () => {
+  const l = layer();
+  l.opener.setAttribute("class", "icon-btn");
+  l.menu("Track", [l.item("Play")]);
+  assertEquals(l.opener.getAttribute("class"), "icon-btn opening");
+  l.esc();
+  l.draw();
+  assertEquals(l.opener.getAttribute("class"), "icon-btn");
+  assertEquals(l.log, ["closed Track"]);
+});
+
+Deno.test("menu: Esc closes it, gives the focus back to the opener, and nothing behind hears it", () => {
+  const l = layer();
+  l.menu("Track", [l.item("Play")]);
+  l.esc();
+  l.draw();
+  assertEquals(l.log, ["closed Track"]);
+  assertEquals(l.menus().length, 0);
+  assertEquals(l.doc.activeElement === l.opener, true);
+  l.esc();
+  assertEquals(l.log, ["closed Track", "page heard Escape", "document heard Escape"]);
+});
+
+Deno.test("menu: a click outside closes it once, even when the page stops the click", () => {
+  const l = layer();
+  const other = l.onPage("span");
+  other.addEventListener("click", (e) => e.stopPropagation());
+  l.menu("Track", [l.item("Play")]);
+  other.click();
+  l.draw();
+  assertEquals(l.log, ["closed Track"]);
+  assertEquals(l.menus().length, 0);
+  assertEquals(l.opener.getAttribute("class"), "");
+  other.click();
+  l.draw();
+  assertEquals(l.log, ["closed Track"]);
+});
+
+Deno.test("menu: on a phone, a click on the scrim closes it", () => {
+  const l = layer();
+  l.menu("Track", [l.item("Play")]);
+  const scrim = l.root.all("div").find((d) => d.getAttribute("id") === "menu-scrim")!;
+  assertEquals(scrim.getAttribute("class"), "menu-scrim");
+  scrim.click();
+  l.draw();
+  assertEquals(l.log, ["closed Track"]);
+  assertEquals(l.root.all("div").length, 0);
+});
+
+Deno.test("menu: more on another row while a menu is open closes it and opens that row's, anchored there", () => {
+  const l = layer();
+  const more = l.onPage();
+  more.addEventListener("click", () => l.menu("Second", [l.item("Queue")], more));
+  l.menu("First", [l.item("Play")]);
+  more.click();
+  l.draw();
+  assertEquals(l.log, ["closed First"]);
+  assertEquals(l.menus().length, 1);
+  assertEquals(l.root.all("button").map((b) => b.text), ["Queue"]);
+  assertEquals(l.focused(), "Queue");
+  assertEquals([l.opener.getAttribute("class"), more.getAttribute("class")], ["", "opening"]);
+  l.esc();
+  assertEquals(l.log, ["closed First", "closed Second"]);
+});
+
+Deno.test("menu: a menu opened over a menu replaces it; the first one's onClose runs once", () => {
+  const l = layer();
+  l.menu("Loading", [l.item("Loading…", { disabled: true })]);
+  l.menu("Loaded", [l.item("Mix")]);
+  assertEquals(l.log, ["closed Loading"]);
+  assertEquals(l.root.all("button").map((b) => b.text), ["Mix"]);
+  assertEquals(l.focused(), "Mix");
+  assertEquals(l.opener.getAttribute("class"), "opening");
+  l.shim.closeMenu();
+  l.draw();
+  assertEquals(l.log, ["closed Loading", "closed Loaded"]);
+  assertEquals(l.opener.getAttribute("class"), "");
+  l.shim.closeMenu(); // none open: nothing
+  assertEquals(l.log, ["closed Loading", "closed Loaded"]);
+});
+
+Deno.test("menu: choosing an item puts the focus on the home row, then runs onClose once, then the item", () => {
+  const l = layer();
+  const row = l.onPage("div");
+  row.setAttribute("tabindex", "0");
+  l.menu("Track", [l.item("Play", {}, row)], l.opener, row);
+  l.button("Play").click();
+  l.draw();
+  assertEquals(l.log, ["closed Track", "ran Play from home"]);
+  assertEquals(l.doc.activeElement === row, true);
+  assertEquals(l.menus().length, 0);
+  l.esc();
+  assertEquals(l.log, ["closed Track", "ran Play from home", "document heard Escape"]);
+});
+
+Deno.test("menu: an item that opens a menu (Set energy) leaves that one open, anchored on the same opener", () => {
+  const l = layer();
+  l.menu("Track", [l.item("Set energy", { fn: () => l.menu("Energy", [l.item("Energy 5")]) })]);
+  l.button("Set energy").click();
+  l.draw();
+  assertEquals(l.log, ["closed Track"]);
+  assertEquals(l.root.all("button").map((b) => b.text), ["Energy 5"]);
+  assertEquals(l.focused(), "Energy 5");
+  assertEquals(l.opener.getAttribute("class"), "opening");
+});
+
+Deno.test("menu: a disabled item does nothing, and the menu stays open", () => {
+  const l = layer();
+  l.menu("Add to playlist", [l.item("Mix (this playlist)", { disabled: true }), l.item("Party")]);
+  l.button("Mix (this playlist)").click();
+  l.draw();
+  assertEquals(l.log, []);
+  assertEquals(l.menus().length, 1);
+});
+
 // update and escape are pure: callbacks come back as effects, and a close carries the overlay's id.
 
 const asked = (s: State, ask: Ask) => update(s, { type: "asked", ask });
@@ -279,4 +445,60 @@ Deno.test("escape: answers the top confirm no; with none open, nothing", () => {
   assertEquals(escape(two), { type: "answered", id: 1, yes: false });
   const one = update(two, escape(two)!).state;
   assertEquals(escape(one), { type: "answered", id: 0, yes: false });
+});
+
+const MENU: MenuAsk = { head: null, entries: [], onClose: null, back: null, anchor: null };
+const opened = (s: State, menu: MenuAsk) => update(s, { type: "menuOpened", menu });
+
+Deno.test("update: a stale menu close, from a menu the next one replaced in the same click, does nothing", () => {
+  const first = opened(INIT, MENU).state;
+  const second = opened(first, { ...MENU, head: ["second"] }).state;
+  assertEquals(second.menu?.id, 1);
+  const stale = update(second, { type: "menuClosed", id: 0 });
+  assertEquals(stale.state === second, true);
+  assertEquals(stale.effects, []);
+  assertEquals(update(second, { type: "chosen", id: 0, at: 0 }).state === second, true);
+});
+
+Deno.test("update: choosing returns the anchor, focus, onClose and the item as effects, in that order", () => {
+  const fn = () => "f";
+  const onClose = () => "c";
+  const anchor = { classList: { toggle: () => true } };
+  const back = { opener: null, home: null };
+  const item = { icon: null, label: "x", fn, cls: null, disabled: false, busy: false };
+  // Each effect as text, with what it acts on: compared as JSON, functions would all look alike.
+  const said = (effects: readonly Effect[]) =>
+    effects.map((e) =>
+      e.type === "anchor"
+        ? (e.anchor === anchor ? "anchor " : "?") + (e.on ? "on" : "off")
+        : e.type === "focus"
+        ? (e.back === back ? "focus back" : "?")
+        : e.fn === onClose
+        ? "onClose"
+        : e.fn === fn
+        ? "item"
+        : "?"
+    );
+  const open = opened(INIT, { ...MENU, entries: ["-", item], onClose, back, anchor });
+  assertEquals(said(open.effects), ["anchor on"]);
+  const chosen = update(open.state, { type: "chosen", id: 0, at: 1 });
+  assertEquals(chosen.state.menu, null);
+  assertEquals(said(chosen.effects), ["anchor off", "focus back", "onClose", "item"]);
+  const replaced = opened(open.state, MENU);
+  assertEquals(said(replaced.effects), ["anchor off", "onClose"]); // the next menu takes the focus
+  for (const at of [0, 2]) assertEquals(update(open.state, { type: "chosen", id: 0, at }).effects, []); // a separator, or none
+  const off = opened(INIT, { ...MENU, entries: [{ ...item, disabled: true }] }).state;
+  assertEquals(update(off, { type: "chosen", id: 0, at: 0 }).state === off, true);
+});
+
+Deno.test("update: a confirm asked while a menu is open leaves the menu open", () => {
+  const menu = opened(INIT, MENU).state;
+  const both = asked(menu, ASK).state;
+  assertEquals([both.menu?.id, both.confirms.map((c) => c.id), both.next], [0, [1], 2]);
+});
+
+Deno.test("escape: closes the menu first, then the top confirm", () => {
+  const both = opened(asked(INIT, ASK).state, MENU).state;
+  assertEquals(escape(both), { type: "menuClosed", id: 1 });
+  assertEquals(escape(update(both, escape(both)!).state), { type: "answered", id: 0, yes: false });
 });

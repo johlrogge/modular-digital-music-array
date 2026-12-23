@@ -891,7 +891,7 @@ export function rowHomeIn(row, region) {
 
 /**
  * Where the focus goes back to for an `opener` (a row's more button, the row itself, or something that is not
- * in a row): the row it is in, the keyboard focus unit. Menus (core.js closeMenu) and the editor share it.
+ * in a row): the row it is in, the keyboard focus unit. Menus (overlays.ts) and the editor share it.
  */
 export function rowHome(opener) {
   const row = opener && opener.closest && opener.closest(".trow");
