@@ -1,4 +1,4 @@
-// Copied from utsikt v0.10.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.11.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -42,9 +42,10 @@ export type View<A extends Tagged> = Element<A> | string;
 
 /** The tags in use, with the attributes and events each one takes. */
 interface Tags extends SvgTags {
-  div: Plain;
+  /** With tabindex -1, a menu with nothing enabled in it can still have the focus. */
+  div: { attrs: { tabindex?: "-1" }; events: never };
   header: Plain;
-  section: Plain;
+  section: { attrs: { tabindex?: "-1" }; events: never };
   article: Plain;
   h1: Plain;
   h2: Plain;
