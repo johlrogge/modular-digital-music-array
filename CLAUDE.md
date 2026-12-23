@@ -65,7 +65,7 @@ Run `ludwig guide` at the start of a session and again when `ludwig inbox` says 
 
 ## Git
 
-- Git flow: feature branches off `develop` (`git flow feature start <name>`); only releases and hotfixes merge to `master`. Features are finished into `develop` locally (`git flow feature finish`).
+- Git flow: feature branches off `develop` (`git flow feature start <name>`); only releases and hotfixes merge to `master`. Features are finished into `develop` locally (`git flow feature finish`). Releases and hotfixes use `git flow release`/`hotfix`, finished only after Joakim's OK on the page; never a hand-made merge or tag.
 - Conventional commits (`.claude/skills/conventional-commits/SKILL.md`), subjects of at most 72 characters including `type(scope)`, details in the body, no Claude attribution.
 - Never `--no-verify`. Never push; the operator pushes.
 - A check in the production profile renames components in `Cargo.lock`: undo that before committing.

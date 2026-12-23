@@ -124,6 +124,8 @@ chore(release): bump to <version>
 
 ### 7. Finish the release
 
+Only after Joakim's OK on Ludwig's page. Releases, hotfixes and features go through git flow, never hand-made merges or tags.
+
 ```bash
 git flow release finish -m "<tag annotation>" <version>
 ```
@@ -356,6 +358,8 @@ chore(release): bump to <version>
 ```
 
 ### 5. Finish the hotfix
+
+Only after Joakim's OK on Ludwig's page.
 
 ```bash
 git flow hotfix finish -m "<tag annotation>" <version>
