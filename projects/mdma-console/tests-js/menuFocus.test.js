@@ -1,6 +1,6 @@
 // Where the focus goes when a menu closes: to the opener's row (the keyboard focus unit), or to the row in its
 // place when a redraw has replaced it, and only when the menu still had the focus. Fake elements: no DOM.
-import { closeFocus, focusIsLost, restoreTarget } from "../static/js/core.js";
+import { closeFocus, focusIsLost, restoreTarget } from "../static/js/overlays.ts";
 import { rowHomeIn } from "../static/js/lists.js";
 
 function same(actual, expected) {
@@ -9,7 +9,8 @@ function same(actual, expected) {
 }
 
 const body = { closest: () => null };
-const inMenu = { closest: (sel) => (sel === "#menu" ? {} : null) };
+const within = (id) => ({ closest: (sel) => (sel.split(",").includes(id) ? {} : null) });
+const inMenu = within("#menu");
 
 Deno.test("the opener's home (its row) gets the focus, not the more button in it", () => {
   const more = { isConnected: true };
@@ -29,6 +30,7 @@ Deno.test("the focus is lost to the menu when nothing, the page or the menu has 
   same(focusIsLost(null, body), true);
   same(focusIsLost(body, body), true);
   same(focusIsLost(inMenu, body), true);
+  same(focusIsLost(within("#confirm"), body), true); // a confirm, the same way
   same(focusIsLost({ closest: () => null }, body), false);
 });
 

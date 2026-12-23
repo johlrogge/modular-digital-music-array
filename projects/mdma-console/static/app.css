@@ -534,8 +534,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 }
 
 /* ================= CONFIRM DIALOG ================= */
-.confirm{position:fixed;inset:0;z-index:100;display:none;place-items:center;background:rgba(0,0,0,.55);padding:var(--s-4)}
-.confirm.open{display:grid}
+.confirm{position:fixed;inset:0;z-index:100;display:grid;place-items:center;background:rgba(0,0,0,.55);padding:var(--s-4)}
 .confirm .box{width:min(420px,100%);background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--shadow-2);padding:var(--s-5)}
 .confirm h3{margin:0 0 6px;font-size:var(--fs-lg)}
 .confirm p{margin:0 0 var(--s-5);color:var(--text-2);font-size:var(--fs-sm)}
