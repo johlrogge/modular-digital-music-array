@@ -1,5 +1,6 @@
 ---
 status: open
+needs: [utsikt#25, utsikt#26, utsikt#27, utsikt#28, utsikt#29]
 ---
 
 # The Bin on utsikt
@@ -14,3 +15,7 @@ On the model of the Settings pages and `overlays.ts` (state, pure `update`, pure
 
 - Tests: the three sections, empty and failed; Restore, Restore as… after a 409 (and a refused name), Purge through the confirm, Empty bin through the confirm, Cancel; held while one runs; no Recordings section without the source.
 - `just check`, `just test`, `just lint` pass; on stage2 the page renders, and a playlist devops makes, deletes, restores and purges goes through.
+
+## Waits for utsikt
+
+Found when building (2026-12-23): v0.11.0 has no `placeholder` (utsikt#25), no `aria-expanded` on button (#26), no focus on a newly drawn field with its text selected (#27), no `blur` on inputs (#28), and no cover placeholder for the Recordings rows (`style` or class, `aria-hidden` on div, `error` on img: #29). Handled here without utsikt: Empty bin left out of the view instead of `hidden`, the bar's inline margin as a class, Enter through a form, Esc on keydown. `playlist.js` imports `restoreRequest` and `PLAYLIST_RESTORE_OWN` from `bin.js`: keep them exported.
