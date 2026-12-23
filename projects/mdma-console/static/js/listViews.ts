@@ -37,6 +37,12 @@ export function copyButton<A extends Tagged>(text: string, pressed: A, label = "
   return v("button", { class: "btn", type: "button", "aria-label": label + ": " + text, on: { click: pressed } }, label);
 }
 
+/** An svg symbol from the page's sprite (`#i-<id>`): core.js's `icon`, which builds a DOM node, as a view. */
+export function glyph<A extends Tagged>(id: string, cls: string): View<A> {
+  const v = viewsOf<A>();
+  return v("svg", { class: cls }, v("use", { href: "#i-" + id }));
+}
+
 /** A row's title, and a smaller line below it when there is one. */
 export function titleCell<A extends Tagged>(title: string, sub: View<A> | null): View<A> {
   const v = viewsOf<A>();
