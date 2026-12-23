@@ -1,6 +1,6 @@
 ---
 status: open
-needs: [273]
+
 ---
 
 # Up next (the queue) on utsikt
