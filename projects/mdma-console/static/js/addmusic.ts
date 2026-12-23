@@ -9,7 +9,18 @@ import { api, confirmDlg, reportFault, toast } from "./core.js";
 import { type Failure, reason } from "./errors.js";
 import { createPoller, type Env } from "./poll.js";
 import { attempt, confirmText } from "./destructive.js";
-import { disabledWhen, failedNote, glyph, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
+import {
+  disabledWhen,
+  failedNote,
+  glyph,
+  iconButton,
+  labelledList,
+  listRow,
+  loadingNote,
+  note,
+  sectionHead,
+  titleCell,
+} from "./listViews.js";
 import { settingsPage } from "./lists.js";
 import {
   canActOn,
@@ -175,25 +186,11 @@ const v = viewsOf<Action>();
 
 /** A row: its icon, its title and note, and its buttons when it has any; `key` when its title is unique. */
 function row(icon: string, name: string, text: string, actions: View<Action>[] = [], key?: string): View<Action> {
-  return v(
-    "div",
-    { key, role: "listitem" },
+  return listRow([
     v("span", { class: "ico" }, glyph<Action>(icon, "i")),
     titleCell(name, text || null),
     actions.length ? v("div", { class: "btn-row" }, actions) : null,
-  );
-}
-
-const list = (label: string, rows: View<Action>[]) => v("div", { class: "list", role: "list", "aria-label": label }, rows);
-
-/** A button with an icon before its label. */
-function button(icon: string, label: string, cls: string, held: boolean, click: Action, aria?: string): View<Action> {
-  return v(
-    "button",
-    { type: "button", class: "btn " + cls, ...(aria ? { "aria-label": aria } : {}), disabled: disabledWhen(held), on: { click } },
-    glyph<Action>(icon, "i sm"),
-    label,
-  );
+  ], key);
 }
 
 function uploadView(state: State): View<Action>[] {
@@ -218,7 +215,7 @@ function uploadView(state: State): View<Action>[] {
       "div",
       { role: "status" },
       state.uploaded.length
-        ? list("Upload results", state.uploaded.map((r) => row(r.ok ? "check" : "close", r.name, r.text)))
+        ? labelledList("Upload results", state.uploaded.map((r) => row(r.ok ? "check" : "close", r.name, r.text)))
         : null,
       sending ? loadingNote<Action>("Uploading " + sending.i + " of " + sending.n + ": " + sending.name + "…") : null,
     ),
@@ -238,13 +235,13 @@ function inboxView(state: State): View<Action>[] {
       const actions = (path: string): View<Action>[] => {
         const held = busy.includes(path);
         return [
-          button("download", "Ingest", "ghost", held, { type: "ingestPressed", path }, "Ingest " + path),
-          button("trash", "Remove", "danger", held, { type: "removePressed", path }, "Remove " + path),
+          iconButton<Action>("download", "Ingest", "ghost", { type: "ingestPressed", path }, { held, aria: "Ingest " + path }),
+          iconButton<Action>("trash", "Remove", "danger", { type: "removePressed", path }, { held, aria: "Remove " + path }),
         ];
       };
       return [
         files.length
-          ? list(
+          ? labelledList(
             "Inbox",
             files.slice(0, MAX_ROWS).map((f) =>
               row(f.state === "failed" ? "close" : "upload", f.path, fileNote(f), canActOn(f) && !ingesting ? actions(f.path) : [], f.path)
@@ -253,7 +250,7 @@ function inboxView(state: State): View<Action>[] {
           : note<Action>("The inbox is empty", "Uploaded files wait here until they are ingested."),
         files.length > MAX_ROWS ? v("div", { class: "sub" }, "and " + (files.length - MAX_ROWS) + " more") : null,
         done.length ? v("div", { class: "sub" }, "Recently ingested") : null,
-        done.length ? list("Recently ingested", done.map((d) => row("check", d.name, d.text))) : null,
+        done.length ? labelledList("Recently ingested", done.map((d) => row("check", d.name, d.text))) : null,
       ].filter((x): x is View<Action> => x !== null);
     }
   }
@@ -273,7 +270,7 @@ export function view(state: State): View<Action>[] {
       v(
         "div",
         { class: "btn-row spaced", "aria-busy": ingesting ? "true" : "false" },
-        button("download", "Ingest all", "primary", !count || ingesting, { type: "ingestAllPressed" }),
+        iconButton<Action>("download", "Ingest all", "primary", { type: "ingestAllPressed" }, { held: !count || ingesting }),
       ),
     ),
   ];

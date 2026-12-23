@@ -50,6 +50,33 @@ export function glyph<A extends Tagged>(id: string, cls: string): View<A> {
   return v("svg", { class: cls }, v("use", { href: "#i-" + id }));
 }
 
+/** A list that a screen reader names `label`, of rows from `listRow`. */
+export function labelledList<A extends Tagged>(label: string, rows: View<A>[]): View<A> {
+  return viewsOf<A>()("div", { class: "list", role: "list", "aria-label": label }, rows);
+}
+
+/** A row of a `labelledList`, of `cells`; a unique `key` keeps it, and the focus in it, when rows change. */
+export function listRow<A extends Tagged>(cells: (View<A> | null)[], key?: string): View<A> {
+  return viewsOf<A>()("div", { key, role: "listitem" }, ...cells);
+}
+
+/** A button with an icon before its label: lists.js's `btn`. `cls` is added to "btn"; `aria` labels it for a screen reader. */
+export function iconButton<A extends Tagged>(
+  icon: string,
+  label: string,
+  cls: string,
+  click: A,
+  { held = false, aria }: { held?: boolean; aria?: string } = {},
+): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "button",
+    { type: "button", class: "btn " + cls, ...(aria ? { "aria-label": aria } : {}), disabled: disabledWhen(held), on: { click } },
+    glyph<A>(icon, "i sm"),
+    label,
+  );
+}
+
 /** A row's title, and a smaller line below it when there is one. */
 export function titleCell<A extends Tagged>(title: string, sub: View<A> | null): View<A> {
   const v = viewsOf<A>();
