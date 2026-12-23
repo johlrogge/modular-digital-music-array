@@ -1,4 +1,4 @@
-// Copied from utsikt v0.2.1. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.6.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -30,16 +30,36 @@ interface Tags extends SvgTags {
   article: Plain;
   h1: Plain;
   h2: Plain;
+  h3: Plain;
+  h4: Plain;
+  h5: Plain;
+  h6: Plain;
   p: Plain;
   span: Plain;
   b: Plain;
+  em: Plain;
+  strong: Plain;
+  code: Plain;
+  pre: Plain;
+  blockquote: Plain;
+  hr: Plain;
   ul: Plain;
+  ol: Plain;
   li: Plain;
   /** The browser opens and closes it, and tells with `toggle`. */
   details: { attrs: { open: boolean }; events: "toggle" };
   summary: Plain;
   label: { attrs: { for: string }; events: never };
-  a: { attrs: { href: string; target?: "_blank" }; events: never };
+  /** With `rel` and `referrerpolicy`, a link to another site tells it nothing. */
+  a: {
+    attrs: {
+      href: string;
+      target?: "_blank";
+      rel?: "noopener noreferrer";
+      referrerpolicy?: "no-referrer";
+    };
+    events: never;
+  };
   img: {
     attrs: { src: string; alt: string; loading?: "lazy" };
     events: never;
@@ -73,7 +93,18 @@ interface Tags extends SvgTags {
 
 /** The tags in use that are SVG, for icons. */
 export interface SvgTags {
-  svg: Plain;
+  svg: { attrs: { viewBox?: string }; events: never };
+  /** A rectangle, in the units of the `viewBox`. */
+  rect: {
+    attrs: {
+      x: string;
+      y: string;
+      width: string;
+      height: string;
+      fill?: string;
+    };
+    events: never;
+  };
   /** Draws the symbol that `href` points to. */
   use: { attrs: { href: string }; events: never };
 }
