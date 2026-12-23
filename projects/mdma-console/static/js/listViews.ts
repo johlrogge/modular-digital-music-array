@@ -29,8 +29,8 @@ export function sectionHead<A extends Tagged>(title: string): View<A> {
 }
 
 /**
- * A button that gives `pressed`, to copy `text`: clipboard.js's `copyButton` as a view. Its label is the
- * button's words; the screen reader hears the text it copies too.
+ * A button that gives `pressed`, to copy `text` (copying.ts runs the copy). Its label is the button's
+ * words; the screen reader hears the text it copies too.
  */
 export function copyButton<A extends Tagged>(text: string, pressed: A, label = "Copy"): View<A> {
   const v = viewsOf<A>();

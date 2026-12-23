@@ -51,6 +51,7 @@ const MODULES = {
   clipboard: () => import("../static/js/clipboard.js"),
   rekordboxLogic: () => import("../static/js/rekordboxLogic.js"),
   rekordbox: () => import("../static/js/rekordbox.js"),
+  copying: () => import("../static/js/copying.js"),
   cliLogic: () => import("../static/js/cliLogic.js"),
   cli: () => import("../static/js/cli.js"),
   updates: () => import("../static/js/updates.js"),

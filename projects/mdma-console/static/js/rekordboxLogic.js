@@ -1,6 +1,6 @@
 // @ts-check
 // What the Rekordbox page tells the user to type, with no page: the node's name and the commands.
-// Pure: rekordbox.js is the thin DOM view over it. Tested in tests-js/rekordbox.test.js.
+// Pure: rekordbox.ts is the view over it. Tested in tests-js/rekordbox.test.js.
 // The commands are the CLI's (projects/mdma-cli/src/rekordbox.rs, ADR-034).
 
 /** Where the console tells how to install mdma (Settings, Command line). */

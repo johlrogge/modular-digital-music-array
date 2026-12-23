@@ -1,6 +1,6 @@
 ---
 status: open
-needs: [267]
+needs: [267, utsikt#16, utsikt#17, utsikt#18]
 ---
 
 # Settings > Bandcamp on utsikt
@@ -13,3 +13,7 @@ On the model of `keyNotation.ts`, `updates.ts` and `about.ts` (state, pure `upda
 
 - Tests: status states (signed in, cookies expired, not running, offline); pause, resume, sync, held while one runs; the form keeps its text, cursor and focus across a poll redraw; saving the form, and a refused save; leaving stops the poll.
 - `just check`, `just test`, `just lint` pass; on stage2 (devops) the status shows, and the text-field check of utsikt `UPDATING.md` passes in headless chromium. No sync or account change on stage2 without Joakim's OK.
+
+## Waits for utsikt
+
+Found when building (2026-12-23): utsikt v0.8.0 has no `form` with `submit` (utsikt#16), no text-input `type`, `required`, `pattern`, `title`, `spellcheck` or `autocomplete="username"` (utsikt#17), and no file input (utsikt#18). Typing across a poll redraw already keeps text and focus: a spike showed no value write. `aria-live` on the status line is dropped, since `role="status"` implies it.
