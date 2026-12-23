@@ -1,6 +1,7 @@
 // The Up next count pill ([data-qcount]) follows the queue through the page's own wiring: queue.js
 // init() subscribes to the "queue" event, and a queue insert or Play now applies the node's queue.
-import { actions, setOf, store, setQueueClock, resetQueueGuard, applyQueue } from "../static/js/core.js";
+// The Up next panel of the full player is drawn again when the key notation changes.
+import { actions, applyQueue, emit, resetQueueGuard, setOf, setQueueClock, store } from "../static/js/core.js";
 import { init } from "../static/js/queue.js";
 
 function same(actual, expected) {
@@ -65,5 +66,71 @@ Deno.test("an emptied Up next hides the pill", async () => {
     same([pill.textContent, pill.hidden], ["1", false]);
     applyQueue([]);
     same([pill.textContent, pill.hidden], ["", true]);
+  });
+});
+
+/* ------------------------------------------------------------ the Up next panel */
+
+/** What core.js's `h` takes for a node rather than text. */
+class FakeNode {}
+
+/** An element as far as an empty Up next panel is drawn: children, attributes, text, classes. */
+function fakeElement(tag) {
+  const el = Object.setPrototypeOf({
+    tag,
+    kids: [],
+    attrs: {},
+    textContent: "",
+    classList: { toggle: () => {} },
+    set innerHTML(html) {
+      if (html !== "") throw new Error("innerHTML is only ever cleared here");
+      el.kids = [];
+    },
+    appendChild: (kid) => (el.kids.push(kid), kid),
+    setAttribute: (name, value) => (el.attrs[name] = String(value)),
+    addEventListener: () => {},
+    querySelector: () => null, // no row has the focus
+    get text() {
+      return el.textContent + el.kids.map((k) => (typeof k.text === "string" ? k.text : k.data)).join("");
+    },
+  }, FakeNode.prototype);
+  return el;
+}
+
+/** Run `fn` with one Up next panel ([data-queue], the full player's) on a page that knows only it. */
+async function withPanel(fn) {
+  const panel = fakeElement("div");
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const savedNode = globalThis.Node;
+  globalThis.Node = FakeNode;
+  Object.defineProperty(globalThis, "document", {
+    value: {
+      querySelectorAll: (sel) => (sel === "[data-queue]" ? [panel] : []),
+      createElement: fakeElement,
+      createTextNode: (data) => Object.setPrototypeOf({ data }, FakeNode.prototype),
+      addEventListener: () => {},
+    },
+    configurable: true,
+    writable: true,
+  });
+  store.player.queue = [];
+  try {
+    if (!wired) {
+      init();
+      wired = true;
+    }
+    await fn(panel);
+  } finally {
+    globalThis.Node = savedNode;
+    if (saved) Object.defineProperty(globalThis, "document", saved);
+    else delete globalThis.document;
+  }
+}
+
+Deno.test("a key notation change draws the Up next panel again", async () => {
+  await withPanel((panel) => {
+    panel.kids = [{ text: "drawn before the change" }];
+    emit("notation");
+    same(panel.text, "Next · 0 songsNothing queuedOpen any track and choose Queue next or Queue last.");
   });
 });
