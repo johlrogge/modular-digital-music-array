@@ -21,3 +21,8 @@ What changes for us, from utsikt's `UPDATING.md`:
 - Settings > Speakers works on stage2 as before: list, switch, toast, focus stays on the pressed button.
 - The page is checked in a browser as `UPDATING.md` "Check" asks, or the report says it wasn't. Speakers has no text field, so the check is focus on a speaker button across a redraw from outside.
 - No copied file is edited. Anything utsikt should change goes to utsikt with `ludwig ask --to utsikt`.
+
+## Checked
+
+- On stage2 (by devops): console v0.67.1 deployed to mdma-stage2 (asset tag 7125981c), HTTP 200; `/player/audio-outputs` and `/player/audio-output` answer. Headless chromium over DevTools rendered #/settings/speakers with the iFi button `aria-pressed=true` and no console errors.
+- Not checked: the focus across a redraw from outside. Stage2 has one speaker, and the page has no text field.
