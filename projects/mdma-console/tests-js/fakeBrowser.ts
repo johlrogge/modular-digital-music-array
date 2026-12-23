@@ -1,7 +1,7 @@
 // utsikt's in-memory DOM (ui/dom.ts) grown to what the DOM-world rows need: trackList.js, lists.js's
 // rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
 // [attr], [attr="value"] and :focus-within, joined by spaces or listed with commas. Nothing is laid out
-// (every box is 0 by 0), frames and timers run only when the test says, and the page watchers
+// (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
 // (MutationObserver) are told by `mutated()`, as a browser would after a change.
 import { FakeDocument, FakeElement, FakeStyle, FakeText } from "./ui/dom.ts";
 
@@ -162,9 +162,6 @@ export class El extends FakeElement {
   }
   querySelector(selector: string): El | null {
     return this.querySelectorAll(selector)[0] ?? null;
-  }
-  getBoundingClientRect() {
-    return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
   }
   get clientWidth(): number {
     return 0;
