@@ -173,6 +173,24 @@ Deno.test("about: answers after leaving change nothing", async () => {
   }
 });
 
+Deno.test("about: a failed read of the extensions after leaving is still reported, and draws nothing", async () => {
+  const node = fakeNode({ [STATUS]: SIGNED_IN }, [STATUS]);
+  try {
+    let fail: (error: Error) => void = () => {};
+    const p = page(new Promise((_, reject) => (fail = reject)));
+    p.draw();
+    p.leave();
+    node.release(STATUS);
+    fail(new Error("no registry"));
+    await p.after();
+    assertEquals(p.bandcamp(), "Loading…");
+    assertEquals(p.broken(), []);
+    assertEquals(p.reports(), ["Error: no registry"]);
+  } finally {
+    node.restore();
+  }
+});
+
 /* ------------------------------------------------------------ update, pure */
 
 const loading = (): State => init("mdma-stage2", "0.67.1").state;
