@@ -79,6 +79,13 @@ export class El extends FakeElement {
     if (on) this.setAttribute("hidden", "");
     else this.removeAttribute("hidden");
   }
+  get disabled(): boolean {
+    return this.getAttribute("disabled") !== null;
+  }
+  set disabled(on: boolean) {
+    if (on) this.setAttribute("disabled", "");
+    else this.removeAttribute("disabled");
+  }
   get title(): string {
     return this.getAttribute("title") ?? "";
   }
