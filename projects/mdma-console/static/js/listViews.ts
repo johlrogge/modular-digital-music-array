@@ -44,7 +44,7 @@ export function titleCell<A extends Tagged>(title: string, sub: View<A> | null):
 }
 
 /**
- * A segmented control (lists.js's `segmented`): a group of buttons labelled `label`, one per item
+ * A segmented control: a group of buttons labelled `label`, one per item
  * ([id, text]), with the one whose id is `current` pressed. A press gives `pick(id)`.
  */
 export function segmentedView<A extends Tagged, Id extends string>(
