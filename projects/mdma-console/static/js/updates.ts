@@ -4,7 +4,7 @@
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, appInfo, confirmDlg, h, toast } from "./core.js";
+import { api, appInfo, confirmDlg, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { followJob } from "./poll.js";
@@ -436,10 +436,7 @@ export function viewUpdates(root: HTMLElement): () => void {
     doc: document,
     schedule: (draw) => requestAnimationFrame(draw),
     say: toast,
-    report: (error) => {
-      console.error(error);
-      toast("Something went wrong; the page may be out of date.");
-    },
+    report: reportFault,
     confirm: (yes) =>
       confirmDlg(
         "Update all?",

@@ -182,7 +182,8 @@ mod tests {
     // Raised 152 to 153 KiB with utsikt v0.7.0 (the overlay stack, ADR-068); measured 156558 B
     // Raised 153 to 155 KiB with Settings > Updates on utsikt (#261: updates.js out, updates.ts and listViews.ts in); measured 157969 B
     // Raised 155 to 156 KiB with Settings > About on utsikt (#263) merged with Command line (#266); measured 159140 B
-    const JS_BUDGET_GZ: usize = 156 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 156 to 157 KiB with Settings > Key notation on utsikt (#264: keyNotation.ts, segmentedView in listViews.ts) merged in; measured 159858 B, 159765 B with About and Command line on reportFault
+    const JS_BUDGET_GZ: usize = 157 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

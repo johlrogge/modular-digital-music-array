@@ -42,3 +42,28 @@ export function titleCell<A extends Tagged>(title: string, sub: View<A> | null):
   const v = viewsOf<A>();
   return v("span", { class: "ttl" }, title, sub ? v("small", {}, sub) : null);
 }
+
+/**
+ * A segmented control (lists.js's `segmented`): a group of buttons labelled `label`, one per item
+ * ([id, text]), with the one whose id is `current` pressed. A press gives `pick(id)`.
+ */
+export function segmentedView<A extends Tagged, Id extends string>(
+  label: string,
+  items: readonly (readonly [Id, string])[],
+  current: Id,
+  pick: (id: Id) => A,
+): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "div",
+    { class: "seg", role: "group", "aria-label": label },
+    items.map(([id, text]) =>
+      v("button", {
+        key: id,
+        type: "button", // utsikt's types require it
+        "aria-pressed": id === current ? "true" : "false",
+        on: { click: pick(id) },
+      }, text)
+    ),
+  );
+}

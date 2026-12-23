@@ -4,7 +4,7 @@
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { appInfo, h, toast } from "./core.js";
+import { appInfo, h, reportFault, toast } from "./core.js";
 import { copySaid, copyText } from "./clipboard.js";
 import { settingsPage } from "./lists.js";
 import { copyButton, sectionHead } from "./listViews.js";
@@ -156,10 +156,7 @@ export function viewCli(root: HTMLElement): void {
     doc: document,
     schedule: (draw) => requestAnimationFrame(draw),
     say: toast,
-    report: (error) => {
-      console.error(error);
-      toast("Something went wrong; the page may be out of date.");
-    },
+    report: reportFault,
     copy: copyText,
     version,
     node,

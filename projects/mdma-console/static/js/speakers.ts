@@ -3,7 +3,7 @@
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, h, toast } from "./core.js";
+import { api, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { settingsPage } from "./lists.js";
 import { failedNote, loadingNote, note } from "./listViews.js";
@@ -164,8 +164,5 @@ export function speakersPage(
 export function viewSpeakers(root: HTMLElement): void {
   const body = h("div", { class: "section" });
   settingsPage(root, "Speakers", [body]);
-  speakersPage(body, document, (draw) => requestAnimationFrame(draw), toast, (error) => {
-    console.error(error);
-    toast("Something went wrong; the page may be out of date.");
-  });
+  speakersPage(body, document, (draw) => requestAnimationFrame(draw), toast, reportFault);
 }

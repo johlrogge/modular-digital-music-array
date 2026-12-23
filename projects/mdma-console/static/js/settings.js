@@ -1,9 +1,10 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
-import { KEY_NOTATIONS, getKeyNotation, h, icon, route, setKeyNotation } from "./core.js";
+import { h, icon, route } from "./core.js";
 import { SETTINGS_LINK } from "./links.js";
 import { pageHead, sectionHead, segmented, settingsPage, titleCell, topbar } from "./lists.js";
 import { browserStorage, pref } from "./storage.js";
 import { viewSpeakers } from "./speakers.js";
+import { viewKeyNotation } from "./keyNotation.js";
 import { viewAbout } from "./about.js";
 import { viewAddMusic } from "./addmusic.js";
 import { viewBandcamp } from "./bandcamp.js";
@@ -37,11 +38,6 @@ function setTheme(t) {
 }
 
 /* ------------------------------------------------------------ pages */
-
-function viewKeyNotation(root) {
-  pageHead(root, SETTINGS_LINK, "Key notation");
-  root.appendChild(h("div", { class: "section" }, [segmented("Key notation", KEY_NOTATIONS, getKeyNotation(), setKeyNotation)]));
-}
 
 function viewTheme(root) {
   pageHead(root, SETTINGS_LINK, "Theme");

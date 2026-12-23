@@ -218,6 +218,7 @@ export function init() {
   });
   on("player", renderPanels);
   on("tracks", renderPanels);
+  on("notation", renderPanels); // the Key column
   updateCounts();
   renderPanels();
 

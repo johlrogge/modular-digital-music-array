@@ -4,7 +4,7 @@
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, appInfo, toast } from "./core.js";
+import { api, appInfo, reportFault } from "./core.js";
 import type { Failure } from "./errors.js";
 import { brokenExtensionLines } from "./extensionsUi.js";
 import { settingsPage } from "./lists.js";
@@ -83,7 +83,10 @@ export interface World {
   readonly brokenLines: () => Promise<readonly string[]>;
 }
 
-/** Runs the page on `body`, until the returned function is called: then a later answer does nothing. */
+/**
+ * Runs the page on `body`, until the returned function is called: then a later answer changes
+ * nothing, but a failed read of the extensions is still reported (a fault is a fault, late or not).
+ */
 export function aboutPage(body: HostElement, world: World): () => void {
   let gone = false;
   start({ init: init(world.node, world.version), update, view }, {
@@ -116,10 +119,7 @@ export function viewAbout(root: HTMLElement): () => void {
   return aboutPage(settingsPage(root, "About", []), {
     doc: document,
     schedule: (draw) => requestAnimationFrame(draw),
-    report: (error) => {
-      console.error(error);
-      toast("Something went wrong; the page may be out of date.");
-    },
+    report: reportFault,
     node,
     version,
     brokenLines: brokenExtensionLines,

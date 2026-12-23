@@ -143,11 +143,14 @@ export function paintToggle(btn, view) {
 
 // Per-device preference, kept in localStorage like the theme. The server sends every key in all three
 // notations ({ musical, camelot, open_key }); the browser only picks one and never converts.
+/** @typedef {"musical" | "camelot" | "open_key"} KeyNotation */
+/** Each notation and its name. @type {readonly (readonly [KeyNotation, string])[]} */
 export const KEY_NOTATIONS = [
   ["musical", "Musical"],
   ["camelot", "Camelot"],
   ["open_key", "Open Key"],
 ];
+/** @type {KeyNotation} */
 const DEFAULT_KEY_NOTATION = "musical";
 // Storage that is off just does not keep the choice: it lasts until the page reloads.
 const keyNotationPref = pref(
@@ -157,15 +160,21 @@ const keyNotationPref = pref(
   DEFAULT_KEY_NOTATION,
 );
 
+/** @type {KeyNotation} */
 let keyNotation = DEFAULT_KEY_NOTATION; // read from localStorage by init()
 
+/** @returns {KeyNotation} */
 export const getKeyNotation = () => keyNotation;
 
-/** Choose the notation keys are shown in and draw the current view again. */
+/**
+ * Choose the notation keys are shown in: a view drawn from now on shows it, and what listens for
+ * "notation" (the player) draws again. The current view is not drawn again: the choice is made on
+ * Settings > Key notation, which shows no keys and keeps the focus on the pressed button.
+ * @param {KeyNotation} n
+ */
 export function setKeyNotation(n) {
   keyNotation = n;
   keyNotationPref.write(n);
-  renderRoute();
   emit("notation");
 }
 
@@ -233,6 +242,12 @@ export function toast(msg, act, label = "Undo", opts = {}) {
   t.classList.add("on");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove("on"), acts.length ? 6000 : 2600);
+}
+
+/** What a page on utsikt does with what its loop threw: log it and say the page may be out of date. */
+export function reportFault(error) {
+  console.error(error);
+  toast("Something went wrong; the page may be out of date.");
 }
 
 /**
