@@ -189,7 +189,8 @@ mod tests {
     // Raised 159 to 160 KiB with Settings > Add music on utsikt (#269: addmusic.js out, addmusic.ts in); measured 162972 B
     // Raised 160 to 161 KiB with utsikt v0.11.0 and the confirm on the overlay stack (#271: overlays.ts); measured 164394 B
     // Menus on the overlay stack (#272: openMenu's DOM, placement and outside click out of core.js, into overlays.ts and CSS anchor positioning): measured 164470 B, so 161 KiB holds
-    const JS_BUDGET_GZ: usize = 161 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 161 to 162 KiB with the menu following a redrawn opener and a confirm taking an open menu's place (#272: anchorIn in lists.js, the moved action and the page watch in overlays.ts; nothing removed from core.js); measured 164942 B
+    const JS_BUDGET_GZ: usize = 162 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

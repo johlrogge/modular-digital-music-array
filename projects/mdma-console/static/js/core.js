@@ -340,10 +340,15 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
 /* ============================================================ action menu */
 
 let homeOf = () => () => null; // lists.js: the row an opener is in is the keyboard focus unit, and its home
+let anchorOf = (anchor) => () => (anchor.isConnected ? anchor : null); // lists.js: a row's anchor follows the row
 
-/** lists.js says what an opener's home is: `fn(opener)` returns a function giving the row the opener is in (or the one that replaced it), or null. */
-export const setFocusHome = (fn) => {
-  homeOf = fn;
+/**
+ * lists.js says what an opener's home is: `home(opener)` returns a function giving the row the opener is in (or
+ * the one that replaced it), or null; and `follow(anchor)` one giving the anchor, or what replaced it, or null.
+ */
+export const setFocusHome = (home, follow) => {
+  homeOf = home;
+  anchorOf = follow;
 };
 
 /**
@@ -354,7 +359,8 @@ export const setFocusHome = (fn) => {
  * is waiting for its request, aria-busy) or the string "-" for a separator. head: [title,
  * subtitle?]. The first enabled item gets the focus (the menu itself when none is enabled).
  * opts.onClose runs once when the menu closes, however it closes; on a choice the focus goes back
- * to the opener's home first, then onClose runs, then the item's fn.
+ * to the opener's home first, then onClose runs, then the item's fn. When a redraw replaces
+ * `anchor`, the menu moves to what is in its place, and closes when nothing is.
  */
 export function openMenu(anchor, items, head, opts = {}) {
   const opener = anchor || document.activeElement;
@@ -366,6 +372,7 @@ export function openMenu(anchor, items, head, opts = {}) {
     onClose: opts.onClose || null,
     back: opener ? { opener, home: homeOf(opener) } : null,
     anchor: anchor || null,
+    follow: anchor ? anchorOf(anchor) : null,
   });
 }
 
@@ -387,6 +394,11 @@ export function init() {
     body: document.body,
     schedule: (draw) => requestAnimationFrame(draw),
     report: reportFault,
+    watch: (changed) => {
+      const seen = new MutationObserver(changed);
+      seen.observe(document.body, { childList: true, subtree: true });
+      return () => seen.disconnect();
+    },
   });
 }
 

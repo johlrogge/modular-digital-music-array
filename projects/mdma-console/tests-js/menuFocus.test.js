@@ -1,7 +1,7 @@
 // Where the focus goes when a menu closes: to the opener's row (the keyboard focus unit), or to the row in its
 // place when a redraw has replaced it, and only when the menu still had the focus. Fake elements: no DOM.
 import { closeFocus, focusIsLost, restoreTarget } from "../static/js/overlays.ts";
-import { rowHomeIn } from "../static/js/lists.js";
+import { anchorIn, rowHomeIn } from "../static/js/lists.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -71,4 +71,49 @@ Deno.test("a row that is gone with nothing in its place, or no row at all, has n
   page.querySelectorAll = () => [];
   same(home(), null);
   same(rowHomeIn(null, null)(), null);
+});
+
+/** An element with classes, which finds its children by a class selector. */
+const el = (classes, kids = []) => ({
+  classList: classes,
+  isConnected: true,
+  querySelector: (sel) => kids.find((k) => sel === "." + k.classList.join(".")) || null,
+});
+
+Deno.test("an open menu's anchor is its opener while it is on the page", () => {
+  const more = el(["icon-btn", "more-btn"]);
+  const row = el(["trow"], [more]);
+  same(anchorIn(more, () => row)() === more, true);
+});
+
+Deno.test("a redrawn row's more button is the anchor of the menu the old one opened", () => {
+  const more = el(["icon-btn", "more-btn", "opening"]);
+  let row = el(["trow"], [more]);
+  const anchor = anchorIn(more, () => row);
+  const fresh = el(["icon-btn", "more-btn"]);
+  row = el(["trow"], [el(["heart"]), fresh]);
+  more.isConnected = false;
+  same(anchor() === fresh, true);
+});
+
+Deno.test("a menu opened from a row itself is anchored on the row in its place", () => {
+  const row = el(["trow", "sel"]);
+  let home = row;
+  const anchor = anchorIn(row, () => home);
+  home = el(["trow"]);
+  row.isConnected = false;
+  same(anchor() === home, true);
+});
+
+Deno.test("an opener gone with no row in its place, or not in a row, has no anchor", () => {
+  const more = el(["more-btn"]);
+  let row = el(["trow"], [more]);
+  const anchor = anchorIn(more, () => row);
+  more.isConnected = false;
+  row = null;
+  same(anchor(), null);
+  const sort = el(["btn", "sort-btn"]);
+  const alone = anchorIn(sort, () => null);
+  sort.isConnected = false;
+  same(alone(), null);
 });

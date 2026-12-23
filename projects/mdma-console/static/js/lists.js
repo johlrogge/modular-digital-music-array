@@ -852,7 +852,7 @@ function rowNav(e) {
 /** Repaint hearts and chips on every mark change, and wire row keyboard navigation. app.js calls it. */
 export function init() {
   on("marks", () => $$("[data-mid]").forEach((e) => e._msync && e._msync()));
-  setFocusHome(rowHome);
+  setFocusHome(rowHome, rowAnchor);
   document.addEventListener("keydown", rowNav);
   document.addEventListener("focusin", (e) => {
     const r = e.target.closest && e.target.closest(NAV);
@@ -897,6 +897,25 @@ export function rowHome(opener) {
   const row = opener && opener.closest && opener.closest(".trow");
   return rowHomeIn(row, row && (row.closest("main") || document.body));
 }
+
+/**
+ * What an open menu is placed next to when a redraw has replaced its `opener`: a function giving the opener
+ * while it is on the page, else its twin in the row `home` gives (the row itself, or the control with the
+ * opener's classes in it, such as the more button), else null.
+ */
+export function anchorIn(opener, home) {
+  const classes = [...opener.classList].filter((c) => c !== "opening");
+  const isRow = home() === opener;
+  const twin = isRow || classes.length === 0 ? null : "." + classes.join(".");
+  return () => {
+    if (opener.isConnected) return opener;
+    const row = home();
+    return !row ? null : isRow ? row : twin ? row.querySelector(twin) : null;
+  };
+}
+
+/** anchorIn for an opener in a row: core.js openMenu asks it. */
+export const rowAnchor = (opener) => anchorIn(opener, rowHome(opener));
 
 /** The row of `region` that has the focus or a control in it (the heart, the more button), or null: what a redraw gives the focus back to. */
 export const focusedRow = (region) => region.querySelector(".trow:focus-within");

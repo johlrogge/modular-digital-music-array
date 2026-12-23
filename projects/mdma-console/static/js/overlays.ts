@@ -8,6 +8,8 @@
 // goes back to the opener here, since utsikt only returns it inside its root. Every close carries
 // the overlay's id, so a stale one does nothing. The menu's opener has the class `opening` while it
 // is open, and the CSS places the menu next to it (anchor positioning): nothing is measured here.
+// When a redraw of the page replaces the opener, the class moves to its replacement, or the menu
+// closes when there is none. A confirm asked while a menu is open takes its place.
 
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
@@ -68,7 +70,7 @@ export interface Item {
 export type Entry = Item | "-";
 
 /** The element a menu is placed next to: it has the class `opening` while its menu is open. */
-export interface Anchor {
+export interface Anchor extends Focusable {
   readonly classList: { toggle(token: string, force?: boolean): unknown };
 }
 
@@ -81,6 +83,8 @@ export interface MenuAsk {
   readonly back: Back | null;
   /** None: the menu stays where the CSS puts it. */
   readonly anchor: Anchor | null;
+  /** Gives the anchor, or what a redraw of the page put in its place, or null when it is gone. */
+  readonly follow: (() => Anchor | null) | null;
 }
 
 export interface Menu extends MenuAsk {
@@ -99,7 +103,9 @@ export type Action =
   | { type: "answered"; id: number; yes: boolean }
   | { type: "menuOpened"; menu: MenuAsk }
   | { type: "menuClosed"; id: number }
-  | { type: "chosen"; id: number; at: number };
+  | { type: "chosen"; id: number; at: number }
+  /** A redraw took the menu's anchor off the page; `anchor` is what is in its place, or null. */
+  | { type: "moved"; id: number; anchor: Anchor | null };
 
 /** The caller's callbacks, the focus going back and the anchor class are effects: `update` never calls them. */
 export type Effect =
@@ -125,8 +131,12 @@ const menuOf = (state: State, id: number): Menu | null => (state.menu?.id === id
 export function update(state: State, action: Action): Step<State, Effect> {
   switch (action.type) {
     case "asked": {
-      const confirm = { ...action.ask, id: state.next };
-      return { state: { ...state, confirms: [...state.confirms, confirm], next: state.next + 1 }, effects: [] };
+      // A confirm asked while a menu is open (z-index above it) takes its place, and the focus goes
+      // back where the menu's would have: the menu had it.
+      const menu = state.menu;
+      const confirm = { ...action.ask, ...(menu ? { back: menu.back } : {}), id: state.next };
+      const effects = menu ? menuCloses(menu, false) : [];
+      return { state: { ...state, menu: null, confirms: [...state.confirms, confirm], next: state.next + 1 }, effects };
     }
     case "answered": {
       const confirm = state.confirms.find((c) => c.id === action.id);
@@ -157,6 +167,14 @@ export function update(state: State, action: Action): Step<State, Effect> {
       const item = menu?.entries[action.at];
       if (!menu || !item || item === "-" || item.disabled) return { state, effects: [] };
       return { state: { ...state, menu: null }, effects: [...menuCloses(menu, true), ...calls(item.fn)] };
+    }
+    case "moved": {
+      const menu = menuOf(state, action.id);
+      if (!menu) return { state, effects: [] };
+      if (!action.anchor) return { state: { ...state, menu: null }, effects: menuCloses(menu, true) };
+      const back = menu.back && { ...menu.back, opener: action.anchor };
+      const moved = { ...menu, anchor: action.anchor, back };
+      return { state: { ...state, menu: moved }, effects: anchors(moved, true) };
     }
   }
 }
@@ -260,6 +278,8 @@ export interface World {
   readonly schedule: (draw: () => void) => void;
   /** Gets what an update, view or draw threw. */
   readonly report: (error: unknown) => void;
+  /** Calls `changed` after each change of the page's elements, until the function it returns is called. */
+  readonly watch: (changed: () => void) => () => void;
 }
 
 /** The layer, as core.js uses it. */
@@ -275,11 +295,13 @@ export interface Overlays {
 /** Runs the overlay layer on `root`. */
 export function overlaysLayer(root: HostElement, world: World): Overlays {
   let current = INIT;
+  let unwatch: (() => void) | null = null; // see watchFor
   const dispatch = start({
     init: { state: INIT, effects: [] },
     update: (state: State, action: Action) => {
       const step = update(state, action);
       current = step.state;
+      watchFor(current.menu);
       return step;
     },
     view,
@@ -312,6 +334,21 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
     dispatch(action);
     event.stopPropagation();
   }, { capture: true });
+  // The page is watched only while a menu with an anchor is open. A change of it is seen before the
+  // browser paints, so the menu is never drawn away from its anchor.
+  function watchFor(menu: Menu | null): void {
+    if (menu?.anchor && !unwatch) unwatch = world.watch(follow);
+    if (!menu?.anchor && unwatch) {
+      unwatch();
+      unwatch = null;
+    }
+  }
+  function follow(): void {
+    const menu = current.menu;
+    if (!menu?.anchor || menu.anchor.isConnected) return;
+    const next = menu.follow?.() ?? null;
+    dispatch({ type: "moved", id: menu.id, anchor: next?.isConnected ? next : null });
+  }
   return {
     ask: (ask) => dispatch({ type: "asked", ask }),
     menu: (menu) => dispatch({ type: "menuOpened", menu }),
