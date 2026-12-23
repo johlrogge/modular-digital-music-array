@@ -26,7 +26,8 @@ interface Asked {
   yes: () => unknown;
 }
 
-function page() {
+/** The page; `say` throws when `sayThrows`, as a broken toast would. */
+function page({ sayThrows = false } = {}) {
   const doc = new FakeDocument();
   const root = doc.createElement("div");
   const body = doc.createElement("div");
@@ -39,7 +40,10 @@ function page() {
   const leave = addMusicPage(body, {
     doc,
     schedule: (draw) => draws.push(draw),
-    say: (text) => said.push(text),
+    say: (text) => {
+      if (sayThrows) throw new Error("toast broke");
+      said.push(text);
+    },
     report: (error) => reported.push(error),
     confirm: (title, text, ok, yes) => asked.push({ title, text, ok, yes }),
     env: time.env,
@@ -484,6 +488,98 @@ Deno.test("add music: a cancelled remove sends nothing and holds nothing", async
   }
 });
 
+Deno.test("add music: a remove confirmed while Ingest all runs is refused, said, and the list is read after", async () => {
+  const node = fakeNode({ [INBOX]: TWO, [DELETE]: ok({}), [INGEST_ALL]: ok([{ success: true, path: "a.flac" }]) }, [INGEST_ALL]);
+  try {
+    const p = page();
+    await p.after();
+    p.press("Remove a.flac"); // the confirm opens
+    p.press("Ingest all"); // the page behind it is still reachable
+    p.asked[0]!.yes();
+    await p.after();
+    assertEquals(node.posts().map((s) => s.path), ["/ingest-all"]);
+    assertEquals(p.said, ["Couldn't remove a.flac: Ingest all is running"]);
+    node.answers[INBOX] = inbox([idle("b.flac")]);
+    node.release(INGEST_ALL);
+    await p.after();
+    assertEquals(p.rows("Inbox"), [["b.flac", ""]]);
+    assertEquals(p.actions("Inbox"), [["Ingest b.flac", "Remove b.flac"]]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("add music: a remove confirmed while the file is being ingested is refused and said", async () => {
+  const node = fakeNode({ [INBOX]: TWO, [DELETE]: ok({}), [INGEST]: ok({ success: true, path: "a.flac" }) }, [INGEST]);
+  try {
+    const p = page();
+    await p.after();
+    p.press("Remove a.flac");
+    p.press("Ingest a.flac");
+    p.asked[0]!.yes();
+    await p.after();
+    assertEquals(node.posts().map((s) => s.path), ["/api/inbox/ingest"]);
+    assertEquals(p.said, ["Couldn't remove a.flac: it is already being ingested or removed"]);
+    node.release(INGEST);
+    await p.after();
+    assertEquals(reads(node), 2);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("add music: a removed file that the node still lists is read again, not left held", async () => {
+  const node = fakeNode({ [INBOX]: TWO, [DELETE]: { status: 500, body: { error: "disk full" } } });
+  try {
+    const p = page();
+    await p.after();
+    p.press("Remove a.flac");
+    p.asked[0]!.yes();
+    await p.after();
+    assertEquals(p.said, ["Couldn't remove a.flac: disk full"]);
+    assertEquals(reads(node), 2);
+    assertEquals(p.actions("Inbox")[0], ["Ingest a.flac", "Remove a.flac"]);
+  } finally {
+    node.restore();
+  }
+});
+
+/* ------------------------------------------------------------ faults */
+
+Deno.test("add music: a throw while a request ends reaches report", async () => {
+  const node = fakeNode({ [INBOX]: TWO, [INGEST]: ok({ success: true, path: "a.flac" }), [INGEST_ALL]: ok([]) });
+  try {
+    const p = page({ sayThrows: true });
+    await p.after();
+    p.press("Ingest a.flac");
+    await p.after();
+    assertEquals(p.reports(), ["Error: toast broke"]);
+    p.press("Ingest all");
+    await p.after();
+    assertEquals(p.reports(), ["Error: toast broke", "Error: toast broke"]);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("add music: a throw in an upload batch reaches report", async () => {
+  const node = fakeNode({ [INBOX]: inbox() });
+  try {
+    const p = page();
+    await p.after();
+    const broken = { get name(): string {
+      throw new Error("unreadable file");
+    }, size: 1 } as unknown as File;
+    p.choose(broken);
+    await p.after();
+    assertEquals(p.reports(), ["Error: unreadable file"]);
+  } finally {
+    node.restore();
+  }
+});
+
 /* ------------------------------------------------------------ leaving */
 
 Deno.test("add music: leaving stops the poll, and later answers and confirms do nothing", async () => {
@@ -551,4 +647,22 @@ Deno.test("update: one upload batch at a time; an empty choice is none", () => {
   const over = update(batch.state, { type: "uploadsDone" });
   assertEquals(over.effects, [{ type: "load" }]);
   assertEquals(over.state.batches, batch.state.batches + 1);
+});
+
+Deno.test("update: update decides a confirmed remove: sent when the file is free, refused aloud when not", () => {
+  const removing = update(ready(), { type: "removeConfirmed", path: "a.flac" });
+  assertEquals(removing.effects, [{ type: "remove", path: "a.flac" }]);
+  assertEquals(removing.state.busy, ["a.flac"]);
+  assertEquals(update(removing.state, { type: "removeConfirmed", path: "a.flac" }).effects, [
+    { type: "say", text: "Couldn't remove a.flac: it is already being ingested or removed" },
+  ]);
+  const all = update(ready(), { type: "ingestAllPressed" }).state;
+  assertEquals(update(all, { type: "removeConfirmed", path: "a.flac" }), {
+    state: all,
+    effects: [{ type: "say", text: "Couldn't remove a.flac: Ingest all is running" }],
+  });
+});
+
+Deno.test("update: every finished action reads the list again", () => {
+  assertEquals(update(ready(), { type: "acted", path: "a.flac" }), { state: ready(), effects: [{ type: "look" }] });
 });

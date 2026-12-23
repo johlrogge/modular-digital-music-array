@@ -8,7 +8,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { api, confirmDlg, reportFault, toast } from "./core.js";
 import { type Failure, reason } from "./errors.js";
 import { createPoller, type Env } from "./poll.js";
-import { attempt, confirmIrreversible } from "./destructive.js";
+import { attempt, confirmText } from "./destructive.js";
 import { disabledWhen, failedNote, glyph, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
 import { settingsPage } from "./lists.js";
 import {
@@ -80,7 +80,7 @@ export type Action =
   | { type: "uploadsDone" }
   | { type: "ingestPressed"; path: string }
   | { type: "removePressed"; path: string }
-  | { type: "removing"; path: string } // the confirm was answered OK
+  | { type: "removeConfirmed"; path: string } // the confirm was answered OK
   | { type: "acted"; path: string }
   | { type: "ingestAllPressed" }
   | { type: "ingestedAll" };
@@ -92,7 +92,9 @@ export type Effect =
   | { type: "upload"; files: File[]; maxBytes: number | null }
   | { type: "ingest"; path: string }
   | { type: "confirmRemove"; path: string }
-  | { type: "ingestAll" };
+  | { type: "remove"; path: string }
+  | { type: "ingestAll" }
+  | { type: "say"; text: string }; // a toast
 
 export function init(): Step<State, Effect> {
   return {
@@ -151,10 +153,15 @@ export function update(state: State, action: Action): Step<State, Effect> {
       return { state: { ...state, busy: [...busy, action.path] }, effects: [{ type: "ingest", path: action.path }] };
     case "removePressed":
       return free(action.path) ? { state, effects: [{ type: "confirmRemove", path: action.path }] } : stay;
-    case "removing":
-      return free(action.path) ? { state: { ...state, busy: [...busy, action.path] }, effects: [] } : stay;
+    case "removeConfirmed": {
+      // The page behind the confirm can start another action on the file meanwhile.
+      const { path } = action;
+      if (free(path)) return { state: { ...state, busy: [...busy, path] }, effects: [{ type: "remove", path }] };
+      const why = ingesting ? "Ingest all is running" : "it is already being ingested or removed";
+      return { state, effects: [{ type: "say", text: "Couldn't remove " + path + ": " + why }] };
+    }
     case "acted":
-      if (!busy.includes(action.path)) return stay;
+      // Read again whatever happened: a file the node still lists comes back with its buttons.
       return { state: { ...state, busy: busy.filter((p) => p !== action.path) }, effects: [{ type: "look" }] };
     case "ingestAllPressed":
       if (ingesting || !filesOf(state).length) return stay;
@@ -358,22 +365,20 @@ export function addMusicPage(body: HostElement, world: World): () => void {
           poller?.poke();
           break;
         case "upload":
-          upload(effect.files, effect.maxBytes, act);
+          upload(effect.files, effect.maxBytes, act).catch(world.report);
           break;
         case "ingest":
-          attempt(onFile(effect.path, "/api/inbox/ingest", "ingest", ingestedOne));
+          attempt(onFile(effect.path, "/api/inbox/ingest", "ingest", ingestedOne)).catch(world.report);
           break;
         case "confirmRemove": {
           const { path } = effect;
-          confirmIrreversible({
-            ...onFile(path, "/api/inbox/delete", "remove", () => "Removed " + path),
-            confirm: (title: string, text: string, ok: string, yes: () => unknown) =>
-              world.confirm(title, text, ok, () => gone || yes()),
-            title: "Remove " + path + "?",
-            what: "the file from the inbox",
-            okLabel: "Remove",
-            before: () => act({ type: "removing", path }),
-          });
+          world.confirm("Remove " + path + "?", confirmText("the file from the inbox"), "Remove", () =>
+            act({ type: "removeConfirmed", path }));
+          break;
+        }
+        case "remove": {
+          const { path } = effect;
+          attempt(onFile(path, "/api/inbox/delete", "remove", () => "Removed " + path)).catch(world.report);
           break;
         }
         case "ingestAll":
@@ -383,7 +388,10 @@ export function addMusicPage(body: HostElement, world: World): () => void {
             failWhat: "ingest",
             done: ingestSummary,
             after: () => act({ type: "ingestedAll" }),
-          });
+          }).catch(world.report);
+          break;
+        case "say":
+          world.say(effect.text);
           break;
       }
     },
