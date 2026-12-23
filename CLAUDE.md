@@ -39,7 +39,7 @@ Builds go through polylith profiles: `cargo polylith cargo --profile <dev|produc
 utsikt is installed or updated from the repo root (from a worktree, use utsikt's real path):
 
 ```
-just --justfile ../utsikt/justfile install v0.8.0 projects/mdma-console static/js/ui tests-js/ui
+just --justfile ../utsikt/justfile install v0.9.0 projects/mdma-console static/js/ui tests-js/ui
 ```
 
 How to update, find local edits and go back: `../utsikt/UPDATING.md`. Our `deno.json` is ours: don't copy utsikt's compiler options (our JS fails its stricter ones).
