@@ -9,7 +9,7 @@ import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
 
 const doc = new Browser();
 install(doc);
-const panel = doc.el("div", { class: "q-scroll", "data-queue": "" });
+const panel = doc.el("div", { class: "q-panel", "data-queue": "" }); // as app.html has it: upNext.ts draws the scroller in it
 const clearButton = doc.el("button", { class: "btn ghost", "data-clear": "" });
 doc.body.append(
   doc.el("aside", { class: "side" }, clearButton, panel),
@@ -430,5 +430,135 @@ Deno.test("a mouse, or a touch on a row's button, starts no swipe, and the butto
     assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu") !== null], [[], ["", "swipe left", false], true]);
     core.closeMenu();
     doc.animate();
+  });
+});
+
+/* ------------------------------------------------------------ drag to reorder */
+
+/** Up next is `hashes`, drawn, and each row tells utsikt it is 60px tall, as a browser's ResizeObserver would. */
+function queuedTall(hashes: string[]): void {
+  queued(hashes);
+  for (const li of panel.querySelectorAll("li")) doc.resize(li, { width: 300, height: 60 });
+  doc.animate();
+}
+
+const handleAt = (at: number) => rowAt(at)!.closest("li")!.querySelector(".handle")!;
+const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
+/** Each row's li classes, in order: where the drag is and where it would land. */
+const marks = () => panel.querySelectorAll("li").map((li) => li.getAttribute("class") ?? "");
+
+Deno.test("a drag on a row's handle shows where it lands, and letting go moves it there through the edit route", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    doc.animate();
+    assertEquals([handle.captured, marks()], [9, ["dragging drop", "", ""]]); // where it began, it lands on itself: no line
+    handle.pointer("pointermove", mouse(160)); // past the middles of B (90) and C (150)
+    doc.animate();
+    assertEquals(marks(), ["dragging", "", "drop"]);
+    handle.pointer("pointerup", mouse(160));
+    await settle();
+    doc.animate();
+    assertEquals(edits(node), [{ expect: [A, B, C], queue: [B, C, A] }]);
+    assertEquals([toastText(), panel.querySelectorAll(".trow").map((r) => r.dataset.mid), marks()], ['Moved "Song a"', [B, C, A], ["", "", ""]]);
+  });
+});
+
+Deno.test("Esc cancels a drag: nothing moves, and the pointer's letting go does nothing more", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(160));
+    doc.animate();
+    doc.press("Escape");
+    doc.animate();
+    assertEquals(marks(), ["", "", ""]);
+    handle.pointer("pointerup", mouse(160));
+    await settle();
+    doc.animate();
+    assertEquals(edits(node), []);
+  });
+});
+
+Deno.test("a drag the browser takes (pointercancel), or one let go where it began, moves nothing", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(160));
+    handle.pointer("pointercancel", mouse(160));
+    doc.animate();
+    handleAt(1).pointer("pointerdown", mouse(90));
+    handleAt(1).pointer("pointermove", mouse(100));
+    handleAt(1).pointer("pointerup", mouse(100));
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), marks()], [[], ["", "", ""]]);
+  });
+});
+
+Deno.test("a drag the node refuses is said, and the rows stay as they were", async () => {
+  await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(2);
+    handle.pointer("pointerdown", mouse(150));
+    handle.pointer("pointermove", mouse(20));
+    handle.pointer("pointerup", mouse(20));
+    await settle();
+    doc.animate();
+    assertEquals(edits(node), [{ expect: [A, B, C], queue: [C, A, B] }]);
+    assertEquals([toastText(), panel.querySelectorAll(".trow").map((r) => r.dataset.mid)], ["Up next changed, try again", [A, B, C]]);
+  });
+});
+
+Deno.test("the click after a drag opens no menu, and only the main button drags", async () => {
+  await withNode({ status: 200, body: { queue: [B, A, C], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", { ...mouse(30), button: 2 });
+    assertEquals([handle.captured, marks()], [null, ["", "", ""]]);
+    handle.pointer("pointerup", { ...mouse(30), button: 2 });
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(100));
+    handle.pointer("pointerup", mouse(100));
+    handle.click(); // the browser's click after letting go, at the handle that held the pointer
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), doc.querySelector("#menu")], [[{ expect: [A, B, C], queue: [B, A, C] }], null]);
+  });
+});
+
+Deno.test("a single song does not drag: its handle is off and captures nothing", async () => {
+  await withNode({ status: 200, body: { queue: [A], previous: [A] } }, async (node) => {
+    queuedTall([A]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(200));
+    handle.pointer("pointerup", mouse(200));
+    await settle();
+    assertEquals([handle.classList.contains("off"), handle.captured, edits(node), marks()], [true, null, [], [""]]);
+  });
+});
+
+Deno.test("near the panel's bottom a drag scrolls it, and the row lands as far as the scroll took it", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, D, A], previous: [A, B, C, D] } }, async (node) => {
+    queuedTall([A, B, C, D]);
+    const scroller = panel.querySelector(".q-scroll")!;
+    Object.assign(scroller, { rect: { x: 0, y: 0, width: 300, height: 200 }, scrollHeight: 1000, clientHeight: 200 });
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    doc.animate(); // the drag is drawn: the list now autoscrolls, and hears where the pointer goes
+    handle.pointer("pointermove", mouse(199)); // to 199 alone, it lands after C (150), not D (210)
+    doc.animate();
+    doc.tick();
+    doc.animate();
+    const scrolled = scroller.scrollTop as number;
+    handle.pointer("pointerup", mouse(199));
+    await settle();
+    doc.animate();
+    assertEquals([scrolled > 11, edits(node)], [true, [{ expect: [A, B, C, D], queue: [B, C, D, A] }]]);
+    scroller.scrollTop = 0;
   });
 });

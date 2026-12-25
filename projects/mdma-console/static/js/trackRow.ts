@@ -68,7 +68,16 @@ export type RowAct =
   | { readonly type: "row-swipe-moved"; readonly key: RowKey; readonly pointerId: number; readonly x: number; readonly y: number }
   | { readonly type: "row-swipe-ended"; readonly key: RowKey; readonly pointerId: number }
   /** The browser took the touch (a scroll), or the row lost it: the swipe is dropped. */
-  | { readonly type: "row-swipe-dropped"; readonly key: RowKey; readonly pointerId: number };
+  | { readonly type: "row-swipe-dropped"; readonly key: RowKey; readonly pointerId: number }
+  /** A press of the main button on the row's handle: a drag begins, the pointer at `y`. */
+  | { readonly type: "row-drag-began"; readonly key: RowKey; readonly pointerId: number; readonly y: number }
+  | { readonly type: "row-drag-moved"; readonly key: RowKey; readonly pointerId: number; readonly y: number }
+  /** Let go at `y`: the row moves to where it was dropped. */
+  | { readonly type: "row-drag-ended"; readonly key: RowKey; readonly pointerId: number; readonly y: number }
+  /** The browser took the pointer, or the handle lost it: the drag ends with no move. */
+  | { readonly type: "row-drag-dropped"; readonly key: RowKey; readonly pointerId: number }
+  /** Esc: the drag ends with no move. */
+  | { readonly type: "row-drag-cancelled"; readonly key: RowKey };
 
 /** A swipe on a row, from the page's state: how far it is (px, in the swipe's direction), and whether letting go commits. */
 export interface RowSwipe {
@@ -115,6 +124,34 @@ export function swipeShown(s: Swipe | null): RowSwipe | null {
 /** What letting go does: `commit` runs the row's quick action; `moved` says the browser's click after it is the swipe's, not a tap. */
 export function swipeEnd(s: Swipe): { readonly commit: boolean; readonly moved: boolean } {
   return { commit: shouldCommit(s.axis, s.mx, s.my, SWIPE_THRESHOLD), moved: (swipeShown(s)?.dx ?? 0) > 8 };
+}
+
+/** A drag under way, as the page's state holds it: the row, where the pointer began and is, and how far the list scrolled since. */
+export interface Drag {
+  readonly key: RowKey;
+  readonly pointerId: number;
+  readonly startY: number;
+  readonly y: number;
+  readonly scroll: number;
+}
+
+/** A press on the handle of the row `key` at `y`. */
+export const dragBegan = (key: RowKey, pointerId: number, y: number): Drag => Object.freeze({ key, pointerId, startY: y, y, scroll: 0 });
+
+/**
+ * Where the dragged row lands among the rows `keys` (their heights by key, utsikt's `watch.resized`): after
+ * every other row whose middle its own passed, its middle moved by how far the pointer went and the list
+ * scrolled. The index is the row's place once it is taken out and put back (logic.js reorder); -1 when the
+ * dragged row is not among them.
+ */
+export function dropAt(keys: readonly RowKey[], heights: Readonly<Record<RowKey, number>>, drag: Drag): number {
+  const from = keys.indexOf(drag.key);
+  if (from < 0) return -1;
+  const sizes = keys.map((k) => heights[k] ?? 0);
+  let top = 0;
+  const mids = sizes.map((h) => (top += h) - h / 2);
+  const mid = mids[from]! + drag.y - drag.startY + drag.scroll;
+  return mids.filter((m, i) => i !== from && m < mid).length;
 }
 
 /** The preview button and the preview row's words: previewAction without its run. */
@@ -165,6 +202,8 @@ export interface RowIn {
   readonly swipe: RowSwipe | null;
   /** It is being dragged to a new place (`.dragging`), from the page's state. */
   readonly dragging: boolean;
+  /** A drag would land it here (`.drop`: the line on its side the dragged row comes from). */
+  readonly drop: boolean;
 }
 
 /** How a list draws its rows, the same for each of them: plain data too. */
@@ -185,6 +224,8 @@ export interface ListCtx {
   readonly measure: boolean;
   /** How many rows the list has: a row at either end has no room to move past it (rowKeyAction). */
   readonly count: number;
+  /** A drag is under way in the list: no handle starts another (a second pointer captures nothing). */
+  readonly dragging: boolean;
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
@@ -202,6 +243,7 @@ export interface RowHow {
   readonly coverFailed: boolean;
   readonly swipe: RowSwipe | null;
   readonly dragging: boolean;
+  readonly drop: boolean;
 }
 
 /** The columns whose text is the column registry's. */
@@ -245,6 +287,7 @@ export function rowIn(
     open: how.open,
     swipe: how.swipe ? Object.freeze({ dx: how.swipe.dx, armed: how.swipe.armed }) : null,
     dragging: how.dragging,
+    drop: how.drop,
   });
 }
 
@@ -351,10 +394,33 @@ function cell(r: RowIn, id: string, compact: boolean): View<RowAct> {
   }
 }
 
-function handle(reorder: { readonly enabled: boolean; readonly hint: string }): View<RowAct> {
+/**
+ * The drag handle (utsikt's "Drag to reorder"): a press of the main button on it, while the list can be
+ * reordered and no drag is under way, captures the pointer and begins a drag of the row; only the
+ * dragged row's handle hears the rest. A touch on it never scrolls (`touch-action: none`, app.css).
+ */
+function handle(r: RowIn, c: ListCtx, reorder: { readonly enabled: boolean; readonly hint: string }): View<RowAct> {
+  const key = r.key;
   return v(
     "span",
-    { class: "handle" + (reorder.enabled ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: handleTitle(reorder.enabled, reorder.hint) },
+    {
+      class: "handle" + (reorder.enabled ? "" : " off"),
+      "data-col": "handle",
+      "aria-hidden": "true",
+      title: handleTitle(reorder.enabled, reorder.hint),
+      capture: "pointer",
+      on: {
+        pointerdown: ({ button, pointerId, clientY }) =>
+          reorder.enabled && !c.dragging && button === 0 ? { type: "row-drag-began", key, pointerId, y: clientY } : null,
+        // The moves only once the drag is drawn. Its end is heard at every handle, since a quick press is let
+        // go before the draw that would add it, and a drag no handle ends would hold the list: the page acts
+        // only on the end of the pointer that began its drag.
+        ...(r.dragging ? { pointermove: ({ pointerId, clientY }) => ({ type: "row-drag-moved", key, pointerId, y: clientY }) as const } : {}),
+        pointerup: ({ pointerId, clientY }) => ({ type: "row-drag-ended", key, pointerId, y: clientY }),
+        pointercancel: ({ pointerId }) => ({ type: "row-drag-dropped", key, pointerId }),
+        lostpointercapture: ({ pointerId }) => ({ type: "row-drag-dropped", key, pointerId }),
+      },
+    },
     icon("drag"),
   );
 }
@@ -409,15 +475,18 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
         focusin: { type: "row-focus", key },
       },
     },
-    c.reorder ? handle(c.reorder) : null,
+    c.reorder ? handle(r, c, c.reorder) : null,
     c.columns.map((id) => cell(r, id, c.compact)),
   );
+  const cls = [r.dragging && "dragging", r.drop && "drop"].filter(Boolean).join(" ");
   return v(
     "li",
     {
       key,
       "data-at": String(r.at),
-      ...(r.dragging ? { class: "dragging" } : {}),
+      ...(cls ? { class: cls } : {}),
+      // Esc cancels the drag: the dragged row is a gesture on utsikt's overlay stack, which keeps its node.
+      overlay: r.dragging ? { kind: "gesture", close: { type: "row-drag-cancelled", key } } : undefined,
       ...(c.measure ? { watch: { resized: (size) => ({ type: "row-resized", key, height: size.height }) } } : {}),
     },
     v("div", { class: "swipe" + (c.quick.dir === "left" ? " left" : "") + (r.swipe?.armed ? " armed" : ""), "aria-hidden": "true" }, icon(c.quick.icon), c.quick.label),

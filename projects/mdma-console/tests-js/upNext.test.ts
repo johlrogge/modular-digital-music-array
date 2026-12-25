@@ -4,7 +4,7 @@
 // it asks for. The panel on a page, with its rows, menus, Clear and swipes, is queueRows.test.ts.
 import { assertEquals } from "./fakeNode.ts";
 import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update } from "../static/js/upNext.ts";
-import { swipeBegan, swipeEnd, swipeMoved, swipeShown } from "../static/js/trackRow.ts";
+import { dragBegan, dropAt, rowKeys, swipeBegan, swipeEnd, swipeMoved, swipeShown } from "../static/js/trackRow.ts";
 import type { ApiTrack } from "../types/api.d.ts";
 
 const A = "sha256:a", B = "sha256:b", C = "sha256:c";
@@ -159,4 +159,46 @@ Deno.test("the end of the list coming into view draws 60 rows more", () => {
   const many = Array.from({ length: 130 }, () => A);
   const s = start(many);
   assertEquals([s.shown, after(s, { type: "more" }).state.shown, after(s, { type: "more" }, { type: "more" }).state.shown], [60, 120, 180]);
+});
+
+Deno.test("a dragged row lands after every other row whose middle its own passed, by the pointer and the scroll, rows of any height", () => {
+  const keys = ["a#0", "b#0", "c#0"];
+  const heights = { "a#0": 40, "b#0": 100, "c#0": 40 }; // middles 20, 90, 160
+  const drag = (y: number, scroll = 0) => ({ ...dragBegan("a#0", 1, 0), y, scroll });
+  assertEquals([dropAt(keys, heights, drag(0)), dropAt(keys, heights, drag(69)), dropAt(keys, heights, drag(71)), dropAt(keys, heights, drag(100, 50))], [0, 0, 1, 2]);
+  assertEquals([dropAt(keys, heights, { ...dragBegan("c#0", 1, 0), y: -100 }), dropAt(keys, heights, { ...dragBegan("c#0", 1, 0), y: -150 })], [1, 0]);
+  assertEquals(dropAt(keys, heights, dragBegan("gone#0", 1, 0)), -1);
+});
+
+/** `queue` with each row 60px tall, as utsikt's watch tells. */
+function tall(queue: string[]): State {
+  return { ...start(queue), heights: Object.fromEntries(rowKeys(queue).map((k) => [k, 60])) };
+}
+
+Deno.test("a drag moves its row by index on letting go; a second pointer, a drop on its own place and Esc move nothing", () => {
+  const s = tall([A, B, A]);
+  const key = A + "#1";
+  const moved = after(
+    s,
+    { type: "row-drag-began", key, pointerId: 1, y: 150 },
+    { type: "row-drag-began", key: B + "#0", pointerId: 2, y: 90 }, // ignored
+    { type: "row-drag-ended", key: B + "#0", pointerId: 2, y: 0 }, // not its pointer
+    { type: "row-drag-moved", key, pointerId: 1, y: 10 },
+    { type: "row-drag-ended", key, pointerId: 1, y: 10 },
+  );
+  assertEquals([moved.state.drag, moved.effects], [null, [{ type: "edit", expect: [A, B, A], next: [A, A, B], label: 'Moved "Song A"' }]]);
+  assertEquals(after(s, { type: "row-drag-began", key, pointerId: 1, y: 150 }, { type: "row-drag-ended", key, pointerId: 1, y: 155 }).effects, []);
+  const cancelled = after(s, { type: "row-drag-began", key, pointerId: 1, y: 150 }, { type: "row-drag-cancelled", key }, { type: "row-drag-ended", key, pointerId: 1, y: 10 });
+  assertEquals([cancelled.state.drag, cancelled.effects], [null, []]);
+});
+
+Deno.test("a drag counts what the panel scrolled under it, and ends when its row goes or the browser takes the pointer", () => {
+  const s = tall([A, B, C]);
+  const key = A + "#0";
+  const scrolled = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "drag-scrolled", by: 100 }, { type: "row-drag-ended", key, pointerId: 1, y: 60 });
+  assertEquals(scrolled.effects, [{ type: "edit", expect: [A, B, C], next: [B, C, A], label: 'Moved "Song A"' }]);
+  const gone = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "synced", ...synced([B, C]) });
+  assertEquals([gone.state.drag, Object.keys(gone.state.heights)], [null, [B + "#0", C + "#0"]]);
+  assertEquals(after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "row-drag-dropped", key, pointerId: 1 }).state.drag, null);
+  assertEquals(after(tall([A]), { type: "row-drag-began", key, pointerId: 1, y: 30 }).state.drag, null); // one song: nothing to reorder
 });

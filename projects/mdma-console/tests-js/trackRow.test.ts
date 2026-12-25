@@ -144,6 +144,7 @@ function ctxOf(c: Case): ListCtx {
     macros: core.store.macros,
     measure: false,
     count: c.hashes.length,
+    dragging: false,
   };
 }
 
@@ -162,6 +163,7 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
       coverFailed: false,
       swipe: null,
       dragging: false,
+      drop: false,
     };
     return rowIn({ ...core.store.tracks.get(h)!, at }, keys[at]!, at, how, player, core.store.tracks.get(h));
   });
@@ -377,7 +379,7 @@ Deno.test("trackRow: a cover that fails to load says so, and the row then draws 
 
 /* ------------------------------------------------------------ RowIn: plain and stable */
 
-const how: RowHow = { sub: "artist", markCurrent: true, number: "1", tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false };
+const how: RowHow = { sub: "artist", markCurrent: true, number: "1", tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
 const inOf = (hash: string, player: RowPlayer = IDLE, more: Partial<RowHow> = {}) =>
   rowIn({ ...core.store.tracks.get(hash)!, at: 0 }, hash + "#0", 0, { ...how, ...more }, player, core.store.tracks.get(hash));
 
@@ -475,6 +477,24 @@ Deno.test("trackRow: an open row is selected, and its menu's anchor is marked: t
   ]);
   wide.draw({ open: false });
   assertEquals(anchors(wide.li), ["trow", "icon-btn more-btn"]);
+});
+
+Deno.test("trackRow: a main-button press on an enabled handle begins a drag and captures the pointer; none while one is under way, or on an off handle", () => {
+  const reorder = (enabled: boolean) => ({ reorder: { enabled, hint: "off" } });
+  const press = (ctx: Partial<ListCtx>, button = 0) => {
+    const r = one({}, ctx);
+    const handle = r.li.querySelector(".handle")!;
+    handle.pointer("pointerdown", { pointerId: 4, clientY: 12, button });
+    const captured = handle.captured;
+    handle.pointer("pointerup", { pointerId: 4, clientY: 12, button });
+    return [captured, r.acts.filter((a) => a.type.startsWith("row-drag")).map((a) => a.type)];
+  };
+  assertEquals([press(reorder(true)), press({ ...reorder(true), dragging: true }), press(reorder(false)), press(reorder(true), 2)], [
+    [4, ["row-drag-began", "row-drag-ended", "row-drag-dropped"]],
+    [null, ["row-drag-ended"]], // its end is heard at every handle; the page ends only its own drag
+    [null, ["row-drag-ended"]],
+    [null, ["row-drag-ended"]],
+  ]);
 });
 
 Deno.test("trackRow: a drag in the state marks the row being dragged", () => {

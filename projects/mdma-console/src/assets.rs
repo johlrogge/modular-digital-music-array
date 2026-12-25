@@ -196,7 +196,8 @@ mod tests {
     // trackRow.js is in the table but no page imports it yet, so no page loads it until Up next moves onto it
     // Raised 168 to 173 KiB with Up next's panel on utsikt (#274 S1: upNext.ts, trackRow.ts's swipe; no drag yet); measured 176805 B
     // Raised 173 to 174 KiB with utsikt v0.17.0 (drag to reorder: the gesture overlay, autoscroll); measured 177506 B
-    const JS_BUDGET_GZ: usize = 174 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 174 to 175 KiB with drag to reorder in Up next's panel (#274 S1: the handle, dropAt, autoscroll); measured 178454 B
+    const JS_BUDGET_GZ: usize = 175 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

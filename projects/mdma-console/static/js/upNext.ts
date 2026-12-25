@@ -6,10 +6,12 @@
 // index (logic.js), since a track may be queued twice. queue.js feeds it the store on the player,
 // queue, tracks, notation and marks events, and Clear's clicks.
 //
-// Not here yet: drag to reorder (utsikt#39 brings it; `drag` in the state is its place, and the
-// handle is drawn but starts nothing), and the header's column resizers (utsikt#36, separators: the
-// panel's list is compact at its width, where the header is hidden). The `queue` view (S2) still
-// draws queue.js's DOM rows.
+// A drag on a row's handle reorders, as utsikt's README "Drag to reorder" does it: the rows tell their
+// heights, the drop place is worked out from them and the pointer, never stored; the dragged row is a
+// gesture (Esc cancels it), the panel's scroller scrolls near its edges, and the row moves on letting go.
+//
+// Not here yet: the header's column resizers (utsikt#36, separators: the panel's list is compact at
+// its width, where the header is hidden). The `queue` view (S2) still draws queue.js's DOM rows.
 import { type Dispatch, start, type Step } from "./ui/app.js";
 import { type HostDocument, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
@@ -26,6 +28,9 @@ import {
   rowIn,
   rowKeys,
   type RowPlayer,
+  type Drag,
+  dragBegan,
+  dropAt,
   type Swipe,
   swipeBegan,
   swipeEnd,
@@ -42,6 +47,8 @@ export const LIST_ID = "queue";
 /** Over this many songs, Clear asks first. */
 export const CLEAR_ASKS_OVER = 5;
 const REORDER_HINT = "Reordering is off while filtered";
+/** How near the panel's top or bottom a drag scrolls it, in px (trackList.js's drag: 56). */
+const AUTOSCROLL_EDGE = 56;
 /** Up next's swipe: to the left, it removes the row. */
 const QUICK = { label: "Remove", icon: "trash", dir: "left" } as const;
 
@@ -76,8 +83,10 @@ export interface State extends Synced {
   readonly swipe: Swipe | null;
   /** A swipe just ended: the click the browser may give after it is not a tap. */
   readonly swiped: boolean;
-  /** A drag of a row to a new place. Drag to reorder comes with utsikt#39; until then nothing starts one. */
-  readonly drag: null;
+  /** A drag of a row to a new place, on its handle. */
+  readonly drag: Drag | null;
+  /** The drawn rows' heights, by key, for a drag's drop place. */
+  readonly heights: Readonly<Record<RowKey, number>>;
 }
 
 /** A move in a row's menu: an Up next edit, as data. */
@@ -94,6 +103,8 @@ export type Action =
   | { readonly type: "more" }
   | { readonly type: "menu-closed"; readonly key: RowKey }
   | { readonly type: "quick-done"; readonly key: RowKey; readonly quick: QuickId }
+  /** The panel scrolled by `by` px under a drag (utsikt's autoscroll). */
+  | { readonly type: "drag-scrolled"; readonly by: number }
   /** Clear was pressed, with Up next as it is then. */
   | { readonly type: "clear"; readonly queue: readonly string[] }
   | { readonly type: "clear-confirmed"; readonly queue: readonly string[] }
@@ -126,6 +137,7 @@ export function initial(synced: Synced, widths: Readonly<Record<string, number>>
     swipe: null,
     swiped: false,
     drag: null,
+    heights: {},
   };
   return { state, effects: [] };
 }
@@ -183,9 +195,34 @@ export function update(state: State, action: Action): Step<State, Effect> {
     case "synced": {
       const { type: _, ...synced } = action;
       const present = new Set(rowKeys(synced.queue));
-      // A swipe on a row that went away is over; anything else waits for its row to come back or is drawn without it.
+      // A swipe or a drag of a row that went away is over, and the heights of rows that went go too;
+      // anything else waits for its row to come back or is drawn without it.
       const swipe = state.swipe && present.has(state.swipe.key) ? state.swipe : null;
-      return none({ ...state, ...synced, swipe });
+      const drag = state.drag && present.has(state.drag.key) ? state.drag : null;
+      const heights = Object.fromEntries(Object.entries(state.heights).filter(([key]) => present.has(key)));
+      return none({ ...state, ...synced, swipe, drag, heights });
+    }
+    case "drag-scrolled":
+      return none(state.drag ? { ...state, drag: { ...state.drag, scroll: state.drag.scroll + action.by } } : state);
+    case "row-drag-began":
+      // A second pointer is ignored, and so is a list that can't be reordered now.
+      if (state.drag || !reorderAllowed({ count: state.queue.length, filtered: false }) || atOf(action.key) < 0) return none(state);
+      return none({ ...state, drag: dragBegan(action.key, action.pointerId, action.y) });
+    case "row-drag-cancelled":
+      return none(state.drag?.key === action.key ? { ...state, drag: null } : state);
+    case "row-drag-moved":
+    case "row-drag-ended":
+    case "row-drag-dropped": {
+      // Only the pointer that began the drag moves, drops or ends it.
+      const drag = state.drag;
+      if (drag?.pointerId !== action.pointerId) return none(state);
+      if (action.type === "row-drag-moved") return none({ ...state, drag: { ...drag, y: action.y } });
+      const next = { ...state, drag: null };
+      if (action.type === "row-drag-dropped") return none(next);
+      // The rows move only now, on letting go: moving a node lets go of its pointer.
+      const from = atOf(drag.key);
+      const to = dropAt(keys.slice(0, Math.min(keys.length, state.shown)), state.heights, { ...drag, y: action.y });
+      return from < 0 || to < 0 || to === from ? none(next) : doing(next, moveEdit(state, state.queue, from, to));
     }
     case "resized":
       return none({ ...state, width: action.width });
@@ -222,7 +259,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
     case "row-cover-failed":
       return none(state.coverFailed.includes(action.key) ? state : { ...state, coverFailed: [...state.coverFailed, action.key] });
     case "row-resized":
-      return none(state); // measured for a drag's drop position, which comes with utsikt#39
+      return none(state.heights[action.key] === action.height ? state : { ...state, heights: { ...state.heights, [action.key]: action.height } });
     case "row-swipe-began":
       // A second finger is ignored until the first is up.
       return none(state.swipe ? state : { ...state, swiped: false, swipe: swipeBegan(action.key, action.pointerId, action.x, action.y) });
@@ -322,11 +359,13 @@ function list(s: State): View<Action> {
     previews: false,
     quick: QUICK,
     macros: s.macros,
-    measure: false, // a drag's drop position will read the rows' heights (utsikt#39)
+    measure: true, // a drag's drop place reads the rows' heights
+    dragging: s.drag !== null,
     count: n,
   };
   const drawn = Math.min(n, s.shown);
   const stop = s.tabStop !== null && keys.slice(0, drawn).includes(s.tabStop) ? s.tabStop : keys[0];
+  const to = s.drag ? dropAt(keys.slice(0, drawn), s.heights, s.drag) : -1;
   const rows = s.queue.slice(0, drawn).map((hash, at) => {
     const key = keys[at]!;
     const row = rowIn(trackOf(s, hash), key, at, {
@@ -338,7 +377,8 @@ function list(s: State): View<Action> {
       busy: s.busy[key] ?? [],
       coverFailed: s.coverFailed.includes(key),
       swipe: s.swipe?.key === key ? swipeShown(s.swipe) : null,
-      dragging: false,
+      dragging: s.drag?.key === key,
+      drop: at === to,
     }, s.player, s.tracks.get(hash));
     return trackRow(row, ctx);
   });
@@ -369,8 +409,16 @@ function list(s: State): View<Action> {
 export function view(s: State): View<Action>[] {
   const n = s.queue.length;
   const label = v("div", { class: "q-label" }, (isIdle(s.player) && n ? "Ready · " : "Next · ") + plural(n, "song"));
-  if (!n) return [label, note("Nothing queued", "Open any track and choose Queue next or Queue last.")];
-  return [label, list(s)];
+  // The panel's scroller is drawn here (its root, [data-queue], is display:contents), so that it can
+  // scroll itself near its edges while a drag lasts.
+  const scroller = (...kids: View<Action>[]): View<Action>[] => [
+    v("div", {
+      class: "q-scroll",
+      autoscroll: s.drag ? { edge: AUTOSCROLL_EDGE, scrolled: (by) => ({ type: "drag-scrolled", by }) } : undefined,
+    }, ...kids),
+  ];
+  if (!n) return scroller(label, note("Nothing queued", "Open any track and choose Queue next or Queue last."));
+  return scroller(label, list(s));
 }
 
 /* ------------------------------------------------------------ the effects */
