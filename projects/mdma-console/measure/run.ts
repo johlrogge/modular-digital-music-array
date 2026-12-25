@@ -35,8 +35,11 @@ import {
 export interface Driver {
   /** Wait until the page holds the catalogue and Up next; the console's asset tag. */
   ready(queueLength: number, catalogueLength: number): Promise<string>;
-  /** Put the page where `target` is drawn (PLANS[target].route), and measure it from now on; a throw if it is not drawn there. */
-  show(target: Target): Promise<void>;
+  /**
+   * Put the page where `target` is measured (PLANS[target].place), and measure it from now on; a
+   * throw if it is not there. What it did that a user would not (null: nothing), for the log.
+   */
+  show(target: Target): Promise<string | null>;
   /** An edit, not timed (a fill). */
   edit(expect: Hash[], next: Hash[]): Promise<EditAnswer>;
   /** An edit, timed from its answer until the target has drawn it. */
@@ -238,8 +241,11 @@ async function through(known: Known, edit: Edit, what: string, go: () => Promise
   return a;
 }
 
-/** What one sample gave: how long, whether its call changed the target, and for a draw whether Up next's first row was there. */
-type Sampled = { ms: number | null; changed: boolean | null; drew?: boolean };
+/**
+ * What one sample gave: how long, whether its call changed the target, whether a frame callback it
+ * asked for ran, and for a draw whether Up next's first row was there.
+ */
+type Sampled = { ms: number | null; changed: boolean | null; framed: boolean | null; drew?: boolean };
 
 /**
  * The sample's time, or a throw naming the sample (`name`, sampleName): an edit that was not timed,
@@ -252,6 +258,10 @@ function sampled(s: Sampled, target: Target, scenario: Scenario, name: string): 
   if (s.drew === false) throw new Error(name + " drew no Up next row");
   if (!s.changed && !PLANS[target].mayStayUnchanged.includes(scenario)) {
     throw new Error(name + " changed nothing in " + PLANS[target].name + ": its call gave no DOM mutation there, so the sample holds no draw of it");
+  }
+  // A sample that may change nothing must still show that its redraw ran: a frame callback (utsikt's draw).
+  if (!s.changed && !s.framed) {
+    throw new Error(name + " changed nothing in " + PLANS[target].name + " and ran no frame callback: nothing shows that its redraw ran, so the sample holds no draw of it");
   }
   return s.ms;
 }
@@ -283,7 +293,8 @@ async function measureLength(env: Reached, page: Driver, known: Known, catalogue
   const moves = altMoves(base, total);
   for (const target of TARGETS) {
     const plan = PLANS[target];
-    await page.show(target);
+    const note = await page.show(target);
+    if (note) env.log("  " + target + ": " + note);
     await page.calm();
     const run = async (scenario: Scenario, once: (r: number) => Promise<Sampled>) => {
       const ms: number[] = [];

@@ -15,7 +15,7 @@
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe, type Probe } from "../measure/probe.ts";
-import { places } from "../measure/upnextPlan.ts";
+import { places, type Target } from "../measure/upnextPlan.ts";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
@@ -66,10 +66,30 @@ async function until<T>(p: Promise<T>, max = 50): Promise<T> {
 
 const view = doc.el("section", { id: "view" });
 const panel = doc.el("div", { class: "q-panel", "data-queue": "" });
-const player = doc.el("div", { id: "player" }, doc.el("aside", { class: "side" }, doc.el("button", { "data-clear": "" }), panel));
+const closeButton = doc.el("button", { "data-close-player": "" });
+const player = doc.el("div", { id: "player" }, closeButton, doc.el("aside", { class: "side" }, doc.el("button", { "data-clear": "" }), panel));
+const scrim = doc.el("div", { id: "scrim" });
+const nowArea = doc.el("div", { class: "now", "data-open-player": "" });
+// player.js's open and close, as its click listener does them (openPlayer refuses an idle player); counted.
+const clicks: string[] = [];
+nowArea.addEventListener("click", () => {
+  clicks.push("open");
+  if (core.store.player.state === "idle") return;
+  player.classList.add("open");
+  scrim.classList.add("on");
+});
+closeButton.addEventListener("click", () => {
+  clicks.push("close");
+  player.classList.remove("open");
+  scrim.classList.remove("on");
+});
+// The stylesheet's part: a closed player (visibility: hidden, opacity 0) shows nothing of the panel.
+const shownWithPlayer = () => player.classList.contains("open");
+panel.checkVisibility = shownWithPlayer;
 doc.body.append(
+  nowArea,
   view,
-  doc.el("div", { id: "scrim" }),
+  scrim,
   player,
   doc.el("div", { id: "overlays" }),
   doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
@@ -151,7 +171,7 @@ type Node = ReturnType<typeof fakeNode>;
  * they were after `fn`.
  */
 async function withProbe(
-  target: "panel" | "view",
+  target: Target,
   answers: Record<string, Answer>,
   fn: (probe: Probe, node: Node) => Promise<void>,
   held: string[] = [],
@@ -196,23 +216,91 @@ const swapped = { status: 200, body: { queue: [B, A, C], previous: [A, B, C] } }
 
 /* ------------------------------------------------------------ where a target is measured */
 
-Deno.test("the panel is shown on the settings route with the full player open, and the view on the queue route with it closed", async () => {
+Deno.test("the panel is shown on the settings route with the player open, the closed panel there with it closed, and the view on the queue route", async () => {
   await withProbe("panel", {}, async (probe) => {
     assertEquals([hash, player.classList.contains("open"), view.querySelector(".qview") === null], ["#/settings", true, true]);
+    clicks.length = 0;
+    assertEquals(await until(probe.show("closed-panel")), null);
+    // Closed with its close button, as a user closes it.
+    assertEquals([hash, player.classList.contains("open"), view.querySelector(".qview") === null, clicks], ["#/settings", false, true, ["close"]]);
     await until(probe.show("view"));
     assertEquals([hash, player.classList.contains("open"), view.querySelector(".qview") !== null], ["#/queue", false, true]);
   });
 });
 
+Deno.test("on an idle node the player is opened with its classes, which the show says; the bar's click would not open it", async () => {
+  await withProbe("view", {}, async (probe) => {
+    clicks.length = 0;
+    const note = await until(probe.show("panel"), 1100);
+    assertEquals(note, "opened the full player with its classes (#player.open, #scrim.on): the node is idle, and player.js's openPlayer refuses an idle player");
+    assertEquals([player.classList.contains("open"), scrim.classList.contains("on"), clicks], [true, true, []]);
+  });
+});
+
+Deno.test("on a paused node the player is opened as a user opens it: a click on the bar's now-playing area", async () => {
+  (core.store.player as { state: string }).state = "paused";
+  try {
+    await withProbe("view", {}, async (probe) => {
+      clicks.length = 0;
+      assertEquals(await until(probe.show("panel"), 1100), null);
+      assertEquals([player.classList.contains("open"), clicks], [true, ["open"]]);
+    });
+  } finally {
+    (core.store.player as { state: string }).state = "idle";
+  }
+});
+
 Deno.test("a panel the page does not show fails the show, saying why", async () => {
-  const visible = panel.checkVisibility;
   panel.checkVisibility = () => false;
   try {
     const why = await rejects(withProbe("panel", {}, async () => {}));
     assertEquals(why, "could not show panel: #player [data-queue] is not shown");
   } finally {
-    panel.checkVisibility = visible;
+    panel.checkVisibility = shownWithPlayer;
   }
+});
+
+Deno.test("a closed panel that still shows fails the show: the closed player must hide it", async () => {
+  panel.checkVisibility = () => true;
+  try {
+    const why = await rejects(withProbe("closed-panel", {}, async () => {}));
+    assertEquals(why, "could not show closed-panel: #player [data-queue] is shown");
+  } finally {
+    panel.checkVisibility = shownWithPlayer;
+  }
+});
+
+Deno.test("the probe asks whether the region is hidden or see-through, so a closed player counts as not shown", async () => {
+  const asked: unknown[] = [];
+  panel.checkVisibility = (opts: unknown) => (asked.push(opts), shownWithPlayer());
+  try {
+    await withProbe("panel", {}, async () => {});
+    assertEquals(asked.at(-1), { visibilityProperty: true, opacityProperty: true });
+  } finally {
+    panel.checkVisibility = shownWithPlayer;
+  }
+});
+
+/* ------------------------------------------------------------ what the view holds */
+
+Deno.test("a view sample holds the closed panel's redraw: it ran, in a frame callback, before the sample ended", async () => {
+  await withProbe("view", {}, async (probe) => {
+    const title = lists.rowAt(panel, 1)!.querySelector(".t")!;
+    (title.firstChild as Any).data = "drawn before the change";
+    // Read the panel as the sample ends: nothing runs between its end and this.
+    const [d, panelTitle] = await until(probe.noChange().then((d) => [d, title.textContent] as const));
+    assertEquals([d.changed, d.framed, panelTitle], [true, true, "Song b"]);
+    assertEquals(player.classList.contains("open"), false);
+  });
+});
+
+Deno.test("the closed panel alone: a one-row change redraws it though it is hidden, and a no-change redraw runs its draw and changes nothing", async () => {
+  await withProbe("closed-panel", { [EDIT]: swapped }, async (probe) => {
+    const a = await until(probe.timedEdit([A, B, C], [B, A, C]));
+    assertEquals([a.ok, a.changed, a.framed, lists.rowAt(panel, 0)!.dataset.mid], [true, true, true, B]);
+    const d = await until(probe.noChange());
+    assertEquals([d.changed, d.framed], [false, true]);
+  });
 });
 
 /* ------------------------------------------------------------ when a sample ends */

@@ -12,15 +12,17 @@
 //   times what the console does. It never draws a row itself: the rows are whatever the deployed
 //   console draws, the one variable of the measurement.
 //
-// A sample measures one target (upnextPlan.ts PLANS: the full player's panel, or the `#/queue` view)
-// and watches its region with a MutationObserver. It spans from its start (the call that redraws,
+// A sample measures one target (upnextPlan.ts PLANS: the full player's panel open or closed, or the
+// `#/queue` view with the closed panel beside it) and watches its region with a MutationObserver.
+// Its time holds everything that runs until it ends, so the view's holds the closed panel's redraw. It spans from its start (the call that redraws,
 // or for an edit the moment its answer's body has been read) to the first paint after the last of
 // what the call caused: a change in the region, or a frame callback asked for since the start. A
 // paint is a requestAnimationFrame callback posting a MessageChannel message, which runs after that
 // frame's style, layout and paint. The sample goes on, frame by frame, until QUIET_FRAMES paints in
 // a row find no change and no frame callback is left: the frames after the last change are not in
-// its time. It says whether the region changed at all; the run decides what a sample that changed
-// nothing means (PLANS mayStayUnchanged): it is never taken for a draw.
+// its time. It says whether the region changed at all, and whether a watched frame callback ran; the
+// run decides what a sample that changed nothing means (PLANS mayStayUnchanged): without a frame
+// callback either, it is never taken for a draw.
 //
 // An edit's sample used to start at its answer while a QueueChanged from the server could get there
 // first: the node tells the console of the new queue (SSE) as soon as playback has it, the console
@@ -38,20 +40,26 @@ export interface EditAnswer {
   ms: number | null;
   /** Whether the edit changed the target's region (null: not timed). */
   changed: boolean | null;
+  /** Whether a frame callback asked for in its sample ran (null: not timed). */
+  framed: boolean | null;
 }
 
-/** One sample of a draw: how long, whether Up next's first row was there at the end, and whether the target changed. */
+/**
+ * One sample of a draw: how long, whether Up next's first row was there at the end, whether the
+ * target changed, and whether a frame callback asked for since its start ran (utsikt's draw is one).
+ */
 export interface Drawn {
   ms: number;
   drew: boolean;
   changed: boolean;
+  framed: boolean;
 }
 
 /** The probe's methods, as the harness calls them through `window.__upnext`. */
 export interface Probe {
   ready(queueLength: number, catalogueLength: number): Promise<{ asset: string }>;
-  /** Put the page where `target` is drawn; the samples from now on measure it. */
-  show(target: Target): Promise<void>;
+  /** Put the page where `target` is measured; the samples from now on measure it. What it did that a user would not, or null. */
+  show(target: Target): Promise<string | null>;
   edit(expect: string[], next: string[]): Promise<EditAnswer>;
   timedEdit(expect: string[], next: string[]): Promise<EditAnswer>;
   firstDraw(): Promise<Drawn>;
@@ -239,6 +247,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       const frames = gate.watchFrames();
       let active = false;
       let changed = false;
+      let framed = false;
       const seen = new MutationObserver(() => {
         active = true;
         changed = true;
@@ -272,10 +281,11 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
             end = performance.now();
             quiet = 0;
           } else quiet++;
+          if (frames.ran) framed = true;
           active = false;
           frames.ran = false;
           if (quiet >= QUIET_FRAMES && frames.pending.size === 0) {
-            return done(() => resolve({ ms: end - t0, drew: drew(), changed }));
+            return done(() => resolve({ ms: end - t0, drew: drew(), changed, framed }));
           }
           if (paints >= MAX_FRAMES) {
             return done(() => reject(new Error(place().region + " was still changing, or a frame callback was still asked for, after " + MAX_FRAMES + " frames")));
@@ -337,20 +347,25 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     if (!same(store.player.queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
     return await core.actions.editQueue(expect, next); // no message: no toast, as a fill is no one's edit
   };
-  const answer = (ok: boolean, d: Drawn | null): EditAnswer => ({ ok, queue: store.player.queue.slice(), ms: d ? d.ms : null, changed: d ? d.changed : null });
+  const answer = (ok: boolean, d: Drawn | null): EditAnswer => ({ ok, queue: store.player.queue.slice(), ms: d ? d.ms : null, changed: d ? d.changed : null, framed: d ? d.framed : null });
 
-  // Whether the page is where `t` is measured: its route, its region drawn and visible, the queue
-  // view drawn only for the view, and the player as the place says.
+  // Whether the page is where `t` is measured: its route, its region drawn and shown or hidden (a
+  // closed player is hidden and see-through), the queue view drawn or not, and the player as the place says.
   const misplaced = (t: Target): string | null => {
     const p = places[t];
     const player = document.querySelector("#player");
     const box = document.querySelector(p.region) as Any;
     if (location.hash !== p.route) return "the page is at " + location.hash + ", not " + p.route;
     if (!box) return p.region + " is not on the page";
-    if (!box.checkVisibility()) return p.region + " is not shown";
-    if (!!document.querySelector(QUEUE_VIEW) !== (t === "view")) return t === "view" ? "the queue view is not drawn on " + p.route : "the queue view is drawn on " + p.route + ", beside the panel";
+    if (box.checkVisibility({ visibilityProperty: true, opacityProperty: true }) !== p.shown) return p.region + (p.shown ? " is not shown" : " is shown");
+    if (!!document.querySelector(QUEUE_VIEW) !== p.queueView) return "the queue view is " + (p.queueView ? "not " : "") + "drawn on " + p.route;
     if (!player || player.classList.contains("open") !== (p.player === "open")) return "the full player is not " + p.player;
     return null;
+  };
+  const click = (selector: string) => {
+    const el = document.querySelector(selector) as HTMLElement | null;
+    if (!el) throw new Error("no " + selector + " on the page to click");
+    el.click();
   };
 
   const probe: Probe = {
@@ -361,19 +376,20 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       }
       throw new Error("the page did not load the catalogue (" + store.order.length + " of " + catalogueLength + ") and Up next (" + store.player.queue.length + " of " + queueLength + ") in 30 s");
     },
-    // The route by its hash, as a link does. The full player opened or closed as player.js's
-    // openPlayer and closePlayer do (its classes): openPlayer refuses an idle player, and the harness
-    // measures idle nodes too. Then the opening's or closing's transitions are let end.
+    // The route by its hash, as a link does. The full player closed with its close button and opened
+    // with the bar's now-playing area, as a user does (player.js). An idle node's player does not
+    // open (openPlayer refuses it), and the harness measures idle nodes too: there it sets the classes
+    // openPlayer sets, and says so (the note, for the log). Then the opening's or closing's
+    // transitions are let end.
     async show(t) {
       const p = places[t];
       const player = document.querySelector("#player") as Any;
       const scrim = document.querySelector("#scrim") as Any;
       if (!player || !scrim) throw new Error("no full player (#player, #scrim) on the page");
       target = t;
-      if (p.player === "closed") {
-        player.classList.remove("open");
-        scrim.classList.remove("on");
-      }
+      let note: string | null = null;
+      const isOpen = () => player.classList.contains("open");
+      if (p.player === "closed" && isOpen()) click("[data-close-player]");
       if (location.hash !== p.route) {
         // The router draws the route on hashchange, and player.js closes the player on it: the
         // player is opened once their listeners (added at the page's start, so before this one) have run.
@@ -381,14 +397,19 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
         location.hash = p.route;
         await changed;
       }
-      if (p.player === "open") {
-        player.classList.add("open");
-        scrim.classList.add("on");
+      if (p.player === "open" && !isOpen()) {
+        if (store.player.state !== "idle") click("[data-open-player]");
+        else {
+          player.classList.add("open");
+          scrim.classList.add("on");
+          note = "opened the full player with its classes (#player.open, #scrim.on): the node is idle, and player.js's openPlayer refuses an idle player";
+        }
       }
       for (let i = 0; i < MAX_FRAMES && misplaced(t); i++) await nextPaint();
       const why = misplaced(t);
       if (why) throw new Error("could not show " + t + ": " + why);
       await Promise.all([player, scrim].flatMap((e) => e.getAnimations()).map((a: Any) => a.finished));
+      return note;
     },
     async edit(expect, next) {
       return answer(await edit(expect, next), null);

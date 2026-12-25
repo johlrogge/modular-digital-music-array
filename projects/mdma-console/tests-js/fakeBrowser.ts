@@ -162,7 +162,7 @@ export class El extends FakeElement {
     this.#changed();
   }
   /** Nothing is styled here: shown, unless a test says otherwise. */
-  checkVisibility(): boolean {
+  checkVisibility(_options?: { visibilityProperty?: boolean; opacityProperty?: boolean }): boolean {
     return true;
   }
   /** Nothing is animated here. */

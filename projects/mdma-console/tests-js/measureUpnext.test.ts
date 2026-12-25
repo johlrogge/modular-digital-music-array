@@ -208,17 +208,25 @@ Deno.test("a comparison refuses a file measured before the targets were apart: i
 });
 
 Deno.test("the panel is measured on a route that draws no queue, without a first draw, and only its no-change may change nothing", () => {
-  assertEquals(TARGETS, ["panel", "view"]);
-  assertEquals(PLANS.panel.place, { route: "#/settings", region: "#player [data-queue]", player: "open" });
+  assertEquals(TARGETS, ["panel", "closed-panel", "view"]);
+  assertEquals(PLANS.panel.place, { route: "#/settings", region: "#player [data-queue]", player: "open", shown: true, queueView: false });
   assertEquals(PLANS.panel.scenarios, ["no-change", "one-row", "alt-move"]);
   assertEquals(PLANS.panel.mayStayUnchanged, ["no-change"]);
   assertEquals(typeof PLANS.panel.notApplicable["first-draw"], "string");
-  // Every scenario is either measured or said not to apply, for both targets.
+  // Every scenario is either measured or said not to apply, for every target.
   for (const t of TARGETS) for (const s of SCENARIOS) assertEquals(PLANS[t].scenarios.includes(s) !== (PLANS[t].notApplicable[s] !== undefined), true);
 });
 
-Deno.test("the view is the queue route with all four scenarios, each of which must change it", () => {
-  assertEquals(PLANS.view.place, { route: "#/queue", region: "#view", player: "closed" });
+Deno.test("the closed panel alone is the panel with the player closed, on a route with no track list: what it adds to the view", () => {
+  assertEquals(PLANS["closed-panel"].place, { route: "#/settings", region: "#player [data-queue]", player: "closed", shown: false, queueView: false });
+  assertEquals(PLANS["closed-panel"].scenarios, ["no-change", "one-row"]);
+  assertEquals(PLANS["closed-panel"].mayStayUnchanged, ["no-change"]);
+  assertEquals(Object.keys(PLANS["closed-panel"].notApplicable), ["first-draw", "alt-move"]);
+});
+
+Deno.test("the view is the queue route with the closed panel beside it, as a user on #/queue gets it, with all four scenarios, each of which must change it", () => {
+  assertEquals(PLANS.view.place, { route: "#/queue", region: "#view", player: "closed", shown: true, queueView: true });
+  assertEquals(PLANS.view.name.includes("closed player's panel"), true);
   assertEquals(PLANS.view.scenarios, SCENARIOS);
   assertEquals(PLANS.view.mayStayUnchanged, []);
 });

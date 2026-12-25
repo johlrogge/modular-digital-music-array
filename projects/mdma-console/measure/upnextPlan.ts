@@ -24,18 +24,27 @@ export type Scenario = (typeof SCENARIOS)[number];
 
 /**
  * What a sample measures the drawing of. `panel`: the full player's Up next panel (upNext.ts, on
- * utsikt), the player open on a route that draws no queue. `view`: the `#/queue` view (queue.js's
- * DOM track list until S2), the player closed. Each is measured on its own, so neither's figures
- * hold the other's draw, and a comparison pairs a target only with the same target.
+ * utsikt), the player open on a route that draws no queue. `closed-panel`: the same panel with the
+ * player closed, on that route: it still redraws on every event (queue.js syncPanels), hidden.
+ * `view`: what a user on `#/queue` gets: the queue view (queue.js's DOM track list until S2) and,
+ * in the same frames, the closed player's panel redrawing beside it; its samples watch the view's
+ * region, and their time holds both. `closed-panel` beside `view` says how much of it is the panel.
+ * A comparison pairs a target only with the same target.
  */
-export const TARGETS = ["panel", "view"] as const;
+export const TARGETS = ["panel", "closed-panel", "view"] as const;
 export type Target = (typeof TARGETS)[number];
 
-/** Where a target is measured: the route, the element whose DOM its samples watch, and the full player open or closed. */
+/**
+ * Where a target is measured: the route, the element whose DOM its samples watch, the full player
+ * open or closed, whether that element is shown there (checkVisibility: a closed player is not), and
+ * whether the queue view is drawn there.
+ */
 export interface Place {
   route: string;
   region: string;
   player: "open" | "closed";
+  shown: boolean;
+  queueView: boolean;
 }
 
 /** How a target is measured: where, its scenarios, the ones that may draw no change, and why a scenario does not apply. */
@@ -47,28 +56,41 @@ export interface TargetPlan {
   scenarios: readonly Scenario[];
   /**
    * The scenarios whose sample may leave the target's DOM as it was: a no-change redraw of utsikt's
-   * panel reconciles to the same nodes. A sample of any other that changes nothing in its target fails the run.
+   * panel reconciles to the same nodes. Such a sample still needs a frame callback to have run in it
+   * (utsikt's draw), or nothing shows that the redraw ran. A sample of any other that changes nothing
+   * in its target fails the run.
    */
   mayStayUnchanged: readonly Scenario[];
   /** The scenarios it leaves out, each with why: said in the log, never faked. */
   notApplicable: Partial<Record<Scenario, string>>;
 }
 
+const PANEL_MOUNTED_ONCE = "the panel is mounted once, when the page loads (queue.js mountPanels); no route or click draws it anew, and opening the player only shows it";
+
 export const PLANS: Record<Target, TargetPlan> = {
   panel: {
     name: "the full player's Up next panel",
     // A route that draws no queue: the profile on stage2 (#274) measured the panel there.
-    place: { route: "#/settings", region: "#player [data-queue]", player: "open" },
+    place: { route: "#/settings", region: "#player [data-queue]", player: "open", shown: true, queueView: false },
     scenarios: ["no-change", "one-row", "alt-move"],
     mayStayUnchanged: ["no-change"],
+    notApplicable: { "first-draw": PANEL_MOUNTED_ONCE },
+  },
+  "closed-panel": {
+    name: "the closed player's Up next panel",
+    place: { route: "#/settings", region: "#player [data-queue]", player: "closed", shown: false, queueView: false },
+    scenarios: ["no-change", "one-row"],
+    mayStayUnchanged: ["no-change"],
     notApplicable: {
-      "first-draw": "the panel is mounted once, when the page loads (queue.js mountPanels); no route or click draws it anew, and opening the player only shows it",
+      "first-draw": PANEL_MOUNTED_ONCE,
+      "alt-move": "a closed player's rows are hidden: none can take the focus, so no key reaches one",
     },
   },
   view: {
-    name: "the Up next view",
-    // The route's whole root: a first draw replaces what is in it. The player closed, so the panel is hidden.
-    place: { route: "#/queue", region: "#view", player: "closed" },
+    name: "the Up next view (with the closed player's panel redrawing beside it)",
+    // The route's whole root: a first draw replaces what is in it. Its samples' time also holds the
+    // closed panel's redraw, which runs in the same frames: a user on #/queue pays for both.
+    place: { route: "#/queue", region: "#view", player: "closed", shown: true, queueView: true },
     scenarios: SCENARIOS,
     // The DOM track list rebuilds its rows on every redraw. Once S2 puts the view on utsikt, its
     // no-change redraw may change nothing too, and goes here.
@@ -78,7 +100,7 @@ export const PLANS: Record<Target, TargetPlan> = {
 };
 
 /** Each target's place, as the probe takes it (it runs in the page, without this module). */
-export const places = (): Record<Target, Place> => ({ panel: PLANS.panel.place, view: PLANS.view.place });
+export const places = (): Record<Target, Place> => Object.fromEntries(TARGETS.map((t) => [t, PLANS[t].place])) as Record<Target, Place>;
 
 /** One sample as the messages name it: its target, its scenario, and which sample or warm-up of how many. */
 export function sampleName(target: Target, scenario: Scenario, r: number, warmups: number, runs: number): string {
@@ -297,7 +319,7 @@ const ms = (v: number) => v.toFixed(1);
 export const overBudget = (s: Series): boolean => REDRAWS.includes(s.scenario) && summarize(s.ms).p95 > BUDGET_MS;
 
 /** A series' first columns: its target, length and scenario. */
-const where = (s: Series) => [s.target.padEnd(6), String(s.rows).padStart(6), s.scenario.padEnd(10)].join("  ");
+const where = (s: Series) => [s.target.padEnd(12), String(s.rows).padStart(6), s.scenario.padEnd(10)].join("  ");
 
 /** The result as a table: one line per target, queue length and scenario, median and p95 in ms; a redraw over budget is marked. */
 export function table(r: Result): string {
@@ -306,7 +328,7 @@ export function table(r: Result): string {
     const m = summarize(s.ms);
     return [where(s), ms(m.median).padStart(8), ms(m.p95).padStart(8), overBudget(s) ? "  over " + BUDGET_MS + " ms" : ""].join("  ");
   });
-  return [head, "target    rows  scenario      median      p95", ...lines].join("\n");
+  return [head, "target          rows  scenario      median      p95", ...lines].join("\n");
 }
 
 /**
@@ -346,7 +368,7 @@ export function compare(a: Result, b: Result): string {
   return [
     "a: " + a.label + " (asset " + a.asset + ", cpu x" + a.cpuThrottle + ")",
     "b: " + b.label + " (asset " + b.asset + ", cpu x" + b.cpuThrottle + ")",
-    "target    rows  scenario    a median   a p95  b median   b p95  b/a p95",
+    "target          rows  scenario    a median   a p95  b median   b p95  b/a p95",
     ...lines,
   ].join("\n");
 }

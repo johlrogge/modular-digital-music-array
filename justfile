@@ -95,7 +95,7 @@ console-js-check:
 
 # Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
 # Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
-# Two targets, each sampled on its own: the full player's Up next panel (on #/settings) and the #/queue view.
+# Three targets, each sampled on its own: the full player's Up next panel open and closed (on #/settings), and #/queue.
 # `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
 # The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
 # here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1.

@@ -6,8 +6,9 @@
 //   deno run … upnext.ts measure <node> <address> <label> <outDir> [--runs N] [--cpu-throttle X]
 //   deno run … upnext.ts compare <a.json> <b.json>
 //
-// The rows are whatever the console on <node> draws: deploy the branch to measure, then run it. Two
-// targets are measured apart (upnextPlan.ts PLANS): the full player's Up next panel and the #/queue view.
+// The rows are whatever the console on <node> draws: deploy the branch to measure, then run it. Three
+// targets are measured apart (upnextPlan.ts PLANS): the full player's Up next panel open, the same
+// panel closed, and the #/queue view (with the closed panel redrawing beside it, as a user gets it).
 // <node> is reached at <address>, the one its ssh config gives (scripts/deploy/node-address.sh, run by
 // the recipe; address.ts): Deno and Chromium speak only to that, over plain HTTP.
 import { altKey, launch, type Page } from "./cdp.ts";
@@ -42,7 +43,7 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
   await page.evaluate("(" + String(installProbe) + ")(" + args(places()) + ")");
   return {
     ready: (q, c) => call<{ asset: string }>("ready(" + args(q, c) + ")").then((r) => r.asset),
-    show: (target) => call<void>("show(" + args(target) + ")"),
+    show: (target) => call<string | null>("show(" + args(target) + ")"),
     edit: (expect: Hash[], next: Hash[]) => call<EditAnswer>("edit(" + args(expect, next) + ")"),
     timedEdit: (expect: Hash[], next: Hash[]) => call<EditAnswer>("timedEdit(" + args(expect, next) + ")"),
     async altMove(at, key) {
