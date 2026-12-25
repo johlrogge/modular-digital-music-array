@@ -37,7 +37,7 @@ Clarified (Joakim, Ludwig question 1044):
 
 For S2: the beacon offers no optional package today. stage5 installs the fixed `TARGET_PACKAGES` list (bandcamp among them) and names neither mdma-usb nor mdma-share. Optional packages are offered only after provisioning, on the console's Updates page ("Optional plugins", `GET /api/plugins`, mdma-admin's `install-plugin`; ADR-038 §6.2): those are the packages tagged `tags="mdma-plugin"` in their template (mdma-capture, mdma-usb, mdma-share). The xbps tag is the existing marker the beacon could list from.
 
-## S1 built (2026-12-25, `feature/beacon-music-into-packages`, not merged)
+## S1 built (2026-12-25, `feature/beacon-music-into-packages`, merged c25d0e5e)
 
 Packaging only; the beacon's behaviour is unchanged (its code stays for the nodes in the field, S2 removes it).
 
