@@ -204,6 +204,12 @@ Deno.test("median and nearest-rank p95", () => {
 
 const result = (label: string, series: Result["series"]): Result => ({ label, node: "n", asset: "t", cpuThrottle: 1, at: "now", series });
 
+Deno.test("each target's rows are read from its own Up next list: the view's from its queue list, not from Recently played below it", () => {
+  assertEquals([PLANS.panel.place.rows, PLANS["closed-panel"].place.rows, PLANS.view.place.rows], ["#player [data-queue]", "#player [data-queue]", "#view .qview"]);
+  // The view's samples still watch its whole root.
+  assertEquals(PLANS.view.place.region, "#view");
+});
+
 Deno.test("the table names each series' target and marks a redraw over 16 ms at p95, never a first draw", () => {
   const out = table(
     result("dom", [
@@ -245,7 +251,7 @@ Deno.test("a comparison refuses a file measured before the targets were apart: i
 
 Deno.test("the panel is measured on a route that draws no queue, without a first draw, and only its no-change may change nothing", () => {
   assertEquals(TARGETS, ["panel", "closed-panel", "view"]);
-  assertEquals(PLANS.panel.place, { route: "#/settings", region: "#player [data-queue]", player: "open", shown: true, queueView: false });
+  assertEquals(PLANS.panel.place, { route: "#/settings", region: "#player [data-queue]", rows: "#player [data-queue]", player: "open", shown: true, queueView: false });
   assertEquals(PLANS.panel.scenarios, ["no-change", "one-row", "alt-move"]);
   assertEquals(PLANS.panel.mayStayUnchanged, ["no-change"]);
   assertEquals(typeof PLANS.panel.notApplicable["first-draw"], "string");
@@ -254,14 +260,14 @@ Deno.test("the panel is measured on a route that draws no queue, without a first
 });
 
 Deno.test("the closed panel alone is the panel with the player closed, on a route with no track list: what it adds to the view", () => {
-  assertEquals(PLANS["closed-panel"].place, { route: "#/settings", region: "#player [data-queue]", player: "closed", shown: false, queueView: false });
+  assertEquals(PLANS["closed-panel"].place, { route: "#/settings", region: "#player [data-queue]", rows: "#player [data-queue]", player: "closed", shown: false, queueView: false });
   assertEquals(PLANS["closed-panel"].scenarios, ["no-change", "one-row"]);
   assertEquals(PLANS["closed-panel"].mayStayUnchanged, ["no-change"]);
   assertEquals(Object.keys(PLANS["closed-panel"].notApplicable), ["first-draw", "alt-move"]);
 });
 
 Deno.test("the view is the queue route with the closed panel beside it, as a user on #/queue gets it, with all four scenarios, each of which must change it", () => {
-  assertEquals(PLANS.view.place, { route: "#/queue", region: "#view", player: "closed", shown: true, queueView: true });
+  assertEquals(PLANS.view.place, { route: "#/queue", region: "#view", rows: "#view .qview", player: "closed", shown: true, queueView: true });
   assertEquals(PLANS.view.name.includes("closed player's panel"), true);
   assertEquals(PLANS.view.scenarios, SCENARIOS);
   assertEquals(PLANS.view.mayStayUnchanged, []);

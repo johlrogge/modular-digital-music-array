@@ -35,13 +35,18 @@ export const TARGETS = ["panel", "closed-panel", "view"] as const;
 export type Target = (typeof TARGETS)[number];
 
 /**
- * Where a target is measured: the route, the element whose DOM its samples watch, the full player
- * open or closed, whether that element is shown there (probe.ts isShown: a closed player's is not), and
- * whether the queue view is drawn there.
+ * Where a target is measured: the route, the element whose DOM its samples watch, the element that
+ * holds its Up next rows, the full player open or closed, whether the watched element is shown there
+ * (probe.ts isShown: a closed player's is not), and whether the queue view is drawn there.
  */
 export interface Place {
   route: string;
   region: string;
+  /**
+   * The rows the probe reads (the drawn rows, the first row, the row an Alt-move focuses): Up next's
+   * own list. The view's region holds Recently played below it too, track rows with their own data-at.
+   */
+  rows: string;
   player: "open" | "closed";
   shown: boolean;
   queueView: boolean;
@@ -71,14 +76,14 @@ export const PLANS: Record<Target, TargetPlan> = {
   panel: {
     name: "the full player's Up next panel",
     // A route that draws no queue: the profile on stage2 (#274) measured the panel there.
-    place: { route: "#/settings", region: "#player [data-queue]", player: "open", shown: true, queueView: false },
+    place: { route: "#/settings", region: "#player [data-queue]", rows: "#player [data-queue]", player: "open", shown: true, queueView: false },
     scenarios: ["no-change", "one-row", "alt-move"],
     mayStayUnchanged: ["no-change"],
     notApplicable: { "first-draw": PANEL_MOUNTED_ONCE },
   },
   "closed-panel": {
     name: "the closed player's Up next panel",
-    place: { route: "#/settings", region: "#player [data-queue]", player: "closed", shown: false, queueView: false },
+    place: { route: "#/settings", region: "#player [data-queue]", rows: "#player [data-queue]", player: "closed", shown: false, queueView: false },
     scenarios: ["no-change", "one-row"],
     mayStayUnchanged: ["no-change"],
     notApplicable: {
@@ -90,7 +95,7 @@ export const PLANS: Record<Target, TargetPlan> = {
     name: "the Up next view (with the closed player's panel redrawing beside it)",
     // The route's whole root: a first draw replaces what is in it. Its samples' time also holds the
     // closed panel's redraw, which runs in the same frames: a user on #/queue pays for both.
-    place: { route: "#/queue", region: "#view", player: "closed", shown: true, queueView: true },
+    place: { route: "#/queue", region: "#view", rows: "#view .qview", player: "closed", shown: true, queueView: true },
     scenarios: SCENARIOS,
     // The DOM track list rebuilds its rows on every redraw. Once S2 puts the view on utsikt, its
     // no-change redraw may change nothing too, and goes here.

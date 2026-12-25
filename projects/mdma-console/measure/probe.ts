@@ -215,7 +215,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   const store = core.store;
   const EDIT_PATH = "/api/queue/edit";
   // The queue view's rows box (queue.js): drawn on #/queue, and on no route the panel is measured on.
-  const QUEUE_VIEW = "#view .qview";
+  const QUEUE_VIEW = places.view.rows;
   // Paints in a row with no change and no frame callback left, before a sample ends.
   const QUIET_FRAMES = 2;
   // Paints a sample may take before its target is called never settling; and a `show`, before its page is called not there.
@@ -232,7 +232,9 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     return places[target];
   };
   const region = () => document.querySelector(place().region) as Element | null;
-  const drew = () => !!lists.rowAt(region(), 0);
+  // Up next's own rows in the target (Place.rows): never Recently played's, below the view's.
+  const rowsBox = () => document.querySelector(place().rows) as Element | null;
+  const drew = () => !!rowsBox() && !!lists.rowAt(rowsBox(), 0);
   // The rows' markup, as lists.js rowAt finds one: an <li data-at> holding a `.trow[data-mid]`.
   const DRAWN_ROW = "li[data-at] .trow[data-mid]";
 
@@ -466,7 +468,8 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     // A redraw with nothing changed: what every "player" event (a mute, a state change) asks of Up next.
     noChange: () => sample(() => core.emit("player")),
     focusRow(at) {
-      const row = lists.rowAt(region(), at);
+      const box = rowsBox();
+      const row = box && lists.rowAt(box, at);
       if (!row) return false;
       row.focus({ preventScroll: true });
       return row.contains(document.activeElement);
@@ -493,8 +496,8 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       return answer(o.took, o.drawn);
     },
     drawnRows() {
-      const box = region();
-      if (!box) throw new Error("no " + target + " to read the rows of: " + place().region + " is not on the page");
+      const box = rowsBox();
+      if (!box) throw new Error("no " + target + " rows to read: " + place().rows + " is not on the page");
       return [...box.querySelectorAll<HTMLElement>(DRAWN_ROW)].map((row) => ({
         at: Number((row.closest("li[data-at]") as HTMLElement).dataset.at),
         hash: row.dataset.mid as string,

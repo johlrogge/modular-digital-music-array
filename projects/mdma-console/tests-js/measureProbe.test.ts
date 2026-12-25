@@ -386,6 +386,25 @@ Deno.test("the drawn rows are the target's, by Up next index and track: the pane
   });
 });
 
+Deno.test("the view's drawn rows, its first row and the row an Alt-move focuses are its Up next list's, never Recently played's below it", async () => {
+  // Recently played's rows are track rows with their own data-at (queue.js historySection), here C, B and A played.
+  const plays = { status: 200, body: { plays: [{ hash: C, at_ms: 2 }, { hash: B, at_ms: 1 }, { hash: A, at_ms: 0 }], next: null } };
+  await withProbe("view", { "GET /api/history?limit=50": plays }, async (probe) => {
+    queued([B]);
+    await until(probe.firstDraw()); // the route mounted anew: Recently played asks for its first page
+    await until(settle());
+    const history = view.querySelectorAll(".qhistory li[data-at] .trow[data-mid]").map((r) => r.dataset.mid);
+    assertEquals(history, [C, B, A]);
+    assertEquals(probe.drawnRows(), [{ at: 0, hash: B }]);
+    // Up next has no row 1; Recently played has one, which is not the view's to focus.
+    assertEquals(probe.focusRow(1), false);
+    queued([]);
+    const d = await until(probe.firstDraw());
+    assertEquals(d.drew, false);
+    queued([A, B, C]);
+  });
+});
+
 /* ------------------------------------------------------------ what the view holds */
 
 Deno.test("a view sample holds the closed panel's redraw: it ran, in a frame callback, before the sample ended", async () => {
