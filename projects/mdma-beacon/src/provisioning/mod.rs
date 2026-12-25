@@ -5,6 +5,7 @@ use crate::actions::{Action, ProvisioningPlan};
 use crate::error::Result;
 use crate::hardware::HardwareInfo;
 use crate::provisioning::types::CompletedPartitionPlan;
+use node_profile::NodeInstall;
 use tokio::sync::mpsc;
 
 pub mod types;
@@ -33,9 +34,12 @@ pub use types::{DriveInfo, ProvisionConfig, ProvisionedSystem, UnitType, Validat
 ///
 /// This function creates a type-safe plan that can be displayed to the user
 /// before execution. The type system ensures stages are chained correctly.
+/// `install` is what the node profiles add to the base system (ADR-071): there is
+/// none without an installed profile, so a beacon without one never gets here.
 pub async fn build_provisioning_plan(
     config: ProvisionConfig,
     hardware: HardwareInfo,
+    install: NodeInstall,
     execution_mode: crate::actions::ExecutionMode,
 ) -> Result<ProvisioningPlan> {
     // Stage 0: Safety check
@@ -57,11 +61,11 @@ pub async fn build_provisioning_plan(
     let stage3 = format.plan(&stage2.assumed_output).await?;
 
     // Stage 4: Install system
-    let install = InstallSystemAction;
-    let stage4 = install.plan(&stage3.assumed_output).await?;
+    let install_system = InstallSystemAction;
+    let stage4 = install_system.plan(&stage3.assumed_output).await?;
 
     // Stage 5: Configure system
-    let configure = ConfigureSystemAction;
+    let configure = ConfigureSystemAction { install };
     let stage5 = configure.plan(&stage4.assumed_output).await?;
 
     // Stage 6: Finalize
@@ -89,12 +93,14 @@ pub async fn build_provisioning_plan(
 pub async fn provision_system(
     config: ProvisionConfig,
     hardware: HardwareInfo,
+    install: NodeInstall,
     execution_mode: crate::actions::ExecutionMode,
 ) -> Result<ProvisionedSystem> {
     use crate::actions::ExecutionProgress;
 
     // Build the plan
-    let plan = build_provisioning_plan(config.clone(), hardware.clone(), execution_mode).await?;
+    let plan =
+        build_provisioning_plan(config.clone(), hardware.clone(), install, execution_mode).await?;
 
     // Show plan summary
     tracing::info!("📋 Provisioning Plan:");
@@ -299,8 +305,23 @@ mod tests {
         let config = mock_config();
         let hardware = mock_hardware();
 
-        let result =
-            build_provisioning_plan(config, hardware, crate::actions::ExecutionMode::DryRun).await;
+        let profile = node_profile::Profile::parse(
+            node_profile::ProfileName::new("test").unwrap(),
+            "packages = [\"a\"]",
+        )
+        .unwrap();
+        let install = node_profile::merge(vec![profile])
+            .unwrap()
+            .select(&[])
+            .unwrap();
+
+        let result = build_provisioning_plan(
+            config,
+            hardware,
+            install,
+            crate::actions::ExecutionMode::DryRun,
+        )
+        .await;
 
         // On non-Pi systems, expect the safety check to fail. Where it passes,
         // the mock drive does not exist, so stage 2 must refuse (it never

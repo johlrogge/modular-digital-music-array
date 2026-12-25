@@ -213,6 +213,7 @@ mod tests {
             apply: false,
             check: true,
             log_file: log_path.clone(),
+            profiles_dir: log_path.clone(),
         });
         AppState {
             hardware: Arc::new(Mutex::new(hardware)),

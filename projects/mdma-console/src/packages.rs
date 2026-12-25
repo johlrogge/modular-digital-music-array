@@ -371,8 +371,8 @@ fn has_plugin_tag(tags: &str) -> bool {
     tags.trim().split(' ').any(|tag| tag == PLUGIN_TAG)
 }
 
-/// The MDMA package repository: the only one a plugin may come from. The helper's `MDMA_REPO` and
-/// the beacon's `10-mdma.conf` say the same (a test keeps the three equal).
+/// The MDMA package repository: the only one a plugin may come from. The helper's `MDMA_REPO`,
+/// the beacon's `10-mdma.conf` and MDMA's node profile say the same (a test keeps them equal).
 const MDMA_REPOSITORY: &str = "https://johlrogge.github.io/modular-digital-music-array/aarch64";
 
 /// A package of the repository index that is not installed on this node: found by a search, and a
@@ -960,8 +960,9 @@ not a package line
         assert!(from("").is_empty());
     }
 
-    /// The MDMA repository is written in three places: here, the helper that refuses a plugin from
-    /// any other, and the xbps.d drop-in the beacon ships (its provisioning writes the same).
+    /// The MDMA repository is written in four places: here, the helper that refuses a plugin from
+    /// any other, the xbps.d drop-in the beacon ships, and MDMA's node profile (what provisioning
+    /// writes on a node).
     #[test]
     fn the_mdma_repository_is_the_one_the_helper_and_the_beacon_use() {
         let helper = include_str!(
@@ -978,10 +979,15 @@ not a package line
             conf.trim().strip_prefix("repository="),
             Some(MDMA_REPOSITORY)
         );
-        let provisioning = include_str!("../../mdma-beacon/src/provisioning/stage5_configure.rs");
+        // Provisioning writes the repository of MDMA's node profile (ADR-071).
+        let profile = include_str!(
+            "../../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
+        );
         assert!(
-            provisioning.contains(&format!("\"repository={MDMA_REPOSITORY}\"")),
-            "stage5_configure.rs writes another repository"
+            profile
+                .lines()
+                .any(|line| line == format!("repository = \"{MDMA_REPOSITORY}\"")),
+            "mdma.toml names another repository"
         );
     }
 

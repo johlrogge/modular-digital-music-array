@@ -311,6 +311,9 @@
                     <input type="hidden" name="ssh_keys" value="{{ err.ssh_keys }}">
                     <input type="hidden" name="wifi_ssid" value="{{ err.wifi_ssid }}">
                     <input type="hidden" name="wifi_country" value="{{ err.wifi_country }}">
+                    {% for package in err.optional_packages %}
+                    <input type="hidden" name="optional_package" value="{{ package }}">
+                    {% endfor %}
                     <label for="override_wifi_psk">Wifi password (re-enter; it is never kept on this page)</label>
                     <input type="password" name="wifi_psk" id="override_wifi_psk"
                            autocomplete="new-password"{% if !err.wifi_ssid.is_empty() %} required{% endif %}>
@@ -347,6 +350,17 @@
         </div>
         {% endif %}
 
+        {% match profile_error %}
+        {% when Some with (message) %}
+        <div class="error-panel" id="profile-error">
+            <h3>This beacon has no usable node profile</h3>
+            <p>A node profile tells the beacon what to install. Without one nothing can be
+               provisioned; nothing was changed.</p>
+            <div class="error-detail">{{ message }}</div>
+            <p class="help-text">Profiles are installed by packages into
+               /usr/share/beacon/profiles.d/. Update the beacon, then reload this page.</p>
+        </div>
+        {% when None %}
         <form action="/provision" method="post">
             <div class="section">
                 <label for="unit_type">Unit Type</label>
@@ -466,8 +480,22 @@
                 </div>
             </fieldset>
 
+            {% if !optional_packages.is_empty() %}
+            <fieldset class="section existing-data" id="optional-packages">
+                <legend>Optional packages</legend>
+                {% for package in optional_packages %}
+                <label>
+                    <input type="checkbox" name="optional_package" value="{{ package.name }}"{% if package.checked %} checked{% endif %} autocomplete="off">
+                    {{ package.name }}
+                </label>
+                {% endfor %}
+                <div class="help-text">Offered by the installed node profiles.</div>
+            </fieldset>
+            {% endif %}
+
             <button type="submit" id="provision_button">Provision System</button>
         </form>
+        {% endmatch %}
     </div>
     <script>
         // Convenience only: the server validates the confirmation again.

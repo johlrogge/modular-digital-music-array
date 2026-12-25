@@ -522,6 +522,11 @@ pkg-usb:
 pkg-share:
     bash ./scripts/package/create-share-package.sh
 
+# Build mdma-node-profile Void package (data only: the beacon's MDMA node profile, ADR-071)
+[group('package')]
+pkg-node-profile:
+    bash ./scripts/package/create-node-profile-package.sh
+
 # Build mdma-audio Void package
 [group('package')]
 pkg-audio:
@@ -544,7 +549,7 @@ pkg-admin:
 
 # Create repository structure and index (all packages)
 [group('package')]
-pkg-repository: ci-build-all pkg-beacon pkg-library pkg-console pkg-playback pkg-audio pkg-capture pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb pkg-share
+pkg-repository: ci-build-all pkg-beacon pkg-node-profile pkg-library pkg-console pkg-playback pkg-audio pkg-capture pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb pkg-share
     ./scripts/package/create-repository.sh
 
 # Full package build pipeline (what CI runs!)
@@ -554,7 +559,7 @@ pkg-build-all: check-prereqs pkg-repository
     @echo "🎉 Package build complete!"
     @echo ""
     @echo "Repository ready at: build/repository/"
-    @echo "Packages: beacon, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-capture, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin), mdma-share (optional plugin)"
+    @echo "Packages: beacon, mdma-node-profile, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-capture, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin), mdma-share (optional plugin)"
     @echo ""
     @echo "To test locally:"
     @echo "  1. Serve repository: just pkg-serve"

@@ -4,17 +4,22 @@
 //! This stage configures the installed system:
 //! 1. Set hostname
 //! 2. Configure networking (DHCP)
-//! 3. Create users (admin, mdma)
+//! 3. Create users (the beacon's `admin`, and the node profiles' users)
 //! 4. Set up SSH for admin user
 //! 5. Configure sshd (disable root login)
-//! 6. Install additional packages
-//! 7. Enable services (runit)
-//! 8. Write boot partition cmdline.txt (`/boot/cmdline.txt`; the boot partition is
+//! 6. Write the node profiles' xbps repositories (`/etc/xbps.d/10-<profile>.conf`)
+//! 7. Install the base packages, then the node profiles' packages
+//! 8. Enable services (runit): the base services and the node profiles' services
+//! 9. Write boot partition cmdline.txt (`/boot/cmdline.txt`; the boot partition is
 //!    mounted at `/boot`, so the kernel packages write to it directly)
-//! 9. Force the PCIe link to Gen1 in `/boot/config.txt` (`dtparam=pciex1_gen=1`,
-//!    the actual fix for NVMe dropping off the bus, #69)
-//! 10. Set up `/music` ownership and seed `bandcamp.conf`
+//! 10. Force the PCIe link to Gen1 in `/boot/config.txt` (`dtparam=pciex1_gen=1`,
+//!     the actual fix for NVMe dropping off the bus, #69)
 //! 11. Set Pi 5 EEPROM BOOT_ORDER to USB→NVMe→SD (0xf164)
+//!
+//! What a node gets beyond the base system comes from the node profiles (ADR-071), as a
+//! [`NodeInstall`]: this stage names no package, service, user or repository beyond the base
+//! system's. What a package needs on the node (service dirs, data directories, config) is the
+//! package's own INSTALL or files.
 //!
 //! `cmdline.txt` and `config.txt` are rewritten atomically; a `.bak` copy of the
 //! original is kept the first time a file changes.
@@ -26,10 +31,12 @@
 
 use crate::actions::{Action, ActionId, PlannedAction};
 use crate::error::{BeaconError, Result};
+use crate::node_profiles::ProfileError;
 use crate::provisioning::types::{
     ConfiguredFstab, ConfiguredSystem, MountPoint, Partition, WifiAction, WifiWrite,
 };
 use crate::types::{ConsolePassword, SshPublicKeys};
+use node_profile::{GroupName, LoginShell, NodeInstall, PackageName, User, UserName};
 use rpi_eeprom::{
     apply_eeprom_config, find_staged_eeprom_file, read_current_eeprom_config,
     verify_staged_eeprom_boot_order, EepromError, BOOT_ORDER_NVME_FIRST,
@@ -39,7 +46,10 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 #[derive(Clone, Debug)]
-pub struct ConfigureSystemAction;
+pub struct ConfigureSystemAction {
+    /// What the node profiles add to the base system.
+    pub install: NodeInstall,
+}
 
 impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSystemAction {
     fn id(&self) -> ActionId {
@@ -47,13 +57,18 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
     }
 
     fn description(&self) -> String {
-        "Configure system (hostname, users, SSH, services, boot)".to_string()
+        format!(
+            "Configure system (hostname, users, SSH, services, boot); node profile {}: {}",
+            joined(self.install.profiles()),
+            joined(self.install.packages())
+        )
     }
 
     async fn plan(
         &self,
         input: &ConfiguredFstab,
     ) -> Result<PlannedAction<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem, Self>> {
+        refuse_beacon_users(&self.install)?;
         let assumed_output = ConfiguredSystem {
             fstab_configured: input.clone(),
         };
@@ -79,8 +94,8 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
         // 2. Configure networking (DHCP)
         configure_networking(mount_root).await?;
 
-        // 3. Create users
-        create_users(mount_root).await?;
+        // 3. Create users, before any package: their INSTALL scripts find them.
+        create_users(mount_root, &users_to_create(&self.install)).await?;
         set_admin_console_password(mount_root, config.console_password.as_ref()).await?;
 
         // 4. Set up SSH for admin user
@@ -89,53 +104,57 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
         // 5. Configure sshd (disable root login)
         configure_sshd(mount_root).await?;
 
-        // 6. Configure MDMA package repository
-        configure_mdma_repository(mount_root).await?;
+        // 6. The node profiles' package repositories
+        configure_repositories(mount_root, &self.install).await?;
 
-        // 7. Install Void Linux packages
-        install_packages(mount_root).await?;
+        // 7. Base packages, then the node profiles' packages
+        xbps_install(mount_root, "base", &VOID_PACKAGES).await?;
+        let profile_packages: Vec<&str> =
+            self.install.packages().map(PackageName::as_str).collect();
+        xbps_install(mount_root, "node profile", &profile_packages).await?;
 
-        // 8. Install MDMA packages (beacon, mdma-console, mdma-library)
-        install_mdma_packages(mount_root).await?;
-
-        // 9. Set up pipewire system service (copy example, fix run script for runit)
-        setup_pipewire_service(mount_root).await?;
-
-        // 9b. Configure wifi (only when the user supplied a network). After the
+        // 7b. Configure wifi (only when the user supplied a network). After the
         // package installs so wpa_supplicant owns /etc/sv/wpa_supplicant first.
         let system = planned_output.clone();
         tokio::task::spawn_blocking(move || configure_wifi(&system))
             .await
             .map_err(|e| BeaconError::Provisioning(format!("wifi configuration task: {e}")))??;
 
-        // 10a. Serial getty service dir on the debug connector (#186), enabled below.
+        // 8a. Serial getty service dir on the debug connector (#186), enabled below.
         let root = mount_root.to_path_buf();
         tokio::task::spawn_blocking(move || setup_serial_getty(&root))
             .await
             .map_err(|e| BeaconError::Provisioning(format!("serial getty task: {e}")))??;
 
-        // 10. Enable services
-        enable_services(mount_root, &planned_output.wifi_action()).await?;
+        // 8. Enable services
+        enable_services(
+            mount_root,
+            &services_to_enable(&self.install, &planned_output.wifi_action()),
+        )
+        .await?;
 
-        // 11. Write boot partition cmdline.txt (#55, #65) — the boot partition is
+        // 9. Write boot partition cmdline.txt (#55, #65) — the boot partition is
         // mounted at /boot, so packages already wrote the kernel to it.
         configure_nvme_boot_cmdline(mount_root, root_device(planned_output.partitions())?).await?;
 
-        // 12. config.txt PCIe Gen1 (#69)
+        // 10. config.txt PCIe Gen1 (#69)
         ensure_boot_config_pcie_gen1(mount_root).await?;
 
-        // 13. Set up /music directory ownership for mdma user (#60)
-        setup_music_directory(mount_root).await?;
-
-        // 14. Seed bandcamp.conf if not already present (#61)
-        seed_bandcamp_config(mount_root).await?;
-
-        // 15. Set EEPROM BOOT_ORDER to USB→NVMe→SD — MUST be last (#22)
+        // 11. Set EEPROM BOOT_ORDER to USB→NVMe→SD — MUST be last (#22)
         configure_pi_eeprom_boot_order().await?;
 
         tracing::info!("✅ Stage 5: System configuration complete");
         Ok(planned_output.clone())
     }
+}
+
+/// `a, b, c`
+fn joined<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
+    items
+        .into_iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Find the device of the Root partition in the provisioning plan.
@@ -260,61 +279,84 @@ fn configure_wifi(system: &ConfiguredSystem) -> Result<()> {
     Ok(())
 }
 
-/// Create admin and mdma users
-async fn create_users(mount_root: &Path) -> Result<()> {
+/// The beacon's own login account: SSH keys and the console password go to it.
+const ADMIN_USER: &str = "admin";
+
+/// `admin`, in the group that gets passwordless sudo.
+fn admin_user() -> User {
+    User {
+        name: UserName::new(ADMIN_USER).expect("a valid user name"),
+        groups: vec![GroupName::new("wheel").expect("a valid group name")],
+        shell: LoginShell::new("/bin/bash").expect("a valid shell"),
+    }
+}
+
+/// A node profile may not declare the beacon's own account (its groups would be ignored).
+fn refuse_beacon_users(install: &NodeInstall) -> Result<()> {
+    match install
+        .users()
+        .iter()
+        .find(|u| u.name.as_str() == ADMIN_USER)
+    {
+        Some(user) => Err(ProfileError::BeaconUser {
+            profiles: joined(install.profiles()),
+            user: user.name.to_string(),
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// `admin` first, then the node profiles' users.
+fn users_to_create(install: &NodeInstall) -> Vec<User> {
+    std::iter::once(admin_user())
+        .chain(install.users().iter().cloned())
+        .collect()
+}
+
+/// `useradd` arguments for a user: a home directory, its groups and its shell.
+fn useradd_args(user: &User) -> Vec<String> {
+    let mut args = vec!["-m".to_string()];
+    if !user.groups.is_empty() {
+        let groups: Vec<&str> = user.groups.iter().map(GroupName::as_str).collect();
+        args.push("-G".to_string());
+        args.push(groups.join(","));
+    }
+    args.extend([
+        "-s".to_string(),
+        user.shell.to_string(),
+        user.name.to_string(),
+    ]);
+    args
+}
+
+/// Create the users (an existing one is left as it is) and give wheel passwordless sudo.
+async fn create_users(mount_root: &Path, users: &[User]) -> Result<()> {
     tracing::info!("Creating users");
 
-    // Create admin user with wheel group (for sudo)
-    tracing::info!("  Creating admin user...");
-    let output = Command::new("chroot")
-        .arg(mount_root)
-        .args(["useradd", "-m", "-G", "wheel", "-s", "/bin/bash", "admin"])
-        .output()
-        .await
-        .map_err(|e| BeaconError::command_failed("chroot useradd admin", e))?;
+    for user in users {
+        tracing::info!("  Creating {} user...", user.name);
+        let output = Command::new("chroot")
+            .arg(mount_root)
+            .arg("useradd")
+            .args(useradd_args(user))
+            .output()
+            .await
+            .map_err(|e| BeaconError::command_failed(format!("chroot useradd {}", user.name), e))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Ignore "user already exists" error
-        if !stderr.contains("already exists") {
-            return Err(BeaconError::Provisioning(format!(
-                "Failed to create admin user: {}",
-                stderr
-            )));
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Ignore "user already exists" error
+            if !stderr.contains("already exists") {
+                return Err(BeaconError::Provisioning(format!(
+                    "Failed to create {} user: {}",
+                    user.name, stderr
+                )));
+            }
+            tracing::info!("  {} user already exists", user.name);
+        } else {
+            tracing::info!("  ✅ {} user created", user.name);
         }
-        tracing::info!("  admin user already exists");
-    } else {
-        tracing::info!("  ✅ admin user created");
-    }
-
-    // Create mdma user with wheel, audio, video groups
-    tracing::info!("  Creating mdma user...");
-    let output = Command::new("chroot")
-        .arg(mount_root)
-        .args([
-            "useradd",
-            "-m",
-            "-G",
-            "wheel,audio,video",
-            "-s",
-            "/bin/bash",
-            "mdma",
-        ])
-        .output()
-        .await
-        .map_err(|e| BeaconError::command_failed("chroot useradd mdma", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stderr.contains("already exists") {
-            return Err(BeaconError::Provisioning(format!(
-                "Failed to create mdma user: {}",
-                stderr
-            )));
-        }
-        tracing::info!("  mdma user already exists");
-    } else {
-        tracing::info!("  ✅ mdma user created");
     }
 
     // Enable passwordless sudo for wheel group
@@ -632,31 +674,38 @@ async fn configure_sshd(mount_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Configure MDMA package repository
-///
-/// Adds the MDMA GitHub Pages repository to xbps.d so we can install
-/// beacon, mdma-console, mdma-library packages.
-async fn configure_mdma_repository(mount_root: &Path) -> Result<()> {
-    tracing::info!("Configuring MDMA package repository");
+/// The xbps.d drop-ins of the node profiles: `(path in the target, content)`.
+fn repository_files(install: &NodeInstall) -> Vec<(PathBuf, String)> {
+    install
+        .repositories()
+        .iter()
+        .map(|r| {
+            (
+                Path::new("etc/xbps.d").join(r.conf_file_name()),
+                r.conf_text(),
+            )
+        })
+        .collect()
+}
 
-    // Create xbps.d directory if needed
-    let xbps_d = mount_root.join("etc/xbps.d");
-    tokio::fs::create_dir_all(&xbps_d).await.map_err(|e| {
-        BeaconError::Provisioning(format!("Failed to create {}: {}", xbps_d.display(), e))
-    })?;
+/// Write the node profiles' package repositories, so their packages can be installed.
+async fn configure_repositories(mount_root: &Path, install: &NodeInstall) -> Result<()> {
+    tracing::info!("Configuring the node profiles' package repositories");
 
-    // Write repository configuration
-    let repo_conf = xbps_d.join("10-mdma.conf");
-    let repo_url = "repository=https://johlrogge.github.io/modular-digital-music-array/aarch64";
-
-    tokio::fs::write(&repo_conf, format!("{}\n", repo_url))
-        .await
-        .map_err(|e| {
-            BeaconError::Provisioning(format!("Failed to write {}: {}", repo_conf.display(), e))
+    for (rel, content) in repository_files(install) {
+        let path = mount_root.join(&rel);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                BeaconError::Provisioning(format!("Failed to create {}: {}", parent.display(), e))
+            })?;
+        }
+        tokio::fs::write(&path, &content).await.map_err(|e| {
+            BeaconError::Provisioning(format!("Failed to write {}: {}", path.display(), e))
         })?;
+        tracing::info!("  /{}: {}", rel.display(), content.trim_end());
+    }
 
-    tracing::info!("  Added MDMA repository: {}", repo_url);
-    tracing::info!("✅ MDMA repository configured");
+    tracing::info!("✅ Package repositories configured");
     Ok(())
 }
 
@@ -675,13 +724,13 @@ const VOID_PACKAGES: [&str; 9] = [
     "void-repo-nonfree",
 ];
 
-/// Install additional packages (Void Linux base packages)
-async fn install_packages(mount_root: &Path) -> Result<()> {
-    tracing::info!("Installing additional Void Linux packages");
-
-    let packages = VOID_PACKAGES;
-
-    tracing::info!("  Packages: {}", packages.join(", "));
+/// Install packages into the target from the configured repositories (`what` names the set
+/// in the log and the error).
+async fn xbps_install(mount_root: &Path, what: &str, packages: &[&str]) -> Result<()> {
+    tracing::info!("Installing {what} packages: {}", packages.join(", "));
+    if packages.is_empty() {
+        return Ok(());
+    }
 
     let output = Command::new("xbps-install")
         .args(["-Sy", "-r"])
@@ -689,62 +738,8 @@ async fn install_packages(mount_root: &Path) -> Result<()> {
         .args(packages)
         .output()
         .await
-        .map_err(|e| BeaconError::command_failed("xbps-install", e))?;
+        .map_err(|e| BeaconError::command_failed(format!("xbps-install {what} packages"), e))?;
 
-    // Log output
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        tracing::info!("  [xbps] {}", line);
-    }
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::error!("xbps-install failed: {}", stderr);
-        return Err(BeaconError::Provisioning(format!(
-            "xbps-install failed: {}",
-            stderr
-        )));
-    }
-
-    tracing::info!("✅ Void Linux packages installed");
-    Ok(())
-}
-
-/// MDMA packages to install on the provisioned target.
-///
-/// `beacon` is intentionally excluded — it is the SD-card bootstrap and
-/// must not be installed as a runtime service on the provisioned NVMe target.
-const TARGET_PACKAGES: &[&str] = &[
-    "mdma-acid",
-    "mdma-admin",
-    "mdma-audio",
-    "mdma-bandcamp",
-    "mdma-console",
-    "mdma-gateway",
-    "mdma-library",
-    "mdma-playback",
-];
-
-/// Install MDMA packages from MDMA repository
-///
-/// Installs all MDMA target services (excludes beacon, which is SD-card only).
-async fn install_mdma_packages(mount_root: &Path) -> Result<()> {
-    tracing::info!("Installing MDMA packages from MDMA repository");
-
-    let packages = TARGET_PACKAGES;
-
-    tracing::info!("  Packages: {}", packages.join(", "));
-
-    // First sync the repository index to pick up the new MDMA repo
-    let output = Command::new("xbps-install")
-        .args(["-Sy", "-r"])
-        .arg(mount_root)
-        .args(packages)
-        .output()
-        .await
-        .map_err(|e| BeaconError::command_failed("xbps-install mdma packages", e))?;
-
-    // Log output
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
         tracing::info!("  [xbps] {}", line);
@@ -753,128 +748,18 @@ async fn install_mdma_packages(mount_root: &Path) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(BeaconError::Provisioning(format!(
-            "Failed to install MDMA packages ({}): {}",
-            TARGET_PACKAGES.join(" "),
+            "Failed to install {what} packages ({}): {}",
+            packages.join(" "),
             stderr.trim()
         )));
     }
 
-    tracing::info!("✅ MDMA packages installed");
+    tracing::info!("✅ {what} packages installed");
     Ok(())
 }
 
-/// The pipewire runit run script: private session D-Bus + direct exec
-/// (runit-trackable). mdma-audio also ships it as `/etc/sv/pipewire/run`
-/// (`void-packages/srcpkgs/mdma-audio/files/rootfs/etc/sv/pipewire/run`); a test
-/// keeps the two equal until the beacon stops writing it (#276, S2).
-const PIPEWIRE_RUN_SCRIPT: &str = r#"#!/bin/sh
-exec 2>&1
-! [ -d /run/pipewire ] && install -m 755 -g _pipewire -o _pipewire -d /run/pipewire
-umask 002
-export PIPEWIRE_RUNTIME_DIR=/run/pipewire
-export XDG_STATE_HOME=/var/lib
-# Start private session D-Bus so WirePlumber can enumerate ALSA devices.
-# --fork means dbus-daemon daemonizes; pipewire is exec'd directly so runit
-# tracks the pipewire PID (not a dbus-run-session wrapper that would fork it).
-export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --print-address --fork 2>/dev/null)
-exec chpst -P -u _pipewire:_pipewire:audio:video pipewire
-"#;
-
-/// Set up pipewire as a system runit service.
-///
-/// Void's pipewire package ships a service example under
-/// `/usr/share/examples/sv/pipewire/` but does NOT install it to `/etc/sv/`.
-/// The example run script uses `dbus-run-session` which forks — the child
-/// pipewire ends up adopted by init (PID 1), so runit cannot track it.
-///
-/// Our run script instead:
-/// 1. Starts a private session D-Bus via `dbus-daemon --session --print-address --fork`
-/// 2. Exports DBUS_SESSION_BUS_ADDRESS so WirePlumber can connect to D-Bus
-///    (required for ALSA device enumeration)
-/// 3. `exec chpst ... pipewire` — runit tracks the pipewire PID directly
-///
-/// We also drop in the WirePlumber context.exec config so PipeWire launches
-/// WirePlumber automatically (the Void handbook way).
-async fn setup_pipewire_service(mount_root: &Path) -> Result<()> {
-    tracing::info!("Setting up pipewire system runit service");
-
-    let sv_pipewire = mount_root.join("etc/sv/pipewire");
-
-    // Create service directory
-    tokio::fs::create_dir_all(&sv_pipewire).await.map_err(|e| {
-        BeaconError::Provisioning(format!("Failed to create {}: {}", sv_pipewire.display(), e))
-    })?;
-
-    // Write fixed run script: private session D-Bus + direct exec (runit-trackable)
-    let run_path = sv_pipewire.join("run");
-    tokio::fs::write(&run_path, PIPEWIRE_RUN_SCRIPT)
-        .await
-        .map_err(|e| {
-            BeaconError::Provisioning(format!("Failed to write {}: {}", run_path.display(), e))
-        })?;
-
-    // Make run executable
-    let output = Command::new("chmod")
-        .args(["755", run_path.to_str().unwrap()])
-        .output()
-        .await
-        .map_err(|e| BeaconError::command_failed("chmod pipewire/run", e))?;
-
-    if !output.status.success() {
-        return Err(BeaconError::Provisioning(
-            "Failed to chmod pipewire run script".to_string(),
-        ));
-    }
-
-    // Set up WirePlumber drop-in: PipeWire launches WirePlumber via context.exec
-    let pipewire_conf_d = mount_root.join("etc/pipewire/pipewire.conf.d");
-    tokio::fs::create_dir_all(&pipewire_conf_d)
-        .await
-        .map_err(|e| {
-            BeaconError::Provisioning(format!(
-                "Failed to create {}: {}",
-                pipewire_conf_d.display(),
-                e
-            ))
-        })?;
-
-    // Symlink the wireplumber drop-in (Void handbook approach)
-    let dropin_link = pipewire_conf_d.join("10-wireplumber.conf");
-    let dropin_target = "/usr/share/examples/wireplumber/10-wireplumber.conf";
-
-    // Remove existing symlink/file if present
-    let _ = tokio::fs::remove_file(&dropin_link).await;
-
-    let output = Command::new("chroot")
-        .arg(mount_root)
-        .args([
-            "ln",
-            "-sf",
-            dropin_target,
-            "/etc/pipewire/pipewire.conf.d/10-wireplumber.conf",
-        ])
-        .output()
-        .await
-        .map_err(|e| BeaconError::command_failed("ln wireplumber dropin", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BeaconError::Provisioning(format!(
-            "Failed to symlink wireplumber drop-in: {}",
-            stderr
-        )));
-    }
-
-    tracing::info!("✅ pipewire system service configured");
-    Ok(())
-}
-
-/// Non-MDMA runit services that are always enabled.
-///
-/// `acpid` is installed via mdma-admin's `depends` and `pipewire` via
-/// mdma-audio's. They are enabled here but deliberately not listed in
-/// `install_packages`, so there is one source of truth for packages.
-const BASE_SERVICES: [&str; 8] = [
+/// The base system's runit services, always enabled (their packages are [`VOID_PACKAGES`]).
+const BASE_SERVICES: [&str; 6] = [
     // Login prompt on the Pi 5 debug connector (#186); dir made by `setup_serial_getty`.
     SERIAL_GETTY_SERVICE,
     // Owns /dev/log; logs land in /var/log/socklog/<facility>/ (#89).
@@ -883,46 +768,27 @@ const BASE_SERVICES: [&str; 8] = [
     "dhcpcd",
     "dbus",
     "avahi-daemon",
-    "pipewire",
-    "acpid",
 ];
 
-/// Extra services shipped inside `TARGET_PACKAGES` (`mdma-klog` comes from
-/// `mdma-admin`). These are service names, not package names.
-const EXTRA_PACKAGE_SERVICES: [&str; 1] = ["mdma-klog"];
-
-/// The runit services to enable: the base services, every MDMA package (each
-/// `TARGET_PACKAGES` entry is also its service name), the extra services
-/// shipped inside those packages, and `wpa_supplicant` only
-/// when wifi is written. `KeepExisting` and `Nothing` neither enable nor
-/// disable it.
-fn services_to_enable(wifi: &WifiAction<'_>) -> Vec<&'static str> {
-    let mut services: Vec<&'static str> = BASE_SERVICES
-        .iter()
-        .chain(TARGET_PACKAGES.iter())
-        .chain(EXTRA_PACKAGE_SERVICES.iter())
-        .copied()
-        .collect();
+/// The runit services to enable: the base services, the node profiles' services (those of the
+/// chosen optional packages included), and `wpa_supplicant` only when wifi is written.
+/// `KeepExisting` and `Nothing` neither enable nor disable it.
+fn services_to_enable(install: &NodeInstall, wifi: &WifiAction<'_>) -> Vec<String> {
+    let mut services: Vec<String> = BASE_SERVICES.iter().map(|s| s.to_string()).collect();
+    for service in install.services() {
+        if !services.iter().any(|s| s == service.as_str()) {
+            services.push(service.to_string());
+        }
+    }
     if matches!(wifi, WifiAction::Write(_)) {
-        services.push("wpa_supplicant");
+        services.push("wpa_supplicant".to_string());
     }
     services
 }
 
 /// Enable runit services via symlinks
-async fn enable_services(mount_root: &Path, wifi: &WifiAction<'_>) -> Result<()> {
+async fn enable_services(mount_root: &Path, services: &[String]) -> Result<()> {
     tracing::info!("Enabling services (runit)");
-
-    let services = services_to_enable(wifi);
-
-    // Create log directories for MDMA services
-    for log_dir in TARGET_PACKAGES {
-        let log_path = mount_root.join(format!("var/log/{}", log_dir));
-        tokio::fs::create_dir_all(&log_path).await.map_err(|e| {
-            BeaconError::Provisioning(format!("Failed to create {}: {}", log_path.display(), e))
-        })?;
-        tracing::info!("  Created log directory: /var/log/{}", log_dir);
-    }
 
     for service in services {
         tracing::info!("  Enabling {}...", service);
@@ -1464,124 +1330,233 @@ async fn configure_pi_eeprom_boot_order() -> Result<()> {
     Ok(())
 }
 
-/// Directories (inside the target) that provisioning creates and chowns to
-/// `mdma:mdma`. Chowned non-recursively so an existing library is not walked.
-const MUSIC_CHOWN_PATHS: [&str; 4] = [
-    "/music",
-    "/music/downloads",
-    "/music/inbox",
-    "/music/by-artist",
-];
-
-/// Set up /music directory and required subdirectories for the mdma user (#60).
-///
-/// mdma-library crashes on startup if `/music/by-artist` doesn't exist and the
-/// mdma user can't create it (because `/music` is root-owned). This function
-/// creates the expected layout and sets ownership to `mdma:mdma`.
-async fn setup_music_directory(mount_root: &Path) -> Result<()> {
-    tracing::info!("Setting up /music directory ownership for mdma user");
-
-    let subdirs = ["music/downloads", "music/inbox", "music/by-artist"];
-    for subdir in &subdirs {
-        let path = mount_root.join(subdir);
-        tokio::fs::create_dir_all(&path).await.map_err(|e| {
-            BeaconError::Provisioning(format!("Failed to create {}: {}", path.display(), e))
-        })?;
-        tracing::info!("  Created {}", path.display());
-    }
-
-    // Non-recursive chown of only the directories provisioning creates (inside
-    // the target). A recursive chown would walk the whole existing library.
-    let output = Command::new("chroot")
-        .arg(mount_root)
-        .args(["chown", "mdma:mdma"])
-        .args(MUSIC_CHOWN_PATHS)
-        .output()
-        .await
-        .map_err(|e| BeaconError::command_failed("chroot chown /music", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(BeaconError::Provisioning(format!(
-            "Failed to chown /music: {}",
-            stderr
-        )));
-    }
-
-    tracing::info!("✅ /music directory configured for mdma user");
-    Ok(())
-}
-
-/// Seed `/etc/mdma/bandcamp.conf` from the example file if not already present (#61).
-///
-/// The mdma-bandcamp package ships `bandcamp.conf.example`; the package's own
-/// INSTALL script (option b) copies it on `xbps-install`. However, when packages
-/// are installed with `-r <root>` the INSTALL script runs inside the chroot and
-/// may not be triggered correctly. This belt-and-suspenders copy ensures the conf
-/// always exists after provisioning, regardless of INSTALL hook execution.
-async fn seed_bandcamp_config(mount_root: &Path) -> Result<()> {
-    let conf_path = mount_root.join("etc/mdma/bandcamp.conf");
-    let example_path = mount_root.join("etc/mdma/bandcamp.conf.example");
-
-    if conf_path.exists() {
-        tracing::info!("  /etc/mdma/bandcamp.conf already exists — skipping seed");
-        return Ok(());
-    }
-
-    if !example_path.exists() {
-        tracing::error!(
-            "  /etc/mdma/bandcamp.conf.example not found — mdma-bandcamp package is missing or broken; bandcamp will not work"
-        );
-        return Err(BeaconError::Provisioning(
-            "/etc/mdma/bandcamp.conf.example not found — mdma-bandcamp package is missing or broken; bandcamp will not work".to_string(),
-        ));
-    }
-
-    // Ensure directory exists
-    let conf_dir = mount_root.join("etc/mdma");
-    tokio::fs::create_dir_all(&conf_dir).await.map_err(|e| {
-        BeaconError::Provisioning(format!("Failed to create {}: {}", conf_dir.display(), e))
-    })?;
-
-    tokio::fs::copy(&example_path, &conf_path)
-        .await
-        .map_err(|e| {
-            BeaconError::Provisioning(format!(
-                "Failed to copy bandcamp.conf.example to bandcamp.conf: {}",
-                e
-            ))
-        })?;
-
-    tracing::info!("✅ Seeded /etc/mdma/bandcamp.conf from example");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         boot_cmdline_path, classify, ensure_boot_config_pcie_gen1, ensure_pcie_gen1,
-        header_is_applicable, rewrite_boot_file, rewrite_cmdline, root_device, write_boot_cmdline,
-        IfMissing, Line, MountPoint, Partition, Rewritten, MUSIC_CHOWN_PATHS, PIPEWIRE_RUN_SCRIPT,
-        TARGET_PACKAGES,
+        header_is_applicable, repository_files, rewrite_boot_file, rewrite_cmdline, root_device,
+        useradd_args, users_to_create, write_boot_cmdline, IfMissing, Line, MountPoint, Partition,
+        Rewritten,
     };
+    use node_profile::{merge, NodeInstall, PackageName, Profile, ProfileName};
     use std::os::unix::fs::PermissionsExt;
 
+    // ── node profiles (ADR-071, #276) ────────────────────────────────────────
+
+    const MDMA_TOML: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
+    ));
+
+    /// The shipped MDMA profile with these optional packages chosen.
+    fn mdma_install_with(chosen: Option<&[&str]>) -> NodeInstall {
+        let profile = Profile::parse(ProfileName::new("mdma").unwrap(), MDMA_TOML).expect("parse");
+        let node = merge(vec![profile]).expect("merge");
+        let chosen = match chosen {
+            None => node.default_choice(),
+            Some(names) => names
+                .iter()
+                .map(|n| PackageName::new(*n).unwrap())
+                .collect(),
+        };
+        node.select(&chosen).expect("select")
+    }
+
+    /// The shipped MDMA profile, the form untouched.
+    fn mdma_install() -> NodeInstall {
+        mdma_install_with(None)
+    }
+
+    fn has(services: &[String], service: &str) -> bool {
+        services.iter().any(|s| s == service)
+    }
+
+    fn sorted(mut items: Vec<String>) -> Vec<String> {
+        items.sort();
+        items
+    }
+
+    /// Captured from stage 5 before node profiles (0.67.1): `TARGET_PACKAGES`.
+    const TODAY_PACKAGES: [&str; 8] = [
+        "mdma-acid",
+        "mdma-admin",
+        "mdma-audio",
+        "mdma-bandcamp",
+        "mdma-console",
+        "mdma-gateway",
+        "mdma-library",
+        "mdma-playback",
+    ];
+
+    /// Captured from stage 5 before node profiles: `BASE_SERVICES`, then every
+    /// `TARGET_PACKAGES` entry, then `EXTRA_PACKAGE_SERVICES`; `wpa_supplicant` came on top
+    /// with wifi.
+    const TODAY_SERVICES: [&str; 17] = [
+        "agetty-ttyAMA10",
+        "socklog-unix",
+        "sshd",
+        "dhcpcd",
+        "dbus",
+        "avahi-daemon",
+        "pipewire",
+        "acpid",
+        "mdma-acid",
+        "mdma-admin",
+        "mdma-audio",
+        "mdma-bandcamp",
+        "mdma-console",
+        "mdma-gateway",
+        "mdma-library",
+        "mdma-playback",
+        "mdma-klog",
+    ];
+
+    /// Captured from stage 5 before node profiles: `VOID_PACKAGES` (still the beacon's).
+    const TODAY_VOID_PACKAGES: [&str; 9] = [
+        "socklog-void",
+        "openssh",
+        "dhcpcd",
+        "wpa_supplicant",
+        "dbus",
+        "avahi",
+        "nss-mdns",
+        "sudo",
+        "void-repo-nonfree",
+    ];
+
     #[test]
-    fn target_packages_does_not_include_beacon() {
-        // beacon is the SD-card bootstrap, not a runtime target service.
-        // If this fails, someone re-added beacon to the install list.
-        assert!(
-            !TARGET_PACKAGES.contains(&"beacon"),
-            "beacon should not be installed on the provisioned target"
+    fn the_mdma_profile_by_default_installs_the_packages_of_today() {
+        let install = mdma_install();
+        let packages: Vec<&str> = install.packages().map(|p| p.as_str()).collect();
+        assert_eq!(packages, TODAY_PACKAGES);
+        // beacon is the SD-card bootstrap, never installed on the target.
+        assert!(!packages.contains(&"beacon"));
+        assert_eq!(VOID_PACKAGES, TODAY_VOID_PACKAGES);
+    }
+
+    #[test]
+    fn the_mdma_profile_by_default_enables_the_services_of_today() {
+        let today = |wifi: bool| {
+            let mut services: Vec<String> = TODAY_SERVICES.iter().map(|s| s.to_string()).collect();
+            if wifi {
+                services.push("wpa_supplicant".to_string());
+            }
+            sorted(services)
+        };
+        let net = network();
+        let without = services_to_enable(&mdma_install(), &WifiAction::Nothing);
+        let with = services_to_enable(
+            &mdma_install(),
+            &WifiAction::Write(WifiWrite::FromForm(&net)),
+        );
+        assert_eq!(sorted(without.clone()), today(false));
+        assert_eq!(sorted(with), today(true));
+        assert_eq!(without.len(), TODAY_SERVICES.len(), "no service twice");
+    }
+
+    #[test]
+    fn the_mdma_profile_writes_the_repository_file_of_today() {
+        assert_eq!(
+            repository_files(&mdma_install()),
+            [(
+                std::path::PathBuf::from("etc/xbps.d/10-mdma.conf"),
+                "repository=https://johlrogge.github.io/modular-digital-music-array/aarch64\n"
+                    .to_string()
+            )]
         );
     }
 
     #[test]
-    fn target_packages_includes_mdma_admin() {
-        assert!(
-            TARGET_PACKAGES.contains(&"mdma-admin"),
-            "mdma-admin must be in TARGET_PACKAGES so it is installed on the provisioned target"
+    fn the_mdma_profile_creates_the_users_of_today() {
+        let args: Vec<Vec<String>> = users_to_create(&mdma_install())
+            .iter()
+            .map(useradd_args)
+            .collect();
+        // Before node profiles: `useradd -m -G wheel -s /bin/bash admin`, then
+        // `useradd -m -G wheel,audio,video -s /bin/bash mdma`.
+        assert_eq!(
+            args,
+            [
+                ["-m", "-G", "wheel", "-s", "/bin/bash", "admin"],
+                ["-m", "-G", "wheel,audio,video", "-s", "/bin/bash", "mdma"],
+            ]
         );
+    }
+
+    #[test]
+    fn unchecking_bandcamp_drops_its_package_and_service() {
+        let install = mdma_install_with(Some(&[]));
+        assert!(!install.packages().any(|p| p.as_str() == "mdma-bandcamp"));
+        let services = services_to_enable(&install, &WifiAction::Nothing);
+        assert!(!has(&services, "mdma-bandcamp"));
+        assert!(has(&services, "mdma-library"));
+    }
+
+    #[test]
+    fn a_chosen_plugin_brings_its_service() {
+        let install = mdma_install_with(Some(&["mdma-usb"]));
+        let packages: Vec<&str> = install.packages().map(|p| p.as_str()).collect();
+        assert!(packages.contains(&"mdma-usb") && !packages.contains(&"mdma-bandcamp"));
+        assert!(has(
+            &services_to_enable(&install, &WifiAction::Nothing),
+            "mdma-usb"
+        ));
+    }
+
+    #[test]
+    fn a_user_without_groups_gets_no_group_option() {
+        let text = "packages = []\n[[user]]\nname = \"hub\"\nshell = \"/bin/sh\"\n";
+        let profile = Profile::parse(ProfileName::new("home").unwrap(), text).unwrap();
+        let install = merge(vec![profile]).unwrap().select(&[]).unwrap();
+        assert_eq!(
+            useradd_args(&install.users()[0]),
+            ["-m", "-s", "/bin/sh", "hub"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_profile_declaring_the_beacon_admin_is_refused_at_plan() {
+        let text = "packages = []\n[[user]]\nname = \"admin\"\nshell = \"/bin/sh\"\n";
+        let profile = Profile::parse(ProfileName::new("home").unwrap(), text).unwrap();
+        let install = merge(vec![profile]).unwrap().select(&[]).unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = ConfigureSystemAction { install }
+            .plan(&fstab(dir.path(), None))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("declare the user admin, which is the beacon's own"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plan_names_the_profile_and_its_packages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let planned = ConfigureSystemAction {
+            install: mdma_install(),
+        }
+        .plan(&fstab(dir.path(), None))
+        .await
+        .expect("plan");
+        assert!(
+            planned
+                .description
+                .contains("node profile mdma: mdma-acid, mdma-admin, mdma-audio, mdma-bandcamp,"),
+            "{}",
+            planned.description
+        );
+    }
+
+    /// The beacon knows nothing about music (#276): what a node gets is the profiles'.
+    #[test]
+    fn stage5_names_no_music_package_path_or_service() {
+        let code = include_str!("stage5_configure.rs");
+        let code = &code[..code.find("#[cfg(test)]").expect("test module")];
+        for name in ["mdma-", "/music", "bandcamp", "pipewire", "johlrogge"] {
+            assert!(!code.contains(name), "stage5_configure.rs names {name}");
+        }
     }
 
     // ── #54 / #55: cmdline rewrite helper ────────────────────────────────────
@@ -1805,7 +1780,10 @@ mod tests {
 
     #[test]
     fn serial_getty_is_enabled_by_default() {
-        assert!(services_to_enable(&WifiAction::Nothing).contains(&"agetty-ttyAMA10"));
+        assert!(has(
+            &services_to_enable(&mdma_install(), &WifiAction::Nothing),
+            "agetty-ttyAMA10"
+        ));
     }
 
     fn sv_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -2215,7 +2193,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sys = system_with_wifi(dir.path(), carried_over(), ExistingDataPolicy::ReinstallOs);
         assert!(matches!(sys.wifi_action(), WifiAction::Write(_)));
-        assert!(services_to_enable(&sys.wifi_action()).contains(&"wpa_supplicant"));
+        assert!(has(
+            &services_to_enable(&mdma_install(), &sys.wifi_action()),
+            "wpa_supplicant"
+        ));
     }
 
     #[test]
@@ -2223,7 +2204,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sys = system_with_wifi(dir.path(), carried_over(), ExistingDataPolicy::Preserve);
         assert!(matches!(sys.wifi_action(), WifiAction::KeepExisting));
-        assert!(!services_to_enable(&sys.wifi_action()).contains(&"wpa_supplicant"));
+        assert!(!has(
+            &services_to_enable(&mdma_install(), &sys.wifi_action()),
+            "wpa_supplicant"
+        ));
     }
 
     #[test]
@@ -2242,7 +2226,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sys = system(dir.path(), None, ExistingDataPolicy::ReinstallOs);
         assert!(matches!(sys.wifi_action(), WifiAction::Nothing));
-        assert!(!services_to_enable(&sys.wifi_action()).contains(&"wpa_supplicant"));
+        assert!(!has(
+            &services_to_enable(&mdma_install(), &sys.wifi_action()),
+            "wpa_supplicant"
+        ));
     }
 
     #[test]
@@ -2345,31 +2332,30 @@ mod tests {
     #[test]
     fn services_to_enable_adds_wpa_supplicant_only_with_wifi() {
         let net = network();
-        let with = services_to_enable(&WifiAction::Write(WifiWrite::FromForm(&net)));
-        let without = services_to_enable(&WifiAction::Nothing);
-        assert!(with.contains(&"wpa_supplicant"));
-        assert!(!without.contains(&"wpa_supplicant"));
+        let with = services_to_enable(
+            &mdma_install(),
+            &WifiAction::Write(WifiWrite::FromForm(&net)),
+        );
+        let without = services_to_enable(&mdma_install(), &WifiAction::Nothing);
+        assert!(has(&with, "wpa_supplicant"));
+        assert!(!has(&without, "wpa_supplicant"));
         let filtered: Vec<_> = with
             .iter()
-            .copied()
             .filter(|s| *s != "wpa_supplicant")
+            .cloned()
             .collect();
         assert_eq!(filtered, without);
     }
 
     #[test]
-    fn services_to_enable_always_includes_acpid_and_klog() {
-        let services = services_to_enable(&WifiAction::Nothing);
-        assert!(services.contains(&"acpid"));
-        assert!(services.contains(&"mdma-klog"));
-    }
-
-    #[test]
-    fn services_to_enable_includes_socklog_unix() {
+    fn services_to_enable_includes_socklog_unix_without_any_profile_service() {
         // #89: vlogger-based services (wpa_supplicant, dhcpcd, avahi-daemon)
-        // log to /dev/log, which socklog-unix serves.
-        let services = services_to_enable(&WifiAction::Nothing);
-        assert!(services.contains(&"socklog-unix"));
+        // log to /dev/log, which socklog-unix serves. A base service, not a profile's.
+        let profile = Profile::parse(ProfileName::new("empty").unwrap(), "packages = []").unwrap();
+        let install = merge(vec![profile]).unwrap().select(&[]).unwrap();
+        let services = services_to_enable(&install, &WifiAction::Nothing);
+        assert!(has(&services, "socklog-unix"));
+        assert!(has(&services, "sshd"));
     }
 
     #[test]
@@ -2384,7 +2370,12 @@ mod tests {
         let psk = net.psk().to_hex();
         let input = fstab(dir.path(), Some(net));
 
-        let planned = ConfigureSystemAction.plan(&input).await.expect("plan");
+        let planned = ConfigureSystemAction {
+            install: mdma_install(),
+        }
+        .plan(&input)
+        .await
+        .expect("plan");
         let text = planned.assumed_output.to_string();
 
         assert!(text.contains("SSID \"HomeNet\" country SE"), "{text}");
@@ -2999,27 +2990,5 @@ mod tests {
         ];
         assert_eq!(root_device(&parts).expect("root"), "/dev/nvme0n1p2");
         assert!(root_device(&parts[..1]).is_err());
-    }
-
-    #[test]
-    fn pipewire_run_script_matches_the_one_mdma_audio_ships() {
-        let packaged = include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../void-packages/srcpkgs/mdma-audio/files/rootfs/etc/sv/pipewire/run"
-        ));
-        assert_eq!(PIPEWIRE_RUN_SCRIPT, packaged);
-    }
-
-    #[test]
-    fn music_chown_paths_are_the_created_directories() {
-        assert_eq!(
-            MUSIC_CHOWN_PATHS,
-            [
-                "/music",
-                "/music/downloads",
-                "/music/inbox",
-                "/music/by-artist"
-            ]
-        );
     }
 }

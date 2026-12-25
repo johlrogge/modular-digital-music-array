@@ -1,8 +1,9 @@
 # Package metadata for mdma-usb (not an xbps-src build template; see
 # void-packages/srcpkgs/beacon/template for the contract).
 #
-# An optional plugin (ADR-038, ADR-039): provisioning does not install it, and the console
-# offers it under "Optional plugins" because of its tag. `tags` is one space-separated string.
+# An optional plugin (ADR-038, ADR-039): provisioning offers it unchecked (mdma-node-profile's
+# mdma.toml, ADR-071), and the console offers it under "Optional plugins" because of its tag.
+# `tags` is one space-separated string.
 pkgname=mdma-usb
 version=0.67.1
 revision=1

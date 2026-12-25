@@ -1,5 +1,6 @@
 use crate::hardware::HardwareInfo;
 use crate::network_fallback::NetworkFallback;
+use crate::node_profiles::{self, ProfileError};
 use crate::provisioning;
 use crate::provisioning::types::{ProvisionConfig, UnitType};
 use crate::provisioning::{ExistingDrive, LayoutError};
@@ -7,16 +8,16 @@ use crate::server::AppState;
 use crate::types::{ConsolePassword, ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
 use askama::Template;
 use axum::{
-    extract::State,
+    extract::{RawForm, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
         Html,
     },
-    Form,
 };
 use futures::stream::Stream;
 use futures::StreamExt;
+use node_profile::{NodeProfile, PackageName};
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::time::Duration;
@@ -51,6 +52,74 @@ struct IndexTemplate {
     wipe_fingerprint: String,
     /// A message shown at the top of the page (nothing was changed).
     notice: Option<String>,
+    /// The optional packages of the installed node profiles, as form checkboxes.
+    optional_packages: Vec<OptionalChoice>,
+    /// Set when there is no usable node profile: the form is not shown, nothing can be
+    /// provisioned (ADR-071).
+    profile_error: Option<String>,
+}
+
+/// One optional package in the form.
+#[derive(Debug, Clone, PartialEq)]
+struct OptionalChoice {
+    name: String,
+    checked: bool,
+}
+
+/// The form's view of the node profiles: the checkboxes (checked as `chosen` says, or as the
+/// profiles pre-check them) or why there is nothing to provision.
+fn profile_view(
+    profile: &Result<NodeProfile, ProfileError>,
+    chosen: Option<&[PackageName]>,
+) -> (Vec<OptionalChoice>, Option<String>) {
+    match profile {
+        Ok(node) => {
+            let defaults = node.default_choice();
+            let chosen = chosen.unwrap_or(&defaults);
+            let choices = node
+                .optional_packages()
+                .map(|p| OptionalChoice {
+                    name: p.name.to_string(),
+                    checked: chosen.contains(&p.name),
+                })
+                .collect();
+            (choices, None)
+        }
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    }
+}
+
+impl IndexTemplate {
+    /// The main page for these drives and node profiles, with no layout error or notice.
+    fn new(
+        state: &AppState,
+        hardware: HardwareInfo,
+        (existing_drives, existing_drives_error): (Vec<ExistingDrive>, Option<String>),
+        profile: &Result<NodeProfile, ProfileError>,
+        chosen: Option<&[PackageName]>,
+    ) -> Self {
+        let (optional_packages, profile_error) = profile_view(profile, chosen);
+        IndexTemplate {
+            hardware,
+            version: crate::update::full_version(),
+            build_time: crate::update::build_timestamp(),
+            network: state.network.clone(),
+            layout_error: None,
+            wipe_fingerprint: page_fingerprint(&existing_drives, &existing_drives_error),
+            existing_drives,
+            existing_drives_error,
+            wipe_word: WIPE_CONFIRMATION,
+            notice: None,
+            optional_packages,
+            profile_error,
+        }
+    }
+
+    fn into_html(self) -> Result<Html<String>, AppError> {
+        self.render()
+            .map(Html)
+            .map_err(|e| AppError::Template(e.to_string()))
+    }
 }
 
 /// Shown when the drives differ from what the user confirmed.
@@ -73,6 +142,8 @@ struct LayoutErrorContext {
     /// passphrase is deliberately absent: it is never echoed back into a page.
     wifi_ssid: String,
     wifi_country: String,
+    /// The chosen optional packages, re-posted by the override.
+    optional_packages: Vec<String>,
 }
 
 /// The word that must be typed to authorise `WipeAll`.
@@ -283,6 +354,24 @@ pub(crate) struct ProvisionForm {
     console_password_repeat: String,
 }
 
+/// The checkbox name of an optional package; one pair per chosen package.
+const OPTIONAL_PACKAGE_FIELD: &str = "optional_package";
+
+/// Parse the urlencoded `/provision` body: the form, and the optional packages chosen (a
+/// repeated field, which `ProvisionForm` cannot hold).
+fn parse_provision_body(body: &[u8]) -> Result<(ProvisionForm, Vec<PackageName>), String> {
+    let form: ProvisionForm = serde_urlencoded::from_bytes(body)
+        .map_err(|e| format!("The form could not be read: {e}. Nothing was changed."))?;
+    let pairs: Vec<(String, String)> = serde_urlencoded::from_bytes(body)
+        .map_err(|e| format!("The form could not be read: {e}. Nothing was changed."))?;
+    let chosen = pairs
+        .into_iter()
+        .filter(|(key, _)| key == OPTIONAL_PACKAGE_FIELD)
+        .map(|(_, value)| PackageName::new(value).map_err(|e| format!("{e}. Nothing was changed.")))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((form, chosen))
+}
+
 /// Shown for any console password validation failure: the password is never
 /// echoed back, so the user has to type it again.
 fn console_password_error(err: &crate::types::ValidationError) -> String {
@@ -327,26 +416,13 @@ impl std::fmt::Debug for ProvisionForm {
 /// Handler for the main page
 pub async fn index(State(state): State<AppState>) -> Result<Html<String>, AppError> {
     let hardware = state.hardware.lock().await.clone();
-    let (existing_drives, existing_drives_error) =
-        load_existing_drives(&target_devices(&hardware)).await;
-    let template = IndexTemplate {
-        hardware,
-        version: crate::update::full_version(),
-        build_time: crate::update::build_timestamp(),
-        network: state.network.clone(),
-        layout_error: None,
-        wipe_fingerprint: page_fingerprint(&existing_drives, &existing_drives_error),
-        existing_drives,
-        existing_drives_error,
-        wipe_word: WIPE_CONFIRMATION,
-        notice: None,
+    let profile = node_profiles::load(&state.config.profiles_dir);
+    // Without a profile the form is not shown, so the drives are not even read.
+    let drives = match profile {
+        Ok(_) => load_existing_drives(&target_devices(&hardware)).await,
+        Err(_) => (Vec::new(), None),
     };
-
-    let html = template
-        .render()
-        .map_err(|e| AppError::Template(e.to_string()))?;
-
-    Ok(Html(html))
+    IndexTemplate::new(&state, hardware, drives, &profile, None).into_html()
 }
 
 /// TEST endpoint - Simple SSE stream that sends messages every second
@@ -375,9 +451,13 @@ pub async fn stream_events(
 /// Handler for provisioning request
 pub async fn provision(
     State(state): State<AppState>,
-    Form(form): Form<ProvisionForm>,
+    RawForm(body): RawForm,
 ) -> Result<Html<String>, AppError> {
-    info!("Received provisioning request: {:?}", form);
+    let (form, chosen) = parse_provision_body(&body).map_err(AppError::Validation)?;
+    info!(
+        "Received provisioning request: {:?}, optional packages {:?}",
+        form, chosen
+    );
 
     // Parse and validate inputs using newtype constructors
     let unit_type = form.unit_type.parse::<UnitType>().map_err(AppError::from)?;
@@ -420,6 +500,26 @@ pub async fn provision(
     let execution_mode = state.config.execution_mode;
     let targets = target_devices(&hardware);
 
+    // What the node gets comes from the installed node profiles (ADR-071). Without a usable
+    // one nothing is provisioned: refused here, before any stage looks at a disk.
+    let profile = node_profiles::load(&state.config.profiles_dir);
+    let install = match &profile {
+        Ok(node) => node
+            .select(&chosen)
+            .map_err(|e| AppError::Validation(format!("{e}. Nothing was changed.")))?,
+        Err(e) => {
+            // Refused before any stage runs and before any disk is read.
+            tracing::error!("Provisioning refused, nothing was changed: {e}");
+            return IndexTemplate::new(&state, hardware, (Vec::new(), None), &profile, None)
+                .into_html();
+        }
+    };
+    info!(
+        "Node profiles {:?}: installing {:?}",
+        install.profiles(),
+        install.packages().collect::<Vec<_>>()
+    );
+
     if config.existing_data == ExistingDataPolicy::WipeAll {
         // The confirmation is bound to the drives the user saw: rescan and
         // refuse if they differ (or cannot be read) before anything starts.
@@ -430,22 +530,17 @@ pub async fn provision(
                 "WIPE ALL refused for {}: the drives changed since the page was loaded; nothing was changed",
                 form.hostname
             );
-            let template = IndexTemplate {
-                hardware,
-                version: crate::update::full_version(),
-                build_time: crate::update::build_timestamp(),
-                network: state.network.clone(),
-                layout_error: None,
-                wipe_fingerprint: page_fingerprint(&current, &scan_error),
-                existing_drives: current,
-                existing_drives_error: scan_error,
-                wipe_word: WIPE_CONFIRMATION,
+            return IndexTemplate {
                 notice: Some(DRIVES_CHANGED_NOTICE.to_string()),
-            };
-            let html = template
-                .render()
-                .map_err(|e| AppError::Template(e.to_string()))?;
-            return Ok(Html(html));
+                ..IndexTemplate::new(
+                    &state,
+                    hardware,
+                    (current, scan_error),
+                    &profile,
+                    Some(&chosen),
+                )
+            }
+            .into_html();
         }
         tracing::warn!(
             "User confirmed WIPE ALL for {}: all data on the target drive(s) will be destroyed",
@@ -456,20 +551,18 @@ pub async fn provision(
     // Eagerly build the plan to catch layout-incompatibility before spawning the
     // background task. This lets us explain the problem to the user without
     // waiting for the SSE log stream.
-    if let Err(plan_err) =
-        provisioning::build_provisioning_plan(config.clone(), hardware.clone(), execution_mode)
-            .await
+    if let Err(plan_err) = provisioning::build_provisioning_plan(
+        config.clone(),
+        hardware.clone(),
+        install.clone(),
+        execution_mode,
+    )
+    .await
     {
         if let crate::error::BeaconError::Layout(layout_err) = &plan_err {
             tracing::warn!("Stage 2 refused the disk layout during planning; nothing was changed");
-            let (existing_drives, existing_drives_error) = load_existing_drives(&targets).await;
-            let template = IndexTemplate {
-                wipe_fingerprint: page_fingerprint(&existing_drives, &existing_drives_error),
-                notice: None,
-                hardware,
-                version: crate::update::full_version(),
-                build_time: crate::update::build_timestamp(),
-                network: state.network.clone(),
+            let drives = load_existing_drives(&targets).await;
+            return IndexTemplate {
                 layout_error: Some(LayoutErrorContext {
                     message: layout_err.to_string(),
                     can_wipe: wipe_can_resolve(layout_err),
@@ -478,15 +571,11 @@ pub async fn provision(
                     ssh_keys: form.ssh_keys.clone(),
                     wifi_ssid: form.wifi_ssid.trim().to_string(),
                     wifi_country: form.wifi_country.trim().to_string(),
+                    optional_packages: chosen.iter().map(|p| p.to_string()).collect(),
                 }),
-                existing_drives,
-                existing_drives_error,
-                wipe_word: WIPE_CONFIRMATION,
-            };
-            let html = template
-                .render()
-                .map_err(|e| AppError::Template(e.to_string()))?;
-            return Ok(Html(html));
+                ..IndexTemplate::new(&state, hardware, drives, &profile, Some(&chosen))
+            }
+            .into_html();
         }
         // All other plan errors surface as normal AppErrors.
         return Err(AppError::Beacon(plan_err));
@@ -494,7 +583,7 @@ pub async fn provision(
 
     // Plan succeeded — spawn provisioning in background, waiting for start signal from JavaScript
     spawn_with_start_signal(&state.provision_start, move || async move {
-        match provisioning::provision_system(config, hardware, execution_mode).await {
+        match provisioning::provision_system(config, hardware, install, execution_mode).await {
             Ok(provisioned) => {
                 info!("Provisioning completed successfully {provisioned:?}");
             }
@@ -556,17 +645,8 @@ mod tests {
 
     /// Parse a urlencoded POST body the way the `/provision` handler does.
     async fn parse_form(extra: &str) -> Option<ProvisionForm> {
-        use axum::extract::FromRequest;
         let body = format!("unit_type=mdma-909&hostname=h&ssh_key=k&{extra}");
-        let request = axum::http::Request::builder()
-            .method("POST")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(axum::body::Body::from(body))
-            .unwrap();
-        Form::<ProvisionForm>::from_request(request, &())
-            .await
-            .ok()
-            .map(|Form(f)| f)
+        parse_provision_body(body.as_bytes()).ok().map(|(f, _)| f)
     }
 
     #[rstest]
@@ -653,6 +733,17 @@ mod tests {
             existing_drives_error: None,
             wipe_word: WIPE_CONFIRMATION,
             notice: None,
+            optional_packages: vec![
+                OptionalChoice {
+                    name: "mdma-bandcamp".into(),
+                    checked: true,
+                },
+                OptionalChoice {
+                    name: "mdma-usb".into(),
+                    checked: false,
+                },
+            ],
+            profile_error: None,
         }
         .render()
         .unwrap()
@@ -732,6 +823,7 @@ mod tests {
             ssh_keys: "k".into(),
             wifi_ssid: String::new(),
             wifi_country: String::new(),
+            optional_packages: Vec::new(),
         };
         let html = render(Some(ctx), drives);
         let field = format!("name=\"wipe_fingerprint\" value=\"{fp}\"");
@@ -751,6 +843,7 @@ mod tests {
                 ssh_keys: evil.into(),
                 wifi_ssid: evil_ssid.into(),
                 wifi_country: evil.into(),
+                optional_packages: Vec::new(),
             }),
             vec![ExistingDrive {
                 device: "/dev/nvme0n1".into(),
@@ -792,6 +885,7 @@ mod tests {
             ssh_keys: "k".into(),
             wifi_ssid: String::new(),
             wifi_country: String::new(),
+            optional_packages: Vec::new(),
         };
         assert!(render(Some(ctx(true)), Vec::new()).contains("id=\"wipe-override\""));
         assert!(!render(Some(ctx(false)), Vec::new()).contains("id=\"wipe-override\""));
@@ -808,6 +902,7 @@ mod tests {
                 ssh_keys: "k".into(),
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
+                optional_packages: Vec::new(),
             }),
             Vec::new(),
         );
@@ -957,6 +1052,7 @@ mod tests {
                 ssh_keys: "k".into(),
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
+                optional_packages: Vec::new(),
             }),
             Vec::new(),
         );
@@ -1002,6 +1098,7 @@ mod tests {
                 ssh_keys: form.ssh_keys.clone(),
                 wifi_ssid: form.wifi_ssid.clone(),
                 wifi_country: form.wifi_country.clone(),
+                optional_packages: Vec::new(),
             }),
             Vec::new(),
         );
@@ -1180,6 +1277,7 @@ mod tests {
                 ssh_keys: keys.into(),
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
+                optional_packages: Vec::new(),
             }),
             Vec::new(),
         );
@@ -1200,17 +1298,9 @@ mod tests {
 
     #[tokio::test]
     async fn form_accepts_multi_line_ssh_keys_and_the_old_field_name() {
-        use axum::extract::FromRequest;
         let post = |body: &'static str| async move {
-            let request = axum::http::Request::builder()
-                .method("POST")
-                .header("content-type", "application/x-www-form-urlencoded")
-                .body(axum::body::Body::from(body))
-                .unwrap();
-            Form::<ProvisionForm>::from_request(request, &())
-                .await
-                .ok()
-                .map(|Form(f)| f)
+            parse_provision_body(body.as_bytes())
+                .map(|(f, _)| f)
                 .expect("form parses")
         };
         let many =
@@ -1238,6 +1328,7 @@ mod tests {
                 ssh_keys: "k".into(),
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
+                optional_packages: Vec::new(),
             }),
             Vec::new(),
         );
@@ -1246,5 +1337,211 @@ mod tests {
             .unwrap();
         let end = start + html[start..].find('>').unwrap();
         assert!(!html[start..end].contains("required"));
+    }
+
+    // ---- node profiles (ADR-071) ----
+
+    const MDMA_TOML: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
+    ));
+
+    fn mdma_profile() -> Result<NodeProfile, ProfileError> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("mdma.toml"), MDMA_TOML).unwrap();
+        node_profiles::load(dir.path())
+    }
+
+    fn checkbox<'a>(html: &'a str, package: &str) -> &'a str {
+        let marker = format!("name=\"optional_package\" value=\"{package}\"");
+        let start = html
+            .find(&marker)
+            .unwrap_or_else(|| panic!("{package} missing"));
+        let tag_start = html[..start].rfind('<').unwrap();
+        let tag_end = start + html[start..].find('>').unwrap();
+        &html[tag_start..tag_end]
+    }
+
+    #[test]
+    fn the_form_offers_the_profiles_optional_packages_as_they_pre_check_them() {
+        let (choices, error) = profile_view(&mdma_profile(), None);
+        assert_eq!(error, None);
+        assert_eq!(
+            choices,
+            [
+                ("mdma-bandcamp", true),
+                ("mdma-capture", false),
+                ("mdma-share", false),
+                ("mdma-usb", false),
+            ]
+            .map(|(name, checked)| OptionalChoice {
+                name: name.into(),
+                checked
+            })
+        );
+    }
+
+    #[test]
+    fn a_re_shown_form_keeps_what_was_chosen() {
+        let chosen = [PackageName::new("mdma-usb").unwrap()];
+        let (choices, _) = profile_view(&mdma_profile(), Some(&chosen));
+        let checked: Vec<_> = choices
+            .iter()
+            .filter(|c| c.checked)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(checked, ["mdma-usb"]);
+    }
+
+    #[test]
+    fn the_page_renders_one_checkbox_per_optional_package() {
+        let html = render(None, Vec::new());
+        assert!(checkbox(&html, "mdma-bandcamp").contains("checked"));
+        assert!(!checkbox(&html, "mdma-usb").contains("checked"));
+        assert!(checkbox(&html, "mdma-usb").contains("type=\"checkbox\""));
+        assert!(!html.contains("id=\"profile-error\""));
+    }
+
+    #[test]
+    fn the_wipe_override_re_posts_the_chosen_packages() {
+        let html = render(
+            Some(LayoutErrorContext {
+                message: "m".into(),
+                can_wipe: true,
+                unit_type: "mdma-909".into(),
+                hostname: "h".into(),
+                ssh_keys: "k".into(),
+                wifi_ssid: String::new(),
+                wifi_country: String::new(),
+                optional_packages: vec!["mdma-usb".into()],
+            }),
+            Vec::new(),
+        );
+        assert!(
+            html.contains("<input type=\"hidden\" name=\"optional_package\" value=\"mdma-usb\">")
+        );
+    }
+
+    #[test]
+    fn without_a_profile_the_page_explains_and_offers_no_form() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (optional_packages, profile_error) =
+            profile_view(&node_profiles::load(dir.path()), None);
+        assert!(optional_packages.is_empty());
+        let html = IndexTemplate {
+            optional_packages,
+            profile_error,
+            ..template_for_tests()
+        }
+        .render()
+        .unwrap();
+        assert!(html.contains("id=\"profile-error\""), "{html}");
+        assert!(html.contains("no node profile is installed"), "{html}");
+        assert!(!html.contains("action=\"/provision\""), "{html}");
+        assert!(!html.contains("id=\"provision_button\""), "{html}");
+    }
+
+    fn template_for_tests() -> IndexTemplate {
+        IndexTemplate {
+            network: NetworkFallback::NoInstalledSystem,
+            hardware: HardwareInfo {
+                model: "Raspberry Pi 5".into(),
+                serial: None,
+                memory_mb: None,
+                nvme_drives: Vec::new(),
+            },
+            version: "v".into(),
+            build_time: "t",
+            layout_error: None,
+            wipe_fingerprint: String::new(),
+            existing_drives: Vec::new(),
+            existing_drives_error: None,
+            wipe_word: WIPE_CONFIRMATION,
+            notice: None,
+            optional_packages: Vec::new(),
+            profile_error: None,
+        }
+    }
+
+    #[test]
+    fn the_body_carries_the_chosen_packages() {
+        let (form, chosen) = parse_provision_body(
+            b"unit_type=mdma-909&hostname=h&ssh_keys=k&optional_package=mdma-bandcamp&optional_package=mdma-usb",
+        )
+        .expect("parses");
+        assert_eq!(form.hostname, "h");
+        assert_eq!(
+            chosen,
+            [
+                PackageName::new("mdma-bandcamp").unwrap(),
+                PackageName::new("mdma-usb").unwrap()
+            ]
+        );
+        let (_, none) = parse_provision_body(b"unit_type=mdma-909&hostname=h&ssh_keys=k").unwrap();
+        assert!(none.is_empty(), "unchecked boxes post nothing");
+    }
+
+    #[test]
+    fn a_chosen_package_that_is_no_package_name_is_refused() {
+        let err = parse_provision_body(
+            b"unit_type=mdma-909&hostname=h&ssh_keys=k&optional_package=a%20b",
+        )
+        .unwrap_err();
+        assert!(err.contains("Nothing was changed"), "{err}");
+    }
+
+    fn test_state(profiles_dir: &std::path::Path) -> AppState {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+        AppState {
+            hardware: Arc::new(Mutex::new(template_for_tests().hardware)),
+            config: crate::config::Config {
+                port: 0,
+                execution_mode: crate::actions::ExecutionMode::DryRun,
+                log_file: profiles_dir.join("log"),
+                profiles_dir: profiles_dir.to_path_buf(),
+            },
+            network: NetworkFallback::NoInstalledSystem,
+            log_path: profiles_dir.join("log"),
+            provision_start: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    const VALID_BODY: &str = "unit_type=mdma-909&hostname=test-909&ssh_keys=ssh-ed25519+AAAAC3NzaC1lZDI1NTE5AAAAIA96k1y1Y1326DtI4csBGXSqu57wjNuBYEkyjUQ3uS7x+t";
+
+    #[tokio::test]
+    async fn provisioning_without_a_profile_is_refused_before_anything_starts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_state(dir.path());
+        let Html(html) = provision(
+            State(state.clone()),
+            RawForm(axum::body::Bytes::from_static(VALID_BODY.as_bytes())),
+        )
+        .await
+        .expect("a page, not an error");
+        assert!(html.contains("id=\"profile-error\""), "{html}");
+        assert!(
+            state.provision_start.lock().await.is_none(),
+            "no provisioning task may wait to start"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_choice_the_profiles_do_not_offer_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("mdma.toml"), MDMA_TOML).unwrap();
+        let state = test_state(dir.path());
+        let body = format!("{VALID_BODY}&optional_package=vim");
+        let err = provision(State(state.clone()), RawForm(axum::body::Bytes::from(body)))
+            .await
+            .unwrap_err();
+        match err {
+            AppError::Validation(message) => assert!(
+                message.contains("vim is not an optional package"),
+                "{message}"
+            ),
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+        assert!(state.provision_start.lock().await.is_none());
     }
 }
