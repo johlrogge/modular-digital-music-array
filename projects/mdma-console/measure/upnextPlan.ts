@@ -36,7 +36,7 @@ export type Target = (typeof TARGETS)[number];
 
 /**
  * Where a target is measured: the route, the element whose DOM its samples watch, the full player
- * open or closed, whether that element is shown there (checkVisibility: a closed player is not), and
+ * open or closed, whether that element is shown there (probe.ts isShown: a closed player's is not), and
  * whether the queue view is drawn there.
  */
 export interface Place {

@@ -161,6 +161,8 @@ export class El extends FakeElement {
     super.removeChild(...args);
     this.#changed();
   }
+  /** The computed style a test gives it (getComputedStyle answers it): a shown block box unless a test says otherwise. */
+  computedStyle: { display: string; visibility: string } = { display: "block", visibility: "visible" };
   /** Nothing is styled here: shown, unless a test says otherwise. */
   checkVisibility(_options?: { visibilityProperty?: boolean; opacityProperty?: boolean }): boolean {
     return true;
@@ -305,6 +307,7 @@ export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } 
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
   g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};
+  g.getComputedStyle = (e: El) => e.computedStyle;
   g.setTimeout = () => 0;
   g.clearTimeout = () => {};
   g.MutationObserver = opts.mutations === "recorded" ? recordingObserver(doc) : class {
