@@ -1,4 +1,4 @@
-// Copied from utsikt v0.16.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.18.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -172,20 +172,44 @@ export class FakeElement extends FakeNode implements HostElement {
     return { ...this.rect, ...box };
   }
 
+  /** How high its content is, and its box; a test sets them. */
+  scrollHeight = 0;
+  clientHeight = 0;
+  #scrollTop = 0;
+
+  /** As in a browser, kept between 0 and as far as the content goes. */
+  get scrollTop(): number {
+    return this.#scrollTop;
+  }
+
+  set scrollTop(top: number) {
+    const end = Math.max(0, this.scrollHeight - this.clientHeight);
+    this.#scrollTop = Math.min(end, Math.max(0, top));
+  }
+
   /** The pointer captured here, until it is up or the node leaves the document. */
   get captured(): number | null {
     const at = [...this.doc.pointers].find(([, el]) => el === this);
     return at?.[0] ?? null;
   }
 
+  hasPointerCapture(pointerId: number): boolean {
+    return this.doc.pointers.get(pointerId) === this;
+  }
+
   setPointerCapture(pointerId: number): void {
     if (!this.connected) {
       throw new Error("InvalidStateError: not in the document");
     }
-    if (!this.doc.pointers.has(pointerId)) {
-      throw new Error(`NotFoundError: pointer ${pointerId} is not down`);
+    // As in a browser, a pointer that isn't pressed, such as a hovering mouse, isn't
+    // captured, and the element that held it gets lostpointercapture.
+    const { pointers } = this.doc;
+    if (!pointers.has(pointerId)) return;
+    const held = pointers.get(pointerId);
+    pointers.set(pointerId, this);
+    if (held && held !== this) {
+      this.doc.dispatch(held, "lostpointercapture", { pointerId });
     }
-    this.doc.pointers.set(pointerId, this);
   }
 
   /**
@@ -194,17 +218,23 @@ export class FakeElement extends FakeNode implements HostElement {
    * that captured it, and that element gets `lostpointercapture` when it is up.
    */
   pointer(type: PointerType, init: PointerInit = {}): FakeEvent {
+    const { pointers } = this.doc;
+    const id = init.pointerId ?? 1;
+    if (type === "pointerdown") {
+      pointers.set(id, init.pointerType === "touch" ? this : null);
+    }
+    // The buttons pressed: 1 from the down to the up, 0 for a hovering move.
+    const pressed = pointers.has(id) &&
+      (type === "pointerdown" || type === "pointermove");
     const props = {
       clientX: 0,
       clientY: 0,
       pointerId: 1,
       pointerType: "mouse",
+      button: 0,
+      buttons: pressed ? 1 : 0,
       ...init,
     };
-    const { pointers } = this.doc;
-    const id = props.pointerId;
-    const touch = props.pointerType === "touch";
-    if (type === "pointerdown") pointers.set(id, touch ? this : null);
     const event = this.doc.dispatch(pointers.get(id) ?? this, type, props);
     if (type === "pointerup" || type === "pointercancel") {
       const lost = pointers.get(id);
@@ -310,7 +340,10 @@ export type PointerType = `pointer${"down" | "move" | "up" | "cancel"}`;
 
 /** What a pointer event tells, each with a default. */
 export type PointerInit = Partial<
-  Pick<PointerEvent, "clientX" | "clientY" | "pointerId" | "pointerType">
+  Pick<
+    PointerEvent,
+    "clientX" | "clientY" | "pointerId" | "pointerType" | "button" | "buttons"
+  >
 >;
 
 type Entry<K extends keyof HostObservers> = Parameters<
@@ -378,6 +411,18 @@ export class FakeDocument implements HostDocument {
         isIntersecting: el.inView,
       })),
   };
+
+  /** The callbacks that `frame` queued, for the next `tick`. */
+  readonly frames: (() => void)[] = [];
+
+  frame(callback: () => void): void {
+    this.frames.push(callback);
+  }
+
+  /** What a browser does before a repaint: runs the frames queued until now. */
+  tick(): void {
+    for (const callback of this.frames.splice(0)) callback();
+  }
 
   /** What a browser does after a draw: the observers tell what changed. */
   deliver(): void {

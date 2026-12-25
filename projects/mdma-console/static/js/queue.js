@@ -1,18 +1,21 @@
-// Up next: the `queue` view, the Up next panel in the desktop full player, row actions (menu,
-// swipe-left remove, drag reorder), Clear, and the queue count badges.
+// Up next: the `queue` view with its DOM rows (trackList.js: menu, swipe-left remove, drag reorder),
+// the Up next panels in the desktop full player (upNext.ts, on utsikt: this file feeds them the store
+// and Clear's clicks), Clear, and the queue count badges.
 //
 // Every edit goes through actions.editQueue(expect, next, label) where `expect` is the snapshot the
 // rendered rows were built from and `next` is computed with logic.js by INDEX (the same track may
 // be queued twice). Nothing here touches playback.
 import { moveToNext, removeAt, reorder, isIdle, trackTitle, coverUrlOf, placeholderTrack } from "./logic.js";
 import { art } from "./art.js";
-import { $$, actions, api, confirmDlg, h, on, onView, plural, route, store } from "./core.js";
+import { $$, actions, api, confirmDlg, getKeyNotation, h, on, onView, plural, reportFault, route, setOf, store } from "./core.js";
 import { reason } from "./errors.js";
 import { trackList } from "./trackList.js";
-import { btn, emptyNote, focusedRow, rowAt } from "./lists.js";
+import { btn, editFrom, emptyNote, focusedRow, previewAction, rowAt, trackMenu } from "./lists.js";
 import { historyLoader, historyRows, playedText, startedAPlay } from "./historyLogic.js";
-import { reorderAllowed } from "./trackListLogic.js";
+import { parseWidths, reorderAllowed, widthsKey } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
+import { browserStorage } from "./storage.js";
+import { clearAsk, clearEdit, LIST_ID, upNextPanel } from "./upNext.js";
 
 const KEY = "queue"; // the Up next view's key in store.nb
 
@@ -182,11 +185,14 @@ function historySection() {
 
 /* ------------------------------------------------------------ clear + badges */
 
+/** The view's Clear: the live Up next, asked first over upNext.ts's limit, as the panels' Clear. */
 function clearQueue() {
   const snap = store.player.queue.slice();
   if (!snap.length) return;
-  const go = () => edit(snap, [], "Cleared Up next");
-  if (snap.length > 5) confirmDlg("Clear Up next?", "This removes " + plural(snap.length, "song") + " from Up next.", "Clear", go);
+  const cleared = clearEdit(snap);
+  const go = () => edit(snap, cleared.next.slice(), cleared.label);
+  const ask = clearAsk(snap.length);
+  if (ask) confirmDlg(ask.title, ask.text, ask.ok, go);
   else go();
 }
 
@@ -199,8 +205,60 @@ export function updateCounts() {
   }
 }
 
-function renderPanels() {
-  for (const box of $$("[data-queue]")) renderRows(box, { showNow: false });
+/* ------------------------------------------------------------ the panels (upNext.ts) */
+
+/** What the panels read from the store: Up next, the player, the catalogue's copy of each queued track, the macros and the key notation. */
+function synced() {
+  const p = store.player;
+  const queue = p.queue.slice();
+  const tracks = new Map();
+  for (const hash of queue) {
+    const t = store.tracks.get(hash);
+    if (t) tracks.set(hash, t);
+  }
+  return { queue, player: { ...p, queue }, tracks, macros: store.macros.slice(), notation: getKeyNotation() };
+}
+
+const QUICK_RUN = { now: actions.playNow, next: actions.queueNext, last: actions.queueLast };
+
+/** What a panel's effects ask of the node, the menu and the editor. */
+const panelNode = {
+  edit: (expect, next, label) => edit(expect.slice(), next.slice(), label),
+  queue: (quick, t) => QUICK_RUN[quick](setOf([t]), trackTitle(t)),
+  mark: (t, mark, on) => (on ? actions.mark : actions.unmark)(t.hash, trackTitle(t), mark),
+  preview: (t) => previewAction(t).run(),
+  editor: (row, t) => editFrom(row, t),
+  // The row draws its own `opening` mark (trackRow.ts), for its menu and the submenus its items open at
+  // the same anchor: the overlay layer leaves its class alone, and the panel's state is told of each.
+  menu: (anchor, t, extra, onOpen, onClose) => {
+    const marked = { onClose, drawsMark: true };
+    trackMenu(anchor, t, extra.map((e) => [...e]), { ...marked, submenu: { ...marked, onOpen } });
+  },
+};
+
+/** Each [data-queue] panel, and the dispatch of the utsikt App that draws it. */
+const panels = new Map();
+
+function mountPanels() {
+  const widths = parseWidths(browserStorage.get(widthsKey(LIST_ID)));
+  for (const box of $$("[data-queue]")) {
+    const world = { doc: document, schedule: (draw) => requestAnimationFrame(draw), report: reportFault, confirm: confirmDlg, node: panelNode };
+    panels.set(box, upNextPanel(box, synced(), widths, world));
+  }
+}
+
+const syncPanels = () => {
+  const now = synced();
+  for (const dispatch of panels.values()) dispatch({ type: "synced", ...now });
+};
+
+/** The panel a Clear button belongs to: the one in the nearest ancestor that holds one. */
+function panelOf(button) {
+  for (let at = button.parentElement; at; at = at.parentElement) {
+    const box = at.querySelector("[data-queue]");
+    if (box) return panels.get(box) || null;
+  }
+  return null;
 }
 
 /** Wire Clear, keep the counts and the Up next panels drawn, and register the Up next view. app.js calls it. */
@@ -209,18 +267,21 @@ export function init() {
     const c = e.target.closest("[data-clear]");
     if (!c) return;
     e.stopPropagation();
-    clearQueue();
+    const panel = panelOf(c);
+    if (panel) panel({ type: "clear", queue: store.player.queue.slice() }); // the live Up next, newer than the rows maybe
+    else reportFault(new Error("Up next: a Clear button with no panel"));
   });
 
+  mountPanels();
   on("queue", () => {
     updateCounts();
-    renderPanels();
+    syncPanels();
   });
-  on("player", renderPanels);
-  on("tracks", renderPanels);
-  on("notation", renderPanels); // the Key column
+  on("player", syncPanels);
+  on("tracks", syncPanels);
+  on("notation", syncPanels); // the Key column
+  on("marks", syncPanels); // the heart, the chips and the energy
   updateCounts();
-  renderPanels();
 
   /* ------------------------------------------------------------ the view */
 

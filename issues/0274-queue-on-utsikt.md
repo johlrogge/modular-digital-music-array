@@ -44,3 +44,10 @@ Before Up next switches onto `trackRow.ts` (from the review of `feature/track-ro
 - Settled (2026-12-24, `feature/row-keys`, utsikt v0.16.0): the row's keydown handler called `event.preventDefault()` inside an utsikt handler, which is impure, and it stopped Alt+Up on the first row (and Alt+Down on the last), where the DOM row lets the key through. Now the row sets `keys: "own"`, so utsikt stops the default of a key the handler gives an action for and keeps it for null; `rowKeyAction` takes `reorder: { at, count }` and gives null for a move with no room, for both rows (trackList.js's own room check on a key is gone). Tests: `rowKeyAction.test.ts`, `trackRow.test.ts` and `queueRows.test.ts`.
 - A click on a button inside an utsikt row also reaches the document (utsikt doesn't stop it; the row's own handler ignores it). Check that no click listener on the document outside utsikt reacts to it. Settled (2026-12-24, by reading the code): the three document click listeners are `player.js` (acts only on the closest button or link carrying `data-pp`, `data-next`, `data-mute`, `data-back`, `data-open-queue`, `data-close-player`, `data-menu-current`, `data-like-now`, `data-macro` or `data-open-player`), `queue.js` (`[data-clear]`) and `adminConfirm.js` (`button[data-confirm]`, admin page only); `trackRow.ts` draws none of these, and a row's button is its own closest match, so none reacts.
 - Unavailable lines and `opts.end` buttons aren't drawn yet. History and playlists need them; Up next doesn't.
+
+## S1 built (2026-12-25, `feature/up-next-rows`, utsikt v0.18.0, not merged)
+
+The full player's Up next panel is `upNext.ts` on `trackRow.ts`: swipe (from anywhere in a row, its buttons too, while a tap stays a click: utsikt v0.18.0), keys, the menu, Clear, counts and drag to reorder. Left in the DOM world:
+
+- lists.js's `rowNav` still moves the focus between utsikt rows with `focus()` and `scrollIntoView()` (utsikt is asked for focus from state). Its focusin keeps the roving tabindex to the lists `pagedList` makes; an utsikt list draws its own.
+- The header's column resizers (utsikt#36), the `[data-qcount]` pills, and the `queue` view (S2).

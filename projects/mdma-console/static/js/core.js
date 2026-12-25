@@ -364,7 +364,8 @@ export const setFocusHome = (home, follow) => {
  * subtitle?]. The first enabled item gets the focus (the menu itself when none is enabled).
  * opts.onClose runs once when the menu closes, however it closes; on a choice the focus goes back
  * to the opener's home first, then onClose runs, then the item's fn. When a redraw replaces
- * `anchor`, the menu moves to what is in its place, and closes when nothing is.
+ * `anchor`, the menu moves to what is in its place, and closes when nothing is. opts.drawsMark: the
+ * anchor draws `opening` itself (an utsikt view, from its state), and the layer leaves its class alone.
  */
 export function openMenu(anchor, items, head, opts = {}) {
   const opener = anchor || document.activeElement;
@@ -377,6 +378,7 @@ export function openMenu(anchor, items, head, opts = {}) {
     back: opener ? { opener, home: homeOf(opener) } : null,
     anchor: anchor || null,
     follow: anchor ? anchorOf(anchor) : null,
+    drawsMark: !!opts.drawsMark,
   });
 }
 

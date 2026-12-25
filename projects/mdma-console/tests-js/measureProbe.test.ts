@@ -10,7 +10,7 @@ import { type EditAnswer, installGate, installProbe, type Probe } from "../measu
 
 const doc = new Browser();
 install(doc);
-const panel = doc.el("div", { class: "q-scroll", "data-queue": "" });
+const panel = doc.el("div", { class: "q-panel", "data-queue": "" });
 doc.body.append(
   doc.el("aside", { id: "view" }, panel),
   doc.el("div", { id: "overlays" }),
@@ -38,7 +38,7 @@ for (const hash of [A, B, C]) core.store.tracks.set(hash, { ...placeholderTrack(
 function queued(hashes: string[]): void {
   (core.store.player as { queue: string[] }).queue = hashes.slice();
   core.emit("queue");
-  doc.frame();
+  doc.animate();
 }
 
 type Node = ReturnType<typeof fakeNode>;
@@ -71,7 +71,7 @@ function altMove(probe: Probe, at: number, key: "ArrowUp" | "ArrowDown"): Promis
 /** The answer of an Alt-move once its edit's answer is in and the frame after it painted. */
 async function answered(move: Promise<EditAnswer>): Promise<EditAnswer> {
   await settle();
-  doc.frame();
+  doc.animate();
   return await move;
 }
 
@@ -91,7 +91,7 @@ Deno.test("an Alt-move answers once its edit is answered and drawn, however long
     const move = altMove(probe, 1, "ArrowUp").then((a) => ((done = true), a));
     // The node holds its answer, as stage2 does for about 15 s at 967 rows: the probe has nothing to give up on.
     await settle();
-    doc.frame();
+    doc.animate();
     await settle();
     assertEquals(done, false);
     node.release(EDIT);

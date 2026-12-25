@@ -174,7 +174,8 @@ export class El extends FakeElement {
 
 export class Browser extends FakeDocument {
   readonly body: El = new El(this, "body");
-  readonly frames: (() => void)[] = [];
+  /** What the page asked requestAnimationFrame for; utsikt's own `frame` and `tick` (autoscroll) are dom.ts's. */
+  readonly animations: (() => void)[] = [];
   readonly watchers = new Set<() => void>();
   override createElement(tag: string): El {
     return new El(this, tag);
@@ -191,14 +192,14 @@ export class Browser extends FakeDocument {
   querySelectorAll(selector: string): El[] {
     return this.body.querySelectorAll(selector);
   }
-  /** Runs the frames asked for, and those they ask for. */
-  frame(): void {
-    while (this.frames.length) this.frames.splice(0).forEach((f) => f());
+  /** Runs the animation frames asked for, and those they ask for. */
+  animate(): void {
+    while (this.animations.length) this.animations.splice(0).forEach((f) => f());
   }
   /** Tells the page watchers that the page changed, then runs the frames. */
   mutated(): void {
     [...this.watchers].forEach((w) => w());
-    this.frame();
+    this.animate();
   }
   /** Element `tag` with `attrs` and `kids`, as markup would make it. */
   el(tag: string, attrs: Record<string, string> = {}, ...kids: El[]): El {
@@ -215,7 +216,7 @@ export function install(doc: Browser): void {
   g.document = doc;
   g.Node = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
-  g.requestAnimationFrame = (f: () => void) => doc.frames.push(f);
+  g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};
   g.setTimeout = () => 0;
   g.clearTimeout = () => {};

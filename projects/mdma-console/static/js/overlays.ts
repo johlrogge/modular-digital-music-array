@@ -85,6 +85,11 @@ export interface MenuAsk {
   readonly anchor: Anchor | null;
   /** Gives the anchor, or what a redraw of the page put in its place, or null when it is gone. */
   readonly follow: (() => Anchor | null) | null;
+  /**
+   * The anchor draws its own `opening` mark while its menu is open, as an utsikt view does from its
+   * state: the layer leaves the anchor's class alone, since it is not the page's to write.
+   */
+  readonly drawsMark?: boolean;
 }
 
 export interface Menu extends MenuAsk {
@@ -116,7 +121,8 @@ export type Effect =
 export const INIT: State = { confirms: [], menu: null, next: 0 };
 
 const calls = (fn: (() => unknown) | null): Effect[] => (fn ? [{ type: "call", fn }] : []);
-const anchors = (menu: MenuAsk, on: boolean): Effect[] => (menu.anchor ? [{ type: "anchor", anchor: menu.anchor, on }] : []);
+const anchors = (menu: MenuAsk, on: boolean): Effect[] =>
+  menu.anchor && !menu.drawsMark ? [{ type: "anchor", anchor: menu.anchor, on }] : [];
 
 /** What closing `menu` does: its opener loses the anchor class, the focus goes back (unless the next menu takes it), and then `onClose` runs. */
 const menuCloses = (menu: Menu, back: boolean): Effect[] => [

@@ -1,0 +1,251 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// Up next's panel (upNext.ts) as a pure update: what each action makes of the state and which effects
+// it asks for. The panel on a page, with its rows, menus, Clear and swipes, is queueRows.test.ts.
+import { assertEquals } from "./fakeNode.ts";
+import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update, upNextPanel } from "../static/js/upNext.ts";
+import { Browser } from "./fakeBrowser.ts";
+import { dragBegan, dropAt, rowKeys, swipeBegan, swipeEnd, swipeMoved, swipeShown, takesSwipe } from "../static/js/trackRow.ts";
+import type { ApiTrack } from "../types/api.d.ts";
+
+const A = "sha256:a", B = "sha256:b", C = "sha256:c";
+const track = (hash: string, more: Partial<ApiTrack> = {}): ApiTrack => ({
+  hash,
+  title: "Song " + hash.slice(-1).toUpperCase(),
+  artist: "Artist",
+  album: null,
+  track_number: null,
+  disc: null,
+  bpm: null,
+  key: null,
+  energy: null,
+  duration_secs: null,
+  added: null,
+  cover_url: null,
+  spectrum_url: null,
+  marks: [],
+  ...more,
+});
+
+function synced(queue: string[], tracks: ApiTrack[] = [track(A), track(B, { marks: ["liked"] }), track(C)]): Synced {
+  return {
+    queue,
+    player: { state: "playing", now: null, queue, output: null, muted: null, preview: null },
+    tracks: new Map(tracks.map((t) => [t.hash, t])),
+    macros: [],
+    notation: "camelot",
+  };
+}
+
+const start = (queue: string[]): State => initial(synced(queue), {}).state;
+
+/** The state and effects after `actions`, one after the other, from `state`. */
+function after(state: State, ...actions: Action[]): { state: State; effects: Effect[] } {
+  const effects: Effect[] = [];
+  for (const action of actions) {
+    const step = update(state, action);
+    state = step.state;
+    effects.push(...step.effects);
+  }
+  return { state, effects };
+}
+
+Deno.test("Clear asks first over 5 songs only", () => {
+  assertEquals([clearAsk(5), clearAsk(6)?.text], [null, "This removes 6 songs from Up next."]);
+});
+
+Deno.test("Clear clears the Up next it is given at once with 5 songs or fewer, and nothing when it is empty", () => {
+  const s = start([A]);
+  assertEquals(after(s, { type: "clear", queue: [A, B] }).effects, [{ type: "edit", expect: [A, B], next: [], label: "Cleared Up next" }]);
+  assertEquals(after(s, { type: "clear", queue: [] }).effects, []);
+});
+
+Deno.test("Clear over 5 songs asks with a confirm, and its OK clears what was asked about", () => {
+  const six = [A, B, C, A, B, C];
+  const asked = after(start(six), { type: "clear", queue: six }).effects;
+  assertEquals(asked, [{
+    type: "confirm",
+    title: "Clear Up next?",
+    text: "This removes 6 songs from Up next.",
+    ok: "Clear",
+    yes: { type: "clear-confirmed", queue: six },
+  }]);
+  assertEquals(after(start(six), (asked[0] as { yes: Action }).yes).effects, [{ type: "edit", expect: six, next: [], label: "Cleared Up next" }]);
+});
+
+Deno.test("a row's menu edits: Move to next but on the first row, Remove, and the steps with room; no steps for one song", () => {
+  const labels = (queue: string[], at: number) => menuEntries(queue, at).map((e) => e.label);
+  assertEquals([labels([A, B, C], 0), labels([A, B, C], 2), labels([A], 0)], [
+    ["Remove from Up next", "Move down (Alt+↓)"],
+    ["Move to next", "Remove from Up next", "Move up (Alt+↑)"],
+    ["Remove from Up next"],
+  ]);
+  assertEquals(menuEntries([A, B, C], 1).map((e) => e.act), [
+    { type: "move-to-next", expect: [A, B, C], at: 1 },
+    { type: "remove", expect: [A, B, C], at: 1 },
+    { type: "move", expect: [A, B, C], from: 1, to: 0 },
+    { type: "move", expect: [A, B, C], from: 1, to: 2 },
+  ]);
+});
+
+Deno.test("opening a row's menu marks the row open and asks for the menu with its edits; its close clears it", () => {
+  const opened = after(start([A, B, A]), { type: "row-open", key: A + "#1", anchor: "more" });
+  assertEquals([opened.state.open, opened.effects.map((e) => e.type === "menu" ? [e.at, e.compact, e.track.hash, e.extra.length] : e.type)], [A + "#1", [[2, false, A, 3]]]);
+  assertEquals(after(opened.state, { type: "menu-closed", key: B + "#0" }).state.open, A + "#1"); // another menu's close
+  assertEquals(after(opened.state, { type: "menu-closed", key: A + "#1" }).state.open, null);
+});
+
+Deno.test("Alt-moves edit by the row's index, and a key on a row that went away does nothing", () => {
+  const s = start([A, B, C]);
+  assertEquals(after(s, { type: "row-key", key: A + "#0", act: { type: "move", to: 1 } }).effects, [{ type: "edit", expect: [A, B, C], next: [B, A, C], label: 'Moved "Song A"' }]);
+  assertEquals(after(s, { type: "row-key", key: C + "#1", act: { type: "move", to: 1 } }).effects, []);
+});
+
+Deno.test("the heart and the mark keys act on the marks the row shows", () => {
+  const s = start([A, B]);
+  const marks = (key: string) => after(s, { type: "row-like", key }).effects.map((e) => e.type === "mark" ? [e.track.hash, e.mark, e.on] : e.type);
+  assertEquals([marks(A + "#0"), marks(B + "#0")], [[[A, "liked", true]], [[B, "liked", false]]]);
+});
+
+Deno.test("a quick button waits for its request: a second press meanwhile asks nothing, and its answer frees it", () => {
+  const key = A + "#0";
+  const first = after(start([A]), { type: "row-quick", key, quick: "next" });
+  assertEquals([first.state.busy, first.effects.length], [{ [key]: ["next"] }, 1]);
+  assertEquals(after(first.state, { type: "row-quick", key, quick: "next" }).effects, []);
+  assertEquals(after(first.state, { type: "quick-done", key, quick: "next" }).state.busy, {});
+  // A key's request has no button to show it: it is never held.
+  assertEquals(after(start([A]), { type: "row-key", key, act: { type: "queue", which: "next" } }).effects.map((e) => e.type === "queue" && e.busy), [false]);
+});
+
+Deno.test("a swipe locks to an axis after 10px, follows up to 160px, and commits past 96px when not too steep", () => {
+  const s = swipeBegan(1, 300, 20);
+  assertEquals(swipeShown(swipeMoved(s, "k", 295, 20, "left")), null); // too short to tell
+  assertEquals(swipeMoved(s, "k", 295, 60, "left"), null); // a scroll
+  const far = swipeMoved(s, "k", 100, 30, "left")!;
+  assertEquals([swipeShown(far), swipeEnd(far)], [{ dx: 160, armed: true }, { commit: true, moved: true }]);
+  const short = swipeMoved(s, "k", 250, 20, "left")!;
+  assertEquals([swipeShown(short), swipeEnd(short)], [{ dx: 50, armed: false }, { commit: false, moved: true }]);
+  const wrong = swipeMoved(s, "k", 400, 20, "left")!; // to the right on a swipe to the left
+  assertEquals([swipeShown(wrong), swipeEnd(wrong)], [{ dx: 0, armed: false }, { commit: false, moved: false }]);
+  assertEquals(swipeEnd(s).commit, false); // no row took it
+});
+
+Deno.test("a row takes the list's swipe past 10px across the swipe's way, and then only it moves it", () => {
+  const s = swipeBegan(1, 300, 20);
+  const takes = (sw: typeof s | null, key: string, x: number, y: number, id = 1) => takesSwipe(sw, key, id, x, y, "left");
+  assertEquals([takes(s, "k", 295, 20), takes(s, "k", 289, 20), takes(s, "k", 289, 40), takes(s, "k", 311, 20), takes(s, "k", 250, 20, 2), takes(null, "k", 250, 20)], [
+    false, // within the slop: a tap stays a click
+    true,
+    false, // more down than across: a scroll
+    false, // the other way
+    false, // another finger
+    false,
+  ]);
+  const taken = swipeMoved(s, "k", 280, 20, "left")!;
+  assertEquals([takes(taken, "k", 299, 20), takes(taken, "other", 200, 20)], [true, false]);
+});
+
+Deno.test("a swipe on the panel removes its row by index; another finger, another row, and a swipe whose row went, do nothing", () => {
+  const s = start([A, B, A]);
+  const key = A + "#1";
+  const swiped = after(
+    s,
+    { type: "list-touched", pointerId: 1, x: 300, y: 0 },
+    { type: "list-touched", pointerId: 2, x: 300, y: 0 },
+    { type: "row-swipe-moved", key: B + "#0", pointerId: 2, x: 0, y: 0 },
+    { type: "row-swipe-moved", key, pointerId: 1, x: 150, y: 0 },
+    { type: "row-swipe-moved", key: B + "#0", pointerId: 1, x: 0, y: 0 }, // taken by A#1 already
+    { type: "list-swipe-ended", pointerId: 1 },
+  );
+  assertEquals([swiped.state.swipe, swiped.state.settling, swiped.effects], [null, true, [{ type: "edit", expect: [A, B, A], next: [A, B], label: 'Removed "Song A"' }]]);
+  const pending = after(s, { type: "list-touched", pointerId: 1, x: 300, y: 0 }, { type: "synced", ...synced([A, B]) });
+  assertEquals(pending.state.swipe !== null, true); // no row has it yet: it waits
+  const gone = after(s, { type: "list-touched", pointerId: 1, x: 300, y: 0 }, { type: "row-swipe-moved", key, pointerId: 1, x: 250, y: 0 }, { type: "synced", ...synced([A, B]) });
+  assertEquals(gone.state.swipe, null);
+});
+
+Deno.test("the click a browser gives after a swipe or a drag opens nothing; a press ends that, and the next click opens", () => {
+  const key = A + "#0";
+  const s = after(start([A]), { type: "list-touched", pointerId: 1, x: 300, y: 0 }, { type: "row-swipe-moved", key, pointerId: 1, x: 250, y: 0 }, {
+    type: "list-swipe-ended",
+    pointerId: 1,
+  }).state;
+  const pressed = after(s, { type: "list-pressed" }, { type: "row-open", key, anchor: "row" });
+  assertEquals(pressed.effects.map((e) => e.type), ["menu"]);
+  const dragged = after(tall([A, B]), { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "row-drag-ended", key, pointerId: 1, y: 30 }).state;
+  assertEquals([dragged.settling, after(dragged, { type: "row-open", key, anchor: "row" }).effects], [true, []]);
+  const click = after(s, { type: "row-open", key, anchor: "row" });
+  assertEquals([click.effects, after(click.state, { type: "row-open", key, anchor: "row" }).effects.map((e) => e.type)], [[], ["menu"]]);
+});
+
+Deno.test("the end of the list coming into view draws 60 rows more", () => {
+  const many = Array.from({ length: 130 }, () => A);
+  const s = start(many);
+  assertEquals([s.shown, after(s, { type: "more" }).state.shown, after(s, { type: "more" }, { type: "more" }).state.shown], [60, 120, 180]);
+});
+
+Deno.test("a menu that fails to open is reported, and its row is not left open", () => {
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const frames: (() => void)[] = [];
+  const flush = () => frames.splice(0).forEach((f) => f());
+  const reports: unknown[] = [];
+  const fails = () => {
+    throw new Error("no menu");
+  };
+  upNextPanel(box as unknown as HTMLElement, synced([A, B]), {}, {
+    doc,
+    schedule: (draw) => frames.push(draw),
+    report: (error) => reports.push(error),
+    confirm: () => {},
+    node: { edit: () => Promise.resolve(), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: fails },
+  });
+  flush();
+  const row = box.querySelectorAll(".trow")[1]!;
+  row.querySelector('button[aria-haspopup="menu"]')!.click();
+  flush();
+  assertEquals([reports.map((e) => (e as Error).message), row.classList.contains("sel")], [["no menu"], false]);
+});
+
+Deno.test("a dragged row lands after every other row whose middle its own passed, by the pointer and the scroll, rows of any height", () => {
+  const keys = ["a#0", "b#0", "c#0"];
+  const heights = { "a#0": 40, "b#0": 100, "c#0": 40 }; // middles 20, 90, 160
+  const drag = (y: number, scroll = 0) => ({ ...dragBegan("a#0", 1, 0), y, scroll });
+  assertEquals([dropAt(keys, heights, drag(0)), dropAt(keys, heights, drag(69)), dropAt(keys, heights, drag(71)), dropAt(keys, heights, drag(100, 50))], [0, 0, 1, 2]);
+  assertEquals([dropAt(keys, heights, { ...dragBegan("c#0", 1, 0), y: -100 }), dropAt(keys, heights, { ...dragBegan("c#0", 1, 0), y: -150 })], [1, 0]);
+  assertEquals(dropAt(keys, heights, dragBegan("gone#0", 1, 0)), -1);
+});
+
+/** `queue` with each row 60px tall, as utsikt's watch tells. */
+function tall(queue: string[]): State {
+  return { ...start(queue), heights: Object.fromEntries(rowKeys(queue).map((k) => [k, 60])) };
+}
+
+Deno.test("a drag moves its row by index on letting go; a second pointer, a drop on its own place and Esc move nothing", () => {
+  const s = tall([A, B, A]);
+  const key = A + "#1";
+  const moved = after(
+    s,
+    { type: "row-drag-began", key, pointerId: 1, y: 150 },
+    { type: "row-drag-began", key: B + "#0", pointerId: 2, y: 90 }, // ignored
+    { type: "row-drag-ended", key: B + "#0", pointerId: 2, y: 0 }, // not its pointer
+    { type: "row-drag-moved", key, pointerId: 1, y: 10 },
+    { type: "row-drag-ended", key, pointerId: 1, y: 10 },
+  );
+  assertEquals([moved.state.drag, moved.effects], [null, [{ type: "edit", expect: [A, B, A], next: [A, A, B], label: 'Moved "Song A"' }]]);
+  assertEquals(after(s, { type: "row-drag-began", key, pointerId: 1, y: 150 }, { type: "row-drag-ended", key, pointerId: 1, y: 155 }).effects, []);
+  const cancelled = after(s, { type: "row-drag-began", key, pointerId: 1, y: 150 }, { type: "row-drag-cancelled", key }, { type: "row-drag-ended", key, pointerId: 1, y: 10 });
+  assertEquals([cancelled.state.drag, cancelled.effects], [null, []]);
+});
+
+Deno.test("a drag counts what the panel scrolled under it, and ends when its row goes or the browser takes the pointer", () => {
+  const s = tall([A, B, C]);
+  const key = A + "#0";
+  const scrolled = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "drag-scrolled", by: 100 }, { type: "row-drag-ended", key, pointerId: 1, y: 60 });
+  assertEquals(scrolled.effects, [{ type: "edit", expect: [A, B, C], next: [B, C, A], label: 'Moved "Song A"' }]);
+  const gone = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "synced", ...synced([B, C]) });
+  assertEquals([gone.state.drag, Object.keys(gone.state.heights)], [null, [B + "#0", C + "#0"]]);
+  assertEquals(after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "row-drag-dropped", key, pointerId: 1 }).state.drag, null);
+  assertEquals(after(tall([A]), { type: "row-drag-began", key, pointerId: 1, y: 30 }).state.drag, null); // one song: nothing to reorder
+});

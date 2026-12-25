@@ -20,8 +20,8 @@ import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tr
 
 /** How far one arrow key press moves a column's edge, in px. */
 const KEY_STEP = 8;
-/** The menu's two moves (the keys are lists.js's REORDER_KEYS). */
-const MOVE_ITEMS = [
+/** The menu's two moves, [step, icon, label] (the keys are lists.js's REORDER_KEYS): trackList.js's rows and upNext.ts's. */
+export const MOVE_ITEMS = [
   [-1, "up", "Move up (Alt+↑)"],
   [1, "down", "Move down (Alt+↓)"],
 ];

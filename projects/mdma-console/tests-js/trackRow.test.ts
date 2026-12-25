@@ -29,7 +29,7 @@ doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }
 const core = await import("../static/js/core.js");
 const { trackList } = await import("../static/js/trackList.js");
 const { columnsFor, visibleColumns, actionsPxFor, isCompact } = await import("../static/js/trackListLogic.js");
-const { trackRow, rowIn, rowKeys, stableRow } = await import("../static/js/trackRow.ts");
+const { trackRow, rowIn, rowKeys, stableRow, swipeBegan } = await import("../static/js/trackRow.ts");
 type RowIn = import("../static/js/trackRow.ts").RowIn;
 type ListCtx = import("../static/js/trackRow.ts").ListCtx;
 type RowAct = import("../static/js/trackRow.ts").RowAct;
@@ -119,7 +119,7 @@ async function domRows(c: Case): Promise<El[]> {
   if (c.px) {
     Object.defineProperty(wrap, "clientWidth", { get: () => c.px });
     resized.forEach((r) => r());
-    doc.frame();
+    doc.animate();
   }
   if (c.busyNext !== undefined) {
     const button = box.querySelectorAll(".trow")[c.busyNext]!.querySelectorAll(".qa")[1]!;
@@ -144,6 +144,8 @@ function ctxOf(c: Case): ListCtx {
     macros: core.store.macros,
     measure: false,
     count: c.hashes.length,
+    dragging: false,
+    swipe: null,
   };
 }
 
@@ -162,6 +164,7 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
       coverFailed: false,
       swipe: null,
       dragging: false,
+      drop: false,
     };
     return rowIn({ ...core.store.tracks.get(h)!, at }, keys[at]!, at, how, player, core.store.tracks.get(h));
   });
@@ -377,7 +380,7 @@ Deno.test("trackRow: a cover that fails to load says so, and the row then draws 
 
 /* ------------------------------------------------------------ RowIn: plain and stable */
 
-const how: RowHow = { sub: "artist", markCurrent: true, number: "1", tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false };
+const how: RowHow = { sub: "artist", markCurrent: true, number: "1", tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
 const inOf = (hash: string, player: RowPlayer = IDLE, more: Partial<RowHow> = {}) =>
   rowIn({ ...core.store.tracks.get(hash)!, at: 0 }, hash + "#0", 0, { ...how, ...more }, player, core.store.tracks.get(hash));
 
@@ -437,6 +440,64 @@ Deno.test("trackRow: a swipe in the state moves the row by --swipe-dx, signed by
   assertEquals([at(right.li), at(left.li)], [["40px", "swipe"], ["-120px", "swipe left armed"]]);
   right.draw({ swipe: null });
   assertEquals(at(right.li), ["", "swipe"]);
+});
+
+Deno.test("trackRow: under the list's swipe a touch moving past the slop, on a button too, is taken and captured by the row; within it, or a mouse, gives nothing", () => {
+  const key = A + "#0";
+  const touch = (x: number) => ({ pointerType: "touch" as const, pointerId: 3, clientX: x, clientY: 5 });
+  const r = one({}, { swipe: swipeBegan(3, 300, 5), quick: QUEUE_QUICK });
+  const row = r.li.querySelector(".trow")!;
+  const more = row.querySelectorAll(".more-btn").at(-1)!; // the menu button
+  more.pointer("pointerdown", touch(300));
+  more.pointer("pointermove", touch(295)); // within the slop: the button keeps the finger
+  const within = [more.captured, row.captured];
+  more.pointer("pointermove", touch(280));
+  const past = [more.captured, row.captured];
+  more.pointer("pointerup", touch(280));
+  row.pointer("pointerdown", { pointerType: "mouse", pointerId: 4, clientX: 300 });
+  row.pointer("pointermove", { pointerType: "mouse", pointerId: 4, clientX: 100 });
+  row.pointer("pointerup", { pointerType: "mouse", pointerId: 4, clientX: 100 });
+  assertEquals([within, past], [[3, null], [null, 3]]);
+  assertEquals(r.acts.filter((a) => a.type.startsWith("row-swipe")), [{ type: "row-swipe-moved", key, pointerId: 3, x: 280, y: 5 }]);
+});
+
+Deno.test("trackRow: with no swipe under way, a row's touch moves give nothing", () => {
+  const r = one({});
+  const row = r.li.querySelector(".trow")!;
+  row.pointer("pointerdown", { pointerType: "touch", pointerId: 3, clientX: 300 });
+  row.pointer("pointermove", { pointerType: "touch", pointerId: 3, clientX: 100 });
+  assertEquals([r.acts.filter((a) => a.type.startsWith("row-swipe")), row.captured], [[], 3]); // the browser's own capture of a touch
+  row.pointer("pointerup", { pointerType: "touch", pointerId: 3, clientX: 100 });
+});
+
+Deno.test("trackRow: an open row is selected, and its menu's anchor is marked: the more button when wide, the row when compact", () => {
+  const anchors = (li: El) => [li.querySelector(".trow")!.getAttribute("class"), li.querySelectorAll(".more-btn").at(-1)!.getAttribute("class")];
+  const wide = one({ open: true });
+  const compact = one({ open: true }, { compact: true });
+  assertEquals([anchors(wide.li), anchors(compact.li)], [
+    ["trow sel", "icon-btn more-btn opening"],
+    ["trow sel opening", "icon-btn more-btn"],
+  ]);
+  wide.draw({ open: false });
+  assertEquals(anchors(wide.li), ["trow", "icon-btn more-btn"]);
+});
+
+Deno.test("trackRow: a main-button press on an enabled handle begins a drag and captures the pointer; none while one is under way, or on an off handle", () => {
+  const reorder = (enabled: boolean) => ({ reorder: { enabled, hint: "off" } });
+  const press = (ctx: Partial<ListCtx>, button = 0) => {
+    const r = one({}, ctx);
+    const handle = r.li.querySelector(".handle")!;
+    handle.pointer("pointerdown", { pointerId: 4, clientY: 12, button });
+    const captured = handle.captured;
+    handle.pointer("pointerup", { pointerId: 4, clientY: 12, button });
+    return [captured, r.acts.filter((a) => a.type.startsWith("row-drag")).map((a) => a.type)];
+  };
+  assertEquals([press(reorder(true)), press({ ...reorder(true), dragging: true }), press(reorder(false)), press(reorder(true), 2)], [
+    [4, ["row-drag-began", "row-drag-ended", "row-drag-dropped"]],
+    [null, ["row-drag-ended"]], // its end is heard at every handle; the page ends only its own drag
+    [null, ["row-drag-ended"]],
+    [null, ["row-drag-ended"]],
+  ]);
 });
 
 Deno.test("trackRow: a drag in the state marks the row being dragged", () => {

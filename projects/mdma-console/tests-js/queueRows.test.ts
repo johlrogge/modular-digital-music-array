@@ -1,15 +1,15 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// Up next's real rows in the full player's panel (#274): queue.js's rows drawn by trackList.js, the
-// action menu on overlays.ts, and the panel's Clear, on an in-memory page (fakeBrowser.ts) behind a
-// faked node. Everything happens through the page's own wiring: the
-// player, queue, tracks and notation events, clicks and keys.
+// Up next's real rows in the full player's panel (#274): upNext.ts's utsikt rows (trackRow.ts), fed by
+// queue.js, the action menu on overlays.ts, and the panel's Clear, on an in-memory page (fakeBrowser.ts)
+// behind a faked node. Everything happens through the page's own wiring: the player, queue, tracks,
+// notation and marks events, clicks, keys, touches and the observers utsikt watches with.
 import { Browser, type El, install, type Txt } from "./fakeBrowser.ts";
 import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
 
 const doc = new Browser();
 install(doc);
-const panel = doc.el("div", { class: "q-scroll", "data-queue": "" });
+const panel = doc.el("div", { class: "q-panel", "data-queue": "" }); // as app.html has it: upNext.ts draws the scroller in it
 const clearButton = doc.el("button", { class: "btn ghost", "data-clear": "" });
 doc.body.append(
   doc.el("aside", { class: "side" }, clearButton, panel),
@@ -36,7 +36,35 @@ for (const hash of [A, B, C, D]) core.store.tracks.set(hash, { ...placeholderTra
 function queued(hashes: string[]): void {
   (core.store.player as { queue: string[] }).queue = hashes.slice();
   core.emit("queue");
-  doc.frame();
+  doc.animate();
+}
+
+/**
+ * The tests share one page, so each starts from a panel with no gesture, menu, focus or settling left by
+ * another, ended as a user would end them: the menu closed, Esc (a drag's gesture), every pointer the
+ * tests use let go of, a mouse press in the list (ends a settling swipe or drag), the player idle.
+ */
+function fresh(): void {
+  core.closeMenu();
+  (core.store.player as { state: string }).state = "idle";
+  core.emit("player");
+  queued([A]);
+  const list = panel.querySelector(".tlist")!;
+  for (const pointerId of [3, 7, 9]) list.pointer("pointercancel", { pointerType: "touch", pointerId });
+  doc.activeElement = null;
+  doc.press("Escape");
+  list.pointer("pointerdown", { pointerType: "mouse", pointerId: 99 });
+  list.pointer("pointerup", { pointerType: "mouse", pointerId: 99 });
+  doc.animate();
+  doc.activeElement = null;
+}
+
+/** A test of this page, from a fresh panel (see `fresh`), whatever ran before it. */
+function test(name: string, fn: () => void | Promise<void>): void {
+  Deno.test(name, async () => {
+    fresh();
+    await fn();
+  });
 }
 
 /** The row of the panel at queue index `at`. */
@@ -58,68 +86,80 @@ async function withNode(answer: Answer, fn: (node: ReturnType<typeof fakeNode>) 
 const edits = (node: ReturnType<typeof fakeNode>) => node.posts().filter((s) => s.path === "/api/queue/edit").map((s) => s.body);
 
 for (const event of EVENTS) {
-  Deno.test("an empty panel is drawn again on a " + event + " event", () => {
+  test("an empty panel is drawn again on a " + event + " event", () => {
     queued([]);
     const empty = "Next · 0 songsNothing queuedOpen any track and choose Queue next or Queue last.";
     assertEquals(panel.text, empty);
     // What the last draw wrote is put back by the next one.
     (panel.querySelector(".q-label")!.firstChild as Txt).data = "drawn before the change";
     core.emit(event);
-    doc.frame();
+    doc.animate();
     assertEquals(panel.text, empty);
   });
 }
 
-Deno.test("the panel's rows are trackList rows, one per song, by queue index", () => {
+test("the panel's rows are trackList rows, one per song, by queue index", () => {
   queued([A, B, A]);
   assertEquals(panel.querySelectorAll(".trow").map((r) => [r.closest("li")!.dataset.at, r.dataset.mid]), [["0", A], ["1", B], ["2", A]]);
 });
 
+/** Writes over the title of the row at `at`, as a stale draw would have left it: the next draw must put it back. */
+function staleTitle(at: number): El {
+  const title = rowAt(at)!.querySelector(".t")!;
+  (title.firstChild as Txt).data = "drawn before the change";
+  return title;
+}
+
+// The rows are utsikt's, keyed hash#nth (#274's plan): a redraw keeps a row's node, where the DOM rows
+// were made anew, so the focus never leaves it. That the redraw happened shows in the title it puts back.
 for (const event of EVENTS) {
-  Deno.test("a " + event + " event draws the rows anew, and the focused row keeps the focus", () => {
+  test("a " + event + " event draws the rows anew, and the focused row keeps the focus", () => {
     queued([A, B, C]);
     const before = rowAt(1)!;
     before.focus();
+    const title = staleTitle(1);
     core.emit(event);
-    doc.frame();
+    doc.animate();
     const after = rowAt(1)!;
-    assertEquals([after !== before, before.isConnected, active() === after], [true, false, true]);
+    assertEquals([after === before, title.textContent, active() === after], [true, "Song b", true]);
   });
 }
 
-Deno.test("a row's open menu stays anchored, and keeps the focus, while each event draws the rows anew", () => {
+test("a row's open menu stays anchored, and keeps the focus, while each event draws the rows anew", () => {
   queued([A, B, C]);
-  rowAt(1)!.querySelector(MENU_BUTTON)!.click();
-  doc.frame();
+  clickedWithMouse(rowAt(1)!.querySelector(MENU_BUTTON)!);
+  doc.animate();
   const menu = doc.querySelector("#menu")!;
   assertEquals([menu !== null, rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, true]);
   for (const event of EVENTS) {
     const old = rowAt(1)!.querySelector(MENU_BUTTON)!;
+    const title = staleTitle(1);
     core.emit(event);
     doc.mutated();
     const anchor = rowAt(1)!.querySelector(MENU_BUTTON)!;
     assertEquals(
-      [event, old.isConnected, anchor.classList.contains("opening"), doc.querySelector("#menu") === menu, menu.contains(active())],
-      [event, false, true, true, true],
+      [event, title.textContent, anchor === old, anchor.classList.contains("opening"), doc.querySelector("#menu") === menu, menu.contains(active())],
+      [event, "Song b", true, true, true, true],
     );
   }
   core.closeMenu();
-  doc.frame();
+  doc.animate();
+  assertEquals([rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening"), rowAt(1)!.classList.contains("sel")], [false, false]);
 });
 
-Deno.test("Alt+Down moves the row, and the focus follows it to where it landed", async () => {
+test("Alt+Down moves the row, and the focus follows it to where it landed", async () => {
   await withNode({ status: 200, body: { queue: [B, A, C], previous: [A, B, C] } }, async (node) => {
     queued([A, B, C]);
     rowAt(0)!.focus();
     doc.press("ArrowDown", { altKey: true });
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals(edits(node), [{ expect: [A, B, C], queue: [B, A, C] }]);
     assertEquals([active() === rowAt(1), active()!.dataset.mid], [true, A]);
   });
 });
 
-Deno.test("Alt+Up on the first row and Alt+Down on the last move nothing and keep the browser's default", async () => {
+test("Alt+Up on the first row and Alt+Down on the last move nothing and keep the browser's default", async () => {
   await withNode({ status: 200, body: { queue: [A, B, C], previous: [A, B, C] } }, async (node) => {
     queued([A, B, C]);
     rowAt(0)!.focus();
@@ -131,7 +171,7 @@ Deno.test("Alt+Up on the first row and Alt+Down on the last move nothing and kee
   });
 });
 
-Deno.test("a move the node refuses is said, and a later change of Up next leaves the focus where it was", async () => {
+test("a move the node refuses is said, and a later change of Up next leaves the focus where it was", async () => {
   await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
     queued([A, B, C]);
     rowAt(0)!.focus();
@@ -139,12 +179,12 @@ Deno.test("a move the node refuses is said, and a later change of Up next leaves
     await settle();
     assertEquals([edits(node).length, toastText()], [1, "Up next changed, try again"]);
     core.applyQueue([A, B, C, D]); // another device queued one
-    doc.frame();
+    doc.animate();
     assertEquals([active() === rowAt(0), active()!.dataset.mid], [true, A]);
   });
 });
 
-Deno.test("the panel's Clear clears the live Up next at once with 5 songs or fewer", async () => {
+test("the panel's Clear clears the live Up next at once with 5 songs or fewer", async () => {
   await withNode({ status: 200, body: { queue: [], previous: [A, B, C] } }, async (node) => {
     queued([A, B]);
     (core.store.player as { queue: string[] }).queue = [A, B, C]; // newer than the rows: no event yet
@@ -154,30 +194,509 @@ Deno.test("the panel's Clear clears the live Up next at once with 5 songs or few
   });
 });
 
-Deno.test("the panel's Clear over 5 songs asks first, and clears on OK", async () => {
+test("the panel's Clear over 5 songs asks first, and clears on OK", async () => {
   const six = [A, B, C, D, A, B];
   await withNode({ status: 200, body: { queue: [], previous: six } }, async (node) => {
     queued(six);
     clearButton.click();
-    doc.frame();
+    doc.animate();
     const confirm = doc.querySelector("#confirm")!;
     assertEquals([confirm.querySelector("p")!.textContent, edits(node).length], ["This removes 6 songs from Up next.", 0]);
     confirm.querySelectorAll("button").find((b) => b.textContent === "Clear")!.click();
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals(edits(node), [{ expect: six, queue: [] }]);
   });
 });
 
-Deno.test("the panel's Clear over 5 songs sends nothing on Cancel", async () => {
+test("the panel's Clear over 5 songs sends nothing on Cancel", async () => {
   const six = [A, B, C, D, A, B];
   await withNode({ status: 200, body: { queue: [], previous: six } }, async (node) => {
     queued(six);
     clearButton.click();
-    doc.frame();
+    doc.animate();
     doc.querySelector("#confirm")!.querySelectorAll("button").find((b) => b.textContent === "Cancel")!.click();
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node).length, doc.querySelector("#confirm")], [0, null]);
   });
+});
+
+test("Clear with an empty Up next sends nothing and asks nothing", async () => {
+  await withNode({ status: 200, body: { queue: [], previous: [] } }, async (node) => {
+    queued([]);
+    clearButton.click();
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), doc.querySelector("#confirm")], [[], null]);
+  });
+});
+
+/* ------------------------------------------------------------ what the panel draws and counts */
+
+/** The player is in `state`, said by an event, and drawn. */
+function playerIs(state: "idle" | "playing"): void {
+  (core.store.player as { state: string }).state = state;
+  core.emit("player");
+  doc.animate();
+}
+
+test("the panel counts its songs: Ready while nothing plays, Next while it does, and the list's foot says the tracks", () => {
+  queued([A, B, A]);
+  const label = () => panel.querySelector(".q-label")!.textContent;
+  const foot = () => panel.querySelector(".loadmore")!.textContent;
+  assertEquals([label(), foot()], ["Ready · 3 songs", "3 tracks"]);
+  playerIs("playing");
+  assertEquals(label(), "Next · 3 songs");
+  queued([A]);
+  assertEquals([label(), foot()], ["Next · 1 song", "1 track"]);
+  playerIs("idle");
+});
+
+test("the panel draws 60 rows at first, and the rest when the end of the list comes into view", () => {
+  const many = Array.from({ length: 61 }, (_, i) => [A, B, C, D][i % 4]!);
+  queued(many);
+  const foot = panel.querySelector(".loadmore")!;
+  assertEquals([panel.querySelectorAll("li").length, foot.textContent], [60, "Showing 60 of 61 · loading more…"]);
+  doc.show(foot);
+  doc.animate();
+  assertEquals([panel.querySelectorAll("li").length, panel.querySelector(".loadmore")!.textContent], [61, "61 tracks"]);
+  queued([]);
+});
+
+test("a marks event draws the heart anew", () => {
+  queued([A, B]);
+  const heart = () => rowAt(0)!.querySelector(".heart-btn")!.classList.contains("on");
+  assertEquals(heart(), false);
+  const t = core.store.tracks.get(A)!;
+  core.store.tracks.set(A, { ...t, marks: ["liked"] });
+  try {
+    core.emit("marks");
+    doc.animate();
+    assertEquals(heart(), true);
+  } finally {
+    core.store.tracks.set(A, t);
+    core.emit("marks");
+    doc.animate();
+  }
+});
+
+test("a compact panel places the menu at the row, and a wide one at the more button", () => {
+  queued([A, B, C]);
+  const list = panel.querySelector(".tlist")!;
+  doc.resize(list, { width: 360, height: 0 });
+  doc.animate();
+  assertEquals(panel.querySelector(".tlist")!.classList.contains("compact"), true);
+  clickedWithMouse(rowAt(1)!);
+  doc.animate();
+  assertEquals([rowAt(1)!.classList.contains("opening"), rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, false]);
+  core.closeMenu();
+  doc.resize(list, { width: 0, height: 0 });
+  doc.animate();
+  assertEquals([panel.querySelector(".tlist")!.classList.contains("compact"), rowAt(1)!.classList.contains("opening")], [false, false]);
+});
+
+/* ------------------------------------------------------------ the row menu's edits */
+
+/** A mouse's click on `el`, with the press and release before it, as a browser gives them. */
+function clickedWithMouse(el: El): void {
+  el.pointer("pointerdown", { pointerType: "mouse", pointerId: 11 });
+  el.pointer("pointerup", { pointerType: "mouse", pointerId: 11 });
+  el.click();
+}
+
+/** Opens the menu of the row at `at` and chooses `label`. */
+function choose(at: number, label: string): void {
+  clickedWithMouse(rowAt(at)!.querySelector(MENU_BUTTON)!);
+  doc.animate();
+  const item = doc.querySelector("#menu")!.querySelectorAll("button").find((b) => b.textContent === label);
+  if (!item) throw new Error("no menu item " + label);
+  item.click();
+}
+
+/** The labels of the menu of the row at `at`. */
+function menuLabels(at: number): string[] {
+  clickedWithMouse(rowAt(at)!.querySelector(MENU_BUTTON)!);
+  doc.animate();
+  const labels = doc.querySelector("#menu")!.querySelectorAll("button").map((b) => b.textContent);
+  core.closeMenu();
+  doc.animate();
+  return labels;
+}
+
+test("a row's menu offers Move to next (but on the first row), Remove, and the moves that have room", () => {
+  queued([A, B, C]);
+  const ours = (at: number) => menuLabels(at).filter((l) => ["Move to next", "Remove from Up next", "Move up (Alt+↑)", "Move down (Alt+↓)"].includes(l));
+  assertEquals([ours(0), ours(1), ours(2)], [
+    ["Remove from Up next", "Move down (Alt+↓)"],
+    ["Move to next", "Remove from Up next", "Move up (Alt+↑)", "Move down (Alt+↓)"],
+    ["Move to next", "Remove from Up next", "Move up (Alt+↑)"],
+  ]);
+  queued([A]);
+  assertEquals(ours(0), ["Remove from Up next"]);
+});
+
+test("the menu's Remove, Move to next and Move down edit Up next by index, on the Up next the menu was opened on", async () => {
+  await withNode({ status: 200, body: { queue: [A, B, A], previous: [A, B, A] } }, async (node) => {
+    queued([A, B, A]);
+    choose(2, "Remove from Up next");
+    await settle();
+    choose(2, "Move to next");
+    await settle();
+    choose(0, "Move down (Alt+↓)");
+    await settle();
+    assertEquals(edits(node), [
+      { expect: [A, B, A], queue: [A, B] },
+      { expect: [A, B, A], queue: [A, A, B] },
+      { expect: [A, B, A], queue: [B, A, A] },
+    ]);
+    assertEquals(toastText(), 'Moved "Song a"');
+  });
+});
+
+test("a remove the node refuses is said, and the row stays", async () => {
+  await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    choose(1, "Remove from Up next");
+    await settle();
+    doc.animate();
+    assertEquals([edits(node).length, toastText(), panel.querySelectorAll(".trow").map((r) => r.dataset.mid)], [1, "Up next changed, try again", [A, B, C]]);
+  });
+});
+
+test("a single song has no moves: Alt+Up and Alt+Down keep the browser's default and send nothing", async () => {
+  await withNode({ status: 200, body: { queue: [A], previous: [A] } }, async (node) => {
+    queued([A]);
+    rowAt(0)!.focus();
+    const up = doc.press("ArrowUp", { altKey: true });
+    const down = doc.press("ArrowDown", { altKey: true });
+    await settle();
+    assertEquals([edits(node), up.defaultPrevented, down.defaultPrevented, rowAt(0)!.querySelector(".handle")!.classList.contains("off")], [[], false, false, true]);
+  });
+});
+
+/* ------------------------------------------------------------ swipe left removes */
+
+const touch = (x: number, y = 20) => ({ pointerType: "touch", pointerId: 7, clientX: x, clientY: y });
+const swipeOf = (at: number) => {
+  const row = rowAt(at)!;
+  return [row.style.getPropertyValue("--swipe-dx"), row.closest("li")!.querySelector(".swipe")!.getAttribute("class"), row.classList.contains("swiping")];
+};
+
+test("a swipe left follows the finger, arms the hint past the threshold, and removes the row when let go", async () => {
+  await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", touch(300));
+    doc.animate(); // the press is drawn: the rows know of the swipe
+    row.pointer("pointermove", touch(250));
+    doc.animate();
+    assertEquals(swipeOf(1), ["-50px", "swipe left", true]);
+    row.pointer("pointermove", touch(100));
+    doc.animate();
+    assertEquals(swipeOf(1), ["-160px", "swipe left armed", true]); // it follows the finger up to 160px
+    row.pointer("pointerup", touch(100));
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), toastText()], [[{ expect: [A, B, C], queue: [A, C] }], 'Removed "Song b"']);
+    assertEquals(panel.querySelectorAll(".trow").map((r) => r.dataset.mid), [A, C]);
+  });
+});
+
+test("a short swipe snaps back, and the click after it does not open the menu; the next tap does", async () => {
+  await withNode({ status: 200, body: { queue: [A, B, C], previous: [A, B, C] } }, (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", touch(300));
+    doc.animate();
+    row.pointer("pointermove", touch(250));
+    row.pointer("pointerup", touch(250));
+    row.click();
+    doc.animate();
+    assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu")], [[], ["", "swipe left", false], null]);
+    row.pointer("pointerdown", touch(300));
+    row.pointer("pointerup", touch(300));
+    row.click();
+    doc.animate();
+    assertEquals(doc.querySelector("#menu") !== null, true);
+    core.closeMenu();
+    doc.animate();
+  });
+});
+
+test("a mostly vertical touch is a scroll: the row does not move and nothing is removed", async () => {
+  await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", touch(300, 20));
+    doc.animate();
+    row.pointer("pointermove", touch(290, 80));
+    row.pointer("pointermove", touch(100, 80)); // the gesture is a scroll for good: going across now moves nothing
+    row.pointer("pointerup", touch(100, 80));
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), swipeOf(1)], [[], ["", "swipe left", false]]);
+  });
+});
+
+test("a swipe the browser takes (pointercancel) snaps back and removes nothing", async () => {
+  await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", touch(300));
+    doc.animate();
+    row.pointer("pointermove", touch(100));
+    row.pointer("pointercancel", touch(100));
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), swipeOf(1)], [[], ["", "swipe left", false]]);
+  });
+});
+
+test("a mouse starts no swipe, and a tap on a row's button, drifting within the slop, stays its click", async () => {
+  await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", { pointerType: "mouse", clientX: 300 });
+    row.pointer("pointermove", { pointerType: "mouse", clientX: 100 });
+    row.pointer("pointerup", { pointerType: "mouse", clientX: 100 });
+    const more = row.querySelector(MENU_BUTTON)!;
+    more.pointer("pointerdown", touch(300));
+    doc.animate();
+    more.pointer("pointermove", touch(295));
+    assertEquals([more.captured, row.captured], [7, null]); // the browser's own capture of a touch, not the row's
+    more.pointer("pointerup", touch(295));
+    more.click();
+    doc.animate();
+    assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu") !== null], [[], ["", "swipe left", false], true]);
+    core.closeMenu();
+    doc.animate();
+  });
+});
+
+test("a swipe can start on a row's button: past the slop the row takes the finger, and removes the row when let go", async () => {
+  await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    const more = row.querySelector(MENU_BUTTON)!;
+    more.pointer("pointerdown", touch(300));
+    doc.animate();
+    more.pointer("pointermove", touch(280)); // past the slop: the row takes the finger from the button
+    const captured = [more.captured, row.captured];
+    row.pointer("pointermove", touch(150)); // the browser now sends it to the row
+    doc.animate();
+    const shown = swipeOf(1);
+    row.pointer("pointerup", touch(150));
+    row.click(); // the browser's click after the swipe
+    await settle();
+    doc.animate();
+    assertEquals([captured, shown], [[null, 7], ["-150px", "swipe left armed", true]]);
+    assertEquals([edits(node), doc.querySelector("#menu")], [[{ expect: [A, B, C], queue: [A, C] }], null]);
+  });
+});
+
+/* ------------------------------------------------------------ drag to reorder */
+
+/** Up next is `hashes`, drawn, and each row tells utsikt it is 60px tall, as a browser's ResizeObserver would. */
+function queuedTall(hashes: string[]): void {
+  queued(hashes);
+  for (const li of panel.querySelectorAll("li")) doc.resize(li, { width: 300, height: 60 });
+  doc.animate();
+}
+
+const handleAt = (at: number) => rowAt(at)!.closest("li")!.querySelector(".handle")!;
+const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
+/** Each row's li classes, in order: where the drag is and where it would land. */
+const marks = () => panel.querySelectorAll("li").map((li) => li.getAttribute("class") ?? "");
+
+test("a drag on a row's handle shows where it lands, and letting go moves it there through the edit route", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    doc.animate();
+    assertEquals([handle.captured, marks()], [9, ["dragging drop", "", ""]]); // where it began, it lands on itself: no line
+    handle.pointer("pointermove", mouse(160)); // past the middles of B (90) and C (150)
+    doc.animate();
+    assertEquals(marks(), ["dragging", "", "drop"]);
+    handle.pointer("pointerup", mouse(160));
+    await settle();
+    doc.animate();
+    assertEquals(edits(node), [{ expect: [A, B, C], queue: [B, C, A] }]);
+    assertEquals([toastText(), panel.querySelectorAll(".trow").map((r) => r.dataset.mid), marks()], ['Moved "Song a"', [B, C, A], ["", "", ""]]);
+  });
+});
+
+test("Esc cancels a drag: nothing moves, and the pointer's letting go does nothing more", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(160));
+    doc.animate();
+    doc.press("Escape");
+    doc.animate();
+    assertEquals(marks(), ["", "", ""]);
+    handle.pointer("pointerup", mouse(160));
+    await settle();
+    doc.animate();
+    assertEquals(edits(node), []);
+  });
+});
+
+test("a drag the browser takes (pointercancel), or one let go where it began, moves nothing", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(160));
+    handle.pointer("pointercancel", mouse(160));
+    doc.animate();
+    handleAt(1).pointer("pointerdown", mouse(90));
+    handleAt(1).pointer("pointermove", mouse(100));
+    handleAt(1).pointer("pointerup", mouse(100));
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), marks()], [[], ["", "", ""]]);
+  });
+});
+
+test("a drag the node refuses is said, and the rows stay as they were", async () => {
+  await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(2);
+    handle.pointer("pointerdown", mouse(150));
+    handle.pointer("pointermove", mouse(20));
+    handle.pointer("pointerup", mouse(20));
+    await settle();
+    doc.animate();
+    assertEquals(edits(node), [{ expect: [A, B, C], queue: [C, A, B] }]);
+    assertEquals([toastText(), panel.querySelectorAll(".trow").map((r) => r.dataset.mid)], ["Up next changed, try again", [A, B, C]]);
+  });
+});
+
+test("the click after a drag opens no menu, and only the main button drags", async () => {
+  await withNode({ status: 200, body: { queue: [B, A, C], previous: [A, B, C] } }, async (node) => {
+    queuedTall([A, B, C]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", { ...mouse(30), button: 2 });
+    assertEquals([handle.captured, marks()], [null, ["", "", ""]]);
+    handle.pointer("pointerup", { ...mouse(30), button: 2 });
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(100));
+    handle.pointer("pointerup", mouse(100));
+    handle.click(); // the browser's click after letting go, at the handle that held the pointer
+    await settle();
+    doc.animate();
+    assertEquals([edits(node), doc.querySelector("#menu")], [[{ expect: [A, B, C], queue: [B, A, C] }], null]);
+  });
+});
+
+test("a single song does not drag: its handle is off and captures nothing", async () => {
+  await withNode({ status: 200, body: { queue: [A], previous: [A] } }, async (node) => {
+    queuedTall([A]);
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    handle.pointer("pointermove", mouse(200));
+    handle.pointer("pointerup", mouse(200));
+    await settle();
+    assertEquals([handle.classList.contains("off"), handle.captured, edits(node), marks()], [true, null, [], [""]]);
+  });
+});
+
+test("near the panel's bottom a drag scrolls it, and the row lands as far as the scroll took it", async () => {
+  await withNode({ status: 200, body: { queue: [B, C, D, A], previous: [A, B, C, D] } }, async (node) => {
+    queuedTall([A, B, C, D]);
+    const scroller = panel.querySelector(".q-scroll")!;
+    Object.assign(scroller, { rect: { x: 0, y: 0, width: 300, height: 200 }, scrollHeight: 1000, clientHeight: 200 });
+    const handle = handleAt(0);
+    handle.pointer("pointerdown", mouse(30));
+    doc.animate(); // the drag is drawn: the list now autoscrolls, and hears where the pointer goes
+    handle.pointer("pointermove", mouse(199)); // to 199 alone, it lands after C (150), not D (210)
+    doc.animate();
+    doc.tick();
+    doc.animate();
+    const scrolled = scroller.scrollTop as number;
+    handle.pointer("pointerup", mouse(199));
+    await settle();
+    doc.animate();
+    assertEquals([scrolled > 11, edits(node)], [true, [{ expect: [A, B, C, D], queue: [B, C, D, A] }]]);
+    scroller.scrollTop = 0;
+  });
+});
+
+/* ------------------------------------------------------------ what is utsikt's stays utsikt's */
+
+test("a submenu from a row's menu (Set energy) stays anchored at the row across each event's redraw, and nothing but utsikt writes on the row", () => {
+  queued([A, B, C]);
+  const more = rowAt(1)!.querySelector(MENU_BUTTON)!;
+  const writes: unknown[] = [];
+  const toggle = more.classList.toggle;
+  (more.classList as { toggle: typeof toggle }).toggle = (...args) => (writes.push(args), toggle(...args));
+  try {
+    choose(1, "Set energy ›");
+    doc.animate();
+    const menu = doc.querySelector("#menu")!;
+    const marked = () => [rowAt(1)!.querySelector(MENU_BUTTON) === more, more.classList.contains("opening"), rowAt(1)!.classList.contains("sel")];
+    assertEquals([menu.querySelector(".mh .t")!.textContent, marked()], ["Energy", [true, true, true]]);
+    for (const event of EVENTS) {
+      core.emit(event);
+      doc.mutated();
+      assertEquals([event, doc.querySelector("#menu") === menu, marked()], [event, true, [true, true, true]]);
+    }
+    core.closeMenu();
+    doc.animate();
+    assertEquals([marked(), writes], [[true, false, false], []]);
+  } finally {
+    (more.classList as { toggle: typeof toggle }).toggle = toggle;
+  }
+});
+
+test("a mouse press after a touch swipe ends it: the click opens the menu, a mouse captures nothing", async () => {
+  await withNode({ status: 200, body: { queue: [A, B, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", touch(300));
+    doc.animate();
+    row.pointer("pointermove", touch(250));
+    row.pointer("pointerup", touch(250)); // a short swipe: no click comes after it
+    doc.animate();
+    const li = row.closest("li")!;
+    li.pointer("pointerdown", { pointerType: "mouse", pointerId: 3, clientX: 10 });
+    const captured = [li.captured, row.captured];
+    li.pointer("pointerup", { pointerType: "mouse", pointerId: 3, clientX: 10 });
+    row.click();
+    doc.animate();
+    await settle();
+    assertEquals([edits(node), captured, doc.querySelector("#menu") !== null], [[], [null, null], true]);
+    core.closeMenu();
+    doc.animate();
+  });
+});
+
+test("the panel's Tab stop is the row's own: lists.js writes no tabindex or _rove on it, and j from the bare page enters at it", () => {
+  queued([A, B, C]);
+  const ul = panel.querySelector("ul.trows")!;
+  const tabs = () => panel.querySelectorAll(".trow").map((r) => r.getAttribute("tabindex"));
+  const drawn = tabs();
+  rowAt(2)!.focus();
+  const unwritten = [tabs(), "_rove" in ul]; // before the draw the focus asks for: lists.js wrote nothing
+  doc.animate();
+  assertEquals([unwritten, tabs()], [[drawn, false], ["-1", "-1", "0"]]);
+  doc.activeElement = null;
+  doc.press("j");
+  assertEquals(active() === rowAt(2), true);
+  doc.activeElement = null;
+});
+
+test("a menu opened before the draw catches up opens at the track's row, found by key, not by an index the draw hasn't drawn", () => {
+  queued([A, B]);
+  (core.store.player as { queue: string[] }).queue = [C, A, B];
+  core.emit("queue"); // the state has [C, A, B]; the page still shows [A, B]
+  clickedWithMouse(rowAt(1)!.querySelector(MENU_BUTTON)!); // B, at 2 in the state, at 1 on the page
+  doc.animate();
+  const menu = doc.querySelector("#menu");
+  assertEquals([menu !== null, menu?.querySelector(".t")?.textContent, rowAt(2)!.dataset.mid, rowAt(2)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, "Song b", B, true]);
+  core.closeMenu();
+  doc.animate();
 });
