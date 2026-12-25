@@ -5,7 +5,7 @@
 Proposed, 2026-12-25. Decided points are Joakim's (984, 986, 1044); the rest is a proposal. Step (a) of the beacon survey: Ludwig question 983, approved in question 984 (step (a) now; step (b), the beacon in its own repository `void-beacon`, when home automation starts). The decisions in question 986 and the clarifications in question 1044 are Joakim's. Issue #276 (the beacon knows nothing about music).
 
 - **Builds on:** ADR-038 (optional packages and the `mdma-plugin` tag, §6.2), #88 (extensible node: optional packages chosen at provisioning).
-- **Amends:** ADR-038 §6.2 ("Provisioning does not install it"): provisioning now offers MDMA's optional packages as checkboxes, unchecked except mdma-bandcamp. ADR-038 §6.4's provisioning item (split `TARGET_PACKAGES`, seed bandcamp only when chosen) is done by this ADR.
+- **Amends:** ADR-038 §6.2 ("Provisioning does not install it"): provisioning now offers MDMA's optional packages as checkboxes, unchecked except mdma-bandcamp. ADR-038 §6.4's provisioning item (split `TARGET_PACKAGES`, seed bandcamp only when chosen) is done by this ADR. ADR-007 §5 and §8 (amended 2026-12-26: every label but an OS label is data, Joakim, 1115).
 
 ## Context
 
@@ -96,9 +96,12 @@ rest = { min_gb = 200 }       # ... or the rest of the disk, at least min_gb
 ```
 
 - It parses into `DataPartition { label: PartitionLabel, mount: MountPath, size: DataSize }`, `DataSize = Fixed { gb } | Rest { min_gb }`; exactly one of `fixed_gb` and `rest`, and unknown fields are refused.
+- A mount is never a system directory, `/home` included: a `nofail` data mount over it, missing or not, could hide `admin`'s SSH keys.
+- `beacon` depends on `mdma-node-profile>=<its current version_revision>` (now `0.67.1_2`, the first with `[[partition]]`), so a beacon never runs with a profile older than its format; `verify-packages.sh` fails when that minimum is missing or stale.
 - The beacon models a mount as `MountPoint = Os(Boot | Root | Var) | Data(DataPartition)`. The OS partitions (boot 512 MB, root 16 GB, var 8 GB, in this order) stay the beacon's own; the data partitions come only from the merged profiles, and stage 2 takes them as its action's input, like stage 5 takes the `NodeInstall`.
 - Layout: the fixed partitions follow the OS partitions, in the order of the profiles (by name) and of their files; the rest partition comes last. With two drives it gets the whole secondary unless the primary is at least 1.5 times its size, as before.
-- Every check that knew a data label (the scan for data on another drive, stage 3's refusal to format an OS partition carrying a data label) uses the labels of the plan's data partitions. A test reads the source of the disk stages and their types: they name no data partition.
+- A profile installed later whose name sorts before the others and that declares a fixed partition puts it before their fixed partitions, so the planned order changes. An already provisioned node then no longer matches its plan and stage 2 refuses it with a layout mismatch (nothing is changed). That is safe, but such a node needs a wipe or a hand migration to take the new profile.
+- Protection does not depend on the profiles (Joakim, Ludwig question 1115; ADR-007 §5, §8 amended): every label but an OS label (`boot`, `root`, `var`) is data. Data on another NVMe stops a run for any such label, `WipeAll` included, and stage 3 never formats an OS partition whose filesystem label is not an OS label. The `WipeAll` confirmation names those labels per drive. A test reads the source of the disk stages and their types: they name no data partition.
 - `mdma.toml` declares exactly the partitions of before: `metadata` (12 GB, `/metadata`), then `music` (rest, at least 200 GB, `/music`). The partition-table, fstab and mount tests run on it with the expected tables of before.
 - Kept as before, and open: `min_gb` is checked only on a single drive, where 0.67.1 checked its 200 GB; a two-drive node is not checked. The boot partition is not counted in the size of the rest partition, as before.
 
