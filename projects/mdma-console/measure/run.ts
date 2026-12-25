@@ -1,7 +1,7 @@
-// One measurement of a node's Up next (#274): connect, refuse, save, measure, restore, disconnect.
-// The node is spoken to over HTTP (the global fetch, at the origin `connect` gives: upnext.ts's ssh
-// tunnel); the page through a `Driver` (upnext.ts drives the console's page in headless Chromium; the
-// tests drive a stub). Files, the log and Ctrl-C come in through `Env`, so the whole run is tested in memory.
+// One measurement of a node's Up next (#274): connect, refuse, save, measure, restore.
+// The node is spoken to over HTTP (the global fetch, at the origin `connect` gives: the node's
+// address from the ssh config, address.ts); the page through a `Driver` (upnext.ts drives the
+// console's page in headless Chromium; the tests drive a stub). Files, the log and Ctrl-C come in through `Env`, so the whole run is tested in memory.
 import type { Drawn, EditAnswer } from "./probe.ts";
 import {
   altMoves,
@@ -38,21 +38,12 @@ export interface Driver {
   calm(): Promise<void>;
 }
 
-/** The way to the node: the origin to speak to it at, whether it went down, and a close (after the restore, on every exit). */
-export interface Connection {
-  /** "http://127.0.0.1:<port>" through upnext.ts's tunnel (the tests: "", for the fake node's paths). */
-  origin: string;
-  /** Why the way went down (ssh's exit and what it said), or null while it is up. */
-  exited(): string | null;
-  close(): Promise<void>;
-}
-
 export interface Env {
   /**
-   * Open the way to the node; a throw if it does not come up. `signal` cuts off the opening: the
-   * first one (before anything is saved or edited) gets Ctrl-C's; the reopening for the restore none.
+   * The origin the node's console answers at ("http://<address>", address.ts; the tests: "", for the
+   * fake node's paths); a throw if it does not answer. Asked first, before anything is saved or edited.
    */
-  connect(signal?: AbortSignal): Promise<Connection>;
+  connect(): Promise<string>;
   /** The node's name: the identity in the files and the messages, never an address. */
   node: string;
   label: string;
@@ -167,40 +158,12 @@ interface Known {
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** The run's environment once the node is reached: `origin` is where it answers (a reopening changes it). */
-type Reached = Env & {
-  origin: string;
-  /** Why the connection went down, or null while it is up. */
-  down(): string | null;
-  /** Close the connection and open a new one; `origin` is then the new one's. */
-  reopen(): Promise<void>;
-};
+/** The run's environment once the node is reached: `origin` is where it answers. */
+type Reached = Env & { origin: string };
 
-/**
- * Measure `env.node`: the samples, or a throw after the queue was put back (or after saying it could
- * not be). The connection is opened first and closed last, after the restore, whatever happened; one
- * that went down during the run is opened again once for the restore.
- */
+/** Measure `env.node`: the samples, or a throw after the queue was put back (or after saying it could not be). */
 export async function measureNode(env: Env): Promise<Result | null> {
-  // null between closing a connection that went down and opening its replacement (which may fail).
-  let connection: Connection | null = await env.connect(env.signal);
-  const reached: Reached = {
-    ...env,
-    origin: connection.origin,
-    down: () => (connection ? connection.exited() : "closed for a reopening that failed"),
-    async reopen() {
-      const old = connection;
-      connection = null;
-      await old?.close();
-      connection = await env.connect();
-      reached.origin = connection.origin;
-    },
-  };
-  try {
-    return await measureReached(reached);
-  } finally {
-    await connection?.close();
-  }
+  return measureReached({ ...env, origin: await env.connect() });
 }
 
 async function measureReached(env: Reached): Promise<Result | null> {
@@ -340,15 +303,6 @@ const LATE_POLL_MS = 250;
 /** Put the saved Up next back from what the node holds now, and check that it holds it and plays as before. */
 async function restore(env: Reached, saved: Hash[], known: Known, state: string, savedFile: string): Promise<void> {
   const failed = (why: string) => new Error("RESTORE FAILED: " + why + "\n  the saved Up next is in " + savedFile + "\n  the harness last set " + known.queue.length + " rows");
-  const wentDown = env.down();
-  if (wentDown) {
-    env.log("the ssh tunnel went down (" + wentDown + "): opening it again for the restore");
-    try {
-      await env.reopen();
-    } catch (e) {
-      throw failed("the ssh tunnel went down (" + wentDown + ") and did not come up again: " + message(e));
-    }
-  }
   let after: PlayerAnswer;
   try {
     if (known.pending) await waitForLateEdit(env, known, known.pending);
@@ -358,8 +312,7 @@ async function restore(env: Reached, saved: Hash[], known: Known, state: string,
     after = await player(env);
     if (!sameQueue(after.queue, saved)) throw new Error("the node's Up next differs from the saved one");
   } catch (e) {
-    const down = env.down();
-    throw failed(message(e) + (down ? " (the ssh tunnel went down: " + down + ")" : ""));
+    throw failed(message(e));
   }
   // The harness only edits Up next; a player that changed did so from elsewhere, but it is said, never passed over.
   if (after.state !== state) throw new Error("Up next is restored (" + saved.length + " rows), but the player is " + after.state + "; it was " + state);

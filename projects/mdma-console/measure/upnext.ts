@@ -7,11 +7,12 @@
 //   deno run … upnext.ts compare <a.json> <b.json>
 //
 // The rows are whatever the console on <node> draws: deploy the branch to measure, then run it.
-// <node> is reached through an ssh tunnel (tunnel.ts): Deno and Chromium speak only to 127.0.0.1.
+// <node> is reached at the address its ssh config gives (`ssh -G <node>`, address.ts): Deno and Chromium
+// speak only to that, over plain HTTP.
 import { altKey, launch, type Page } from "./cdp.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
-import { openTunnel, realTunnel } from "./tunnel.ts";
+import { connect, realAddress } from "./address.ts";
 import { compare, type Hash, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
@@ -76,7 +77,7 @@ async function measure(node: string, label: string, outDir: string, runs: number
   const browsers: (() => Promise<void>)[] = [];
   try {
     const result = await measureNode({
-      connect: (signal) => openTunnel(node, realTunnel(realClock), signal),
+      connect: () => connect(node, realAddress),
       node,
       label,
       cpuThrottle,

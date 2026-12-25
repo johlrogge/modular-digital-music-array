@@ -96,7 +96,8 @@ console-js-check:
 # Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
 # Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
 # `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
-# The node is reached through an ssh tunnel to its console (admin@<host>, port 80 there); Deno and Chromium speak only to 127.0.0.1.
+# The node is reached over plain HTTP at the address its ssh config gives (`ssh -G <host>`, resolved here for --allow-net
+# and again by the harness, which uses no other); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1.
 [group('test')]
 console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags)
     #!/usr/bin/env bash
@@ -107,8 +108,11 @@ console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-m
     out="$PWD/target/measure"
     tmp="${TMPDIR:-/tmp}"
     mkdir -p "$out"
+    address="$(ssh -G {{quote(host)}} | awk '$1 == "hostname" { print $2; exit }')"
+    if [ -z "$address" ]; then echo "error: ssh -G gives no hostname for "{{quote(host)}} >&2; exit 1; fi
+    case "$address" in *:*) address="[$address]" ;; esac
     MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
-        --allow-net=127.0.0.1 --allow-run="$chromium",ssh --allow-env=MDMA_CHROMIUM,PATH,TMPDIR,HOME,USER,SSH_AUTH_SOCK \
+        --allow-net=127.0.0.1,"$address" --allow-run="$chromium",ssh --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
         --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
         projects/mdma-console/measure/upnext.ts measure {{quote(host)}} {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
