@@ -1,42 +1,28 @@
 /// <reference lib="deno.ns" />
-// The Up next measurement's way to the node (measure/address.ts): the node's address from `ssh -G`,
-// the origin the harness uses at it, and the check that the console answers there, with a fake ssh -G.
+// The Up next measurement's way to the node (measure/address.ts): the origin the harness uses at the
+// address node-address.sh gives, and the check that the console answers there.
 import { assertEquals, fakeNode } from "./fakeNode.ts";
-import { type AddressDeps, connect, consoleAnswers, consoleOrigin, type SshConfig, sshHostname } from "../measure/address.ts";
+import { connect, consoleAnswers, consoleOrigin } from "../measure/address.ts";
 
-async function rejects(p: Promise<unknown>): Promise<string> {
+async function rejects(p: Promise<unknown>): Promise<unknown> {
   try {
     await p;
   } catch (e) {
-    return e instanceof Error ? e.message : String(e);
+    return e;
   }
   throw new Error("expected a rejection");
 }
 
-/** ssh -G's output for a host whose config gives `hostname` (as ssh prints it: lower-case keys, the hostname among them). */
-const printed = (hostname: string) => "user admin\nhostname " + hostname + "\nport 22\naddressfamily inet\n";
+const why = async (p: Promise<unknown>) => {
+  const e = await rejects(p);
+  return e instanceof Error ? e.message : String(e);
+};
 
-/** connect's deps: ssh -G answers `config`; the console answers at the origins in `answering`. What was asked is kept. */
-function deps(config: SshConfig | Error, answering: string[] = []) {
-  const asked = { ssh: [] as string[], origins: [] as string[] };
-  const d: AddressDeps = {
-    sshG: async (node) => {
-      asked.ssh.push(node);
-      if (config instanceof Error) throw config;
-      return config;
-    },
-    answers: async (origin) => (asked.origins.push(origin), answering.includes(origin)),
-  };
-  return { d, asked };
+/** A check that the console answers at the origins in `answering`; what it was asked is kept. */
+function answering(...origins: string[]) {
+  const asked: string[] = [];
+  return { asked, answers: async (origin: string) => (asked.push(origin), origins.includes(origin)) };
 }
-
-const ok = (stdout: string): SshConfig => ({ code: 0, stdout, stderr: "" });
-
-Deno.test("the hostname is ssh -G's hostname line, whatever else it prints", () => {
-  assertEquals(sshHostname(printed("192.0.2.7")), "192.0.2.7");
-  assertEquals(sshHostname("hostbasedauthentication no\nhostname 192.0.2.7\n"), "192.0.2.7");
-  assertEquals(sshHostname("user admin\nport 22\n"), null);
-});
 
 Deno.test("the console is at plain HTTP on the address, an IPv6 one in brackets", () => {
   assertEquals(consoleOrigin("192.0.2.7"), "http://192.0.2.7");
@@ -61,48 +47,50 @@ Deno.test("the console answers only with a player answer from GET /api/player", 
   assertEquals(await check("offline"), false);
 });
 
-Deno.test("the node is reached at the address its ssh config gives, once the console answers there", async () => {
-  const { d, asked } = deps(ok(printed("192.0.2.7")), ["http://192.0.2.7"]);
-  assertEquals(await connect("mdma-stage2.local", d), "http://192.0.2.7");
-  assertEquals(asked, { ssh: ["mdma-stage2.local"], origins: ["http://192.0.2.7"] });
-});
-
-Deno.test("a console that does not answer at the address fails the connect, naming the node and the address", async () => {
-  const { d } = deps(ok(printed("192.0.2.7")));
-  assertEquals(await rejects(connect("mdma-stage2.local", d)), "the console on mdma-stage2.local does not answer at http://192.0.2.7 (its address from ssh -G)");
-});
-
-Deno.test("a config with no address for the node fails loudly, and the name is tried nowhere else", async () => {
-  const { d, asked } = deps(ok(printed("mdma-stage2.local")));
-  assertEquals(
-    await rejects(connect("mdma-stage2.local", d)),
-    "ssh -G mdma-stage2.local gives no address for it, only its name, and the console does not answer at http://mdma-stage2.local" +
-      " (a .local name does not resolve for Deno here): give mdma-stage2.local a HostName in the ssh config",
-  );
-  assertEquals(asked.origins, ["http://mdma-stage2.local"]);
-});
-
-Deno.test("a name the config leaves unchanged is used if the console answers at it (a name that resolves)", async () => {
-  const { d } = deps(ok(printed("node.example")), ["http://node.example"]);
-  assertEquals(await connect("node.example", d), "http://node.example");
-});
-
-Deno.test("an ssh -G that fails, prints no hostname or cannot run fails the connect, and nothing is asked of the node", async () => {
-  for (
-    const [config, why] of [
-      [{ code: 255, stdout: "", stderr: "command-line line 0: garbled\n" }, "ssh -G n exited 255: command-line line 0: garbled"],
-      [ok("user admin\n"), "ssh -G n printed no hostname"],
-      [new Error("ssh: not found"), "could not run ssh -G n: ssh: not found"],
-    ] as const
-  ) {
-    const { d, asked } = deps(config);
-    assertEquals(await rejects(connect("n", d)), why);
-    assertEquals(asked.origins, []);
+Deno.test("an address Deno was not allowed is thrown, not taken for a console that is down", async () => {
+  const inner = globalThis.fetch;
+  try {
+    for (const refusal of [new Deno.errors.NotCapable("Requires net access to \"192.0.2.7:80\""), new Deno.errors.PermissionDenied("net")]) {
+      globalThis.fetch = (() => Promise.reject(refusal)) as typeof fetch;
+      assertEquals((await rejects(consoleAnswers("http://192.0.2.7"))) === refusal, true);
+    }
+  } finally {
+    globalThis.fetch = inner;
   }
 });
 
-Deno.test("a node name that is not a host name (an ssh option) is refused before ssh runs", async () => {
-  const { d, asked } = deps(ok(printed("192.0.2.7")), ["http://192.0.2.7"]);
-  assertEquals(await rejects(connect("-oProxyCommand=x", d)), 'not a node name: "-oProxyCommand=x"');
-  assertEquals(asked.ssh, []);
+Deno.test("the node is reached at its address once the console answers there", async () => {
+  const a = answering("http://192.0.2.7");
+  assertEquals(await connect("mdma-stage2.local", "192.0.2.7", a.answers), "http://192.0.2.7");
+  assertEquals(a.asked, ["http://192.0.2.7"]);
+});
+
+Deno.test("a console that does not answer at the address fails the connect, naming the node and the address", async () => {
+  assertEquals(
+    await why(connect("mdma-stage2.local", "192.0.2.7", answering().answers)),
+    "the console on mdma-stage2.local does not answer at http://192.0.2.7 (its address from ssh -G)",
+  );
+});
+
+Deno.test("a config with no address for the node fails loudly, whatever the name's case, and nothing else is tried", async () => {
+  for (const address of ["mdma-stage2.local", "MDMA-Stage2.local"]) {
+    const a = answering();
+    assertEquals(
+      await why(connect("mdma-stage2.local", address, a.answers)),
+      "ssh -G mdma-stage2.local gives no address for it, only its name, and the console does not answer at http://" + address +
+        " (a .local name does not resolve for Deno here): give mdma-stage2.local a HostName in the ssh config",
+    );
+    assertEquals(a.asked, ["http://" + address]);
+  }
+});
+
+Deno.test("a name the config leaves unchanged is used if the console answers at it (a name that resolves)", async () => {
+  assertEquals(await connect("node.example", "node.example", answering("http://node.example").answers), "http://node.example");
+});
+
+Deno.test("an address that could change the URL is refused before anything is asked", async () => {
+  const a = answering("http://192.0.2.7");
+  assertEquals(await why(connect("n", "192.0.2.7/evil", a.answers)), 'not an address for n: "192.0.2.7/evil"');
+  assertEquals(await why(connect("n", "", a.answers)), 'not an address for n: ""');
+  assertEquals(a.asked, []);
 });
