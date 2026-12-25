@@ -908,22 +908,13 @@ pub fn interpret_playlist_entries(
     }
 }
 
-/// Interpret the answer to `ResolveTracks` about `asked` hashes: one entry per hash. An answer
-/// of another length is an error, never a partial result.
+/// Interpret the answer to `ResolveTracks`. Whoever pairs the entries with the hashes asked
+/// checks that there is one per hash.
 pub fn interpret_tracks_resolved(
     response: LibraryResponse,
-    asked: usize,
 ) -> Result<Vec<PlaylistEntry>, ClientError> {
     match response {
-        LibraryResponse::TracksResolved(entries) if entries.len() == asked => Ok(entries),
-        LibraryResponse::TracksResolved(entries) => {
-            Err(ClientError::Protocol(ProtocolError::Internal {
-                message: format!(
-                    "ResolveTracks answered {} entries for {asked} hashes",
-                    entries.len()
-                ),
-            }))
-        }
+        LibraryResponse::TracksResolved(entries) => Ok(entries),
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(ClientError::Protocol(ProtocolError::Internal {
             message: "Unexpected response to ResolveTracks".to_string(),
@@ -1043,6 +1034,15 @@ pub enum ResolveError {
         #[source]
         source: ClientError,
     },
+    /// A batch request (`ResolveTracks`) for `hashes` hashes failed as a whole: the library
+    /// could not be reached, refused the request (a node that predates it), or answered it
+    /// wrongly. It says nothing about any one of the hashes.
+    #[error("cannot resolve {hashes} hashes: the library's batch request failed: {source}")]
+    BatchLookup {
+        hashes: usize,
+        #[source]
+        source: ClientError,
+    },
     /// The library answered with a hash that is not in full form (a legacy
     /// short-hash entity in the index).
     #[error("library returned non-full hash {returned} for {hash}")]
@@ -1066,26 +1066,31 @@ pub enum ResolveError {
 }
 
 impl ResolveError {
-    /// The hash, as given, that failed to resolve.
-    pub fn hash(&self) -> &ContentHash {
+    /// The hash, as given, that failed to resolve; none when a batch request failed.
+    pub fn hash(&self) -> Option<&ContentHash> {
         match self {
             ResolveError::Lookup { hash, .. }
             | ResolveError::NotCanonical { hash, .. }
             | ResolveError::NotInQueue { hash }
             | ResolveError::AmbiguousInQueue { hash }
-            | ResolveError::AmbiguousAcrossQueueAndLibrary { hash, .. } => hash,
+            | ResolveError::AmbiguousAcrossQueueAndLibrary { hash, .. } => Some(hash),
+            ResolveError::BatchLookup { .. } => None,
+        }
+    }
+
+    /// The library's failure, when the library was asked and failed or refused.
+    pub fn library_failure(&self) -> Option<&ClientError> {
+        match self {
+            ResolveError::Lookup { source, .. } | ResolveError::BatchLookup { source, .. } => {
+                Some(source)
+            }
+            _ => None,
         }
     }
 
     /// True when the library could not be reached, as opposed to refusing the hash.
     pub fn is_transport(&self) -> bool {
-        matches!(
-            self,
-            ResolveError::Lookup {
-                source: ClientError::Transport(_),
-                ..
-            }
-        )
+        matches!(self.library_failure(), Some(ClientError::Transport(_)))
     }
 }
 
@@ -1207,7 +1212,7 @@ mod tests {
         };
         let err = resolve_full_hashes(&[ContentHash::new(full("d"))], lookup).unwrap_err();
         assert!(matches!(err, ResolveError::Lookup { .. }));
-        assert_eq!(err.hash(), &ContentHash::new(full("d")));
+        assert_eq!(err.hash(), Some(&ContentHash::new(full("d"))));
     }
 
     #[test]
@@ -1235,6 +1240,12 @@ mod tests {
             source: ClientError::Transport(nng_transport::NngClientError::Nng(nng::Error::Closed)),
         };
         assert!(transport.is_transport());
+        let batch = ResolveError::BatchLookup {
+            hashes: 3,
+            source: ClientError::Transport(nng_transport::NngClientError::Nng(nng::Error::Closed)),
+        };
+        assert!(batch.is_transport());
+        assert_eq!(batch.hash(), None);
     }
 
     #[test]
@@ -1254,7 +1265,7 @@ mod tests {
             lookup,
         )
         .unwrap_err();
-        assert_eq!(err.hash(), &ContentHash::new("unknown"));
+        assert_eq!(err.hash(), Some(&ContentHash::new("unknown")));
         assert!(err.to_string().contains("cannot resolve unknown"), "{err}");
     }
 

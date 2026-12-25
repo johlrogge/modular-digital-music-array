@@ -598,9 +598,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
 /// [`library_failure_status`]; any other refusal (not in the queue, ambiguous in or across the
 /// queue and library, not full) is a 422.
 pub fn resolve_failed(e: ResolveError) -> Reply {
-    let status = match &e {
-        ResolveError::Lookup { source, .. } => library_failure_status(source),
-        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    let status = match e.library_failure() {
+        Some(source) => library_failure_status(source),
+        None => StatusCode::UNPROCESSABLE_ENTITY,
     };
     error_reply(status, e.to_string())
 }

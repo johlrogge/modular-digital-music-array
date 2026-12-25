@@ -13285,12 +13285,17 @@ mod tests {
                         error: EntryError::Unknown { hash: named },
                     },
                     LibraryResponse::Error(ProtocolError::TrackNotFound { hash: also }),
-                ) => assert_eq!((named.as_str(), also.as_str()), (hash.as_str(), hash.as_str())),
+                ) => assert_eq!(
+                    (named.as_str(), also.as_str()),
+                    (hash.as_str(), hash.as_str())
+                ),
                 (
                     PlaylistEntry::Unresolved {
                         error: EntryError::Ambiguous { candidates, .. },
                     },
-                    LibraryResponse::Error(ProtocolError::AmbiguousHash { candidates: also, .. }),
+                    LibraryResponse::Error(ProtocolError::AmbiguousHash {
+                        candidates: also, ..
+                    }),
                 ) => assert_eq!(
                     candidates.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
                     also

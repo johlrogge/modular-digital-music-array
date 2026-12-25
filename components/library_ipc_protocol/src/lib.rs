@@ -936,10 +936,12 @@ impl<'de> Deserialize<'de> for ProtocolError {
 
 impl ProtocolError {
     /// `hash` starts every one of `candidates`, which are different tracks. The
-    /// candidates are sorted, so the text does not depend on the order of the index.
+    /// candidates are sorted, so the text does not depend on the order of the index, and
+    /// each is named once (the index can hold one hash twice, hidden and visible).
     pub fn ambiguous_hash<'a>(hash: &str, candidates: impl IntoIterator<Item = &'a str>) -> Self {
         let mut candidates: Vec<String> = candidates.into_iter().map(str::to_owned).collect();
         candidates.sort();
+        candidates.dedup();
         ProtocolError::AmbiguousHash {
             hash: hash.to_owned(),
             candidates,

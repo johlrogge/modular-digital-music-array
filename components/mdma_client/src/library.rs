@@ -123,12 +123,9 @@ impl LibraryBackend {
         hashes: &[ContentHash],
     ) -> Result<QueueReplaceResolution, ResolveError> {
         resolve_queue_replace(queue, hashes, |batch| {
-            interpret_tracks_resolved(
-                self.request(&LibraryRequest::ResolveTracks {
-                    hashes: batch.to_vec(),
-                })?,
-                batch.len(),
-            )
+            interpret_tracks_resolved(self.request(&LibraryRequest::ResolveTracks {
+                hashes: batch.to_vec(),
+            })?)
         })
     }
 

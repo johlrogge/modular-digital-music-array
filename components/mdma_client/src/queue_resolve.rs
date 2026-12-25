@@ -3,14 +3,15 @@
 //! Adding to the queue resolves against the library's visible tracks
 //! ([`crate::LibraryBackend::resolve_for_playback`]). Removing resolves against
 //! what the queue holds, so an entry whose track has left the library can still
-//! be named, even by a prefix. Both use the library's own prefix matcher,
-//! [`library_projection::resolve_prefix`].
+//! be named, even by a prefix. Both use the library's own prefix matcher: the queue
+//! is indexed once ([`library_projection::PrefixIndex`]), as the library indexes its
+//! catalogue for a batch, so resolving every row of a queue costs one pass over it.
 
 use library_ipc_client::{
     resolved_entry, CanonicalHash, ClientError, ContentHash, NotCanonical, PlaylistEntry,
     ProtocolError, ResolveError, MAX_RESOLVE_TRACKS,
 };
-use library_projection::{resolve_prefix, HashedTrack, Unresolved};
+use library_projection::{HashedTrack, PrefixIndex, Unresolved};
 
 /// A queue entry as a record the library's prefix matcher can resolve against.
 /// It has no title, and a queue entry is never hidden.
@@ -34,15 +35,17 @@ pub(crate) fn queue_entries(queue: &[ContentHash]) -> Vec<QueueEntry<'_>> {
     queue.iter().map(QueueEntry).collect()
 }
 
-/// The canonical hash of the one entry of `entries` that `hash` names.
+/// The canonical hash of the one entry of the indexed queue that `hash` names.
 pub(crate) fn resolve_queue_entry(
-    entries: &[QueueEntry<'_>],
+    queue: &PrefixIndex<'_, QueueEntry<'_>>,
     hash: &ContentHash,
 ) -> Result<CanonicalHash, ResolveError> {
-    let entry = resolve_prefix(entries, hash.as_str()).map_err(|unresolved| match unresolved {
-        Unresolved::NotFound => ResolveError::NotInQueue { hash: hash.clone() },
-        Unresolved::Ambiguous(_) => ResolveError::AmbiguousInQueue { hash: hash.clone() },
-    })?;
+    let entry = queue
+        .resolve(hash.as_str())
+        .map_err(|unresolved| match unresolved {
+            Unresolved::NotFound => ResolveError::NotInQueue { hash: hash.clone() },
+            Unresolved::Ambiguous(_) => ResolveError::AmbiguousInQueue { hash: hash.clone() },
+        })?;
     CanonicalHash::try_from(entry.0.clone()).map_err(|NotCanonical(returned)| {
         ResolveError::NotCanonical {
             hash: hash.clone(),
@@ -59,9 +62,10 @@ pub fn resolve_in_queue(
     hashes: &[ContentHash],
 ) -> Result<Vec<CanonicalHash>, ResolveError> {
     let entries = queue_entries(queue);
+    let index = PrefixIndex::new(&entries);
     hashes
         .iter()
-        .map(|hash| resolve_queue_entry(&entries, hash))
+        .map(|hash| resolve_queue_entry(&index, hash))
         .collect()
 }
 
@@ -146,25 +150,37 @@ pub struct QueueReplaceResolution {
 /// against the queue and, through `resolve_tracks` (one `ResolveTracks` request per
 /// [`MAX_RESOLVE_TRACKS`] hashes), against the library, and the two answers are [`combine`]d.
 /// The first hash that does not resolve fails the lot, and no later batch is sent. A failed
-/// request fails the lot too, naming the first hash of its batch: there is no per-row fallback.
+/// request, or an answer without one entry per hash, fails the lot too
+/// ([`ResolveError::BatchLookup`]): there is no per-row fallback.
 pub(crate) fn resolve_queue_replace(
     queue: &[ContentHash],
     hashes: &[ContentHash],
     mut resolve_tracks: impl FnMut(&[ContentHash]) -> Result<Vec<PlaylistEntry>, ClientError>,
 ) -> Result<QueueReplaceResolution, ResolveError> {
     let entries = queue_entries(queue);
+    let index = PrefixIndex::new(&entries);
     let mut resolved = Vec::with_capacity(hashes.len());
     let mut library_requests = 0;
     for batch in hashes.chunks(MAX_RESOLVE_TRACKS) {
         library_requests += 1;
-        let answers = resolve_tracks(batch).map_err(|source| ResolveError::Lookup {
-            hash: batch[0].clone(),
+        let failed = |source| ResolveError::BatchLookup {
+            hashes: batch.len(),
             source,
-        })?;
+        };
+        let answers = resolve_tracks(batch).map_err(failed)?;
+        if answers.len() != batch.len() {
+            return Err(failed(ClientError::Protocol(ProtocolError::Internal {
+                message: format!(
+                    "ResolveTracks answered {} entries for {} hashes",
+                    answers.len(),
+                    batch.len()
+                ),
+            })));
+        }
         for (hash, entry) in batch.iter().zip(answers) {
             resolved.push(combine(
                 hash,
-                Outcome::of_queue(resolve_queue_entry(&entries, hash)),
+                Outcome::of_queue(resolve_queue_entry(&index, hash)),
                 Outcome::of_library(resolved_entry(hash, entry)),
             )?);
         }
@@ -202,7 +218,7 @@ mod tests {
         let queue = [full("a")];
         let err = resolve_in_queue(&queue, &[full("c")]).unwrap_err();
         assert!(matches!(err, ResolveError::NotInQueue { .. }), "{err}");
-        assert_eq!(err.hash(), &full("c"));
+        assert_eq!(err.hash(), Some(&full("c")));
     }
 
     #[test]
@@ -365,8 +381,10 @@ mod tests {
     fn a_stale_queue_entry_the_library_lacks_resolves_to_the_queue_entry() {
         let queue = [full("a")];
         let entries = queue_entries(&queue);
-        let queue_side =
-            Outcome::of_queue(resolve_queue_entry(&entries, &ContentHash::new("aaaa")));
+        let queue_side = Outcome::of_queue(resolve_queue_entry(
+            &PrefixIndex::new(&entries),
+            &ContentHash::new("aaaa"),
+        ));
         let library_side = Outcome::of_library(Err(library_not_found()));
         let got = combine(&ContentHash::new("aaaa"), queue_side, library_side);
         assert_eq!(got.unwrap(), canonical("a"));
@@ -412,7 +430,7 @@ mod tests {
         let queue = [full("a")];
         let err = resolve_in_queue(&queue, &[full("a"), ContentHash::new("dead"), full("e")])
             .unwrap_err();
-        assert_eq!(err.hash(), &ContentHash::new("dead"));
+        assert_eq!(err.hash(), Some(&ContentHash::new("dead")));
     }
 
     // ---- resolving a whole queue in batches ----
@@ -488,7 +506,7 @@ mod tests {
         let entries = queue_entries(queue);
         combine(
             hash,
-            Outcome::of_queue(resolve_queue_entry(&entries, hash)),
+            Outcome::of_queue(resolve_queue_entry(&PrefixIndex::new(&entries), hash)),
             Outcome::of_library(library_ipc_client::resolve_full_hash(hash, |h| {
                 get_track(tracks, h)
             })),
@@ -526,13 +544,17 @@ mod tests {
             },
             // a legacy short-hash entity
             visible("9fb4105e"),
+            // one hash hidden and visible, next to another under the prefix `cc`
+            LibraryTrack {
+                deleted: true,
+                ..visible(full("c").as_str())
+            },
+            visible(full("c").as_str()),
+            visible(with_prefix("cc", 'd')),
         ];
         let stale = ContentHash::new(with_prefix("c0", '1'));
-        let queues: [Vec<ContentHash>; 3] = [
-            vec![],
-            vec![full("a"), full("f")],
-            vec![stale, full("d")],
-        ];
+        let queues: [Vec<ContentHash>; 3] =
+            [vec![], vec![full("a"), full("f")], vec![stale, full("d")]];
         let cases = [
             ("found in full", full("a").as_str().to_owned()),
             ("found by prefix", "aaaa".to_owned()),
@@ -545,6 +567,7 @@ mod tests {
             ("not canonical", "9fb4".to_owned()),
             ("only in the queue", full("f").as_str().to_owned()),
             ("different tracks in queue and library", "c0".to_owned()),
+            ("one hash twice among the candidates", "cc".to_owned()),
         ];
         for queue in &queues {
             for (case, hash) in &cases {
@@ -582,6 +605,16 @@ mod tests {
             Err(ResolveError::AmbiguousAcrossQueueAndLibrary { .. })
         ));
         assert!(batched(&queues[1], &tracks, &full("f")).is_ok());
+        match batched(none, &tracks, &ContentHash::new("cc")) {
+            Err(ResolveError::Lookup {
+                source: ClientError::Protocol(ProtocolError::AmbiguousHash { candidates, .. }),
+                ..
+            }) => assert_eq!(
+                candidates,
+                [full("c").as_str().to_owned(), with_prefix("cc", 'd')]
+            ),
+            other => panic!("expected AmbiguousHash, got {other:?}"),
+        }
     }
 
     /// `n` distinct full hashes.
@@ -646,14 +679,42 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(calls, 1);
-        assert_eq!(err.hash(), &queue[0]);
+        // The batch failed, not one of its tracks.
+        assert_eq!(err.hash(), None);
         assert!(matches!(
             err,
-            ResolveError::Lookup {
+            ResolveError::BatchLookup {
+                hashes: 3,
                 source: ClientError::Protocol(ProtocolError::InvalidRequest { .. }),
-                ..
             }
         ));
+        assert!(err.to_string().contains("3 hashes"), "{err}");
+    }
+
+    #[test]
+    fn an_answer_without_an_entry_per_hash_fails_the_batch() {
+        let queue = many(3);
+        for answered in [2, 4] {
+            let err = resolve_queue_replace(&queue, &queue, |_| {
+                Ok(many(answered)
+                    .into_iter()
+                    .map(|h| PlaylistEntry::Track {
+                        hash: CanonicalHash::try_from(h).unwrap(),
+                    })
+                    .collect())
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ResolveError::BatchLookup {
+                        hashes: 3,
+                        source: ClientError::Protocol(ProtocolError::Internal { .. }),
+                    }
+                ),
+                "{answered}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -669,6 +730,6 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(calls, 1);
-        assert_eq!(err.hash(), &ContentHash::new("sha256:dead"));
+        assert_eq!(err.hash(), Some(&ContentHash::new("sha256:dead")));
     }
 }
