@@ -96,3 +96,18 @@ p95 in ms at 60 / 967 / 1,000 / 10,000 rows, cpu 1 (JSON: `target/measure/upnext
 | view Alt-move | 240.6 / 95.8 / 98.5 / 102.0 |
 
 No fast samples remain (none under 40% of its median); a slow tail does (a few samples 2.5x the median, mostly at cpu 4). At cpu 4 every p95 is over 16 ms (panel 58–630, view 342–1,635). The utsikt panel's no-change is near 16 ms; its one-row change and Alt-move are 2–4x over, and so is the DOM view, by 5–15x.
+
+## The panel's one-row edit profiled (2026-12-25, Ludwig question 1063; devops, stage2, `#/settings` with the full player open)
+
+About 39 ms of work per one-row edit at 967 rows (harness median 34 ms):
+
+- utsikt's reconcile, about 13.7 ms, in **two** draws of about 6.9 ms. The second draw is ours and changes no DOM: each row watches its size (`measure: true` in `upNext.ts`, the watch in `trackRow.ts`, for a drag's drop place), a new row's ResizeObserver reports at once, `update` stores the height on `row-resized`, and the unchanged state is drawn again.
+- Our row views, about 1.9 ms (every row's view is built on every draw).
+- core.js's edit path, about 1.8 ms (`editQueue` → `applyQueue` → the `queue` listeners: the player bar's `render`, `updateCounts`, `syncPanels`). Its `$$` is 0.35 ms here; the 12 ms seen before was the same query over `#/queue`'s much larger DOM, which S2 shrinks.
+- Style, layout and paint, about 23 ms (style 1 ms for the new row's 71 elements; layout 7.3 ms for 140 of 2,969 objects; paint 7.3 ms). The changed row really changes, so memo can't remove this.
+
+At 10,000 rows the panel still draws about 60 rows; the extra 4–5 ms is O(n) work on every `queue` event: `syncPanels` (`synced()` copies and maps every hash, `update` and `view` run `rowKeys` over all of them, `Object.fromEntries` over the heights).
+
+Estimated: memo (utsikt v0.20.0) saves about 14 ms; dropping the second draw about 7 ms (less once memo is in); making the sync incremental about 3 ms at 10,000 rows. What remains, about 23 ms, is native work on the changed row.
+
+Files: the session's scratchpad `profile-panel/` (122 CPU profiles, 20 traces, the served JS the lines refer to).
