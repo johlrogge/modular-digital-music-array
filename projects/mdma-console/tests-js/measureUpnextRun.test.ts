@@ -40,10 +40,11 @@ type Hooks = {
   hangDraw?: (n: number) => boolean;
   drew?: () => boolean;
   /**
-   * For Alt-move `n`, the ms (on the fake clock) after which its edit reaches the node: the page has
-   * answered it by then, not taken, with its Up next as it was (the probe's old 10 s wait at 967 rows).
+   * For Alt-move `n`, the ms (on the fake clock) after which the node replaces Up next with it: the
+   * page has its answer by then, a refusal (a 502: the console gave up on playback's answer), and
+   * its Up next is as it was. The probe answers that as not taken.
    */
-  slowAltMove?: (n: number) => number | undefined;
+  refusedAltMoveLands?: (n: number) => number | undefined;
   onCalm?: (n: number) => void;
 };
 const never = <T>() => new Promise<T>(() => {});
@@ -116,10 +117,10 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
       const to = key === "ArrowUp" ? at - 1 : at + 1;
       const next = queue.slice();
       [next[at], next[to]] = [next[to], next[at]];
-      const slow = hooks.slowAltMove?.(++altMoves);
-      if (slow === undefined) return post(queue, next, true);
+      const lands = hooks.refusedAltMoveLands?.(++altMoves);
+      if (lands === undefined) return post(queue, next, true);
       const expect = queue.slice();
-      clock.at(slow, () => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }));
+      clock.at(lands, () => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }));
       return Promise.resolve({ ok: false, queue: queue.slice(), ms: null });
     },
     firstDraw: draw,
@@ -246,11 +247,11 @@ Deno.test("an edit that landed on the node but never answered the page is restor
   }
 });
 
-Deno.test("an Alt-move the page gave up on says how its Up next differs, keeps the samples so far, and is restored from where it landed", async () => {
+Deno.test("an Alt-move refused with a 502 that lands later says how Up next differs, keeps the samples so far, and is restored from where it landed", async () => {
   const { node, live } = queueNode();
   try {
     const clock = fakeClock();
-    const page = stubPage({ slowAltMove: (n) => (n === 1 ? 20 : undefined) }, clock);
+    const page = stubPage({ refusedAltMoveLands: (n) => (n === 1 ? 20 : undefined) }, clock);
     const { env: e, files, log } = env(page, { lateEditMs: 300, clock });
     const why = await rejects(measureNode(e));
     // Not "has 4 rows, expected 4": what differs, and that it is still the queue from before.

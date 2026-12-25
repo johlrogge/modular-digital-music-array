@@ -31,7 +31,7 @@ const args = (...v: unknown[]) => v.map((x) => JSON.stringify(x)).join(",");
  * The console's page at `origin` in `page`, driven through the probe. No call has a deadline of its
  * own: the run bounds each one with the same timeout (run.ts, CALL_TIMEOUT_MS).
  */
-export async function pageDriver(page: Page, origin: string, cpuThrottle: number): Promise<Driver> {
+async function pageDriver(page: Page, origin: string, cpuThrottle: number): Promise<Driver> {
   const call = <T>(expr: string) => page.evaluate<T>("window.__upnext." + expr);
   if (cpuThrottle !== 1) await page.send("Emulation.setCPUThrottlingRate", { rate: cpuThrottle });
   await page.send("Page.enable");

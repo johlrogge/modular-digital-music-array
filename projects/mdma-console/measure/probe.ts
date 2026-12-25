@@ -146,6 +146,8 @@ export async function installProbe(): Promise<string> {
           } catch (e) {
             reject(e);
           } finally {
+            ch.port1.close(); // the channel is done: an open port would keep a test's event loop alive
+            ch.port2.close();
             gate.release(); // never left held: the page's answers and events would wait for good
           }
         };
@@ -154,28 +156,43 @@ export async function installProbe(): Promise<string> {
     });
 
   // An edit's sample starts when its answer's body has been read: what follows, to the paint, is
-  // the console applying the queue (applyQueue, the "queue" event, the rows). It says whether the
-  // node took the edit (a 2xx answer).
-  type Answered = Drawn & { took: boolean };
-  let armed: ((d: Answered) => void) | null = null;
+  // the console applying the queue (applyQueue, the "queue" event, the rows). Its outcome says
+  // whether the node took the edit (a 2xx answer); an edit whose request failed (no answer at all)
+  // ends it with the error, so a wait for it never hangs.
+  type Outcome = { drawn: Drawn; took: boolean } | { error: string };
+  let armed: ((o: Outcome) => void) | null = null;
+  let editsSent = 0;
   const fetch1 = w.fetch;
   w.fetch = async (...args: Any[]) => {
-    const res = await fetch1(...args);
     const url = String(args[0] instanceof Request ? args[0].url : args[0]);
-    if (url.includes("/api/queue/edit")) {
+    const isEdit = url.includes("/api/queue/edit");
+    if (isEdit) editsSent++;
+    let res: Any;
+    try {
+      res = await fetch1(...args);
+    } catch (e) {
+      const done = isEdit ? armed : null;
+      if (done) {
+        armed = null;
+        done({ error: "the edit got no answer: " + String(e) });
+      }
+      throw e;
+    }
+    if (isEdit) {
       const text = res.text.bind(res);
       res.text = async () => {
         const body = await text();
         const done = armed;
         armed = null;
-        if (done) sample(() => {}).then((d) => done({ ...d, took: res.ok }));
+        if (done) sample(() => {}).then((drawn) => done({ drawn, took: res.ok }));
         return body;
       };
     }
     return res;
   };
-  const arm = () => new Promise<Answered>((r) => (armed = r));
-  let keyedDrawn: Promise<Answered> | null = null;
+  const arm = () => new Promise<Outcome>((r) => (armed = r));
+  let keyedOutcome: Promise<Outcome> | null = null;
+  let sentBeforeKey = 0;
 
   const edit = async (expect: string[], next: string[]) => {
     if (!same(store.player.queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
@@ -197,9 +214,9 @@ export async function installProbe(): Promise<string> {
     async timedEdit(expect, next) {
       const timed = arm();
       const ok = await edit(expect, next);
-      const d = ok ? await timed : null;
+      const o = ok ? await timed : null;
       armed = null;
-      return answer(ok, d);
+      return answer(ok, o && "drawn" in o ? o.drawn : null);
     },
     // A first draw: the Up next view mounted anew, as opening it does (the router's own render).
     firstDraw() {
@@ -215,16 +232,25 @@ export async function installProbe(): Promise<string> {
       return row.contains(document.activeElement);
     },
     armKey() {
-      keyedDrawn = arm();
+      sentBeforeKey = editsSent;
+      keyedOutcome = arm();
     },
-    // No deadline of its own: the harness bounds every page call with one timeout (run.ts), and an
-    // edit of a long Up next takes the node seconds to answer (#279: a library request per row).
+    // Called once the key was handled: DevTools answers a key event after the page's handlers ran,
+    // and the row's handler starts its edit's request at once. No deadline of its own: the harness
+    // bounds every page call with one timeout (run.ts), and an edit of a long Up next takes the
+    // node seconds to answer (#279: a library request per row).
     async keyed() {
-      if (!keyedDrawn) throw new Error("armKey first");
-      const d = await keyedDrawn;
-      keyedDrawn = null;
+      const outcome = keyedOutcome;
+      keyedOutcome = null;
+      if (!outcome) throw new Error("armKey first");
+      if (editsSent === sentBeforeKey) {
+        armed = null;
+        throw new Error("the key sent no edit: no POST /api/queue/edit started while it was handled");
+      }
+      const o = await outcome;
+      if ("error" in o) throw new Error(o.error);
       // The edit's own continuation ran before the paint that ended the sample.
-      return answer(d.took, d);
+      return answer(o.took, o.drawn);
     },
     // Between samples: no request in flight, then a frame and 50 ms, twice in a row, so one sample's
     // aftermath (a Recently played page, a refetched player) never lands in the next.

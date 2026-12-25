@@ -166,7 +166,6 @@ export function queueDifference(got: Hash[], want: Hash[]): string {
   let last = Math.max(got.length, want.length) - 1;
   while (last > first && got[last] === want[last]) last--;
   const end = Math.min(last, first + NAMED_ROWS - 1);
-  if (first >= got.length && first >= want.length) return length;
   const names = (q: Hash[]) => q.slice(first, end + 1).map(shortHash).join(", ") || "nothing";
   const one = first === end;
   const rows = (one ? "row " + first + " holds " : "rows " + first + "-" + end + " hold ") + names(got) + " where " + names(want) + (one ? " was" : " were") + " expected";

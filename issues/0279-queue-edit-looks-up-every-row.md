@@ -8,4 +8,6 @@ status: open
 
 Found by #274's measurement, whose 10,000-row step can't finish while an edit takes longer than its 120 s call timeout.
 
-Done when an edit's cost does not grow with a request per row (for example: resolve only the hashes that are not already in Up next, or one batch request), measured on stage2 at 967 and 10,000 rows.
+A fix must keep what `combine` checks (`components/mdma_client/src/queue_resolve.rs`): a hash that names one track in Up next and another in the library is refused (`AmbiguousAcrossQueueAndLibrary`), so the queue alone can't answer for a prefix. For example: a full canonical hash already in Up next needs no lookup (it can name nothing else), while a prefix still asks both; or the library answers all the hashes in one batch request.
+
+Done when an edit's cost does not grow with a request per row, measured on stage2 at 967 and 10,000 rows, and the ambiguity check still holds (its tests pass).
