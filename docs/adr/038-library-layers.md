@@ -8,7 +8,7 @@ Proposed, 2026-11-27 (Joakim decided the direction).
 - **Builds on:** ADR-004 (one fold), ADR-018/ADR-020 (source identity), ADR-022 (build-time client facts), ADR-035 (services write facts through the library).
 - **Follow-ups (not decided here, open questions for Joakim):** promotion on purchase; explore playlists; the explore fetch cache and playback; the recordings pipeline (formerly "mixes", ADR-039).
 - **Amended by ADR-039 (proposed):** §1.1, §2, §3.1, §3.2, §3.4, §6.2, §6.5.2, §6.5.3, §6.5.7, §6.5.8 and open question 4. The "mixes" layer is renamed "recordings".
-- **Amended by ADR-071 (accepted):** §6.2 (provisioning offers the optional packages, unchecked except mdma-bandcamp) and §6.4 (the provisioning item is done: node profiles).
+- **Amended by ADR-071 (proposed; decided points are Joakim's, 984, 986, 1044, the rest is a proposal):** §6.2 (provisioning offers the optional packages, unchecked except mdma-bandcamp) and §6.4 (the provisioning item is done: node profiles).
 
 ## Context
 

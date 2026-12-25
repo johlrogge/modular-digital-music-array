@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-25 (Joakim). Step (a) of the beacon survey: Ludwig question 983, approved in question 984 (step (a) now; step (b), the beacon in its own repository `void-beacon`, when home automation starts). The decisions in question 986 and the clarifications in question 1044 are Joakim's. Issue #276 (the beacon knows nothing about music).
+Proposed, 2026-12-25. Decided points are Joakim's (984, 986, 1044); the rest is a proposal. Step (a) of the beacon survey: Ludwig question 983, approved in question 984 (step (a) now; step (b), the beacon in its own repository `void-beacon`, when home automation starts). The decisions in question 986 and the clarifications in question 1044 are Joakim's. Issue #276 (the beacon knows nothing about music).
 
 - **Builds on:** ADR-038 (optional packages and the `mdma-plugin` tag, §6.2), #88 (extensible node: optional packages chosen at provisioning).
 - **Amends:** ADR-038 §6.2 ("Provisioning does not install it"): provisioning now offers MDMA's optional packages as checkboxes, unchecked except mdma-bandcamp. ADR-038 §6.4's provisioning item (split `TARGET_PACKAGES`, seed bandcamp only when chosen) is done by this ADR.
@@ -50,6 +50,7 @@ The pure component `node_profile` parses and merges. Packages, services, users a
 
 - zero profiles (986: refused before any disk is touched; the form is not even shown and the drives are not read);
 - one profile name twice;
+- a user the beacon creates itself (`admin`), passed to the merge as reserved;
 - one user declared with other groups or another shell;
 - a package required by one profile and optional in another;
 - one optional package declared differently (pre-checked, or its services).
@@ -60,13 +61,21 @@ S3 adds the partition refusals (one label claimed twice, a mount claimed twice, 
 
 - The provisioning form posts the chosen optional packages; the merged profile and the choice give a `NodeInstall`: packages, services, users, repository files. A choice the profiles do not offer is refused.
 - `build_provisioning_plan` takes the `NodeInstall` as an argument (the seam of #57, like the hardware), and stage 5 gets it as its action's input, never as a global.
-- Stage 5 keeps only the base system: the `admin` account (SSH keys, console password, wheel sudo), the Void base packages, the base services (`agetty-ttyAMA10`, `socklog-unix`, `sshd`, `dhcpcd`, `dbus`, `avahi-daemon`, and `wpa_supplicant` with wifi), networking, sshd, wifi and boot. It names no MDMA package, service, user, path or repository; a test reads its source to keep it so. A profile may not declare `admin`.
+- Stage 5 keeps only the base system: the `admin` account (SSH keys, console password, wheel sudo), the Void base packages, the base services (`agetty-ttyAMA10`, `socklog-unix`, `sshd`, `dhcpcd`, `dbus`, `avahi-daemon`, and `wpa_supplicant` with wifi), networking, sshd, wifi and boot. It names no MDMA package, service, user, path or repository; a test reads its source to keep it so.
 
 ### 5. MDMA's profile equals the system of before
 
 `mdma.toml` with the defaults installs exactly the former `TARGET_PACKAGES`, enables the former services, creates the `mdma` user as before and writes the same `/etc/xbps.d/10-mdma.conf`. Tests in memory compare them with the former constants, kept as literals. mdma-bandcamp is optional and pre-checked; mdma-usb, mdma-share and mdma-capture are optional and unchecked (they stay installable later from the console's Updates page, ADR-038 §6.2).
 
-### 6. The image checks it has a profile
+### 6. The beacon's self-update updates the profiles too
+
+`beacon` depends on `mdma-node-profile` without a version, so updating `beacon` alone never pulls a newer profile onto an SD card. The beacon's self-update updates `beacon` and every installed package that owns a file in the profiles directory (`xbps-query -o '<dir>/*'`), so the beacon still names no profile package; its dry run notices a profile-only update. A failed query stops the update.
+
+### 7. Packages fail loudly
+
+What stage 5 did and checked now lives in INSTALL scripts. A step there that the beacon used to check exits nonzero with a message on stderr (`<package>: ...`), so xbps reports the install as failed: mdma-audio's WirePlumber drop-in link, and mdma-bandcamp's default `bandcamp.conf`.
+
+### 8. The image checks it has a profile
 
 `verify-packages.sh` fails when `beacon` depends on no package that ships `usr/share/beacon/profiles.d/*.toml`, and the SD image build fails when its platform rootfs has no profile.
 
@@ -84,7 +93,7 @@ S3 adds the partition refusals (one label claimed twice, a mount claimed twice, 
 
 ## Consequences
 
-- `beacon` depends on `mdma-node-profile`. A beacon without a usable profile shows why and offers no form.
+- `beacon` depends on `mdma-node-profile`. A beacon without a usable profile shows why and offers no form; a post is answered 503 with that page (and the drives-changed and layout refusals 409).
 - The packaging contract gains `no_service=yes` for a package without a runit service.
 - Each package owns what it needs on the node; a package not chosen leaves nothing behind (no `/music/downloads` without mdma-bandcamp).
 - Later slices of #276: partitions in the profile (S3); `welcome-to-<name>` as a build parameter of the beacon image.
