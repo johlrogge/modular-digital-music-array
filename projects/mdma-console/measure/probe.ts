@@ -29,7 +29,7 @@
 // asks GET /api/player and draws the queue from that answer, and when that lands before the edit's
 // own answer, the edit's answer changes nothing and the sample holds no redraw. So the gate is held
 // from the moment a timed edit is sent, letting through only that edit's answer.
-import type { Place, Target } from "./upnextPlan.ts";
+import type { DrawnRow, Place, Target } from "./upnextPlan.ts";
 
 /** What the probe answers for a queue edit. */
 export interface EditAnswer {
@@ -68,6 +68,8 @@ export interface Probe {
   armKey(): void;
   keyed(): Promise<EditAnswer>;
   calm(): Promise<void>;
+  /** The rows the shown target draws, by their Up next index (`data-at`) and track (`data-mid`). */
+  drawnRows(): DrawnRow[];
 }
 
 /** The gate, as the probe uses it (`window.__gate`). */
@@ -213,11 +215,13 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   const store = core.store;
   const EDIT_PATH = "/api/queue/edit";
   // The queue view's rows box (queue.js): drawn on #/queue, and on no route the panel is measured on.
-  const QUEUE_VIEW = "#view .qview";
+  const QUEUE_VIEW = places.view.rows;
   // Paints in a row with no change and no frame callback left, before a sample ends.
   const QUIET_FRAMES = 2;
   // Paints a sample may take before its target is called never settling; and a `show`, before its page is called not there.
   const MAX_FRAMES = 1000;
+  // How long the full player's opening or closing may take (app.css: .32 s at most) before a show fails.
+  const TRANSITIONS_MS = 5000;
   const same = (a: string[], b: string[]) => a.length === b.length && a.every((h, i) => h === b[i]);
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const nextPaint = () => new Promise<void>((r) => gate.afterPaint(r));
@@ -228,7 +232,11 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     return places[target];
   };
   const region = () => document.querySelector(place().region) as Element | null;
-  const drew = () => !!lists.rowAt(region(), 0);
+  // Up next's own rows in the target (Place.rows): never Recently played's, below the view's.
+  const rowsBox = () => document.querySelector(place().rows) as Element | null;
+  const drew = () => !!rowsBox() && !!lists.rowAt(rowsBox(), 0);
+  // The rows' markup, as lists.js rowAt finds one: an <li data-at> holding a `.trow[data-mid]`.
+  const DRAWN_ROW = "li[data-at] .trow[data-mid]";
 
   // One sample of the target (see the header): hold the gate, watch the region and the frame
   // callbacks, run `start`, end at the paint after the last of what it caused. Whether Up next's
@@ -349,18 +357,47 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   };
   const answer = (ok: boolean, d: Drawn | null): EditAnswer => ({ ok, queue: store.player.queue.slice(), ms: d ? d.ms : null, changed: d ? d.changed : null, framed: d ? d.framed : null });
 
+  // Whether `e` is shown: neither hidden nor see-through (checkVisibility). An element with
+  // `display: contents` has no box of its own, and Chromium's checkVisibility is false for it
+  // whatever is shown (the spec's first step: no associated box). The panel is one (app.css
+  // `.q-panel`): its rows are drawn in its parent's box and inherit its visibility, so it is shown
+  // when its own visibility is visible and its parent is shown.
+  const isShown = (e: Element): boolean => {
+    const style = getComputedStyle(e);
+    if (style.display !== "contents") return e.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+    return style.visibility === "visible" && e.parentElement !== null && isShown(e.parentElement);
+  };
   // Whether the page is where `t` is measured: its route, its region drawn and shown or hidden (a
   // closed player is hidden and see-through), the queue view drawn or not, and the player as the place says.
   const misplaced = (t: Target): string | null => {
     const p = places[t];
     const player = document.querySelector("#player");
-    const box = document.querySelector(p.region) as Any;
+    const box = document.querySelector(p.region);
     if (location.hash !== p.route) return "the page is at " + location.hash + ", not " + p.route;
     if (!box) return p.region + " is not on the page";
-    if (box.checkVisibility({ visibilityProperty: true, opacityProperty: true }) !== p.shown) return p.region + (p.shown ? " is not shown" : " is shown");
+    if (isShown(box) !== p.shown) return p.region + (p.shown ? " is not shown" : " is shown");
     if (!!document.querySelector(QUEUE_VIEW) !== p.queueView) return "the queue view is " + (p.queueView ? "not " : "") + "drawn on " + p.route;
     if (!player || player.classList.contains("open") !== (p.player === "open")) return "the full player is not " + p.player;
     return null;
+  };
+  // The full player's opening or closing transitions (app.css `.player`, `.scrim`: transform and
+  // opacity), waited out before the page is checked: right after the click the player is still at
+  // opacity 0, and no sample may run while it fades. Bounded by time, not by frames: they come as
+  // fast as the browser draws them here (cdp.ts), so a count of frames is no measure of time. null
+  // once none runs; else what still runs after TRANSITIONS_MS, to fail the show with. A finished
+  // transition leaves getAnimations(); so does a cancelled one (its class changed back), and the
+  // check after this one finds the page as that left it.
+  const transitionsEnded = async (els: Element[]): Promise<string | null> => {
+    const t0 = performance.now();
+    for (;;) {
+      const running = els.flatMap((e) => e.getAnimations());
+      if (!running.length) return null;
+      if (performance.now() - t0 >= TRANSITIONS_MS) {
+        const what = running.map((a: Any) => a.transitionProperty ?? a.animationName ?? a.id);
+        return "the full player's transitions (" + what.join(", ") + ") were still running after " + TRANSITIONS_MS / 1000 + " s";
+      }
+      await nextPaint();
+    }
   };
   const click = (selector: string) => {
     const el = document.querySelector(selector) as HTMLElement | null;
@@ -380,7 +417,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     // with the bar's now-playing area, as a user does (player.js). An idle node's player does not
     // open (openPlayer refuses it), and the harness measures idle nodes too: there it sets the classes
     // openPlayer sets, and says so (the note, for the log). Then the opening's or closing's
-    // transitions are let end.
+    // transitions are let end (transitionsEnded) before the page is checked.
     async show(t) {
       const p = places[t];
       const player = document.querySelector("#player") as Any;
@@ -405,10 +442,11 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
           note = "opened the full player with its classes (#player.open, #scrim.on): the node is idle, and player.js's openPlayer refuses an idle player";
         }
       }
+      const running = await transitionsEnded([player, scrim]);
+      if (running) throw new Error("could not show " + t + ": " + running);
       for (let i = 0; i < MAX_FRAMES && misplaced(t); i++) await nextPaint();
       const why = misplaced(t);
       if (why) throw new Error("could not show " + t + ": " + why);
-      await Promise.all([player, scrim].flatMap((e) => e.getAnimations()).map((a: Any) => a.finished));
       return note;
     },
     async edit(expect, next) {
@@ -430,7 +468,8 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     // A redraw with nothing changed: what every "player" event (a mute, a state change) asks of Up next.
     noChange: () => sample(() => core.emit("player")),
     focusRow(at) {
-      const row = lists.rowAt(region(), at);
+      const box = rowsBox();
+      const row = box && lists.rowAt(box, at);
       if (!row) return false;
       row.focus({ preventScroll: true });
       return row.contains(document.activeElement);
@@ -455,6 +494,14 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       if ("error" in o) throw new Error(o.error);
       // The edit's own continuation ran before the paints that ended the sample.
       return answer(o.took, o.drawn);
+    },
+    drawnRows() {
+      const box = rowsBox();
+      if (!box) throw new Error("no " + target + " rows to read: " + place().rows + " is not on the page");
+      return [...box.querySelectorAll<HTMLElement>(DRAWN_ROW)].map((row) => ({
+        at: Number((row.closest("li[data-at]") as HTMLElement).dataset.at),
+        hash: row.dataset.mid as string,
+      }));
     },
     // Between samples: no request in flight, then a frame and 50 ms, twice in a row, so one sample's
     // aftermath (a Recently played page, a refetched player) never lands in the next.

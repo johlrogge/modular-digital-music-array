@@ -83,9 +83,37 @@ closeButton.addEventListener("click", () => {
   player.classList.remove("open");
   scrim.classList.remove("on");
 });
-// The stylesheet's part: a closed player (visibility: hidden, opacity 0) shows nothing of the panel.
-const shownWithPlayer = () => player.classList.contains("open");
-panel.checkVisibility = shownWithPlayer;
+// The stylesheet's part, as Chromium has it (app.css). The panel is `.q-panel{display:contents}`: it
+// has no box of its own, so checkVisibility is false for it whatever is shown; its rows are drawn in
+// the side's box, and its visibility is the player's (inherited). A closed player is visibility:
+// hidden. Opening or closing it runs a transition (transform and opacity, .28 s): until it has
+// ended, the player is taken as not shown (it starts at opacity 0), and the side in it with it.
+const TRANSITION_FRAMES = 28;
+let transition: { finished: Promise<void>; end: () => void; transitionProperty: string } | null = null;
+/** Transitions that end only when a test ends them (`transition.end()`), not by time. */
+let endless = false;
+const open = () => player.classList.contains("open");
+const setClass = player.setAttribute.bind(player);
+player.setAttribute = (name: string, value: string) => {
+  const was = open();
+  setClass(name, value);
+  if (open() === was) return;
+  let end = () => {};
+  const t = { finished: new Promise<void>((r) => (end = r)), end: () => {}, transitionProperty: "opacity" };
+  t.end = () => {
+    if (transition === t) transition = null;
+    end();
+  };
+  transition = t;
+  if (!endless) later(TRANSITION_FRAMES, t.end);
+};
+player.getAnimations = () => (transition ? [transition as unknown as Animation] : []);
+const shownWithPlayer = () => open() && transition === null;
+const side = player.querySelector(".side")!;
+panel.checkVisibility = () => false;
+panel.computedStyle = { display: "contents", get visibility() { return open() ? "visible" : "hidden"; } };
+side.checkVisibility = shownWithPlayer;
+player.checkVisibility = shownWithPlayer;
 doc.body.append(
   nowArea,
   view,
@@ -104,6 +132,7 @@ const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
+const { PAGE: upNextPage } = await import("../static/js/upNext.ts");
 
 // The address bar: a hash set fires hashchange in a task, as a browser's does. The page's own
 // listeners come first (added at its start): the router draws the route, and player.js closes the
@@ -190,6 +219,7 @@ async function withProbe(
     node.restore();
     Object.assign(g, { requestAnimationFrame: kept.raf, cancelAnimationFrame: kept.caf, EventSource: kept.es });
     doc.activeElement = null;
+    transition?.end(); // its end was a task, cleared below
     tasks.clear();
     posted.splice(0);
   }
@@ -251,34 +281,128 @@ Deno.test("on a paused node the player is opened as a user opens it: a click on 
 });
 
 Deno.test("a panel the page does not show fails the show, saying why", async () => {
-  panel.checkVisibility = () => false;
+  side.checkVisibility = () => false;
   try {
     const why = await rejects(withProbe("panel", {}, async () => {}));
     assertEquals(why, "could not show panel: #player [data-queue] is not shown");
   } finally {
-    panel.checkVisibility = shownWithPlayer;
+    side.checkVisibility = shownWithPlayer;
+  }
+});
+
+Deno.test("a panel hidden itself (visibility: hidden) in a shown box fails the show: it has no box, but its rows inherit its visibility", async () => {
+  const kept = panel.computedStyle;
+  panel.computedStyle = { display: "contents", visibility: "hidden" };
+  try {
+    const why = await rejects(withProbe("panel", {}, async () => {}));
+    assertEquals([why, side.checkVisibility()], ["could not show panel: #player [data-queue] is not shown", true]);
+  } finally {
+    panel.computedStyle = kept;
   }
 });
 
 Deno.test("a closed panel that still shows fails the show: the closed player must hide it", async () => {
-  panel.checkVisibility = () => true;
+  const kept = panel.computedStyle;
+  panel.computedStyle = { display: "contents", visibility: "visible" };
+  side.checkVisibility = () => true;
   try {
     const why = await rejects(withProbe("closed-panel", {}, async () => {}));
     assertEquals(why, "could not show closed-panel: #player [data-queue] is shown");
   } finally {
-    panel.checkVisibility = shownWithPlayer;
+    panel.computedStyle = kept;
+    side.checkVisibility = shownWithPlayer;
   }
 });
 
-Deno.test("the probe asks whether the region is hidden or see-through, so a closed player counts as not shown", async () => {
+Deno.test("the probe asks whether the region's box is hidden or see-through, so a closed player counts as not shown", async () => {
   const asked: unknown[] = [];
-  panel.checkVisibility = (opts: unknown) => (asked.push(opts), shownWithPlayer());
+  side.checkVisibility = (opts: unknown) => (asked.push(opts), shownWithPlayer());
   try {
     await withProbe("panel", {}, async () => {});
     assertEquals(asked.at(-1), { visibilityProperty: true, opacityProperty: true });
   } finally {
-    panel.checkVisibility = shownWithPlayer;
+    side.checkVisibility = shownWithPlayer;
   }
+});
+
+Deno.test("the panel has no box of its own (display: contents), so Chromium never calls it visible: it is shown when the box its rows are drawn in is", async () => {
+  await withProbe("panel", {}, async () => {
+    assertEquals([panel.checkVisibility({ visibilityProperty: true, opacityProperty: true }), side.checkVisibility(), open()], [false, true, true]);
+  });
+});
+
+/** `p`'s outcome so far: "pending", "resolved" or the rejection's message. */
+function outcome(p: Promise<unknown>): () => string {
+  let state = "pending";
+  p.then(() => (state = "resolved"), (e) => (state = e instanceof Error ? e.message : String(e)));
+  return () => state;
+}
+
+Deno.test("the show waits for the player's opening transition to end, however many frames it takes, then checks the panel", async () => {
+  (core.store.player as { state: string }).state = "paused";
+  try {
+    await withProbe("view", {}, async (probe) => {
+      endless = true;
+      const shown = probe.show("panel");
+      const state = outcome(shown);
+      for (let i = 0; i < 400; i++) await frame(); // more frames than a transition takes, and less than 5 s of them
+      assertEquals([state(), open(), transition !== null], ["pending", true, true]);
+      transition!.end();
+      assertEquals(await until(shown), null);
+    });
+  } finally {
+    endless = false;
+    (core.store.player as { state: string }).state = "idle";
+  }
+});
+
+Deno.test("a transition of the player still running after 5 s fails the show, naming it", async () => {
+  (core.store.player as { state: string }).state = "paused";
+  try {
+    await withProbe("view", {}, async (probe) => {
+      endless = true;
+      const t0 = now;
+      const why = await rejects(until(probe.show("panel"), 600));
+      assertEquals([why, now - t0 >= 5000], ["could not show panel: the full player's transitions (opacity) were still running after 5 s", true]);
+    });
+  } finally {
+    endless = false;
+    (core.store.player as { state: string }).state = "idle";
+  }
+});
+
+/* ------------------------------------------------------------ the rows a target draws */
+
+Deno.test("the drawn rows are the target's, by Up next index and track: the panel draws a page of a long Up next, the view its own rows", async () => {
+  await withProbe("panel", {}, async (probe) => {
+    assertEquals(probe.drawnRows(), [{ at: 0, hash: A }, { at: 1, hash: B }, { at: 2, hash: C }]);
+    const long = Array.from({ length: 1000 }, (_, i) => [A, B, C][i % 3]);
+    queued(long);
+    const drawn = probe.drawnRows();
+    assertEquals([drawn.length, drawn.every((d, i) => d.at === i && d.hash === long[i])], [upNextPage, true]);
+    queued([A, B, C]);
+    await until(probe.show("view"));
+    assertEquals(probe.drawnRows(), [{ at: 0, hash: A }, { at: 1, hash: B }, { at: 2, hash: C }]);
+  });
+});
+
+Deno.test("the view's drawn rows, its first row and the row an Alt-move focuses are its Up next list's, never Recently played's below it", async () => {
+  // Recently played's rows are track rows with their own data-at (queue.js historySection), here C, B and A played.
+  const plays = { status: 200, body: { plays: [{ hash: C, at_ms: 2 }, { hash: B, at_ms: 1 }, { hash: A, at_ms: 0 }], next: null } };
+  await withProbe("view", { "GET /api/history?limit=50": plays }, async (probe) => {
+    queued([B]);
+    await until(probe.firstDraw()); // the route mounted anew: Recently played asks for its first page
+    await until(settle());
+    const history = view.querySelectorAll(".qhistory li[data-at] .trow[data-mid]").map((r) => r.dataset.mid);
+    assertEquals(history, [C, B, A]);
+    assertEquals(probe.drawnRows(), [{ at: 0, hash: B }]);
+    // Up next has no row 1; Recently played has one, which is not the view's to focus.
+    assertEquals(probe.focusRow(1), false);
+    queued([]);
+    const d = await until(probe.firstDraw());
+    assertEquals(d.drew, false);
+    queued([A, B, C]);
+  });
 });
 
 /* ------------------------------------------------------------ what the view holds */

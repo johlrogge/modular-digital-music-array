@@ -35,13 +35,18 @@ export const TARGETS = ["panel", "closed-panel", "view"] as const;
 export type Target = (typeof TARGETS)[number];
 
 /**
- * Where a target is measured: the route, the element whose DOM its samples watch, the full player
- * open or closed, whether that element is shown there (checkVisibility: a closed player is not), and
- * whether the queue view is drawn there.
+ * Where a target is measured: the route, the element whose DOM its samples watch, the element that
+ * holds its Up next rows, the full player open or closed, whether the watched element is shown there
+ * (probe.ts isShown: a closed player's is not), and whether the queue view is drawn there.
  */
 export interface Place {
   route: string;
   region: string;
+  /**
+   * The rows the probe reads (the drawn rows, the first row, the row an Alt-move focuses): Up next's
+   * own list. The view's region holds Recently played below it too, track rows with their own data-at.
+   */
+  rows: string;
   player: "open" | "closed";
   shown: boolean;
   queueView: boolean;
@@ -71,14 +76,14 @@ export const PLANS: Record<Target, TargetPlan> = {
   panel: {
     name: "the full player's Up next panel",
     // A route that draws no queue: the profile on stage2 (#274) measured the panel there.
-    place: { route: "#/settings", region: "#player [data-queue]", player: "open", shown: true, queueView: false },
+    place: { route: "#/settings", region: "#player [data-queue]", rows: "#player [data-queue]", player: "open", shown: true, queueView: false },
     scenarios: ["no-change", "one-row", "alt-move"],
     mayStayUnchanged: ["no-change"],
     notApplicable: { "first-draw": PANEL_MOUNTED_ONCE },
   },
   "closed-panel": {
     name: "the closed player's Up next panel",
-    place: { route: "#/settings", region: "#player [data-queue]", player: "closed", shown: false, queueView: false },
+    place: { route: "#/settings", region: "#player [data-queue]", rows: "#player [data-queue]", player: "closed", shown: false, queueView: false },
     scenarios: ["no-change", "one-row"],
     mayStayUnchanged: ["no-change"],
     notApplicable: {
@@ -90,7 +95,7 @@ export const PLANS: Record<Target, TargetPlan> = {
     name: "the Up next view (with the closed player's panel redrawing beside it)",
     // The route's whole root: a first draw replaces what is in it. Its samples' time also holds the
     // closed panel's redraw, which runs in the same frames: a user on #/queue pays for both.
-    place: { route: "#/queue", region: "#view", player: "closed", shown: true, queueView: true },
+    place: { route: "#/queue", region: "#view", rows: "#view .qview", player: "closed", shown: true, queueView: true },
     scenarios: SCENARIOS,
     // The DOM track list rebuilds its rows on every redraw. Once S2 puts the view on utsikt, its
     // no-change redraw may change nothing too, and goes here.
@@ -131,26 +136,43 @@ export function fill(catalogue: Hash[], n: number): Hash[] {
   return Array.from({ length: n }, (_, i) => catalogue[i % catalogue.length]);
 }
 
+/** A row a target draws: its index in Up next (`data-at`) and its track (`data-mid`). */
+export interface DrawnRow {
+  at: number;
+  hash: Hash;
+}
+
 /**
- * The row the one-row change edits, and the hash it gets: a row whose hash has no copy after it,
- * given a hash with no copy after it either, so that only that row's key (`hash#nth`) changes. The
- * first such row from the second on; the last row always is one, as nothing follows it.
+ * The row the one-row change edits, and the hash it gets: a row `name` draws (`drawn`, read from the
+ * page once the fill is drawn), so the change is one a user sees. The panel and the view draw a
+ * window of Up next, not all of it: a row past it changes nothing there and is no sample.
+ *
+ * Keys are `hash#nth` over the whole queue, so the edit re-keys every later copy of the row's track
+ * and of the one it gets. Neither has a copy among the rows drawn after it, so of the drawn rows only
+ * the edited one changes; copies past the window may re-key, which nothing draws. The first such row
+ * from the second drawn row on, with a track the window does not hold when there is one. A throw
+ * naming the target when no drawn row can take it, when fewer than two are drawn, or when a drawn
+ * row is not the fill's.
  */
-export function oneRowTarget(base: Hash[], catalogue: Hash[]): { at: number; other: Hash } {
-  if (base.length < 2) throw new Error("a one-row change needs two rows");
-  const lastAt = new Map<Hash, number>();
-  base.forEach((h, i) => lastAt.set(h, i));
-  // The two catalogue hashes whose last copy comes first (no copy: -1); one of them differs from the row's.
-  const early = [...new Set(catalogue)]
-    .map((h) => ({ h, last: lastAt.get(h) ?? -1 }))
-    .sort((a, b) => a.last - b.last)
-    .slice(0, 2);
-  for (let at = 1; at < base.length; at++) {
-    if (lastAt.get(base[at]) !== at) continue;
-    const pick = early.find((c) => c.last < at && c.h !== base[at]);
-    if (pick) return { at, other: pick.h };
+export function oneRowTarget(base: Hash[], drawn: DrawnRow[], catalogue: Hash[], name: string): { at: number; other: Hash } {
+  const rows = drawn.slice().sort((a, b) => a.at - b.at);
+  for (const r of rows) {
+    if (base[r.at] !== r.hash) throw new Error(name + " draws " + r.hash + " at row " + r.at + ", where the fill holds " + (base[r.at] ?? "nothing"));
   }
-  throw new Error("the catalogue needs two distinct tracks");
+  if (rows.length < 2) throw new Error(name + " draws " + rows.length + " row" + (rows.length === 1 ? "" : "s") + ": a one-row change needs two");
+  const tracks = [...new Set(catalogue)];
+  const inWindow = new Set(rows.map((r) => r.hash));
+  for (let i = 1; i < rows.length; i++) {
+    const { at, hash } = rows[i];
+    const after = new Set(rows.slice(i + 1).map((r) => r.hash));
+    if (after.has(hash)) continue;
+    const fits = tracks.filter((h) => h !== hash && !after.has(h));
+    const other = fits.find((h) => !inWindow.has(h)) ?? fits[0];
+    if (other !== undefined) return { at, other };
+  }
+  throw new Error(
+    "no row " + name + " draws can take a one-row change that re-keys no other drawn row: every one from the second has a copy of its track drawn after it, or no other track lacks one",
+  );
 }
 
 /** The one-row changes from `base`: row `at` becomes `other`, then goes back, and so on. Each edit expects the queue the one before left. */

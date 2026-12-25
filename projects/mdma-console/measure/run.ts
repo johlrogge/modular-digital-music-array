@@ -14,6 +14,7 @@ import {
   type PlayerAnswer,
   PLANS,
   refusals,
+  type DrawnRow,
   type Edit,
   lateEdit,
   missedEdit,
@@ -50,6 +51,8 @@ export interface Driver {
   noChange(): Promise<Drawn>;
   /** Wait until nothing the last sample started is still under way. */
   calm(): Promise<void>;
+  /** The rows the shown target draws: their Up next index and track. */
+  drawnRows(): Promise<DrawnRow[]>;
 }
 
 export interface Env {
@@ -136,6 +139,7 @@ function bounded(env: Env, d: Driver): Driver {
     firstDraw: () => b("a first draw", () => d.firstDraw()),
     noChange: () => b("a no-change redraw", () => d.noChange()),
     calm: () => b("waiting for the page to go quiet", () => d.calm()),
+    drawnRows: () => b("reading the drawn rows", () => d.drawnRows()),
   };
 }
 
@@ -288,8 +292,6 @@ async function measureLength(env: Reached, page: Driver, known: Known, catalogue
     await page.calm();
   };
   const total = env.warmups + env.runs;
-  const { at, other } = oneRowTarget(base, catalogue);
-  const edits = oneRowEdits(base, at, other, total);
   const moves = altMoves(base, total);
   for (const target of TARGETS) {
     const plan = PLANS[target];
@@ -312,6 +314,9 @@ async function measureLength(env: Reached, page: Driver, known: Known, catalogue
       else if (scenario === "no-change") await run(scenario, () => page.noChange());
       else if (scenario === "one-row") {
         await toBase();
+        // A row the target draws of the fill, as the page shows it now (oneRowTarget).
+        const { at, other } = oneRowTarget(base, await page.drawnRows(), catalogue, plan.name);
+        const edits = oneRowEdits(base, at, other, total);
         await run(scenario, (r) => through(known, edits[r], "one-row change " + r, () => page.timedEdit(edits[r].expect, edits[r].next)));
       } else if (scenario === "alt-move") {
         await toBase();
