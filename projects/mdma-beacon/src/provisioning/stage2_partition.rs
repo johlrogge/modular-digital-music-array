@@ -1,8 +1,12 @@
 // bases/beacon/src/provisioning/stage2_partition.rs
 //! Stage 2: Partition NVMe drives
 //!
-//! Hard rule: provisioning must never destroy `/music` or `/metadata` by
-//! accident. Unless the user explicitly chose `ExistingDataPolicy::WipeAll`,
+//! The layout is the beacon's OS partitions (boot, root, var), then the data
+//! partitions that the node profiles declare (ADR-071). This stage names no
+//! data partition itself.
+//!
+//! Hard rule: provisioning must never destroy a data partition by accident.
+//! Unless the user explicitly chose `ExistingDataPolicy::WipeAll`,
 //! the partition table is written ONLY to a drive that has no partitions at
 //! all. A drive that already has partitions is reconciled against the plan:
 //! either it matches (nothing to do) or provisioning aborts. The on-disk table
@@ -18,8 +22,9 @@ use crate::block_devices::{
 };
 use crate::error::Result;
 use crate::provisioning::types::{
-    CompletedPartitionedDrives, Partition, PartitionPlan, PartitionState, PartitionedDrives,
-    ValidatedHardware,
+    CompletedPartitionedDrives, DataPartition, DataSize, DevicePath, DriveInfo, MountPoint,
+    OsMount, Partition, PartitionLabel, PartitionPlan, PartitionSize, PartitionState,
+    PartitionedDrives, ValidatedHardware,
 };
 use crate::types::{ExistingDataPolicy, ValidationError};
 
@@ -35,13 +40,13 @@ pub(crate) struct ForeignData {
 pub enum LayoutError {
     #[error(
         "Cannot read the partition table of {device}: {reason}. Refusing to continue: \
-         no data was changed, music and metadata were left untouched."
+         no data was changed, the data partitions were left untouched."
     )]
     Unreadable { device: String, reason: String },
 
     #[error(
         "Existing partition table on {device} is '{label}', not GPT, which is incompatible \
-         with the MDMA layout. Refusing to continue: no data was changed, music and metadata \
+         with the planned layout. Refusing to continue: no data was changed, the data partitions \
          were left untouched."
     )]
     NotGpt { device: String, label: String },
@@ -49,8 +54,8 @@ pub enum LayoutError {
     #[error(
         "Existing partition layout on {device} is incompatible with the current layout: \
          expected [{expected}], found [{found}]{hint}. Refusing to continue: no data was \
-         changed, music and metadata were left untouched. To migrate an old unit, provision a \
-         fresh disk with this version, then copy /music and /metadata over with rsync."
+         changed, the data partitions were left untouched. To migrate an old unit, provision a \
+         fresh disk with this version, then copy the data partitions over with rsync."
     )]
     Mismatch {
         device: String,
@@ -62,7 +67,7 @@ pub enum LayoutError {
     #[error(
         "Found data partition(s) [{labels}] on {other}, which is incompatible with the plan \
          for {device} (the NVMe drive order may have changed). Refusing to continue: no data \
-         was changed, music and metadata were left untouched."
+         was changed, the data partitions were left untouched."
     )]
     DataOnOtherDrive {
         device: String,
@@ -72,13 +77,13 @@ pub enum LayoutError {
 
     #[error(
         "Refusing to write the partition table of {device}: it now has partitions. \
-         No data was changed; music and metadata were left untouched."
+         No data was changed; the data partitions were left untouched."
     )]
     ChangedSincePlanning { device: String },
 
     #[error(
         "{device} has no partition table but carries a signature ({signature}), so it is \
-         not blank. Refusing to continue: no data was changed, music and metadata were left \
+         not blank. Refusing to continue: no data was changed, the data partitions were left \
          untouched."
     )]
     Unrecognised { device: String, signature: String },
@@ -116,10 +121,12 @@ pub(crate) enum ReconcileAction {
 
 /// Data partitions found on drives where the plan does not expect them.
 ///
-/// `expected` maps each planned drive to the partition labels planned for it.
+/// `expected` maps each planned drive to the partition labels planned for it; `data` are the
+/// labels of the data partitions.
 pub(crate) fn unexpected_data(
     scanned: &[ScannedDrive],
     expected: &[(String, Vec<String>)],
+    data: &[PartitionLabel],
 ) -> Vec<ForeignData> {
     scanned
         .iter()
@@ -131,7 +138,7 @@ pub(crate) fn unexpected_data(
                 .unwrap_or(&[]);
             let labels: Vec<String> = drive
                 .table
-                .data_labels()
+                .data_labels(data)
                 .into_iter()
                 .filter(|l| !planned_here.contains(l))
                 .collect();
@@ -281,7 +288,7 @@ fn reconcile_drive(
 fn log_destroyed(device: &str, destroyed: &[OnDiskPartition]) {
     tracing::warn!(
         "WIPE ALL requested by the user: {} will be repartitioned and ALL {} existing \
-         partition(s) on it destroyed, music and metadata included:",
+         partition(s) on it destroyed, data partitions included:",
         device,
         destroyed.len()
     );
@@ -414,6 +421,27 @@ fn expected_labels(plan: &PartitionPlan) -> Vec<(String, Vec<String>)> {
     }
 }
 
+/// The labels of the data partitions in the plan: every data partition the profiles declare.
+fn data_labels(plan: &PartitionPlan) -> Vec<PartitionLabel> {
+    let states: Vec<&PartitionState> = match plan {
+        PartitionPlan::SingleDrive { partitions, .. } => partitions.iter().collect(),
+        PartitionPlan::DualDrive {
+            primary_partitions,
+            secondary_partitions,
+            ..
+        } => primary_partitions
+            .iter()
+            .chain(secondary_partitions)
+            .collect(),
+    };
+    states
+        .into_iter()
+        .map(PartitionState::partition)
+        .filter(|p| p.mount_point.is_data())
+        .map(Partition::label)
+        .collect()
+}
+
 /// Reconcile every drive of the plan against the scan. On success, drives that
 /// already have the layout are marked `Exists`; the rest stay `Planned`.
 ///
@@ -426,7 +454,7 @@ pub(crate) fn reconcile_plan(
     policy: ExistingDataPolicy,
 ) -> std::result::Result<(), LayoutError> {
     let expected = expected_labels(plan);
-    let mut foreign = unexpected_data(scanned, &expected);
+    let mut foreign = unexpected_data(scanned, &expected, &data_labels(plan));
     if policy == ExistingDataPolicy::WipeAll {
         foreign.retain(|f| {
             !expected
@@ -468,230 +496,166 @@ pub(crate) fn reconcile_plan(
 
 // ── Planning the layout (pure) ────────────────────────────────────────────────
 
-/// Compute the partition layout wanted for these drives. Pure sizing; does not
-/// look at the disks.
-pub(crate) fn build_partition_plan(input: &ValidatedHardware) -> Result<PartitionPlan> {
-    use crate::provisioning::types::{DevicePath, MountPoint, PartitionSize, UnitType};
+/// The OS partitions, the beacon's own: boot, root and var, in this order.
+const BOOT_SIZE_MB: u64 = 512;
+const ROOT_SIZE_GB: u64 = 16;
+const VAR_SIZE_GB: u64 = 8;
 
-    let primary_device = input.drives.primary().device.clone();
-    let primary_size_bytes = input.drives.primary().size_bytes;
+/// With two drives, the rest partition shares the primary drive only when the primary is at
+/// least this many times the size of the secondary; otherwise it gets the whole secondary.
+const REST_ON_PRIMARY_RATIO: f64 = 1.5;
 
-    // Constants
-    const BOOT_SIZE_MB: u64 = 512;
-    const ROOT_SIZE_GB: u64 = 16;
-    const VAR_SIZE_GB: u64 = 8;
-    const METADATA_SIZE_GB: u64 = 12; // ACID fact streams for music library metadata
-    const MIN_MUSIC_SIZE_GB: u64 = 200; // Minimum viable music library size
+/// Where the rest partition goes.
+enum RestOn<'a> {
+    /// No profile declares one.
+    Nowhere,
+    /// After the fixed partitions on the primary drive, with what is left of it.
+    Primary(&'a DataPartition),
+    /// Alone on the secondary drive, all of it.
+    Secondary(&'a DataPartition, &'a DriveInfo),
+}
 
-    // Music assignment threshold: Primary must be 50% larger than secondary to justify shared drive
-    const MUSIC_SIZE_THRESHOLD_RATIO: f64 = 1.5;
+/// Compute the partition layout wanted for these drives: the OS partitions, then the node
+/// profiles' data partitions (`data`: the fixed ones, then the rest partition, as merged).
+/// Pure sizing; does not look at the disks.
+pub(crate) fn build_partition_plan(
+    input: &ValidatedHardware,
+    data: &[DataPartition],
+) -> Result<PartitionPlan> {
+    let primary = input.drives.primary();
+    let fixed: Vec<&DataPartition> = data.iter().filter(|p| !p.is_rest()).collect();
+    let fixed_gb: u64 = fixed
+        .iter()
+        .map(|p| match p.size {
+            DataSize::Fixed { gb } => gb,
+            DataSize::Rest { .. } => 0,
+        })
+        .sum();
 
-    let partitions = match input.config.unit_type {
-        UnitType::Mdma909 | UnitType::Mdma101 => {
-            if let Some(secondary) = input.drives.secondary() {
-                // Two-drive config: Music goes on the larger drive (full remaining space)
-                let os_overhead_gb = ROOT_SIZE_GB + VAR_SIZE_GB + METADATA_SIZE_GB;
-                let primary_available_gb = primary_size_bytes
-                    .gigabytes()
-                    .saturating_sub(os_overhead_gb);
-                let secondary_size_gb = secondary.size_bytes.gigabytes();
-                let primary_total_gb = primary_size_bytes.gigabytes();
+    // As before node profiles, the boot partition is not counted here.
+    let overhead = PartitionSize::from_gb(ROOT_SIZE_GB + VAR_SIZE_GB + fixed_gb);
+    let remaining = primary.size_bytes.saturating_sub(overhead);
 
-                // Check if primary is significantly larger (50%+) than secondary
-                // Compare RAW drive sizes, not available space after OS overhead
-                let primary_much_larger = (primary_total_gb as f64)
-                    >= (secondary_size_gb as f64 * MUSIC_SIZE_THRESHOLD_RATIO);
-
-                if primary_much_larger {
-                    // Primary is 50%+ larger: Music on primary (all remaining space)
-                    // Secondary left unpartitioned for future expansion
-                    tracing::info!(
-                        "Two-drive (primary larger): Music on primary ({}GB available after OS)",
-                        primary_available_gb
-                    );
-
-                    let os_overhead = PartitionSize::from_gb(os_overhead_gb);
-                    let remaining_bytes = primary_size_bytes.saturating_sub(os_overhead);
-
-                    vec![
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p1", primary_device))?,
-                            mount_point: MountPoint::Boot,
-                            size: PartitionSize::from_mb(BOOT_SIZE_MB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p2", primary_device))?,
-                            mount_point: MountPoint::Root,
-                            size: PartitionSize::from_gb(ROOT_SIZE_GB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p3", primary_device))?,
-                            mount_point: MountPoint::Var,
-                            size: PartitionSize::from_gb(VAR_SIZE_GB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p4", primary_device))?,
-                            mount_point: MountPoint::Metadata,
-                            size: PartitionSize::from_gb(METADATA_SIZE_GB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p5", primary_device))?,
-                            mount_point: MountPoint::Music,
-                            size: remaining_bytes, // ALL remaining on primary
-                        }),
-                    ]
-                } else {
-                    // Secondary is larger or equal: Music on secondary (full drive)
-                    // Primary has OS + metadata only
-                    tracing::info!(
-                        "Two-drive (secondary larger/equal): Music on secondary ({}GB full drive)",
-                        secondary_size_gb
-                    );
-
-                    vec![
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p1", primary_device))?,
-                            mount_point: MountPoint::Boot,
-                            size: PartitionSize::from_mb(BOOT_SIZE_MB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p2", primary_device))?,
-                            mount_point: MountPoint::Root,
-                            size: PartitionSize::from_gb(ROOT_SIZE_GB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p3", primary_device))?,
-                            mount_point: MountPoint::Var,
-                            size: PartitionSize::from_gb(VAR_SIZE_GB),
-                        }),
-                        PartitionState::Planned(Partition {
-                            device: DevicePath::new(format!("{}p4", primary_device))?,
-                            mount_point: MountPoint::Metadata,
-                            size: PartitionSize::from_gb(METADATA_SIZE_GB),
-                        }),
-                    ]
-                }
-            } else {
-                // Single-drive config: Music gets ALL remaining space
-                let os_overhead =
-                    PartitionSize::from_gb(ROOT_SIZE_GB + VAR_SIZE_GB + METADATA_SIZE_GB);
-                let remaining_bytes = primary_size_bytes.saturating_sub(os_overhead);
-                let remaining_gb = remaining_bytes.gigabytes();
-
-                // Check minimum
-                if remaining_gb < MIN_MUSIC_SIZE_GB {
+    let rest_on = match (data.iter().find(|p| p.is_rest()), input.drives.secondary()) {
+        (None, _) => RestOn::Nowhere,
+        (Some(rest), None) => {
+            // Checked on a single drive only, as before node profiles (#276).
+            if let DataSize::Rest { min_gb } = rest.size {
+                if remaining.gigabytes() < min_gb {
                     return Err(crate::error::BeaconError::Validation(
-                        ValidationError::DriveToSmall(
-                        format!(
-                        "{} has only {}GB after OS partitions, need at least {}GB for music library",
-                        primary_device,
-                        remaining_gb,
-                        MIN_MUSIC_SIZE_GB
-                    ))));
+                        ValidationError::DriveToSmall(format!(
+                            "{} has only {}GB after the other partitions, need at least {}GB \
+                             for {}",
+                            primary.device,
+                            remaining.gigabytes(),
+                            min_gb,
+                            rest.mount
+                        )),
+                    ));
                 }
-
+            }
+            tracing::info!(
+                "Single-drive partition sizing: {} total, {} for the other partitions, {} for {} \
+                 (remaining)",
+                primary.size_bytes,
+                overhead,
+                remaining,
+                rest.mount
+            );
+            RestOn::Primary(rest)
+        }
+        (Some(rest), Some(secondary)) => {
+            // Compare the raw drive sizes, not what is left after the other partitions.
+            let primary_much_larger = (primary.size_bytes.gigabytes() as f64)
+                >= (secondary.size_bytes.gigabytes() as f64 * REST_ON_PRIMARY_RATIO);
+            if primary_much_larger {
+                // The secondary is left unpartitioned for future expansion.
                 tracing::info!(
-                    "Single-drive partition sizing: {} total, {} OS overhead, {} music (remaining)",
-                    primary_size_bytes,
-                    os_overhead,
-                    remaining_bytes
+                    "Two-drive (primary larger): {} on primary ({}GB left after the other \
+                     partitions)",
+                    rest.mount,
+                    remaining.gigabytes()
                 );
-
-                vec![
-                    PartitionState::Planned(Partition {
-                        device: DevicePath::new(format!("{}p1", primary_device))?,
-                        mount_point: MountPoint::Boot,
-                        size: PartitionSize::from_mb(BOOT_SIZE_MB),
-                    }),
-                    PartitionState::Planned(Partition {
-                        device: DevicePath::new(format!("{}p2", primary_device))?,
-                        mount_point: MountPoint::Root,
-                        size: PartitionSize::from_gb(ROOT_SIZE_GB),
-                    }),
-                    PartitionState::Planned(Partition {
-                        device: DevicePath::new(format!("{}p3", primary_device))?,
-                        mount_point: MountPoint::Var,
-                        size: PartitionSize::from_gb(VAR_SIZE_GB),
-                    }),
-                    PartitionState::Planned(Partition {
-                        device: DevicePath::new(format!("{}p4", primary_device))?,
-                        mount_point: MountPoint::Metadata,
-                        size: PartitionSize::from_gb(METADATA_SIZE_GB),
-                    }),
-                    PartitionState::Planned(Partition {
-                        device: DevicePath::new(format!("{}p5", primary_device))?,
-                        mount_point: MountPoint::Music,
-                        size: remaining_bytes, // ALL remaining space!
-                    }),
-                ]
+                RestOn::Primary(rest)
+            } else {
+                tracing::info!(
+                    "Two-drive (secondary larger/equal): {} on secondary ({}GB full drive)",
+                    rest.mount,
+                    secondary.size_bytes.gigabytes()
+                );
+                RestOn::Secondary(rest, secondary)
             }
         }
-        UnitType::Mdma303 => {
-            // MDMA-303: Minimal + cache partition
-            let os_overhead = PartitionSize::from_gb(ROOT_SIZE_GB + VAR_SIZE_GB);
-            let remaining_bytes = primary_size_bytes.saturating_sub(os_overhead);
-            let cache_size = remaining_bytes;
-
-            vec![
-                PartitionState::Planned(Partition {
-                    device: DevicePath::new(format!("{}p1", primary_device))?,
-                    mount_point: MountPoint::Root,
-                    size: PartitionSize::from_gb(ROOT_SIZE_GB),
-                }),
-                PartitionState::Planned(Partition {
-                    device: DevicePath::new(format!("{}p2", primary_device))?,
-                    mount_point: MountPoint::Var,
-                    size: PartitionSize::from_gb(VAR_SIZE_GB),
-                }),
-                PartitionState::Planned(Partition {
-                    device: DevicePath::new(format!("{}p3", primary_device))?,
-                    mount_point: MountPoint::Cache,
-                    size: cache_size,
-                }),
-            ]
-        }
     };
 
-    // Check for secondary drive and assign based on size comparison
-    let plan = if let Some(secondary) = input.drives.secondary() {
-        let secondary_size_gb = secondary.size_bytes.gigabytes();
-        let primary_total_gb = primary_size_bytes.gigabytes();
+    let mut on_primary: Vec<(MountPoint, PartitionSize)> = vec![
+        (
+            MountPoint::Os(OsMount::Boot),
+            PartitionSize::from_mb(BOOT_SIZE_MB),
+        ),
+        (
+            MountPoint::Os(OsMount::Root),
+            PartitionSize::from_gb(ROOT_SIZE_GB),
+        ),
+        (
+            MountPoint::Os(OsMount::Var),
+            PartitionSize::from_gb(VAR_SIZE_GB),
+        ),
+    ];
+    for partition in &fixed {
+        if let DataSize::Fixed { gb } = partition.size {
+            on_primary.push((
+                MountPoint::Data((*partition).clone()),
+                PartitionSize::from_gb(gb),
+            ));
+        }
+    }
+    let mut on_secondary = Vec::new();
+    match rest_on {
+        RestOn::Nowhere => {}
+        RestOn::Primary(rest) => on_primary.push((MountPoint::Data(rest.clone()), remaining)),
+        RestOn::Secondary(rest, secondary) => {
+            on_secondary.push((MountPoint::Data(rest.clone()), secondary.size_bytes))
+        }
+    }
 
-        // Use RAW drive size comparison (not available after OS overhead)
-        let primary_much_larger =
-            (primary_total_gb as f64) >= (secondary_size_gb as f64 * MUSIC_SIZE_THRESHOLD_RATIO);
-
-        let secondary_partitions = if primary_much_larger {
-            // Music on primary → secondary left unpartitioned for future expansion
-            Vec::new()
-        } else {
-            // Music on secondary → secondary gets music (full drive, dedicated)
-            vec![PartitionState::Planned(Partition {
-                device: DevicePath::new(format!("{}p1", secondary.device))?,
-                mount_point: MountPoint::Music,
-                size: secondary.size_bytes,
-            })]
-        };
-
-        PartitionPlan::DualDrive {
-            primary_device: input.drives.primary().clone(),
+    let partitions = numbered(&primary.device, on_primary)?;
+    Ok(match input.drives.secondary() {
+        Some(secondary) => PartitionPlan::DualDrive {
+            primary_device: primary.clone(),
             primary_partitions: partitions,
             secondary_device: secondary.clone(),
-            secondary_partitions,
-        }
-    } else {
-        // Single drive configuration
-        PartitionPlan::SingleDrive {
-            device: input.drives.primary().clone(),
+            secondary_partitions: numbered(&secondary.device, on_secondary)?,
+        },
+        None => PartitionPlan::SingleDrive {
+            device: primary.clone(),
             partitions,
-        }
-    };
+        },
+    })
+}
 
-    Ok(plan)
+/// The planned partitions of one drive, numbered `<drive>p1`, `<drive>p2`, ... in order.
+fn numbered(
+    drive: &DevicePath,
+    layout: Vec<(MountPoint, PartitionSize)>,
+) -> Result<Vec<PartitionState>> {
+    (1..)
+        .zip(layout)
+        .map(|(n, (mount_point, size))| {
+            Ok(PartitionState::Planned(Partition {
+                device: DevicePath::new(format!("{}p{}", drive, n))?,
+                mount_point,
+                size,
+            }))
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
-pub struct PartitionDrivesAction;
+pub struct PartitionDrivesAction {
+    /// The node profiles' data partitions, as merged (ADR-071).
+    pub data: Vec<DataPartition>,
+}
 
 impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
     for PartitionDrivesAction
@@ -709,7 +673,7 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
         input: &ValidatedHardware,
     ) -> Result<PlannedAction<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives, Self>>
     {
-        let mut plan = build_partition_plan(input)?;
+        let mut plan = build_partition_plan(input, &self.data)?;
 
         // Read every NVMe drive's partition table. If any read fails we abort:
         // a failed read is never treated as an empty disk.
@@ -950,7 +914,6 @@ const BOOT_PARTITION_GPT_TYPE: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 /// Pi 5 firmware will consider it as a NVMe boot candidate.  All other
 /// partitions use the generic `linux` type alias.
 pub(crate) fn build_sfdisk_input(partitions: &[PartitionState]) -> String {
-    use crate::provisioning::types::MountPoint;
     let mut sfdisk_input = String::from("label: gpt\n");
     let mut start_mb = 1u64; // Start at 1MB for alignment
 
@@ -958,7 +921,7 @@ pub(crate) fn build_sfdisk_input(partitions: &[PartitionState]) -> String {
         let partition = partition_state.partition();
         let size_mb = partition.size.megabytes();
 
-        let part_type = if partition.mount_point == MountPoint::Boot {
+        let part_type = if partition.mount_point == MountPoint::Os(OsMount::Boot) {
             BOOT_PARTITION_GPT_TYPE
         } else {
             "linux"
@@ -989,7 +952,7 @@ mod tests {
 
     use super::*;
     use crate::block_devices::{combine_with_signature, interpret_signature_probe, parse_sfdisk};
-    use crate::provisioning::types::{MountPoint, PartitionSize};
+    use crate::node_profiles::{mdma_data, mdma_partitions};
     use rstest::rstest;
     use storage_primitives::ByteSize;
 
@@ -1113,7 +1076,8 @@ mod tests {
     ) {
         let input = create_validated_drives(primary_gb, Some(secondary_gb));
 
-        let plan = build_partition_plan(&input).expect("Planning should succeed");
+        let plan =
+            build_partition_plan(&input, &mdma_partitions()).expect("Planning should succeed");
         let (primary_info, secondary_info) = get_partition_info(&plan);
 
         // Verify primary partitions
@@ -1185,7 +1149,8 @@ mod tests {
     ) {
         let input = create_validated_drives(drive_gb, None);
 
-        let plan = build_partition_plan(&input).expect("Planning should succeed");
+        let plan =
+            build_partition_plan(&input, &mdma_partitions()).expect("Planning should succeed");
         let (primary_info, secondary_info) = get_partition_info(&plan);
 
         assert!(
@@ -1220,7 +1185,7 @@ mod tests {
         // 768GB primary (exactly 1.5× after OS overhead threshold)
         let input = create_validated_drives(768, Some(512));
 
-        let plan = build_partition_plan(&input).unwrap();
+        let plan = build_partition_plan(&input, &mdma_partitions()).unwrap();
         let (primary_info, secondary_info) = get_partition_info(&plan);
 
         // Music should be on primary with all remaining space (656GB)
@@ -1245,7 +1210,7 @@ mod tests {
         // 730GB primary (1.43× after OS overhead) - just below 1.5×
         let input = create_validated_drives(730, Some(512));
 
-        let plan = build_partition_plan(&input).unwrap();
+        let plan = build_partition_plan(&input, &mdma_partitions()).unwrap();
         let (primary_info, secondary_info) = get_partition_info(&plan);
 
         // Music should be on secondary (dedicated)
@@ -1265,7 +1230,7 @@ mod tests {
         // Most common case: 2× 512GB drives
         let input = create_validated_drives(512, Some(512));
 
-        let plan = build_partition_plan(&input).unwrap();
+        let plan = build_partition_plan(&input, &mdma_partitions()).unwrap();
         let (primary_info, secondary_info) = get_partition_info(&plan);
 
         // Should use clean separation pattern:
@@ -1302,13 +1267,16 @@ mod tests {
 
     // ── Reconcile: helpers ────────────────────────────────────────────────────
 
-    const FULL_LAYOUT: [MountPoint; 5] = [
-        MountPoint::Boot,
-        MountPoint::Root,
-        MountPoint::Var,
-        MountPoint::Metadata,
-        MountPoint::Music,
-    ];
+    /// The OS partitions and the shipped MDMA profile's data partitions.
+    fn full_layout() -> Vec<MountPoint> {
+        vec![
+            MountPoint::Os(OsMount::Boot),
+            MountPoint::Os(OsMount::Root),
+            MountPoint::Os(OsMount::Var),
+            mdma_data("metadata"),
+            mdma_data("music"),
+        ]
+    }
 
     fn planned_on(device: &str, mounts: &[MountPoint]) -> Vec<PartitionState> {
         mounts
@@ -1317,7 +1285,7 @@ mod tests {
             .map(|(i, mount_point)| {
                 PartitionState::Planned(Partition {
                     device: DevicePath::new(format!("{}p{}", device, i + 1)).unwrap(),
-                    mount_point: *mount_point,
+                    mount_point: mount_point.clone(),
                     size: PartitionSize::from_gb(1),
                 })
             })
@@ -1378,7 +1346,7 @@ mod tests {
     fn reconcile_no_table_creates_all() {
         let action = reconcile(
             "/dev/nvme0n1",
-            &planned(&FULL_LAYOUT),
+            &planned(&full_layout()),
             &OnDiskTable::NoTable,
             &[],
         );
@@ -1387,14 +1355,14 @@ mod tests {
 
     #[test]
     fn reconcile_empty_gpt_creates_all() {
-        let action = reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &gpt(&[]), &[]);
+        let action = reconcile("/dev/nvme0n1", &planned(&full_layout()), &gpt(&[]), &[]);
         assert_eq!(action, Ok(ReconcileAction::CreateAll));
     }
 
     #[test]
     fn reconcile_identical_layout_uses_existing() {
         let on_disk = gpt(&["boot", "root", "var", "metadata", "music"]);
-        let action = reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[]);
+        let action = reconcile("/dev/nvme0n1", &planned(&full_layout()), &on_disk, &[]);
         assert_eq!(action, Ok(ReconcileAction::UseExisting));
     }
 
@@ -1403,7 +1371,7 @@ mod tests {
         // Sizes are not even part of the on-disk model: a drive whose music
         // partition is a different size than recomputed is still accepted.
         let on_disk = gpt(&["boot", "root", "var", "metadata", "music"]);
-        let mut expected = planned(&FULL_LAYOUT);
+        let mut expected = planned(&full_layout());
         if let Some(PartitionState::Planned(p)) = expected.last_mut() {
             p.size = PartitionSize::from_gb(999);
         }
@@ -1414,15 +1382,15 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_old_four_partition_layout_is_refused_and_says_music_untouched() {
+    fn reconcile_old_four_partition_layout_is_refused_and_says_data_untouched() {
         let on_disk = gpt(&["root", "var", "metadata", "music"]);
-        let err = reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[])
+        let err = reconcile("/dev/nvme0n1", &planned(&full_layout()), &on_disk, &[])
             .expect_err("old layout must be refused");
         let msg = err.to_string();
         assert!(msg.contains("incompatible"), "got: {msg}");
         assert!(msg.contains("without boot partition"), "got: {msg}");
         assert!(
-            msg.contains("music and metadata were left untouched"),
+            msg.contains("the data partitions were left untouched"),
             "got: {msg}"
         );
         assert!(msg.contains("no data was changed"), "got: {msg}");
@@ -1432,7 +1400,7 @@ mod tests {
     fn reconcile_wrong_order_is_refused() {
         let on_disk = gpt(&["boot", "root", "var", "music", "metadata"]);
         assert!(matches!(
-            reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[]),
+            reconcile("/dev/nvme0n1", &planned(&full_layout()), &on_disk, &[]),
             Err(LayoutError::Mismatch { .. })
         ));
     }
@@ -1448,7 +1416,7 @@ mod tests {
             }],
         };
         assert!(matches!(
-            reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[]),
+            reconcile("/dev/nvme0n1", &planned(&full_layout()), &on_disk, &[]),
             Err(LayoutError::Mismatch { .. })
         ));
     }
@@ -1464,7 +1432,7 @@ mod tests {
             }],
         };
         assert!(matches!(
-            reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[]),
+            reconcile("/dev/nvme0n1", &planned(&full_layout()), &on_disk, &[]),
             Err(LayoutError::NotGpt { .. })
         ));
     }
@@ -1476,7 +1444,7 @@ mod tests {
             &["boot", "root", "var", "metadata", "music"],
         );
         assert!(matches!(
-            reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[]),
+            reconcile("/dev/nvme0n1", &planned(&full_layout()), &on_disk, &[]),
             Err(LayoutError::Mismatch { .. })
         ));
     }
@@ -1489,7 +1457,7 @@ mod tests {
         }];
         let err = reconcile(
             "/dev/nvme0n1",
-            &planned(&FULL_LAYOUT),
+            &planned(&full_layout()),
             &OnDiskTable::NoTable,
             &foreign,
         )
@@ -1538,7 +1506,7 @@ mod tests {
             tables.extend(frontier.iter().cloned());
         }
 
-        let expected = planned(&FULL_LAYOUT);
+        let expected = planned(&full_layout());
         let foreign_cases = [
             Vec::new(),
             vec![ForeignData {
@@ -1626,16 +1594,10 @@ mod tests {
     }
 
     fn dual_plan(secondary_music: bool) -> PartitionPlan {
-        let primary_mounts: &[MountPoint] = if secondary_music {
-            &[
-                MountPoint::Boot,
-                MountPoint::Root,
-                MountPoint::Var,
-                MountPoint::Metadata,
-            ]
-        } else {
-            &FULL_LAYOUT
-        };
+        let mut primary_mounts = full_layout();
+        if secondary_music {
+            primary_mounts.pop();
+        }
         let drive = |dev: &str| DriveInfo {
             device: DevicePath::new(dev).unwrap(),
             size_bytes: ByteSize::from_gb(512),
@@ -1643,10 +1605,10 @@ mod tests {
         };
         PartitionPlan::DualDrive {
             primary_device: drive("/dev/nvme0n1"),
-            primary_partitions: planned(primary_mounts),
+            primary_partitions: planned(&primary_mounts),
             secondary_device: drive("/dev/nvme1n1"),
             secondary_partitions: if secondary_music {
-                planned_on("/dev/nvme1n1", &[MountPoint::Music])
+                planned_on("/dev/nvme1n1", &[mdma_data("music")])
             } else {
                 Vec::new()
             },
@@ -1733,7 +1695,60 @@ mod tests {
                 "music".to_string(),
             ],
         )];
-        assert_eq!(unexpected_data(&scan, &expected), vec![]);
+        assert_eq!(unexpected_data(&scan, &expected, &mdma_labels()), vec![]);
+    }
+
+    fn mdma_labels() -> Vec<PartitionLabel> {
+        mdma_partitions().into_iter().map(|p| p.label).collect()
+    }
+
+    /// Data is what the profiles declare: a partition named like none of them is not.
+    #[test]
+    fn data_labels_are_the_profiles_partitions() {
+        let t = gpt(&["boot", "music", "other", "metadata"]);
+        assert_eq!(
+            t.data_labels(&mdma_labels()),
+            vec!["music".to_string(), "metadata".to_string()]
+        );
+        assert!(t.data_labels(&[]).is_empty());
+    }
+
+    /// The plan's data labels, which the cross-drive scan looks for, are the profile's.
+    #[test]
+    fn the_plan_looks_for_the_profiles_data_labels() {
+        assert_eq!(data_labels(&dual_plan(true)), mdma_labels());
+        assert_eq!(data_labels(&dual_plan(false)), mdma_labels());
+    }
+
+    /// Without a rest partition the fixed ones follow the OS partitions and a second drive
+    /// stays empty.
+    #[test]
+    fn a_profile_without_a_rest_partition_leaves_the_rest_unpartitioned() {
+        let fixed: Vec<DataPartition> = mdma_partitions()
+            .into_iter()
+            .filter(|p| !p.is_rest())
+            .collect();
+        let plan = build_partition_plan(&create_validated_drives(512, Some(512)), &fixed).unwrap();
+        let (primary, secondary) = get_partition_info(&plan);
+        assert_eq!(
+            primary,
+            [("/boot", 0), ("/", 16), ("/var", 8), ("/metadata", 12)]
+                .map(|(m, gb)| (m.to_string(), gb))
+        );
+        assert_eq!(secondary, Some(vec![]));
+    }
+
+    /// The profile's minimum of the rest partition refuses a drive too small for it.
+    #[test]
+    fn a_single_drive_too_small_for_the_rest_partition_is_refused() {
+        // 236 - 16 - 8 - 12 = 200: just enough; one less is refused.
+        assert!(
+            build_partition_plan(&create_validated_drives(236, None), &mdma_partitions()).is_ok()
+        );
+        let err = build_partition_plan(&create_validated_drives(235, None), &mdma_partitions())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("need at least 200GB for /music"), "{err}");
     }
 
     // ── Reading sfdisk output ─────────────────────────────────────────────────
@@ -1834,7 +1849,7 @@ mod tests {
     fn reconcile_whole_disk_signature_is_refused(#[case] policy: ExistingDataPolicy) {
         let err = super::reconcile(
             "/dev/nvme0n1",
-            &planned(&FULL_LAYOUT),
+            &planned(&full_layout()),
             &unrecognised(),
             &[],
             policy,
@@ -1848,7 +1863,7 @@ mod tests {
     fn reconcile_whole_disk_signature_is_destroyed_by_wipe_all() {
         let action = super::reconcile(
             "/dev/nvme0n1",
-            &planned(&FULL_LAYOUT),
+            &planned(&full_layout()),
             &unrecognised(),
             &[],
             ExistingDataPolicy::WipeAll,
@@ -1869,8 +1884,14 @@ mod tests {
     #[test]
     fn wipe_all_on_existing_layout_returns_wipe_and_create_listing_destroyed() {
         let on_disk = gpt(&["boot", "root", "var", "metadata", "music"]);
-        let action =
-            super::reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[], WIPE).unwrap();
+        let action = super::reconcile(
+            "/dev/nvme0n1",
+            &planned(&full_layout()),
+            &on_disk,
+            &[],
+            WIPE,
+        )
+        .unwrap();
         let OnDiskTable::Table { partitions, .. } = &on_disk else {
             unreachable!()
         };
@@ -1896,7 +1917,13 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                super::reconcile("/dev/nvme0n1", &planned(&FULL_LAYOUT), &on_disk, &[], WIPE),
+                super::reconcile(
+                    "/dev/nvme0n1",
+                    &planned(&full_layout()),
+                    &on_disk,
+                    &[],
+                    WIPE
+                ),
                 Ok(ReconcileAction::WipeAndCreate { .. })
             ));
         }
@@ -1907,7 +1934,7 @@ mod tests {
         assert_eq!(
             super::reconcile(
                 "/dev/nvme0n1",
-                &planned(&FULL_LAYOUT),
+                &planned(&full_layout()),
                 &OnDiskTable::NoTable,
                 &[],
                 WIPE
@@ -1926,7 +1953,7 @@ mod tests {
         assert!(matches!(
             super::reconcile(
                 "/dev/nvme0n1",
-                &planned(&FULL_LAYOUT),
+                &planned(&full_layout()),
                 &on_disk,
                 &foreign,
                 WIPE
@@ -2035,7 +2062,7 @@ mod tests {
 
     #[test]
     fn count_to_create_all_planned_or_all_existing() {
-        let all_planned = planned(&FULL_LAYOUT);
+        let all_planned = planned(&full_layout());
         assert_eq!(count_to_create("/dev/nvme0n1", &all_planned), Ok(5));
 
         let all_exist: Vec<PartitionState> = all_planned
@@ -2048,18 +2075,12 @@ mod tests {
 
     #[test]
     fn count_to_create_refuses_a_mix() {
-        let mut mixed = planned(&FULL_LAYOUT);
+        let mut mixed = planned(&full_layout());
         mixed[0] = PartitionState::Exists(mixed[0].partition().clone());
         assert!(matches!(
             count_to_create("/dev/nvme0n1", &mixed),
             Err(LayoutError::PartiallyExisting { .. })
         ));
-    }
-
-    #[test]
-    fn cache_label_counts_as_data() {
-        let t = gpt(&["boot", "cache"]);
-        assert_eq!(t.data_labels(), vec!["cache".to_string()]);
     }
 
     #[test]
@@ -2100,7 +2121,11 @@ mod tests {
     /// treats it as a NVMe boot candidate.
     #[test]
     fn sfdisk_boot_partition_uses_microsoft_basic_data_guid() {
-        let partitions = planned(&[MountPoint::Boot, MountPoint::Root, MountPoint::Var]);
+        let partitions = planned(&[
+            MountPoint::Os(OsMount::Boot),
+            MountPoint::Os(OsMount::Root),
+            MountPoint::Os(OsMount::Var),
+        ]);
 
         let output = build_sfdisk_input(&partitions);
 
@@ -2132,7 +2157,7 @@ mod tests {
     /// The boot partition line must NOT contain the generic linux type.
     #[test]
     fn sfdisk_boot_partition_does_not_use_linux_type() {
-        let partitions = planned(&[MountPoint::Boot]);
+        let partitions = planned(&[MountPoint::Os(OsMount::Boot)]);
 
         let output = build_sfdisk_input(&partitions);
 

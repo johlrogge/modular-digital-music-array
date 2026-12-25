@@ -25,10 +25,24 @@
 //! name = "mdma"
 //! groups = ["wheel", "audio", "video"]
 //! shell = "/bin/bash"
+//!
+//! [[partition]]                                     # a data partition: ext4, mounted nofail
+//! label = "metadata"                                # its GPT name and filesystem label
+//! mount = "/metadata"
+//! fixed_gb = 12                                     # a fixed size ...
+//!
+//! [[partition]]
+//! label = "music"
+//! mount = "/music"
+//! rest = { min_gb = 200 }                           # ... or the rest of the disk
 //! ```
 //!
 //! Unknown fields are refused, never ignored: a profile written for a newer beacon fails loudly
-//! on an older one. Data partitions (#276, S3) will be a new `[[partition]]` table.
+//! on an older one.
+//!
+//! The data partitions follow the OS partitions, which are the beacon's own: the fixed ones in
+//! the order of the profiles (by name) and of their files, then the one "rest" partition, which
+//! takes what is left of the disk (or a second drive, where the beacon puts it there).
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -171,6 +185,39 @@ name_type!(
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 );
 
+name_type!(
+    /// A data partition's label: its GPT partition name and its filesystem label (ext4 allows
+    /// 16 bytes).
+    PartitionLabel,
+    "partition label",
+    "1 to 16 lowercase letters, digits and '-', starting with a letter",
+    |s| s.len() <= 16
+        && s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+);
+
+/// Top-level directories of the root filesystem that a data partition is never mounted over.
+const SYSTEM_DIRS: [&str; 17] = [
+    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libexec", "mnt", "proc", "root", "run",
+    "sbin", "sys", "tmp", "usr", "var",
+];
+
+name_type!(
+    /// Where a data partition is mounted: one directory at the top of the root filesystem, not
+    /// one of the system's own (`/usr`, `/var`, `/boot`, ...).
+    MountPath,
+    "mount path",
+    "'/' and a name of lowercase letters, digits, '_' and '-', not a system directory",
+    |s| s.strip_prefix('/').is_some_and(|name| {
+        starts_alnum(name)
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+            && !SYSTEM_DIRS.contains(&name)
+    })
+);
+
 // ============================================================================
 // A profile
 // ============================================================================
@@ -205,6 +252,82 @@ pub struct OptionalPackage {
     pub services: Vec<ServiceName>,
 }
 
+/// How big a data partition is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSize {
+    /// `fixed_gb = N`: N gigabytes.
+    Fixed { gb: u64 },
+    /// `rest = { min_gb = N }`: what is left of the disk, at least N gigabytes.
+    Rest { min_gb: u64 },
+}
+
+/// A data partition the node gets: user data, never reformatted once it holds a filesystem.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "PartitionFile")]
+pub struct DataPartition {
+    pub label: PartitionLabel,
+    pub mount: MountPath,
+    pub size: DataSize,
+}
+
+impl DataPartition {
+    /// Whether it takes the rest of the disk.
+    pub fn is_rest(&self) -> bool {
+        matches!(self.size, DataSize::Rest { .. })
+    }
+}
+
+/// `[[partition]]` as written: exactly one of `fixed_gb` and `rest`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionFile {
+    label: PartitionLabel,
+    mount: MountPath,
+    fixed_gb: Option<u64>,
+    rest: Option<RestFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestFile {
+    min_gb: u64,
+}
+
+impl TryFrom<PartitionFile> for DataPartition {
+    type Error = String;
+    fn try_from(file: PartitionFile) -> Result<Self, Self::Error> {
+        let size = match (file.fixed_gb, file.rest) {
+            (Some(0), None) => {
+                return Err(format!(
+                    "partition {}: fixed_gb must be at least 1",
+                    file.label
+                ))
+            }
+            (Some(gb), None) => DataSize::Fixed { gb },
+            (None, Some(rest)) => DataSize::Rest {
+                min_gb: rest.min_gb,
+            },
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "partition {}: give either fixed_gb or rest, not both",
+                    file.label
+                ))
+            }
+            (None, None) => {
+                return Err(format!(
+                    "partition {}: no size, give fixed_gb or rest",
+                    file.label
+                ))
+            }
+        };
+        Ok(DataPartition {
+            label: file.label,
+            mount: file.mount,
+            size,
+        })
+    }
+}
+
 /// The file as written.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +340,8 @@ struct ProfileFile {
     optional_package: Vec<OptionalPackage>,
     #[serde(default)]
     user: Vec<User>,
+    #[serde(default)]
+    partition: Vec<DataPartition>,
 }
 
 /// One parsed profile file.
@@ -228,6 +353,7 @@ pub struct Profile {
     repository: Option<RepositoryUrl>,
     optional_packages: Vec<OptionalPackage>,
     users: Vec<User>,
+    partitions: Vec<DataPartition>,
 }
 
 /// A profile file that does not parse.
@@ -252,6 +378,7 @@ impl Profile {
             repository: file.repository,
             optional_packages: file.optional_package,
             users: file.user,
+            partitions: file.partition,
         })
     }
 
@@ -298,6 +425,42 @@ pub enum MergeError {
         first: ProfileName,
         second: ProfileName,
     },
+    #[error(
+        "node profile {profile} declares the partition {label}, which the provisioning creates itself"
+    )]
+    ReservedLabel {
+        label: PartitionLabel,
+        profile: ProfileName,
+    },
+    #[error(
+        "the partition label {label} is declared by node profile {first} and again by {second}"
+    )]
+    LabelTwice {
+        label: PartitionLabel,
+        first: ProfileName,
+        second: ProfileName,
+    },
+    #[error("the mount {mount} is declared by node profile {first} and again by {second}")]
+    MountTwice {
+        mount: MountPath,
+        first: ProfileName,
+        second: ProfileName,
+    },
+    #[error("partitions {first_label} (node profile {first}) and {second_label} (node profile {second}) both take the rest of the disk; only one may")]
+    TwoRest {
+        first_label: PartitionLabel,
+        first: ProfileName,
+        second_label: PartitionLabel,
+        second: ProfileName,
+    },
+}
+
+/// What the caller sets up itself, so no profile may declare it: the beacon's own user and its
+/// OS partitions' labels.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reserved {
+    pub users: Vec<UserName>,
+    pub labels: Vec<PartitionLabel>,
 }
 
 /// An xbps.d drop-in: `/etc/xbps.d/10-<profile>.conf` holding `repository=<url>`.
@@ -328,15 +491,21 @@ pub struct NodeProfile {
     optional: BTreeMap<PackageName, OptionalPackage>,
     users: BTreeMap<UserName, User>,
     repositories: Vec<Repository>,
+    partitions: Vec<DataPartition>,
 }
 
-/// Merge the installed profiles: packages, services, users and repositories are joined.
+/// Merge the installed profiles: packages, services, users, repositories and data partitions
+/// are joined.
 ///
 /// Refused: no profile at all; one profile twice; a user in `reserved` (the caller creates it
 /// itself); a user declared with other groups or another shell; a package required by one
 /// profile and optional in another; an optional package declared differently (pre-checked or
-/// its services).
-pub fn merge(profiles: Vec<Profile>, reserved: &[UserName]) -> Result<NodeProfile, MergeError> {
+/// its services); a partition label in `reserved`; one partition label or one mount declared
+/// twice; two partitions taking the rest of the disk.
+///
+/// The partitions come in the order of the profiles (by name) and of their files, with the rest
+/// partition last.
+pub fn merge(profiles: Vec<Profile>, reserved: &Reserved) -> Result<NodeProfile, MergeError> {
     if profiles.is_empty() {
         return Err(MergeError::NoProfiles);
     }
@@ -349,10 +518,14 @@ pub fn merge(profiles: Vec<Profile>, reserved: &[UserName]) -> Result<NodeProfil
     let mut services = BTreeSet::new();
     let mut users: BTreeMap<UserName, (ProfileName, User)> = BTreeMap::new();
     let mut repositories = Vec::new();
+    let mut partitions = Partitions::default();
 
     for profile in profiles {
         if names.contains(&profile.name) {
             return Err(MergeError::DuplicateProfile(profile.name));
+        }
+        for partition in profile.partitions {
+            partitions.add(&profile.name, partition, &reserved.labels)?;
         }
         for package in profile.packages {
             required
@@ -376,7 +549,7 @@ pub fn merge(profiles: Vec<Profile>, reserved: &[UserName]) -> Result<NodeProfil
         }
         services.extend(profile.services);
         for user in profile.users {
-            if reserved.contains(&user.name) {
+            if reserved.users.contains(&user.name) {
                 return Err(MergeError::ReservedUser {
                     user: user.name,
                     profile: profile.name,
@@ -429,7 +602,69 @@ pub fn merge(profiles: Vec<Profile>, reserved: &[UserName]) -> Result<NodeProfil
             .map(|(name, (_, user))| (name, user))
             .collect(),
         repositories,
+        partitions: partitions.in_order(),
     })
+}
+
+/// The data partitions merged so far, each with the profile that declared it.
+#[derive(Default)]
+struct Partitions {
+    fixed: Vec<(ProfileName, DataPartition)>,
+    rest: Option<(ProfileName, DataPartition)>,
+}
+
+impl Partitions {
+    fn add(
+        &mut self,
+        profile: &ProfileName,
+        partition: DataPartition,
+        reserved: &[PartitionLabel],
+    ) -> Result<(), MergeError> {
+        if reserved.contains(&partition.label) {
+            return Err(MergeError::ReservedLabel {
+                label: partition.label,
+                profile: profile.clone(),
+            });
+        }
+        let known = || self.fixed.iter().chain(self.rest.iter());
+        if let Some((first, _)) = known().find(|(_, p)| p.label == partition.label) {
+            return Err(MergeError::LabelTwice {
+                label: partition.label,
+                first: first.clone(),
+                second: profile.clone(),
+            });
+        }
+        if let Some((first, _)) = known().find(|(_, p)| p.mount == partition.mount) {
+            return Err(MergeError::MountTwice {
+                mount: partition.mount,
+                first: first.clone(),
+                second: profile.clone(),
+            });
+        }
+        if !partition.is_rest() {
+            self.fixed.push((profile.clone(), partition));
+            return Ok(());
+        }
+        if let Some((first, known)) = &self.rest {
+            return Err(MergeError::TwoRest {
+                first_label: known.label.clone(),
+                first: first.clone(),
+                second_label: partition.label,
+                second: profile.clone(),
+            });
+        }
+        self.rest = Some((profile.clone(), partition));
+        Ok(())
+    }
+
+    /// The fixed partitions as declared, then the rest partition.
+    fn in_order(self) -> Vec<DataPartition> {
+        self.fixed
+            .into_iter()
+            .chain(self.rest)
+            .map(|(_, partition)| partition)
+            .collect()
+    }
 }
 
 /// A choice of optional packages that the merged profiles do not offer.
@@ -475,12 +710,19 @@ impl NodeProfile {
             services,
             users: self.users.values().cloned().collect(),
             repositories: self.repositories.clone(),
+            partitions: self.partitions.clone(),
         })
+    }
+
+    /// The data partitions: the fixed ones, then the rest partition.
+    pub fn partitions(&self) -> &[DataPartition] {
+        &self.partitions
     }
 }
 
 /// What provisioning installs and sets up from the profiles: the required packages and the
-/// chosen optional ones, their services, the users and the repository drop-ins.
+/// chosen optional ones, their services, the users, the repository drop-ins and the data
+/// partitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeInstall {
     profiles: Vec<ProfileName>,
@@ -488,6 +730,7 @@ pub struct NodeInstall {
     services: BTreeSet<ServiceName>,
     users: Vec<User>,
     repositories: Vec<Repository>,
+    partitions: Vec<DataPartition>,
 }
 
 impl NodeInstall {
@@ -513,6 +756,11 @@ impl NodeInstall {
     /// By profile name.
     pub fn repositories(&self) -> &[Repository] {
         &self.repositories
+    }
+
+    /// The data partitions: the fixed ones, then the rest partition.
+    pub fn partitions(&self) -> &[DataPartition] {
+        &self.partitions
     }
 }
 
@@ -554,12 +802,28 @@ name = "music-share"
 name = "music"
 groups = ["audio", "video"]
 shell = "/bin/bash"
+
+# Declared first, placed last: it takes what the others leave.
+[[partition]]
+label = "library"
+mount = "/library"
+rest = { min_gb = 100 }
+
+[[partition]]
+label = "tags"
+mount = "/tags"
+fixed_gb = 2
 "#;
 
     const HOME: &str = r#"
 packages = ["home-hub", "shared-tool"]
 services = ["home-hub"]
 repository = "https://home.example.org/aarch64"
+
+[[partition]]
+label = "recordings"
+mount = "/srv-recordings"
+fixed_gb = 4
 
 [[user]]
 name = "hub"
@@ -625,7 +889,8 @@ shell = "/bin/bash"
     fn unknown_fields_are_refused_not_ignored() {
         for text in [
             "packages = []\nhostname = \"x\"",
-            "packages = []\n[[partition]]\nlabel = \"music\"",
+            "packages = []\n[[partition]]\nlabel = \"a\"\nmount = \"/a\"\nfixed_gb = 1\nfs = \"xfs\"",
+            "packages = []\n[[partition]]\nlabel = \"a\"\nmount = \"/a\"\nrest = { min_gb = 1, max_gb = 2 }",
             "packages = []\n[[user]]\nname = \"a\"\nshell = \"/bin/sh\"\nhome = \"/x\"",
             "packages = []\n[[optional_package]]\nname = \"a\"\ndefault = true",
         ] {
@@ -655,7 +920,11 @@ shell = "/bin/bash"
 
     #[test]
     fn two_profiles_are_joined() {
-        let node = merge(vec![profile("music", MUSIC), profile("home", HOME)], &[]).expect("merge");
+        let node = merge(
+            vec![profile("music", MUSIC), profile("home", HOME)],
+            &Reserved::default(),
+        )
+        .expect("merge");
         assert_eq!(strs(node.profiles()), ["home", "music"]);
 
         let install = node.select(&node.default_choice()).expect("select");
@@ -698,14 +967,20 @@ shell = "/bin/bash"
     #[test]
     fn merging_does_not_depend_on_the_order() {
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("home", HOME)], &[]),
-            merge(vec![profile("home", HOME), profile("music", MUSIC)], &[])
+            merge(
+                vec![profile("music", MUSIC), profile("home", HOME)],
+                &Reserved::default()
+            ),
+            merge(
+                vec![profile("home", HOME), profile("music", MUSIC)],
+                &Reserved::default()
+            )
         );
     }
 
     #[test]
     fn optional_services_come_only_with_their_package() {
-        let node = merge(vec![profile("music", MUSIC)], &[]).unwrap();
+        let node = merge(vec![profile("music", MUSIC)], &Reserved::default()).unwrap();
         assert_eq!(strs(&node.default_choice()), ["music-shop"]);
 
         let none = node.select(&[]).unwrap();
@@ -727,7 +1002,7 @@ shell = "/bin/bash"
 
     #[test]
     fn a_choice_the_profiles_do_not_offer_is_refused() {
-        let node = merge(vec![profile("music", MUSIC)], &[]).unwrap();
+        let node = merge(vec![profile("music", MUSIC)], &Reserved::default()).unwrap();
         assert_eq!(node.select(&[pkg("vim")]), Err(NotOffered(pkg("vim"))));
         // A required package is not a choice either.
         assert_eq!(
@@ -738,24 +1013,31 @@ shell = "/bin/bash"
 
     #[test]
     fn zero_profiles_are_refused() {
-        assert_eq!(merge(vec![], &[]), Err(MergeError::NoProfiles));
+        assert_eq!(
+            merge(vec![], &Reserved::default()),
+            Err(MergeError::NoProfiles)
+        );
     }
 
     #[test]
     fn a_user_the_caller_reserves_is_refused() {
         let admin = UserName::new("admin").unwrap();
         let other = "packages = []\n[[user]]\nname = \"admin\"\nshell = \"/bin/sh\"";
+        let reserved = Reserved {
+            users: vec![admin.clone()],
+            ..Reserved::default()
+        };
         assert_eq!(
             merge(
                 vec![profile("music", MUSIC), profile("other", other)],
-                std::slice::from_ref(&admin)
+                &reserved
             ),
             Err(MergeError::ReservedUser {
                 user: admin.clone(),
                 profile: name("other"),
             })
         );
-        assert!(merge(vec![profile("music", MUSIC)], &[admin]).is_ok());
+        assert!(merge(vec![profile("music", MUSIC)], &reserved).is_ok());
         assert_eq!(
             MergeError::ReservedUser {
                 user: UserName::new("admin").unwrap(),
@@ -769,7 +1051,10 @@ shell = "/bin/bash"
     #[test]
     fn one_profile_twice_is_refused() {
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("music", MUSIC)], &[]),
+            merge(
+                vec![profile("music", MUSIC), profile("music", MUSIC)],
+                &Reserved::default()
+            ),
             Err(MergeError::DuplicateProfile(name("music")))
         );
     }
@@ -778,7 +1063,10 @@ shell = "/bin/bash"
     fn one_user_with_other_groups_is_refused() {
         let other = "packages = []\n[[user]]\nname = \"music\"\ngroups = [\"audio\"]\nshell = \"/bin/bash\"";
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("other", other)], &[]),
+            merge(
+                vec![profile("music", MUSIC), profile("other", other)],
+                &Reserved::default()
+            ),
             Err(MergeError::UserConflict {
                 user: UserName::new("music").unwrap(),
                 first: name("music"),
@@ -791,7 +1079,10 @@ shell = "/bin/bash"
     fn one_user_with_another_shell_is_refused() {
         let other = "packages = []\n[[user]]\nname = \"music\"\ngroups = [\"audio\", \"video\"]\nshell = \"/bin/sh\"";
         assert!(matches!(
-            merge(vec![profile("music", MUSIC), profile("other", other)], &[]),
+            merge(
+                vec![profile("music", MUSIC), profile("other", other)],
+                &Reserved::default()
+            ),
             Err(MergeError::UserConflict { .. })
         ));
     }
@@ -800,7 +1091,10 @@ shell = "/bin/bash"
     fn a_package_required_in_one_profile_and_optional_in_another_is_refused() {
         let other = "packages = [\"music-shop\"]";
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("other", other)], &[]),
+            merge(
+                vec![profile("music", MUSIC), profile("other", other)],
+                &Reserved::default()
+            ),
             Err(MergeError::RequiredAndOptional {
                 package: pkg("music-shop"),
                 required_in: name("other"),
@@ -810,7 +1104,7 @@ shell = "/bin/bash"
         // Within one profile too.
         let both = "packages = [\"a\"]\n[[optional_package]]\nname = \"a\"";
         assert!(matches!(
-            merge(vec![profile("both", both)], &[]),
+            merge(vec![profile("both", both)], &Reserved::default()),
             Err(MergeError::RequiredAndOptional { .. })
         ));
     }
@@ -821,7 +1115,7 @@ shell = "/bin/bash"
         assert_eq!(
             merge(
                 vec![profile("music", MUSIC), profile("other", unchecked)],
-                &[]
+                &Reserved::default()
             ),
             Err(MergeError::OptionalConflict {
                 package: pkg("music-shop"),
@@ -830,7 +1124,11 @@ shell = "/bin/bash"
             })
         );
         let same = "packages = []\n[[optional_package]]\nname = \"music-shop\"\nchecked = true\nservices = [\"music-shop\"]";
-        assert!(merge(vec![profile("music", MUSIC), profile("other", same)], &[]).is_ok());
+        assert!(merge(
+            vec![profile("music", MUSIC), profile("other", same)],
+            &Reserved::default()
+        )
+        .is_ok());
     }
 
     #[test]
@@ -853,5 +1151,200 @@ shell = "/bin/bash"
             .to_string(),
             "invalid package name \"a b\": x"
         );
+    }
+
+    // ── data partitions ──────────────────────────────────────────────────────
+
+    fn label(s: &str) -> PartitionLabel {
+        PartitionLabel::new(s).expect("label")
+    }
+
+    fn part(l: &str, mount: &str, size: DataSize) -> DataPartition {
+        DataPartition {
+            label: label(l),
+            mount: MountPath::new(mount).expect("mount"),
+            size,
+        }
+    }
+
+    fn with_partitions(text: &str) -> String {
+        format!("packages = []\n{text}")
+    }
+
+    #[test]
+    fn partitions_parse_into_label_mount_and_size() {
+        let p = profile("music", MUSIC);
+        assert_eq!(
+            p.partitions,
+            [
+                part("library", "/library", DataSize::Rest { min_gb: 100 }),
+                part("tags", "/tags", DataSize::Fixed { gb: 2 }),
+            ]
+        );
+        assert!(p.partitions[0].is_rest() && !p.partitions[1].is_rest());
+        assert!(profile("tiny", "packages = []").partitions.is_empty());
+    }
+
+    #[test]
+    fn a_partition_has_exactly_one_size() {
+        for (text, wanted) in [
+            (
+                "[[partition]]\nlabel = \"a\"\nmount = \"/a\"",
+                "partition a: no size, give fixed_gb or rest",
+            ),
+            (
+                "[[partition]]\nlabel = \"a\"\nmount = \"/a\"\nfixed_gb = 1\nrest = { min_gb = 1 }",
+                "partition a: give either fixed_gb or rest, not both",
+            ),
+            (
+                "[[partition]]\nlabel = \"a\"\nmount = \"/a\"\nfixed_gb = 0",
+                "partition a: fixed_gb must be at least 1",
+            ),
+        ] {
+            let err = Profile::parse(name("p"), &with_partitions(text)).unwrap_err();
+            assert!(err.message.contains(wanted), "{text}: {err}");
+        }
+        // The rest partition names its minimum.
+        let err = Profile::parse(
+            name("p"),
+            &with_partitions("[[partition]]\nlabel = \"a\"\nmount = \"/a\"\nrest = {}"),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("min_gb"), "{err}");
+    }
+
+    #[test]
+    fn invalid_partition_labels_and_mounts_are_refused_at_parse() {
+        for (l, mount) in [
+            ("Music", "/music"),
+            ("1music", "/music"),
+            ("music_lib", "/music"),
+            ("a-label-of-17-chr", "/music"),
+            ("music", "music"),
+            ("music", "/"),
+            ("music", "/music/flac"),
+            ("music", "/Music"),
+            ("music", "/../music"),
+            ("music", "/var"),
+            ("music", "/boot"),
+            ("music", "/usr"),
+            ("music", "/etc"),
+        ] {
+            let text = format!("[[partition]]\nlabel = \"{l}\"\nmount = \"{mount}\"\nfixed_gb = 1");
+            assert!(
+                Profile::parse(name("p"), &with_partitions(&text)).is_err(),
+                "{l} {mount}"
+            );
+        }
+        assert!(PartitionLabel::new("a-label-of-16-ch").is_ok());
+        assert!(MountPath::new("/srv-recordings").is_ok());
+        assert!(MountPath::new("/home").is_ok());
+    }
+
+    #[test]
+    fn partitions_are_joined_fixed_ones_first_by_profile_then_the_rest() {
+        let node = merge(
+            vec![profile("music", MUSIC), profile("home", HOME)],
+            &Reserved::default(),
+        )
+        .expect("merge");
+        let wanted = [
+            part("recordings", "/srv-recordings", DataSize::Fixed { gb: 4 }),
+            part("tags", "/tags", DataSize::Fixed { gb: 2 }),
+            part("library", "/library", DataSize::Rest { min_gb: 100 }),
+        ];
+        assert_eq!(node.partitions(), wanted);
+        assert_eq!(node.select(&[]).unwrap().partitions(), wanted);
+    }
+
+    #[test]
+    fn one_partition_label_twice_is_refused() {
+        let other =
+            with_partitions("[[partition]]\nlabel = \"tags\"\nmount = \"/other\"\nfixed_gb = 1");
+        assert_eq!(
+            merge(
+                vec![profile("music", MUSIC), profile("other", &other)],
+                &Reserved::default()
+            ),
+            Err(MergeError::LabelTwice {
+                label: label("tags"),
+                first: name("music"),
+                second: name("other"),
+            })
+        );
+        // Within one profile too.
+        let twice = with_partitions(
+            "[[partition]]\nlabel = \"a\"\nmount = \"/a\"\nfixed_gb = 1\n\
+             [[partition]]\nlabel = \"a\"\nmount = \"/b\"\nfixed_gb = 1",
+        );
+        assert_eq!(
+            merge(vec![profile("p", &twice)], &Reserved::default()),
+            Err(MergeError::LabelTwice {
+                label: label("a"),
+                first: name("p"),
+                second: name("p"),
+            })
+        );
+    }
+
+    #[test]
+    fn one_mount_twice_is_refused() {
+        let other =
+            with_partitions("[[partition]]\nlabel = \"other\"\nmount = \"/library\"\nfixed_gb = 1");
+        assert_eq!(
+            merge(
+                vec![profile("music", MUSIC), profile("other", &other)],
+                &Reserved::default()
+            ),
+            Err(MergeError::MountTwice {
+                mount: MountPath::new("/library").unwrap(),
+                first: name("music"),
+                second: name("other"),
+            })
+        );
+    }
+
+    #[test]
+    fn two_rest_partitions_are_refused() {
+        let other = with_partitions(
+            "[[partition]]\nlabel = \"films\"\nmount = \"/films\"\nrest = { min_gb = 1 }",
+        );
+        let err = merge(
+            vec![profile("music", MUSIC), profile("other", &other)],
+            &Reserved::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MergeError::TwoRest {
+                first_label: label("library"),
+                first: name("music"),
+                second_label: label("films"),
+                second: name("other"),
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "partitions library (node profile music) and films (node profile other) both take \
+             the rest of the disk; only one may"
+        );
+    }
+
+    #[test]
+    fn a_partition_label_the_caller_reserves_is_refused() {
+        let reserved = Reserved {
+            labels: vec![label("root"), label("var")],
+            ..Reserved::default()
+        };
+        let other =
+            with_partitions("[[partition]]\nlabel = \"var\"\nmount = \"/data\"\nfixed_gb = 1");
+        assert_eq!(
+            merge(vec![profile("other", &other)], &reserved),
+            Err(MergeError::ReservedLabel {
+                label: label("var"),
+                profile: name("other"),
+            })
+        );
+        assert!(merge(vec![profile("music", MUSIC)], &reserved).is_ok());
     }
 }

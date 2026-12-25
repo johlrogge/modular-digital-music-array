@@ -8,8 +8,8 @@
 //! is started. Every failure is logged and leaves the beacon exactly as it
 //! was without this feature.
 //!
-//! Hard rules: only the root partition is ever mounted (never music, var or
-//! metadata), always `ro,noload`, nothing is written under the mount, the
+//! Hard rules: only the root partition is ever mounted (never var or a data
+//! partition), always `ro,noload`, nothing is written under the mount, the
 //! mount is always undone, and neither the file contents nor the psk reach the
 //! log.
 

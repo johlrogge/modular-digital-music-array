@@ -136,7 +136,7 @@ struct LayoutErrorContext {
     /// Human-readable error from stage 2 (escaped by the template).
     message: String,
     /// Whether a deliberate wipe could resolve this. False when the drive could
-    /// not be read or music/metadata sit on a drive the plan does not touch.
+    /// not be read or data partitions sit on a drive the plan does not touch.
     can_wipe: bool,
     /// The submitted form, re-posted by the wipe override.
     unit_type: String,
@@ -329,8 +329,8 @@ pub(crate) struct ProvisionForm {
     #[serde(alias = "ssh_key")]
     ssh_keys: String,
     /// Radio group, one exclusive choice: `preserve` (default), `reinstall_os`
-    /// (reformat boot, root and var; music and metadata are never touched) or
-    /// `wipe_all` (destroys ALL data including music and metadata; honoured
+    /// (reformat boot, root and var; the data partitions are never touched) or
+    /// `wipe_all` (destroys ALL data including the data partitions; honoured
     /// only together with `wipe_confirmation`).
     #[serde(default)]
     existing_data: ExistingDataPolicy,

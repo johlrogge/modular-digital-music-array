@@ -53,7 +53,9 @@ pub async fn build_provisioning_plan(
     let stage1 = validate.plan(&stage0.assumed_output).await?;
 
     // Stage 2: Partition drives
-    let partition = PartitionDrivesAction;
+    let partition = PartitionDrivesAction {
+        data: install.partitions().to_vec(),
+    };
     let stage2 = partition.plan(&stage1.assumed_output).await?;
 
     // Stage 3: Format partitions
@@ -298,6 +300,30 @@ mod tests {
         }
     }
 
+    /// The beacon knows nothing about music (#276): the data partitions are the profiles'. The
+    /// code of the partition, format and mount stages, and the types they share, names none of
+    /// MDMA's (stage 5 has its own scan for packages and services).
+    #[test]
+    fn the_disk_stages_name_no_data_partition() {
+        let sources = [
+            ("stage1_validate.rs", include_str!("stage1_validate.rs")),
+            ("stage2_partition.rs", include_str!("stage2_partition.rs")),
+            ("stage3_format.rs", include_str!("stage3_format.rs")),
+            ("stage4_install.rs", include_str!("stage4_install.rs")),
+            ("stage6_finalize.rs", include_str!("stage6_finalize.rs")),
+            ("provisioning/types.rs", include_str!("types.rs")),
+            ("provisioning/mod.rs", include_str!("mod.rs")),
+            ("types.rs", include_str!("../types.rs")),
+            ("block_devices.rs", include_str!("../block_devices.rs")),
+        ];
+        for (file, code) in sources {
+            let code = &code[..code.find("#[cfg(test)]").unwrap_or(code.len())].to_lowercase();
+            for name in ["music", "metadata", "cache", "303"] {
+                assert!(!code.contains(name), "{file} names {name}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn plan_builds_successfully() {
         // Note: This test will fail if not on Pi (stage0 checks /proc/cpuinfo)
@@ -310,7 +336,7 @@ mod tests {
             "packages = [\"a\"]",
         )
         .unwrap();
-        let install = node_profile::merge(vec![profile], &[])
+        let install = node_profile::merge(vec![profile], &node_profile::Reserved::default())
             .unwrap()
             .select(&[])
             .unwrap();

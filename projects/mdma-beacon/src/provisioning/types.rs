@@ -17,8 +17,8 @@ use crate::hardware::HardwareInfo;
 // ============================================================================
 
 pub use crate::types::{
-    ByteSize, DevicePath, ExistingDataPolicy, FilesystemType, MountPoint, PartitionLabel,
-    PartitionSize, ProvisionConfig, UnitType, WifiSetup,
+    ByteSize, DataPartition, DataSize, DevicePath, ExistingDataPolicy, FilesystemType, MountPoint,
+    OsMount, PartitionLabel, PartitionSize, ProvisionConfig, UnitType, WifiSetup,
 };
 
 // ============================================================================
@@ -69,7 +69,7 @@ impl std::fmt::Display for ValidatedHardware {
 /// Validated drive configuration
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidatedDrives {
-    /// Single NVMe drive (MDMA-101, MDMA-303)
+    /// Single NVMe drive (MDMA-101, or MDMA-909 with one drive)
     OneDrive(DriveInfo),
     /// Two NVMe drives (MDMA-909)
     TwoDrives(DriveInfo, DriveInfo),
@@ -439,9 +439,8 @@ impl Partition {
 
     /// Get the partition label
     ///
-    /// Derived from the mount point using kebab-case naming.
-    /// All MDMA hosts use the same labels for the same purpose
-    /// partitions, making lsblk output consistent and recognizable.
+    /// The OS partitions' own label, or the one the node profile gives a
+    /// data partition.
     pub fn label(&self) -> PartitionLabel {
         self.mount_point.label()
     }
@@ -919,7 +918,7 @@ impl ConfiguredSystem {
             PartitionFormatAction::WillFormat { device, .. } => self
                 .partitions()
                 .iter()
-                .any(|p| p.mount_point == MountPoint::Root && &p.device == device),
+                .any(|p| p.mount_point == MountPoint::Os(OsMount::Root) && &p.device == device),
             PartitionFormatAction::AlreadyFormatted { .. } => false,
         })
     }

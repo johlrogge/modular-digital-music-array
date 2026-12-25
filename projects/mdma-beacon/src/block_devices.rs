@@ -2,7 +2,7 @@
 //! signatures (`blkid`). Read-only; shared by the provisioning stages and the
 //! network fallback, so neither depends on the other.
 
-use crate::types::MountPoint;
+use crate::types::PartitionLabel;
 use serde::Deserialize;
 use std::process::Command;
 
@@ -108,14 +108,15 @@ impl OnDiskTable {
         }
     }
 
-    /// Names of the data partitions (music/metadata/cache) on this drive.
-    pub(crate) fn data_labels(&self) -> Vec<String> {
+    /// Names of the partitions on this drive that carry one of the `data` labels (the node
+    /// profiles' data partitions).
+    pub(crate) fn data_labels(&self, data: &[PartitionLabel]) -> Vec<String> {
         match self {
             OnDiskTable::NoTable | OnDiskTable::Unrecognised { .. } => Vec::new(),
             OnDiskTable::Table { partitions, .. } => partitions
                 .iter()
                 .filter_map(|p| p.name.as_deref())
-                .filter(|n| MountPoint::is_data_label(n))
+                .filter(|n| data.iter().any(|label| label.as_str() == *n))
                 .map(str::to_string)
                 .collect(),
         }

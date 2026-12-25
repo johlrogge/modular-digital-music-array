@@ -1,17 +1,18 @@
 // bases/beacon/src/provisioning/stage3_format.rs
 //! Stage 3: Format partitions
 //!
-//! Hard rule: provisioning must never format `/music` or `/metadata` (or the
-//! cache partition) once it holds a filesystem. Only OS partitions
-//! (boot/root/var) and data partitions created in this very run can be
-//! formatted; the type system enforces this through [`target::FormatTarget`].
+//! Hard rule: provisioning must never format a data partition (one that the
+//! node profiles declare, ADR-071) once it holds a filesystem. Only OS
+//! partitions (boot/root/var) and data partitions created in this very run can
+//! be formatted; the type system enforces this through [`target::FormatTarget`].
+//! This stage names no data partition itself.
 
 use crate::actions::{Action, ActionId, PlannedAction};
 use crate::block_devices::{blkid_args, interpret_blkid, BlkidResult};
 use crate::error::Result;
 use crate::provisioning::types::{
     CompletedPartitionPlan, CompletedPartitionedDrives, DevicePath, ExistingDataPolicy,
-    FormattedSystem, MountPoint, Partition, PartitionFormatAction,
+    FormattedSystem, MountPoint, Partition, PartitionFormatAction, PartitionLabel,
 };
 
 // ── Decisions (pure) ──────────────────────────────────────────────────────────
@@ -21,14 +22,14 @@ use crate::provisioning::types::{
 pub(crate) enum PartitionRole {
     /// Boot, root, var: reproducible, may be reformatted.
     Os,
-    /// Music, metadata, cache: user data, formatted only when brand new.
+    /// The node profiles' partitions: user data, formatted only when brand new.
     Data,
 }
 
-pub(crate) fn role_of(mount_point: MountPoint) -> PartitionRole {
+pub(crate) fn role_of(mount_point: &MountPoint) -> PartitionRole {
     match mount_point {
-        MountPoint::Boot | MountPoint::Root | MountPoint::Var => PartitionRole::Os,
-        MountPoint::Music | MountPoint::Metadata | MountPoint::Cache => PartitionRole::Data,
+        MountPoint::Os(_) => PartitionRole::Os,
+        MountPoint::Data(_) => PartitionRole::Data,
     }
 }
 
@@ -55,8 +56,9 @@ pub(crate) enum FormatDecision {
 /// - Data partition without a signature: formatted only if it was created in
 ///   this run; otherwise abort (an old, empty-looking data partition may hold
 ///   data blkid cannot recognize).
-/// - OS partition carrying a data label (music/metadata/cache): abort, even
-///   under `ReinstallOs`; the label says it holds user data.
+/// - OS partition carrying a data label (one of `data_labels`, the labels of
+///   the plan's data partitions): abort, even under `ReinstallOs`; the label
+///   says it holds user data.
 /// - OS partition: formatted when missing or wrong; when correct, preserved
 ///   unless the policy asks for a reinstall.
 /// - `WipeAll` and the partition was created this run (stage 2 repartitioned
@@ -68,6 +70,7 @@ pub(crate) fn decide_format(
     blkid: &BlkidResult,
     created_this_run: bool,
     policy: ExistingDataPolicy,
+    data_labels: &[PartitionLabel],
 ) -> FormatDecision {
     match (role, blkid) {
         // The plan-time probe describes partitions stage 2 destroyed, so even a
@@ -82,7 +85,7 @@ pub(crate) fn decide_format(
             BlkidResult::Signature {
                 label: Some(label), ..
             },
-        ) if MountPoint::is_data_label(label) => FormatDecision::Abort(format!(
+        ) if data_labels.iter().any(|l| l.as_str() == label) => FormatDecision::Abort(format!(
             "OS partition carries the data label '{}'; refusing to format it",
             label
         )),
@@ -143,7 +146,7 @@ mod target {
 
     impl<'a> FormatTarget<'a> {
         pub(crate) fn new(partition: &'a Partition, created: &[DevicePath]) -> Result<Self> {
-            match role_of(partition.mount_point) {
+            match role_of(&partition.mount_point) {
                 PartitionRole::Os => Ok(FormatTarget::Os(OsPartition(partition))),
                 PartitionRole::Data if created.contains(&partition.device) => {
                     Ok(FormatTarget::NewData(NewDataPartition(partition)))
@@ -284,7 +287,7 @@ impl Action<CompletedPartitionedDrives, FormattedSystem, FormattedSystem>
                 .iter()
                 .zip(&planned_output.format_actions)
                 .filter(|(p, action)| {
-                    role_of(p.mount_point) == PartitionRole::Os
+                    role_of(&p.mount_point) == PartitionRole::Os
                         || matches!(action, PartitionFormatAction::WillFormat { .. })
                 })
                 .map(|(p, _)| (*p).clone())
@@ -300,7 +303,7 @@ impl Action<CompletedPartitionedDrives, FormattedSystem, FormattedSystem>
 // ── I/O ───────────────────────────────────────────────────────────────────────
 
 /// Ask `blkid` what is on a partition. `blkid -p` reads the on-disk superblock
-/// directly and is not fooled by stale kernel caches after `wipefs -a` (#53).
+/// directly and is not fooled by the kernel's stale view after `wipefs -a` (#53).
 async fn run_blkid(device: &str) -> BlkidResult {
     let output = tokio::process::Command::new("blkid")
         .args(blkid_args(device))
@@ -356,6 +359,11 @@ async fn check_partitions_formatting_status(
     policy: ExistingDataPolicy,
 ) -> Result<Vec<PartitionFormatAction>> {
     let mut actions = Vec::new();
+    let data_labels: Vec<PartitionLabel> = partitions
+        .iter()
+        .filter(|p| p.mount_point.is_data())
+        .map(|p| p.label())
+        .collect();
 
     for partition in partitions {
         let device = partition.device.clone();
@@ -365,7 +373,7 @@ async fn check_partitions_formatting_status(
 
         let blkid = probe_partition(partition, created_this_run).await;
         let decision = decide_format(
-            role_of(partition.mount_point),
+            role_of(&partition.mount_point),
             Expected {
                 fs_type: fs_type.as_str(),
                 label: label.as_str(),
@@ -373,6 +381,7 @@ async fn check_partitions_formatting_status(
             &blkid,
             created_this_run,
             policy,
+            &data_labels,
         );
 
         match decision {
@@ -650,7 +659,8 @@ fn verify_partition_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provisioning::types::{DevicePath, MountPoint, Partition, PartitionSize};
+    use crate::node_profiles::{mdma_data, mdma_partitions};
+    use crate::provisioning::types::{DevicePath, MountPoint, OsMount, Partition, PartitionSize};
 
     #[test]
     fn verify_partition_with_valid_data() {
@@ -677,7 +687,7 @@ mod tests {
 
         let partition = Partition {
             device: DevicePath::new("/dev/nvme0n1p1").unwrap(),
-            mount_point: MountPoint::Music,
+            mount_point: mdma_data("music"),
             size: PartitionSize::from_gb(400),
         };
 
@@ -707,7 +717,7 @@ mod tests {
 
         let partition = Partition {
             device: DevicePath::new("/dev/nvme0n1p1").unwrap(),
-            mount_point: MountPoint::Music, // Expects ext4
+            mount_point: mdma_data("music"), // Expects ext4
             size: PartitionSize::from_gb(400),
         };
 
@@ -743,7 +753,7 @@ mod tests {
 
         let partition = Partition {
             device: DevicePath::new("/dev/nvme0n1p1").unwrap(),
-            mount_point: MountPoint::Music, // Expects label "music"
+            mount_point: mdma_data("music"), // Expects label "music"
             size: PartitionSize::from_gb(400),
         };
 
@@ -772,7 +782,7 @@ mod tests {
 
         let partition = Partition {
             device: DevicePath::new("/dev/nvme0n1p99").unwrap(),
-            mount_point: MountPoint::Music,
+            mount_point: mdma_data("music"),
             size: PartitionSize::from_gb(400),
         };
 
@@ -858,6 +868,11 @@ mod tests {
 
     fn is_abort(d: &FormatDecision) -> bool {
         matches!(d, FormatDecision::Abort(_))
+    }
+
+    /// The shipped MDMA profile's data labels.
+    fn mdma_labels() -> Vec<PartitionLabel> {
+        mdma_partitions().into_iter().map(|p| p.label).collect()
     }
 
     #[test]
@@ -1055,19 +1070,20 @@ mod tests {
                 ReinstallOs,
                 FormatDecision::Abort(String::new()),
             ),
+            // A label no profile declares is no data label (the MDMA-303 "cache" is gone).
             (
-                "root partition labelled cache, reinstall os -> abort",
+                "root partition labelled cache, no profile's, reinstall os -> format",
                 Os,
                 ROOT,
                 signature("ext4", Some("cache")),
                 false,
                 ReinstallOs,
-                FormatDecision::Abort(String::new()),
+                FormatDecision::Format,
             ),
         ];
 
         for (case, role, expected, blkid, created, policy, wanted) in cases {
-            let got = decide_format(role, expected, &blkid, created, policy);
+            let got = decide_format(role, expected, &blkid, created, policy, &mdma_labels());
             if is_abort(&wanted) {
                 assert!(is_abort(&got), "{case}: got {got:?}");
             } else {
@@ -1093,6 +1109,7 @@ mod tests {
                             &signature(fs, label),
                             created,
                             policy,
+                            &mdma_labels(),
                         );
                         assert_eq!(decision, FormatDecision::Preserve);
                     }
@@ -1117,7 +1134,14 @@ mod tests {
         for blkid in &stale {
             for (role, expected) in [(PartitionRole::Data, MUSIC), (PartitionRole::Os, ROOT)] {
                 assert_eq!(
-                    decide_format(role, expected, blkid, true, ExistingDataPolicy::WipeAll),
+                    decide_format(
+                        role,
+                        expected,
+                        blkid,
+                        true,
+                        ExistingDataPolicy::WipeAll,
+                        &mdma_labels()
+                    ),
                     FormatDecision::Format,
                     "{role:?} {blkid:?}"
                 );
@@ -1137,7 +1161,8 @@ mod tests {
                         expected,
                         &BlkidResult::Error("boom".to_string()),
                         created,
-                        policy
+                        policy,
+                        &mdma_labels()
                     )),
                     "{role:?} created={created} {policy:?}"
                 );
@@ -1155,7 +1180,8 @@ mod tests {
                 MUSIC,
                 &signature("ext4", Some("music")),
                 false,
-                ExistingDataPolicy::WipeAll
+                ExistingDataPolicy::WipeAll,
+                &mdma_labels()
             ),
             FormatDecision::Preserve
         );
@@ -1163,12 +1189,11 @@ mod tests {
 
     #[test]
     fn roles_follow_mount_point() {
-        assert_eq!(role_of(MountPoint::Boot), PartitionRole::Os);
-        assert_eq!(role_of(MountPoint::Root), PartitionRole::Os);
-        assert_eq!(role_of(MountPoint::Var), PartitionRole::Os);
-        assert_eq!(role_of(MountPoint::Music), PartitionRole::Data);
-        assert_eq!(role_of(MountPoint::Metadata), PartitionRole::Data);
-        assert_eq!(role_of(MountPoint::Cache), PartitionRole::Data);
+        assert_eq!(role_of(&MountPoint::Os(OsMount::Boot)), PartitionRole::Os);
+        assert_eq!(role_of(&MountPoint::Os(OsMount::Root)), PartitionRole::Os);
+        assert_eq!(role_of(&MountPoint::Os(OsMount::Var)), PartitionRole::Os);
+        assert_eq!(role_of(&mdma_data("music")), PartitionRole::Data);
+        assert_eq!(role_of(&mdma_data("metadata")), PartitionRole::Data);
     }
 
     // ── interpret_blkid ───────────────────────────────────────────────────────
@@ -1231,8 +1256,8 @@ mod tests {
 
     #[test]
     fn format_target_refuses_existing_data_partitions() {
-        for mount_point in [MountPoint::Music, MountPoint::Metadata, MountPoint::Cache] {
-            let p = partition("/dev/nvme0n1p5", mount_point);
+        for mount_point in [mdma_data("music"), mdma_data("metadata")] {
+            let p = partition("/dev/nvme0n1p5", mount_point.clone());
             assert!(
                 FormatTarget::new(&p, &[]).is_err(),
                 "{mount_point:?} that existed before must not be formattable"
@@ -1242,11 +1267,11 @@ mod tests {
 
     #[test]
     fn format_target_accepts_new_data_and_os_partitions() {
-        let music = partition("/dev/nvme0n1p5", MountPoint::Music);
+        let music = partition("/dev/nvme0n1p5", mdma_data("music"));
         let created = vec![music.device.clone()];
         assert!(FormatTarget::new(&music, &created).unwrap().is_new_data());
 
-        let root = partition("/dev/nvme0n1p2", MountPoint::Root);
+        let root = partition("/dev/nvme0n1p2", MountPoint::Os(OsMount::Root));
         let target = FormatTarget::new(&root, &[]).unwrap();
         assert!(!target.is_new_data());
     }

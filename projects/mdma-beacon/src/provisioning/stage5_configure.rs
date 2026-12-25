@@ -33,7 +33,7 @@ use crate::actions::{Action, ActionId, PlannedAction};
 use crate::error::{BeaconError, Result};
 use crate::node_profiles::ADMIN_USER;
 use crate::provisioning::types::{
-    ConfiguredFstab, ConfiguredSystem, MountPoint, Partition, WifiAction, WifiWrite,
+    ConfiguredFstab, ConfiguredSystem, MountPoint, OsMount, Partition, WifiAction, WifiWrite,
 };
 use crate::types::{ConsolePassword, SshPublicKeys};
 use node_profile::{GroupName, LoginShell, NodeInstall, PackageName, ServiceName, User, UserName};
@@ -159,7 +159,7 @@ fn joined<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
 fn root_device(partitions: &[Partition]) -> Result<&str> {
     partitions
         .iter()
-        .find(|p| p.mount_point == MountPoint::Root)
+        .find(|p| p.mount_point == MountPoint::Os(OsMount::Root))
         .map(|p| p.device.as_str())
         .ok_or_else(|| BeaconError::Provisioning("No Root partition in provisioning plan".into()))
 }
@@ -1332,8 +1332,8 @@ mod tests {
     use super::{
         boot_cmdline_path, classify, ensure_boot_config_pcie_gen1, ensure_pcie_gen1,
         header_is_applicable, repository_files, rewrite_boot_file, rewrite_cmdline, root_device,
-        useradd_args, users_to_create, write_boot_cmdline, IfMissing, Line, MountPoint, Partition,
-        Rewritten,
+        useradd_args, users_to_create, write_boot_cmdline, IfMissing, Line, MountPoint, OsMount,
+        Partition, Rewritten,
     };
     use crate::node_profiles::MDMA_TOML;
     use node_profile::{merge, NodeInstall, PackageName, Profile, ProfileName, ServiceName};
@@ -1344,7 +1344,7 @@ mod tests {
     /// The shipped MDMA profile with these optional packages chosen.
     fn mdma_install_with(chosen: Option<&[&str]>) -> NodeInstall {
         let profile = Profile::parse(ProfileName::new("mdma").unwrap(), MDMA_TOML).expect("parse");
-        let node = merge(vec![profile], &[]).expect("merge");
+        let node = merge(vec![profile], &node_profile::Reserved::default()).expect("merge");
         let chosen = match chosen {
             None => node.default_choice(),
             Some(names) => names
@@ -1504,7 +1504,10 @@ mod tests {
     fn a_user_without_groups_gets_no_group_option() {
         let text = "packages = []\n[[user]]\nname = \"hub\"\nshell = \"/bin/sh\"\n";
         let profile = Profile::parse(ProfileName::new("home").unwrap(), text).unwrap();
-        let install = merge(vec![profile], &[]).unwrap().select(&[]).unwrap();
+        let install = merge(vec![profile], &node_profile::Reserved::default())
+            .unwrap()
+            .select(&[])
+            .unwrap();
         assert_eq!(
             useradd_args(&install.users()[0]),
             ["-m", "-s", "/bin/sh", "hub"]
@@ -2089,7 +2092,7 @@ mod tests {
         use crate::types::FilesystemType;
         let root = Partition {
             device: DevicePath::new("/dev/nvme0n1p2").expect("device"),
-            mount_point: MountPoint::Root,
+            mount_point: MountPoint::Os(OsMount::Root),
             size: PartitionSize::from_mb(512),
         };
         let mounted = &mut sys.fstab_configured.installed.mounted;
@@ -2332,7 +2335,10 @@ mod tests {
         // #89: vlogger-based services (wpa_supplicant, dhcpcd, avahi-daemon)
         // log to /dev/log, which socklog-unix serves. A base service, not a profile's.
         let profile = Profile::parse(ProfileName::new("empty").unwrap(), "packages = []").unwrap();
-        let install = merge(vec![profile], &[]).unwrap().select(&[]).unwrap();
+        let install = merge(vec![profile], &node_profile::Reserved::default())
+            .unwrap()
+            .select(&[])
+            .unwrap();
         let services = services_to_enable(&install, &WifiAction::Nothing);
         assert!(has(&services, "socklog-unix"));
         assert!(has(&services, "sshd"));
@@ -2408,7 +2414,7 @@ mod tests {
         let mut fstab = fstab(dir.path(), None);
         let root = Partition {
             device: DevicePath::new("/dev/nvme0n1p2").expect("device"),
-            mount_point: MountPoint::Root,
+            mount_point: MountPoint::Os(OsMount::Root),
             size: PartitionSize::from_mb(512),
         };
         fstab.installed.mounted.formatted.format_actions =
@@ -2971,8 +2977,8 @@ mod tests {
             size: PartitionSize::from_mb(512),
         };
         let parts = vec![
-            part(MountPoint::Boot, "/dev/nvme0n1p1"),
-            part(MountPoint::Root, "/dev/nvme0n1p2"),
+            part(MountPoint::Os(OsMount::Boot), "/dev/nvme0n1p1"),
+            part(MountPoint::Os(OsMount::Root), "/dev/nvme0n1p2"),
         ];
         assert_eq!(root_device(&parts).expect("root"), "/dev/nvme0n1p2");
         assert!(root_device(&parts[..1]).is_err());

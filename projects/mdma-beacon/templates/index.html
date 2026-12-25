@@ -296,13 +296,13 @@
         {% when Some with (err) %}
         <div class="error-panel">
             <h3>The NVMe drive cannot be provisioned as it is</h3>
-            <p>Nothing was changed: <strong>/music</strong> and <strong>/metadata</strong>
+            <p>Nothing was changed: the <strong>data partitions</strong>
                were left untouched.</p>
             <div class="error-detail">{{ err.message }}</div>
             {% if err.can_wipe %}
             <div id="wipe-override">
                 <p>If you really want to start over, you can <strong>wipe the drive</strong>.
-                   This destroys <strong>ALL data on it, music and metadata included</strong>,
+                   This destroys <strong>ALL data on it, data partitions included</strong>,
                    and cannot be undone.</p>
                 {% include "existing_drives.html" %}
                 <form action="/provision" method="post">
@@ -367,7 +367,6 @@
                 <select name="unit_type" id="unit_type" required>
                     <option value="mdma-909">MDMA-909 (Main Unit - Dual NVMe)</option>
                     <option value="mdma-101">MDMA-101 (Browser/Controller)</option>
-                    <option value="mdma-303">MDMA-303 (Satellite Node)</option>
                 </select>
             </div>
 
@@ -453,20 +452,20 @@
                     <input type="radio" name="existing_data" value="preserve" checked autocomplete="off">
                     Keep existing system and data
                 </label>
-                <div class="help-text">Keeps the existing OS partitions, music and metadata.</div>
+                <div class="help-text">Keeps the existing OS and data partitions.</div>
                 <label>
                     <input type="radio" name="existing_data" value="reinstall_os" autocomplete="off">
                     Reinstall OS (reformat boot, root and var)
                 </label>
-                <div class="help-text">Music and metadata are never touched.</div>
+                <div class="help-text">The data partitions are never touched.</div>
 
                 <div class="wipe-section">
                 <label>
                     <input type="radio" name="existing_data" value="wipe_all" id="wipe_all" autocomplete="off">
                     Wipe drive and provision fresh
                 </label>
-                <div class="help-text">Destroys <strong>ALL data on the target drive(s), music and
-                    metadata included</strong>.</div>
+                <div class="help-text">Destroys <strong>ALL data on the target drive(s), data
+                    partitions included</strong>.</div>
                 <div id="wipe-details" hidden>
                     {% include "existing_drives.html" %}
                     <input type="hidden" name="wipe_fingerprint" value="{{ wipe_fingerprint }}">
