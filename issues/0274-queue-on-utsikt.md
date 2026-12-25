@@ -64,3 +64,18 @@ The full player's Up next panel is `upNext.ts` on `trackRow.ts`: swipe (from any
 | Alt-move | 129–134 / 568–609 | 94–100 / 410–443 |
 
 utsikt's redraws are 23–43% faster at p95 than the DOM rows; first draws are about even (0.83x–1.23x). Neither grows with the row count from 60 to 10,000, so the time is not spent per row. Every redraw is over the 16 ms mark, in both. Three medians are split in two groups (utsikt's 10,000-row one-row change, dom's 10,000-row Alt-move at cpu 4), not yet explained.
+
+## Profiled on stage2 (2026-12-25, Ludwig question 1043; devops, 967 rows, cpu 1)
+
+The harness opens `#/queue`, so its samples include the queue view, which is still DOM (`queue.js` `renderRows` → `trackList.js` → `lists.js`; S2 not built) and rebuilds its paged rows (about 110 of 967) on every `player` event. The table above therefore compares the panel's old and new rows plus the same DOM view in both; the view is about 75–85 ms of each redraw:
+
+| Route (no-change redraw) | median / p95 |
+|---|---|
+| `#/queue` (DOM view, utsikt panel, player bar) | 89 / 119 ms |
+| `#/library` (a DOM track list of 60 rows) | 80 / 103 ms |
+| `#/settings` (panel collapsed, player bar) | 9.9 / 12.1 ms |
+| `#/settings`, full player open (panel visible) | 12.9 / 20 ms |
+
+Per DOM-view redraw: `trackList.js:114` `paint` reads `wrap.clientWidth` right after the rebuild (a forced style and layout, 24 ms) and then sets `--tlist-cols` (a second layout); building the rows is 13 ms; style, layout and paint of the rebuilt subtree are about 60% of the redraw. utsikt's reconcile of the panel is 7.6 ms, so `memo` (utsikt#33) is not where the time is. Rows are paged, which is why nothing grows with the queue.
+
+The split medians are the harness's: a sample ends at the next frame after its call, and in 3–7 of 20 samples the redraw's long tasks run after that frame, so the sample holds no redraw (0.5–44 ms against about the full cost). The p95s are the real costs. Profiles and scripts: the session's scratchpad `profile/`.
