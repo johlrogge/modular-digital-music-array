@@ -1,4 +1,4 @@
-// Copied from utsikt v0.16.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.17.0. Change it there, not here. To update, read UPDATING.md there.
 // The app loop: actions go through a pure `update`, effects are data that `run` performs,
 // and drawing is batched by `schedule`.
 

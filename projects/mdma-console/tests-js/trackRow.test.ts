@@ -119,7 +119,7 @@ async function domRows(c: Case): Promise<El[]> {
   if (c.px) {
     Object.defineProperty(wrap, "clientWidth", { get: () => c.px });
     resized.forEach((r) => r());
-    doc.frame();
+    doc.animate();
   }
   if (c.busyNext !== undefined) {
     const button = box.querySelectorAll(".trow")[c.busyNext]!.querySelectorAll(".qa")[1]!;

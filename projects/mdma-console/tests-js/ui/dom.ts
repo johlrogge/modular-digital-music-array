@@ -1,4 +1,4 @@
-// Copied from utsikt v0.16.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.17.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -172,6 +172,21 @@ export class FakeElement extends FakeNode implements HostElement {
     return { ...this.rect, ...box };
   }
 
+  /** How high its content is, and its box; a test sets them. */
+  scrollHeight = 0;
+  clientHeight = 0;
+  #scrollTop = 0;
+
+  /** As in a browser, kept between 0 and as far as the content goes. */
+  get scrollTop(): number {
+    return this.#scrollTop;
+  }
+
+  set scrollTop(top: number) {
+    const end = Math.max(0, this.scrollHeight - this.clientHeight);
+    this.#scrollTop = Math.min(end, Math.max(0, top));
+  }
+
   /** The pointer captured here, until it is up or the node leaves the document. */
   get captured(): number | null {
     const at = [...this.doc.pointers].find(([, el]) => el === this);
@@ -199,6 +214,7 @@ export class FakeElement extends FakeNode implements HostElement {
       clientY: 0,
       pointerId: 1,
       pointerType: "mouse",
+      button: 0,
       ...init,
     };
     const { pointers } = this.doc;
@@ -310,7 +326,10 @@ export type PointerType = `pointer${"down" | "move" | "up" | "cancel"}`;
 
 /** What a pointer event tells, each with a default. */
 export type PointerInit = Partial<
-  Pick<PointerEvent, "clientX" | "clientY" | "pointerId" | "pointerType">
+  Pick<
+    PointerEvent,
+    "clientX" | "clientY" | "pointerId" | "pointerType" | "button"
+  >
 >;
 
 type Entry<K extends keyof HostObservers> = Parameters<
@@ -378,6 +397,18 @@ export class FakeDocument implements HostDocument {
         isIntersecting: el.inView,
       })),
   };
+
+  /** The callbacks that `frame` queued, for the next `tick`. */
+  readonly frames: (() => void)[] = [];
+
+  frame(callback: () => void): void {
+    this.frames.push(callback);
+  }
+
+  /** What a browser does before a repaint: runs the frames queued until now. */
+  tick(): void {
+    for (const callback of this.frames.splice(0)) callback();
+  }
 
   /** What a browser does after a draw: the observers tell what changed. */
   deliver(): void {

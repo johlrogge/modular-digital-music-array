@@ -36,7 +36,7 @@ for (const hash of [A, B, C, D]) core.store.tracks.set(hash, { ...placeholderTra
 function queued(hashes: string[]): void {
   (core.store.player as { queue: string[] }).queue = hashes.slice();
   core.emit("queue");
-  doc.frame();
+  doc.animate();
 }
 
 /** The row of the panel at queue index `at`. */
@@ -65,7 +65,7 @@ for (const event of EVENTS) {
     // What the last draw wrote is put back by the next one.
     (panel.querySelector(".q-label")!.firstChild as Txt).data = "drawn before the change";
     core.emit(event);
-    doc.frame();
+    doc.animate();
     assertEquals(panel.text, empty);
   });
 }
@@ -91,7 +91,7 @@ for (const event of EVENTS) {
     before.focus();
     const title = staleTitle(1);
     core.emit(event);
-    doc.frame();
+    doc.animate();
     const after = rowAt(1)!;
     assertEquals([after === before, title.textContent, active() === after], [true, "Song b", true]);
   });
@@ -100,7 +100,7 @@ for (const event of EVENTS) {
 Deno.test("a row's open menu stays anchored, and keeps the focus, while each event draws the rows anew", () => {
   queued([A, B, C]);
   rowAt(1)!.querySelector(MENU_BUTTON)!.click();
-  doc.frame();
+  doc.animate();
   const menu = doc.querySelector("#menu")!;
   assertEquals([menu !== null, rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, true]);
   for (const event of EVENTS) {
@@ -115,7 +115,7 @@ Deno.test("a row's open menu stays anchored, and keeps the focus, while each eve
     );
   }
   core.closeMenu();
-  doc.frame();
+  doc.animate();
   assertEquals([rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening"), rowAt(1)!.classList.contains("sel")], [false, false]);
 });
 
@@ -125,7 +125,7 @@ Deno.test("Alt+Down moves the row, and the focus follows it to where it landed",
     rowAt(0)!.focus();
     doc.press("ArrowDown", { altKey: true });
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals(edits(node), [{ expect: [A, B, C], queue: [B, A, C] }]);
     assertEquals([active() === rowAt(1), active()!.dataset.mid], [true, A]);
   });
@@ -151,7 +151,7 @@ Deno.test("a move the node refuses is said, and a later change of Up next leaves
     await settle();
     assertEquals([edits(node).length, toastText()], [1, "Up next changed, try again"]);
     core.applyQueue([A, B, C, D]); // another device queued one
-    doc.frame();
+    doc.animate();
     assertEquals([active() === rowAt(0), active()!.dataset.mid], [true, A]);
   });
 });
@@ -171,12 +171,12 @@ Deno.test("the panel's Clear over 5 songs asks first, and clears on OK", async (
   await withNode({ status: 200, body: { queue: [], previous: six } }, async (node) => {
     queued(six);
     clearButton.click();
-    doc.frame();
+    doc.animate();
     const confirm = doc.querySelector("#confirm")!;
     assertEquals([confirm.querySelector("p")!.textContent, edits(node).length], ["This removes 6 songs from Up next.", 0]);
     confirm.querySelectorAll("button").find((b) => b.textContent === "Clear")!.click();
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals(edits(node), [{ expect: six, queue: [] }]);
   });
 });
@@ -186,10 +186,10 @@ Deno.test("the panel's Clear over 5 songs sends nothing on Cancel", async () => 
   await withNode({ status: 200, body: { queue: [], previous: six } }, async (node) => {
     queued(six);
     clearButton.click();
-    doc.frame();
+    doc.animate();
     doc.querySelector("#confirm")!.querySelectorAll("button").find((b) => b.textContent === "Cancel")!.click();
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node).length, doc.querySelector("#confirm")], [0, null]);
   });
 });
@@ -199,7 +199,7 @@ Deno.test("Clear with an empty Up next sends nothing and asks nothing", async ()
     queued([]);
     clearButton.click();
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node), doc.querySelector("#confirm")], [[], null]);
   });
 });
@@ -210,7 +210,7 @@ Deno.test("Clear with an empty Up next sends nothing and asks nothing", async ()
 function playerIs(state: "idle" | "playing"): void {
   (core.store.player as { state: string }).state = state;
   core.emit("player");
-  doc.frame();
+  doc.animate();
 }
 
 Deno.test("the panel counts its songs: Ready while nothing plays, Next while it does, and the list's foot says the tracks", () => {
@@ -231,7 +231,7 @@ Deno.test("the panel draws 60 rows at first, and the rest when the end of the li
   const foot = panel.querySelector(".loadmore")!;
   assertEquals([panel.querySelectorAll("li").length, foot.textContent], [60, "Showing 60 of 61 · loading more…"]);
   doc.show(foot);
-  doc.frame();
+  doc.animate();
   assertEquals([panel.querySelectorAll("li").length, panel.querySelector(".loadmore")!.textContent], [61, "61 tracks"]);
   queued([]);
 });
@@ -244,12 +244,12 @@ Deno.test("a marks event draws the heart anew", () => {
   core.store.tracks.set(A, { ...t, marks: ["liked"] });
   try {
     core.emit("marks");
-    doc.frame();
+    doc.animate();
     assertEquals(heart(), true);
   } finally {
     core.store.tracks.set(A, t);
     core.emit("marks");
-    doc.frame();
+    doc.animate();
   }
 });
 
@@ -257,14 +257,14 @@ Deno.test("a compact panel places the menu at the row, and a wide one at the mor
   queued([A, B, C]);
   const list = panel.querySelector(".tlist")!;
   doc.resize(list, { width: 360, height: 0 });
-  doc.frame();
+  doc.animate();
   assertEquals(panel.querySelector(".tlist")!.classList.contains("compact"), true);
   rowAt(1)!.click();
-  doc.frame();
+  doc.animate();
   assertEquals([rowAt(1)!.classList.contains("opening"), rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, false]);
   core.closeMenu();
   doc.resize(list, { width: 0, height: 0 });
-  doc.frame();
+  doc.animate();
   assertEquals([panel.querySelector(".tlist")!.classList.contains("compact"), rowAt(1)!.classList.contains("opening")], [false, false]);
 });
 
@@ -273,7 +273,7 @@ Deno.test("a compact panel places the menu at the row, and a wide one at the mor
 /** Opens the menu of the row at `at` and chooses `label`. */
 function choose(at: number, label: string): void {
   rowAt(at)!.querySelector(MENU_BUTTON)!.click();
-  doc.frame();
+  doc.animate();
   const item = doc.querySelector("#menu")!.querySelectorAll("button").find((b) => b.textContent === label);
   if (!item) throw new Error("no menu item " + label);
   item.click();
@@ -282,10 +282,10 @@ function choose(at: number, label: string): void {
 /** The labels of the menu of the row at `at`. */
 function menuLabels(at: number): string[] {
   rowAt(at)!.querySelector(MENU_BUTTON)!.click();
-  doc.frame();
+  doc.animate();
   const labels = doc.querySelector("#menu")!.querySelectorAll("button").map((b) => b.textContent);
   core.closeMenu();
-  doc.frame();
+  doc.animate();
   return labels;
 }
 
@@ -324,7 +324,7 @@ Deno.test("a remove the node refuses is said, and the row stays", async () => {
     queued([A, B, C]);
     choose(1, "Remove from Up next");
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node).length, toastText(), panel.querySelectorAll(".trow").map((r) => r.dataset.mid)], [1, "Up next changed, try again", [A, B, C]]);
   });
 });
@@ -354,14 +354,14 @@ Deno.test("a swipe left follows the finger, arms the hint past the threshold, an
     const row = rowAt(1)!;
     row.pointer("pointerdown", touch(300));
     row.pointer("pointermove", touch(250));
-    doc.frame();
+    doc.animate();
     assertEquals(swipeOf(1), ["-50px", "swipe left", true]);
     row.pointer("pointermove", touch(100));
-    doc.frame();
+    doc.animate();
     assertEquals(swipeOf(1), ["-160px", "swipe left armed", true]); // it follows the finger up to 160px
     row.pointer("pointerup", touch(100));
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node), toastText()], [[{ expect: [A, B, C], queue: [A, C] }], 'Removed "Song b"']);
     assertEquals(panel.querySelectorAll(".trow").map((r) => r.dataset.mid), [A, C]);
   });
@@ -375,15 +375,15 @@ Deno.test("a short swipe snaps back, and the click after it does not open the me
     row.pointer("pointermove", touch(250));
     row.pointer("pointerup", touch(250));
     row.click();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu")], [[], ["", "swipe left", false], null]);
     row.pointer("pointerdown", touch(300));
     row.pointer("pointerup", touch(300));
     row.click();
-    doc.frame();
+    doc.animate();
     assertEquals(doc.querySelector("#menu") !== null, true);
     core.closeMenu();
-    doc.frame();
+    doc.animate();
   });
 });
 
@@ -396,7 +396,7 @@ Deno.test("a mostly vertical touch is a scroll: the row does not move and nothin
     row.pointer("pointermove", touch(100, 80)); // the gesture is a scroll for good: going across now moves nothing
     row.pointer("pointerup", touch(100, 80));
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node), swipeOf(1)], [[], ["", "swipe left", false]]);
   });
 });
@@ -409,7 +409,7 @@ Deno.test("a swipe the browser takes (pointercancel) snaps back and removes noth
     row.pointer("pointermove", touch(100));
     row.pointer("pointercancel", touch(100));
     await settle();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node), swipeOf(1)], [[], ["", "swipe left", false]]);
   });
 });
@@ -426,9 +426,9 @@ Deno.test("a mouse, or a touch on a row's button, starts no swipe, and the butto
     assertEquals(more.captured, 7); // the browser's own capture of a touch, not the row's
     more.pointer("pointerup", touch(300));
     more.click();
-    doc.frame();
+    doc.animate();
     assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu") !== null], [[], ["", "swipe left", false], true]);
     core.closeMenu();
-    doc.frame();
+    doc.animate();
   });
 });

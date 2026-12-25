@@ -1,9 +1,10 @@
-// Copied from utsikt v0.16.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.17.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
-import { closed, keyed, type Opened } from "./overlay.js";
+import { closed, keyed, type Opened, type Overlay, traits } from "./overlay.js";
 import {
+  type Autoscroll,
   type Element,
   type Size,
   type Style,
@@ -44,6 +45,9 @@ export interface HostElement extends HostNode {
   select?(): void;
   /** Sends the pointer's next events to the element, until it is up. */
   setPointerCapture(pointerId: number): void;
+  /** For `autoscroll`: where the element is, and how far it is scrolled. */
+  getBoundingClientRect(): { readonly top: number; readonly bottom: number };
+  scrollTop: number;
 }
 
 export interface HostDocument {
@@ -63,6 +67,8 @@ export interface HostDocument {
   createTextNode(data: string): HostText;
   /** Without them, the browser's ResizeObserver and IntersectionObserver. */
   readonly observers?: HostObservers;
+  /** Runs the callback before the next repaint; without it, requestAnimationFrame. */
+  frame?(callback: () => void): void;
 }
 
 /** Makes the observers for `watch`, one of each per renderer, on first use. */
@@ -163,7 +169,8 @@ export function renderer<A extends Tagged>(
     const open = stack.at(-1);
     const menu = open?.mounted;
     const target = event.target as HostNode | null;
-    if (menu?.overlay?.kind !== "menu" || menu.node.contains(target)) return;
+    if (!menu || !traits(menu.overlay)?.outside) return;
+    if (menu.node.contains(target)) return;
     outside.set(event, open!);
     if (!heardOnTheWay(target)) closeOutside(event);
   };
@@ -184,14 +191,10 @@ export function renderer<A extends Tagged>(
   }
   // The document hears from this renderer only while an overlay is open, so a page
   // that is dropped, or drawn empty first, leaves nothing behind.
-  let listening = false;
-  function listen(on: boolean): void {
-    if (on === listening) return;
-    listening = on;
-    const change = on ? "addEventListener" : "removeEventListener";
-    doc[change]("keydown", onKeydown);
-    doc[change]("click", onClickBegins, { capture: true });
-  }
+  const listen = toggled(doc, [
+    ["keydown", onKeydown],
+    ["click", onClickBegins, { capture: true }],
+  ]);
   // The elements whose view has `resized` or `shown`, each observed until it is
   // removed or the field goes away, so a page drawn empty leaves nothing observed.
   const observers = doc.observers ?? browserObservers;
@@ -231,6 +234,48 @@ export function renderer<A extends Tagged>(
     resizing(mounted, view?.resized !== undefined);
     showing(mounted, view?.shown !== undefined);
   }
+  // A removed element is observed and scrolled no more.
+  function forget(mounted: MountedElement<A>): void {
+    watch(mounted, {});
+    autoscroll(mounted, undefined);
+  }
+  // While an element has `autoscroll`, the pointer's last position, captured or not,
+  // and one frame loop; with none, the loop ends at its next frame.
+  const scrolling = new Map<MountedElement<A>, Autoscroll<A>>();
+  const frame = doc.frame?.bind(doc) ??
+    ((callback: () => void) => void requestAnimationFrame(callback));
+  let pointerY: number | null = null;
+  let requested = false;
+  const onPointermove = (e: Event) =>
+    void (pointerY = (e as PointerEvent).clientY);
+  const track = toggled(doc, [["pointermove", onPointermove, {
+    capture: true,
+  }]]);
+  function autoscroll(mounted: MountedElement<A>, view?: Autoscroll<A>): void {
+    if (view) scrolling.set(mounted, view);
+    else scrolling.delete(mounted);
+  }
+  function scrolls(): void {
+    const on = scrolling.size > 0;
+    if (!on) pointerY = null;
+    track(on);
+    if (on && !requested) {
+      requested = true;
+      frame(scrollFrame);
+    }
+  }
+  // An action may draw away, or change, an element that comes later in the frame.
+  function scrollFrame(): void {
+    requested = false;
+    for (const mounted of [...scrolling.keys()]) {
+      const view = scrolling.get(mounted);
+      if (!view || pointerY === null) continue;
+      const by = scrollBy(mounted.node, view.edge, pointerY);
+      const action = by === 0 ? null : view.scrolled(by);
+      if (action) dispatch(action);
+    }
+    scrolls();
+  }
   return (views) => {
     const draw = ++draws;
     trail = [];
@@ -240,10 +285,11 @@ export function renderer<A extends Tagged>(
     patchChildren(top, views);
     const { kept, dropped } = closed(
       stack,
-      (e) => root.contains(e.mounted.node),
+      (e) => root.contains(e.mounted.node) && e.mounted.overlay !== undefined,
     );
     stack = kept;
     listen(stack.length > 0);
+    scrolls();
     // One move of the focus per draw, since each move gives the element it leaves a
     // blur, and a blur may draw again: read all first, and then move it once.
     const created = focusing;
@@ -274,15 +320,17 @@ export function renderer<A extends Tagged>(
   }
 
   function onKeydown(event: Event): void {
-    const open = stack.at(-1)?.mounted;
-    if (!open?.overlay || handled.has(event)) return;
-    const key = keyed(event as KeyboardEvent, open.overlay);
-    if (key?.type === "close") dispatch(open.overlay.close);
-    if (key?.type !== "tab") return;
+    const top = stack.at(-1)?.mounted.overlay;
+    if (!top || handled.has(event)) return;
+    const overlays = stack.flatMap((e) => e.mounted.overlay ?? []);
+    const key = keyed(event as KeyboardEvent, overlays);
+    if (key?.type === "close") dispatch(top.close);
+    const modal = trapping();
+    if (key?.type !== "tab" || !modal) return;
     event.preventDefault();
-    const order = elements(open);
+    const order = elements(modal);
     const at = order.findIndex((m) => m.node === doc.activeElement);
-    if (at < 0) return void focusFirst(open);
+    if (at < 0) return void focusFirst(modal);
     for (let step = 1; step <= order.length; step++) {
       const next = order[(at + key.by * step + order.length) % order.length]!;
       // As in a browser, Tab passes by what only a script may focus.
@@ -292,10 +340,15 @@ export function renderer<A extends Tagged>(
     }
   }
 
-  // While a modal is open, the page behind it gives no actions, even with a menu on top.
+  // While a modal is open, the page behind it gives no actions and Tab stays inside it,
+  // even with a menu or a gesture on top.
+  function trapping(): MountedElement<A> | undefined {
+    return stack.findLast((e) => traits(e.mounted.overlay)?.traps)?.mounted;
+  }
+
   function behind(node: HostNode): boolean {
-    const modal = stack.findLast((e) => e.mounted.overlay?.kind === "modal");
-    return modal !== undefined && !modal.mounted.node.contains(node);
+    const modal = trapping();
+    return modal !== undefined && !modal.node.contains(node);
   }
 
   // The browser would put the focus on the body. Instead it goes to the nearest element
@@ -364,11 +417,6 @@ export function renderer<A extends Tagged>(
         select: view.focus === "select-on-create",
       };
     }
-    if (view.overlay) {
-      const open = { mounted, opener: doc.activeElement };
-      stack.push(open);
-      opened.push(open);
-    }
     return mounted;
   }
 
@@ -379,15 +427,25 @@ export function renderer<A extends Tagged>(
       return;
     }
     const element = mounted as MountedElement<A>;
+    // An overlay opens before those inside it, which are above it on the stack.
+    if (view.overlay && !element.overlay) open(element, view.overlay);
+    element.overlay = view.overlay;
     // Children first: an option without a value of its own has its text as value.
     patchChildren(element, view.children);
     patchAttrs(element, view.attrs);
     patchStyle(element, view.style);
     patchEvents(element, view.on);
-    element.overlay = view.overlay;
     element.capture = view.capture;
     element.keys = view.keys;
     watch(element, view.watch);
+    autoscroll(element, view.autoscroll);
+  }
+
+  function open(mounted: MountedElement<A>, overlay: Overlay<A>): void {
+    const creates = traits(overlay)?.creates;
+    const entry = { mounted, opener: creates ? doc.activeElement : null };
+    stack.push(entry);
+    if (creates) opened.push(entry);
   }
 
   function patchAttrs(
@@ -477,7 +535,7 @@ export function renderer<A extends Tagged>(
         lost = [...trail, { parent, before: at - 1, after: at }];
       }
       parent.node.removeChild(child.node);
-      if ("children" in child) elements(child).forEach((m) => watch(m, {}));
+      if ("children" in child) elements(child).forEach(forget);
     }
     place(parent.node, children.map((child) => child.node));
     parent.children = children;
@@ -502,10 +560,46 @@ export function renderer<A extends Tagged>(
   }
 }
 
-// An overlay is not the plain element it replaces: opening one creates its node.
+/**
+ * Scrolls by up to 20px, linearly more the nearer the pointer is to the top or bottom
+ * edge, as far as the browser lets it, and returns how far.
+ */
+function scrollBy(node: HostElement, edge: number, y: number): number {
+  const { top, bottom } = node.getBoundingClientRect();
+  const step = (gap: number) =>
+    gap < edge ? Math.ceil(20 * Math.min(1, (edge - gap) / edge)) : 0;
+  const from = node.scrollTop;
+  node.scrollTop = from + step(bottom - y) - step(y - top);
+  return node.scrollTop - from;
+}
+
+type Listener = readonly [
+  type: string,
+  listener: (event: Event) => void,
+  options?: { capture: true },
+];
+
+/** Adds the document's listeners when turned on, and removes them when turned off. */
+function toggled(
+  doc: HostDocument,
+  listeners: readonly Listener[],
+): (on: boolean) => void {
+  let listening = false;
+  return (on) => {
+    if (on === listening) return;
+    listening = on;
+    const change = on ? "addEventListener" : "removeEventListener";
+    for (const [type, l, options] of listeners) doc[change](type, l, options);
+  };
+}
+
+// An overlay of a kind that creates its node is not the plain element it replaces.
 function identityOf(view: View<Tagged>): string {
   if (typeof view === "string") return "text";
-  const tag = view.overlay ? `${view.tag}!${view.overlay.kind}` : view.tag;
+  const { overlay } = view;
+  const tag = overlay && traits(overlay)?.creates
+    ? `${view.tag}!${overlay.kind}`
+    : view.tag;
   return view.key === undefined ? tag : `${tag} ${view.key}`;
 }
 
