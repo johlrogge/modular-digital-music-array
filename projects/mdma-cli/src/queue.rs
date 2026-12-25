@@ -94,6 +94,7 @@ fn queue_replace_resolved(
     let entries: Vec<(ContentHash, SourceName)> = library
         .resolve_for_queue_replace(queue, hashes)
         .map_err(display_error)?
+        .hashes
         .into_iter()
         .map(|hash| (hash.into(), SourceName::audio()))
         .collect();

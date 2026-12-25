@@ -2262,6 +2262,14 @@ impl LibraryService {
                 LibraryResponse::PlaylistContent(content.to_string())
             }),
 
+            // The catalogue `GetTrack` reads, so a batch answers as the lookups one by one.
+            LibraryRequest::ResolveTracks { hashes } => self.with_catalog(|tracks, _| {
+                match library_projection::resolve_tracks(tracks, &hashes) {
+                    Ok(entries) => LibraryResponse::TracksResolved(entries),
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }),
+
             LibraryRequest::PlaylistEntries { name } => self.with_playlist(&name, |_, content| {
                 let tracks = self.tracks.lock().unwrap();
                 LibraryResponse::PlaylistEntries(playlist_edit::entries(content, &tracks))
@@ -13243,6 +13251,86 @@ mod tests {
                     ],
                 }),
             ]
+        );
+    }
+
+    /// `ResolveTracks` answers each hash in order, and says of each what `GetTrack` says of it:
+    /// found (to the same full hash), unknown (a hidden track too), or ambiguous.
+    #[test]
+    fn resolve_tracks_answers_each_hash_as_get_track_does() {
+        use library_ipc_protocol::{EntryError, PlaylistEntry};
+        let (service, _path, _dir, _acid) = service_with_playlist("");
+        let a = full_hash("aaaa", 'a');
+        let b2 = ContentHash::new(full_hash("ab", '2'));
+        delete_track(&service, &b2);
+        let asked: Vec<ContentHash> = ["aaaa", "ffffffff", "ab", b2.as_str(), &a]
+            .into_iter()
+            .map(ContentHash::new)
+            .collect();
+        let entries = match service.handle_request(LibraryRequest::ResolveTracks {
+            hashes: asked.clone(),
+        }) {
+            LibraryResponse::TracksResolved(entries) => entries,
+            other => panic!("expected TracksResolved, got {other:?}"),
+        };
+        assert_eq!(entries.len(), asked.len());
+        for (hash, entry) in asked.iter().zip(&entries) {
+            let single = service.handle_request(LibraryRequest::GetTrack { hash: hash.clone() });
+            match (entry, single) {
+                (PlaylistEntry::Track { hash: full }, LibraryResponse::Track(track)) => {
+                    assert_eq!(full.as_str(), track.content_hash.as_str(), "{hash}")
+                }
+                (
+                    PlaylistEntry::Unresolved {
+                        error: EntryError::Unknown { hash: named },
+                    },
+                    LibraryResponse::Error(ProtocolError::TrackNotFound { hash: also }),
+                ) => assert_eq!(
+                    (named.as_str(), also.as_str()),
+                    (hash.as_str(), hash.as_str())
+                ),
+                (
+                    PlaylistEntry::Unresolved {
+                        error: EntryError::Ambiguous { candidates, .. },
+                    },
+                    LibraryResponse::Error(ProtocolError::AmbiguousHash {
+                        candidates: also, ..
+                    }),
+                ) => assert_eq!(
+                    candidates.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+                    also
+                ),
+                (entry, single) => panic!("{hash}: batch {entry:?}, alone {single:?}"),
+            }
+        }
+        // A hidden track still shares its prefix, so `ab` stays ambiguous; B2 in full is
+        // unknown; the last hash is A in full.
+        assert_eq!(entries[0], track_entry(&a));
+        assert!(matches!(
+            &entries[2],
+            PlaylistEntry::Unresolved {
+                error: EntryError::Ambiguous { .. }
+            }
+        ));
+        assert!(matches!(
+            &entries[3],
+            PlaylistEntry::Unresolved {
+                error: EntryError::Unknown { .. }
+            }
+        ));
+        assert_eq!(entries[4], track_entry(&a));
+    }
+
+    #[test]
+    fn resolve_tracks_refuses_an_empty_batch() {
+        let (service, _path, _dir, _acid) = service_with_playlist("");
+        let resp = service.handle_request(LibraryRequest::ResolveTracks { hashes: vec![] });
+        assert!(
+            matches!(
+                resp,
+                LibraryResponse::Error(ProtocolError::InvalidRequest { .. })
+            ),
+            "{resp:?}"
         );
     }
 

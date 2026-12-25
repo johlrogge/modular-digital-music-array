@@ -598,9 +598,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
 /// [`library_failure_status`]; any other refusal (not in the queue, ambiguous in or across the
 /// queue and library, not full) is a 422.
 pub fn resolve_failed(e: ResolveError) -> Reply {
-    let status = match &e {
-        ResolveError::Lookup { source, .. } => library_failure_status(source),
-        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    let status = match e.library_failure() {
+        Some(source) => library_failure_status(source),
+        None => StatusCode::UNPROCESSABLE_ENTITY,
     };
     error_reply(status, e.to_string())
 }
@@ -629,15 +629,22 @@ pub fn resolve_for_playback(
 
 /// Like [`resolve_for_playback`], for making `hashes` the whole `queue` (an edit or a replace):
 /// entries the queue holds stay even when their track has left the library, new ones must exist
-/// in it.
+/// in it. The library is asked in batches; a debug line gives the row count and how many
+/// requests that took, so a log shows the batch path ran.
 pub fn resolve_for_queue_replace(
     state: &AppState,
     queue: &[ContentHash],
     hashes: &[ContentHash],
 ) -> Result<Vec<CanonicalHash>, Reply> {
-    library_backend(state)?
+    let resolved = library_backend(state)?
         .resolve_for_queue_replace(queue, hashes)
-        .map_err(resolve_failed)
+        .map_err(resolve_failed)?;
+    tracing::debug!(
+        rows = hashes.len(),
+        library_requests = resolved.library_requests,
+        "queue edit resolved"
+    );
+    Ok(resolved.hashes)
 }
 
 /// Queue entries for resolved `hashes`, all from the audio source.

@@ -6434,6 +6434,7 @@ dependencies = [
  "inbox-utils",
  "libc",
  "library-ipc-client",
+ "library-projection",
  "library-scan",
  "library-search",
  "library-service-stub",

@@ -554,6 +554,14 @@ impl LibraryService {
                 LibraryResponse::PlaylistContent(entry.get().clone())
             }),
 
+            // The catalogue `GetTrack` reads, so a batch answers as the lookups one by one.
+            LibraryRequest::ResolveTracks { hashes } => self.with_catalog(|tracks, _| {
+                match library_projection::resolve_tracks(tracks, &hashes) {
+                    Ok(entries) => LibraryResponse::TracksResolved(entries),
+                    Err(e) => LibraryResponse::Error(e),
+                }
+            }),
+
             LibraryRequest::PlaylistEntries { name } => {
                 self.with_playlist(&name, |entry, tracks| {
                     LibraryResponse::PlaylistEntries(playlist_edit::entries(entry.get(), tracks))
@@ -3413,6 +3421,46 @@ mod tests {
             LibraryResponse::PlaylistEntries(entries) => entries,
             other => panic!("expected PlaylistEntries, got {other:?}"),
         }
+    }
+
+    /// The stub answers `ResolveTracks` with the projection's resolver, as the real service does.
+    #[test]
+    fn resolve_tracks_answers_each_hash_in_order() {
+        let a = full_hash("aaaa", 'a');
+        let svc = service_with_playlist("");
+        let asked: Vec<ContentHash> = ["ab", "aaaa", "ffffffff"]
+            .into_iter()
+            .map(ContentHash::new)
+            .collect();
+        match svc.handle_request(LibraryRequest::ResolveTracks {
+            hashes: asked.clone(),
+        }) {
+            LibraryResponse::TracksResolved(entries) => {
+                assert_eq!(entries[1], track_entry(&a));
+                assert!(matches!(
+                    &entries[0],
+                    PlaylistEntry::Unresolved {
+                        error: EntryError::Ambiguous { .. }
+                    }
+                ));
+                assert!(matches!(
+                    &entries[2],
+                    PlaylistEntry::Unresolved {
+                        error: EntryError::Unknown { .. }
+                    }
+                ));
+                assert_eq!(entries.len(), asked.len());
+            }
+            other => panic!("expected TracksResolved, got {other:?}"),
+        }
+        let refused = svc.handle_request(LibraryRequest::ResolveTracks { hashes: vec![] });
+        assert!(
+            matches!(
+                refused,
+                LibraryResponse::Error(ProtocolError::InvalidRequest { .. })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]

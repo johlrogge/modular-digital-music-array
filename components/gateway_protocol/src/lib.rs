@@ -414,6 +414,43 @@ mod tests {
     use library_ipc_protocol::MarkFilter;
     use pretty_assertions::assert_eq;
 
+    /// The gateway decodes a `ResolveTracks` and forwards it, and its answer comes back whole.
+    #[test]
+    fn resolve_tracks_roundtrips_through_the_gateway_envelope() {
+        use library_ipc_protocol::{ContentHash, EntryError, PlaylistEntry};
+        let hashes = vec![ContentHash::new("sha256:aa"), ContentHash::new("bb")];
+        let req = GatewayRequest::Library {
+            request: LibraryRequest::ResolveTracks {
+                hashes: hashes.clone(),
+            },
+        };
+        let parsed: GatewayRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        match parsed {
+            GatewayRequest::Library {
+                request: LibraryRequest::ResolveTracks { hashes: back },
+            } => assert_eq!(back, hashes),
+            other => panic!("expected ResolveTracks, got {other:?}"),
+        }
+
+        let entries = vec![PlaylistEntry::Unresolved {
+            error: EntryError::Unknown {
+                hash: ContentHash::new("bb"),
+            },
+        }];
+        let answer = GatewayResponse::Library {
+            response: LibraryResponse::TracksResolved(entries.clone()),
+        };
+        let parsed: GatewayResponse =
+            serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap();
+        match parsed {
+            GatewayResponse::Library {
+                response: LibraryResponse::TracksResolved(back),
+            } => assert_eq!(back, entries),
+            other => panic!("expected TracksResolved, got {other:?}"),
+        }
+    }
+
     #[test]
     fn library_request_roundtrip() {
         let req = GatewayRequest::Library {

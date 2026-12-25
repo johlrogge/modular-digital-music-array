@@ -3155,21 +3155,74 @@ pub fn ambiguity_message<T: HashedTrack>(partial: &str, tracks: &[&T]) -> String
     )
 }
 
+/// A hash as the prefix matcher compares it: without `sha256:`, in lower case.
+fn normalize_hash(hash: &str) -> String {
+    hash.strip_prefix("sha256:").unwrap_or(hash).to_lowercase()
+}
+
 /// Resolve a partial hash to the track it names (like git short refs). Hidden tracks
 /// resolve too; the one lookup behind the library service and anything reading a
-/// replica.
+/// replica. To resolve many hashes against one catalogue, index it once
+/// ([`PrefixIndex`]); both find the same matches and apply the same rules ([`pick`]).
 pub fn resolve_prefix<'a, T: HashedTrack>(
     tracks: &'a [T],
     partial: &str,
 ) -> Result<&'a T, Unresolved<'a, T>> {
-    let normalize = |h: &str| h.strip_prefix("sha256:").unwrap_or(h).to_lowercase();
-    let partial_clean = normalize(partial);
+    let partial = normalize_hash(partial);
+    pick(
+        tracks
+            .iter()
+            .filter(|t| normalize_hash(t.content_hash()).starts_with(&partial))
+            .collect(),
+    )
+}
 
-    let matches: Vec<_> = tracks
-        .iter()
-        .filter(|t| normalize(t.content_hash()).starts_with(&partial_clean))
-        .collect();
+/// A catalogue indexed once for many prefix lookups: each track's normalized hash, sorted,
+/// so the tracks a prefix starts form one range, found by binary search. A lookup finds
+/// the same tracks as [`resolve_prefix`], in catalogue order, and applies the same rules.
+pub struct PrefixIndex<'a, T> {
+    tracks: &'a [T],
+    /// The normalized hash of each track, and where the track is in `tracks`.
+    sorted: Vec<(String, usize)>,
+}
 
+impl<'a, T: HashedTrack> PrefixIndex<'a, T> {
+    pub fn new(tracks: &'a [T]) -> Self {
+        let mut sorted: Vec<(String, usize)> = tracks
+            .iter()
+            .enumerate()
+            .map(|(at, t)| (normalize_hash(t.content_hash()), at))
+            .collect();
+        sorted.sort_unstable();
+        Self { tracks, sorted }
+    }
+
+    /// The tracks whose hash starts with `partial`, in catalogue order. Every string that
+    /// starts with a prefix sorts after the strings below it and before any other above it,
+    /// so the matches are one range of `sorted`.
+    fn matches(&self, partial: &str) -> Vec<&'a T> {
+        let partial = normalize_hash(partial);
+        let start = self
+            .sorted
+            .partition_point(|(hash, _)| hash.as_str() < partial.as_str());
+        let len = self.sorted[start..].partition_point(|(hash, _)| hash.starts_with(&partial));
+        let mut at: Vec<usize> = self.sorted[start..start + len]
+            .iter()
+            .map(|(_, at)| *at)
+            .collect();
+        at.sort_unstable();
+        at.into_iter().map(|at| &self.tracks[at]).collect()
+    }
+
+    /// [`resolve_prefix`] of `partial` against the indexed catalogue.
+    pub fn resolve(&self, partial: &str) -> Result<&'a T, Unresolved<'a, T>> {
+        pick(self.matches(partial))
+    }
+}
+
+/// The track that `matches` (every track a prefix starts, in catalogue order) names: the
+/// rules of [`resolve_prefix`], in one place.
+fn pick<T: HashedTrack>(matches: Vec<&T>) -> Result<&T, Unresolved<'_, T>> {
     match matches.len() {
         0 => Err(Unresolved::NotFound),
         1 => Ok(matches[0]),
@@ -3184,7 +3237,7 @@ pub fn resolve_prefix<'a, T: HashedTrack>(
             // both normalize to the same prefix, so one starts_with the other.
             let normalized: Vec<String> = matches
                 .iter()
-                .map(|t| normalize(t.content_hash()))
+                .map(|t| normalize_hash(t.content_hash()))
                 .collect();
             // All entries represent the same content if every pair of
             // normalized hashes has one that is a prefix of the other
@@ -3230,10 +3283,40 @@ pub fn resolve_visible<'a, T: HashedTrack>(
 /// ([`resolve_visible`]): `Track` means the track exists and is visible; a full
 /// hash that is absent or hidden is as unknown as a prefix.
 pub fn resolve_entry<T: HashedTrack>(tracks: &[T], token: &str) -> PlaylistEntry {
-    match resolve_entry_track(tracks, token) {
+    entry_of(resolve_entry_track(tracks, token))
+}
+
+fn entry_of<T>(resolved: Result<(CanonicalHash, &T), EntryError>) -> PlaylistEntry {
+    match resolved {
         Ok((hash, _)) => PlaylistEntry::Track { hash },
         Err(error) => PlaylistEntry::Unresolved { error },
     }
+}
+
+/// The answer to `ResolveTracks`: each of `hashes` resolved as [`resolve_entry`] resolves it,
+/// in the order asked, against the catalogue indexed once ([`PrefixIndex`]). One to [`MAX_RESOLVE_TRACKS`] hashes; any other count is refused, so the
+/// library and its stub refuse the same batches.
+///
+/// [`MAX_RESOLVE_TRACKS`]: library_ipc_protocol::MAX_RESOLVE_TRACKS
+pub fn resolve_tracks<T: HashedTrack>(
+    tracks: &[T],
+    hashes: &[ContentHash],
+) -> Result<Vec<PlaylistEntry>, ProtocolError> {
+    let max = library_ipc_protocol::MAX_RESOLVE_TRACKS;
+    if hashes.is_empty() || hashes.len() > max {
+        return Err(ProtocolError::InvalidRequest {
+            message: format!(
+                "ResolveTracks takes 1 to {max} hashes, got {}",
+                hashes.len()
+            ),
+        });
+    }
+    // Indexed once, not scanned once per hash: a batch costs one pass over the catalogue.
+    let index = PrefixIndex::new(tracks);
+    Ok(hashes
+        .iter()
+        .map(|hash| entry_of(entry_track_of(index.resolve(hash.as_str()), hash.as_str())))
+        .collect())
 }
 
 /// [`resolve_entry`] with the track it found: the token's full hash and the
@@ -3242,8 +3325,17 @@ pub fn resolve_entry_track<'a, T: HashedTrack>(
     tracks: &'a [T],
     token: &str,
 ) -> Result<(CanonicalHash, &'a T), EntryError> {
+    entry_track_of(resolve_prefix(tracks, token), token)
+}
+
+/// What [`resolve_entry_track`] makes of `token` from how it resolved as a prefix
+/// ([`resolve_prefix`] or a [`PrefixIndex`]): the entry rules, in one place.
+fn entry_track_of<'a, T: HashedTrack>(
+    resolved: Result<&'a T, Unresolved<'a, T>>,
+    token: &str,
+) -> Result<(CanonicalHash, &'a T), EntryError> {
     // `resolve_visible`, except that a purged track is told apart from an unknown one.
-    let resolved = match resolve_prefix(tracks, token) {
+    let resolved = match resolved {
         // the stored token, as every other refusal names it, not the full hash
         Ok(track) if track.is_purged() => {
             return Err(EntryError::Purged {
@@ -7641,6 +7733,139 @@ mod tests {
                 hash: ContentHash::new("ab"),
                 candidates: vec![ContentHash::new(&x), ContentHash::new(&y)],
             })
+        );
+    }
+
+    #[test]
+    fn resolve_tracks_answers_each_hash_in_the_order_asked() {
+        let tracks = [entry(&full_hash('a'), "a"), entry(&full_hash('b'), "b")];
+        let asked: Vec<ContentHash> = ["bbbb", "dead", &full_hash('a'), "bbbb"]
+            .into_iter()
+            .map(ContentHash::new)
+            .collect();
+        let got = resolve_tracks(&tracks, &asked).unwrap();
+        let expected: Vec<PlaylistEntry> = asked
+            .iter()
+            .map(|h| resolve_entry(&tracks, h.as_str()))
+            .collect();
+        assert_eq!(got, expected);
+        assert!(matches!(got[0], PlaylistEntry::Track { .. }));
+        assert!(matches!(got[1], PlaylistEntry::Unresolved { .. }));
+    }
+
+    /// A batch resolves through an index of the catalogue; every hash, at the edges of the
+    /// ranges neighbours share too, resolves as a lookup of its own does.
+    #[test]
+    fn a_batch_resolves_prefixes_at_range_boundaries_as_single_lookups_do() {
+        let mut hidden = entry(&full_hash('c'), "hidden c");
+        hidden.deleted_at = Some(chrono::Utc::now());
+        let mut purged = entry(&full_hash('e'), "purged e");
+        purged.purged_at = Some(chrono::Utc::now());
+        let tracks = vec![
+            entry(&format!("sha256:ab{}", "0".repeat(62)), "ab0"),
+            entry(&format!("sha256:ab{}", "f".repeat(62)), "abf"),
+            entry(&format!("sha256:aa{}", "f".repeat(62)), "aaf"),
+            entry(&format!("sha256:ac{}", "0".repeat(62)), "ac0"),
+            entry(&format!("sha256:abf{}", "0".repeat(61)), "abf0"),
+            hidden,
+            entry(&full_hash('c'), "visible c"),
+            entry(&format!("sha256:cc{}", "d".repeat(62)), "ccd"),
+            purged,
+            entry("9fb4105e", "legacy short"),
+            entry(&format!("sha256:9fb4105e{}", "1".repeat(56)), "legacy full"),
+            entry(&format!("sha256:{}", "A".repeat(64)), "upper case"),
+        ];
+        let asked: Vec<ContentHash> = [
+            "a",
+            "aa",
+            "ab",
+            "ab0",
+            "abf",
+            "abff",
+            "abf0",
+            "ac",
+            "ad",
+            "b",
+            "",
+            "c",
+            "cc",
+            "cccc",
+            "ccd",
+            "e",
+            "9fb4",
+            "9FB4105E",
+            "sha256:ab",
+            "sha256:",
+            "f",
+            "0",
+        ]
+        .into_iter()
+        .map(ContentHash::new)
+        .chain(
+            tracks
+                .iter()
+                .map(|t| ContentHash::new(t.content_hash.as_str())),
+        )
+        .collect();
+        let batch = resolve_tracks(&tracks, &asked).unwrap();
+        for (hash, got) in asked.iter().zip(&batch) {
+            assert_eq!(got, &resolve_entry(&tracks, hash.as_str()), "{hash:?}");
+        }
+    }
+
+    /// A hash hidden and visible in the index, next to another track under one prefix: the
+    /// candidates name each hash once, both from `GetTrack`'s error and from an entry.
+    #[test]
+    fn an_ambiguous_prefix_names_each_candidate_once() {
+        let mut hidden = entry(&full_hash('c'), "hidden c");
+        hidden.deleted_at = Some(chrono::Utc::now());
+        let other = format!("sha256:cc{}", "d".repeat(62));
+        let tracks = [
+            hidden,
+            entry(&full_hash('c'), "visible c"),
+            entry(&other, "ccd"),
+        ];
+        let expected = vec![full_hash('c'), other.clone()];
+        let Err(unresolved) = resolve_visible(&tracks, "cc") else {
+            panic!("cc is ambiguous");
+        };
+        match unresolved_error("cc", unresolved) {
+            ProtocolError::AmbiguousHash { candidates, .. } => assert_eq!(candidates, expected),
+            other => panic!("expected AmbiguousHash, got {other:?}"),
+        }
+        match resolve_entry(&tracks, "cc") {
+            PlaylistEntry::Unresolved {
+                error: EntryError::Ambiguous { candidates, .. },
+            } => assert_eq!(
+                candidates,
+                expected
+                    .into_iter()
+                    .map(ContentHash::new)
+                    .collect::<Vec<_>>()
+            ),
+            other => panic!("expected Ambiguous, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_tracks_refuses_an_empty_or_oversized_batch() {
+        let tracks = [entry(&full_hash('a'), "a")];
+        let max = library_ipc_protocol::MAX_RESOLVE_TRACKS;
+        for n in [0, max + 1] {
+            let asked = vec![ContentHash::new("aaaa"); n];
+            assert!(
+                matches!(
+                    resolve_tracks(&tracks, &asked),
+                    Err(ProtocolError::InvalidRequest { .. })
+                ),
+                "{n} hashes"
+            );
+        }
+        assert_eq!(
+            resolve_tracks(&tracks, &vec![ContentHash::new("aaaa"); max])
+                .unwrap()
+                .len(),
+            max
         );
     }
 

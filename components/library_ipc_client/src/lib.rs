@@ -908,6 +908,20 @@ pub fn interpret_playlist_entries(
     }
 }
 
+/// Interpret the answer to `ResolveTracks`. Whoever pairs the entries with the hashes asked
+/// checks that there is one per hash.
+pub fn interpret_tracks_resolved(
+    response: LibraryResponse,
+) -> Result<Vec<PlaylistEntry>, ClientError> {
+    match response {
+        LibraryResponse::TracksResolved(entries) => Ok(entries),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to ResolveTracks".to_string(),
+        })),
+    }
+}
+
 // =========================================================================
 // Playlist content helpers
 // =========================================================================
@@ -1020,6 +1034,15 @@ pub enum ResolveError {
         #[source]
         source: ClientError,
     },
+    /// A batch request (`ResolveTracks`) for `hashes` hashes failed as a whole: the library
+    /// could not be reached, refused the request (a node that predates it), or answered it
+    /// wrongly. It says nothing about any one of the hashes.
+    #[error("cannot resolve {hashes} hashes: the library's batch request failed: {source}")]
+    BatchLookup {
+        hashes: usize,
+        #[source]
+        source: ClientError,
+    },
     /// The library answered with a hash that is not in full form (a legacy
     /// short-hash entity in the index).
     #[error("library returned non-full hash {returned} for {hash}")]
@@ -1043,26 +1066,31 @@ pub enum ResolveError {
 }
 
 impl ResolveError {
-    /// The hash, as given, that failed to resolve.
-    pub fn hash(&self) -> &ContentHash {
+    /// The hash, as given, that failed to resolve; none when a batch request failed.
+    pub fn hash(&self) -> Option<&ContentHash> {
         match self {
             ResolveError::Lookup { hash, .. }
             | ResolveError::NotCanonical { hash, .. }
             | ResolveError::NotInQueue { hash }
             | ResolveError::AmbiguousInQueue { hash }
-            | ResolveError::AmbiguousAcrossQueueAndLibrary { hash, .. } => hash,
+            | ResolveError::AmbiguousAcrossQueueAndLibrary { hash, .. } => Some(hash),
+            ResolveError::BatchLookup { .. } => None,
+        }
+    }
+
+    /// The library's failure, when the library was asked and failed or refused.
+    pub fn library_failure(&self) -> Option<&ClientError> {
+        match self {
+            ResolveError::Lookup { source, .. } | ResolveError::BatchLookup { source, .. } => {
+                Some(source)
+            }
+            _ => None,
         }
     }
 
     /// True when the library could not be reached, as opposed to refusing the hash.
     pub fn is_transport(&self) -> bool {
-        matches!(
-            self,
-            ResolveError::Lookup {
-                source: ClientError::Transport(_),
-                ..
-            }
-        )
+        matches!(self.library_failure(), Some(ClientError::Transport(_)))
     }
 }
 
@@ -1101,6 +1129,43 @@ pub fn resolve_full_hashes(
         .iter()
         .map(|hash| resolve_full_hash(hash, &get_track))
         .collect()
+}
+
+/// What [`resolve_full_hash`] makes of `hash` when the library answers its `GetTrack`, from the
+/// entry `ResolveTracks` answered for it instead: the same canonical hash, or the same error
+/// (ADR-026, amendment 2026-12-25).
+///
+/// `GetTrack` reports a hidden or purged track as not found and lists an ambiguous prefix's
+/// candidates sorted, so both are reported that way here.
+pub fn resolved_entry(
+    hash: &ContentHash,
+    entry: PlaylistEntry,
+) -> Result<CanonicalHash, ResolveError> {
+    let lookup = |error: ProtocolError| ResolveError::Lookup {
+        hash: hash.clone(),
+        source: ClientError::Protocol(error),
+    };
+    match entry {
+        PlaylistEntry::Track { hash } => Ok(hash),
+        PlaylistEntry::Unresolved { error } => Err(match error {
+            EntryError::Unknown { .. } | EntryError::Purged { .. } => {
+                lookup(ProtocolError::TrackNotFound {
+                    hash: hash.as_str().to_owned(),
+                })
+            }
+            EntryError::Ambiguous { candidates, .. } => lookup(ProtocolError::ambiguous_hash(
+                hash.as_str(),
+                candidates.iter().map(ContentHash::as_str),
+            )),
+            EntryError::NotCanonical { found, .. } => ResolveError::NotCanonical {
+                hash: hash.clone(),
+                returned: found,
+            },
+            other @ EntryError::Other { .. } => lookup(ProtocolError::Internal {
+                message: other.to_string(),
+            }),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -1147,7 +1212,7 @@ mod tests {
         };
         let err = resolve_full_hashes(&[ContentHash::new(full("d"))], lookup).unwrap_err();
         assert!(matches!(err, ResolveError::Lookup { .. }));
-        assert_eq!(err.hash(), &ContentHash::new(full("d")));
+        assert_eq!(err.hash(), Some(&ContentHash::new(full("d"))));
     }
 
     #[test]
@@ -1175,6 +1240,12 @@ mod tests {
             source: ClientError::Transport(nng_transport::NngClientError::Nng(nng::Error::Closed)),
         };
         assert!(transport.is_transport());
+        let batch = ResolveError::BatchLookup {
+            hashes: 3,
+            source: ClientError::Transport(nng_transport::NngClientError::Nng(nng::Error::Closed)),
+        };
+        assert!(batch.is_transport());
+        assert_eq!(batch.hash(), None);
     }
 
     #[test]
@@ -1194,7 +1265,7 @@ mod tests {
             lookup,
         )
         .unwrap_err();
-        assert_eq!(err.hash(), &ContentHash::new("unknown"));
+        assert_eq!(err.hash(), Some(&ContentHash::new("unknown")));
         assert!(err.to_string().contains("cannot resolve unknown"), "{err}");
     }
 
