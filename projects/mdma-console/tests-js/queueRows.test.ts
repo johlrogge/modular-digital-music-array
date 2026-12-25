@@ -270,9 +270,16 @@ Deno.test("a compact panel places the menu at the row, and a wide one at the mor
 
 /* ------------------------------------------------------------ the row menu's edits */
 
+/** A mouse's click on `el`, with the press and release before it, as a browser gives them. */
+function clickedWithMouse(el: El): void {
+  el.pointer("pointerdown", { pointerType: "mouse", pointerId: 11 });
+  el.pointer("pointerup", { pointerType: "mouse", pointerId: 11 });
+  el.click();
+}
+
 /** Opens the menu of the row at `at` and chooses `label`. */
 function choose(at: number, label: string): void {
-  rowAt(at)!.querySelector(MENU_BUTTON)!.click();
+  clickedWithMouse(rowAt(at)!.querySelector(MENU_BUTTON)!);
   doc.animate();
   const item = doc.querySelector("#menu")!.querySelectorAll("button").find((b) => b.textContent === label);
   if (!item) throw new Error("no menu item " + label);
@@ -353,6 +360,7 @@ Deno.test("a swipe left follows the finger, arms the hint past the threshold, an
     queued([A, B, C]);
     const row = rowAt(1)!;
     row.pointer("pointerdown", touch(300));
+    doc.animate(); // the press is drawn: the rows know of the swipe
     row.pointer("pointermove", touch(250));
     doc.animate();
     assertEquals(swipeOf(1), ["-50px", "swipe left", true]);
@@ -372,6 +380,7 @@ Deno.test("a short swipe snaps back, and the click after it does not open the me
     queued([A, B, C]);
     const row = rowAt(1)!;
     row.pointer("pointerdown", touch(300));
+    doc.animate();
     row.pointer("pointermove", touch(250));
     row.pointer("pointerup", touch(250));
     row.click();
@@ -392,6 +401,7 @@ Deno.test("a mostly vertical touch is a scroll: the row does not move and nothin
     queued([A, B, C]);
     const row = rowAt(1)!;
     row.pointer("pointerdown", touch(300, 20));
+    doc.animate();
     row.pointer("pointermove", touch(290, 80));
     row.pointer("pointermove", touch(100, 80)); // the gesture is a scroll for good: going across now moves nothing
     row.pointer("pointerup", touch(100, 80));
@@ -406,6 +416,7 @@ Deno.test("a swipe the browser takes (pointercancel) snaps back and removes noth
     queued([A, B, C]);
     const row = rowAt(1)!;
     row.pointer("pointerdown", touch(300));
+    doc.animate();
     row.pointer("pointermove", touch(100));
     row.pointer("pointercancel", touch(100));
     await settle();
@@ -414,7 +425,7 @@ Deno.test("a swipe the browser takes (pointercancel) snaps back and removes noth
   });
 });
 
-Deno.test("a mouse, or a touch on a row's button, starts no swipe, and the button keeps its click", async () => {
+Deno.test("a mouse starts no swipe, and a tap on a row's button, drifting within the slop, stays its click", async () => {
   await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, (node) => {
     queued([A, B, C]);
     const row = rowAt(1)!;
@@ -423,13 +434,36 @@ Deno.test("a mouse, or a touch on a row's button, starts no swipe, and the butto
     row.pointer("pointerup", { pointerType: "mouse", clientX: 100 });
     const more = row.querySelector(MENU_BUTTON)!;
     more.pointer("pointerdown", touch(300));
-    assertEquals(more.captured, 7); // the browser's own capture of a touch, not the row's
-    more.pointer("pointerup", touch(300));
+    doc.animate();
+    more.pointer("pointermove", touch(295));
+    assertEquals([more.captured, row.captured], [7, null]); // the browser's own capture of a touch, not the row's
+    more.pointer("pointerup", touch(295));
     more.click();
     doc.animate();
     assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu") !== null], [[], ["", "swipe left", false], true]);
     core.closeMenu();
     doc.animate();
+  });
+});
+
+Deno.test("a swipe can start on a row's button: past the slop the row takes the finger, and removes the row when let go", async () => {
+  await withNode({ status: 200, body: { queue: [A, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    const more = row.querySelector(MENU_BUTTON)!;
+    more.pointer("pointerdown", touch(300));
+    doc.animate();
+    more.pointer("pointermove", touch(280)); // past the slop: the row takes the finger from the button
+    const captured = [more.captured, row.captured];
+    row.pointer("pointermove", touch(150)); // the browser now sends it to the row
+    doc.animate();
+    const shown = swipeOf(1);
+    row.pointer("pointerup", touch(150));
+    row.click(); // the browser's click after the swipe
+    await settle();
+    doc.animate();
+    assertEquals([captured, shown], [[null, 7], ["-150px", "swipe left armed", true]]);
+    assertEquals([edits(node), doc.querySelector("#menu")], [[{ expect: [A, B, C], queue: [A, C] }], null]);
   });
 });
 
@@ -595,6 +629,7 @@ Deno.test("a mouse press after a touch swipe ends it: the click opens the menu, 
     queued([A, B, C]);
     const row = rowAt(1)!;
     row.pointer("pointerdown", touch(300));
+    doc.animate();
     row.pointer("pointermove", touch(250));
     row.pointer("pointerup", touch(250)); // a short swipe: no click comes after it
     doc.animate();

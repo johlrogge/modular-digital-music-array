@@ -29,7 +29,7 @@ doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }
 const core = await import("../static/js/core.js");
 const { trackList } = await import("../static/js/trackList.js");
 const { columnsFor, visibleColumns, actionsPxFor, isCompact } = await import("../static/js/trackListLogic.js");
-const { trackRow, rowIn, rowKeys, stableRow } = await import("../static/js/trackRow.ts");
+const { trackRow, rowIn, rowKeys, stableRow, swipeBegan } = await import("../static/js/trackRow.ts");
 type RowIn = import("../static/js/trackRow.ts").RowIn;
 type ListCtx = import("../static/js/trackRow.ts").ListCtx;
 type RowAct = import("../static/js/trackRow.ts").RowAct;
@@ -145,7 +145,7 @@ function ctxOf(c: Case): ListCtx {
     measure: false,
     count: c.hashes.length,
     dragging: false,
-    settling: false,
+    swipe: null,
   };
 }
 
@@ -442,30 +442,32 @@ Deno.test("trackRow: a swipe in the state moves the row by --swipe-dx, signed by
   assertEquals(at(right.li), ["", "swipe"]);
 });
 
-Deno.test("trackRow: a touch on the row gives the swipe's actions and is captured by the row; a mouse, or a touch on a button, gives none", () => {
-  const r = one({});
-  const row = r.li.querySelector(".trow")!;
+Deno.test("trackRow: under the list's swipe a touch moving past the slop, on a button too, is taken and captured by the row; within it, or a mouse, gives nothing", () => {
+  const key = A + "#0";
   const touch = (x: number) => ({ pointerType: "touch" as const, pointerId: 3, clientX: x, clientY: 5 });
-  row.pointer("pointerdown", touch(300));
-  const captured = row.captured;
-  row.pointer("pointermove", touch(200));
-  row.pointer("pointerup", touch(200));
-  row.pointer("pointerdown", { pointerType: "mouse", clientX: 300 });
-  row.pointer("pointerup", { pointerType: "mouse", clientX: 300 });
+  const r = one({}, { swipe: swipeBegan(3, 300, 5), quick: QUEUE_QUICK });
+  const row = r.li.querySelector(".trow")!;
   const more = row.querySelectorAll(".more-btn").at(-1)!; // the menu button
   more.pointer("pointerdown", touch(300));
-  more.pointer("pointerup", touch(300));
-  const key = A + "#0";
-  assertEquals(captured, 3);
-  assertEquals(r.acts.filter((a) => a.type.startsWith("row-swipe")), [
-    { type: "row-swipe-began", key, pointerId: 3, x: 300, y: 5 },
-    { type: "row-swipe-moved", key, pointerId: 3, x: 200, y: 5 },
-    { type: "row-swipe-ended", key, pointerId: 3 },
-    { type: "row-swipe-dropped", key, pointerId: 3 }, // the capture lost once the touch is up
-    // The touch on the button began no swipe: its end and its lost capture find none in the page.
-    { type: "row-swipe-ended", key, pointerId: 3 },
-    { type: "row-swipe-dropped", key, pointerId: 3 },
-  ]);
+  more.pointer("pointermove", touch(295)); // within the slop: the button keeps the finger
+  const within = [more.captured, row.captured];
+  more.pointer("pointermove", touch(280));
+  const past = [more.captured, row.captured];
+  more.pointer("pointerup", touch(280));
+  row.pointer("pointerdown", { pointerType: "mouse", pointerId: 4, clientX: 300 });
+  row.pointer("pointermove", { pointerType: "mouse", pointerId: 4, clientX: 100 });
+  row.pointer("pointerup", { pointerType: "mouse", pointerId: 4, clientX: 100 });
+  assertEquals([within, past], [[3, null], [null, 3]]);
+  assertEquals(r.acts.filter((a) => a.type.startsWith("row-swipe")), [{ type: "row-swipe-moved", key, pointerId: 3, x: 280, y: 5 }]);
+});
+
+Deno.test("trackRow: with no swipe under way, a row's touch moves give nothing", () => {
+  const r = one({});
+  const row = r.li.querySelector(".trow")!;
+  row.pointer("pointerdown", { pointerType: "touch", pointerId: 3, clientX: 300 });
+  row.pointer("pointermove", { pointerType: "touch", pointerId: 3, clientX: 100 });
+  assertEquals([r.acts.filter((a) => a.type.startsWith("row-swipe")), row.captured], [[], 3]); // the browser's own capture of a touch
+  row.pointer("pointerup", { pointerType: "touch", pointerId: 3, clientX: 100 });
 });
 
 Deno.test("trackRow: an open row is selected, and its menu's anchor is marked: the more button when wide, the row when compact", () => {

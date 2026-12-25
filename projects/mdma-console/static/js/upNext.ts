@@ -23,6 +23,7 @@ import { actionsPxFor, columnsFor, gridTemplate, isCompact, reorderAllowed, step
 import {
   type ListCtx,
   type QuickId,
+  type ListAct,
   type RowAct,
   type RowKey,
   rowIn,
@@ -35,6 +36,8 @@ import {
   swipeBegan,
   swipeEnd,
   swipeMoved,
+  swipeIsScroll,
+  swipeListOn,
   swipeShown,
   trackRow,
 } from "./trackRow.js";
@@ -81,8 +84,8 @@ export interface State extends Synced {
   /** The rows whose cover failed to load: their placeholder is drawn. */
   readonly coverFailed: readonly RowKey[];
   readonly swipe: Swipe | null;
-  /** A swipe just ended: the click the browser may give after it is not a tap. */
-  readonly swiped: boolean;
+  /** A swipe or a drag just ended: the click the browser may give after it is not a tap, until the next press. */
+  readonly settling: boolean;
   /** A drag of a row to a new place, on its handle. */
   readonly drag: Drag | null;
   /** The drawn rows' heights, by key, for a drag's drop place. */
@@ -98,6 +101,7 @@ export interface MenuEntry {
 
 export type Action =
   | RowAct
+  | ListAct
   | ({ readonly type: "synced" } & Synced)
   | { readonly type: "resized"; readonly width: number }
   | { readonly type: "more" }
@@ -137,7 +141,7 @@ export function initial(synced: Synced, widths: Readonly<Record<string, number>>
     busy: {},
     coverFailed: [],
     swipe: null,
-    swiped: false,
+    settling: false,
     drag: null,
     heights: {},
   };
@@ -202,7 +206,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
       const present = new Set(rowKeys(synced.queue));
       // A swipe or a drag of a row that went away is over, and the heights of rows that went go too;
       // anything else waits for its row to come back or is drawn without it.
-      const swipe = state.swipe && present.has(state.swipe.key) ? state.swipe : null;
+      const swipe = state.swipe && (state.swipe.key === null || present.has(state.swipe.key)) ? state.swipe : null;
       const drag = state.drag && present.has(state.drag.key) ? state.drag : null;
       const heights = Object.fromEntries(Object.entries(state.heights).filter(([key]) => present.has(key)));
       return none({ ...state, ...synced, swipe, drag, heights });
@@ -213,10 +217,10 @@ export function update(state: State, action: Action): Step<State, Effect> {
       // A second pointer is ignored, and so is a list that can't be reordered now.
       if (state.drag || !reorderAllowed({ count: state.queue.length, filtered: false }) || atOf(action.key) < 0) return none(state);
       return none({ ...state, drag: dragBegan(action.key, action.pointerId, action.y) });
-    case "row-pressed":
-      return none(state.swiped ? { ...state, swiped: false } : state);
+    case "list-pressed":
+      return none(state.settling ? { ...state, settling: false } : state);
     case "row-drag-cancelled":
-      return none(state.drag?.key === action.key ? { ...state, drag: null } : state);
+      return none(state.drag?.key === action.key ? { ...state, drag: null, settling: true } : state);
     case "row-drag-moved":
     case "row-drag-ended":
     case "row-drag-dropped": {
@@ -224,7 +228,8 @@ export function update(state: State, action: Action): Step<State, Effect> {
       const drag = state.drag;
       if (drag?.pointerId !== action.pointerId) return none(state);
       if (action.type === "row-drag-moved") return none({ ...state, drag: { ...drag, y: action.y } });
-      const next = { ...state, drag: null };
+      // As after a swipe, the click the browser may give after a drag is ignored until the next press.
+      const next = { ...state, drag: null, settling: true };
       if (action.type === "row-drag-dropped") return none(next);
       // The rows move only now, on letting go: moving a node lets go of its pointer.
       const from = atOf(drag.key);
@@ -269,22 +274,30 @@ export function update(state: State, action: Action): Step<State, Effect> {
       return none(state.coverFailed.includes(action.key) ? state : { ...state, coverFailed: [...state.coverFailed, action.key] });
     case "row-resized":
       return none(state.heights[action.key] === action.height ? state : { ...state, heights: { ...state.heights, [action.key]: action.height } });
-    case "row-swipe-began":
+    case "list-touched":
       // A second finger is ignored until the first is up.
-      return none(state.swipe ? state : { ...state, swiped: false, swipe: swipeBegan(action.key, action.pointerId, action.x, action.y) });
+      return none(state.swipe ? state : { ...state, settling: false, swipe: swipeBegan(action.pointerId, action.x, action.y) });
     case "row-swipe-moved": {
-      if (state.swipe?.pointerId !== action.pointerId) return none(state);
-      return none({ ...state, swipe: swipeMoved(state.swipe, action.x, action.y, QUICK.dir) });
+      const swipe = state.swipe;
+      // Only the finger that began the swipe moves it, and only on the row that took it.
+      if (swipe?.pointerId !== action.pointerId || (swipe.key !== null && swipe.key !== action.key)) return none(state);
+      return none({ ...state, swipe: swipeMoved(swipe, action.key, action.x, action.y, QUICK.dir) });
     }
-    case "row-swipe-ended": {
+    case "list-swipe-ended": {
       const swipe = state.swipe;
       if (swipe?.pointerId !== action.pointerId) return none(state);
       const { commit, moved } = swipeEnd(swipe);
-      const at = atOf(swipe.key);
-      const next = { ...state, swipe: null, swiped: moved };
+      const at = swipe.key === null ? -1 : atOf(swipe.key);
+      const next = { ...state, swipe: null, settling: moved };
       return commit && at >= 0 ? doing(next, removeEdit(state, state.queue, at)) : none(next);
     }
-    case "row-swipe-dropped":
+    case "list-swipe-moved": {
+      // No row took the touch yet: one more down than across is a scroll, and no row takes it later.
+      const swipe = state.swipe;
+      if (swipe?.pointerId !== action.pointerId || swipe.key !== null) return none(state);
+      return none(swipeIsScroll(swipe, action.x, action.y, QUICK.dir) ? { ...state, swipe: null } : state);
+    }
+    case "list-swipe-dropped":
       return none(state.swipe?.pointerId === action.pointerId ? { ...state, swipe: null } : state);
   }
   // The rest act on a row's track.
@@ -311,7 +324,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
   switch (action.type) {
     case "row-open":
       // The click a browser gives after a swipe is the swipe's.
-      return state.swiped ? none({ ...state, swiped: false }) : open();
+      return state.settling ? none({ ...state, settling: false }) : open();
     case "row-preview":
       return doing(state, { type: "preview", track });
     case "row-quick":
@@ -370,7 +383,7 @@ function list(s: State): View<Action> {
     macros: s.macros,
     measure: true, // a drag's drop place reads the rows' heights
     dragging: s.drag !== null,
-    settling: s.swiped,
+    swipe: s.swipe,
     count: n,
   };
   const drawn = Math.min(n, s.shown);
@@ -409,6 +422,7 @@ function list(s: State): View<Action> {
       "data-list": LIST_ID,
       style: { "--tlist-cols": grid },
       watch: { resized: ({ width }) => (width === s.width ? null : { type: "resized", width }) },
+      on: swipeListOn(s.settling, s.swipe),
     },
     head,
     v("ul", { class: "trows" }, rows),

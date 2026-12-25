@@ -62,13 +62,11 @@ export type RowAct =
   | { readonly type: "row-cover-failed"; readonly key: RowKey }
   /** The row's height, when the list measures its rows (ListCtx.measure): a drag's drop position reads it. */
   | { readonly type: "row-resized"; readonly key: RowKey; readonly height: number }
-  /** A touch came down on the row, not on one of its buttons or its handle: a swipe may begin (swipeBegan). */
-  | { readonly type: "row-swipe-began"; readonly key: RowKey; readonly pointerId: number; readonly x: number; readonly y: number }
-  /** A touch moved: where it is now, not how far it went, so a move that comes before the draw loses nothing. */
+  /**
+   * A touch moved on the row while the list's swipe is under way, and the row takes it (takesSwipe):
+   * where it is now, not how far it went, so a move that comes before the draw loses nothing.
+   */
   | { readonly type: "row-swipe-moved"; readonly key: RowKey; readonly pointerId: number; readonly x: number; readonly y: number }
-  | { readonly type: "row-swipe-ended"; readonly key: RowKey; readonly pointerId: number }
-  /** The browser took the touch (a scroll), or the row lost it: the swipe is dropped. */
-  | { readonly type: "row-swipe-dropped"; readonly key: RowKey; readonly pointerId: number }
   /** A press of the main button on the row's handle: a drag begins, the pointer at `y`. */
   | { readonly type: "row-drag-began"; readonly key: RowKey; readonly pointerId: number; readonly y: number }
   | { readonly type: "row-drag-moved"; readonly key: RowKey; readonly pointerId: number; readonly y: number }
@@ -77,9 +75,19 @@ export type RowAct =
   /** The browser took the pointer, or the handle lost it: the drag ends with no move. */
   | { readonly type: "row-drag-dropped"; readonly key: RowKey; readonly pointerId: number }
   /** Esc: the drag ends with no move. */
-  | { readonly type: "row-drag-cancelled"; readonly key: RowKey }
-  /** A press of any pointer on the row while a gesture settles: the next click is a click again. */
-  | { readonly type: "row-pressed"; readonly key: RowKey };
+  | { readonly type: "row-drag-cancelled"; readonly key: RowKey };
+
+/** What the element holding a list's rows gives (swipeListOn): it hears a swipe's press and end, and captures nothing. */
+export type ListAct =
+  /** A touch came down in the list, not on a handle: a swipe may begin, once a row takes it. */
+  | { readonly type: "list-touched"; readonly pointerId: number; readonly x: number; readonly y: number }
+  /** Any other press while a gesture settles: the next click is a click again. */
+  | { readonly type: "list-pressed" }
+  /** The touch moved while no row has taken it: a move more down than across makes it a scroll for good. */
+  | { readonly type: "list-swipe-moved"; readonly pointerId: number; readonly x: number; readonly y: number }
+  | { readonly type: "list-swipe-ended"; readonly pointerId: number }
+  /** The browser took the touch (a scroll): the swipe is dropped. */
+  | { readonly type: "list-swipe-dropped"; readonly pointerId: number };
 
 /** A swipe on a row, from the page's state: how far it is (px, in the swipe's direction), and whether letting go commits. */
 export interface RowSwipe {
@@ -88,11 +96,12 @@ export interface RowSwipe {
 }
 
 /**
- * A swipe under way, as the page's state holds it: where the touch began, how far it went along the
- * swipe's direction (`mx`, negative the wrong way) and down (`my`), and the axis it locked to (swipeLogic.js).
+ * A swipe under way, as the page's state holds it (utsikt's README "Swipe to remove"): the row that took
+ * it (null until one does), where the touch began, how far it went along the swipe's direction (`mx`,
+ * negative the wrong way) and down (`my`), and the axis it locked to (swipeLogic.js).
  */
 export interface Swipe {
-  readonly key: RowKey;
+  readonly key: RowKey | null;
   readonly pointerId: number;
   readonly x0: number;
   readonly y0: number;
@@ -104,16 +113,35 @@ export interface Swipe {
 /** How far a row follows the finger, in px. */
 export const SWIPE_MAX = 160;
 
-/** A touch went down on the row `key` at (x, y). */
-export const swipeBegan = (key: RowKey, pointerId: number, x: number, y: number): Swipe =>
-  Object.freeze({ key, pointerId, x0: x, y0: y, mx: 0, my: 0, axis: null });
+/** A touch went down in the list at (x, y): no row has taken it yet. */
+export const swipeBegan = (pointerId: number, x: number, y: number): Swipe =>
+  Object.freeze({ key: null, pointerId, x0: x, y0: y, mx: 0, my: 0, axis: null });
 
-/** The swipe with the touch at (x, y), for a swipe to `dir`; null once it is a scroll, which ends it for good. */
-export function swipeMoved(s: Swipe, x: number, y: number, dir: "left" | "right"): Swipe | null {
-  const mx = (x - s.x0) * (dir === "left" ? -1 : 1);
-  const my = y - s.y0;
+const travel = (s: Swipe, x: number, y: number, dir: "left" | "right") => ({ mx: (x - s.x0) * (dir === "left" ? -1 : 1), my: y - s.y0 });
+
+/**
+ * Whether the row `key` takes the touch `pointerId` at (x, y) of the swipe `s`: it took it already, or no
+ * row has and the finger went past the slop (swipeLogic.js AXIS_LOCK_PX) more across than down, the swipe's
+ * way. Short of that a touch captures nothing, so a tap on a button in the row stays its click.
+ */
+export function takesSwipe(s: Swipe | null, key: RowKey, pointerId: number, x: number, y: number, dir: "left" | "right"): boolean {
+  if (!s || s.pointerId !== pointerId) return false;
+  if (s.key !== null) return s.key === key;
+  const { mx, my } = travel(s, x, y, dir);
+  return lockAxis(null, mx, my) === "x" && mx > 0;
+}
+
+/** Whether the touch at (x, y) makes the swipe `s` a scroll: past the slop, more down than across. */
+export function swipeIsScroll(s: Swipe, x: number, y: number, dir: "left" | "right"): boolean {
+  const { mx, my } = travel(s, x, y, dir);
+  return lockAxis(s.axis, mx, my) === "y";
+}
+
+/** The swipe taken by the row `key`, the touch at (x, y), for a swipe to `dir`; null once it is a scroll, which ends it for good. */
+export function swipeMoved(s: Swipe, key: RowKey, x: number, y: number, dir: "left" | "right"): Swipe | null {
+  const { mx, my } = travel(s, x, y, dir);
   const axis: Swipe["axis"] = lockAxis(s.axis, mx, my);
-  return axis === "y" ? null : Object.freeze({ ...s, mx, my, axis });
+  return axis === "y" ? null : Object.freeze({ ...s, key, mx, my, axis });
 }
 
 /** What the row shows of a swipe: nothing until it locked across, then the distance (at most SWIPE_MAX) and whether letting go commits. */
@@ -125,7 +153,39 @@ export function swipeShown(s: Swipe | null): RowSwipe | null {
 
 /** What letting go does: `commit` runs the row's quick action; `moved` says the browser's click after it is the swipe's, not a tap. */
 export function swipeEnd(s: Swipe): { readonly commit: boolean; readonly moved: boolean } {
-  return { commit: shouldCommit(s.axis, s.mx, s.my, SWIPE_THRESHOLD), moved: (swipeShown(s)?.dx ?? 0) > 8 };
+  return { commit: s.key !== null && shouldCommit(s.axis, s.mx, s.my, SWIPE_THRESHOLD), moved: (swipeShown(s)?.dx ?? 0) > 8 };
+}
+
+/** Whether a pointer event began on a drag handle: the handle's, not a swipe's. */
+function onHandle(event: Event): boolean {
+  const target = event.target as Element | null;
+  return !!target?.closest?.(".handle");
+}
+
+/**
+ * The `on` of the element that holds a list's rows, as utsikt's swipe recipe has it: it hears the press
+ * and the end, and captures nothing. `settling`: a swipe or a drag just ended, so a press that isn't a
+ * touch says it is over. While the page's `swipe` waits for a row to take it, the list hears its moves
+ * too, so that a scroll ends it.
+ */
+export function swipeListOn(settling: boolean, swipe: Swipe | null) {
+  const waiting = swipe !== null && swipe.key === null;
+  return {
+    ...(waiting
+      ? {
+        pointermove: (event: PointerEvent): ListAct | null =>
+          event.pointerType === "touch" ? { type: "list-swipe-moved", pointerId: event.pointerId, x: event.clientX, y: event.clientY } : null,
+      }
+      : {}),
+    pointerdown: (event: PointerEvent): ListAct | null =>
+      event.pointerType === "touch" && !onHandle(event)
+        ? { type: "list-touched", pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+        : settling
+        ? { type: "list-pressed" }
+        : null,
+    pointerup: (event: PointerEvent): ListAct | null => (event.pointerType === "touch" ? { type: "list-swipe-ended", pointerId: event.pointerId } : null),
+    pointercancel: (event: PointerEvent): ListAct => ({ type: "list-swipe-dropped", pointerId: event.pointerId }),
+  };
 }
 
 /** A drag under way, as the page's state holds it: the row, where the pointer began and is, and how far the list scrolled since. */
@@ -228,8 +288,8 @@ export interface ListCtx {
   readonly count: number;
   /** A drag is under way in the list: no handle starts another (a second pointer captures nothing). */
   readonly dragging: boolean;
-  /** A swipe or a drag just ended: the browser's click after it is ignored, and any press says it is over (row-pressed). */
-  readonly settling: boolean;
+  /** The list's swipe under way, from the page's state: a row's moves say whether it takes it (takesSwipe). */
+  readonly swipe: Swipe | null;
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
@@ -451,19 +511,16 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
       // Where a swipe has the row, signed, for the CSS to translate it by (the gesture slice adds that rule).
       ...(r.swipe ? { style: { "--swipe-dx": (c.quick.dir === "left" ? -r.swipe.dx : r.swipe.dx) + "px" } } : {}),
-      // A touch on the row, not on a button (which keeps its own click) nor on the handle (a drag's), is
-      // captured by it, so the swipe follows the finger outside the row. A mouse gives nothing.
+      // The row takes the list's swipe once the finger goes past the slop across, from anywhere in it, its
+      // buttons too, and captures the finger then (utsikt captures on that move); a tap captures nothing, so
+      // it stays its button's click. The list hears the press and the end (swipeListOn). A mouse gives nothing.
+      // When the row takes the finger, the button's lostpointercapture bubbles here, and nothing hears it.
       capture: "pointer",
       on: {
-        pointerdown: (event) =>
-          event.pointerType === "touch" && !fromControl(event)
-            ? { type: "row-swipe-began", key, pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+        pointermove: ({ pointerType, pointerId, clientX: x, clientY: y }) =>
+          pointerType === "touch" && takesSwipe(c.swipe, key, pointerId, x, y, c.quick.dir)
+            ? { type: "row-swipe-moved", key, pointerId, x, y }
             : null,
-        pointermove: (event) =>
-          event.pointerType === "touch" ? { type: "row-swipe-moved", key, pointerId: event.pointerId, x: event.clientX, y: event.clientY } : null,
-        pointerup: (event) => (event.pointerType === "touch" ? { type: "row-swipe-ended", key, pointerId: event.pointerId } : null),
-        pointercancel: (event) => ({ type: "row-swipe-dropped", key, pointerId: event.pointerId }),
-        lostpointercapture: (event) => ({ type: "row-swipe-dropped", key, pointerId: event.pointerId }),
         click: (event) => (fromControl(event) ? null : press),
         // The row owns the keys it acts on (utsikt stops their default); a key it gives null for, such as
         // Alt+Up on the first row, stays the browser's.
@@ -491,8 +548,6 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       ...(cls ? { class: cls } : {}),
       // Esc cancels the drag: the dragged row is a gesture on utsikt's overlay stack, which keeps its node.
       overlay: r.dragging ? { kind: "gesture", close: { type: "row-drag-cancelled", key } } : undefined,
-      // The li captures nothing: a mouse press here leaves the click to the button it is on.
-      on: { pointerdown: () => (c.settling ? { type: "row-pressed", key } : null) },
       ...(c.measure ? { watch: { resized: (size) => ({ type: "row-resized", key, height: size.height }) } } : {}),
     },
     v("div", { class: "swipe" + (c.quick.dir === "left" ? " left" : "") + (r.swipe?.armed ? " armed" : ""), "aria-hidden": "true" }, icon(c.quick.icon), c.quick.label),
