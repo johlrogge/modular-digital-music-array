@@ -96,12 +96,14 @@ export interface RowSwipe {
 }
 
 /**
- * A swipe under way, as the page's state holds it (utsikt's README "Swipe to remove"): the row that took
- * it (null until one does), where the touch began, how far it went along the swipe's direction (`mx`,
- * negative the wrong way) and down (`my`), and the axis it locked to (swipeLogic.js).
+ * A swipe under way, as the page's state holds it (utsikt's README "Swipe to remove"): what has the touch
+ * (`by`: nothing yet, the row that took it, or a scroll for good, which no row takes after that), where it
+ * began, how far it went along the swipe's direction (`mx`, negative the wrong way) and down (`my`), and the
+ * axis it locked to (swipeLogic.js). A scroll stays the gesture until its finger is up, so a second finger
+ * meanwhile starts nothing.
  */
 export interface Swipe {
-  readonly key: RowKey | null;
+  readonly by: { readonly row: RowKey } | "scroll" | null;
   readonly pointerId: number;
   readonly x0: number;
   readonly y0: number;
@@ -110,23 +112,27 @@ export interface Swipe {
   readonly axis: "x" | "y" | null;
 }
 
+/** The row that has the touch of `s`, if one has. */
+export const swipeRow = (s: Swipe | null): RowKey | null => (s?.by && s.by !== "scroll" ? s.by.row : null);
+
 /** How far a row follows the finger, in px. */
 export const SWIPE_MAX = 160;
 
 /** A touch went down in the list at (x, y): no row has taken it yet. */
 export const swipeBegan = (pointerId: number, x: number, y: number): Swipe =>
-  Object.freeze({ key: null, pointerId, x0: x, y0: y, mx: 0, my: 0, axis: null });
+  Object.freeze({ by: null, pointerId, x0: x, y0: y, mx: 0, my: 0, axis: null });
 
 const travel = (s: Swipe, x: number, y: number, dir: "left" | "right") => ({ mx: (x - s.x0) * (dir === "left" ? -1 : 1), my: y - s.y0 });
 
 /**
- * Whether the row `key` takes the touch `pointerId` at (x, y) of the swipe `s`: it took it already, or no
- * row has and the finger went past the slop (swipeLogic.js AXIS_LOCK_PX) more across than down, the swipe's
- * way. Short of that a touch captures nothing, so a tap on a button in the row stays its click.
+ * Whether the row `key` takes the touch `pointerId` at (x, y) of the swipe `s`: it took it already, or
+ * nothing has it and the finger went past the slop (swipeLogic.js AXIS_LOCK_PX) more across than down, the
+ * swipe's way. Short of that a touch captures nothing, so a tap on a button in the row stays its click; a
+ * scroll no row takes.
  */
 export function takesSwipe(s: Swipe | null, key: RowKey, pointerId: number, x: number, y: number, dir: "left" | "right"): boolean {
   if (!s || s.pointerId !== pointerId) return false;
-  if (s.key !== null) return s.key === key;
+  if (s.by !== null) return swipeRow(s) === key;
   const { mx, my } = travel(s, x, y, dir);
   return lockAxis(null, mx, my) === "x" && mx > 0;
 }
@@ -137,12 +143,15 @@ export function swipeIsScroll(s: Swipe, x: number, y: number, dir: "left" | "rig
   return lockAxis(s.axis, mx, my) === "y";
 }
 
-/** The swipe taken by the row `key`, the touch at (x, y), for a swipe to `dir`; null once it is a scroll, which ends it for good. */
-export function swipeMoved(s: Swipe, key: RowKey, x: number, y: number, dir: "left" | "right"): Swipe | null {
+/** The swipe taken by the row `key`, the touch at (x, y), for a swipe to `dir`; a scroll for good once it locks down. */
+export function swipeMoved(s: Swipe, key: RowKey, x: number, y: number, dir: "left" | "right"): Swipe {
   const { mx, my } = travel(s, x, y, dir);
   const axis: Swipe["axis"] = lockAxis(s.axis, mx, my);
-  return axis === "y" ? null : Object.freeze({ ...s, key, mx, my, axis });
+  return Object.freeze({ ...s, by: axis === "y" ? "scroll" : { row: key }, mx, my, axis });
 }
+
+/** The swipe `s` as a scroll for good: no row takes it after this. */
+export const swipeScrolls = (s: Swipe): Swipe => Object.freeze({ ...s, by: "scroll" });
 
 /** What the row shows of a swipe: nothing until it locked across, then the distance (at most SWIPE_MAX) and whether letting go commits. */
 export function swipeShown(s: Swipe | null): RowSwipe | null {
@@ -153,7 +162,7 @@ export function swipeShown(s: Swipe | null): RowSwipe | null {
 
 /** What letting go does: `commit` runs the row's quick action; `moved` says the browser's click after it is the swipe's, not a tap. */
 export function swipeEnd(s: Swipe): { readonly commit: boolean; readonly moved: boolean } {
-  return { commit: s.key !== null && shouldCommit(s.axis, s.mx, s.my, SWIPE_THRESHOLD), moved: (swipeShown(s)?.dx ?? 0) > 8 };
+  return { commit: swipeRow(s) !== null && shouldCommit(s.axis, s.mx, s.my, SWIPE_THRESHOLD), moved: (swipeShown(s)?.dx ?? 0) > 8 };
 }
 
 /** Whether a pointer event began on a drag handle: the handle's, not a swipe's. */
@@ -169,7 +178,7 @@ function onHandle(event: Event): boolean {
  * too, so that a scroll ends it.
  */
 export function swipeListOn(settling: boolean, swipe: Swipe | null) {
-  const waiting = swipe !== null && swipe.key === null;
+  const waiting = swipe !== null && swipe.by === null;
   return {
     ...(waiting
       ? {

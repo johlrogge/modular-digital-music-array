@@ -120,12 +120,12 @@ Deno.test("a quick button waits for its request: a second press meanwhile asks n
 Deno.test("a swipe locks to an axis after 10px, follows up to 160px, and commits past 96px when not too steep", () => {
   const s = swipeBegan(1, 300, 20);
   assertEquals(swipeShown(swipeMoved(s, "k", 295, 20, "left")), null); // too short to tell
-  assertEquals(swipeMoved(s, "k", 295, 60, "left"), null); // a scroll
-  const far = swipeMoved(s, "k", 100, 30, "left")!;
+  assertEquals(swipeMoved(s, "k", 295, 60, "left").by, "scroll"); // a scroll, for good
+  const far = swipeMoved(s, "k", 100, 30, "left");
   assertEquals([swipeShown(far), swipeEnd(far)], [{ dx: 160, armed: true }, { commit: true, moved: true }]);
-  const short = swipeMoved(s, "k", 250, 20, "left")!;
+  const short = swipeMoved(s, "k", 250, 20, "left");
   assertEquals([swipeShown(short), swipeEnd(short)], [{ dx: 50, armed: false }, { commit: false, moved: true }]);
-  const wrong = swipeMoved(s, "k", 400, 20, "left")!; // to the right on a swipe to the left
+  const wrong = swipeMoved(s, "k", 400, 20, "left"); // to the right on a swipe to the left
   assertEquals([swipeShown(wrong), swipeEnd(wrong)], [{ dx: 0, armed: false }, { commit: false, moved: false }]);
   assertEquals(swipeEnd(s).commit, false); // no row took it
 });
@@ -141,7 +141,7 @@ Deno.test("a row takes the list's swipe past 10px across the swipe's way, and th
     false, // another finger
     false,
   ]);
-  const taken = swipeMoved(s, "k", 280, 20, "left")!;
+  const taken = swipeMoved(s, "k", 280, 20, "left");
   assertEquals([takes(taken, "k", 299, 20), takes(taken, "other", 200, 20)], [true, false]);
 });
 
@@ -162,6 +162,22 @@ Deno.test("a swipe on the panel removes its row by index; another finger, anothe
   assertEquals(pending.state.swipe !== null, true); // no row has it yet: it waits
   const gone = after(s, { type: "list-touched", pointerId: 1, x: 300, y: 0 }, { type: "row-swipe-moved", key, pointerId: 1, x: 250, y: 0 }, { type: "synced", ...synced([A, B]) });
   assertEquals(gone.state.swipe, null);
+});
+
+Deno.test("a touch the list made a scroll stays one until its finger is up: no row takes it, and a second finger starts nothing", () => {
+  const s = start([A, B]);
+  const key = A + "#0";
+  const scrolled = after(s, { type: "list-touched", pointerId: 1, x: 300, y: 0 }, { type: "list-swipe-moved", pointerId: 1, x: 300, y: 40 });
+  assertEquals(scrolled.state.swipe?.by, "scroll");
+  const later = after(
+    scrolled.state,
+    { type: "row-swipe-moved", key, pointerId: 1, x: 100, y: 40 }, // a draw that came late: the row heard it
+    { type: "list-touched", pointerId: 2, x: 300, y: 0 },
+    { type: "row-swipe-moved", key, pointerId: 2, x: 100, y: 0 },
+  );
+  assertEquals([later.state.swipe, later.effects], [scrolled.state.swipe, []]);
+  const up = after(later.state, { type: "list-swipe-ended", pointerId: 1 }, { type: "list-touched", pointerId: 2, x: 300, y: 0 });
+  assertEquals([up.effects, up.state.settling, up.state.swipe?.by, up.state.swipe?.pointerId], [[], false, null, 2]);
 });
 
 Deno.test("the click a browser gives after a swipe or a drag opens nothing; a press ends that, and the next click opens", () => {

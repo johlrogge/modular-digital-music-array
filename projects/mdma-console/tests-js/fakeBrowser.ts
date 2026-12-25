@@ -211,10 +211,10 @@ export class El extends FakeElement {
   get clientWidth(): number {
     return 0;
   }
-  override focus(_options?: FocusOptions): void {
-    super.focus();
+  // utsikt's fake records each call's options (focusCalls, scrolls), as the browser's take them.
+  override focus(options?: FocusOptions): void {
+    super.focus(options && { preventScroll: !!options.preventScroll });
   }
-  scrollIntoView(): void {}
 }
 
 export class Browser extends FakeDocument {

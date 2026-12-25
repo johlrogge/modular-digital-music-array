@@ -49,7 +49,7 @@ function fresh(): void {
   (core.store.player as { state: string }).state = "idle";
   core.emit("player");
   queued([A]);
-  const list = panel.querySelector(".tlist")!;
+  const list = panel.querySelector("ul.trows")!;
   for (const pointerId of [3, 7, 9]) list.pointer("pointercancel", { pointerType: "touch", pointerId });
   doc.activeElement = null;
   doc.press("Escape");

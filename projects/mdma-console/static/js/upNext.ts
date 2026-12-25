@@ -38,6 +38,8 @@ import {
   swipeMoved,
   swipeIsScroll,
   swipeListOn,
+  swipeRow,
+  swipeScrolls,
   swipeShown,
   trackRow,
 } from "./trackRow.js";
@@ -206,7 +208,8 @@ export function update(state: State, action: Action): Step<State, Effect> {
       const present = new Set(rowKeys(synced.queue));
       // A swipe or a drag of a row that went away is over, and the heights of rows that went go too;
       // anything else waits for its row to come back or is drawn without it.
-      const swipe = state.swipe && (state.swipe.key === null || present.has(state.swipe.key)) ? state.swipe : null;
+      const swiped = swipeRow(state.swipe);
+      const swipe = swiped === null || present.has(swiped) ? state.swipe : null;
       const drag = state.drag && present.has(state.drag.key) ? state.drag : null;
       const heights = Object.fromEntries(Object.entries(state.heights).filter(([key]) => present.has(key)));
       return none({ ...state, ...synced, swipe, drag, heights });
@@ -279,23 +282,24 @@ export function update(state: State, action: Action): Step<State, Effect> {
       return none(state.swipe ? state : { ...state, settling: false, swipe: swipeBegan(action.pointerId, action.x, action.y) });
     case "row-swipe-moved": {
       const swipe = state.swipe;
-      // Only the finger that began the swipe moves it, and only on the row that took it.
-      if (swipe?.pointerId !== action.pointerId || (swipe.key !== null && swipe.key !== action.key)) return none(state);
+      // Only the finger that began the swipe moves it, only on the row that took it, and never a scroll.
+      if (swipe?.pointerId !== action.pointerId || (swipe.by !== null && swipeRow(swipe) !== action.key)) return none(state);
       return none({ ...state, swipe: swipeMoved(swipe, action.key, action.x, action.y, QUICK.dir) });
     }
     case "list-swipe-ended": {
       const swipe = state.swipe;
       if (swipe?.pointerId !== action.pointerId) return none(state);
       const { commit, moved } = swipeEnd(swipe);
-      const at = swipe.key === null ? -1 : atOf(swipe.key);
+      const row = swipeRow(swipe);
+      const at = row === null ? -1 : atOf(row);
       const next = { ...state, swipe: null, settling: moved };
       return commit && at >= 0 ? doing(next, removeEdit(state, state.queue, at)) : none(next);
     }
     case "list-swipe-moved": {
-      // No row took the touch yet: one more down than across is a scroll, and no row takes it later.
+      // Nothing has the touch yet: one more down than across is a scroll, and no row takes it later.
       const swipe = state.swipe;
-      if (swipe?.pointerId !== action.pointerId || swipe.key !== null) return none(state);
-      return none(swipeIsScroll(swipe, action.x, action.y, QUICK.dir) ? { ...state, swipe: null } : state);
+      if (swipe?.pointerId !== action.pointerId || swipe.by !== null) return none(state);
+      return none(swipeIsScroll(swipe, action.x, action.y, QUICK.dir) ? { ...state, swipe: swipeScrolls(swipe) } : state);
     }
     case "list-swipe-dropped":
       return none(state.swipe?.pointerId === action.pointerId ? { ...state, swipe: null } : state);
@@ -399,7 +403,7 @@ function list(s: State): View<Action> {
       open: s.open === key,
       busy: s.busy[key] ?? [],
       coverFailed: s.coverFailed.includes(key),
-      swipe: s.swipe?.key === key ? swipeShown(s.swipe) : null,
+      swipe: swipeRow(s.swipe) === key ? swipeShown(s.swipe) : null,
       dragging: s.drag?.key === key,
       drop: at === to,
     }, s.player, s.tracks.get(hash));
@@ -422,10 +426,10 @@ function list(s: State): View<Action> {
       "data-list": LIST_ID,
       style: { "--tlist-cols": grid },
       watch: { resized: ({ width }) => (width === s.width ? null : { type: "resized", width }) },
-      on: swipeListOn(s.settling, s.swipe),
     },
     head,
-    v("ul", { class: "trows" }, rows),
+    // The rows' list hears a swipe's press, moves and end (utsikt v0.18.1's recipe: a ul gives pointer events).
+    v("ul", { class: "trows", on: swipeListOn(s.settling, s.swipe) }, rows),
     more,
   );
 }
