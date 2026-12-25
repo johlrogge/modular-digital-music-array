@@ -10,6 +10,10 @@ import {
   oneRowEdits,
   oneRowTarget,
   playbackRefusals,
+  PLANS,
+  sampleName,
+  SCENARIOS,
+  TARGETS,
   type Result,
   refusals,
   lateEdit,
@@ -164,27 +168,62 @@ Deno.test("median and nearest-rank p95", () => {
 
 const result = (label: string, series: Result["series"]): Result => ({ label, node: "n", asset: "t", cpuThrottle: 1, at: "now", series });
 
-Deno.test("the table marks a redraw over 16 ms at p95, never a first draw", () => {
+Deno.test("the table names each series' target and marks a redraw over 16 ms at p95, never a first draw", () => {
   const out = table(
     result("dom", [
-      { rows: 60, scenario: "first-draw", ms: [40, 40] },
-      { rows: 60, scenario: "no-change", ms: [10, 17] },
-      { rows: 60, scenario: "one-row", ms: [10, 16] },
+      { target: "view", rows: 60, scenario: "first-draw", ms: [40, 40] },
+      { target: "view", rows: 60, scenario: "no-change", ms: [10, 17] },
+      { target: "panel", rows: 60, scenario: "one-row", ms: [10, 16] },
     ]),
   ).split("\n");
-  assertEquals(out[2].includes("over"), false);
+  assertEquals(out[1].includes("target"), true);
+  assertEquals([out[2].includes("view"), out[2].includes("over")], [true, false]);
   assertEquals(out[3].includes("over 16 ms"), true);
-  assertEquals(out[4].includes("over"), false);
+  assertEquals([out[4].includes("panel"), out[4].includes("over")], [true, false]);
 });
 
-Deno.test("a comparison lists every series of both, with b's p95 over a's", () => {
-  const a = result("dom", [{ rows: 60, scenario: "no-change", ms: [2, 4] }]);
+Deno.test("a comparison pairs series by target, length and scenario, lists every one of both, with b's p95 over a's", () => {
+  const a = result("dom", [
+    { target: "panel", rows: 60, scenario: "no-change", ms: [2, 4] },
+    { target: "view", rows: 60, scenario: "no-change", ms: [80, 80] },
+  ]);
   const b = result("utsikt", [
-    { rows: 60, scenario: "no-change", ms: [1, 2] },
-    { rows: 1000, scenario: "alt-move", ms: [20] },
+    { target: "view", rows: 60, scenario: "no-change", ms: [40, 40] },
+    { target: "panel", rows: 60, scenario: "no-change", ms: [1, 2] },
+    { target: "panel", rows: 1000, scenario: "alt-move", ms: [20] },
   ]);
   const out = compare(a, b).split("\n");
-  assertEquals(out.length, 5);
-  assertEquals(out[3].includes("0.50x"), true);
-  assertEquals(out[4].includes("missing") && out[4].includes("over 16 ms"), true);
+  assertEquals(out.length, 6);
+  // The panel's against the panel's, the view's against the view's: never one target's against the other's.
+  assertEquals(out[3].includes("panel") && out[3].includes("0.50x"), true);
+  assertEquals(out[4].includes("view") && out[4].includes("0.50x"), true);
+  assertEquals(out[5].includes("panel") && out[5].includes("missing") && out[5].includes("over 16 ms"), true);
+});
+
+Deno.test("a comparison refuses a file measured before the targets were apart: its samples mix the panel and the view", () => {
+  const old = { ...result("dom", []), series: [{ rows: 60, scenario: "no-change", ms: [2] }] } as unknown as Result;
+  const now = result("utsikt", [{ target: "panel", rows: 60, scenario: "no-change", ms: [1] }]);
+  throws(() => compare(old, now), "dom: its series name no target");
+  throws(() => compare(now, old), "measure it again");
+});
+
+Deno.test("the panel is measured on a route that draws no queue, without a first draw, and only its no-change may change nothing", () => {
+  assertEquals(TARGETS, ["panel", "view"]);
+  assertEquals(PLANS.panel.place, { route: "#/settings", region: "#player [data-queue]", player: "open" });
+  assertEquals(PLANS.panel.scenarios, ["no-change", "one-row", "alt-move"]);
+  assertEquals(PLANS.panel.mayStayUnchanged, ["no-change"]);
+  assertEquals(typeof PLANS.panel.notApplicable["first-draw"], "string");
+  // Every scenario is either measured or said not to apply, for both targets.
+  for (const t of TARGETS) for (const s of SCENARIOS) assertEquals(PLANS[t].scenarios.includes(s) !== (PLANS[t].notApplicable[s] !== undefined), true);
+});
+
+Deno.test("the view is the queue route with all four scenarios, each of which must change it", () => {
+  assertEquals(PLANS.view.place, { route: "#/queue", region: "#view", player: "closed" });
+  assertEquals(PLANS.view.scenarios, SCENARIOS);
+  assertEquals(PLANS.view.mayStayUnchanged, []);
+});
+
+Deno.test("a sample is named by its target, its scenario and which sample or warm-up it is", () => {
+  assertEquals(sampleName("view", "one-row", 0, 3, 20), "view one-row warm-up 1 of 3");
+  assertEquals(sampleName("panel", "alt-move", 7, 3, 20), "panel alt-move sample 5 of 20");
 });

@@ -6,7 +6,7 @@
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import type { Drawn, EditAnswer } from "../measure/probe.ts";
 import { type Driver, type Env, measureNode } from "../measure/run.ts";
-import type { Hash } from "../measure/upnextPlan.ts";
+import type { Hash, Scenario, Target } from "../measure/upnextPlan.ts";
 
 const CATALOGUE = ["a", "b", "c", "d"];
 const SAVED = ["c", "a", "c"];
@@ -39,6 +39,10 @@ type Hooks = {
   /** Whether draw `n` (first draws and no-change redraws, counted together) hangs. */
   hangDraw?: (n: number) => boolean;
   drew?: () => boolean;
+  /** Whether a sample of `scenario` on `target` changed the target's DOM (default: it did). */
+  changed?: (target: Target, scenario: Scenario) => boolean;
+  /** Why the page cannot show `target`, or undefined when it can. */
+  cannotShow?: (target: Target) => string | undefined;
   /**
    * For Alt-move `n`, the ms (on the fake clock) after which the node replaces Up next with it: the
    * page has its answer by then, a refusal (a 502: the console gave up on playback's answer), and
@@ -89,7 +93,13 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
   let edits = 0;
   let calms = 0;
   let tick = 0;
-  const post = async (expect: Hash[], next: Hash[], timed: boolean): Promise<EditAnswer> => {
+  let shown: Target | null = null;
+  const shows: Target[] = [];
+  const changed = (scenario: Scenario) => {
+    if (!shown) throw new Error("a sample before any target was shown");
+    return hooks.changed ? hooks.changed(shown, scenario) : true;
+  };
+  const post = async (expect: Hash[], next: Hash[], timed: Scenario | null): Promise<EditAnswer> => {
     if (!same(queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
     const n = ++edits;
     hooks.onEdit?.(n, next);
@@ -104,30 +114,38 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
     if (hooks.hangAfterEdit?.(n)) return never();
     const body = JSON.parse(await res.text());
     queue = body.queue;
-    return { ok: res.ok, queue: queue.slice(), ms: res.ok && timed ? ++tick : null };
+    const answered = res.ok && timed !== null;
+    return { ok: res.ok, queue: queue.slice(), ms: answered ? ++tick : null, changed: answered ? changed(timed) : null };
   };
   let altMoves = 0;
   let draws = 0;
-  const draw = (): Promise<Drawn> => (hooks.hangDraw?.(++draws) ? never() : Promise.resolve({ ms: ++tick, drew: hooks.drew ? hooks.drew() : true }));
+  const draw = (scenario: Scenario): Promise<Drawn> =>
+    hooks.hangDraw?.(++draws) ? never() : Promise.resolve({ ms: ++tick, drew: hooks.drew ? hooks.drew() : true, changed: changed(scenario) });
   const driver: Driver = {
     ready: async () => "stub01",
-    edit: (e, n) => post(e, n, false),
-    timedEdit: (e, n) => post(e, n, true),
+    show: async (target) => {
+      const no = hooks.cannotShow?.(target);
+      if (no) throw new Error(no);
+      shown = target;
+      shows.push(target);
+    },
+    edit: (e, n) => post(e, n, null),
+    timedEdit: (e, n) => post(e, n, "one-row"),
     altMove: (at, key) => {
       const to = key === "ArrowUp" ? at - 1 : at + 1;
       const next = queue.slice();
       [next[at], next[to]] = [next[to], next[at]];
       const lands = hooks.refusedAltMoveLands?.(++altMoves);
-      if (lands === undefined) return post(queue, next, true);
+      if (lands === undefined) return post(queue, next, "alt-move");
       const expect = queue.slice();
       clock.at(lands, () => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }));
-      return Promise.resolve({ ok: false, queue: queue.slice(), ms: null });
+      return Promise.resolve({ ok: false, queue: queue.slice(), ms: null, changed: null });
     },
-    firstDraw: draw,
-    noChange: draw,
+    firstDraw: () => draw("first-draw"),
+    noChange: () => draw("no-change"),
     calm: async () => hooks.onCalm?.(++calms),
   };
-  const page = { driver, closed: false, opened: 0, origin: null as string | null };
+  const page = { driver, closed: false, opened: 0, origin: null as string | null, shows };
   return page;
 }
 
@@ -198,9 +216,20 @@ Deno.test("a run saves Up next first, measures every length and scenario without
     assertEquals(JSON.parse(files.get("saved-queue-T.json")!).queue, SAVED);
     assertEquals([...files.keys()], ["saved-queue-T.json", "upnext-dom-T.json"]);
     const series = result!.series;
-    assertEquals(series.map((s) => s.rows + " " + s.scenario).slice(0, 4), ["4 first-draw", "4 no-change", "4 one-row", "4 alt-move"]);
-    assertEquals(series.length, 16); // 4, 60, 1,000 and 10,000 rows
+    // The panel first (no first draw: it is mounted once), then the view, each series naming its target.
+    assertEquals(series.map((s) => s.target + " " + s.rows + " " + s.scenario).slice(0, 7), [
+      "panel 4 no-change",
+      "panel 4 one-row",
+      "panel 4 alt-move",
+      "view 4 first-draw",
+      "view 4 no-change",
+      "view 4 one-row",
+      "view 4 alt-move",
+    ]);
+    assertEquals(series.length, 28); // 4, 60, 1,000 and 10,000 rows
     assertEquals(series[0].ms, [2, 3]); // the warm-up's 1 is discarded
+    assertEquals(page.shows, ["panel", "view", "panel", "view", "panel", "view", "panel", "view"]);
+    assertEquals(log.filter((l) => l.includes("panel first-draw: not measured: the panel is mounted once")).length, 1);
     assertEquals(series.every((s) => s.ms.length === 2), true);
     assertEquals(result!.asset, "stub01");
     // Every edit changed the queue (an odd count of one-row changes is undone before the Alt-moves), and each one landed.
@@ -219,7 +248,8 @@ Deno.test("Ctrl-C as the fill to 60 is sent cuts it off, and Up next is put back
   const { node, live } = queueNode();
   try {
     const stop = new AbortController();
-    const page = stubPage({ onEdit: (n) => void (n === 9 && stop.abort()) }); // during the fill to 60
+    // During the fill to 60: at 4 rows, the fill, then for each target 3 one-row changes, the way back and 3 Alt-moves (the view's from the fill again).
+    const page = stubPage({ onEdit: (n, next) => void (n === 17 && next.length === 60 && stop.abort()) });
     const { env: e, files } = env(page, { signal: stop.signal });
     assertEquals(await rejects(measureNode(e)), "interrupted");
     assertEquals(live.queue, SAVED);
@@ -257,8 +287,8 @@ Deno.test("an Alt-move refused with a 502 that lands later says how Up next diff
     // Not "has 4 rows, expected 4": what differs, and that it is still the queue from before.
     assertEquals(why, "Alt+ArrowUp on row 1 did not land: the node did not take it (no 2xx answer), the console's Up next (4 rows) is still the queue from before the edit: rows 0-1 hold a, b where b, a were expected");
     // The scenarios that ended at that length are in the partial file.
-    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { rows: number; scenario: string }[] };
-    assertEquals(partial.series.map((s) => s.rows + " " + s.scenario), ["4 first-draw", "4 no-change", "4 one-row"]);
+    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { target: string; rows: number; scenario: string }[] };
+    assertEquals(partial.series.map((s) => s.target + " " + s.rows + " " + s.scenario), ["panel 4 no-change", "panel 4 one-row"]);
     assertEquals(log.includes("the cut-off edit landed"), true);
     assertEquals(live.queue, SAVED);
   } finally {
@@ -300,7 +330,7 @@ Deno.test("when both fail, the measurement's error is said first and the restore
     });
     const why = await rejects(measureNode(e));
     assertEquals(why.startsWith("RESTORE FAILED"), true);
-    assertEquals(log.includes("the measurement failed first: a first draw drew no Up next row"), true);
+    assertEquals(log.includes("the measurement failed first: panel no-change warm-up 1 of 1 drew no Up next row"), true);
   } finally {
     node.restore();
   }
@@ -310,9 +340,65 @@ Deno.test("a sample that drew no Up next row fails the run, and Up next is put b
   const { node, live } = queueNode();
   try {
     let draws = 0;
-    const page = stubPage({ drew: () => ++draws < 4 }); // the first draws, then the no-change redraw draws nothing
+    const page = stubPage({ drew: () => ++draws < 5 }); // the panel's three no-change redraws and the view's first first draw, then its second draws nothing
     const { env: e } = env(page);
-    assertEquals(await rejects(measureNode(e)), "a no-change redraw drew no Up next row");
+    assertEquals(await rejects(measureNode(e)), "view first-draw sample 1 of 2 drew no Up next row");
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a sample whose call changes nothing in its target fails the run, naming the target, scenario and sample, and Up next is put back", async () => {
+  const { node, live } = queueNode();
+  try {
+    let views = 0;
+    const page = stubPage({ changed: (t, s) => !(t === "view" && s === "one-row" && ++views === 3) });
+    const { env: e, files } = env(page);
+    assertEquals(await rejects(measureNode(e)), "view one-row sample 2 of 2 changed nothing in the Up next view: its call gave no DOM mutation there, so the sample holds no draw of it");
+    // Never dropped, never taken for a draw: the scenarios that ended are kept, the one that failed is not.
+    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { target: string; scenario: string }[] };
+    assertEquals(partial.series.map((s) => s.target + " " + s.scenario), ["panel no-change", "panel one-row", "panel alt-move", "view first-draw", "view no-change"]);
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("the panel's no-change redraw may change nothing; the view's may not", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ changed: (_, s) => s !== "no-change" });
+    const { env: e, files } = env(page);
+    assertEquals(await rejects(measureNode(e)), "view no-change warm-up 1 of 1 changed nothing in the Up next view: its call gave no DOM mutation there, so the sample holds no draw of it");
+    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { target: string; scenario: string }[] };
+    assertEquals(partial.series[0].target + " " + partial.series[0].scenario, "panel no-change");
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a target the page cannot show ends the run before its samples, and Up next is put back", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ cannotShow: (t) => (t === "view" ? "the Up next view did not draw" : undefined) });
+    const { env: e, files } = env(page);
+    assertEquals(await rejects(measureNode(e)), "the Up next view did not draw");
+    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { target: string }[] };
+    assertEquals(partial.series.every((s) => s.target === "panel"), true);
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("an Alt-move that changed nothing in the panel fails the run, named", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ changed: (t, s) => !(t === "panel" && s === "alt-move") });
+    const { env: e } = env(page);
+    assertEquals(await rejects(measureNode(e)), "panel alt-move warm-up 1 of 1 changed nothing in the full player's Up next panel: its call gave no DOM mutation there, so the sample holds no draw of it");
     assertEquals(live.queue, SAVED);
   } finally {
     node.restore();
@@ -372,7 +458,7 @@ Deno.test("a page call that takes longer than the timeout ends the run, and Up n
     const clock = fakeClock();
     const page = stubPage({ hangDraw: (n) => n === 1 && (queueMicrotask(() => clock.fireTimeouts()), true) }, clock);
     const { env: e, log } = env(page, { callTimeoutMs: 20, clock });
-    assertEquals(await rejects(measureNode(e)), "a first draw took over 0.02 s");
+    assertEquals(await rejects(measureNode(e)), "a no-change redraw took over 0.02 s"); // the panel's, the first draw of a run
     assertEquals(page.closed, true);
     assertEquals(live.queue, SAVED);
     assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
