@@ -133,6 +133,7 @@ function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}, sent: u
       tunnel.atOpen = doneBy();
       return {
         origin: "",
+        exited: () => null,
         close: async () => {
           tunnel.closed++;
           tunnel.atClose = doneBy();
@@ -457,25 +458,114 @@ Deno.test("a way to the node that does not come up fails the run before anything
   }
 });
 
+/**
+ * Requests at an origin, as the fake node sees them: the origin is taken off (the stub page's own
+ * posts carry none). An origin in `dead` is a tunnel that went down: its requests fail. Call after queueNode.
+ */
+function atOrigins() {
+  const sent: { url: string; method: string }[] = [];
+  const dead = new Set<string>();
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((url: string, init?: RequestInit) => {
+    sent.push({ url, method: init?.method ?? "GET" });
+    const origin = url.match(/^http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    if (origin && dead.has(origin)) return Promise.reject(new TypeError("connection refused"));
+    return inner(origin ? url.slice(origin.length) : url, init);
+  }) as typeof fetch;
+  return { sent, dead };
+}
+
+/** Connections handed out in turn from `origins` (an Error: that opening fails), and what was done with them. */
+function connections(origins: (string | Error)[], downWhy = "ssh exited 255: Connection reset by peer") {
+  const trace: string[] = [];
+  const down = new Set<string>();
+  let n = 0;
+  const connect = async (signal?: AbortSignal) => {
+    const o = origins[n++];
+    trace.push("connect " + (signal ? "with" : "without") + " Ctrl-C");
+    if (o instanceof Error) throw o;
+    return { origin: o, exited: () => (down.has(o) ? downWhy : null), close: async () => void trace.push("close " + o) };
+  };
+  return { connect, trace, down };
+}
+
 Deno.test("the node and the browser are spoken to at the connection's origin, not at the node's name", async () => {
   const { node, live } = queueNode();
   const origin = "http://127.0.0.1:4321";
-  const urls: string[] = [];
-  const inner = globalThis.fetch;
-  // The run's requests carry the origin; the stub page's own posts do not. The fake node sees paths.
-  globalThis.fetch = ((url: string, init?: RequestInit) => {
-    urls.push(url);
-    return inner(url.startsWith(origin) ? url.slice(origin.length) : url, init);
-  }) as typeof fetch;
+  const { sent } = atOrigins();
   try {
     const page = stubPage();
-    const { env: e } = env(page, { connect: async () => ({ origin, close: async () => {} }) });
+    const { env: e } = env(page, { connect: connections([origin]).connect });
     await measureNode(e);
     assertEquals(page.origin, origin);
-    const run = urls.filter((u) => u.includes("/api/player") || u.includes("/api/tracks"));
-    assertEquals(run.length > 0 && run.every((u) => u.startsWith(origin + "/api/")), true);
-    assertEquals(urls.some((u) => u.includes("fake.local")), false);
+    const run = sent.filter((r) => r.url.includes("/api/player") || r.url.includes("/api/tracks"));
+    assertEquals(run.length > 0 && run.every((r) => r.url.startsWith(origin + "/api/")), true);
+    // The restore's edit is the run's own, not the page's: it goes through the connection too.
+    const posts = sent.filter((r) => r.method === "POST");
+    assertEquals(posts[posts.length - 1].url, origin + "/api/queue/edit");
+    assertEquals(sent.some((r) => r.url.includes("fake.local")), false);
     assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a tunnel that goes down mid-run is opened again once, and Up next is put back through the new one", async () => {
+  const { node, live } = queueNode();
+  const [first, second] = ["http://127.0.0.1:1111", "http://127.0.0.1:2222"];
+  const { sent, dead } = atOrigins();
+  const c = connections([first, second]);
+  try {
+    const page = stubPage({ onCalm: (n) => void (n === 3 && (dead.add(first), c.down.add(first))) });
+    const { env: e, log } = env(page, { connect: c.connect });
+    assertEquals(await rejects(measureNode(e)), "connection refused");
+    assertEquals(log.includes("the ssh tunnel went down (ssh exited 255: Connection reset by peer): opening it again for the restore"), true);
+    // The reopening is not cut off by Ctrl-C (the restore runs after one); the dead tunnel is closed first.
+    assertEquals(c.trace, ["connect with Ctrl-C", "close " + first, "connect without Ctrl-C", "close " + second]);
+    const posts = sent.filter((r) => r.method === "POST");
+    assertEquals(posts[posts.length - 1].url, second + "/api/queue/edit");
+    assertEquals(live.queue, SAVED);
+    assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a tunnel that goes down mid-run and does not come up again fails the restore, naming ssh's exit and the saved file", async () => {
+  const { node, live } = queueNode();
+  const first = "http://127.0.0.1:1111";
+  const { dead } = atOrigins();
+  const c = connections([first, new Error("the ssh tunnel did not come up: ssh exited 255: Could not resolve hostname")]);
+  try {
+    const page = stubPage({ onCalm: (n) => void (n === 3 && (dead.add(first), c.down.add(first))) });
+    const { env: e, log } = env(page, { connect: c.connect });
+    const why = await rejects(measureNode(e));
+    assertEquals(
+      why.split("\n")[0],
+      "RESTORE FAILED: the ssh tunnel went down (ssh exited 255: Connection reset by peer) and did not come up again: the ssh tunnel did not come up: ssh exited 255: Could not resolve hostname",
+    );
+    assertEquals(why.includes("out/saved-queue-T.json"), true);
+    assertEquals(log.includes("the measurement failed first: connection refused"), true);
+    assertEquals(c.trace, ["connect with Ctrl-C", "close " + first, "connect without Ctrl-C"]);
+    assertEquals(same(live.queue, SAVED), false); // not put back: the saved file says what was
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a restore that fails while the reopened tunnel is down says so", async () => {
+  const { node } = queueNode();
+  const [first, second] = ["http://127.0.0.1:1111", "http://127.0.0.1:2222"];
+  const { dead } = atOrigins();
+  const c = connections([first, second]);
+  const kill = (o: string) => (dead.add(o), c.down.add(o));
+  try {
+    // The tunnel goes down as the browser closes, after the run; the reopened one is down at once too.
+    const page = stubPage();
+    const { env: e } = env(page, { connect: c.connect, open: async () => ({ driver: page.driver, close: async () => void (kill(first), kill(second)) }) });
+    const why = await rejects(measureNode(e));
+    assertEquals(why.split("\n")[0], "RESTORE FAILED: connection refused (the ssh tunnel went down: ssh exited 255: Connection reset by peer)");
+    assertEquals(why.includes("out/saved-queue-T.json"), true);
   } finally {
     node.restore();
   }

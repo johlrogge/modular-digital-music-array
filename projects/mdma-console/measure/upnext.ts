@@ -11,7 +11,7 @@
 import { altKey, launch, type Page } from "./cdp.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
-import { openTunnel } from "./tunnel.ts";
+import { openTunnel, realTunnel } from "./tunnel.ts";
 import { compare, type Hash, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
@@ -76,7 +76,7 @@ async function measure(node: string, label: string, outDir: string, runs: number
   const browsers: (() => Promise<void>)[] = [];
   try {
     const result = await measureNode({
-      connect: () => openTunnel(node, realClock, stop.signal),
+      connect: (signal) => openTunnel(node, realTunnel(realClock), signal),
       node,
       label,
       cpuThrottle,
