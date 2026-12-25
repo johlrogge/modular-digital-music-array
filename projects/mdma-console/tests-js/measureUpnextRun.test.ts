@@ -39,6 +39,11 @@ type Hooks = {
   /** Whether draw `n` (first draws and no-change redraws, counted together) hangs. */
   hangDraw?: (n: number) => boolean;
   drew?: () => boolean;
+  /**
+   * For Alt-move `n`, the ms (on the fake clock) after which its edit reaches the node: the page has
+   * answered it by then, not taken, with its Up next as it was (the probe's old 10 s wait at 967 rows).
+   */
+  slowAltMove?: (n: number) => number | undefined;
   onCalm?: (n: number) => void;
 };
 const never = <T>() => new Promise<T>(() => {});
@@ -100,6 +105,7 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
     queue = body.queue;
     return { ok: res.ok, queue: queue.slice(), ms: res.ok && timed ? ++tick : null };
   };
+  let altMoves = 0;
   let draws = 0;
   const draw = (): Promise<Drawn> => (hooks.hangDraw?.(++draws) ? never() : Promise.resolve({ ms: ++tick, drew: hooks.drew ? hooks.drew() : true }));
   const driver: Driver = {
@@ -110,7 +116,11 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
       const to = key === "ArrowUp" ? at - 1 : at + 1;
       const next = queue.slice();
       [next[at], next[to]] = [next[to], next[at]];
-      return post(queue, next, true);
+      const slow = hooks.slowAltMove?.(++altMoves);
+      if (slow === undefined) return post(queue, next, true);
+      const expect = queue.slice();
+      clock.at(slow, () => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }));
+      return Promise.resolve({ ok: false, queue: queue.slice(), ms: null });
     },
     firstDraw: draw,
     noChange: draw,
@@ -231,6 +241,25 @@ Deno.test("an edit that landed on the node but never answered the page is restor
     assertEquals(live.queue, SAVED);
     const restore = node.posts()[node.posts().length - 1].body as { expect: Hash[]; queue: Hash[] };
     assertEquals(restore.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("an Alt-move the page gave up on says how its Up next differs, keeps the samples so far, and is restored from where it landed", async () => {
+  const { node, live } = queueNode();
+  try {
+    const clock = fakeClock();
+    const page = stubPage({ slowAltMove: (n) => (n === 1 ? 20 : undefined) }, clock);
+    const { env: e, files, log } = env(page, { lateEditMs: 300, clock });
+    const why = await rejects(measureNode(e));
+    // Not "has 4 rows, expected 4": what differs, and that it is still the queue from before.
+    assertEquals(why, "Alt+ArrowUp on row 1 did not land: the node did not take it (no 2xx answer), the console's Up next (4 rows) is still the queue from before the edit: rows 0-1 hold a, b where b, a were expected");
+    // The scenarios that ended at that length are in the partial file.
+    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { rows: number; scenario: string }[] };
+    assertEquals(partial.series.map((s) => s.rows + " " + s.scenario), ["4 first-draw", "4 no-change", "4 one-row"]);
+    assertEquals(log.includes("the cut-off edit landed"), true);
+    assertEquals(live.queue, SAVED);
   } finally {
     node.restore();
   }

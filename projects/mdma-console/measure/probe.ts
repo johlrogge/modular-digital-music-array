@@ -17,7 +17,9 @@
 
 /** What the probe answers for a queue edit. */
 export interface EditAnswer {
+  /** Whether the node took the edit (a 2xx answer). */
   ok: boolean;
+  /** The page's Up next once the answer was applied. */
   queue: string[];
   ms: number | null;
 }
@@ -37,7 +39,7 @@ export interface Probe {
   noChange(): Promise<Drawn>;
   focusRow(at: number): boolean;
   armKey(): void;
-  keyed(timeoutMs: number): Promise<EditAnswer>;
+  keyed(): Promise<EditAnswer>;
   calm(): Promise<void>;
 }
 
@@ -152,8 +154,10 @@ export async function installProbe(): Promise<string> {
     });
 
   // An edit's sample starts when its answer's body has been read: what follows, to the paint, is
-  // the console applying the queue (applyQueue, the "queue" event, the rows).
-  let armed: ((d: Drawn) => void) | null = null;
+  // the console applying the queue (applyQueue, the "queue" event, the rows). It says whether the
+  // node took the edit (a 2xx answer).
+  type Answered = Drawn & { took: boolean };
+  let armed: ((d: Answered) => void) | null = null;
   const fetch1 = w.fetch;
   w.fetch = async (...args: Any[]) => {
     const res = await fetch1(...args);
@@ -164,14 +168,14 @@ export async function installProbe(): Promise<string> {
         const body = await text();
         const done = armed;
         armed = null;
-        if (done) sample(() => {}).then(done);
+        if (done) sample(() => {}).then((d) => done({ ...d, took: res.ok }));
         return body;
       };
     }
     return res;
   };
-  const arm = () => new Promise<Drawn>((r) => (armed = r));
-  let keyedDrawn: Promise<Drawn> | null = null;
+  const arm = () => new Promise<Answered>((r) => (armed = r));
+  let keyedDrawn: Promise<Answered> | null = null;
 
   const edit = async (expect: string[], next: string[]) => {
     if (!same(store.player.queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
@@ -213,13 +217,14 @@ export async function installProbe(): Promise<string> {
     armKey() {
       keyedDrawn = arm();
     },
-    async keyed(timeoutMs) {
+    // No deadline of its own: the harness bounds every page call with one timeout (run.ts), and an
+    // edit of a long Up next takes the node seconds to answer (#279: a library request per row).
+    async keyed() {
       if (!keyedDrawn) throw new Error("armKey first");
-      const d = await Promise.race([keyedDrawn, sleep(timeoutMs).then(() => null)]);
+      const d = await keyedDrawn;
       keyedDrawn = null;
-      armed = null;
       // The edit's own continuation ran before the paint that ended the sample.
-      return answer(d !== null, d);
+      return answer(d.took, d);
     },
     // Between samples: no request in flight, then a frame and 50 ms, twice in a row, so one sample's
     // aftermath (a Recently played page, a refetched player) never lands in the next.

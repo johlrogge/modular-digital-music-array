@@ -13,6 +13,8 @@ import {
   type Result,
   refusals,
   lateEdit,
+  missedEdit,
+  queueDifference,
   restoreFrom,
   sameQueue,
   summarize,
@@ -111,6 +113,24 @@ Deno.test("a cut-off edit has landed when the node holds its queue, not yet whil
   assertEquals(lateEdit(["a", "b"], pending), "landed");
   assertEquals(lateEdit(["s1"], pending), "not yet");
   assertEquals(lateEdit(["z"], pending), "other");
+});
+
+Deno.test("a queue's difference names the rows from the first that differs, what they hold and what was expected", () => {
+  assertEquals(queueDifference(["a", "b"], ["a", "b"]), "");
+  assertEquals(queueDifference(["a", "b", "c"], ["b", "a", "c"]), "rows 0-1 hold a, b where b, a were expected");
+  assertEquals(queueDifference(["a", "x", "c"], ["a", "b", "c"]), "row 1 holds x where b was expected");
+  // At most three rows are named; hashes by their first 8 hex digits.
+  assertEquals(queueDifference(["sha256:0123456789", "b", "c", "d", "e"], ["e", "d", "c", "b", "a"]), "rows 0-2 hold 01234567, b, c where e, d, c were expected");
+  assertEquals(queueDifference(["a"], ["a", "b"]), "1 row where 2 were expected; row 1 holds nothing where b was expected");
+});
+
+Deno.test("an edit is missed when the node did not take it or the page's Up next is not its queue, and says which", () => {
+  const edit = { expect: ["a", "b"], next: ["b", "a"] };
+  assertEquals(missedEdit(true, ["b", "a"], edit), null);
+  assertEquals(missedEdit(true, ["a", "b"], edit), "the console's Up next (2 rows) is still the queue from before the edit: rows 0-1 hold a, b where b, a were expected");
+  assertEquals(missedEdit(false, ["a", "b"], edit), "the node did not take it (no 2xx answer), the console's Up next (2 rows) is still the queue from before the edit: rows 0-1 hold a, b where b, a were expected");
+  assertEquals(missedEdit(true, ["b"], edit), "the console's Up next (1 row) is neither the queue it asked for nor the one before it: 1 row where 2 were expected; row 1 holds nothing where a was expected");
+  assertEquals(missedEdit(false, ["b", "a"], edit), "the node did not take it (no 2xx answer), though the console's Up next is the queue it asked for");
 });
 
 Deno.test("queues are the same when they hold the same hashes in the same order", () => {
