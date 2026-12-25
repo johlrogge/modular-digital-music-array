@@ -761,6 +761,7 @@ mod tests {
         ExistingDrive {
             device: device.into(),
             partitions: partitions.iter().map(|p| p.to_string()).collect(),
+            data: Vec::new(),
         }
     }
 
@@ -856,6 +857,7 @@ mod tests {
             vec![ExistingDrive {
                 device: "/dev/nvme0n1".into(),
                 partitions: vec![format!("{evil} (label: {evil})")],
+                data: vec![evil.into()],
             }],
         );
         assert!(!html.contains(evil), "unescaped markup in page");
@@ -870,6 +872,7 @@ mod tests {
             vec![ExistingDrive {
                 device: "/dev/nvme0n1".into(),
                 partitions: vec!["/dev/nvme0n1p5 (label: music, size: 3072 MB)".into()],
+                data: vec!["music".into(), "photos".into()],
             }],
         );
         assert!(html.contains("/dev/nvme0n1p5 (label: music, size: 3072 MB)"));
@@ -881,6 +884,11 @@ mod tests {
         assert!(!html.contains("name=\"wipe_all\""));
         assert!(!html.contains("name=\"reinstall_os\""));
         assert!(html.contains("music"));
+        // Every non-OS label is named as data that will be lost (Joakim, 1115).
+        assert!(
+            html.contains("Data that will be lost on /dev/nvme0n1: <strong>music, photos</strong>"),
+            "{html}"
+        );
     }
 
     #[test]

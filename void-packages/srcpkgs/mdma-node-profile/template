@@ -8,7 +8,7 @@
 # beacon depends on this package until the beacon moves to its own repository (#276).
 pkgname=mdma-node-profile
 version=0.67.1
-revision=1
+revision=2
 archs="aarch64"
 config_only=yes
 no_service=yes

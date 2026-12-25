@@ -490,18 +490,30 @@ for d in projects/*/console; do
 done
 
 # The beacon refuses to provision without a node profile (ADR-071): it must depend on a package
-# that ships one in usr/share/beacon/profiles.d/.
+# that ships one in usr/share/beacon/profiles.d/. It reads the profile format of its own
+# version, so it depends on exactly that profile package's current version and revision as a
+# minimum: an older profile (one without [[partition]]) can never be paired with it.
 echo "[beacon] node profile"
 if srcpkg_load "$SRCPKGS_DIR/beacon"; then
-    profile_pkgs=()
-    for d in $TPL_DEPENDS_RAW; do
-        d="${d%%[<>=]*}"
+    profile_deps=()
+    for dep in $TPL_DEPENDS_RAW; do
+        d="${dep%%[<>=]*}"
         if compgen -G "$SRCPKGS_DIR/$d/files/rootfs/usr/share/beacon/profiles.d/*.toml" >/dev/null; then
-            profile_pkgs+=("$d")
+            profile_deps+=("$dep")
         fi
     done
-    (( ${#profile_pkgs[@]} > 0 )) ||
+    (( ${#profile_deps[@]} > 0 )) ||
         fail "beacon depends on no package that ships usr/share/beacon/profiles.d/*.toml"
+    for dep in "${profile_deps[@]}"; do
+        d="${dep%%[<>=]*}"
+        if srcpkg_load "$SRCPKGS_DIR/$d"; then
+            want="$d>=${TPL_VERSION}_${TPL_REVISION}"
+            [[ "$dep" == "$want" ]] ||
+                fail "beacon depends on '$dep'; it must be '$want' (the profile package's version and revision)"
+        else
+            fail "cannot read the $d template"
+        fi
+    done
 else
     fail "cannot read the beacon template"
 fi

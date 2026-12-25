@@ -198,9 +198,9 @@ name_type!(
 );
 
 /// Top-level directories of the root filesystem that a data partition is never mounted over.
-const SYSTEM_DIRS: [&str; 17] = [
-    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libexec", "mnt", "proc", "root", "run",
-    "sbin", "sys", "tmp", "usr", "var",
+const SYSTEM_DIRS: [&str; 18] = [
+    "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libexec", "mnt", "proc", "root",
+    "run", "sbin", "sys", "tmp", "usr", "var",
 ];
 
 name_type!(
@@ -1229,6 +1229,7 @@ shell = "/bin/bash"
             ("music", "/boot"),
             ("music", "/usr"),
             ("music", "/etc"),
+            ("music", "/home"),
         ] {
             let text = format!("[[partition]]\nlabel = \"{l}\"\nmount = \"{mount}\"\nfixed_gb = 1");
             assert!(
@@ -1238,7 +1239,8 @@ shell = "/bin/bash"
         }
         assert!(PartitionLabel::new("a-label-of-16-ch").is_ok());
         assert!(MountPath::new("/srv-recordings").is_ok());
-        assert!(MountPath::new("/home").is_ok());
+        // A nofail data mount over /home could hide admin's ssh keys.
+        assert!(MountPath::new("/home").is_err());
     }
 
     #[test]

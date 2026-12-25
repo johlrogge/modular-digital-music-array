@@ -300,6 +300,31 @@ mod tests {
         }
     }
 
+    /// A file's code up to its test module (`#[cfg(test)]` then `mod tests`), not up to the
+    /// first `#[cfg(test)]` item, which may be a helper in the middle of the file.
+    pub(crate) fn without_test_module(code: &str) -> &str {
+        let mut from = 0;
+        while let Some(at) = code[from..].find("#[cfg(test)]") {
+            let at = from + at;
+            let after = code[at + "#[cfg(test)]".len()..].trim_start();
+            if after.starts_with("mod tests") {
+                return &code[..at];
+            }
+            from = at + 1;
+        }
+        code
+    }
+
+    #[test]
+    fn the_scan_stops_at_the_test_module_not_at_a_test_helper() {
+        let code = "a\n#[cfg(test)]\npub fn helper() {}\nb\n#[cfg(test)]\nmod tests {\nc\n}\n";
+        assert_eq!(
+            without_test_module(code),
+            "a\n#[cfg(test)]\npub fn helper() {}\nb\n"
+        );
+        assert_eq!(without_test_module("no tests"), "no tests");
+    }
+
     /// The beacon knows nothing about music (#276): the data partitions are the profiles'. The
     /// code of the partition, format and mount stages, and the types they share, names none of
     /// MDMA's (stage 5 has its own scan for packages and services).
@@ -317,7 +342,12 @@ mod tests {
             ("block_devices.rs", include_str!("../block_devices.rs")),
         ];
         for (file, code) in sources {
-            let code = &code[..code.find("#[cfg(test)]").unwrap_or(code.len())].to_lowercase();
+            let code = without_test_module(code).to_lowercase();
+            assert!(
+                code.lines().count() > 50,
+                "{file}: only {} lines scanned",
+                code.lines().count()
+            );
             for name in ["music", "metadata", "cache", "303"] {
                 assert!(!code.contains(name), "{file} names {name}");
             }

@@ -12,7 +12,7 @@ use crate::block_devices::{blkid_args, interpret_blkid, BlkidResult};
 use crate::error::Result;
 use crate::provisioning::types::{
     CompletedPartitionPlan, CompletedPartitionedDrives, DevicePath, ExistingDataPolicy,
-    FormattedSystem, MountPoint, Partition, PartitionFormatAction, PartitionLabel,
+    FormattedSystem, MountPoint, OsMount, Partition, PartitionFormatAction,
 };
 
 // ── Decisions (pure) ──────────────────────────────────────────────────────────
@@ -56,9 +56,10 @@ pub(crate) enum FormatDecision {
 /// - Data partition without a signature: formatted only if it was created in
 ///   this run; otherwise abort (an old, empty-looking data partition may hold
 ///   data blkid cannot recognize).
-/// - OS partition carrying a data label (one of `data_labels`, the labels of
-///   the plan's data partitions): abort, even under `ReinstallOs`; the label
-///   says it holds user data.
+/// - OS partition whose filesystem label is not an OS label (boot, root,
+///   var): abort, even under `ReinstallOs`; any other label may be someone's
+///   data (ADR-007 §5, Joakim, 1115). A filesystem without a label is no data
+///   label and is treated as before.
 /// - OS partition: formatted when missing or wrong; when correct, preserved
 ///   unless the policy asks for a reinstall.
 /// - `WipeAll` and the partition was created this run (stage 2 repartitioned
@@ -70,7 +71,6 @@ pub(crate) fn decide_format(
     blkid: &BlkidResult,
     created_this_run: bool,
     policy: ExistingDataPolicy,
-    data_labels: &[PartitionLabel],
 ) -> FormatDecision {
     match (role, blkid) {
         // The plan-time probe describes partitions stage 2 destroyed, so even a
@@ -85,8 +85,9 @@ pub(crate) fn decide_format(
             BlkidResult::Signature {
                 label: Some(label), ..
             },
-        ) if data_labels.iter().any(|l| l.as_str() == label) => FormatDecision::Abort(format!(
-            "OS partition carries the data label '{}'; refusing to format it",
+        ) if !OsMount::is_os_label(label) => FormatDecision::Abort(format!(
+            "OS partition carries the label '{}', which is not an OS label and may be data; \
+             refusing to format it",
             label
         )),
         (PartitionRole::Data, BlkidResult::Signature { fs_type, label }) => {
@@ -359,11 +360,6 @@ async fn check_partitions_formatting_status(
     policy: ExistingDataPolicy,
 ) -> Result<Vec<PartitionFormatAction>> {
     let mut actions = Vec::new();
-    let data_labels: Vec<PartitionLabel> = partitions
-        .iter()
-        .filter(|p| p.mount_point.is_data())
-        .map(|p| p.label())
-        .collect();
 
     for partition in partitions {
         let device = partition.device.clone();
@@ -381,7 +377,6 @@ async fn check_partitions_formatting_status(
             &blkid,
             created_this_run,
             policy,
-            &data_labels,
         );
 
         match decision {
@@ -659,7 +654,7 @@ fn verify_partition_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node_profiles::{mdma_data, mdma_partitions};
+    use crate::node_profiles::mdma_data;
     use crate::provisioning::types::{DevicePath, MountPoint, OsMount, Partition, PartitionSize};
 
     #[test]
@@ -870,11 +865,6 @@ mod tests {
         matches!(d, FormatDecision::Abort(_))
     }
 
-    /// The shipped MDMA profile's data labels.
-    fn mdma_labels() -> Vec<PartitionLabel> {
-        mdma_partitions().into_iter().map(|p| p.label).collect()
-    }
-
     #[test]
     fn decide_format_table() {
         use ExistingDataPolicy::{Preserve, ReinstallOs};
@@ -990,10 +980,10 @@ mod tests {
                 FormatDecision::Format,
             ),
             (
-                "root, mismatch -> format",
+                "root, another OS label -> format",
                 Os,
                 ROOT,
-                signature("ext4", Some("oops")),
+                signature("ext4", Some("var")),
                 false,
                 Preserve,
                 FormatDecision::Format,
@@ -1070,25 +1060,78 @@ mod tests {
                 ReinstallOs,
                 FormatDecision::Abort(String::new()),
             ),
-            // A label no profile declares is no data label (the MDMA-303 "cache" is gone).
+            // Any label but an OS label may be data (Joakim, 1115), the MDMA-303 "cache" too.
             (
-                "root partition labelled cache, no profile's, reinstall os -> format",
+                "root partition labelled oops -> abort",
+                Os,
+                ROOT,
+                signature("ext4", Some("oops")),
+                false,
+                Preserve,
+                FormatDecision::Abort(String::new()),
+            ),
+            (
+                "root partition labelled cache, reinstall os -> abort",
                 Os,
                 ROOT,
                 signature("ext4", Some("cache")),
                 false,
                 ReinstallOs,
-                FormatDecision::Format,
+                FormatDecision::Abort(String::new()),
             ),
         ];
 
         for (case, role, expected, blkid, created, policy, wanted) in cases {
-            let got = decide_format(role, expected, &blkid, created, policy, &mdma_labels());
+            let got = decide_format(role, expected, &blkid, created, policy);
             if is_abort(&wanted) {
                 assert!(is_abort(&got), "{case}: got {got:?}");
             } else {
                 assert_eq!(got, wanted, "{case}");
             }
+        }
+    }
+
+    /// Property (Joakim, 1115): an OS partition whose filesystem label is not an OS label is
+    /// never formatted, under any policy, unless the user wiped the drive on purpose and stage 2
+    /// created it this run.
+    #[test]
+    fn an_os_partition_with_a_non_os_label_is_never_formatted() {
+        for label in ["music", "metadata", "photos", "cache", "oops"] {
+            for fs in ["ext4", "vfat", "xfs"] {
+                for created in [false, true] {
+                    for policy in [
+                        ExistingDataPolicy::Preserve,
+                        ExistingDataPolicy::ReinstallOs,
+                        ExistingDataPolicy::WipeAll,
+                    ] {
+                        let decision = decide_format(
+                            PartitionRole::Os,
+                            ROOT,
+                            &signature(fs, Some(label)),
+                            created,
+                            policy,
+                        );
+                        if created && policy == ExistingDataPolicy::WipeAll {
+                            assert_eq!(decision, FormatDecision::Format);
+                        } else {
+                            assert!(is_abort(&decision), "{label} {fs} {created} {policy:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // OS labels stay reformattable.
+        for label in ["boot", "root", "var"] {
+            assert_eq!(
+                decide_format(
+                    PartitionRole::Os,
+                    ROOT,
+                    &signature("ext4", Some(label)),
+                    false,
+                    ExistingDataPolicy::ReinstallOs,
+                ),
+                FormatDecision::Format
+            );
         }
     }
 
@@ -1109,7 +1152,6 @@ mod tests {
                             &signature(fs, label),
                             created,
                             policy,
-                            &mdma_labels(),
                         );
                         assert_eq!(decision, FormatDecision::Preserve);
                     }
@@ -1134,14 +1176,7 @@ mod tests {
         for blkid in &stale {
             for (role, expected) in [(PartitionRole::Data, MUSIC), (PartitionRole::Os, ROOT)] {
                 assert_eq!(
-                    decide_format(
-                        role,
-                        expected,
-                        blkid,
-                        true,
-                        ExistingDataPolicy::WipeAll,
-                        &mdma_labels()
-                    ),
+                    decide_format(role, expected, blkid, true, ExistingDataPolicy::WipeAll,),
                     FormatDecision::Format,
                     "{role:?} {blkid:?}"
                 );
@@ -1162,7 +1197,6 @@ mod tests {
                         &BlkidResult::Error("boom".to_string()),
                         created,
                         policy,
-                        &mdma_labels()
                     )),
                     "{role:?} created={created} {policy:?}"
                 );
@@ -1181,7 +1215,6 @@ mod tests {
                 &signature("ext4", Some("music")),
                 false,
                 ExistingDataPolicy::WipeAll,
-                &mdma_labels()
             ),
             FormatDecision::Preserve
         );

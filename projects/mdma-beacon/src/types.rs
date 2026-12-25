@@ -400,6 +400,13 @@ impl OsMount {
     pub fn labels() -> Vec<PartitionLabel> {
         Self::ALL.iter().map(OsMount::label).collect()
     }
+
+    /// Whether `label` (a GPT partition name or a filesystem label) is one of the OS
+    /// partitions' labels. Every other label is data to protect, whoever declared it, on any
+    /// drive (ADR-007 §5 and §8, Joakim, Ludwig question 1115).
+    pub fn is_os_label(label: &str) -> bool {
+        Self::ALL.iter().any(|os| os.label().as_str() == label)
+    }
 }
 
 /// Where a partition is mounted: one of the beacon's OS partitions, or a data partition that

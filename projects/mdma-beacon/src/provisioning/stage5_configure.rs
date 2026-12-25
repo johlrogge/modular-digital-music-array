@@ -1536,7 +1536,12 @@ mod tests {
     #[test]
     fn stage5_names_no_music_package_path_or_service() {
         let code = include_str!("stage5_configure.rs");
-        let code = &code[..code.find("#[cfg(test)]").expect("test module")];
+        let code = crate::provisioning::tests::without_test_module(code);
+        assert!(
+            code.lines().count() > 50,
+            "only {} lines scanned",
+            code.lines().count()
+        );
         for name in ["mdma-", "/music", "bandcamp", "pipewire", "johlrogge"] {
             assert!(!code.contains(name), "stage5_configure.rs names {name}");
         }

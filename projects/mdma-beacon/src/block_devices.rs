@@ -2,7 +2,7 @@
 //! signatures (`blkid`). Read-only; shared by the provisioning stages and the
 //! network fallback, so neither depends on the other.
 
-use crate::types::PartitionLabel;
+use crate::types::OsMount;
 use serde::Deserialize;
 use std::process::Command;
 
@@ -108,15 +108,15 @@ impl OnDiskTable {
         }
     }
 
-    /// Names of the partitions on this drive that carry one of the `data` labels (the node
-    /// profiles' data partitions).
-    pub(crate) fn data_labels(&self, data: &[PartitionLabel]) -> Vec<String> {
+    /// Names of the partitions on this drive that are data to protect: every name that is not
+    /// an OS label (ADR-007 §8). Unnamed partitions carry no label and are not listed.
+    pub(crate) fn protected_labels(&self) -> Vec<String> {
         match self {
             OnDiskTable::NoTable | OnDiskTable::Unrecognised { .. } => Vec::new(),
             OnDiskTable::Table { partitions, .. } => partitions
                 .iter()
                 .filter_map(|p| p.name.as_deref())
-                .filter(|n| data.iter().any(|label| label.as_str() == *n))
+                .filter(|n| !OsMount::is_os_label(n))
                 .map(str::to_string)
                 .collect(),
         }

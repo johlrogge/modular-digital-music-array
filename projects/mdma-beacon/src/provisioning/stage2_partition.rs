@@ -23,8 +23,8 @@ use crate::block_devices::{
 use crate::error::Result;
 use crate::provisioning::types::{
     CompletedPartitionedDrives, DataPartition, DataSize, DevicePath, DriveInfo, MountPoint,
-    OsMount, Partition, PartitionLabel, PartitionPlan, PartitionSize, PartitionState,
-    PartitionedDrives, ValidatedHardware,
+    OsMount, Partition, PartitionPlan, PartitionSize, PartitionState, PartitionedDrives,
+    ValidatedHardware,
 };
 use crate::types::{ExistingDataPolicy, ValidationError};
 
@@ -121,12 +121,11 @@ pub(crate) enum ReconcileAction {
 
 /// Data partitions found on drives where the plan does not expect them.
 ///
-/// `expected` maps each planned drive to the partition labels planned for it; `data` are the
-/// labels of the data partitions.
+/// `expected` maps each planned drive to the partition labels planned for it. Every partition
+/// whose name is not an OS label is data, whoever declared it (ADR-007 §8, Joakim, 1115).
 pub(crate) fn unexpected_data(
     scanned: &[ScannedDrive],
     expected: &[(String, Vec<String>)],
-    data: &[PartitionLabel],
 ) -> Vec<ForeignData> {
     scanned
         .iter()
@@ -138,7 +137,7 @@ pub(crate) fn unexpected_data(
                 .unwrap_or(&[]);
             let labels: Vec<String> = drive
                 .table
-                .data_labels(data)
+                .protected_labels()
                 .into_iter()
                 .filter(|l| !planned_here.contains(l))
                 .collect();
@@ -370,6 +369,9 @@ pub struct ExistingDrive {
     pub device: String,
     /// One description per partition (node, label, size).
     pub partitions: Vec<String>,
+    /// The labels that are data (every one but an OS label), named apart so the user sees
+    /// what a wipe loses.
+    pub data: Vec<String>,
 }
 
 /// Read every NVMe drive and list those that have partitions. These are what
@@ -386,6 +388,7 @@ pub fn describe_existing_drives() -> std::result::Result<Vec<ExistingDrive>, Str
                 .iter()
                 .map(OnDiskPartition::describe)
                 .collect(),
+            data: drive.table.protected_labels(),
             device: drive.device,
         })
         .collect())
@@ -421,27 +424,6 @@ fn expected_labels(plan: &PartitionPlan) -> Vec<(String, Vec<String>)> {
     }
 }
 
-/// The labels of the data partitions in the plan: every data partition the profiles declare.
-fn data_labels(plan: &PartitionPlan) -> Vec<PartitionLabel> {
-    let states: Vec<&PartitionState> = match plan {
-        PartitionPlan::SingleDrive { partitions, .. } => partitions.iter().collect(),
-        PartitionPlan::DualDrive {
-            primary_partitions,
-            secondary_partitions,
-            ..
-        } => primary_partitions
-            .iter()
-            .chain(secondary_partitions)
-            .collect(),
-    };
-    states
-        .into_iter()
-        .map(PartitionState::partition)
-        .filter(|p| p.mount_point.is_data())
-        .map(Partition::label)
-        .collect()
-}
-
 /// Reconcile every drive of the plan against the scan. On success, drives that
 /// already have the layout are marked `Exists`; the rest stay `Planned`.
 ///
@@ -454,7 +436,7 @@ pub(crate) fn reconcile_plan(
     policy: ExistingDataPolicy,
 ) -> std::result::Result<(), LayoutError> {
     let expected = expected_labels(plan);
-    let mut foreign = unexpected_data(scanned, &expected, &data_labels(plan));
+    let mut foreign = unexpected_data(scanned, &expected);
     if policy == ExistingDataPolicy::WipeAll {
         foreign.retain(|f| {
             !expected
@@ -1695,29 +1677,73 @@ mod tests {
                 "music".to_string(),
             ],
         )];
-        assert_eq!(unexpected_data(&scan, &expected, &mdma_labels()), vec![]);
+        assert_eq!(unexpected_data(&scan, &expected), vec![]);
     }
 
-    fn mdma_labels() -> Vec<PartitionLabel> {
-        mdma_partitions().into_iter().map(|p| p.label).collect()
-    }
+    // ── Every non-OS label is data (ADR-007 §8, Joakim, 1115) ─────────────────
 
-    /// Data is what the profiles declare: a partition named like none of them is not.
     #[test]
-    fn data_labels_are_the_profiles_partitions() {
-        let t = gpt(&["boot", "music", "other", "metadata"]);
-        assert_eq!(
-            t.data_labels(&mdma_labels()),
-            vec!["music".to_string(), "metadata".to_string()]
+    fn every_name_but_an_os_label_is_protected() {
+        let t = OnDiskTable::Table {
+            label: "gpt".to_string(),
+            partitions: ["boot", "music", "photos", "root", "var", "esp"]
+                .iter()
+                .map(|n| Some(n.to_string()))
+                .chain([None])
+                .enumerate()
+                .map(|(i, name)| OnDiskPartition {
+                    node: format!("/dev/nvme1n1p{}", i + 1),
+                    name,
+                    size_bytes: None,
+                })
+                .collect(),
+        };
+        assert_eq!(t.protected_labels(), ["music", "photos", "esp"]);
+    }
+
+    #[rstest]
+    #[case(ExistingDataPolicy::Preserve)]
+    #[case(ExistingDataPolicy::ReinstallOs)]
+    #[case(ExistingDataPolicy::WipeAll)]
+    fn an_unrelated_label_on_the_other_drive_aborts(#[case] policy: ExistingDataPolicy) {
+        // MDMA's plan on the primary; the other drive holds a partition no profile declares.
+        let mut plan = dual_plan(false);
+        let scan = vec![
+            scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+            scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["photos"])),
+        ];
+        let err = super::reconcile_plan(&mut plan, &scan, policy).expect_err("must abort");
+        assert!(
+            matches!(&err, LayoutError::DataOnOtherDrive { labels, .. } if labels == "photos"),
+            "{err:?}"
         );
-        assert!(t.data_labels(&[]).is_empty());
     }
 
-    /// The plan's data labels, which the cross-drive scan looks for, are the profile's.
     #[test]
-    fn the_plan_looks_for_the_profiles_data_labels() {
-        assert_eq!(data_labels(&dual_plan(true)), mdma_labels());
-        assert_eq!(data_labels(&dual_plan(false)), mdma_labels());
+    fn os_partitions_on_the_other_drive_do_not_abort() {
+        let mut plan = dual_plan(false);
+        let scan = vec![
+            scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+            scanned(
+                "/dev/nvme1n1",
+                gpt_on("/dev/nvme1n1", &["boot", "root", "var"]),
+            ),
+        ];
+        reconcile_plan(&mut plan, &scan).unwrap();
+    }
+
+    /// MDMA's profile on a provisioned node: its own layout is found, nothing is planned and
+    /// nothing is refused.
+    #[test]
+    fn the_mdma_profile_on_a_provisioned_node_changes_nothing() {
+        let mut plan =
+            build_partition_plan(&create_validated_drives(512, None), &mdma_partitions()).unwrap();
+        let scan = vec![scanned(
+            "/dev/nvme0n1",
+            gpt(&["boot", "root", "var", "metadata", "music"]),
+        )];
+        reconcile_plan(&mut plan, &scan).unwrap();
+        assert!(plan.planned_devices().is_empty());
     }
 
     /// Without a rest partition the fixed ones follow the OS partitions and a second drive
