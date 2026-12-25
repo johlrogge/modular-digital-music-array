@@ -1,7 +1,8 @@
 /// <reference lib="deno.ns" />
 // The Up next measurement's run (measure/run.ts) against a fake node and a stubbed page: it refuses,
 // saves, measures and puts the queue back, also when Ctrl-C comes mid-edit or cuts off a hung call, when a call times out, when an edit landed
-// that the harness never heard back from, and when the node will not take the restore.
+// that the harness never heard back from, and when the node will not take the restore. The way to the
+// node (upnext.ts's ssh tunnel) is opened before anything else and closed after the restore, on every exit.
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import type { Drawn, EditAnswer } from "../measure/probe.ts";
 import { type Driver, type Env, measureNode } from "../measure/run.ts";
@@ -115,15 +116,30 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
     noChange: draw,
     calm: async () => hooks.onCalm?.(++calms),
   };
-  const page = { driver, closed: false, opened: 0 };
+  const page = { driver, closed: false, opened: 0, origin: null as string | null };
   return page;
 }
 
-function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}) {
+/** `sent`: the fake node's requests, for what the run had sent when the connection opened and closed. */
+function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}, sent: unknown[] = []) {
   const files = new Map<string, string>();
   const log: string[] = [];
+  const doneBy = () => ({ files: files.size, logs: log.length, requests: sent.length, pages: page.opened, pageClosed: page.closed });
+  /** The connection: opened and closed how many times, and what the run had done by then. */
+  const tunnel = { opened: 0, closed: 0, atOpen: doneBy(), atClose: doneBy() };
   const e: Env = {
-    origin: "",
+    connect: async () => {
+      tunnel.opened++;
+      tunnel.atOpen = doneBy();
+      return {
+        origin: "",
+        exited: () => null,
+        close: async () => {
+          tunnel.closed++;
+          tunnel.atClose = doneBy();
+        },
+      };
+    },
     node: "fake.local",
     label: "dom",
     cpuThrottle: 1,
@@ -136,13 +152,14 @@ function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}) {
     clock: fakeClock(),
     log: (l) => log.push(l),
     save: async (name, text) => (files.set(name, text), "out/" + name),
-    open: async () => {
+    open: async (origin) => {
       page.opened++;
+      page.origin = origin;
       return { driver: page.driver, close: async () => void (page.closed = true) };
     },
     ...over,
   };
-  return { env: e, files, log };
+  return { env: e, files, log, tunnel };
 }
 
 async function rejects(p: Promise<unknown>): Promise<string> {
@@ -158,10 +175,11 @@ Deno.test("a playing node is refused before anything is saved, opened or edited"
   const { node } = queueNode("playing");
   try {
     const page = stubPage();
-    const { env: e, files } = env(page);
+    const { env: e, files, tunnel } = env(page);
     const why = await rejects(measureNode(e));
     assertEquals(why.includes("a track is playing"), true);
     assertEquals([files.size, page.opened, node.posts().length], [0, 0, 0]);
+    assertEquals([tunnel.opened, tunnel.closed], [1, 1]);
   } finally {
     node.restore();
   }
@@ -242,9 +260,10 @@ Deno.test("an Up next someone else changed is not overwritten: the restore fails
 Deno.test("a 409 on the restore is a failed restore", async () => {
   const { node, live } = queueNode();
   try {
-    const { env: e } = env(stubPage(), { open: async () => ({ driver: stubPage().driver, close: async () => void (live.refuse = true) }) });
+    const { env: e, tunnel } = env(stubPage(), { open: async () => ({ driver: stubPage().driver, close: async () => void (live.refuse = true) }) }, node.sent);
     const why = await rejects(measureNode(e));
     assertEquals(why.startsWith("RESTORE FAILED: the node refused the edit: 409"), true);
+    assertEquals([tunnel.closed, tunnel.atClose.requests], [1, node.sent.length]);
   } finally {
     node.restore();
   }
@@ -297,10 +316,11 @@ Deno.test("Ctrl-C cuts off a page call that hangs, closes the browser and puts U
   try {
     const stop = new AbortController();
     const page = stubPage({ hangDraw: (n) => n === 2 && (queueMicrotask(() => stop.abort()), true) });
-    const { env: e } = env(page, { signal: stop.signal });
+    const { env: e, tunnel } = env(page, { signal: stop.signal }, node.sent);
     assertEquals(await rejects(measureNode(e)), "interrupted");
     assertEquals(page.closed, true);
     assertEquals(live.queue, SAVED);
+    assertEquals([tunnel.closed, tunnel.atClose.requests], [1, node.sent.length]); // after the restore's last request
   } finally {
     node.restore();
   }
@@ -330,11 +350,12 @@ Deno.test("a page call that takes longer than the timeout ends the run, and Up n
   try {
     const clock = fakeClock();
     const page = stubPage({ hangDraw: (n) => n === 1 && (queueMicrotask(() => clock.fireTimeouts()), true) }, clock);
-    const { env: e, log } = env(page, { callTimeoutMs: 20, clock });
+    const { env: e, log, tunnel } = env(page, { callTimeoutMs: 20, clock }, node.sent);
     assertEquals(await rejects(measureNode(e)), "a first draw took over 0.02 s");
     assertEquals(page.closed, true);
     assertEquals(live.queue, SAVED);
     assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+    assertEquals([tunnel.closed, tunnel.atClose.requests, tunnel.atClose.logs], [1, node.sent.length, log.length]);
   } finally {
     node.restore();
   }
@@ -352,9 +373,10 @@ Deno.test("a first fill cut off by Ctrl-C that lands after the restore first loo
       },
       clock,
     );
-    const { env: e, log } = env(page, { signal: stop.signal, lateEditMs: 300, clock });
+    const { env: e, log, tunnel } = env(page, { signal: stop.signal, lateEditMs: 300, clock }, node.sent);
     assertEquals(await rejects(measureNode(e)), "interrupted");
     assertEquals(log.includes("the cut-off edit landed"), true);
+    assertEquals([tunnel.closed, tunnel.atClose.requests, tunnel.atClose.logs], [1, node.sent.length, log.length]); // after the watch and the restore
     const posts = node.posts().map((p) => p.body as { expect: Hash[]; queue: Hash[] });
     assertEquals(posts.length, 2); // the late fill, then the restore from it
     assertEquals(posts[1], { expect: posts[0].queue, queue: SAVED });
@@ -403,6 +425,147 @@ Deno.test("an Up next that changes to anything else while a cut-off edit is watc
     assertEquals(why.startsWith("RESTORE FAILED: Up next changed to neither the cut-off edit's queue nor the one before it"), true);
     assertEquals(why.includes("out/saved-queue-T.json"), true);
     assertEquals(live.queue, ["d"]);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("the way to the node is opened before anything is asked of it, and closed once Up next is back", async () => {
+  const { node } = queueNode();
+  try {
+    const page = stubPage();
+    const { env: e, log, files, tunnel } = env(page, {}, node.sent);
+    await measureNode(e);
+    assertEquals(tunnel.atOpen, { files: 0, logs: 0, requests: 0, pages: 0, pageClosed: false });
+    assertEquals([tunnel.opened, tunnel.closed], [1, 1]);
+    assertEquals(tunnel.atClose, { files: files.size, logs: log.length, requests: node.sent.length, pages: 1, pageClosed: true });
+    assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a way to the node that does not come up fails the run before anything is saved, asked or opened", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage();
+    const { env: e, files } = env(page, { connect: () => Promise.reject(new Error("the ssh tunnel did not come up: ssh exited 255")) }, node.sent);
+    assertEquals(await rejects(measureNode(e)), "the ssh tunnel did not come up: ssh exited 255");
+    assertEquals([files.size, node.sent.length, page.opened], [0, 0, 0]);
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+/**
+ * Requests at an origin, as the fake node sees them: the origin is taken off (the stub page's own
+ * posts carry none). An origin in `dead` is a tunnel that went down: its requests fail. Call after queueNode.
+ */
+function atOrigins() {
+  const sent: { url: string; method: string }[] = [];
+  const dead = new Set<string>();
+  const inner = globalThis.fetch;
+  globalThis.fetch = ((url: string, init?: RequestInit) => {
+    sent.push({ url, method: init?.method ?? "GET" });
+    const origin = url.match(/^http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    if (origin && dead.has(origin)) return Promise.reject(new TypeError("connection refused"));
+    return inner(origin ? url.slice(origin.length) : url, init);
+  }) as typeof fetch;
+  return { sent, dead };
+}
+
+/** Connections handed out in turn from `origins` (an Error: that opening fails), and what was done with them. */
+function connections(origins: (string | Error)[], downWhy = "ssh exited 255: Connection reset by peer") {
+  const trace: string[] = [];
+  const down = new Set<string>();
+  let n = 0;
+  const connect = async (signal?: AbortSignal) => {
+    const o = origins[n++];
+    trace.push("connect " + (signal ? "with" : "without") + " Ctrl-C");
+    if (o instanceof Error) throw o;
+    return { origin: o, exited: () => (down.has(o) ? downWhy : null), close: async () => void trace.push("close " + o) };
+  };
+  return { connect, trace, down };
+}
+
+Deno.test("the node and the browser are spoken to at the connection's origin, not at the node's name", async () => {
+  const { node, live } = queueNode();
+  const origin = "http://127.0.0.1:4321";
+  const { sent } = atOrigins();
+  try {
+    const page = stubPage();
+    const { env: e } = env(page, { connect: connections([origin]).connect });
+    await measureNode(e);
+    assertEquals(page.origin, origin);
+    const run = sent.filter((r) => r.url.includes("/api/player") || r.url.includes("/api/tracks"));
+    assertEquals(run.length > 0 && run.every((r) => r.url.startsWith(origin + "/api/")), true);
+    // The restore's edit is the run's own, not the page's: it goes through the connection too.
+    const posts = sent.filter((r) => r.method === "POST");
+    assertEquals(posts[posts.length - 1].url, origin + "/api/queue/edit");
+    assertEquals(sent.some((r) => r.url.includes("fake.local")), false);
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a tunnel that goes down mid-run is opened again once, and Up next is put back through the new one", async () => {
+  const { node, live } = queueNode();
+  const [first, second] = ["http://127.0.0.1:1111", "http://127.0.0.1:2222"];
+  const { sent, dead } = atOrigins();
+  const c = connections([first, second]);
+  try {
+    const page = stubPage({ onCalm: (n) => void (n === 3 && (dead.add(first), c.down.add(first))) });
+    const { env: e, log } = env(page, { connect: c.connect });
+    assertEquals(await rejects(measureNode(e)), "connection refused");
+    assertEquals(log.includes("the ssh tunnel went down (ssh exited 255: Connection reset by peer): opening it again for the restore"), true);
+    // The reopening is not cut off by Ctrl-C (the restore runs after one); the dead tunnel is closed first.
+    assertEquals(c.trace, ["connect with Ctrl-C", "close " + first, "connect without Ctrl-C", "close " + second]);
+    const posts = sent.filter((r) => r.method === "POST");
+    assertEquals(posts[posts.length - 1].url, second + "/api/queue/edit");
+    assertEquals(live.queue, SAVED);
+    assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a tunnel that goes down mid-run and does not come up again fails the restore, naming ssh's exit and the saved file", async () => {
+  const { node, live } = queueNode();
+  const first = "http://127.0.0.1:1111";
+  const { dead } = atOrigins();
+  const c = connections([first, new Error("the ssh tunnel did not come up: ssh exited 255: Could not resolve hostname")]);
+  try {
+    const page = stubPage({ onCalm: (n) => void (n === 3 && (dead.add(first), c.down.add(first))) });
+    const { env: e, log } = env(page, { connect: c.connect });
+    const why = await rejects(measureNode(e));
+    assertEquals(
+      why.split("\n")[0],
+      "RESTORE FAILED: the ssh tunnel went down (ssh exited 255: Connection reset by peer) and did not come up again: the ssh tunnel did not come up: ssh exited 255: Could not resolve hostname",
+    );
+    assertEquals(why.includes("out/saved-queue-T.json"), true);
+    assertEquals(log.includes("the measurement failed first: connection refused"), true);
+    assertEquals(c.trace, ["connect with Ctrl-C", "close " + first, "connect without Ctrl-C"]);
+    assertEquals(same(live.queue, SAVED), false); // not put back: the saved file says what was
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a restore that fails while the reopened tunnel is down says so", async () => {
+  const { node } = queueNode();
+  const [first, second] = ["http://127.0.0.1:1111", "http://127.0.0.1:2222"];
+  const { dead } = atOrigins();
+  const c = connections([first, second]);
+  const kill = (o: string) => (dead.add(o), c.down.add(o));
+  try {
+    // The tunnel goes down as the browser closes, after the run; the reopened one is down at once too.
+    const page = stubPage();
+    const { env: e } = env(page, { connect: c.connect, open: async () => ({ driver: page.driver, close: async () => void (kill(first), kill(second)) }) });
+    const why = await rejects(measureNode(e));
+    assertEquals(why.split("\n")[0], "RESTORE FAILED: connection refused (the ssh tunnel went down: ssh exited 255: Connection reset by peer)");
+    assertEquals(why.includes("out/saved-queue-T.json"), true);
   } finally {
     node.restore();
   }

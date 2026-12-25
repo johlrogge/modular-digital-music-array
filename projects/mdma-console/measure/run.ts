@@ -1,7 +1,7 @@
-// One measurement of a node's Up next (#274): refuse, save, measure, restore. The node is spoken to
-// over HTTP (the global fetch, at `origin`); the page through a `Driver` (upnext.ts drives the
-// console's page in headless Chromium; the tests drive a stub). Files, the log and Ctrl-C come in
-// through `Env`, so the whole run is tested in memory.
+// One measurement of a node's Up next (#274): connect, refuse, save, measure, restore, disconnect.
+// The node is spoken to over HTTP (the global fetch, at the origin `connect` gives: upnext.ts's ssh
+// tunnel); the page through a `Driver` (upnext.ts drives the console's page in headless Chromium; the
+// tests drive a stub). Files, the log and Ctrl-C come in through `Env`, so the whole run is tested in memory.
 import type { Drawn, EditAnswer } from "./probe.ts";
 import {
   altMoves,
@@ -38,16 +38,29 @@ export interface Driver {
   calm(): Promise<void>;
 }
 
-export interface Env {
-  /** "http://<node>" (the tests: "", for the fake node's paths). */
+/** The way to the node: the origin to speak to it at, whether it went down, and a close (after the restore, on every exit). */
+export interface Connection {
+  /** "http://127.0.0.1:<port>" through upnext.ts's tunnel (the tests: "", for the fake node's paths). */
   origin: string;
+  /** Why the way went down (ssh's exit and what it said), or null while it is up. */
+  exited(): string | null;
+  close(): Promise<void>;
+}
+
+export interface Env {
+  /**
+   * Open the way to the node; a throw if it does not come up. `signal` cuts off the opening: the
+   * first one (before anything is saved or edited) gets Ctrl-C's; the reopening for the restore none.
+   */
+  connect(signal?: AbortSignal): Promise<Connection>;
+  /** The node's name: the identity in the files and the messages, never an address. */
   node: string;
   label: string;
   cpuThrottle: number;
   runs: number;
   warmups: number;
-  /** Open the console's page; `close` stops the browser. */
-  open(): Promise<{ driver: Driver; close(): Promise<void> }>;
+  /** Open the console's page at `origin`; `close` stops the browser. */
+  open(origin: string): Promise<{ driver: Driver; close(): Promise<void> }>;
   /** Write `text` to the file `name` in the output directory; its path. */
   save(name: string, text: string): Promise<string>;
   log(line: string): void;
@@ -121,7 +134,7 @@ function bounded(env: Env, d: Driver): Driver {
 }
 
 // Requests to the node are bounded by the timeout but not cut off by Ctrl-C: the restore makes them after it.
-function getJson<T>(env: Env, path: string): Promise<T> {
+function getJson<T>(env: Reached, path: string): Promise<T> {
   const get = async () => {
     const res = await fetch(env.origin + path);
     const text = await res.text();
@@ -131,10 +144,10 @@ function getJson<T>(env: Env, path: string): Promise<T> {
   return within(get(), "GET " + path, env.callTimeoutMs, env.clock);
 }
 
-const player = (env: Env) => getJson<PlayerAnswer>(env, "/api/player");
+const player = (env: Reached) => getJson<PlayerAnswer>(env, "/api/player");
 
 /** POST an edit from here, not through the page (the restore must work without the browser). */
-function postEdit(env: Env, expect: Hash[], next: Hash[]): Promise<void> {
+function postEdit(env: Reached, expect: Hash[], next: Hash[]): Promise<void> {
   const post = async () => {
     const res = await fetch(env.origin + "/api/queue/edit", {
       method: "POST",
@@ -154,8 +167,43 @@ interface Known {
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** Measure `env.node`: the samples, or a throw after the queue was put back (or after saying it could not be). */
+/** The run's environment once the node is reached: `origin` is where it answers (a reopening changes it). */
+type Reached = Env & {
+  origin: string;
+  /** Why the connection went down, or null while it is up. */
+  down(): string | null;
+  /** Close the connection and open a new one; `origin` is then the new one's. */
+  reopen(): Promise<void>;
+};
+
+/**
+ * Measure `env.node`: the samples, or a throw after the queue was put back (or after saying it could
+ * not be). The connection is opened first and closed last, after the restore, whatever happened; one
+ * that went down during the run is opened again once for the restore.
+ */
 export async function measureNode(env: Env): Promise<Result | null> {
+  // null between closing a connection that went down and opening its replacement (which may fail).
+  let connection: Connection | null = await env.connect(env.signal);
+  const reached: Reached = {
+    ...env,
+    origin: connection.origin,
+    down: () => (connection ? connection.exited() : "closed for a reopening that failed"),
+    async reopen() {
+      const old = connection;
+      connection = null;
+      await old?.close();
+      connection = await env.connect();
+      reached.origin = connection.origin;
+    },
+  };
+  try {
+    return await measureReached(reached);
+  } finally {
+    await connection?.close();
+  }
+}
+
+async function measureReached(env: Reached): Promise<Result | null> {
   const before = await player(env);
   const catalogue = (await getJson<{ hash?: string }[]>(env, "/api/tracks")).flatMap((t) => (t.hash ? [t.hash] : []));
   const no = refusals(before, catalogue);
@@ -171,7 +219,7 @@ export async function measureNode(env: Env): Promise<Result | null> {
   let browser: { driver: Driver; close(): Promise<void> } | null = null;
   try {
     // A browser that never opens is the caller's to close (upnext.ts closes the one it started on every exit).
-    browser = await within(env.open(), "opening the console's page", env.callTimeoutMs, env.clock, env.signal);
+    browser = await within(env.open(env.origin), "opening the console's page", env.callTimeoutMs, env.clock, env.signal);
     const page = bounded(env, browser.driver);
     asset = await page.ready(saved.length, catalogue.length);
     env.log("console asset " + asset + ", catalogue " + catalogue.length + " tracks");
@@ -223,7 +271,7 @@ const drawn = (d: Drawn, what: string): number => {
   return d.ms;
 };
 
-async function measureLength(env: Env, page: Driver, known: Known, catalogue: Hash[], n: number): Promise<Series[]> {
+async function measureLength(env: Reached, page: Driver, known: Known, catalogue: Hash[], n: number): Promise<Series[]> {
   const base = fill(catalogue, n);
   env.log("Up next: " + n + " rows");
   const filling = { expect: known.queue, next: base };
@@ -270,7 +318,7 @@ async function measureLength(env: Env, page: Driver, known: Known, catalogue: Ha
  * and the restore fails. upnext.ts makes the window longer than the call timeout, the longest the
  * run ever waited for an edit that did land.
  */
-async function waitForLateEdit(env: Env, known: Known, pending: Edit): Promise<void> {
+async function waitForLateEdit(env: Reached, known: Known, pending: Edit): Promise<void> {
   env.log("an edit was cut off: watching Up next for " + env.lateEditMs / 1000 + " s in case it still lands");
   const end = env.clock.now() + env.lateEditMs;
   for (;;) {
@@ -290,7 +338,17 @@ async function waitForLateEdit(env: Env, known: Known, pending: Edit): Promise<v
 const LATE_POLL_MS = 250;
 
 /** Put the saved Up next back from what the node holds now, and check that it holds it and plays as before. */
-async function restore(env: Env, saved: Hash[], known: Known, state: string, savedFile: string): Promise<void> {
+async function restore(env: Reached, saved: Hash[], known: Known, state: string, savedFile: string): Promise<void> {
+  const failed = (why: string) => new Error("RESTORE FAILED: " + why + "\n  the saved Up next is in " + savedFile + "\n  the harness last set " + known.queue.length + " rows");
+  const wentDown = env.down();
+  if (wentDown) {
+    env.log("the ssh tunnel went down (" + wentDown + "): opening it again for the restore");
+    try {
+      await env.reopen();
+    } catch (e) {
+      throw failed("the ssh tunnel went down (" + wentDown + ") and did not come up again: " + message(e));
+    }
+  }
   let after: PlayerAnswer;
   try {
     if (known.pending) await waitForLateEdit(env, known, known.pending);
@@ -300,7 +358,8 @@ async function restore(env: Env, saved: Hash[], known: Known, state: string, sav
     after = await player(env);
     if (!sameQueue(after.queue, saved)) throw new Error("the node's Up next differs from the saved one");
   } catch (e) {
-    throw new Error("RESTORE FAILED: " + message(e) + "\n  the saved Up next is in " + savedFile + "\n  the harness last set " + known.queue.length + " rows");
+    const down = env.down();
+    throw failed(message(e) + (down ? " (the ssh tunnel went down: " + down + ")" : ""));
   }
   // The harness only edits Up next; a player that changed did so from elsewhere, but it is said, never passed over.
   if (after.state !== state) throw new Error("Up next is restored (" + saved.length + " rows), but the player is " + after.state + "; it was " + state);
