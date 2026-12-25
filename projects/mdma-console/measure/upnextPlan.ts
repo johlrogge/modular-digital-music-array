@@ -1,6 +1,6 @@
 // The pure half of the Up next redraw measurement (#274, "Measure on stage2"): which queues the
 // harness installs, in which order, how it puts the node's queue back, and what the samples say.
-// upnext.ts drives a browser with it; nothing here talks to a node or a browser.
+// run.ts runs a measurement with it; nothing here talks to a node or a browser.
 
 /** A queue entry as the console's API speaks it: the track's hash. */
 export type Hash = string;
@@ -30,6 +30,9 @@ export const BUDGET_MS = 16;
 
 export const RUNS = 20;
 
+/** Runs before each scenario's samples, discarded: the first ones after a fill warm the browser's caches and JIT. */
+export const WARMUPS = 3;
+
 /** The queue lengths: 60, the library's count, 1,000 and 10,000, shortest first, each once. */
 export function lengths(libraryCount: number): number[] {
   const all = [60, 1000, 10000, ...(libraryCount > 0 ? [libraryCount] : [])];
@@ -43,22 +46,33 @@ export function fill(catalogue: Hash[], n: number): Hash[] {
 }
 
 /**
- * The one-row changes from `base`: the second row (index 1) becomes `other`, then goes back, and
- * so on, `runs` times. Each edit expects the queue the one before left.
+ * The row the one-row change edits, and the hash it gets: a row whose hash has no copy after it,
+ * given a hash with no copy after it either, so that only that row's key (`hash#nth`) changes. The
+ * first such row from the second on; the last row always is one, as nothing follows it.
  */
-export function oneRowEdits(base: Hash[], other: Hash, runs: number): Edit[] {
+export function oneRowTarget(base: Hash[], catalogue: Hash[]): { at: number; other: Hash } {
   if (base.length < 2) throw new Error("a one-row change needs two rows");
-  if (base[1] === other) throw new Error("the changed row must differ from the row it replaces");
-  const changed = base.slice();
-  changed[1] = other;
-  return Array.from({ length: runs }, (_, r) => (r % 2 === 0 ? { expect: base, next: changed } : { expect: changed, next: base }));
+  const lastAt = new Map<Hash, number>();
+  base.forEach((h, i) => lastAt.set(h, i));
+  // The two catalogue hashes whose last copy comes first (no copy: -1); one of them differs from the row's.
+  const early = [...new Set(catalogue)]
+    .map((h) => ({ h, last: lastAt.get(h) ?? -1 }))
+    .sort((a, b) => a.last - b.last)
+    .slice(0, 2);
+  for (let at = 1; at < base.length; at++) {
+    if (lastAt.get(base[at]) !== at) continue;
+    const pick = early.find((c) => c.last < at && c.h !== base[at]);
+    if (pick) return { at, other: pick.h };
+  }
+  throw new Error("the catalogue needs two distinct tracks");
 }
 
-/** A catalogue hash that differs from `hash`, for the one-row change. */
-export function otherThan(catalogue: Hash[], hash: Hash): Hash {
-  const other = catalogue.find((h) => h !== hash);
-  if (other === undefined) throw new Error("the catalogue needs two distinct tracks");
-  return other;
+/** The one-row changes from `base`: row `at` becomes `other`, then goes back, and so on. Each edit expects the queue the one before left. */
+export function oneRowEdits(base: Hash[], at: number, other: Hash, runs: number): Edit[] {
+  if (base[at] === other) throw new Error("the changed row must differ from the row it replaces");
+  const changed = base.slice();
+  changed[at] = other;
+  return Array.from({ length: runs }, (_, r) => (r % 2 === 0 ? { expect: base, next: changed } : { expect: changed, next: base }));
 }
 
 /** One Alt-move: the key pressed on the row at `at`, and the queue it must leave. */
@@ -72,9 +86,11 @@ export interface AltMove {
 /**
  * The Alt-moves from `base`: Alt+Up on the second row (it becomes the first), then Alt+Down on
  * the first (it goes back), and so on. The top rows are drawn whatever the list draws of a long queue.
+ * Two equal top rows would swap into the same queue, an edit that changes nothing and draws nothing.
  */
 export function altMoves(base: Hash[], runs: number): AltMove[] {
   if (base.length < 2) throw new Error("an Alt-move needs two rows");
+  if (base[0] === base[1]) throw new Error("an Alt-move needs two different top rows: swapping equal ones changes nothing");
   const swapped = [base[1], base[0], ...base.slice(2)];
   return Array.from({ length: runs }, (_, r) =>
     r % 2 === 0 ? { at: 1, key: "ArrowUp", expect: base, next: swapped } : { at: 0, key: "ArrowDown", expect: swapped, next: base },
@@ -82,24 +98,42 @@ export function altMoves(base: Hash[], runs: number): AltMove[] {
 }
 
 /**
- * Why the harness must not start on this node, or [] when it may. While a track plays the node
- * moves through Up next by itself (it would play the harness's tracks); a preview goes back to a
- * track. A queued hash the catalogue lacks could not be put back (the node resolves every hash of
- * an edit), so the queue could not be restored exactly.
+ * Why the node must not be measured as its player stands, or []: while a track plays the node moves
+ * through Up next by itself (it would play the harness's tracks); a preview goes back to a track.
+ * Checked before the start and again before each queue length.
  */
-export function refusals(player: PlayerAnswer, catalogue: Hash[]): string[] {
-  const known = new Set(catalogue);
+export function playbackRefusals(player: PlayerAnswer): string[] {
   const why: string[] = [];
   if (player.state === "playing") why.push("a track is playing: pause or stop it first (the node would advance through the measured queue)");
   if (player.preview != null) why.push("a preview is running: end it first");
-  const unknown = [...new Set(player.queue.filter((h) => !known.has(h)))];
-  if (unknown.length) why.push("Up next holds " + unknown.length + " track(s) the catalogue lacks, which could not be put back: " + unknown.slice(0, 3).join(", "));
-  if (new Set(catalogue).size < 2) why.push("the catalogue needs two distinct tracks");
   return why;
 }
 
-/** The edit that puts the saved queue back, from the queue the harness last installed. */
-export const restoreEdit = (saved: Hash[], last: Hash[]): Edit => ({ expect: last, next: saved });
+/**
+ * Why the harness must not start on this node, or [] when it may: the player's refusals, and a
+ * queued hash the catalogue lacks, which could not be put back (the node resolves every hash of an
+ * edit), so the queue could not be restored exactly.
+ */
+export function refusals(player: PlayerAnswer, catalogue: Hash[]): string[] {
+  const known = new Set(catalogue);
+  const why = playbackRefusals(player);
+  const unknown = [...new Set(player.queue.filter((h) => !known.has(h)))];
+  if (unknown.length) why.push("Up next holds " + unknown.length + " track(s) the catalogue lacks, which could not be put back: " + unknown.slice(0, 3).join(", "));
+  if (known.size < 2) why.push("the catalogue needs two distinct tracks");
+  return why;
+}
+
+/**
+ * The edit that puts the saved queue back from the queue the node holds now (`live`), or null when
+ * it holds the saved one. `live` must be the queue the harness last installed (`known`) or the one
+ * of an edit in flight when it stopped (`pending`): anything else is someone else's change, which
+ * the harness does not overwrite: it throws.
+ */
+export function restoreFrom(saved: Hash[], live: Hash[], known: Hash[], pending: Hash[] | null): Edit | null {
+  if (sameQueue(live, saved)) return null;
+  if (sameQueue(live, known) || (pending !== null && sameQueue(live, pending))) return { expect: live, next: saved };
+  throw new Error("the node's Up next (" + live.length + " rows) is neither the one the harness last set (" + known.length + " rows) nor the one it was setting");
+}
 
 export const sameQueue = (a: Hash[], b: Hash[]): boolean => a.length === b.length && a.every((h, i) => h === b[i]);
 

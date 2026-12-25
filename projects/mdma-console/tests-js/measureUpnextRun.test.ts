@@ -1,0 +1,236 @@
+/// <reference lib="deno.ns" />
+// The Up next measurement's run (measure/run.ts) against a fake node and a stubbed page: it refuses,
+// saves, measures and puts the queue back, also when Ctrl-C comes mid-edit, when an edit landed
+// that the harness never heard back from, and when the node will not take the restore.
+import { assertEquals, fakeNode } from "./fakeNode.ts";
+import type { Drawn, EditAnswer } from "../measure/probe.ts";
+import { type Driver, type Env, measureNode } from "../measure/run.ts";
+import type { Hash } from "../measure/upnextPlan.ts";
+
+const CATALOGUE = ["a", "b", "c", "d"];
+const SAVED = ["c", "a", "c"];
+const same = (a: Hash[], b: Hash[]) => JSON.stringify(a) === JSON.stringify(b);
+
+/** A node whose GET /api/player and POST /api/queue/edit behave as the console's: an edit lands only on the queue it expects. */
+function queueNode(state = "paused") {
+  const node = fakeNode({ "GET /api/tracks": { status: 200, body: CATALOGUE.map((hash) => ({ hash })) } });
+  const live = { state, queue: SAVED.slice(), preview: null as unknown, refuse: false };
+  Object.defineProperty(node.answers, "GET /api/player", { get: () => ({ status: 200, body: { state: live.state, now: null, queue: live.queue, preview: live.preview } }) });
+  Object.defineProperty(node.answers, "POST /api/queue/edit", {
+    get: () => {
+      const body = node.sent[node.sent.length - 1].body as { expect: Hash[]; queue: Hash[] };
+      if (live.refuse || !same(body.expect, live.queue)) return { status: 409, body: { error: "stale", queue: live.queue } };
+      const previous = live.queue;
+      live.queue = body.queue;
+      return { status: 200, body: { queue: live.queue, previous } };
+    },
+  });
+  return { node, live };
+}
+
+type Hooks = { onEdit?: (n: number, next: Hash[]) => void; afterEdit?: (n: number) => void; drew?: () => boolean; onCalm?: (n: number) => void };
+
+/** A page that keeps its own copy of Up next and edits through the node, as the console does. Samples count up from 1. */
+function stubPage(hooks: Hooks = {}) {
+  let queue = SAVED.slice();
+  let edits = 0;
+  let calms = 0;
+  let tick = 0;
+  const post = async (expect: Hash[], next: Hash[], timed: boolean): Promise<EditAnswer> => {
+    if (!same(queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
+    const n = ++edits;
+    hooks.onEdit?.(n, next);
+    const res = await fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) });
+    hooks.afterEdit?.(n);
+    const body = JSON.parse(await res.text());
+    queue = body.queue;
+    return { ok: res.ok, queue: queue.slice(), ms: res.ok && timed ? ++tick : null };
+  };
+  const draw = async (): Promise<Drawn> => ({ ms: ++tick, drew: hooks.drew ? hooks.drew() : true });
+  const driver: Driver = {
+    ready: async () => "stub01",
+    edit: (e, n) => post(e, n, false),
+    timedEdit: (e, n) => post(e, n, true),
+    altMove: (at, key) => {
+      const to = key === "ArrowUp" ? at - 1 : at + 1;
+      const next = queue.slice();
+      [next[at], next[to]] = [next[to], next[at]];
+      return post(queue, next, true);
+    },
+    firstDraw: draw,
+    noChange: draw,
+    calm: async () => hooks.onCalm?.(++calms),
+  };
+  const page = { driver, closed: false, opened: 0 };
+  return page;
+}
+
+function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}) {
+  const files = new Map<string, string>();
+  const log: string[] = [];
+  const e: Env = {
+    origin: "",
+    node: "fake.local",
+    label: "dom",
+    cpuThrottle: 1,
+    runs: 2,
+    warmups: 1,
+    stamp: "T",
+    interrupted: () => false,
+    log: (l) => log.push(l),
+    save: async (name, text) => (files.set(name, text), "out/" + name),
+    open: async () => {
+      page.opened++;
+      return { driver: page.driver, close: async () => void (page.closed = true) };
+    },
+    ...over,
+  };
+  return { env: e, files, log };
+}
+
+async function rejects(p: Promise<unknown>): Promise<string> {
+  try {
+    await p;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  throw new Error("expected a rejection");
+}
+
+Deno.test("a playing node is refused before anything is saved, opened or edited", async () => {
+  const { node } = queueNode("playing");
+  try {
+    const page = stubPage();
+    const { env: e, files } = env(page);
+    const why = await rejects(measureNode(e));
+    assertEquals(why.includes("a track is playing"), true);
+    assertEquals([files.size, page.opened, node.posts().length], [0, 0, 0]);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a run saves Up next first, measures every length and scenario without the warm-ups, and puts Up next back", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage();
+    const { env: e, files, log } = env(page);
+    const result = await measureNode(e);
+    assertEquals(JSON.parse(files.get("saved-queue-T.json")!).queue, SAVED);
+    assertEquals([...files.keys()], ["saved-queue-T.json", "upnext-dom-T.json"]);
+    const series = result!.series;
+    assertEquals(series.map((s) => s.rows + " " + s.scenario).slice(0, 4), ["4 first-draw", "4 no-change", "4 one-row", "4 alt-move"]);
+    assertEquals(series.length, 16); // 4, 60, 1,000 and 10,000 rows
+    assertEquals(series[0].ms, [2, 3]); // the warm-up's 1 is discarded
+    assertEquals(series.every((s) => s.ms.length === 2), true);
+    assertEquals(result!.asset, "stub01");
+    // Every edit changed the queue (an odd count of one-row changes is undone before the Alt-moves), and each one landed.
+    const edits = node.posts().map((p) => p.body as { expect: Hash[]; queue: Hash[] });
+    assertEquals(edits.every((b) => !same(b.expect, b.queue)), true);
+    assertEquals(edits.every((b, i) => i === 0 || same(b.expect, edits[i - 1].queue)), true);
+    assertEquals(live.queue, SAVED);
+    assertEquals(page.closed, true);
+    assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("Ctrl-C mid-edit lets the edit finish, then puts Up next back from it", async () => {
+  const { node, live } = queueNode();
+  try {
+    let stop = false;
+    const page = stubPage({ onEdit: (n) => void (n === 9 && (stop = true)) }); // during the fill to 60
+    const { env: e, files } = env(page, { interrupted: () => stop });
+    assertEquals(await rejects(measureNode(e)), "interrupted");
+    assertEquals(live.queue, SAVED);
+    assertEquals(files.has("upnext-dom-T-partial.json"), true);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("an edit that landed on the node but never answered the page is restored from", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({
+      afterEdit: (n) => {
+        if (n === 5) throw new Error("the page went away");
+      },
+    });
+    const { env: e } = env(page);
+    assertEquals(await rejects(measureNode(e)), "the page went away");
+    assertEquals(live.queue, SAVED);
+    const restore = node.posts()[node.posts().length - 1].body as { expect: Hash[]; queue: Hash[] };
+    assertEquals(restore.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("an Up next someone else changed is not overwritten: the restore fails loudly", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ onCalm: (n) => void (n === 3 && (live.queue = ["d"])) });
+    const { env: e } = env(page);
+    const why = await rejects(measureNode(e));
+    assertEquals(why.startsWith("RESTORE FAILED: the node's Up next (1 rows) is neither"), true);
+    assertEquals(why.includes("out/saved-queue-T.json"), true);
+    assertEquals(live.queue, ["d"]);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a 409 on the restore is a failed restore", async () => {
+  const { node, live } = queueNode();
+  try {
+    const { env: e } = env(stubPage(), { open: async () => ({ driver: stubPage().driver, close: async () => void (live.refuse = true) }) });
+    const why = await rejects(measureNode(e));
+    assertEquals(why.startsWith("RESTORE FAILED: the node refused the edit: 409"), true);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("when both fail, the measurement's error is said first and the restore's is thrown", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ drew: () => false });
+    const { env: e, log } = env(page, {
+      open: async () => ({ driver: page.driver, close: async () => void (live.queue = ["d"]) }),
+    });
+    const why = await rejects(measureNode(e));
+    assertEquals(why.startsWith("RESTORE FAILED"), true);
+    assertEquals(log.includes("the measurement failed first: a first draw drew no Up next row"), true);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a sample that drew no Up next row fails the run, and Up next is put back", async () => {
+  const { node, live } = queueNode();
+  try {
+    let draws = 0;
+    const page = stubPage({ drew: () => ++draws < 4 }); // the first draws, then the no-change redraw draws nothing
+    const { env: e } = env(page);
+    assertEquals(await rejects(measureNode(e)), "a no-change redraw drew no Up next row");
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a track that starts playing mid-run stops it before the next length, and Up next is put back", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ onCalm: (n) => void (n === 5 && (live.state = "playing")) });
+    const { env: e, log } = env(page);
+    const why = await rejects(measureNode(e));
+    assertEquals(why, "Up next is restored (3 rows), but the player is playing; it was paused");
+    assertEquals(log.includes("the measurement failed first: stopped before 60 rows: a track is playing: pause or stop it first (the node would advance through the measured queue)"), true);
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});

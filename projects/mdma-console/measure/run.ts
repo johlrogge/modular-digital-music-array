@@ -1,0 +1,202 @@
+// One measurement of a node's Up next (#274): refuse, save, measure, restore. The node is spoken to
+// over HTTP (the global fetch, at `origin`); the page through a `Driver` (upnext.ts drives the
+// console's page in headless Chromium; the tests drive a stub). Files, the log and Ctrl-C come in
+// through `Env`, so the whole run is tested in memory.
+import type { Drawn, EditAnswer } from "./probe.ts";
+import {
+  altMoves,
+  fill,
+  type Hash,
+  lengths,
+  oneRowEdits,
+  oneRowTarget,
+  playbackRefusals,
+  type PlayerAnswer,
+  refusals,
+  restoreFrom,
+  type Result,
+  sameQueue,
+  type Scenario,
+  type Series,
+} from "./upnextPlan.ts";
+
+/** The console's page, as the run uses it. Every edit goes through the console's own actions.editQueue. */
+export interface Driver {
+  /** Wait until the page holds the catalogue and Up next; the console's asset tag. */
+  ready(queueLength: number, catalogueLength: number): Promise<string>;
+  /** An edit, not timed (a fill). */
+  edit(expect: Hash[], next: Hash[]): Promise<EditAnswer>;
+  /** An edit, timed from its answer to the next paint. */
+  timedEdit(expect: Hash[], next: Hash[]): Promise<EditAnswer>;
+  /** Alt+`key` on the row at `at`, timed as an edit. */
+  altMove(at: number, key: "ArrowUp" | "ArrowDown"): Promise<EditAnswer>;
+  firstDraw(): Promise<Drawn>;
+  noChange(): Promise<Drawn>;
+  /** Wait until nothing the last sample started is still under way. */
+  calm(): Promise<void>;
+}
+
+export interface Env {
+  /** "http://<node>" (the tests: "", for the fake node's paths). */
+  origin: string;
+  node: string;
+  label: string;
+  cpuThrottle: number;
+  runs: number;
+  warmups: number;
+  /** Open the console's page; `close` stops the browser. */
+  open(): Promise<{ driver: Driver; close(): Promise<void> }>;
+  /** Write `text` to the file `name` in the output directory; its path. */
+  save(name: string, text: string): Promise<string>;
+  log(line: string): void;
+  /** Whether Ctrl-C was pressed: the run stops after the sample under way and restores. */
+  interrupted(): boolean;
+  stamp: string;
+}
+
+async function getJson<T>(url: string): Promise<T> {
+  const res = await fetch(url);
+  const text = await res.text();
+  if (!res.ok) throw new Error("GET " + url + ": " + res.status + " " + text.slice(0, 300));
+  return JSON.parse(text);
+}
+
+const player = (env: Env) => getJson<PlayerAnswer>(env.origin + "/api/player");
+
+/** POST an edit from here, not through the page (the restore must work without the browser). */
+async function postEdit(env: Env, expect: Hash[], next: Hash[]): Promise<void> {
+  const res = await fetch(env.origin + "/api/queue/edit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ expect, queue: next }),
+  });
+  if (!res.ok) throw new Error("the node refused the edit: " + res.status + " " + (await res.text()).slice(0, 300));
+}
+
+/** The queue the node holds as the harness set it, and the one of an edit under way (null: none). */
+interface Known {
+  queue: Hash[];
+  pending: Hash[] | null;
+}
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Measure `env.node`: the samples, or a throw after the queue was put back (or after saying it could not be). */
+export async function measureNode(env: Env): Promise<Result | null> {
+  const before = await player(env);
+  const catalogue = (await getJson<{ hash?: string }[]>(env.origin + "/api/tracks")).flatMap((t) => (t.hash ? [t.hash] : []));
+  const no = refusals(before, catalogue);
+  if (no.length) throw new Error("not measuring on " + env.node + ":\n  " + no.join("\n  "));
+  const saved = before.queue.slice();
+  const savedFile = await env.save("saved-queue-" + env.stamp + ".json", JSON.stringify({ node: env.node, state: before.state, queue: saved }, null, 1));
+  env.log("saved Up next (" + saved.length + " rows, " + before.state + ") to " + savedFile);
+
+  const known: Known = { queue: saved, pending: null };
+  const series: Series[] = [];
+  let asset = "unknown";
+  let failure: unknown = null;
+  let browser: { driver: Driver; close(): Promise<void> } | null = null;
+  try {
+    browser = await env.open();
+    asset = await browser.driver.ready(saved.length, catalogue.length);
+    env.log("console asset " + asset + ", catalogue " + catalogue.length + " tracks");
+    for (const n of lengths(catalogue.length)) {
+      const now = playbackRefusals(await player(env));
+      if (now.length) throw new Error("stopped before " + n + " rows: " + now.join("; "));
+      series.push(...(await measureLength(env, browser.driver, known, catalogue, n)));
+    }
+  } catch (e) {
+    failure = e;
+  } finally {
+    if (browser) await browser.close();
+  }
+
+  let result: Result | null = null;
+  if (series.length) {
+    result = { label: env.label, node: env.node, asset, cpuThrottle: env.cpuThrottle, at: new Date().toISOString(), series };
+    const file = await env.save("upnext-" + env.label + "-" + env.stamp + (failure ? "-partial" : "") + ".json", JSON.stringify(result, null, 1));
+    env.log("samples in " + file);
+  }
+  try {
+    await restore(env, saved, known, before.state, savedFile);
+  } catch (e) {
+    if (failure) env.log("the measurement failed first: " + message(failure));
+    throw e;
+  }
+  if (failure) throw failure;
+  return result;
+}
+
+/** An edit through the page that must land: the page's queue afterwards is `next`, else it throws. While it is under way, `known.pending` is `next`. */
+async function through(known: Known, next: Hash[], what: string, go: () => Promise<EditAnswer>): Promise<EditAnswer> {
+  known.pending = next;
+  const a = await go();
+  if (!a.ok || !sameQueue(a.queue, next)) throw new Error(what + " did not land: the console's Up next has " + a.queue.length + " rows, expected " + next.length);
+  known.queue = next;
+  known.pending = null;
+  return a;
+}
+
+const timed = (a: EditAnswer, what: string): number => {
+  if (a.ms === null) throw new Error(what + " landed but was not timed");
+  return a.ms;
+};
+
+const drawn = (d: Drawn, what: string): number => {
+  if (!d.drew) throw new Error(what + " drew no Up next row");
+  return d.ms;
+};
+
+async function measureLength(env: Env, page: Driver, known: Known, catalogue: Hash[], n: number): Promise<Series[]> {
+  const base = fill(catalogue, n);
+  env.log("Up next: " + n + " rows");
+  await through(known, base, "the fill to " + n, () => page.edit(known.queue, base));
+  await page.calm();
+  const series: Series[] = [];
+  const total = env.warmups + env.runs;
+  const run = async (scenario: Scenario, once: (r: number) => Promise<number>) => {
+    const ms: number[] = [];
+    for (let r = 0; r < total; r++) {
+      if (env.interrupted()) throw new Error("interrupted");
+      const v = await once(r);
+      if (r >= env.warmups) ms.push(v);
+      await page.calm();
+    }
+    series.push({ rows: n, scenario, ms });
+    env.log("  " + scenario + " done");
+  };
+  await run("first-draw", async () => drawn(await page.firstDraw(), "a first draw"));
+  await run("no-change", async () => drawn(await page.noChange(), "a no-change redraw"));
+  const { at, other } = oneRowTarget(base, catalogue);
+  const edits = oneRowEdits(base, at, other, total);
+  await run("one-row", async (r) => timed(await through(known, edits[r].next, "one-row change " + r, () => page.timedEdit(edits[r].expect, edits[r].next)), "one-row change " + r));
+  // An odd count of one-row changes leaves the row changed (its new hash may equal the top row's): back to the fill first.
+  if (!sameQueue(known.queue, base)) {
+    await through(known, base, "the return to the fill", () => page.edit(known.queue, base));
+    await page.calm();
+  }
+  const moves = altMoves(base, total);
+  await run("alt-move", async (r) => {
+    const m = moves[r];
+    const what = "Alt+" + m.key + " on row " + m.at;
+    return timed(await through(known, m.next, what, () => page.altMove(m.at, m.key)), what);
+  });
+  return series;
+}
+
+/** Put the saved Up next back from what the node holds now, and check that it holds it and plays as before. */
+async function restore(env: Env, saved: Hash[], known: Known, state: string, savedFile: string): Promise<void> {
+  let after: PlayerAnswer;
+  try {
+    const live = (await player(env)).queue;
+    const edit = restoreFrom(saved, live, known.queue, known.pending);
+    if (edit) await postEdit(env, edit.expect, edit.next);
+    after = await player(env);
+    if (!sameQueue(after.queue, saved)) throw new Error("the node's Up next differs from the saved one");
+  } catch (e) {
+    throw new Error("RESTORE FAILED: " + message(e) + "\n  the saved Up next is in " + savedFile + "\n  the harness last set " + known.queue.length + " rows");
+  }
+  // The harness only edits Up next; a player that changed did so from elsewhere, but it is said, never passed over.
+  if (after.state !== state) throw new Error("Up next is restored (" + saved.length + " rows), but the player is " + after.state + "; it was " + state);
+  env.log("Up next restored (" + saved.length + " rows), player " + after.state);
+}

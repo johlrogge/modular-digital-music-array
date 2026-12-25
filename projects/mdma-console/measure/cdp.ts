@@ -16,9 +16,13 @@ export interface Page {
   evaluate<T>(expression: string): Promise<T>;
 }
 
-/** Start `binary` headless with a fresh profile in `profileDir` (removed on close), at a desktop window size. */
-export async function launch(binary: string, profileDir: string): Promise<Browser> {
-  await Deno.mkdir(profileDir, { recursive: true });
+/**
+ * Start `binary` headless with a fresh profile in a temporary directory (removed on close), at a
+ * desktop window size. It runs in its own process group, so a Ctrl-C at the terminal reaches only
+ * the harness, which then finishes the sample under way and puts the queue back with the browser.
+ */
+export async function launch(binary: string): Promise<Browser> {
+  const profileDir = await Deno.makeTempDir({ prefix: "mdma-measure-chromium-" });
   const command = new Deno.Command(binary, {
     args: [
       "--headless=new",
@@ -29,12 +33,16 @@ export async function launch(binary: string, profileDir: string): Promise<Browse
       "--disable-extensions",
       "--mute-audio", // the page never plays, and if it did nothing would be heard here
       "--window-size=1440,900",
+      // A frame as soon as one is needed, not at the next vsync: a sample ends at a paint, and must not include the wait for it.
+      "--disable-frame-rate-limit",
+      "--disable-gpu-vsync",
       "about:blank",
     ],
     // A clean environment: the devenv shell's LD_LIBRARY_PATH is not the browser's (and Deno
     // refuses to pass it to a restricted --allow-run). The profile is its home.
     clearEnv: true,
-    env: { HOME: profileDir, PATH: "/usr/bin:/bin" },
+    env: { HOME: profileDir, PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin" },
+    detached: true,
     stdin: "null",
     stdout: "null",
     stderr: "piped",

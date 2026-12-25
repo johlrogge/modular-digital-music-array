@@ -8,10 +8,11 @@ import {
   fill,
   lengths,
   oneRowEdits,
-  otherThan,
+  oneRowTarget,
+  playbackRefusals,
   type Result,
   refusals,
-  restoreEdit,
+  restoreFrom,
   sameQueue,
   summarize,
   table,
@@ -39,21 +40,45 @@ Deno.test("a fill repeats the catalogue in its order to reach the length", () =>
   throws(() => fill([], 3), "empty");
 });
 
-Deno.test("one-row edits change the second row and put it back, each expecting the one before", () => {
-  const edits = oneRowEdits(["a", "b", "c"], "x", 3);
-  assertEquals(edits, [
-    { expect: ["a", "b", "c"], next: ["a", "x", "c"] },
-    { expect: ["a", "x", "c"], next: ["a", "b", "c"] },
-    { expect: ["a", "b", "c"], next: ["a", "x", "c"] },
-  ]);
-  for (let i = 1; i < edits.length; i++) assertEquals(edits[i].expect, edits[i - 1].next);
-  throws(() => oneRowEdits(["a", "b"], "b", 1), "differ");
-  throws(() => oneRowEdits(["a"], "x", 1), "two rows");
+/** The rows' keys as both row implementations give them: `hash#nth`, the nth row of that hash. */
+const keys = (q: string[]) => {
+  const seen = new Map<string, number>();
+  return q.map((h) => {
+    const nth = seen.get(h) ?? 0;
+    seen.set(h, nth + 1);
+    return h + "#" + nth;
+  });
+};
+const changedKeys = (a: string[], b: string[]) => keys(a).filter((k, i) => k !== keys(b)[i]).length;
+
+Deno.test("the one-row change re-keys only the row it changes, whatever the queue repeats", () => {
+  const cat = ["a", "b", "c", "d"];
+  for (const base of [fill(cat, 3), fill(cat, 4), fill(cat, 60), fill(cat, 10), ["a", "a", "a"], ["a", "b", "a", "b"]]) {
+    const { at, other } = oneRowTarget(base, cat);
+    const [edit] = oneRowEdits(base, at, other, 1);
+    assertEquals(changedKeys(edit.expect, edit.next), 1);
+    assertEquals(edit.next.filter((h, i) => h !== base[i]).length, 1);
+  }
 });
 
-Deno.test("the other track for a one-row change is a catalogue hash that differs", () => {
-  assertEquals(otherThan(["b", "b", "c"], "b"), "c");
-  throws(() => otherThan(["b"], "b"), "two distinct");
+Deno.test("the one-row change takes the second row when nothing repeats, else the first row free of later copies", () => {
+  assertEquals(oneRowTarget(["a", "b", "c"], ["a", "b", "c"]), { at: 1, other: "a" });
+  assertEquals(oneRowTarget(["a", "b", "c"], ["a", "b", "c", "d"]).at, 1);
+  // A queue that repeats the whole catalogue: row 7 (b) is its last b, and a has no copy after it either.
+  assertEquals(oneRowTarget(fill(["a", "b", "c"], 9), ["a", "b", "c"]), { at: 7, other: "a" });
+  throws(() => oneRowTarget(["a"], ["a", "b"]), "two rows");
+  throws(() => oneRowTarget(["a", "a"], ["a"]), "two distinct");
+});
+
+Deno.test("one-row edits change the row and put it back, each expecting the one before", () => {
+  const edits = oneRowEdits(["a", "b", "c"], 2, "x", 3);
+  assertEquals(edits, [
+    { expect: ["a", "b", "c"], next: ["a", "b", "x"] },
+    { expect: ["a", "b", "x"], next: ["a", "b", "c"] },
+    { expect: ["a", "b", "c"], next: ["a", "b", "x"] },
+  ]);
+  for (let i = 1; i < edits.length; i++) assertEquals(edits[i].expect, edits[i - 1].next);
+  throws(() => oneRowEdits(["a", "b"], 1, "b", 1), "differ");
 });
 
 Deno.test("Alt-moves swap the top two rows by key and back, an even count ending where it began", () => {
@@ -68,11 +93,20 @@ Deno.test("Alt-moves swap the top two rows by key and back, an even count ending
     ],
   );
   for (let i = 1; i < moves.length; i++) assertEquals(moves[i].expect, moves[i - 1].next);
+  // Equal top rows would swap into the same queue: no change, nothing drawn, a sample of nothing.
+  throws(() => altMoves(["a", "a", "b"], 1), "two different top rows");
 });
 
-Deno.test("the restore puts the saved queue back from the one last installed", () => {
-  assertEquals(restoreEdit(["s1", "s2"], ["a", "b", "c"]), { expect: ["a", "b", "c"], next: ["s1", "s2"] });
-  assertEquals(restoreEdit([], ["a"]), { expect: ["a"], next: [] });
+Deno.test("the restore starts from the node's queue when it is the one last set or the one being set", () => {
+  const saved = ["s1", "s2"];
+  assertEquals(restoreFrom(saved, ["a", "b"], ["a", "b"], null), { expect: ["a", "b"], next: saved });
+  // An edit landed on the node, but the harness never heard back: the node holds the pending queue.
+  assertEquals(restoreFrom(saved, ["c"], ["a", "b"], ["c"]), { expect: ["c"], next: saved });
+  assertEquals(restoreFrom(saved, ["a", "b"], ["a", "b"], ["c"]), { expect: ["a", "b"], next: saved });
+  assertEquals(restoreFrom(saved, ["s1", "s2"], ["a"], ["c"]), null);
+  assertEquals(restoreFrom([], ["a"], ["a"], null), { expect: ["a"], next: [] });
+  throws(() => restoreFrom(saved, ["z"], ["a", "b"], ["c"]), "neither");
+  throws(() => restoreFrom(saved, ["z"], ["a", "b"], null), "neither");
   assertEquals(sameQueue(["a", "b"], ["a", "b"]), true);
   assertEquals(sameQueue(["a", "b"], ["b", "a"]), false);
   assertEquals(sameQueue(["a"], ["a", "a"]), false);
@@ -88,7 +122,10 @@ Deno.test("the harness refuses a playing node, a preview, and a queue it could n
   assertEquals(gone.length, 1);
   assertEquals(gone[0].includes("1 track(s)") && gone[0].includes("zz"), true);
   assertEquals(refusals({ state: "idle", queue: [] }, ["a", "a"]).length, 1);
+  assertEquals(playbackRefusals({ state: "paused", queue: ["zz"] }), []);
+  assertEquals(playbackRefusals({ state: "playing", queue: [] }).length, 1);
 });
+
 
 Deno.test("median and nearest-rank p95", () => {
   const twenty = Array.from({ length: 20 }, (_, i) => 20 - i); // 20..1
