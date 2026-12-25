@@ -45,3 +45,29 @@ Packaging only; the beacon's behaviour is unchanged (its code stays for the node
 - mdma-library's INSTALL creates `/music/by-artist`. `/music/downloads` is already created by mdma-bandcamp's INSTALL (its staging directory), so it stays there. Revision 2.
 - stage5's run script is the constant `PIPEWIRE_RUN_SCRIPT`; the test `pipewire_run_script_matches_the_one_mdma_audio_ships` compares it with the packaged file (`include_str!`), so the two can't drift until S2.
 - `/etc/sv/pipewire/run` goes from no xbps owner to mdma-audio. xbps 0.60.6, tried locally on a rootdir (not a Pi), overwrites an existing unowned file silently on install (it is not a `conf_files` entry, so no `.new-…`). The beacon then writes the same bytes. Removing mdma-audio now removes the file, so its new REMOVE drops the `/var/service/pipewire` and `/var/service/mdma-audio` links (not on an update), as mdma-admin's does. devops checks the upgrade on stage2.
+
+## S2 built (2026-12-25, `feature/node-profiles`, not merged)
+
+Node profiles, ADR-071 (proposed; decided points are Joakim's, 984, 986, 1044).
+
+- Format: `/usr/share/beacon/profiles.d/<name>.toml` with `packages` (required), `services`, `repository` (written as `/etc/xbps.d/10-<name>.conf`), `[[optional_package]]` (`name`, `checked` for pre-checked, `services` enabled only when chosen) and `[[user]]` (`name`, `groups`, `shell`). Unknown fields are refused. No hostname, no partitions yet (S3: a `[[partition]]` table).
+- The new srcpkg `mdma-node-profile` (data only: `config_only=yes`, and the new `no_service=yes`) ships `mdma.toml`. `beacon` depends on it (revision 2).
+- The pure component `node_profile` parses into typed names, merges profiles (order-independent) and refuses: zero profiles, one profile twice, a user with other groups or shell, a package required in one profile and optional in another, an optional package declared differently. `select` turns the merge and the form's choice into a `NodeInstall`, and refuses a choice not offered.
+- The beacon reads `profiles.d` at runtime (`--profiles-dir`, default `/usr/share/beacon/profiles.d`). Without a usable profile the page shows why and no form; a post is refused before any stage runs and before the drives are read. The form offers each optional package as a checkbox; the wipe override re-posts the choice. `build_provisioning_plan` and stage 5 take the `NodeInstall` as an argument.
+- Stage 5 names no MDMA package, service, user, path or repository (a test reads its source). It keeps the base system: `admin`, the Void base packages and the base services (`agetty-ttyAMA10`, `socklog-unix`, `sshd`, `dhcpcd`, `dbus`, `avahi-daemon`, `wpa_supplicant` with wifi).
+- Tests in memory: `mdma.toml` with the defaults gives exactly the former `TARGET_PACKAGES`, services, `useradd` lines and `10-mdma.conf` (captured as literals before the constants were deleted); unchecking bandcamp drops its package and service.
+- Removed from the beacon, each now in a package: `setup_pipewire_service` (mdma-audio's `files/rootfs/etc/sv/pipewire/run`, 0755, and its INSTALL's wireplumber drop-in; S1's drift test went with the constant), `setup_music_directory` (`/music/inbox` and `/music/by-artist` by mdma-library's INSTALL, `/music/downloads` and `/music/inbox` by mdma-bandcamp's, chowned there), `seed_bandcamp_config` (mdma-bandcamp's INSTALL), and the `/var/log/<package>` directories (every MDMA package's INSTALL makes its own). Without bandcamp chosen there is no `/music/downloads`; nothing else uses it.
+- `verify-packages.sh` fails when `beacon` depends on no package with a profile; the SD image build fails when its rootfs has no profile.
+- Later slice, not done: `welcome-to-mdma` as a build parameter of the beacon image.
+
+After review (same branch):
+
+- The beacon's self-update updates `beacon` and every installed package owning a file in `profiles.d` (`xbps-query -o`), so an SD card gets a newer profile; the dry run notices a profile-only update. Tested in memory through the `Host` seam of `network_fallback`.
+- mdma-audio's WirePlumber drop-in link and mdma-bandcamp's default `bandcamp.conf` copy now exit 1 with a message on failure (no other INSTALL exited nonzero before; they warn as `<package>: ...` on stderr, which these follow). Revisions: mdma-audio 3, mdma-bandcamp 2. #281's chown is unchanged. mdma-playback's INSTALL still has its own, redundant, `|| true` copy of the WirePlumber link.
+- `admin` is reserved at merge (`merge(profiles, reserved)`), shown on the index page; stage 5's check is gone.
+- A refused POST answers with an error status: no profile 503, drives changed or layout refused 409.
+
+Later slices:
+
+- S3: partitions in the profile, and the removal of the MDMA-303 layout (986): `UnitType::Mdma303` (`types.rs`), its arm in `stage1_validate.rs:32` and its layout in `stage2_partition.rs:629`.
+- S4: when provisioning stage2 (`mdma-stage2.local`), its log must show the packages' INSTALL lines running in the chroot (the pipewire service, the WirePlumber link, `/music`, `bandcamp.conf`), since the beacon no longer does those steps itself.

@@ -14,6 +14,9 @@ pub struct Config {
 
     /// Path to the live log file tailed by the SSE /stream endpoint
     pub log_file: PathBuf,
+
+    /// Directory of the installed node profiles (ADR-071)
+    pub profiles_dir: PathBuf,
 }
 
 /// MDMA Beacon - System Provisioning Tool
@@ -43,6 +46,12 @@ pub struct CliArgs {
     /// Override in development with e.g. --log-file /tmp/beacon.log
     #[arg(long, default_value = "/var/log/beacon/current")]
     pub log_file: PathBuf,
+
+    /// Directory of the installed node profiles: what a provisioned node gets (ADR-071).
+    ///
+    /// Defaults to /usr/share/beacon/profiles.d (shipped by packages such as mdma-node-profile).
+    #[arg(long, default_value = crate::node_profiles::PROFILES_DIR)]
+    pub profiles_dir: PathBuf,
 }
 
 impl Config {
@@ -68,6 +77,7 @@ impl Config {
             port,
             execution_mode,
             log_file: args.log_file,
+            profiles_dir: args.profiles_dir,
         }
     }
 
@@ -88,6 +98,7 @@ mod tests {
             apply: false,
             check: false,
             log_file: PathBuf::from("/var/log/beacon/current"),
+            profiles_dir: PathBuf::from(crate::node_profiles::PROFILES_DIR),
         }
     }
 
@@ -139,6 +150,15 @@ mod tests {
         };
         let config = Config::from_args(args);
         assert_eq!(config.log_file, PathBuf::from("/tmp/test.log"));
+    }
+
+    #[test]
+    fn default_profiles_dir_is_where_the_packages_put_them() {
+        let config = Config::from_args(CliArgs::parse_from(["beacon"]));
+        assert_eq!(
+            config.profiles_dir,
+            PathBuf::from("/usr/share/beacon/profiles.d")
+        );
     }
 
     #[test]
