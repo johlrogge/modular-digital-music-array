@@ -122,7 +122,7 @@ export type Effect =
   | { readonly type: "queue"; readonly key: RowKey; readonly quick: QuickId; readonly track: ApiTrack; readonly busy: boolean }
   | { readonly type: "mark"; readonly track: ApiTrack; readonly mark: string; readonly on: boolean }
   | { readonly type: "preview"; readonly track: ApiTrack }
-  | { readonly type: "editor"; readonly at: number; readonly track: ApiTrack };
+  | { readonly type: "editor"; readonly key: RowKey; readonly track: ApiTrack };
 
 export function initial(synced: Synced, widths: Readonly<Record<string, number>>): Step<State, Effect> {
   const state: State = {
@@ -169,8 +169,11 @@ export function clearAsk(count: number): { readonly title: string; readonly text
   return { title: "Clear Up next?", text: "This removes " + plural(count, "song") + " from Up next.", ok: "Clear" };
 }
 
-/** The edit that clears `queue`. */
-const clearEdit = (queue: readonly string[]): Effect => ({ type: "edit", expect: queue, next: [], label: "Cleared Up next" });
+/** An Up next edit, and the sentence its Undo toast says. */
+export type Edit = Extract<Effect, { readonly type: "edit" }>;
+
+/** The edit that clears `queue`: the panels' Clear and the queue view's (queue.js). */
+export const clearEdit = (queue: readonly string[]): Edit => ({ type: "edit", expect: queue, next: [], label: "Cleared Up next" });
 
 /** The Up next edits a row's menu offers, after the track's own items: Move to next, Remove, and the moves a step up or down. */
 export function menuEntries(queue: readonly string[], at: number): MenuEntry[] {
@@ -208,6 +211,8 @@ export function update(state: State, action: Action): Step<State, Effect> {
       // A second pointer is ignored, and so is a list that can't be reordered now.
       if (state.drag || !reorderAllowed({ count: state.queue.length, filtered: false }) || atOf(action.key) < 0) return none(state);
       return none({ ...state, drag: dragBegan(action.key, action.pointerId, action.y) });
+    case "row-pressed":
+      return none(state.swiped ? { ...state, swiped: false } : state);
     case "row-drag-cancelled":
       return none(state.drag?.key === action.key ? { ...state, drag: null } : state);
     case "row-drag-moved":
@@ -321,7 +326,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
         case "preview":
           return doing(state, { type: "preview", track });
         case "edit":
-          return doing(state, { type: "editor", at, track });
+          return doing(state, { type: "editor", key: action.key, track });
         case "mark":
           return flip(act.mark);
         case "move":
@@ -361,6 +366,7 @@ function list(s: State): View<Action> {
     macros: s.macros,
     measure: true, // a drag's drop place reads the rows' heights
     dragging: s.drag !== null,
+    settling: s.swiped,
     count: n,
   };
   const drawn = Math.min(n, s.shown);
@@ -445,11 +451,17 @@ export interface World {
   readonly node: Node;
 }
 
-/** The row at `at` drawn in `box`, and its menu button. */
-function drawnRow(box: HTMLElement, at: number): { row: HTMLElement; more: HTMLElement } {
-  const row = box.querySelector<HTMLElement>('li[data-at="' + at + '"] .trow');
+/**
+ * The row drawn in `box` for `key` (`hash#nth`: the nth drawn row of that track, as lists.js rowsOfKey
+ * finds a row), and its menu button. By key, not by index: the state may already hold an Up next the
+ * last draw hasn't drawn.
+ */
+function drawnRow(box: HTMLElement, key: RowKey): { row: HTMLElement; more: HTMLElement } {
+  const cut = key.lastIndexOf("#");
+  const [hash, nth] = [key.slice(0, cut), Number(key.slice(cut + 1))];
+  const row = [...box.querySelectorAll<HTMLElement>(".trow[data-mid]")].filter((r) => r.dataset.mid === hash)[nth];
   const more = row?.querySelector<HTMLElement>('button[aria-haspopup="menu"]');
-  if (!row || !more) throw new Error("Up next: no row drawn at " + at);
+  if (!row || !more) throw new Error("Up next: no row drawn for " + key);
   return { row, more };
 }
 
@@ -472,9 +484,16 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
           break;
         }
         case "menu": {
-          const { row, more } = drawnRow(box, effect.at);
-          const extra = effect.extra.map((e) => [e.icon, e.label, () => dispatch(e.act)] as const);
-          node.menu(effect.compact ? row : more, effect.track, extra, () => dispatch({ type: "menu-closed", key: effect.key }));
+          const closed = () => dispatch({ type: "menu-closed", key: effect.key });
+          try {
+            const { row, more } = drawnRow(box, effect.key);
+            const extra = effect.extra.map((e) => [e.icon, e.label, () => dispatch(e.act)] as const);
+            node.menu(effect.compact ? row : more, effect.track, extra, closed);
+          } catch (error) {
+            // No menu opened: the row isn't marked open, and the fault is said.
+            fail(error);
+            closed();
+          }
           break;
         }
         case "queue": {
@@ -490,7 +509,11 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
           node.preview(effect.track);
           break;
         case "editor":
-          node.editor(drawnRow(box, effect.at).row, effect.track);
+          try {
+            node.editor(drawnRow(box, effect.key).row, effect.track);
+          } catch (error) {
+            fail(error);
+          }
           break;
       }
     },

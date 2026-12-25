@@ -545,6 +545,20 @@ Deno.test("update: a moved anchor moves the menu; none in its place closes it; a
   assertEquals(update(open, { type: "moved", id: 7, anchor: null }).state === open, true);
 });
 
+Deno.test("update: an anchor that draws its own mark is never written: no anchor effect on open, choice, move or close", () => {
+  const item: Entry = { icon: null, label: "x", fn: () => {}, cls: null, disabled: false, busy: false };
+  const anchor = { isConnected: true, focus: () => {}, classList: { toggle: () => true } };
+  const twin = { ...anchor };
+  const menu: MenuAsk = { ...MENU, entries: [item], back: { opener: anchor, home: null }, anchor, drawsMark: true };
+  const types = (effects: readonly Effect[]) => effects.map((e) => e.type);
+  const open = opened(INIT, menu);
+  const moved = update(open.state, { type: "moved", id: 0, anchor: twin });
+  const chosen = update(moved.state, { type: "chosen", id: 0, at: 0 });
+  const closed = update(opened(INIT, menu).state, { type: "menuClosed", id: 0 });
+  assertEquals([types(open.effects), types(moved.effects), types(chosen.effects), types(closed.effects)], [[], [], ["focus", "call"], ["focus"]]);
+  assertEquals(moved.state.menu?.anchor === twin, true); // it still follows its anchor
+});
+
 Deno.test("escape: closes the menu first, then the top confirm", () => {
   const both = opened(asked(INIT, ASK).state, MENU).state;
   assertEquals(escape(both), { type: "menuClosed", id: 1 });

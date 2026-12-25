@@ -562,3 +562,53 @@ Deno.test("near the panel's bottom a drag scrolls it, and the row lands as far a
     scroller.scrollTop = 0;
   });
 });
+
+/* ------------------------------------------------------------ what is utsikt's stays utsikt's */
+
+Deno.test("a mouse press after a touch swipe ends it: the click opens the menu, a mouse captures nothing", async () => {
+  await withNode({ status: 200, body: { queue: [A, B, C], previous: [A, B, C] } }, async (node) => {
+    queued([A, B, C]);
+    const row = rowAt(1)!;
+    row.pointer("pointerdown", touch(300));
+    row.pointer("pointermove", touch(250));
+    row.pointer("pointerup", touch(250)); // a short swipe: no click comes after it
+    doc.animate();
+    const li = row.closest("li")!;
+    li.pointer("pointerdown", { pointerType: "mouse", pointerId: 3, clientX: 10 });
+    const captured = [li.captured, row.captured];
+    li.pointer("pointerup", { pointerType: "mouse", pointerId: 3, clientX: 10 });
+    row.click();
+    doc.animate();
+    await settle();
+    assertEquals([edits(node), captured, doc.querySelector("#menu") !== null], [[], [null, null], true]);
+    core.closeMenu();
+    doc.animate();
+  });
+});
+
+Deno.test("the panel's Tab stop is the row's own: lists.js writes no tabindex or _rove on it, and j from the bare page enters at it", () => {
+  queued([A, B, C]);
+  const ul = panel.querySelector("ul.trows")!;
+  const tabs = () => panel.querySelectorAll(".trow").map((r) => r.getAttribute("tabindex"));
+  const drawn = tabs();
+  rowAt(2)!.focus();
+  const unwritten = [tabs(), "_rove" in ul]; // before the draw the focus asks for: lists.js wrote nothing
+  doc.animate();
+  assertEquals([unwritten, tabs()], [[drawn, false], ["-1", "-1", "0"]]);
+  doc.activeElement = null;
+  doc.press("j");
+  assertEquals(active() === rowAt(2), true);
+  doc.activeElement = null;
+});
+
+Deno.test("a menu opened before the draw catches up opens at the track's row, found by key, not by an index the draw hasn't drawn", () => {
+  queued([A, B]);
+  (core.store.player as { queue: string[] }).queue = [C, A, B];
+  core.emit("queue"); // the state has [C, A, B]; the page still shows [A, B]
+  rowAt(1)!.querySelector(MENU_BUTTON)!.click(); // B, at 2 in the state, at 1 on the page
+  doc.animate();
+  const menu = doc.querySelector("#menu");
+  assertEquals([menu !== null, menu?.querySelector(".t")?.textContent, rowAt(2)!.dataset.mid, rowAt(2)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, "Song b", B, true]);
+  core.closeMenu();
+  doc.animate();
+});

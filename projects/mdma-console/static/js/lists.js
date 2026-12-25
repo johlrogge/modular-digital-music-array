@@ -656,6 +656,7 @@ function resolvedRow(t, opts, index) {
  */
 export function pagedList(container, tracks, opts = {}) {
   const ul = h("ul", { class: "trows" });
+  ownLists.add(ul); // its Tab stop is setRove's to keep; an utsikt list draws its own (trackRow.ts)
   const more = h("div", { class: "loadmore" });
   container.appendChild(ul);
   container.appendChild(more);
@@ -874,6 +875,9 @@ export function setRove(row) {
   ul._rove = row;
 }
 
+/** The ul.trows that pagedList made: the lists whose rows setRove may write on. An utsikt list draws its own tabindex. */
+const ownLists = new WeakSet();
+
 /** The list the focus was last in: where j/k/g/G begin from the bare page. */
 let lastList = null;
 
@@ -912,7 +916,9 @@ function rowNav(e) {
   const rows = shownRows(list);
   const last = rows.length - 1;
   let to;
-  if (step) to = cur ? rows[Math.max(0, Math.min(last, rows.indexOf(cur) + step))] : rows.includes(list._rove) ? list._rove : rows[0];
+  // From the bare page, the list's Tab stop as drawn (rowRove reads it the same way), whoever drew it.
+  const stop = rows.find((r) => r.getAttribute("tabindex") === "0");
+  if (step) to = cur ? rows[Math.max(0, Math.min(last, rows.indexOf(cur) + step))] : stop || rows[0];
   else to = first ? rows[0] : rows[last];
   if (!to) return;
   e.preventDefault();
@@ -927,8 +933,8 @@ export function init() {
   document.addEventListener("focusin", (e) => {
     const r = e.target.closest && e.target.closest(NAV);
     if (!r) return;
-    setRove(r);
     lastList = r.closest("ul.trows");
+    if (ownLists.has(lastList)) setRove(r); // an utsikt list's rows say it themselves (row-focus)
   });
 }
 

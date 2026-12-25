@@ -145,6 +145,7 @@ function ctxOf(c: Case): ListCtx {
     measure: false,
     count: c.hashes.length,
     dragging: false,
+    settling: false,
   };
 }
 

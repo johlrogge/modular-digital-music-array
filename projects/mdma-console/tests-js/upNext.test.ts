@@ -3,7 +3,8 @@
 // Up next's panel (upNext.ts) as a pure update: what each action makes of the state and which effects
 // it asks for. The panel on a page, with its rows, menus, Clear and swipes, is queueRows.test.ts.
 import { assertEquals } from "./fakeNode.ts";
-import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update } from "../static/js/upNext.ts";
+import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update, upNextPanel } from "../static/js/upNext.ts";
+import { Browser } from "./fakeBrowser.ts";
 import { dragBegan, dropAt, rowKeys, swipeBegan, swipeEnd, swipeMoved, swipeShown } from "../static/js/trackRow.ts";
 import type { ApiTrack } from "../types/api.d.ts";
 
@@ -159,6 +160,30 @@ Deno.test("the end of the list coming into view draws 60 rows more", () => {
   const many = Array.from({ length: 130 }, () => A);
   const s = start(many);
   assertEquals([s.shown, after(s, { type: "more" }).state.shown, after(s, { type: "more" }, { type: "more" }).state.shown], [60, 120, 180]);
+});
+
+Deno.test("a menu that fails to open is reported, and its row is not left open", () => {
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const frames: (() => void)[] = [];
+  const flush = () => frames.splice(0).forEach((f) => f());
+  const reports: unknown[] = [];
+  const fails = () => {
+    throw new Error("no menu");
+  };
+  upNextPanel(box as unknown as HTMLElement, synced([A, B]), {}, {
+    doc,
+    schedule: (draw) => frames.push(draw),
+    report: (error) => reports.push(error),
+    confirm: () => {},
+    node: { edit: () => Promise.resolve(), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: fails },
+  });
+  flush();
+  const row = box.querySelectorAll(".trow")[1]!;
+  row.querySelector('button[aria-haspopup="menu"]')!.click();
+  flush();
+  assertEquals([reports.map((e) => (e as Error).message), row.classList.contains("sel")], [["no menu"], false]);
 });
 
 Deno.test("a dragged row lands after every other row whose middle its own passed, by the pointer and the scroll, rows of any height", () => {

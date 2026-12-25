@@ -15,7 +15,7 @@ import { historyLoader, historyRows, playedText, startedAPlay } from "./historyL
 import { parseWidths, reorderAllowed, widthsKey } from "./trackListLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 import { browserStorage } from "./storage.js";
-import { clearAsk, LIST_ID, upNextPanel } from "./upNext.js";
+import { clearAsk, clearEdit, LIST_ID, upNextPanel } from "./upNext.js";
 
 const KEY = "queue"; // the Up next view's key in store.nb
 
@@ -189,7 +189,8 @@ function historySection() {
 function clearQueue() {
   const snap = store.player.queue.slice();
   if (!snap.length) return;
-  const go = () => edit(snap, [], "Cleared Up next");
+  const cleared = clearEdit(snap);
+  const go = () => edit(snap, cleared.next.slice(), cleared.label);
   const ask = clearAsk(snap.length);
   if (ask) confirmDlg(ask.title, ask.text, ask.ok, go);
   else go();
@@ -227,7 +228,8 @@ const panelNode = {
   mark: (t, mark, on) => (on ? actions.mark : actions.unmark)(t.hash, trackTitle(t), mark),
   preview: (t) => previewAction(t).run(),
   editor: (row, t) => editFrom(row, t),
-  menu: (anchor, t, extra, onClose) => trackMenu(anchor, t, extra.map((e) => [...e]), { onClose }),
+  // The row draws its own `opening` mark (trackRow.ts): the overlay layer leaves its class alone.
+  menu: (anchor, t, extra, onClose) => trackMenu(anchor, t, extra.map((e) => [...e]), { onClose, drawsMark: true }),
 };
 
 /** Each [data-queue] panel, and the dispatch of the utsikt App that draws it. */

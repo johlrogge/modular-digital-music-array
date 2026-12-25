@@ -77,7 +77,9 @@ export type RowAct =
   /** The browser took the pointer, or the handle lost it: the drag ends with no move. */
   | { readonly type: "row-drag-dropped"; readonly key: RowKey; readonly pointerId: number }
   /** Esc: the drag ends with no move. */
-  | { readonly type: "row-drag-cancelled"; readonly key: RowKey };
+  | { readonly type: "row-drag-cancelled"; readonly key: RowKey }
+  /** A press of any pointer on the row while a gesture settles: the next click is a click again. */
+  | { readonly type: "row-pressed"; readonly key: RowKey };
 
 /** A swipe on a row, from the page's state: how far it is (px, in the swipe's direction), and whether letting go commits. */
 export interface RowSwipe {
@@ -226,6 +228,8 @@ export interface ListCtx {
   readonly count: number;
   /** A drag is under way in the list: no handle starts another (a second pointer captures nothing). */
   readonly dragging: boolean;
+  /** A swipe or a drag just ended: the browser's click after it is ignored, and any press says it is over (row-pressed). */
+  readonly settling: boolean;
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
@@ -487,6 +491,8 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       ...(cls ? { class: cls } : {}),
       // Esc cancels the drag: the dragged row is a gesture on utsikt's overlay stack, which keeps its node.
       overlay: r.dragging ? { kind: "gesture", close: { type: "row-drag-cancelled", key } } : undefined,
+      // The li captures nothing: a mouse press here leaves the click to the button it is on.
+      on: { pointerdown: () => (c.settling ? { type: "row-pressed", key } : null) },
       ...(c.measure ? { watch: { resized: (size) => ({ type: "row-resized", key, height: size.height }) } } : {}),
     },
     v("div", { class: "swipe" + (c.quick.dir === "left" ? " left" : "") + (r.swipe?.armed ? " armed" : ""), "aria-hidden": "true" }, icon(c.quick.icon), c.quick.label),
