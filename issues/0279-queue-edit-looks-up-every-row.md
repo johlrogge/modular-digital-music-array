@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 ---
 
 # An Up next edit asks the library about every row, one request each
