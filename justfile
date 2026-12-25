@@ -100,13 +100,15 @@ console-js-check:
 console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags)
     #!/usr/bin/env bash
     set -euo pipefail
-    chromium="${MDMA_CHROMIUM:-$(command -v chromium || true)}"
-    if [ -z "$chromium" ]; then echo "error: no chromium on PATH (or set MDMA_CHROMIUM to a Chromium binary)" >&2; exit 1; fi
+    # devenv.nix's chromium, not whatever the host has installed.
+    chromium="${DEVENV_PROFILE:-}/bin/chromium"
+    if [ -z "${DEVENV_PROFILE:-}" ] || [ ! -x "$chromium" ]; then echo "error: no chromium from devenv.nix: run this in the devenv shell (devenv shell -- just console-measure-upnext …)" >&2; exit 1; fi
     out="$PWD/target/measure"
+    tmp="${TMPDIR:-/tmp}"
     mkdir -p "$out"
     MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
-        --allow-net={{host}},127.0.0.1 --allow-run="$chromium" --allow-env=MDMA_CHROMIUM \
-        --allow-read="$out" --allow-write="$out" \
+        --allow-net={{host}},127.0.0.1 --allow-run="$chromium" --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
+        --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
         projects/mdma-console/measure/upnext.ts measure {{quote(host)}} {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
 # Compare two Up next measurements (console-measure-upnext's JSON files): median and p95 of each, b's p95 over a's

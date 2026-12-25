@@ -41,6 +41,8 @@ in
     xorg.libXcursor
     xorg.libXi
     xorg.libXrandr
+    # Headless browser for `just console-measure-upnext` (#274): driven over DevTools from Deno.
+    chromium
   ];
 
   # Pi service sockets — available in every devenv shell automatically
