@@ -763,6 +763,23 @@ async fn install_mdma_packages(mount_root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The pipewire runit run script: private session D-Bus + direct exec
+/// (runit-trackable). mdma-audio also ships it as `/etc/sv/pipewire/run`
+/// (`void-packages/srcpkgs/mdma-audio/files/rootfs/etc/sv/pipewire/run`); a test
+/// keeps the two equal until the beacon stops writing it (#276, S2).
+const PIPEWIRE_RUN_SCRIPT: &str = r#"#!/bin/sh
+exec 2>&1
+! [ -d /run/pipewire ] && install -m 755 -g _pipewire -o _pipewire -d /run/pipewire
+umask 002
+export PIPEWIRE_RUNTIME_DIR=/run/pipewire
+export XDG_STATE_HOME=/var/lib
+# Start private session D-Bus so WirePlumber can enumerate ALSA devices.
+# --fork means dbus-daemon daemonizes; pipewire is exec'd directly so runit
+# tracks the pipewire PID (not a dbus-run-session wrapper that would fork it).
+export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --print-address --fork 2>/dev/null)
+exec chpst -P -u _pipewire:_pipewire:audio:video pipewire
+"#;
+
 /// Set up pipewire as a system runit service.
 ///
 /// Void's pipewire package ships a service example under
@@ -789,23 +806,12 @@ async fn setup_pipewire_service(mount_root: &Path) -> Result<()> {
     })?;
 
     // Write fixed run script: private session D-Bus + direct exec (runit-trackable)
-    let run_script = r#"#!/bin/sh
-exec 2>&1
-! [ -d /run/pipewire ] && install -m 755 -g _pipewire -o _pipewire -d /run/pipewire
-umask 002
-export PIPEWIRE_RUNTIME_DIR=/run/pipewire
-export XDG_STATE_HOME=/var/lib
-# Start private session D-Bus so WirePlumber can enumerate ALSA devices.
-# --fork means dbus-daemon daemonizes; pipewire is exec'd directly so runit
-# tracks the pipewire PID (not a dbus-run-session wrapper that would fork it).
-export DBUS_SESSION_BUS_ADDRESS=$(dbus-daemon --session --print-address --fork 2>/dev/null)
-exec chpst -P -u _pipewire:_pipewire:audio:video pipewire
-"#;
-
     let run_path = sv_pipewire.join("run");
-    tokio::fs::write(&run_path, run_script).await.map_err(|e| {
-        BeaconError::Provisioning(format!("Failed to write {}: {}", run_path.display(), e))
-    })?;
+    tokio::fs::write(&run_path, PIPEWIRE_RUN_SCRIPT)
+        .await
+        .map_err(|e| {
+            BeaconError::Provisioning(format!("Failed to write {}: {}", run_path.display(), e))
+        })?;
 
     // Make run executable
     let output = Command::new("chmod")
@@ -1555,7 +1561,8 @@ mod tests {
     use super::{
         boot_cmdline_path, classify, ensure_boot_config_pcie_gen1, ensure_pcie_gen1,
         header_is_applicable, rewrite_boot_file, rewrite_cmdline, root_device, write_boot_cmdline,
-        IfMissing, Line, MountPoint, Partition, Rewritten, MUSIC_CHOWN_PATHS, TARGET_PACKAGES,
+        IfMissing, Line, MountPoint, Partition, Rewritten, MUSIC_CHOWN_PATHS, PIPEWIRE_RUN_SCRIPT,
+        TARGET_PACKAGES,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -2992,6 +2999,15 @@ mod tests {
         ];
         assert_eq!(root_device(&parts).expect("root"), "/dev/nvme0n1p2");
         assert!(root_device(&parts[..1]).is_err());
+    }
+
+    #[test]
+    fn pipewire_run_script_matches_the_one_mdma_audio_ships() {
+        let packaged = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../void-packages/srcpkgs/mdma-audio/files/rootfs/etc/sv/pipewire/run"
+        ));
+        assert_eq!(PIPEWIRE_RUN_SCRIPT, packaged);
     }
 
     #[test]
