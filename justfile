@@ -397,6 +397,7 @@ ci-simulate:
     just console-js-check
     just test-baseline-script-test
     just installer-test
+    just node-address-test
     just console-ext-package-test
     just pkg-verify-static
     just pkg-build-all
