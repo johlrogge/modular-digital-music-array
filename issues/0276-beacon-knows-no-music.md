@@ -71,3 +71,5 @@ Later slices:
 
 - S3: partitions in the profile, and the removal of the MDMA-303 layout (986): `UnitType::Mdma303` (`types.rs`), its arm in `stage1_validate.rs:32` and its layout in `stage2_partition.rs:629`.
 - S4: when provisioning stage2 (`mdma-stage2.local`), its log must show the packages' INSTALL lines running in the chroot (the pipewire service, the WirePlumber link, `/music`, `bandcamp.conf`), since the beacon no longer does those steps itself.
+
+S2 merged (2026-12-25, develop 2eeaf642). For S4 to check on a card, from the review (read in the xbps source, not run on 0.60): the exit status of `xbps-query -o '<dir>/*'` when nothing matches, and of `xbps-install -n -u beacon <profile packages>` when all are up to date (`mdma-pkg` documents 17 for `-un` with nothing to do; if named targets also give 17, "up to date" would read as "Update check failed"). A failed INSTALL on a field node: #282.
