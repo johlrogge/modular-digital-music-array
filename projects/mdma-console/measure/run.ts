@@ -15,6 +15,7 @@ import {
   refusals,
   type Edit,
   lateEdit,
+  missedEdit,
   restoreFrom,
   type Result,
   sameQueue,
@@ -189,7 +190,7 @@ async function measureReached(env: Reached): Promise<Result | null> {
     for (const n of lengths(catalogue.length)) {
       const now = playbackRefusals(await player(env));
       if (now.length) throw new Error("stopped before " + n + " rows: " + now.join("; "));
-      series.push(...(await measureLength(env, page, known, catalogue, n)));
+      await measureLength(env, page, known, catalogue, n, series);
     }
   } catch (e) {
     failure = e;
@@ -218,7 +219,8 @@ async function through(known: Known, edit: Edit, what: string, go: () => Promise
   known.pending = edit;
   // Kept pending when it fails: a failed answer (a 502 after the node replaced the queue) may hide an edit that landed.
   const a = await go();
-  if (!a.ok || !sameQueue(a.queue, edit.next)) throw new Error(what + " did not land: the console's Up next has " + a.queue.length + " rows, expected " + edit.next.length);
+  const missed = missedEdit(a.ok, a.queue, edit);
+  if (missed) throw new Error(what + " did not land: " + missed);
   known.queue = edit.next;
   known.pending = null;
   return a;
@@ -234,13 +236,13 @@ const drawn = (d: Drawn, what: string): number => {
   return d.ms;
 };
 
-async function measureLength(env: Reached, page: Driver, known: Known, catalogue: Hash[], n: number): Promise<Series[]> {
+/** Measure every scenario at `n` rows, each one's samples added to `series` as it ends: a failure later keeps them (the partial file). */
+async function measureLength(env: Reached, page: Driver, known: Known, catalogue: Hash[], n: number, series: Series[]): Promise<void> {
   const base = fill(catalogue, n);
   env.log("Up next: " + n + " rows");
   const filling = { expect: known.queue, next: base };
   await through(known, filling, "the fill to " + n, () => page.edit(filling.expect, filling.next));
   await page.calm();
-  const series: Series[] = [];
   const total = env.warmups + env.runs;
   const run = async (scenario: Scenario, once: (r: number) => Promise<number>) => {
     const ms: number[] = [];
@@ -270,7 +272,6 @@ async function measureLength(env: Reached, page: Driver, known: Known, catalogue
     const what = "Alt+" + m.key + " on row " + m.at;
     return timed(await through(known, m, what, () => page.altMove(m.at, m.key)), what);
   });
-  return series;
 }
 
 /**

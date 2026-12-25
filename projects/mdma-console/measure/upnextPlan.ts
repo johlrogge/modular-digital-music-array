@@ -144,6 +144,49 @@ export function lateEdit(live: Hash[], pending: Edit): "landed" | "not yet" | "o
 
 export const sameQueue = (a: Hash[], b: Hash[]): boolean => a.length === b.length && a.every((h, i) => h === b[i]);
 
+/** `n` rows, in words. */
+const rowCount = (n: number) => (n === 1 ? "1 row" : n + " rows");
+
+/** A hash as the messages name it: its first 8 hex digits. */
+const shortHash = (h: Hash) => h.replace(/^sha256:/, "").slice(0, 8);
+
+/** At most this many rows are named where a queue differs from the one expected. */
+const NAMED_ROWS = 3;
+
+/**
+ * How `got` differs from `want`, in words: the rows from the first that differs (at most NAMED_ROWS
+ * of them, to the last that differs), what they hold and what was expected, and the lengths when
+ * they differ. "" when they are the same.
+ */
+export function queueDifference(got: Hash[], want: Hash[]): string {
+  if (sameQueue(got, want)) return "";
+  const length = got.length === want.length ? "" : rowCount(got.length) + " where " + want.length + " were expected";
+  let first = 0;
+  while (first < got.length && first < want.length && got[first] === want[first]) first++;
+  let last = Math.max(got.length, want.length) - 1;
+  while (last > first && got[last] === want[last]) last--;
+  const end = Math.min(last, first + NAMED_ROWS - 1);
+  const names = (q: Hash[]) => q.slice(first, end + 1).map(shortHash).join(", ") || "nothing";
+  const one = first === end;
+  const rows = (one ? "row " + first + " holds " : "rows " + first + "-" + end + " hold ") + names(got) + " where " + names(want) + (one ? " was" : " were") + " expected";
+  return [length, rows].filter(Boolean).join("; ");
+}
+
+/**
+ * Why an edit through the page did not land, or null when it did: the node took it (`ok`) and the
+ * page's Up next (`got`) is the edit's `next`. Says whether the node refused it, whether the page
+ * still holds the queue from before the edit, and how its Up next differs from the one expected.
+ */
+export function missedEdit(ok: boolean, got: Hash[], edit: Edit): string | null {
+  const landed = sameQueue(got, edit.next);
+  if (ok && landed) return null;
+  const refused = ok ? "" : "the node did not take it (no 2xx answer)";
+  const queue = landed
+    ? "though the console's Up next is the queue it asked for"
+    : "the console's Up next (" + rowCount(got.length) + ") " + (sameQueue(got, edit.expect) ? "is still the queue from before the edit" : "is neither the queue it asked for nor the one before it") + ": " + queueDifference(got, edit.next);
+  return [refused, queue].filter(Boolean).join(", ");
+}
+
 /* ------------------------------------------------------------ stats */
 
 export interface Summary {
