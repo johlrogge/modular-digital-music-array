@@ -12,6 +12,7 @@ import {
   oneRowTarget,
   playbackRefusals,
   type PlayerAnswer,
+  PLANS,
   refusals,
   type Edit,
   lateEdit,
@@ -19,19 +20,31 @@ import {
   restoreFrom,
   type Result,
   sameQueue,
+  sampleName,
   type Scenario,
   type Series,
+  type Target,
+  TARGETS,
 } from "./upnextPlan.ts";
 
-/** The console's page, as the run uses it. Every edit goes through the console's own actions.editQueue. */
+/**
+ * The console's page, as the run uses it. Every edit goes through the console's own
+ * actions.editQueue. Each sample ends once its target has drawn (probe.ts): it says whether its
+ * call changed the target (`changed`), and the run decides what that means (PLANS).
+ */
 export interface Driver {
   /** Wait until the page holds the catalogue and Up next; the console's asset tag. */
   ready(queueLength: number, catalogueLength: number): Promise<string>;
+  /**
+   * Put the page where `target` is measured (PLANS[target].place), and measure it from now on; a
+   * throw if it is not there. What it did that a user would not (null: nothing), for the log.
+   */
+  show(target: Target): Promise<string | null>;
   /** An edit, not timed (a fill). */
   edit(expect: Hash[], next: Hash[]): Promise<EditAnswer>;
-  /** An edit, timed from its answer to the next paint. */
+  /** An edit, timed from its answer until the target has drawn it. */
   timedEdit(expect: Hash[], next: Hash[]): Promise<EditAnswer>;
-  /** Alt+`key` on the row at `at`, timed as an edit. */
+  /** Alt+`key` on the target's row at `at`, timed as an edit. */
   altMove(at: number, key: "ArrowUp" | "ArrowDown"): Promise<EditAnswer>;
   firstDraw(): Promise<Drawn>;
   noChange(): Promise<Drawn>;
@@ -116,6 +129,7 @@ function bounded(env: Env, d: Driver): Driver {
   const b = <T>(what: string, p: () => Promise<T>) => within(p(), what, env.callTimeoutMs, env.clock, env.signal);
   return {
     ready: (q, c) => b("waiting for the page", () => d.ready(q, c)),
+    show: (t) => b("showing " + PLANS[t].name, () => d.show(t)),
     edit: (e, n) => b("an edit", () => d.edit(e, n)),
     timedEdit: (e, n) => b("a timed edit", () => d.timedEdit(e, n)),
     altMove: (at, key) => b("an Alt-move", () => d.altMove(at, key)),
@@ -187,6 +201,7 @@ async function measureReached(env: Reached): Promise<Result | null> {
     const page = bounded(env, browser.driver);
     asset = await page.ready(saved.length, catalogue.length);
     env.log("console asset " + asset + ", catalogue " + catalogue.length + " tracks");
+    sayNotApplicable(env);
     for (const n of lengths(catalogue.length)) {
       const now = playbackRefusals(await player(env));
       if (now.length) throw new Error("stopped before " + n + " rows: " + now.join("; "));
@@ -226,52 +241,87 @@ async function through(known: Known, edit: Edit, what: string, go: () => Promise
   return a;
 }
 
-const timed = (a: EditAnswer, what: string): number => {
-  if (a.ms === null) throw new Error(what + " landed but was not timed");
-  return a.ms;
-};
+/**
+ * What one sample gave: how long, whether its call changed the target, whether a frame callback it
+ * asked for ran, and for a draw whether Up next's first row was there.
+ */
+type Sampled = { ms: number | null; changed: boolean | null; framed: boolean | null; drew?: boolean };
 
-const drawn = (d: Drawn, what: string): number => {
-  if (!d.drew) throw new Error(what + " drew no Up next row");
-  return d.ms;
-};
+/**
+ * The sample's time, or a throw naming the sample (`name`, sampleName): an edit that was not timed,
+ * a draw that left no Up next row, or a call that changed nothing in its target where the plan says
+ * it must (PLANS[target].mayStayUnchanged): such a sample holds no draw of the target, so it is never
+ * kept, and never dropped either.
+ */
+function sampled(s: Sampled, target: Target, scenario: Scenario, name: string): number {
+  if (s.ms === null) throw new Error(name + " landed but was not timed");
+  if (s.drew === false) throw new Error(name + " drew no Up next row");
+  if (!s.changed && !PLANS[target].mayStayUnchanged.includes(scenario)) {
+    throw new Error(name + " changed nothing in " + PLANS[target].name + ": its call gave no DOM mutation there, so the sample holds no draw of it");
+  }
+  // A sample that may change nothing must still show that its redraw ran: a frame callback (utsikt's draw).
+  if (!s.changed && !s.framed) {
+    throw new Error(name + " changed nothing in " + PLANS[target].name + " and ran no frame callback: nothing shows that its redraw ran, so the sample holds no draw of it");
+  }
+  return s.ms;
+}
 
-/** Measure every scenario at `n` rows, each one's samples added to `series` as it ends: a failure later keeps them (the partial file). */
+/** Say once, before the first length, which scenarios a target leaves out and why. */
+function sayNotApplicable(env: Env): void {
+  for (const target of TARGETS) {
+    for (const [scenario, why] of Object.entries(PLANS[target].notApplicable)) env.log(target + " " + scenario + ": not measured: " + why);
+  }
+}
+
+/** Measure every target's scenarios at `n` rows, each one's samples added to `series` as it ends: a failure later keeps them (the partial file). */
 async function measureLength(env: Reached, page: Driver, known: Known, catalogue: Hash[], n: number, series: Series[]): Promise<void> {
   const base = fill(catalogue, n);
   env.log("Up next: " + n + " rows");
   const filling = { expect: known.queue, next: base };
   await through(known, filling, "the fill to " + n, () => page.edit(filling.expect, filling.next));
   await page.calm();
-  const total = env.warmups + env.runs;
-  const run = async (scenario: Scenario, once: (r: number) => Promise<number>) => {
-    const ms: number[] = [];
-    for (let r = 0; r < total; r++) {
-      if (env.signal.aborted) throw new Error("interrupted");
-      const v = await once(r);
-      if (r >= env.warmups) ms.push(v);
-      await page.calm();
-    }
-    series.push({ rows: n, scenario, ms });
-    env.log("  " + scenario + " done");
-  };
-  await run("first-draw", async () => drawn(await page.firstDraw(), "a first draw"));
-  await run("no-change", async () => drawn(await page.noChange(), "a no-change redraw"));
-  const { at, other } = oneRowTarget(base, catalogue);
-  const edits = oneRowEdits(base, at, other, total);
-  await run("one-row", async (r) => timed(await through(known, edits[r], "one-row change " + r, () => page.timedEdit(edits[r].expect, edits[r].next)), "one-row change " + r));
-  // An odd count of one-row changes leaves the row changed (its new hash may equal the top row's): back to the fill first.
-  if (!sameQueue(known.queue, base)) {
+  // The edits of each target start from the fill: an odd count of one-row changes or Alt-moves leaves Up next changed.
+  const toBase = async () => {
+    if (sameQueue(known.queue, base)) return;
     const back = { expect: known.queue, next: base };
     await through(known, back, "the return to the fill", () => page.edit(back.expect, back.next));
     await page.calm();
-  }
+  };
+  const total = env.warmups + env.runs;
+  const { at, other } = oneRowTarget(base, catalogue);
+  const edits = oneRowEdits(base, at, other, total);
   const moves = altMoves(base, total);
-  await run("alt-move", async (r) => {
-    const m = moves[r];
-    const what = "Alt+" + m.key + " on row " + m.at;
-    return timed(await through(known, m, what, () => page.altMove(m.at, m.key)), what);
-  });
+  for (const target of TARGETS) {
+    const plan = PLANS[target];
+    const note = await page.show(target);
+    if (note) env.log("  " + target + ": " + note);
+    await page.calm();
+    const run = async (scenario: Scenario, once: (r: number) => Promise<Sampled>) => {
+      const ms: number[] = [];
+      for (let r = 0; r < total; r++) {
+        if (env.signal.aborted) throw new Error("interrupted");
+        const v = sampled(await once(r), target, scenario, sampleName(target, scenario, r, env.warmups, env.runs));
+        if (r >= env.warmups) ms.push(v);
+        await page.calm();
+      }
+      series.push({ target, rows: n, scenario, ms });
+      env.log("  " + target + " " + scenario + " done");
+    };
+    for (const scenario of plan.scenarios) {
+      if (scenario === "first-draw") await run(scenario, () => page.firstDraw());
+      else if (scenario === "no-change") await run(scenario, () => page.noChange());
+      else if (scenario === "one-row") {
+        await toBase();
+        await run(scenario, (r) => through(known, edits[r], "one-row change " + r, () => page.timedEdit(edits[r].expect, edits[r].next)));
+      } else if (scenario === "alt-move") {
+        await toBase();
+        await run(scenario, (r) => {
+          const m = moves[r];
+          return through(known, m, "Alt+" + m.key + " on row " + m.at, () => page.altMove(m.at, m.key));
+        });
+      }
+    }
+  }
 }
 
 /**

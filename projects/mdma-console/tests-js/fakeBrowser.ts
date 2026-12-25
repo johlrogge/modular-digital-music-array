@@ -2,7 +2,10 @@
 // rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
 // [attr], [attr="value"] and :focus-within, joined by spaces or listed with commas. Nothing is laid out
 // (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
-// (MutationObserver) are told by `mutated()`, as a browser would after a change.
+// (MutationObserver) are told by `mutated()`, as a browser would after a change. Installed with
+// `{ mutations: "recorded" }`, a MutationObserver is told of the changes under the node it observes
+// instead, as a browser does (in a microtask after the change): a child added or removed, an
+// attribute set or removed, a text's data. A style property set is not one (it is no attribute here).
 import { FakeDocument, FakeElement, FakeStyle, FakeText } from "./ui/dom.ts";
 
 /** utsikt's custom properties, plus the plain ones (`opacity`, `transform`) the DOM-world rows write. */
@@ -48,6 +51,19 @@ const camel = (name: string) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCas
 const kebab = (name: string) => name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
 
 export class Txt extends FakeText {
+  constructor(data: string) {
+    super(data);
+    // A text's data is a field of utsikt's FakeText: kept here behind an accessor, so a write is a change.
+    let kept = this.data;
+    Object.defineProperty(this, "data", {
+      get: () => kept,
+      set: (value: string) => {
+        kept = value;
+        const parent = this.parent;
+        if (parent instanceof El) (parent.doc as Browser).changed(parent);
+      },
+    });
+  }
   get textContent(): string {
     return this.data;
   }
@@ -126,6 +142,33 @@ export class El extends FakeElement {
   get nextElementSibling(): El | null {
     return this.#sibling(1);
   }
+  #changed(): void {
+    (this.doc as Browser).changed(this);
+  }
+  override setAttribute(name: string, value: string): void {
+    super.setAttribute(name, value);
+    this.#changed();
+  }
+  override removeAttribute(name: string): void {
+    super.removeAttribute(name);
+    this.#changed();
+  }
+  override insertBefore(...args: Parameters<FakeElement["insertBefore"]>): void {
+    super.insertBefore(...args);
+    this.#changed();
+  }
+  override removeChild(...args: Parameters<FakeElement["removeChild"]>): void {
+    super.removeChild(...args);
+    this.#changed();
+  }
+  /** Nothing is styled here: shown, unless a test says otherwise. */
+  checkVisibility(_options?: { visibilityProperty?: boolean; opacityProperty?: boolean }): boolean {
+    return true;
+  }
+  /** Nothing is animated here. */
+  getAnimations(): Animation[] {
+    return [];
+  }
   appendChild<N extends FakeText | FakeElement>(node: N): N {
     this.insertBefore(node, null);
     return node;
@@ -177,6 +220,12 @@ export class Browser extends FakeDocument {
   /** What the page asked requestAnimationFrame for; utsikt's own `frame` and `tick` (autoscroll) are dom.ts's. */
   readonly animations: (() => void)[] = [];
   readonly watchers = new Set<() => void>();
+  /** The observers told of changes as they happen (`{ mutations: "recorded" }`): each node it watches, and what to tell. */
+  readonly recorders = new Set<{ target: FakeElement; changed: (node: FakeElement) => void }>();
+  /** `node` changed (a child, an attribute or a text of it): every recorder watching a node that holds it is told. */
+  changed(node: FakeElement): void {
+    for (const r of this.recorders) if (r.target.contains(node)) r.changed(node);
+  }
   override createElement(tag: string): El {
     return new El(this, tag);
   }
@@ -210,8 +259,46 @@ export class Browser extends FakeDocument {
   }
 }
 
+/**
+ * A MutationObserver as a browser's: told, in a microtask, of the changes under the node it
+ * observes (once per batch of changes; the records hold the changed nodes).
+ */
+function recordingObserver(doc: Browser) {
+  return class {
+    #tell: (records: { target: FakeElement }[]) => void;
+    #records: { target: FakeElement }[] = [];
+    #watching: { target: FakeElement; changed: (node: FakeElement) => void }[] = [];
+    constructor(tell: (records: { target: FakeElement }[]) => void) {
+      this.#tell = tell;
+    }
+    observe(target: FakeElement) {
+      const w = {
+        target,
+        changed: (node: FakeElement) => {
+          if (!this.#records.length) queueMicrotask(() => this.#deliver());
+          this.#records.push({ target: node });
+        },
+      };
+      this.#watching.push(w);
+      doc.recorders.add(w);
+    }
+    #deliver() {
+      const records = this.#records.splice(0);
+      if (records.length) this.#tell(records);
+    }
+    takeRecords() {
+      return this.#records.splice(0);
+    }
+    disconnect() {
+      for (const w of this.#watching) doc.recorders.delete(w);
+      this.#watching = [];
+      this.#records = [];
+    }
+  };
+}
+
 /** Makes `doc` the page's document, with the window, frames, timers (never run) and watchers it needs. */
-export function install(doc: Browser): void {
+export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } = {}): void {
   const g = globalThis as Record<string, unknown>;
   g.document = doc;
   g.Node = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
@@ -220,7 +307,7 @@ export function install(doc: Browser): void {
   g.cancelAnimationFrame = () => {};
   g.setTimeout = () => 0;
   g.clearTimeout = () => {};
-  g.MutationObserver = class {
+  g.MutationObserver = opts.mutations === "recorded" ? recordingObserver(doc) : class {
     #changed: () => void;
     constructor(changed: () => void) {
       this.#changed = changed;

@@ -95,6 +95,7 @@ console-js-check:
 
 # Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
 # Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
+# Three targets, each sampled on its own: the full player's Up next panel open and closed (on #/settings), and #/queue.
 # `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
 # The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
 # here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1.
@@ -116,7 +117,7 @@ console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-m
         --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
         projects/mdma-console/measure/upnext.ts measure {{quote(host)}} "$address" {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
-# Compare two Up next measurements (console-measure-upnext's JSON files): median and p95 of each, b's p95 over a's
+# Compare two Up next measurements (console-measure-upnext's JSON files): per target, median and p95 of each, b's p95 over a's
 [group('test')]
 console-measure-upnext-compare a b:
     deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/upnext.ts compare {{quote(a)}} {{quote(b)}}

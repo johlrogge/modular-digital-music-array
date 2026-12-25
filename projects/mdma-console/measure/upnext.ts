@@ -6,14 +6,16 @@
 //   deno run … upnext.ts measure <node> <address> <label> <outDir> [--runs N] [--cpu-throttle X]
 //   deno run … upnext.ts compare <a.json> <b.json>
 //
-// The rows are whatever the console on <node> draws: deploy the branch to measure, then run it.
+// The rows are whatever the console on <node> draws: deploy the branch to measure, then run it. Three
+// targets are measured apart (upnextPlan.ts PLANS): the full player's Up next panel open, the same
+// panel closed, and the #/queue view (with the closed panel redrawing beside it, as a user gets it).
 // <node> is reached at <address>, the one its ssh config gives (scripts/deploy/node-address.sh, run by
 // the recipe; address.ts): Deno and Chromium speak only to that, over plain HTTP.
 import { altKey, launch, type Page } from "./cdp.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
 import { connect } from "./address.ts";
-import { compare, type Hash, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
+import { compare, type Hash, places, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
 
@@ -38,9 +40,10 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
   await page.send("Page.addScriptToEvaluateOnNewDocument", { source: "(" + String(installGate) + ")()" });
   await page.send("Page.navigate", { url: origin + "/#/queue" });
   await waitForApp(page);
-  await page.evaluate("(" + String(installProbe) + ")()");
+  await page.evaluate("(" + String(installProbe) + ")(" + args(places()) + ")");
   return {
     ready: (q, c) => call<{ asset: string }>("ready(" + args(q, c) + ")").then((r) => r.asset),
+    show: (target) => call<string | null>("show(" + args(target) + ")"),
     edit: (expect: Hash[], next: Hash[]) => call<EditAnswer>("edit(" + args(expect, next) + ")"),
     timedEdit: (expect: Hash[], next: Hash[]) => call<EditAnswer>("timedEdit(" + args(expect, next) + ")"),
     async altMove(at, key) {
