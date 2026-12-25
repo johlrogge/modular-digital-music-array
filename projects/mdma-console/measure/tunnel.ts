@@ -25,7 +25,9 @@ export const tunnelOrigin = (port: number): string => "http://127.0.0.1:" + port
  * ssh's arguments for a tunnel from 127.0.0.1:`port` to the console on `node`. BatchMode: the
  * tunnel runs detached from the terminal, so a password prompt would only hang; it fails instead.
  * No ControlMaster: the tunnel is its own connection, so closing it stops it, and a shared master
- * (from the ssh config) neither keeps it alive nor is taken down with it.
+ * (from the ssh config) neither keeps it alive nor is taken down with it. ServerAlive: a link that
+ * goes dead (Wi-Fi drops, the Pi hangs) ends ssh within about 15 s, well inside a call's timeout,
+ * so the restore sees the tunnel down and reopens it rather than waiting on a stalled forward.
  */
 export function tunnelArgs(node: string, port: number): string[] {
   return [
@@ -41,6 +43,10 @@ export function tunnelArgs(node: string, port: number): string[] {
     "ControlMaster=no",
     "-o",
     "ControlPath=none",
+    "-o",
+    "ServerAliveInterval=5",
+    "-o",
+    "ServerAliveCountMax=3",
     "-L",
     "127.0.0.1:" + port + ":localhost:" + CONSOLE_PORT,
     "admin@" + node,
