@@ -3,15 +3,16 @@
 // measurement; this file gives it the console's page in headless Chromium, the output directory and
 // Ctrl-C (which stops the run after the sample under way; the queue is put back before it exits).
 //
-//   deno run … upnext.ts measure <node> <label> <outDir> [--runs N] [--cpu-throttle X]
+//   deno run … upnext.ts measure <node> <address> <label> <outDir> [--runs N] [--cpu-throttle X]
 //   deno run … upnext.ts compare <a.json> <b.json>
 //
 // The rows are whatever the console on <node> draws: deploy the branch to measure, then run it.
-// <node> is reached through an ssh tunnel (tunnel.ts): Deno and Chromium speak only to 127.0.0.1.
+// <node> is reached at <address>, the one its ssh config gives (scripts/deploy/node-address.sh, run by
+// the recipe; address.ts): Deno and Chromium speak only to that, over plain HTTP.
 import { altKey, launch, type Page } from "./cdp.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
-import { openTunnel, realTunnel } from "./tunnel.ts";
+import { connect } from "./address.ts";
 import { compare, type Hash, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
@@ -60,7 +61,7 @@ async function waitForApp(page: Page): Promise<void> {
   throw new Error("the console's page did not load in 20 s");
 }
 
-async function measure(node: string, label: string, outDir: string, runs: number, cpuThrottle: number): Promise<void> {
+async function measure(node: string, address: string, label: string, outDir: string, runs: number, cpuThrottle: number): Promise<void> {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   await Deno.mkdir(outDir, { recursive: true });
   // Ctrl-C (or a SIGTERM) cuts off the page call under way; the run then closes the browser and
@@ -76,7 +77,7 @@ async function measure(node: string, label: string, outDir: string, runs: number
   const browsers: (() => Promise<void>)[] = [];
   try {
     const result = await measureNode({
-      connect: (signal) => openTunnel(node, realTunnel(realClock), signal),
+      connect: () => connect(node, address),
       node,
       label,
       cpuThrottle,
@@ -115,17 +116,17 @@ function option(argv: string[], name: string, fallback: number): number {
 
 async function main(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
-  if (cmd === "measure" && rest.length >= 3) {
-    const [node, label, outDir] = rest;
+  if (cmd === "measure" && rest.length >= 4) {
+    const [node, address, label, outDir] = rest;
     if (!/^[A-Za-z0-9._-]+$/.test(label)) throw new Error("the label is a file name part: letters, digits, '.', '_' and '-'");
-    return measure(node, label, outDir, option(rest, "--runs", RUNS), option(rest, "--cpu-throttle", 1));
+    return measure(node, address, label, outDir, option(rest, "--runs", RUNS), option(rest, "--cpu-throttle", 1));
   }
   if (cmd === "compare" && rest.length === 2) {
     const [a, b] = await Promise.all(rest.map(async (f) => JSON.parse(await Deno.readTextFile(f)) as Result));
     console.log(compare(a, b));
     return;
   }
-  throw new Error("usage: upnext.ts measure <node> <label> <outDir> [--runs N] [--cpu-throttle X] | compare <a.json> <b.json>");
+  throw new Error("usage: upnext.ts measure <node> <address> <label> <outDir> [--runs N] [--cpu-throttle X] | compare <a.json> <b.json>");
 }
 
 if (import.meta.main) {

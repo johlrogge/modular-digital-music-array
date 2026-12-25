@@ -96,7 +96,8 @@ console-js-check:
 # Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
 # Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
 # `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
-# The node is reached through an ssh tunnel to its console (admin@<host>, port 80 there); Deno and Chromium speak only to 127.0.0.1.
+# The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
+# here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1.
 [group('test')]
 console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags)
     #!/usr/bin/env bash
@@ -107,10 +108,13 @@ console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-m
     out="$PWD/target/measure"
     tmp="${TMPDIR:-/tmp}"
     mkdir -p "$out"
+    address="$(bash scripts/deploy/node-address.sh {{quote(host)}})"
+    net="$address"
+    case "$address" in *:*) net="[$address]" ;; esac
     MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
-        --allow-net=127.0.0.1 --allow-run="$chromium",ssh --allow-env=MDMA_CHROMIUM,PATH,TMPDIR,HOME,USER,SSH_AUTH_SOCK \
+        --allow-net=127.0.0.1,"$net" --allow-run="$chromium" --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
         --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
-        projects/mdma-console/measure/upnext.ts measure {{quote(host)}} {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
+        projects/mdma-console/measure/upnext.ts measure {{quote(host)}} "$address" {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
 # Compare two Up next measurements (console-measure-upnext's JSON files): median and p95 of each, b's p95 over a's
 [group('test')]
@@ -127,6 +131,11 @@ console-ext-package-test:
 installer-test:
     bash -n scripts/install-mdma.sh
     deno test --no-check --allow-run --allow-read --allow-write --allow-env scripts/install-mdma.test.ts
+
+# Test scripts/deploy/node-address.sh (a node's address from `ssh -G`) against a stub ssh
+[group('test')]
+node-address-test:
+    deno test --no-check --allow-run --allow-read --allow-write --allow-env scripts/deploy/node-address.test.ts
 
 # Fail if a crate's coverage is >0.3 below its best in quality/test-baseline.json, warn within 0.3 (test counts are info only)
 [group('test')]
@@ -388,6 +397,7 @@ ci-simulate:
     just console-js-check
     just test-baseline-script-test
     just installer-test
+    just node-address-test
     just console-ext-package-test
     just pkg-verify-static
     just pkg-build-all

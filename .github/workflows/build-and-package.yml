@@ -286,6 +286,9 @@ jobs:
     - name: Test baseline script tests
       run: devenv shell -- just test-baseline-script-test
 
+    - name: Deploy guard's address tests
+      run: devenv shell -- just node-address-test
+
     - uses: actions/cache@v4
       with:
         path: |

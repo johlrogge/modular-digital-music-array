@@ -7,7 +7,7 @@
 #   - production needs an explicit --production flag after the host
 #   - --production for a non-production host is rejected
 #
-# ssh aliases are resolved offline with `ssh -G` (no connection), from ~/.ssh/config.
+# ssh aliases are resolved offline with `ssh -G` (no connection), from ~/.ssh/config, by node-address.sh.
 set -euo pipefail
 # No globbing: flags are split into words below and must not expand (e.g. '*').
 set -f
@@ -39,7 +39,7 @@ is_production_name() {
 is_production() {
     is_production_name "$1" && return 0
     local resolved
-    resolved="$(ssh -G -- "$1" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')" || resolved=""
+    resolved="$(bash "$(dirname "${BASH_SOURCE[0]}")/node-address.sh" "$1" 2>/dev/null)" || resolved=""
     if [ -n "$resolved" ] && is_production_name "$resolved"; then
         return 0
     fi
