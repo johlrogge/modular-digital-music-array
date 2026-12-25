@@ -73,3 +73,7 @@ Later slices:
 - S4: when provisioning stage2 (`mdma-stage2.local`), its log must show the packages' INSTALL lines running in the chroot (the pipewire service, the WirePlumber link, `/music`, `bandcamp.conf`), since the beacon no longer does those steps itself.
 
 S2 merged (2026-12-25, develop 2eeaf642). For S4 to check on a card, from the review (read in the xbps source, not run on 0.60): the exit status of `xbps-query -o '<dir>/*'` when nothing matches, and of `xbps-install -n -u beacon <profile packages>` when all are up to date (`mdma-pkg` documents 17 for `-un` with nothing to do; if named targets also give 17, "up to date" would read as "Update check failed"). A failed INSTALL on a field node: #282.
+
+## Held out of develop (2026-12-25, Joakim, Ludwig message 1081)
+
+"Make sure the beacon changes go in a separate release. We need the UI revamp done and released on prod before changing the beacon." S1 and S2 were merged into develop and then reverted there (the reverts of c25d0e5e and 2eeaf642). The work lives on `feature/beacon-profiles` (develop as of 8603a512, both merges included); S3 and later slices merge into that branch, not develop. After the UI revamp's release reaches production, `feature/beacon-profiles` comes back into develop (reverting the two reverts) for a release of its own. The stage2 packages from S1 (mdma-audio and mdma-library 0.67.1_2, Ludwig question 1054) stay installed there; they hold the same bytes as before.

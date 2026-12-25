@@ -6,9 +6,7 @@ post)
     # Create log directory for svlogd
     mkdir -p /var/log/mdma-library
 
-    # by-artist holds the human-readable symlinks (the service creates it too, but
-    # needs /music writable first); /music/downloads is mdma-bandcamp's.
-    mkdir -p /music/inbox /music/blobs /music/by-artist /metadata /run/mdma
+    mkdir -p /music/inbox /music/blobs /metadata /run/mdma
 
     # Create mdma user if doesn't exist
     if ! id mdma >/dev/null 2>&1; then

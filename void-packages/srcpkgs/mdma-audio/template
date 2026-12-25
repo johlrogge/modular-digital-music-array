@@ -2,11 +2,9 @@
 # void-packages/srcpkgs/beacon/template for the contract).
 pkgname=mdma-audio
 version=0.67.1
-revision=3
+revision=1
 archs="aarch64"
 depends="pipewire wireplumber libspa-alsa alsa-pipewire"
-# Void's pipewire ships no /etc/sv/pipewire; this package does, in files/rootfs/
-# (not files/pipewire/, which would add a generated log/run the service never had).
 short_desc="MDMA file playback stream source"
 maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"
 license="MIT"

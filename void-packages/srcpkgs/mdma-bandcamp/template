@@ -2,7 +2,7 @@
 # void-packages/srcpkgs/beacon/template for the contract).
 pkgname=mdma-bandcamp
 version=0.67.1
-revision=2
+revision=1
 archs="aarch64"
 short_desc="MDMA Bandcamp music source"
 maintainer="Joakim Ohlrogge <joakim.ohlrogge@agical.se>"

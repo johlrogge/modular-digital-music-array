@@ -15,9 +15,8 @@ pub async fn update_beacon(State(state): State<AppState>) -> Result<Html<String>
     info!("Received beacon update request");
 
     // Spawn update in background, waiting for start signal from JavaScript
-    let profiles_dir = state.config.profiles_dir.clone();
-    spawn_with_start_signal(&state.provision_start, move || async move {
-        match crate::update::update_beacon_from_repo(profiles_dir).await {
+    spawn_with_start_signal(&state.provision_start, || async move {
+        match crate::update::update_beacon_from_repo().await {
             Ok(()) => {
                 info!("Beacon update completed successfully");
             }

@@ -36,7 +36,6 @@ normalize_deps() {
 #   TPL_TAGS (whitespace-normalised; "mdma-plugin" marks an optional package)
 #   TPL_CONFIG_ONLY ("yes" for a package with no binary, e.g. mdma-share; its version is the
 #   workspace version in the root Cargo.toml)
-#   TPL_NO_SERVICE ("yes" for a package with no runit service, e.g. mdma-node-profile)
 srcpkg_load() {
     local dir="$1" tpl out
     tpl="$dir/template"
@@ -55,7 +54,6 @@ srcpkg_load() {
         printf 'TPL_CONF_FILES=%q\n' "${conf_files-}"
         printf 'TPL_TAGS=%q\n' "${tags-}"
         printf 'TPL_CONFIG_ONLY=%q\n' "${config_only-}"
-        printf 'TPL_NO_SERVICE=%q\n' "${no_service-}"
     )" || {
         echo "Error: failed to source $tpl" >&2
         return 1

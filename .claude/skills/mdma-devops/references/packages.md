@@ -70,8 +70,7 @@ homepage="https://github.com/johlrogge/modular-digital-music-array"
 
 `mdma-usb` (source `usb`, ADR-039) is the first plugin. It is built and published like every
 package (`just pkg-usb`, part of `pkg-build-all`; `verify-packages.sh` checks its tags too),
-but provisioning installs it only when it is checked in the beacon form (it is an unchecked
-optional package of `mdma-node-profile`'s `mdma.toml`, ADR-071). It depends on
+but provisioning does not install it (not in the beacon's `TARGET_PACKAGES`). It depends on
 `mdma-library`. Its INSTALL only creates `/metadata/layers/recordings/`, `/metadata/usb/` and
 `/music/recordings/` (owner `mdma`) when missing; it never deletes or changes anything that
 exists, and there is no REMOVE script (recordings and the registry are user data).

@@ -130,14 +130,14 @@ fi
 
 # Clear any stale beacon binary from the void-mklive xbps cache so the local
 # freshly-built package is used instead of whatever was cached from a previous run.
-rm -f "${MKLIVE_DIR}/xbps-cache/aarch64/beacon-"*.xbps "${MKLIVE_DIR}/xbps-cache/aarch64/mdma-node-profile-"*.xbps
+rm -f "${MKLIVE_DIR}/xbps-cache/aarch64/beacon-"*.xbps
 
-# Invalidate a cached platformfs if the local beacon (or its node profile) package is newer than it,
+# Invalidate a cached platformfs if the local beacon package is newer than it,
 # otherwise the image would ship an old beacon (e.g. without /etc/xbps.d/10-mdma.conf).
 if [ -n "$PLATFORMFS_TAR" ]; then
-    for pkg in "${LOCAL_REPO}"/beacon-*.xbps "${LOCAL_REPO}"/mdma-node-profile-*.xbps; do
+    for pkg in "${LOCAL_REPO}"/beacon-*.xbps; do
         if [ -f "$pkg" ] && [ "$pkg" -nt "$PLATFORMFS_TAR" ]; then
-            echo "Local $(basename "$pkg") is newer than cached platformfs; discarding $PLATFORMFS_TAR"
+            echo "Local beacon package is newer than cached platformfs; discarding $PLATFORMFS_TAR"
             rm -f "$PLATFORMFS_TAR"
             PLATFORMFS_TAR=""
             break
@@ -175,15 +175,6 @@ fi
 if ! tar -tJf "$PLATFORMFS_TAR" | grep 'etc/xbps.d/10-mdma.conf' >/dev/null; then
     echo "Error: $PLATFORMFS_TAR does not contain etc/xbps.d/10-mdma.conf"
     echo "The beacon package installed into the platformfs is missing the repo conf."
-    echo "Rebuild packages ('just pkg-build-all') and delete the cached platformfs tarball."
-    exit 1
-fi
-
-# The beacon refuses to provision without a node profile (ADR-071); mdma-node-profile, a
-# dependency of beacon, ships MDMA's. Same grep rule as above.
-if ! tar -tJf "$PLATFORMFS_TAR" | grep -E 'usr/share/beacon/profiles\.d/[^/]+\.toml$' >/dev/null; then
-    echo "Error: $PLATFORMFS_TAR has no node profile in usr/share/beacon/profiles.d/"
-    echo "The beacon could not provision anything. Is mdma-node-profile in the repository?"
     echo "Rebuild packages ('just pkg-build-all') and delete the cached platformfs tarball."
     exit 1
 fi

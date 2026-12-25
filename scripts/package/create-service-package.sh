@@ -24,8 +24,7 @@
 #
 # A config-only package (template config_only=yes, e.g. mdma-share) ships no binary: --bin is
 # ignored, nothing is required under target/, and the version is the workspace version in the
-# root Cargo.toml (--cargo-toml is not needed). A package with no runit service (template
-# no_service=yes, e.g. mdma-node-profile) ships no files/<pkgname>/.
+# root Cargo.toml (--cargo-toml is not needed).
 #
 # Always runs from the project root, whatever the caller's cwd.
 
@@ -98,13 +97,8 @@ if (( CONFIG_ONLY == 0 )) && [[ ! -f "$BINARY" ]]; then
     exit 1
 fi
 
-if [[ "$TPL_NO_SERVICE" = yes ]]; then
-    if [[ -e "$SRCPKG/files/${SVC}" ]]; then
-        echo "Error: $SRCPKG has no_service=yes but ships files/${SVC}/" >&2
-        exit 1
-    fi
-elif [[ ! -f "$SRCPKG/files/${SVC}/run" ]]; then
-    echo "Error: $SRCPKG/files/${SVC}/run not found (every package needs its service, unless no_service=yes)" >&2
+if [[ ! -f "$SRCPKG/files/${SVC}/run" ]]; then
+    echo "Error: $SRCPKG/files/${SVC}/run not found (every package needs its service)" >&2
     exit 1
 fi
 

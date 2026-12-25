@@ -60,10 +60,6 @@ pub enum BeaconError {
     /// changed. Typed so the web UI can explain it.
     #[error(transparent)]
     Layout(#[from] crate::provisioning::LayoutError),
-
-    /// No usable node profile (ADR-071): nothing to provision from. Nothing was changed.
-    #[error(transparent)]
-    Profile(#[from] crate::node_profiles::ProfileError),
 }
 
 /// Helper to create IO error with operation context

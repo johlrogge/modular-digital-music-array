@@ -11,7 +11,6 @@ mod log_archive;
 mod log_tail;
 mod mounts;
 mod network_fallback;
-mod node_profiles;
 mod provisioning;
 mod routes;
 mod server;
@@ -63,21 +62,6 @@ async fn main() -> Result<()> {
     } else {
         tracing::warn!("⚠️  APPLY MODE: Changes WILL be made to your system!");
         tracing::info!("   Starting MDMA Beacon in production mode...");
-    }
-
-    // What this beacon would install (read again for every form; logged here once).
-    match node_profiles::load(&config.profiles_dir) {
-        Ok(profile) => tracing::info!(
-            "Node profiles in {}: {}",
-            config.profiles_dir.display(),
-            profile
-                .profiles()
-                .iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Err(e) => tracing::error!("No usable node profile, provisioning is refused: {e}"),
     }
 
     // Detect hardware
