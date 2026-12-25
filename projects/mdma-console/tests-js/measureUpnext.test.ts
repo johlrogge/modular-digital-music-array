@@ -12,6 +12,7 @@ import {
   playbackRefusals,
   type Result,
   refusals,
+  lateEdit,
   restoreFrom,
   sameQueue,
   summarize,
@@ -97,16 +98,22 @@ Deno.test("Alt-moves swap the top two rows by key and back, an even count ending
   throws(() => altMoves(["a", "a", "b"], 1), "two different top rows");
 });
 
-Deno.test("the restore starts from the node's queue when it is the one last set or the one being set", () => {
+Deno.test("the restore starts from the node's queue when it is the one last set, and leaves the saved one as it is", () => {
   const saved = ["s1", "s2"];
-  assertEquals(restoreFrom(saved, ["a", "b"], ["a", "b"], null), { expect: ["a", "b"], next: saved });
-  // An edit landed on the node, but the harness never heard back: the node holds the pending queue.
-  assertEquals(restoreFrom(saved, ["c"], ["a", "b"], ["c"]), { expect: ["c"], next: saved });
-  assertEquals(restoreFrom(saved, ["a", "b"], ["a", "b"], ["c"]), { expect: ["a", "b"], next: saved });
-  assertEquals(restoreFrom(saved, ["s1", "s2"], ["a"], ["c"]), null);
-  assertEquals(restoreFrom([], ["a"], ["a"], null), { expect: ["a"], next: [] });
-  throws(() => restoreFrom(saved, ["z"], ["a", "b"], ["c"]), "neither");
-  throws(() => restoreFrom(saved, ["z"], ["a", "b"], null), "neither");
+  assertEquals(restoreFrom(saved, ["a", "b"], ["a", "b"]), { expect: ["a", "b"], next: saved });
+  assertEquals(restoreFrom(saved, ["s1", "s2"], ["a"]), null);
+  assertEquals(restoreFrom([], ["a"], ["a"]), { expect: ["a"], next: [] });
+  throws(() => restoreFrom(saved, ["z"], ["a", "b"]), "not the one the harness last set");
+});
+
+Deno.test("a cut-off edit has landed when the node holds its queue, not yet while it holds the one before, else Up next changed", () => {
+  const pending = { expect: ["s1"], next: ["a", "b"] };
+  assertEquals(lateEdit(["a", "b"], pending), "landed");
+  assertEquals(lateEdit(["s1"], pending), "not yet");
+  assertEquals(lateEdit(["z"], pending), "other");
+});
+
+Deno.test("queues are the same when they hold the same hashes in the same order", () => {
   assertEquals(sameQueue(["a", "b"], ["a", "b"]), true);
   assertEquals(sameQueue(["a", "b"], ["b", "a"]), false);
   assertEquals(sameQueue(["a"], ["a", "a"]), false);

@@ -33,6 +33,8 @@ type Hooks = {
   afterEdit?: (n: number) => void;
   /** Whether edit `n` hangs once the node has taken it: the page never answers. */
   hangAfterEdit?: (n: number) => boolean;
+  /** For edit `n`, the ms after which its request reaches the node (Infinity: never); the page never answers it. */
+  lateEdit?: (n: number) => number | undefined;
   /** Whether draw `n` (first draws and no-change redraws, counted together) hangs. */
   hangDraw?: (n: number) => boolean;
   drew?: () => boolean;
@@ -50,6 +52,12 @@ function stubPage(hooks: Hooks = {}) {
     if (!same(queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
     const n = ++edits;
     hooks.onEdit?.(n, next);
+    const late = hooks.lateEdit?.(n);
+    if (late !== undefined) {
+      // The request reaches the node only after `late` ms, and the page never hears back.
+      if (late !== Infinity) setTimeout(() => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }), late);
+      return never();
+    }
     const res = await fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) });
     hooks.afterEdit?.(n);
     if (hooks.hangAfterEdit?.(n)) return never();
@@ -90,6 +98,7 @@ function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}) {
     stamp: "T",
     signal: new AbortController().signal,
     callTimeoutMs: 10_000,
+    lateEditMs: 100,
     log: (l) => log.push(l),
     save: async (name, text) => (files.set(name, text), "out/" + name),
     open: async () => {
@@ -149,7 +158,7 @@ Deno.test("a run saves Up next first, measures every length and scenario without
   }
 });
 
-Deno.test("Ctrl-C mid-edit lets the edit finish, then puts Up next back from it", async () => {
+Deno.test("Ctrl-C as the fill to 60 is sent cuts it off, and Up next is put back from where it landed", async () => {
   const { node, live } = queueNode();
   try {
     const stop = new AbortController();
@@ -187,7 +196,7 @@ Deno.test("an Up next someone else changed is not overwritten: the restore fails
     const page = stubPage({ onCalm: (n) => void (n === 3 && (live.queue = ["d"])) });
     const { env: e } = env(page);
     const why = await rejects(measureNode(e));
-    assertEquals(why.startsWith("RESTORE FAILED: the node's Up next (1 rows) is neither"), true);
+    assertEquals(why.startsWith("RESTORE FAILED: Up next changed to neither the cut-off edit's queue nor the one before it"), true);
     assertEquals(why.includes("out/saved-queue-T.json"), true);
     assertEquals(live.queue, ["d"]);
   } finally {
@@ -290,6 +299,66 @@ Deno.test("a page call that takes longer than the timeout ends the run, and Up n
     assertEquals(page.closed, true);
     assertEquals(live.queue, SAVED);
     assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a first fill cut off by Ctrl-C that lands after the restore first looked is still undone", async () => {
+  const { node, live } = queueNode();
+  try {
+    const stop = new AbortController();
+    const page = stubPage({
+      onEdit: (n) => void (n === 1 && queueMicrotask(() => stop.abort())),
+      lateEdit: (n) => (n === 1 ? 20 : undefined), // its expect is the saved queue: the restore's first look sees nothing to do
+    });
+    const { env: e, log } = env(page, { signal: stop.signal, lateEditMs: 300 });
+    assertEquals(await rejects(measureNode(e)), "interrupted");
+    assertEquals(log.includes("the cut-off edit landed"), true);
+    const posts = node.posts().map((p) => p.body as { expect: Hash[]; queue: Hash[] });
+    assertEquals(posts.length, 2); // the late fill, then the restore from it
+    assertEquals(posts[1], { expect: posts[0].queue, queue: SAVED });
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a cut-off edit that never lands leaves the saved Up next, called restored after the watch", async () => {
+  const { node, live } = queueNode();
+  try {
+    const stop = new AbortController();
+    const page = stubPage({
+      onEdit: (n) => void (n === 1 && queueMicrotask(() => stop.abort())),
+      lateEdit: (n) => (n === 1 ? Infinity : undefined),
+    });
+    const { env: e, log } = env(page, { signal: stop.signal });
+    assertEquals(await rejects(measureNode(e)), "interrupted");
+    assertEquals(node.posts().length, 0);
+    assertEquals(live.queue, SAVED);
+    assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("an Up next that changes to anything else while a cut-off edit is watched fails the restore, naming the saved file", async () => {
+  const { node, live } = queueNode();
+  try {
+    const stop = new AbortController();
+    const page = stubPage({
+      onEdit: (n) => {
+        if (n !== 1) return;
+        queueMicrotask(() => stop.abort());
+        setTimeout(() => (live.queue = ["d"]), 20); // someone else's edit
+      },
+      lateEdit: (n) => (n === 1 ? Infinity : undefined),
+    });
+    const { env: e } = env(page, { signal: stop.signal, lateEditMs: 300 });
+    const why = await rejects(measureNode(e));
+    assertEquals(why.startsWith("RESTORE FAILED: Up next changed to neither the cut-off edit's queue nor the one before it"), true);
+    assertEquals(why.includes("out/saved-queue-T.json"), true);
+    assertEquals(live.queue, ["d"]);
   } finally {
     node.restore();
   }

@@ -125,14 +125,21 @@ export function refusals(player: PlayerAnswer, catalogue: Hash[]): string[] {
 
 /**
  * The edit that puts the saved queue back from the queue the node holds now (`live`), or null when
- * it holds the saved one. `live` must be the queue the harness last installed (`known`) or the one
- * of an edit in flight when it stopped (`pending`): anything else is someone else's change, which
- * the harness does not overwrite: it throws.
+ * it holds the saved one. `live` must be the queue the harness last installed (`known`; an edit it
+ * cut off is settled first, see `lateEdit`): anything else is someone else's change, which the
+ * harness does not overwrite: it throws.
  */
-export function restoreFrom(saved: Hash[], live: Hash[], known: Hash[], pending: Hash[] | null): Edit | null {
+export function restoreFrom(saved: Hash[], live: Hash[], known: Hash[]): Edit | null {
   if (sameQueue(live, saved)) return null;
-  if (sameQueue(live, known) || (pending !== null && sameQueue(live, pending))) return { expect: live, next: saved };
-  throw new Error("the node's Up next (" + live.length + " rows) is neither the one the harness last set (" + known.length + " rows) nor the one it was setting");
+  if (sameQueue(live, known)) return { expect: live, next: saved };
+  throw new Error("the node's Up next (" + live.length + " rows) is not the one the harness last set (" + known.length + " rows)");
+}
+
+/** What the node's queue (`live`) says of an edit the harness cut off: it landed, it has not (yet), or someone else changed Up next. */
+export function lateEdit(live: Hash[], pending: Edit): "landed" | "not yet" | "other" {
+  if (sameQueue(live, pending.next)) return "landed";
+  if (sameQueue(live, pending.expect)) return "not yet";
+  return "other";
 }
 
 export const sameQueue = (a: Hash[], b: Hash[]): boolean => a.length === b.length && a.every((h, i) => h === b[i]);

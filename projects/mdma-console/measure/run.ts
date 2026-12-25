@@ -13,6 +13,8 @@ import {
   playbackRefusals,
   type PlayerAnswer,
   refusals,
+  type Edit,
+  lateEdit,
   restoreFrom,
   type Result,
   sameQueue,
@@ -53,6 +55,8 @@ export interface Env {
   signal: AbortSignal;
   /** The longest a page call or a request to the node may take before the run gives up on it and restores. */
   callTimeoutMs: number;
+  /** How long the restore watches for an edit the run cut off to land late (waitForLateEdit). */
+  lateEditMs: number;
   stamp: string;
 }
 
@@ -122,10 +126,10 @@ function postEdit(env: Env, expect: Hash[], next: Hash[]): Promise<void> {
   return within(post(), "POST /api/queue/edit", env.callTimeoutMs);
 }
 
-/** The queue the node holds as the harness set it, and the one of an edit under way (null: none). */
+/** The queue the node holds as the harness set it, and the edit under way (null: none). */
 interface Known {
   queue: Hash[];
-  pending: Hash[] | null;
+  pending: Edit | null;
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -178,12 +182,13 @@ export async function measureNode(env: Env): Promise<Result | null> {
   return result;
 }
 
-/** An edit through the page that must land: the page's queue afterwards is `next`, else it throws. While it is under way, `known.pending` is `next`. */
-async function through(known: Known, next: Hash[], what: string, go: () => Promise<EditAnswer>): Promise<EditAnswer> {
-  known.pending = next;
+/** An edit through the page that must land: the page's queue afterwards is `edit.next`, else it throws. While it is under way, it is `known.pending`. */
+async function through(known: Known, edit: Edit, what: string, go: () => Promise<EditAnswer>): Promise<EditAnswer> {
+  known.pending = edit;
+  // Kept pending when it fails: a failed answer (a 502 after the node replaced the queue) may hide an edit that landed.
   const a = await go();
-  if (!a.ok || !sameQueue(a.queue, next)) throw new Error(what + " did not land: the console's Up next has " + a.queue.length + " rows, expected " + next.length);
-  known.queue = next;
+  if (!a.ok || !sameQueue(a.queue, edit.next)) throw new Error(what + " did not land: the console's Up next has " + a.queue.length + " rows, expected " + edit.next.length);
+  known.queue = edit.next;
   known.pending = null;
   return a;
 }
@@ -201,7 +206,8 @@ const drawn = (d: Drawn, what: string): number => {
 async function measureLength(env: Env, page: Driver, known: Known, catalogue: Hash[], n: number): Promise<Series[]> {
   const base = fill(catalogue, n);
   env.log("Up next: " + n + " rows");
-  await through(known, base, "the fill to " + n, () => page.edit(known.queue, base));
+  const filling = { expect: known.queue, next: base };
+  await through(known, filling, "the fill to " + n, () => page.edit(filling.expect, filling.next));
   await page.calm();
   const series: Series[] = [];
   const total = env.warmups + env.runs;
@@ -220,27 +226,56 @@ async function measureLength(env: Env, page: Driver, known: Known, catalogue: Ha
   await run("no-change", async () => drawn(await page.noChange(), "a no-change redraw"));
   const { at, other } = oneRowTarget(base, catalogue);
   const edits = oneRowEdits(base, at, other, total);
-  await run("one-row", async (r) => timed(await through(known, edits[r].next, "one-row change " + r, () => page.timedEdit(edits[r].expect, edits[r].next)), "one-row change " + r));
+  await run("one-row", async (r) => timed(await through(known, edits[r], "one-row change " + r, () => page.timedEdit(edits[r].expect, edits[r].next)), "one-row change " + r));
   // An odd count of one-row changes leaves the row changed (its new hash may equal the top row's): back to the fill first.
   if (!sameQueue(known.queue, base)) {
-    await through(known, base, "the return to the fill", () => page.edit(known.queue, base));
+    const back = { expect: known.queue, next: base };
+    await through(known, back, "the return to the fill", () => page.edit(back.expect, back.next));
     await page.calm();
   }
   const moves = altMoves(base, total);
   await run("alt-move", async (r) => {
     const m = moves[r];
     const what = "Alt+" + m.key + " on row " + m.at;
-    return timed(await through(known, m.next, what, () => page.altMove(m.at, m.key)), what);
+    return timed(await through(known, m, what, () => page.altMove(m.at, m.key)), what);
   });
   return series;
 }
+
+/**
+ * An edit the run cut off (Ctrl-C, a timeout, a page that went away) may still land: the browser is
+ * closed by now, but the request may already be with the node, which finishes it. Watch the node's
+ * queue for `env.lateEditMs`: once it is the edit's `next`, the edit landed and the restore starts
+ * from it; while it is the edit's `expect`, it has not (yet); anything else is someone else's change,
+ * and the restore fails. upnext.ts makes the window longer than the call timeout, the longest the
+ * run ever waited for an edit that did land.
+ */
+async function waitForLateEdit(env: Env, known: Known, pending: Edit): Promise<void> {
+  env.log("an edit was cut off: watching Up next for " + env.lateEditMs / 1000 + " s in case it still lands");
+  const end = Date.now() + env.lateEditMs;
+  for (;;) {
+    const verdict = lateEdit((await player(env)).queue, pending);
+    if (verdict === "other") throw new Error("Up next changed to neither the cut-off edit's queue nor the one before it");
+    if (verdict === "landed") {
+      env.log("the cut-off edit landed");
+      known.queue = pending.next;
+      break;
+    }
+    if (Date.now() >= end) break;
+    await new Promise((r) => setTimeout(r, Math.min(LATE_POLL_MS, env.lateEditMs)));
+  }
+  known.pending = null;
+}
+
+const LATE_POLL_MS = 250;
 
 /** Put the saved Up next back from what the node holds now, and check that it holds it and plays as before. */
 async function restore(env: Env, saved: Hash[], known: Known, state: string, savedFile: string): Promise<void> {
   let after: PlayerAnswer;
   try {
+    if (known.pending) await waitForLateEdit(env, known, known.pending);
     const live = (await player(env)).queue;
-    const edit = restoreFrom(saved, live, known.queue, known.pending);
+    const edit = restoreFrom(saved, live, known.queue);
     if (edit) await postEdit(env, edit.expect, edit.next);
     after = await player(env);
     if (!sameQueue(after.queue, saved)) throw new Error("the node's Up next differs from the saved one");

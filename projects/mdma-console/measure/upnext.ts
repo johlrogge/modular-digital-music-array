@@ -16,6 +16,12 @@ const say = (s: string) => console.error(s);
 
 /** The longest one page call (a fill of 10,000 rows included) or request to the node may take. */
 const CALL_TIMEOUT_MS = 120_000;
+
+// How long the restore watches for a cut-off edit to land late: longer than the request timeout a
+// page fetch could still take. The run waits for no page call longer than CALL_TIMEOUT_MS, so a
+// cut-off edit was sent at most that long ago; the watch gives it that long again, and 30 s more.
+const LATE_EDIT_MS = CALL_TIMEOUT_MS + 30_000;
+
 const args = (...v: unknown[]) => v.map((x) => JSON.stringify(x)).join(",");
 
 /** The console's page at `origin` in `page`, driven through the probe. */
@@ -78,6 +84,7 @@ async function measure(node: string, label: string, outDir: string, runs: number
       stamp,
       signal: stop.signal,
       callTimeoutMs: CALL_TIMEOUT_MS,
+      lateEditMs: LATE_EDIT_MS,
       log: say,
       save: async (name, text) => {
         const file = outDir + "/" + name;
