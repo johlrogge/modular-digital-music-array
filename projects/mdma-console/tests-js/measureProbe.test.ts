@@ -132,6 +132,7 @@ const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
+const { PAGE: upNextPage } = await import("../static/js/upNext.ts");
 
 // The address bar: a hash set fires hashchange in a task, as a browser's does. The page's own
 // listeners come first (added at its start): the router draws the route, and player.js closes the
@@ -368,6 +369,21 @@ Deno.test("a transition of the player still running after 5 s fails the show, na
     endless = false;
     (core.store.player as { state: string }).state = "idle";
   }
+});
+
+/* ------------------------------------------------------------ the rows a target draws */
+
+Deno.test("the drawn rows are the target's, by Up next index and track: the panel draws a page of a long Up next, the view its own rows", async () => {
+  await withProbe("panel", {}, async (probe) => {
+    assertEquals(probe.drawnRows(), [{ at: 0, hash: A }, { at: 1, hash: B }, { at: 2, hash: C }]);
+    const long = Array.from({ length: 1000 }, (_, i) => [A, B, C][i % 3]);
+    queued(long);
+    const drawn = probe.drawnRows();
+    assertEquals([drawn.length, drawn.every((d, i) => d.at === i && d.hash === long[i])], [upNextPage, true]);
+    queued([A, B, C]);
+    await until(probe.show("view"));
+    assertEquals(probe.drawnRows(), [{ at: 0, hash: A }, { at: 1, hash: B }, { at: 2, hash: C }]);
+  });
 });
 
 /* ------------------------------------------------------------ what the view holds */

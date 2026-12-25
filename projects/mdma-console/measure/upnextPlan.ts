@@ -131,26 +131,43 @@ export function fill(catalogue: Hash[], n: number): Hash[] {
   return Array.from({ length: n }, (_, i) => catalogue[i % catalogue.length]);
 }
 
+/** A row a target draws: its index in Up next (`data-at`) and its track (`data-mid`). */
+export interface DrawnRow {
+  at: number;
+  hash: Hash;
+}
+
 /**
- * The row the one-row change edits, and the hash it gets: a row whose hash has no copy after it,
- * given a hash with no copy after it either, so that only that row's key (`hash#nth`) changes. The
- * first such row from the second on; the last row always is one, as nothing follows it.
+ * The row the one-row change edits, and the hash it gets: a row `name` draws (`drawn`, read from the
+ * page once the fill is drawn), so the change is one a user sees. The panel and the view draw a
+ * window of Up next, not all of it: a row past it changes nothing there and is no sample.
+ *
+ * Keys are `hash#nth` over the whole queue, so the edit re-keys every later copy of the row's track
+ * and of the one it gets. Neither has a copy among the rows drawn after it, so of the drawn rows only
+ * the edited one changes; copies past the window may re-key, which nothing draws. The first such row
+ * from the second drawn row on, with a track the window does not hold when there is one. A throw
+ * naming the target when no drawn row can take it, when fewer than two are drawn, or when a drawn
+ * row is not the fill's.
  */
-export function oneRowTarget(base: Hash[], catalogue: Hash[]): { at: number; other: Hash } {
-  if (base.length < 2) throw new Error("a one-row change needs two rows");
-  const lastAt = new Map<Hash, number>();
-  base.forEach((h, i) => lastAt.set(h, i));
-  // The two catalogue hashes whose last copy comes first (no copy: -1); one of them differs from the row's.
-  const early = [...new Set(catalogue)]
-    .map((h) => ({ h, last: lastAt.get(h) ?? -1 }))
-    .sort((a, b) => a.last - b.last)
-    .slice(0, 2);
-  for (let at = 1; at < base.length; at++) {
-    if (lastAt.get(base[at]) !== at) continue;
-    const pick = early.find((c) => c.last < at && c.h !== base[at]);
-    if (pick) return { at, other: pick.h };
+export function oneRowTarget(base: Hash[], drawn: DrawnRow[], catalogue: Hash[], name: string): { at: number; other: Hash } {
+  const rows = drawn.slice().sort((a, b) => a.at - b.at);
+  for (const r of rows) {
+    if (base[r.at] !== r.hash) throw new Error(name + " draws " + r.hash + " at row " + r.at + ", where the fill holds " + (base[r.at] ?? "nothing"));
   }
-  throw new Error("the catalogue needs two distinct tracks");
+  if (rows.length < 2) throw new Error(name + " draws " + rows.length + " row" + (rows.length === 1 ? "" : "s") + ": a one-row change needs two");
+  const tracks = [...new Set(catalogue)];
+  const inWindow = new Set(rows.map((r) => r.hash));
+  for (let i = 1; i < rows.length; i++) {
+    const { at, hash } = rows[i];
+    const after = new Set(rows.slice(i + 1).map((r) => r.hash));
+    if (after.has(hash)) continue;
+    const fits = tracks.filter((h) => h !== hash && !after.has(h));
+    const other = fits.find((h) => !inWindow.has(h)) ?? fits[0];
+    if (other !== undefined) return { at, other };
+  }
+  throw new Error(
+    "no row " + name + " draws can take a one-row change that re-keys no other drawn row: every one from the second has a copy of its track drawn after it, or no other track lacks one",
+  );
 }
 
 /** The one-row changes from `base`: row `at` becomes `other`, then goes back, and so on. Each edit expects the queue the one before left. */

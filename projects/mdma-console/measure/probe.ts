@@ -29,7 +29,7 @@
 // asks GET /api/player and draws the queue from that answer, and when that lands before the edit's
 // own answer, the edit's answer changes nothing and the sample holds no redraw. So the gate is held
 // from the moment a timed edit is sent, letting through only that edit's answer.
-import type { Place, Target } from "./upnextPlan.ts";
+import type { DrawnRow, Place, Target } from "./upnextPlan.ts";
 
 /** What the probe answers for a queue edit. */
 export interface EditAnswer {
@@ -68,6 +68,8 @@ export interface Probe {
   armKey(): void;
   keyed(): Promise<EditAnswer>;
   calm(): Promise<void>;
+  /** The rows the shown target draws, by their Up next index (`data-at`) and track (`data-mid`). */
+  drawnRows(): DrawnRow[];
 }
 
 /** The gate, as the probe uses it (`window.__gate`). */
@@ -231,6 +233,8 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   };
   const region = () => document.querySelector(place().region) as Element | null;
   const drew = () => !!lists.rowAt(region(), 0);
+  // The rows' markup, as lists.js rowAt finds one: an <li data-at> holding a `.trow[data-mid]`.
+  const DRAWN_ROW = "li[data-at] .trow[data-mid]";
 
   // One sample of the target (see the header): hold the gate, watch the region and the frame
   // callbacks, run `start`, end at the paint after the last of what it caused. Whether Up next's
@@ -487,6 +491,14 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       if ("error" in o) throw new Error(o.error);
       // The edit's own continuation ran before the paints that ended the sample.
       return answer(o.took, o.drawn);
+    },
+    drawnRows() {
+      const box = region();
+      if (!box) throw new Error("no " + target + " to read the rows of: " + place().region + " is not on the page");
+      return [...box.querySelectorAll<HTMLElement>(DRAWN_ROW)].map((row) => ({
+        at: Number((row.closest("li[data-at]") as HTMLElement).dataset.at),
+        hash: row.dataset.mid as string,
+      }));
     },
     // Between samples: no request in flight, then a frame and 50 ms, twice in a row, so one sample's
     // aftermath (a Recently played page, a refetched player) never lands in the next.

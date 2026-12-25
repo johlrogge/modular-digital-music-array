@@ -58,23 +58,59 @@ const keys = (q: string[]) => {
 };
 const changedKeys = (a: string[], b: string[]) => keys(a).filter((k, i) => k !== keys(b)[i]).length;
 
-Deno.test("the one-row change re-keys only the row it changes, whatever the queue repeats", () => {
+/** The rows a target draws of `base`: the first `n`, as the panel draws a page of them (upNext.ts PAGE). */
+const window = (base: string[], n = 60) => base.slice(0, n).map((hash, at) => ({ at, hash }));
+/** How many of the drawn rows' keys the edit changes (keys are `hash#nth` over the whole queue). */
+const changedDrawnKeys = (a: string[], b: string[], drawn: { at: number }[]) => {
+  const [ka, kb] = [keys(a), keys(b)];
+  return drawn.filter((d) => ka[d.at] !== kb[d.at]).length;
+};
+const catalogueOf = (n: number) => Array.from({ length: n }, (_, i) => "t" + i);
+
+Deno.test("the one-row change edits a row the target draws, and re-keys no other drawn row, whatever the queue repeats", () => {
   const cat = ["a", "b", "c", "d"];
-  for (const base of [fill(cat, 3), fill(cat, 4), fill(cat, 60), fill(cat, 10), ["a", "a", "a"], ["a", "b", "a", "b"]]) {
-    const { at, other } = oneRowTarget(base, cat);
-    const [edit] = oneRowEdits(base, at, other, 1);
-    assertEquals(changedKeys(edit.expect, edit.next), 1);
-    assertEquals(edit.next.filter((h, i) => h !== base[i]).length, 1);
+  const bases = [fill(cat, 3), fill(cat, 4), fill(cat, 60), fill(cat, 10), ["a", "a", "a"], ["a", "b", "a", "b"]];
+  for (const base of bases) {
+    for (const drawn of [window(base), window(base, 3)]) {
+      const { at, other } = oneRowTarget(base, drawn, cat, "the panel");
+      const [edit] = oneRowEdits(base, at, other, 1);
+      assertEquals(drawn.some((d) => d.at === at), true);
+      assertEquals(changedDrawnKeys(edit.expect, edit.next, drawn), 1);
+      assertEquals(edit.next.filter((h, i) => h !== base[i]).length, 1);
+    }
   }
 });
 
-Deno.test("the one-row change takes the second row when nothing repeats, else the first row free of later copies", () => {
-  assertEquals(oneRowTarget(["a", "b", "c"], ["a", "b", "c"]), { at: 1, other: "a" });
-  assertEquals(oneRowTarget(["a", "b", "c"], ["a", "b", "c", "d"]).at, 1);
-  // A queue that repeats the whole catalogue: row 7 (b) is its last b, and a has no copy after it either.
-  assertEquals(oneRowTarget(fill(["a", "b", "c"], 9), ["a", "b", "c"]), { at: 7, other: "a" });
-  throws(() => oneRowTarget(["a"], ["a", "b"]), "two rows");
-  throws(() => oneRowTarget(["a", "a"], ["a"]), "two distinct");
+Deno.test("a queue longer than the catalogue gets its one-row change in the drawn window: 1,000 and 10,000 rows over 201 and 1,201 tracks", () => {
+  for (const tracks of [201, 1201]) {
+    const cat = catalogueOf(tracks);
+    for (const n of [1000, 10000]) {
+      const base = fill(cat, n);
+      const drawn = window(base);
+      const { at, other } = oneRowTarget(base, drawn, cat, "the panel");
+      // The second row, given a track the window does not hold: only that drawn row changes.
+      assertEquals([at, drawn.some((d) => d.hash === other)], [1, false]);
+      const [edit] = oneRowEdits(base, at, other, 1);
+      assertEquals(changedDrawnKeys(edit.expect, edit.next, drawn), 1);
+    }
+  }
+});
+
+Deno.test("the one-row change takes the second drawn row when nothing repeats, with a track the window lacks when there is one", () => {
+  assertEquals(oneRowTarget(["a", "b", "c"], window(["a", "b", "c"]), ["a", "b", "c", "d"], "the panel"), { at: 1, other: "d" });
+  // A window holding the whole catalogue: a track with no drawn copy after the row, so no drawn row after it re-keys.
+  assertEquals(oneRowTarget(["a", "b", "c"], window(["a", "b", "c"]), ["a", "b", "c"], "the panel"), { at: 1, other: "a" });
+  const repeated = fill(["a", "b", "c"], 9);
+  assertEquals(oneRowTarget(repeated, window(repeated), ["a", "b", "c"], "the panel"), { at: 7, other: "a" });
+  // A window that is not the top of Up next (the view's, scrolled): rows by their queue index.
+  assertEquals(oneRowTarget(repeated, [{ at: 4, hash: "b" }, { at: 5, hash: "c" }], ["a", "b", "c"], "the view"), { at: 5, other: "a" });
+});
+
+Deno.test("no drawn row that can take the change, too few drawn rows, or drawn rows the fill does not hold fail, naming the target", () => {
+  throws(() => oneRowTarget(["a", "b"], window(["a", "b"], 1), ["a", "b"], "the full player's Up next panel"), "the full player's Up next panel draws 1 row: a one-row change needs two");
+  throws(() => oneRowTarget(["a", "a"], window(["a", "a"]), ["a"], "the Up next view"), "no row the Up next view draws");
+  throws(() => oneRowTarget(["a", "b"], [{ at: 0, hash: "a" }, { at: 1, hash: "x" }], ["a", "b"], "the panel"), "the panel draws x at row 1, where the fill holds b");
+  throws(() => oneRowTarget(["a", "b"], [{ at: 0, hash: "a" }, { at: 2, hash: "b" }], ["a", "b"], "the panel"), "the panel draws b at row 2, where the fill holds nothing");
 });
 
 Deno.test("one-row edits change the row and put it back, each expecting the one before", () => {

@@ -6,7 +6,7 @@
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import type { Drawn, EditAnswer } from "../measure/probe.ts";
 import { type Driver, type Env, measureNode } from "../measure/run.ts";
-import type { Hash, Scenario, Target } from "../measure/upnextPlan.ts";
+import type { DrawnRow, Hash, Scenario, Target } from "../measure/upnextPlan.ts";
 
 const CATALOGUE = ["a", "b", "c", "d"];
 const SAVED = ["c", "a", "c"];
@@ -54,6 +54,8 @@ type Hooks = {
    */
   refusedAltMoveLands?: (n: number) => number | undefined;
   onCalm?: (n: number) => void;
+  /** The rows the page draws of `queue` on `target` (default: the first 60, a page of the panel's). */
+  drawn?: (target: Target, queue: Hash[]) => DrawnRow[];
 };
 const never = <T>() => new Promise<T>(() => {});
 
@@ -99,6 +101,9 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
   let tick = 0;
   let shown: Target | null = null;
   const shows: Target[] = [];
+  /** Each one-row change: the target shown, the rows it changed, and the rows drawn when it was chosen. */
+  const oneRows: { target: Target; changed: number[]; drawn: number[] }[] = [];
+  let drawnNow: number[] = [];
   const changed = (scenario: Scenario) => {
     if (!shown) throw new Error("a sample before any target was shown");
     return hooks.changed ? hooks.changed(shown, scenario) : true;
@@ -107,6 +112,7 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
   const post = async (expect: Hash[], next: Hash[], timed: Scenario | null): Promise<EditAnswer> => {
     if (!same(queue, expect)) throw new Error("the page's Up next is not the one the edit expects");
     const n = ++edits;
+    if (timed === "one-row") oneRows.push({ target: shown!, changed: next.flatMap((h, i) => (h !== expect[i] ? [i] : [])), drawn: drawnNow });
     hooks.onEdit?.(n, next);
     const late = hooks.lateEdit?.(n);
     if (late !== undefined) {
@@ -150,8 +156,13 @@ function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
     firstDraw: () => draw("first-draw"),
     noChange: () => draw("no-change"),
     calm: async () => hooks.onCalm?.(++calms),
+    drawnRows: async () => {
+      const rows = hooks.drawn ? hooks.drawn(shown!, queue) : queue.slice(0, 60).map((hash, at) => ({ at, hash }));
+      drawnNow = rows.map((r) => r.at);
+      return rows;
+    },
   };
-  const page = { driver, closed: false, opened: 0, origin: null as string | null, shows };
+  const page = { driver, closed: false, opened: 0, origin: null as string | null, shows, oneRows };
   return page;
 }
 
@@ -384,6 +395,36 @@ Deno.test("the panel's no-change redraw may change nothing; the view's may not",
     assertEquals(await rejects(measureNode(e)), "view no-change warm-up 1 of 1 changed nothing in the Up next view (with the closed player's panel redrawing beside it): its call gave no DOM mutation there, so the sample holds no draw of it");
     const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { target: string; scenario: string }[] };
     assertEquals(partial.series[0].target + " " + partial.series[0].scenario, "panel no-change");
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a one-row change edits a row its target draws, read from the page once the fill is back, at every length", async () => {
+  const { node } = queueNode();
+  try {
+    // The view draws a window further down than the panel's, as a scrolled list would.
+    const page = stubPage({ drawn: (t, q) => (t === "view" ? q.slice(0, 80) : q.slice(0, 60)).map((hash, at) => ({ at, hash })).slice(t === "view" && q.length > 20 ? 20 : 0) });
+    const { env: e } = env(page);
+    await measureNode(e);
+    // 3 one-row targets at 4 lengths, 3 edits each (a warm-up and 2 samples).
+    assertEquals(page.oneRows.length, 36);
+    assertEquals(page.oneRows.every((o) => o.changed.length === 1 && o.drawn.includes(o.changed[0])), true);
+    // Never a row past the window, which the queue's repeats of the catalogue would have picked (a late row of 10,000).
+    assertEquals(Math.max(...page.oneRows.map((o) => o.changed[0])) < 80, true);
+    assertEquals(page.oneRows.filter((o) => o.target === "view").every((o) => o.drawn[0] === (o.drawn.length === 4 ? 0 : 20)), true);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a target whose drawn rows cannot take a one-row change ends the run, naming it, and Up next is put back", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ drawn: (t, q) => q.slice(0, t === "view" ? 1 : 60).map((hash, at) => ({ at, hash })) });
+    const { env: e } = env(page);
+    assertEquals(await rejects(measureNode(e)), "the Up next view (with the closed player's panel redrawing beside it) draws 1 row: a one-row change needs two");
     assertEquals(live.queue, SAVED);
   } finally {
     node.restore();

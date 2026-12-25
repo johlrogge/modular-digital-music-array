@@ -15,7 +15,7 @@ import { altKey, launch, type Page } from "./cdp.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
 import { connect } from "./address.ts";
-import { compare, type Hash, places, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
+import { compare, type DrawnRow, type Hash, places, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
 
@@ -55,6 +55,7 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
     firstDraw: () => call<Drawn>("firstDraw()"),
     noChange: () => call<Drawn>("noChange()"),
     calm: () => call<void>("calm()"),
+    drawnRows: () => call<DrawnRow[]>("drawnRows()"),
   };
 }
 
