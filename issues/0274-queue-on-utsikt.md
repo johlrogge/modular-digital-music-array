@@ -51,3 +51,16 @@ The full player's Up next panel is `upNext.ts` on `trackRow.ts`: swipe (from any
 
 - lists.js's `rowNav` still moves the focus between utsikt rows with `focus()` and `scrollIntoView()` (utsikt is asked for focus from state). Its focusin keeps the roving tabindex to the lists `pagedList` makes; an utsikt list draws its own.
 - The header's column resizers (utsikt#36), the `[data-qcount]` pills, and the `queue` view (S2).
+
+## Measured on stage2 (2026-12-25, develop 2bdd381f, after #279)
+
+`dom` is develop with the S1 merge reverted (a throwaway branch); `utsikt` is develop. JSON files in `target/measure/` (`upnext-{dom,utsikt}-2026-12-25T19…20…`). p95 in ms, cpu 1 / cpu 4:
+
+| Scenario | dom | utsikt |
+|---|---|---|
+| first draw | 74–84 / 307–400 | 82–93 / 330–394 |
+| no-change redraw | 122–139 / 547–610 | 80–85 / 346–374 |
+| one-row change | 123–157 / 550–614 | 87–111 / 360–418 |
+| Alt-move | 129–134 / 568–609 | 94–100 / 410–443 |
+
+utsikt's redraws are 23–43% faster at p95 than the DOM rows; first draws are about even (0.83x–1.23x). Neither grows with the row count from 60 to 10,000, so the time is not spent per row. Every redraw is over the 16 ms mark, in both. Three medians are split in two groups (utsikt's 10,000-row one-row change, dom's 10,000-row Alt-move at cpu 4), not yet explained.
