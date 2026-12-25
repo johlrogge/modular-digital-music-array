@@ -79,3 +79,20 @@ The harness opens `#/queue`, so its samples include the queue view, which is sti
 Per DOM-view redraw: `trackList.js:114` `paint` reads `wrap.clientWidth` right after the rebuild (a forced style and layout, 24 ms) and then sets `--tlist-cols` (a second layout); building the rows is 13 ms; style, layout and paint of the rebuilt subtree are about 60% of the redraw. utsikt's reconcile of the panel is 7.6 ms, so `memo` (utsikt#33) is not where the time is. Rows are paged, which is why nothing grows with the queue.
 
 The split medians are the harness's: a sample ends at the next frame after its call, and in 3–7 of 20 samples the redraw's long tasks run after that frame, so the sample holds no redraw (0.5–44 ms against about the full cost). The p95s are the real costs. Profiles and scripts: the session's scratchpad `profile/`.
+
+## Measured again (2026-12-25, harness d9788933, stage2 console 2bdd381f, 967 tracks)
+
+p95 in ms at 60 / 967 / 1,000 / 10,000 rows, cpu 1 (JSON: `target/measure/upnext-utsikt-2026-12-25T22-11-04-631Z.json`, cpu 4: `…T22-15-34-240Z.json`):
+
+| target / scenario | p95 |
+|---|---|
+| panel no-change | 15.0 / 24.0 / 11.2 / 30.1 |
+| panel one-row | 46.5 / 37.3 / 35.0 / 70.5 |
+| panel Alt-move | 21.4 / 31.8 / 23.8 / 36.0 |
+| closed panel no-change | 11.2 / 19.8 / 12.1 / 15.1 |
+| closed panel one-row | 29.6 / 33.8 / 29.3 / 42.2 |
+| view (DOM, with the closed panel) no-change | 77.1 / 75.0 / 76.9 / 78.2 |
+| view one-row | 210.8 / 100.7 / 100.5 / 139.6 |
+| view Alt-move | 240.6 / 95.8 / 98.5 / 102.0 |
+
+No fast samples remain (none under 40% of its median); a slow tail does (a few samples 2.5x the median, mostly at cpu 4). At cpu 4 every p95 is over 16 ms (panel 58–630, view 342–1,635). The utsikt panel's no-change is near 16 ms; its one-row change and Alt-move are 2–4x over, and so is the DOM view, by 5–15x.
