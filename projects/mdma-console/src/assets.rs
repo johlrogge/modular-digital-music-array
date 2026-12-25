@@ -194,7 +194,8 @@ mod tests {
     // Raised 164 to 165 KiB with utsikt v0.15.0 (focusable rows, pointer events and capture, watch from one ResizeObserver and one IntersectionObserver); measured 168241 B
     // Raised 165 to 168 KiB with the shared track row on utsikt (#274 S1: trackRow.ts, rowKeyAction in lists.js); measured 171396 B.
     // trackRow.js is in the table but no page imports it yet, so no page loads it until Up next moves onto it
-    const JS_BUDGET_GZ: usize = 168 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 168 to 173 KiB with Up next's panel on utsikt (#274 S1: upNext.ts, trackRow.ts's swipe; no drag yet); measured 176805 B
+    const JS_BUDGET_GZ: usize = 173 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

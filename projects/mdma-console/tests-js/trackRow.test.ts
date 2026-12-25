@@ -439,6 +439,44 @@ Deno.test("trackRow: a swipe in the state moves the row by --swipe-dx, signed by
   assertEquals(at(right.li), ["", "swipe"]);
 });
 
+Deno.test("trackRow: a touch on the row gives the swipe's actions and is captured by the row; a mouse, or a touch on a button, gives none", () => {
+  const r = one({});
+  const row = r.li.querySelector(".trow")!;
+  const touch = (x: number) => ({ pointerType: "touch" as const, pointerId: 3, clientX: x, clientY: 5 });
+  row.pointer("pointerdown", touch(300));
+  const captured = row.captured;
+  row.pointer("pointermove", touch(200));
+  row.pointer("pointerup", touch(200));
+  row.pointer("pointerdown", { pointerType: "mouse", clientX: 300 });
+  row.pointer("pointerup", { pointerType: "mouse", clientX: 300 });
+  const more = row.querySelectorAll(".more-btn").at(-1)!; // the menu button
+  more.pointer("pointerdown", touch(300));
+  more.pointer("pointerup", touch(300));
+  const key = A + "#0";
+  assertEquals(captured, 3);
+  assertEquals(r.acts.filter((a) => a.type.startsWith("row-swipe")), [
+    { type: "row-swipe-began", key, pointerId: 3, x: 300, y: 5 },
+    { type: "row-swipe-moved", key, pointerId: 3, x: 200, y: 5 },
+    { type: "row-swipe-ended", key, pointerId: 3 },
+    { type: "row-swipe-dropped", key, pointerId: 3 }, // the capture lost once the touch is up
+    // The touch on the button began no swipe: its end and its lost capture find none in the page.
+    { type: "row-swipe-ended", key, pointerId: 3 },
+    { type: "row-swipe-dropped", key, pointerId: 3 },
+  ]);
+});
+
+Deno.test("trackRow: an open row is selected, and its menu's anchor is marked: the more button when wide, the row when compact", () => {
+  const anchors = (li: El) => [li.querySelector(".trow")!.getAttribute("class"), li.querySelectorAll(".more-btn").at(-1)!.getAttribute("class")];
+  const wide = one({ open: true });
+  const compact = one({ open: true }, { compact: true });
+  assertEquals([anchors(wide.li), anchors(compact.li)], [
+    ["trow sel", "icon-btn more-btn opening"],
+    ["trow sel opening", "icon-btn more-btn"],
+  ]);
+  wide.draw({ open: false });
+  assertEquals(anchors(wide.li), ["trow", "icon-btn more-btn"]);
+});
+
 Deno.test("trackRow: a drag in the state marks the row being dragged", () => {
   const r = one({ dragging: true });
   assertEquals(r.li.getAttribute("class"), "dragging");

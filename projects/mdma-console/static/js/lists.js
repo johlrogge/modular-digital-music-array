@@ -20,7 +20,8 @@ import { COLUMNS, columnsFor, stepTarget, techLine } from "./trackListLogic.js";
 import { lockAxis, shouldCommit } from "./swipeLogic.js";
 
 const PAGE = 60;
-const SWIPE_THRESHOLD = 96;
+/** How far a swipe goes before letting go runs the row's quick action, in px: lists.js's rows and trackRow.ts's. */
+export const SWIPE_THRESHOLD = 96;
 
 /* ============================================================ swipe */
 
@@ -107,7 +108,7 @@ export const EDIT_KEY = "E";
  * goes back to the same row, or, if `follow` (Esc, Close: a redraw may have replaced it), to its place
  * (as narrowedTracks does). Without a row it goes back to the anchor, if that is still on the page.
  */
-function editFrom(anchor, track) {
+export function editFrom(anchor, track) {
   const row = anchor && anchor.closest(".trow");
   const home = rowHome(anchor); // the same home a closing menu goes back to
   openEditor(track, (follow) => {

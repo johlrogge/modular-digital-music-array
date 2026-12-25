@@ -462,6 +462,10 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .trow{z-index:1}
 .swipe{position:absolute;inset:0;border-radius:var(--r-sm);display:flex;align-items:center;padding-left:var(--s-4);gap:var(--s-2);font-weight:600;font-size:var(--fs-sm);background:var(--surface-2);color:var(--text);opacity:0;pointer-events:none;z-index:0}
 .swipe.left{justify-content:flex-end;padding-left:0;padding-right:var(--s-4)}
+/* An utsikt row (trackRow.ts) goes where the swipe in the page's state puts it (--swipe-dx), snaps back when it is over, and shows its hint while it moves. */
+.trow{translate:var(--swipe-dx,0px) 0}
+.trow:not(.swiping){transition:background .16s,translate .2s}
+.trows > li:has(> .trow.swiping) > .swipe{opacity:1}
 .thead{display:none}
 .heart-btn{display:none}
 .heart-btn.on{display:grid}

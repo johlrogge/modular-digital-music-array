@@ -1,6 +1,6 @@
 // The track row as an utsikt view (#274, S1): what lists.js's trackRow draws as DOM nodes, drawn from
-// plain data. Up next moves onto it once utsikt has gestures (swipe, drag to reorder); until then
-// nothing imports it but its tests, which draw a track both ways and compare (trackRow.test.ts).
+// plain data. Up next's panel (upNext.ts) draws its rows with it; the other lists still draw lists.js's,
+// and the tests draw a track both ways and compare (trackRow.test.ts).
 // What both ways read is in one place: the cell texts (CELL_FMT, COLUMNS, techLine), the preview rule
 // (previewAction), the keys (rowKeyAction, the key lists) and the menu (trackMenuItems, which the page
 // opens on a row-open action).
@@ -25,8 +25,10 @@ import {
   ROW_KEYS,
   rowKeyAction,
   rowLabel,
+  SWIPE_THRESHOLD,
 } from "./lists.js";
 import { COLUMNS, techLine } from "./trackListLogic.js";
+import { lockAxis, shouldCommit } from "./swipeLogic.js";
 import { isIdle, LIKED, likeView, markLabel, trackTitle } from "./logic.js";
 import type { ApiPlayer, ApiTrack } from "../../types/api.d.ts";
 
@@ -59,12 +61,60 @@ export type RowAct =
   | { readonly type: "row-focus"; readonly key: RowKey }
   | { readonly type: "row-cover-failed"; readonly key: RowKey }
   /** The row's height, when the list measures its rows (ListCtx.measure): a drag's drop position reads it. */
-  | { readonly type: "row-resized"; readonly key: RowKey; readonly height: number };
+  | { readonly type: "row-resized"; readonly key: RowKey; readonly height: number }
+  /** A touch came down on the row, not on one of its buttons or its handle: a swipe may begin (swipeBegan). */
+  | { readonly type: "row-swipe-began"; readonly key: RowKey; readonly pointerId: number; readonly x: number; readonly y: number }
+  /** A touch moved: where it is now, not how far it went, so a move that comes before the draw loses nothing. */
+  | { readonly type: "row-swipe-moved"; readonly key: RowKey; readonly pointerId: number; readonly x: number; readonly y: number }
+  | { readonly type: "row-swipe-ended"; readonly key: RowKey; readonly pointerId: number }
+  /** The browser took the touch (a scroll), or the row lost it: the swipe is dropped. */
+  | { readonly type: "row-swipe-dropped"; readonly key: RowKey; readonly pointerId: number };
 
 /** A swipe on a row, from the page's state: how far it is (px, in the swipe's direction), and whether letting go commits. */
 export interface RowSwipe {
   readonly dx: number;
   readonly armed: boolean;
+}
+
+/**
+ * A swipe under way, as the page's state holds it: where the touch began, how far it went along the
+ * swipe's direction (`mx`, negative the wrong way) and down (`my`), and the axis it locked to (swipeLogic.js).
+ */
+export interface Swipe {
+  readonly key: RowKey;
+  readonly pointerId: number;
+  readonly x0: number;
+  readonly y0: number;
+  readonly mx: number;
+  readonly my: number;
+  readonly axis: "x" | "y" | null;
+}
+
+/** How far a row follows the finger, in px. */
+export const SWIPE_MAX = 160;
+
+/** A touch went down on the row `key` at (x, y). */
+export const swipeBegan = (key: RowKey, pointerId: number, x: number, y: number): Swipe =>
+  Object.freeze({ key, pointerId, x0: x, y0: y, mx: 0, my: 0, axis: null });
+
+/** The swipe with the touch at (x, y), for a swipe to `dir`; null once it is a scroll, which ends it for good. */
+export function swipeMoved(s: Swipe, x: number, y: number, dir: "left" | "right"): Swipe | null {
+  const mx = (x - s.x0) * (dir === "left" ? -1 : 1);
+  const my = y - s.y0;
+  const axis: Swipe["axis"] = lockAxis(s.axis, mx, my);
+  return axis === "y" ? null : Object.freeze({ ...s, mx, my, axis });
+}
+
+/** What the row shows of a swipe: nothing until it locked across, then the distance (at most SWIPE_MAX) and whether letting go commits. */
+export function swipeShown(s: Swipe | null): RowSwipe | null {
+  if (!s || s.axis !== "x") return null;
+  const dx = Math.max(0, Math.min(SWIPE_MAX, s.mx));
+  return Object.freeze({ dx, armed: dx >= SWIPE_THRESHOLD });
+}
+
+/** What letting go does: `commit` runs the row's quick action; `moved` says the browser's click after it is the swipe's, not a tap. */
+export function swipeEnd(s: Swipe): { readonly commit: boolean; readonly moved: boolean } {
+  return { commit: shouldCommit(s.axis, s.mx, s.my, SWIPE_THRESHOLD), moved: (swipeShown(s)?.dx ?? 0) > 8 };
 }
 
 /** The preview button and the preview row's words: previewAction without its run. */
@@ -235,7 +285,7 @@ function quickButton(r: RowIn, quick: QuickId, cls: string, iconId: string, icon
   }, icon(iconId, iconCls), v("span", { class: "lbl" }, label));
 }
 
-function cell(r: RowIn, id: string): View<RowAct> {
+function cell(r: RowIn, id: string, compact: boolean): View<RowAct> {
   const key = r.key;
   switch (id) {
     case "num":
@@ -284,7 +334,9 @@ function cell(r: RowIn, id: string): View<RowAct> {
         }, icon(like.icon)),
         v("button", {
           type: "button",
-          class: "icon-btn more-btn",
+          // A wide list's menu is placed next to this button while it is open: the anchor class overlays.ts gives
+          // its anchor, drawn here too, since utsikt writes the class it draws.
+          class: "icon-btn more-btn" + (r.open && !compact ? " opening" : ""),
           "aria-label": actionsLabel(r.title),
           "aria-haspopup": "menu",
           tabindex: "-1",
@@ -317,7 +369,9 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
   const row = v(
     "div",
     {
-      class: "trow" + (r.current ? " current" : "") + (r.preview.previewing ? " previewing" : "") + (r.open ? " sel" : ""),
+      // A compact list's menu is placed at the row (`opening`, as at the more button); `swiping` while a swipe moves it.
+      class: "trow" + (r.current ? " current" : "") + (r.preview.previewing ? " previewing" : "") + (r.open ? " sel" : "") +
+        (r.open && c.compact ? " opening" : "") + (r.swipe ? " swiping" : ""),
       "data-mid": r.hash,
       tabindex: r.tabStop ? "0" : "-1",
       role: "button",
@@ -327,7 +381,19 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
       // Where a swipe has the row, signed, for the CSS to translate it by (the gesture slice adds that rule).
       ...(r.swipe ? { style: { "--swipe-dx": (c.quick.dir === "left" ? -r.swipe.dx : r.swipe.dx) + "px" } } : {}),
+      // A touch on the row, not on a button (which keeps its own click) nor on the handle (a drag's), is
+      // captured by it, so the swipe follows the finger outside the row. A mouse gives nothing.
+      capture: "pointer",
       on: {
+        pointerdown: (event) =>
+          event.pointerType === "touch" && !fromControl(event)
+            ? { type: "row-swipe-began", key, pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+            : null,
+        pointermove: (event) =>
+          event.pointerType === "touch" ? { type: "row-swipe-moved", key, pointerId: event.pointerId, x: event.clientX, y: event.clientY } : null,
+        pointerup: (event) => (event.pointerType === "touch" ? { type: "row-swipe-ended", key, pointerId: event.pointerId } : null),
+        pointercancel: (event) => ({ type: "row-swipe-dropped", key, pointerId: event.pointerId }),
+        lostpointercapture: (event) => ({ type: "row-swipe-dropped", key, pointerId: event.pointerId }),
         click: (event) => (fromControl(event) ? null : press),
         // The row owns the keys it acts on (utsikt stops their default); a key it gives null for, such as
         // Alt+Up on the first row, stays the browser's.
@@ -344,7 +410,7 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       },
     },
     c.reorder ? handle(c.reorder) : null,
-    c.columns.map((id) => cell(r, id)),
+    c.columns.map((id) => cell(r, id, c.compact)),
   );
   return v(
     "li",
