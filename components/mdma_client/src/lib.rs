@@ -26,7 +26,7 @@ pub use library::{LibraryBackend, UserGrid};
 pub use node::{Answer, NeededBy, Node, NodeError, NodeOptions};
 pub use node_discovery::{NodeSpec, RemoteTarget, Source, Target};
 pub use playback::PlaybackBackend;
-pub use queue_resolve::resolve_in_queue;
+pub use queue_resolve::{resolve_in_queue, QueueReplaceResolution};
 pub use seek::{seek_to, skip_beats, Placement, SeekError};
 pub use source::{list_available_sources, SourceClient};
 pub use version::{NodeAge, Version};

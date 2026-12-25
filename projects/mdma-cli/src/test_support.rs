@@ -269,18 +269,49 @@ fn internal_error(message: String) -> library_ipc_client::LibraryResponse {
 }
 
 /// The default fake library: it answers `GetTrack` for the tracks it holds, and
-/// refuses every other request.
+/// `ResolveTracks` as that `GetTrack` would each hash; it refuses every other request.
 fn resolve_get_track(
     tracks: &[String],
     grid: Option<&library_ipc_client::BeatGridInfo>,
     request: library_ipc_client::LibraryRequest,
 ) -> library_ipc_client::LibraryResponse {
-    use library_ipc_client::{LibraryRequest, LibraryResponse, ProtocolError};
+    use library_ipc_client::{
+        CanonicalHash, EntryError, LibraryRequest, LibraryResponse, PlaylistEntry, ProtocolError,
+    };
     let hash = match request {
         LibraryRequest::GetTrack { hash } => hash,
+        LibraryRequest::ResolveTracks { hashes } => {
+            let mut entries = Vec::with_capacity(hashes.len());
+            for hash in hashes {
+                let error = match resolve_get_track(
+                    tracks,
+                    grid,
+                    LibraryRequest::GetTrack { hash: hash.clone() },
+                ) {
+                    LibraryResponse::Track(track) => {
+                        match CanonicalHash::try_from(track.content_hash) {
+                            Ok(full) => {
+                                entries.push(PlaylistEntry::Track { hash: full });
+                                continue;
+                            }
+                            Err(not_canonical) => EntryError::NotCanonical {
+                                hash,
+                                found: not_canonical.0,
+                            },
+                        }
+                    }
+                    LibraryResponse::Error(ProtocolError::TrackNotFound { .. }) => {
+                        EntryError::Unknown { hash }
+                    }
+                    other => return internal_error(format!("cannot resolve: {other:?}")),
+                };
+                entries.push(PlaylistEntry::Unresolved { error });
+            }
+            return LibraryResponse::TracksResolved(entries);
+        }
         other => {
             return internal_error(format!(
-                "the fake library only answers GetTrack, got {other:?}"
+                "the fake library only answers GetTrack and ResolveTracks, got {other:?}"
             ))
         }
     };

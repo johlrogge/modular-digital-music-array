@@ -3236,6 +3236,27 @@ pub fn resolve_entry<T: HashedTrack>(tracks: &[T], token: &str) -> PlaylistEntry
     }
 }
 
+/// The answer to `ResolveTracks`: each of `hashes` resolved with [`resolve_entry`], in the
+/// order asked. One to [`MAX_RESOLVE_TRACKS`] hashes; any other count is refused, so the
+/// library and its stub refuse the same batches.
+///
+/// [`MAX_RESOLVE_TRACKS`]: library_ipc_protocol::MAX_RESOLVE_TRACKS
+pub fn resolve_tracks<T: HashedTrack>(
+    tracks: &[T],
+    hashes: &[ContentHash],
+) -> Result<Vec<PlaylistEntry>, ProtocolError> {
+    let max = library_ipc_protocol::MAX_RESOLVE_TRACKS;
+    if hashes.is_empty() || hashes.len() > max {
+        return Err(ProtocolError::InvalidRequest {
+            message: format!("ResolveTracks takes 1 to {max} hashes, got {}", hashes.len()),
+        });
+    }
+    Ok(hashes
+        .iter()
+        .map(|hash| resolve_entry(tracks, hash.as_str()))
+        .collect())
+}
+
 /// [`resolve_entry`] with the track it found: the token's full hash and the
 /// track, or why the token names no single track with a full hash.
 pub fn resolve_entry_track<'a, T: HashedTrack>(
@@ -7641,6 +7662,45 @@ mod tests {
                 hash: ContentHash::new("ab"),
                 candidates: vec![ContentHash::new(&x), ContentHash::new(&y)],
             })
+        );
+    }
+
+    #[test]
+    fn resolve_tracks_answers_each_hash_in_the_order_asked() {
+        let tracks = [entry(&full_hash('a'), "a"), entry(&full_hash('b'), "b")];
+        let asked: Vec<ContentHash> = ["bbbb", "dead", &full_hash('a'), "bbbb"]
+            .into_iter()
+            .map(ContentHash::new)
+            .collect();
+        let got = resolve_tracks(&tracks, &asked).unwrap();
+        let expected: Vec<PlaylistEntry> = asked
+            .iter()
+            .map(|h| resolve_entry(&tracks, h.as_str()))
+            .collect();
+        assert_eq!(got, expected);
+        assert!(matches!(got[0], PlaylistEntry::Track { .. }));
+        assert!(matches!(got[1], PlaylistEntry::Unresolved { .. }));
+    }
+
+    #[test]
+    fn resolve_tracks_refuses_an_empty_or_oversized_batch() {
+        let tracks = [entry(&full_hash('a'), "a")];
+        let max = library_ipc_protocol::MAX_RESOLVE_TRACKS;
+        for n in [0, max + 1] {
+            let asked = vec![ContentHash::new("aaaa"); n];
+            assert!(
+                matches!(
+                    resolve_tracks(&tracks, &asked),
+                    Err(ProtocolError::InvalidRequest { .. })
+                ),
+                "{n} hashes"
+            );
+        }
+        assert_eq!(
+            resolve_tracks(&tracks, &vec![ContentHash::new("aaaa"); max])
+                .unwrap()
+                .len(),
+            max
         );
     }
 

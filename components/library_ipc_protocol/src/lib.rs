@@ -1364,6 +1364,13 @@ pub enum LibraryRequest {
     /// Get a playlist's entries resolved to full hashes, in file order.
     PlaylistEntries { name: PlaylistName },
 
+    /// Resolve each of `hashes` (full or prefix) to the visible track it names, as `GetTrack`
+    /// would one by one (ADR-026, amendment 2026-12-25). Answered with
+    /// `LibraryResponse::TracksResolved`: one `PlaylistEntry` per hash, in the order asked.
+    /// One to `MAX_RESOLVE_TRACKS` hashes; any other count is refused as `InvalidRequest`. A
+    /// node that predates it refuses the request.
+    ResolveTracks { hashes: Vec<ContentHash> },
+
     /// Get a playlist's entries with the version they were read at.
     PlaylistSnapshot { name: PlaylistName },
 
@@ -1816,6 +1823,9 @@ pub enum LibraryResponse {
     /// A playlist's entries in file order, duplicates kept; the position is
     /// the index.
     PlaylistEntries(Vec<PlaylistEntry>),
+
+    /// Answer to `ResolveTracks`: one entry per hash asked about, in order.
+    TracksResolved(Vec<PlaylistEntry>),
 
     /// Answer to `PlaylistSnapshot`.
     PlaylistSnapshot(PlaylistSnapshot),
@@ -2393,6 +2403,9 @@ pub enum IngestResult {
 
 /// The most files one `KnownFiles` request may ask about.
 pub const MAX_KNOWN_FILES: usize = 1000;
+
+/// The most hashes one `ResolveTracks` request may ask about.
+pub const MAX_RESOLVE_TRACKS: usize = 1000;
 
 /// What a client knows of a file without sending it: the hashes it computed.
 /// Absent hashes are not sent.
@@ -3550,6 +3563,40 @@ mod tests {
             other => panic!("expected PlaylistEntries, got {other:?}"),
         }
         assert!(json.contains(r#""status":"Track""#), "{json}");
+    }
+
+    #[test]
+    fn resolve_tracks_travels_as_plain_json_and_its_answer_roundtrips() {
+        let request = LibraryRequest::ResolveTracks {
+            hashes: vec![ContentHash::new("sha256:aa"), ContentHash::new("bb")],
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "ResolveTracks", "hashes": ["sha256:aa", "bb"]})
+        );
+        match serde_json::from_value::<LibraryRequest>(wire).unwrap() {
+            LibraryRequest::ResolveTracks { hashes } => assert_eq!(
+                hashes,
+                vec![ContentHash::new("sha256:aa"), ContentHash::new("bb")]
+            ),
+            other => panic!("expected ResolveTracks, got {other:?}"),
+        }
+
+        let full = CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", "ab".repeat(32))))
+            .unwrap();
+        let entries = vec![
+            PlaylistEntry::Track { hash: full },
+            PlaylistEntry::Unresolved {
+                error: EntryError::Unknown {
+                    hash: ContentHash::new("bb"),
+                },
+            },
+        ];
+        match roundtrip(&LibraryResponse::TracksResolved(entries.clone())) {
+            LibraryResponse::TracksResolved(back) => assert_eq!(back, entries),
+            other => panic!("expected TracksResolved, got {other:?}"),
+        }
     }
 
     fn roundtrip<T>(value: &T) -> T

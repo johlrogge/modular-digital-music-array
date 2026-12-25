@@ -1046,17 +1046,34 @@ mod tests {
             }),
             GatewayRequest::Library {
                 request: LibraryRequest::GetTrack { hash },
-            } if hash.as_str() == SHORT_A => track_ok(A),
+            } => match known_track(hash) {
+                Some(full) => track_ok(full),
+                None => track_not_found(hash.as_str()),
+            },
             GatewayRequest::Library {
-                request: LibraryRequest::GetTrack { hash },
-            } if [A, B, C].contains(&hash.as_str()) => track_ok(hash.as_str()),
-            GatewayRequest::Library {
-                request: LibraryRequest::GetTrack { hash },
-            } => track_not_found(hash.as_str()),
+                request: LibraryRequest::ResolveTracks { hashes },
+            } => library_ok(LibraryResponse::TracksResolved(
+                hashes
+                    .iter()
+                    .map(|hash| match known_track(hash) {
+                        Some(full) => track_entry(full),
+                        None => unresolved_entry(hash.as_str()),
+                    })
+                    .collect(),
+            )),
             other => GatewayResponse::Error {
                 message: format!("unexpected {other:?}"),
             },
         })
+    }
+
+    /// The full hash of the track the fake library knows as `hash`: `SHORT_A` is `A`; `A`, `B`
+    /// and `C` are themselves.
+    fn known_track(hash: &ContentHash) -> Option<&'static str> {
+        match hash.as_str() {
+            SHORT_A => Some(A),
+            h => [A, B, C].into_iter().find(|known| *known == h),
+        }
     }
 
     fn never(_: &Command) -> bool {
@@ -1683,6 +1700,99 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         // Only the read that could not be understood.
         assert_eq!(described(&gw), ["list"]);
+    }
+
+    /// The library requests `gw` received.
+    fn library_requests(gw: &FakeGateway) -> Vec<LibraryRequest> {
+        gw.requests()
+            .into_iter()
+            .filter_map(|req| match req {
+                GatewayRequest::Library { request } => Some(request),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn moving_one_row_of_a_967_row_queue_asks_the_library_once() {
+        let queue: Vec<String> = (0..967).map(|i| format!("sha256:{i:064x}")).collect();
+        let listed = queue.clone();
+        let gw = FakeGateway::start(move |req| match req {
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => playback_ok(Some(ResponseData::Queue(
+                listed.iter().map(|h| hash(h)).collect(),
+            ))),
+            GatewayRequest::Library {
+                request: LibraryRequest::ResolveTracks { hashes },
+            } => library_ok(LibraryResponse::TracksResolved(
+                hashes.iter().map(|h| track_entry(h.as_str())).collect(),
+            )),
+            GatewayRequest::Playback { .. } => playback_ok(None),
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        let mut moved = queue.clone();
+        let row = moved.remove(500);
+        moved.insert(3, row);
+        let res = send_post_json(
+            test_app_with(gw.addr()),
+            "/api/queue/edit",
+            &json!({"expect": queue, "queue": moved}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let asked = library_requests(&gw);
+        assert_eq!(asked.len(), 1, "one library request, not one per row");
+        assert!(
+            matches!(&asked[0], LibraryRequest::ResolveTracks { hashes } if hashes.len() == 967),
+            "{:?}",
+            asked[0]
+        );
+        assert_eq!(
+            described(&gw),
+            ["list", &format!("replace {}", moved.join(",")), "list"]
+        );
+    }
+
+    /// A node that predates `ResolveTracks` refuses it, through the gateway or the library: the
+    /// edit fails as a 502, replaces nothing, and never falls back to a lookup per row.
+    #[tokio::test]
+    async fn queue_edit_against_a_node_without_resolve_tracks_is_502_with_no_fallback() {
+        let refusals: [fn() -> GatewayResponse; 2] = [
+            || GatewayResponse::invalid_request("unknown variant `ResolveTracks`"),
+            || {
+                library_ok(LibraryResponse::Error(
+                    library_ipc_client::ProtocolError::InvalidRequest {
+                        message: "unknown variant `ResolveTracks`".to_string(),
+                    },
+                ))
+            },
+        ];
+        for refusal in refusals {
+            let gw = FakeGateway::start(move |req| match req {
+                GatewayRequest::Playback {
+                    request: Command::QueueList,
+                } => playback_ok(Some(ResponseData::Queue(vec![hash(A)]))),
+                GatewayRequest::Library {
+                    request: LibraryRequest::GetTrack { hash },
+                } => track_ok(hash.as_str()),
+                GatewayRequest::Library { .. } => refusal(),
+                _ => playback_ok(None),
+            });
+            let res = send_post_json(
+                test_app_with(gw.addr()),
+                "/api/queue/edit",
+                &json!({"expect": [A], "queue": [B, A]}),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+            let asked = library_requests(&gw);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(matches!(asked[0], LibraryRequest::ResolveTracks { .. }));
+            assert_eq!(described(&gw), ["list"]);
+        }
     }
 
     #[tokio::test]

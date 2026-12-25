@@ -908,6 +908,29 @@ pub fn interpret_playlist_entries(
     }
 }
 
+/// Interpret the answer to `ResolveTracks` about `asked` hashes: one entry per hash. An answer
+/// of another length is an error, never a partial result.
+pub fn interpret_tracks_resolved(
+    response: LibraryResponse,
+    asked: usize,
+) -> Result<Vec<PlaylistEntry>, ClientError> {
+    match response {
+        LibraryResponse::TracksResolved(entries) if entries.len() == asked => Ok(entries),
+        LibraryResponse::TracksResolved(entries) => {
+            Err(ClientError::Protocol(ProtocolError::Internal {
+                message: format!(
+                    "ResolveTracks answered {} entries for {asked} hashes",
+                    entries.len()
+                ),
+            }))
+        }
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to ResolveTracks".to_string(),
+        })),
+    }
+}
+
 // =========================================================================
 // Playlist content helpers
 // =========================================================================
@@ -1101,6 +1124,43 @@ pub fn resolve_full_hashes(
         .iter()
         .map(|hash| resolve_full_hash(hash, &get_track))
         .collect()
+}
+
+/// What [`resolve_full_hash`] makes of `hash` when the library answers its `GetTrack`, from the
+/// entry `ResolveTracks` answered for it instead: the same canonical hash, or the same error
+/// (ADR-026, amendment 2026-12-25).
+///
+/// `GetTrack` reports a hidden or purged track as not found and lists an ambiguous prefix's
+/// candidates sorted, so both are reported that way here.
+pub fn resolved_entry(
+    hash: &ContentHash,
+    entry: PlaylistEntry,
+) -> Result<CanonicalHash, ResolveError> {
+    let lookup = |error: ProtocolError| ResolveError::Lookup {
+        hash: hash.clone(),
+        source: ClientError::Protocol(error),
+    };
+    match entry {
+        PlaylistEntry::Track { hash } => Ok(hash),
+        PlaylistEntry::Unresolved { error } => Err(match error {
+            EntryError::Unknown { .. } | EntryError::Purged { .. } => {
+                lookup(ProtocolError::TrackNotFound {
+                    hash: hash.as_str().to_owned(),
+                })
+            }
+            EntryError::Ambiguous { candidates, .. } => lookup(ProtocolError::ambiguous_hash(
+                hash.as_str(),
+                candidates.iter().map(ContentHash::as_str),
+            )),
+            EntryError::NotCanonical { found, .. } => ResolveError::NotCanonical {
+                hash: hash.clone(),
+                returned: found,
+            },
+            other @ EntryError::Other { .. } => lookup(ProtocolError::Internal {
+                message: other.to_string(),
+            }),
+        }),
+    }
 }
 
 #[cfg(test)]
