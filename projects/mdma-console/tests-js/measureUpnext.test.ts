@@ -1,0 +1,190 @@
+/// <reference lib="deno.ns" />
+// The Up next measurement's plan (measure/upnextPlan.ts): the queues it installs, the restore, the
+// refusals that keep it off a playing node, and its stats.
+import { assertEquals } from "./fakeNode.ts";
+import {
+  altMoves,
+  compare,
+  fill,
+  lengths,
+  oneRowEdits,
+  oneRowTarget,
+  playbackRefusals,
+  type Result,
+  refusals,
+  lateEdit,
+  missedEdit,
+  queueDifference,
+  restoreFrom,
+  sameQueue,
+  summarize,
+  table,
+} from "../measure/upnextPlan.ts";
+
+const throws = (fn: () => unknown, part: string) => {
+  try {
+    fn();
+  } catch (e) {
+    assertEquals(String(e).includes(part), true);
+    return;
+  }
+  throw new Error("expected a throw: " + part);
+};
+
+Deno.test("the lengths are 60, the library's count, 1,000 and 10,000, shortest first, each once", () => {
+  assertEquals(lengths(412), [60, 412, 1000, 10000]);
+  assertEquals(lengths(1000), [60, 1000, 10000]);
+  assertEquals(lengths(0), [60, 1000, 10000]);
+});
+
+Deno.test("a fill repeats the catalogue in its order to reach the length", () => {
+  assertEquals(fill(["a", "b", "c"], 7), ["a", "b", "c", "a", "b", "c", "a"]);
+  assertEquals(fill(["a", "b", "c"], 2), ["a", "b"]);
+  throws(() => fill([], 3), "empty");
+});
+
+/** The rows' keys as both row implementations give them: `hash#nth`, the nth row of that hash. */
+const keys = (q: string[]) => {
+  const seen = new Map<string, number>();
+  return q.map((h) => {
+    const nth = seen.get(h) ?? 0;
+    seen.set(h, nth + 1);
+    return h + "#" + nth;
+  });
+};
+const changedKeys = (a: string[], b: string[]) => keys(a).filter((k, i) => k !== keys(b)[i]).length;
+
+Deno.test("the one-row change re-keys only the row it changes, whatever the queue repeats", () => {
+  const cat = ["a", "b", "c", "d"];
+  for (const base of [fill(cat, 3), fill(cat, 4), fill(cat, 60), fill(cat, 10), ["a", "a", "a"], ["a", "b", "a", "b"]]) {
+    const { at, other } = oneRowTarget(base, cat);
+    const [edit] = oneRowEdits(base, at, other, 1);
+    assertEquals(changedKeys(edit.expect, edit.next), 1);
+    assertEquals(edit.next.filter((h, i) => h !== base[i]).length, 1);
+  }
+});
+
+Deno.test("the one-row change takes the second row when nothing repeats, else the first row free of later copies", () => {
+  assertEquals(oneRowTarget(["a", "b", "c"], ["a", "b", "c"]), { at: 1, other: "a" });
+  assertEquals(oneRowTarget(["a", "b", "c"], ["a", "b", "c", "d"]).at, 1);
+  // A queue that repeats the whole catalogue: row 7 (b) is its last b, and a has no copy after it either.
+  assertEquals(oneRowTarget(fill(["a", "b", "c"], 9), ["a", "b", "c"]), { at: 7, other: "a" });
+  throws(() => oneRowTarget(["a"], ["a", "b"]), "two rows");
+  throws(() => oneRowTarget(["a", "a"], ["a"]), "two distinct");
+});
+
+Deno.test("one-row edits change the row and put it back, each expecting the one before", () => {
+  const edits = oneRowEdits(["a", "b", "c"], 2, "x", 3);
+  assertEquals(edits, [
+    { expect: ["a", "b", "c"], next: ["a", "b", "x"] },
+    { expect: ["a", "b", "x"], next: ["a", "b", "c"] },
+    { expect: ["a", "b", "c"], next: ["a", "b", "x"] },
+  ]);
+  for (let i = 1; i < edits.length; i++) assertEquals(edits[i].expect, edits[i - 1].next);
+  throws(() => oneRowEdits(["a", "b"], 1, "b", 1), "differ");
+});
+
+Deno.test("Alt-moves swap the top two rows by key and back, an even count ending where it began", () => {
+  const moves = altMoves(["a", "b", "c"], 4);
+  assertEquals(
+    moves.map((m) => [m.at, m.key, m.next.join("")]),
+    [
+      [1, "ArrowUp", "bac"],
+      [0, "ArrowDown", "abc"],
+      [1, "ArrowUp", "bac"],
+      [0, "ArrowDown", "abc"],
+    ],
+  );
+  for (let i = 1; i < moves.length; i++) assertEquals(moves[i].expect, moves[i - 1].next);
+  // Equal top rows would swap into the same queue: no change, nothing drawn, a sample of nothing.
+  throws(() => altMoves(["a", "a", "b"], 1), "two different top rows");
+});
+
+Deno.test("the restore starts from the node's queue when it is the one last set, and leaves the saved one as it is", () => {
+  const saved = ["s1", "s2"];
+  assertEquals(restoreFrom(saved, ["a", "b"], ["a", "b"]), { expect: ["a", "b"], next: saved });
+  assertEquals(restoreFrom(saved, ["s1", "s2"], ["a"]), null);
+  assertEquals(restoreFrom([], ["a"], ["a"]), { expect: ["a"], next: [] });
+  throws(() => restoreFrom(saved, ["z"], ["a", "b"]), "not the one the harness last set");
+});
+
+Deno.test("a cut-off edit has landed when the node holds its queue, not yet while it holds the one before, else Up next changed", () => {
+  const pending = { expect: ["s1"], next: ["a", "b"] };
+  assertEquals(lateEdit(["a", "b"], pending), "landed");
+  assertEquals(lateEdit(["s1"], pending), "not yet");
+  assertEquals(lateEdit(["z"], pending), "other");
+});
+
+Deno.test("a queue's difference names the rows from the first that differs, what they hold and what was expected", () => {
+  assertEquals(queueDifference(["a", "b"], ["a", "b"]), "");
+  assertEquals(queueDifference(["a", "b", "c"], ["b", "a", "c"]), "rows 0-1 hold a, b where b, a were expected");
+  assertEquals(queueDifference(["a", "x", "c"], ["a", "b", "c"]), "row 1 holds x where b was expected");
+  // At most three rows are named; hashes by their first 8 hex digits.
+  assertEquals(queueDifference(["sha256:0123456789", "b", "c", "d", "e"], ["e", "d", "c", "b", "a"]), "rows 0-2 hold 01234567, b, c where e, d, c were expected");
+  assertEquals(queueDifference(["a"], ["a", "b"]), "1 row where 2 were expected; row 1 holds nothing where b was expected");
+});
+
+Deno.test("an edit is missed when the node did not take it or the page's Up next is not its queue, and says which", () => {
+  const edit = { expect: ["a", "b"], next: ["b", "a"] };
+  assertEquals(missedEdit(true, ["b", "a"], edit), null);
+  assertEquals(missedEdit(true, ["a", "b"], edit), "the console's Up next (2 rows) is still the queue from before the edit: rows 0-1 hold a, b where b, a were expected");
+  assertEquals(missedEdit(false, ["a", "b"], edit), "the node did not take it (no 2xx answer), the console's Up next (2 rows) is still the queue from before the edit: rows 0-1 hold a, b where b, a were expected");
+  assertEquals(missedEdit(true, ["b"], edit), "the console's Up next (1 row) is neither the queue it asked for nor the one before it: 1 row where 2 were expected; row 1 holds nothing where a was expected");
+  assertEquals(missedEdit(false, ["b", "a"], edit), "the node did not take it (no 2xx answer), though the console's Up next is the queue it asked for");
+});
+
+Deno.test("queues are the same when they hold the same hashes in the same order", () => {
+  assertEquals(sameQueue(["a", "b"], ["a", "b"]), true);
+  assertEquals(sameQueue(["a", "b"], ["b", "a"]), false);
+  assertEquals(sameQueue(["a"], ["a", "a"]), false);
+});
+
+Deno.test("the harness refuses a playing node, a preview, and a queue it could not put back", () => {
+  const cat = ["a", "b", "c"];
+  assertEquals(refusals({ state: "idle", queue: ["a", "a"] }, cat), []);
+  assertEquals(refusals({ state: "paused", queue: [], preview: null }, cat), []);
+  assertEquals(refusals({ state: "playing", queue: [] }, cat).length, 1);
+  assertEquals(refusals({ state: "paused", queue: [], preview: { back_to: "a" } }, cat).length, 1);
+  const gone = refusals({ state: "idle", queue: ["a", "zz", "zz"] }, cat);
+  assertEquals(gone.length, 1);
+  assertEquals(gone[0].includes("1 track(s)") && gone[0].includes("zz"), true);
+  assertEquals(refusals({ state: "idle", queue: [] }, ["a", "a"]).length, 1);
+  assertEquals(playbackRefusals({ state: "paused", queue: ["zz"] }), []);
+  assertEquals(playbackRefusals({ state: "playing", queue: [] }).length, 1);
+});
+
+
+Deno.test("median and nearest-rank p95", () => {
+  const twenty = Array.from({ length: 20 }, (_, i) => 20 - i); // 20..1
+  assertEquals(summarize(twenty), { n: 20, median: 10.5, p95: 19, min: 1, max: 20 });
+  assertEquals(summarize([3, 1, 2]), { n: 3, median: 2, p95: 3, min: 1, max: 3 });
+  assertEquals(summarize([5]).p95, 5);
+  throws(() => summarize([]), "no samples");
+});
+
+const result = (label: string, series: Result["series"]): Result => ({ label, node: "n", asset: "t", cpuThrottle: 1, at: "now", series });
+
+Deno.test("the table marks a redraw over 16 ms at p95, never a first draw", () => {
+  const out = table(
+    result("dom", [
+      { rows: 60, scenario: "first-draw", ms: [40, 40] },
+      { rows: 60, scenario: "no-change", ms: [10, 17] },
+      { rows: 60, scenario: "one-row", ms: [10, 16] },
+    ]),
+  ).split("\n");
+  assertEquals(out[2].includes("over"), false);
+  assertEquals(out[3].includes("over 16 ms"), true);
+  assertEquals(out[4].includes("over"), false);
+});
+
+Deno.test("a comparison lists every series of both, with b's p95 over a's", () => {
+  const a = result("dom", [{ rows: 60, scenario: "no-change", ms: [2, 4] }]);
+  const b = result("utsikt", [
+    { rows: 60, scenario: "no-change", ms: [1, 2] },
+    { rows: 1000, scenario: "alt-move", ms: [20] },
+  ]);
+  const out = compare(a, b).split("\n");
+  assertEquals(out.length, 5);
+  assertEquals(out[3].includes("0.50x"), true);
+  assertEquals(out[4].includes("missing") && out[4].includes("over 16 ms"), true);
+});
