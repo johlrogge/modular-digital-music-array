@@ -9,7 +9,7 @@
 // The rows are whatever the console on <node> draws: deploy the branch to measure, then run it.
 import { altKey, launch, type Page } from "./cdp.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
-import { type Driver, measureNode } from "./run.ts";
+import { type Driver, measureNode, realClock } from "./run.ts";
 import { compare, type Hash, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
@@ -85,6 +85,7 @@ async function measure(node: string, label: string, outDir: string, runs: number
       signal: stop.signal,
       callTimeoutMs: CALL_TIMEOUT_MS,
       lateEditMs: LATE_EDIT_MS,
+      clock: realClock,
       log: say,
       save: async (name, text) => {
         const file = outDir + "/" + name;

@@ -33,7 +33,7 @@ type Hooks = {
   afterEdit?: (n: number) => void;
   /** Whether edit `n` hangs once the node has taken it: the page never answers. */
   hangAfterEdit?: (n: number) => boolean;
-  /** For edit `n`, the ms after which its request reaches the node (Infinity: never); the page never answers it. */
+  /** For edit `n`, the ms (on the fake clock) after which its request reaches the node (Infinity: never); the page never answers it. */
   lateEdit?: (n: number) => number | undefined;
   /** Whether draw `n` (first draws and no-change redraws, counted together) hangs. */
   hangDraw?: (n: number) => boolean;
@@ -42,8 +42,42 @@ type Hooks = {
 };
 const never = <T>() => new Promise<T>(() => {});
 
+/**
+ * The run's clock, faked: time moves only when the run sleeps (the watch for a late edit), and what
+ * `at` schedules happens then. A timeout fires only when the test calls `fireTimeouts`. No real wait.
+ */
+function fakeClock() {
+  let now = 0;
+  const events: { at: number; fn: () => void }[] = [];
+  const timeouts = new Set<() => void>();
+  return {
+    now: () => now,
+    async sleep(ms: number) {
+      now += ms;
+      for (const e of events.filter((e) => e.at <= now).sort((a, b) => a.at - b.at)) {
+        events.splice(events.indexOf(e), 1);
+        e.fn();
+      }
+    },
+    timer(_ms: number, fn: () => void) {
+      const t = () => fn();
+      timeouts.add(t);
+      return () => void timeouts.delete(t);
+    },
+    /** Make `fn` happen once the run has slept `ms` from now. */
+    at: (ms: number, fn: () => void) => void events.push({ at: now + ms, fn }),
+    fireTimeouts() {
+      for (const t of [...timeouts]) {
+        timeouts.delete(t);
+        t();
+      }
+    },
+  };
+}
+type FakeClock = ReturnType<typeof fakeClock>;
+
 /** A page that keeps its own copy of Up next and edits through the node, as the console does. Samples count up from 1. */
-function stubPage(hooks: Hooks = {}) {
+function stubPage(hooks: Hooks = {}, clock: FakeClock = fakeClock()) {
   let queue = SAVED.slice();
   let edits = 0;
   let calms = 0;
@@ -55,7 +89,7 @@ function stubPage(hooks: Hooks = {}) {
     const late = hooks.lateEdit?.(n);
     if (late !== undefined) {
       // The request reaches the node only after `late` ms, and the page never hears back.
-      if (late !== Infinity) setTimeout(() => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }), late);
+      if (late !== Infinity) clock.at(late, () => void fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) }));
       return never();
     }
     const res = await fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) });
@@ -99,6 +133,7 @@ function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}) {
     signal: new AbortController().signal,
     callTimeoutMs: 10_000,
     lateEditMs: 100,
+    clock: fakeClock(),
     log: (l) => log.push(l),
     save: async (name, text) => (files.set(name, text), "out/" + name),
     open: async () => {
@@ -293,8 +328,9 @@ Deno.test("Ctrl-C during an edit that the node took but the page never answered 
 Deno.test("a page call that takes longer than the timeout ends the run, and Up next is put back", async () => {
   const { node, live } = queueNode();
   try {
-    const page = stubPage({ hangDraw: (n) => n === 1 });
-    const { env: e, log } = env(page, { callTimeoutMs: 20 });
+    const clock = fakeClock();
+    const page = stubPage({ hangDraw: (n) => n === 1 && (queueMicrotask(() => clock.fireTimeouts()), true) }, clock);
+    const { env: e, log } = env(page, { callTimeoutMs: 20, clock });
     assertEquals(await rejects(measureNode(e)), "a first draw took over 0.02 s");
     assertEquals(page.closed, true);
     assertEquals(live.queue, SAVED);
@@ -308,11 +344,15 @@ Deno.test("a first fill cut off by Ctrl-C that lands after the restore first loo
   const { node, live } = queueNode();
   try {
     const stop = new AbortController();
-    const page = stubPage({
-      onEdit: (n) => void (n === 1 && queueMicrotask(() => stop.abort())),
-      lateEdit: (n) => (n === 1 ? 20 : undefined), // its expect is the saved queue: the restore's first look sees nothing to do
-    });
-    const { env: e, log } = env(page, { signal: stop.signal, lateEditMs: 300 });
+    const clock = fakeClock();
+    const page = stubPage(
+      {
+        onEdit: (n) => void (n === 1 && queueMicrotask(() => stop.abort())),
+        lateEdit: (n) => (n === 1 ? 20 : undefined), // its expect is the saved queue: the restore's first look sees nothing to do
+      },
+      clock,
+    );
+    const { env: e, log } = env(page, { signal: stop.signal, lateEditMs: 300, clock });
     assertEquals(await rejects(measureNode(e)), "interrupted");
     assertEquals(log.includes("the cut-off edit landed"), true);
     const posts = node.posts().map((p) => p.body as { expect: Hash[]; queue: Hash[] });
@@ -346,15 +386,19 @@ Deno.test("an Up next that changes to anything else while a cut-off edit is watc
   const { node, live } = queueNode();
   try {
     const stop = new AbortController();
-    const page = stubPage({
-      onEdit: (n) => {
-        if (n !== 1) return;
-        queueMicrotask(() => stop.abort());
-        setTimeout(() => (live.queue = ["d"]), 20); // someone else's edit
+    const clock = fakeClock();
+    const page = stubPage(
+      {
+        onEdit: (n) => {
+          if (n !== 1) return;
+          queueMicrotask(() => stop.abort());
+          clock.at(20, () => (live.queue = ["d"])); // someone else's edit
+        },
+        lateEdit: (n) => (n === 1 ? Infinity : undefined),
       },
-      lateEdit: (n) => (n === 1 ? Infinity : undefined),
-    });
-    const { env: e } = env(page, { signal: stop.signal, lateEditMs: 300 });
+      clock,
+    );
+    const { env: e } = env(page, { signal: stop.signal, lateEditMs: 300, clock });
     const why = await rejects(measureNode(e));
     assertEquals(why.startsWith("RESTORE FAILED: Up next changed to neither the cut-off edit's queue nor the one before it"), true);
     assertEquals(why.includes("out/saved-queue-T.json"), true);

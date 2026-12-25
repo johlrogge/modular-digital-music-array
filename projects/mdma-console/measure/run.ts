@@ -57,26 +57,46 @@ export interface Env {
   callTimeoutMs: number;
   /** How long the restore watches for an edit the run cut off to land late (waitForLateEdit). */
   lateEditMs: number;
+  /** Time, for the timeouts and the watch: the real one in upnext.ts, a fake one in the tests. */
+  clock: Clock;
   stamp: string;
 }
+
+/** The run's time: what time it is, a wait, and a timer that can be cancelled. All in ms. */
+export interface Clock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+  /** Run `fn` after `ms`; the function returned cancels it. */
+  timer(ms: number, fn: () => void): () => void;
+}
+
+/** The real clock. */
+export const realClock: Clock = {
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  timer: (ms, fn) => {
+    const t = setTimeout(fn, ms);
+    return () => clearTimeout(t);
+  },
+};
 
 /**
  * `p`, unless `ms` pass first (a throw naming `what`) or `signal` aborts first ("interrupted"). What
  * `p` was doing is not stopped, only no longer waited for: the browser is closed after, and the
  * restore starts from what the node holds.
  */
-export function within<T>(p: Promise<T>, what: string, ms: number, signal?: AbortSignal): Promise<T> {
+export function within<T>(p: Promise<T>, what: string, ms: number, clock: Clock, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) return Promise.reject(new Error("interrupted"));
   return new Promise<T>((resolve, reject) => {
     let over = false;
     const finish = (settle: () => void) => {
       if (over) return;
       over = true;
-      clearTimeout(timer);
+      cancel();
       signal?.removeEventListener("abort", onAbort);
       settle();
     };
-    const timer = setTimeout(() => finish(() => reject(new Error(what + " took over " + ms / 1000 + " s"))), ms);
+    const cancel = clock.timer(ms, () => finish(() => reject(new Error(what + " took over " + ms / 1000 + " s"))));
     const onAbort = () => finish(() => reject(new Error("interrupted")));
     signal?.addEventListener("abort", onAbort);
     p.then(
@@ -88,7 +108,7 @@ export function within<T>(p: Promise<T>, what: string, ms: number, signal?: Abor
 
 /** The driver, each call bounded by the timeout and cut off by Ctrl-C. */
 function bounded(env: Env, d: Driver): Driver {
-  const b = <T>(what: string, p: () => Promise<T>) => within(p(), what, env.callTimeoutMs, env.signal);
+  const b = <T>(what: string, p: () => Promise<T>) => within(p(), what, env.callTimeoutMs, env.clock, env.signal);
   return {
     ready: (q, c) => b("waiting for the page", () => d.ready(q, c)),
     edit: (e, n) => b("an edit", () => d.edit(e, n)),
@@ -108,7 +128,7 @@ function getJson<T>(env: Env, path: string): Promise<T> {
     if (!res.ok) throw new Error("GET " + path + ": " + res.status + " " + text.slice(0, 300));
     return JSON.parse(text) as T;
   };
-  return within(get(), "GET " + path, env.callTimeoutMs);
+  return within(get(), "GET " + path, env.callTimeoutMs, env.clock);
 }
 
 const player = (env: Env) => getJson<PlayerAnswer>(env, "/api/player");
@@ -123,7 +143,7 @@ function postEdit(env: Env, expect: Hash[], next: Hash[]): Promise<void> {
     });
     if (!res.ok) throw new Error("the node refused the edit: " + res.status + " " + (await res.text()).slice(0, 300));
   };
-  return within(post(), "POST /api/queue/edit", env.callTimeoutMs);
+  return within(post(), "POST /api/queue/edit", env.callTimeoutMs, env.clock);
 }
 
 /** The queue the node holds as the harness set it, and the edit under way (null: none). */
@@ -151,7 +171,7 @@ export async function measureNode(env: Env): Promise<Result | null> {
   let browser: { driver: Driver; close(): Promise<void> } | null = null;
   try {
     // A browser that never opens is the caller's to close (upnext.ts closes the one it started on every exit).
-    browser = await within(env.open(), "opening the console's page", env.callTimeoutMs, env.signal);
+    browser = await within(env.open(), "opening the console's page", env.callTimeoutMs, env.clock, env.signal);
     const page = bounded(env, browser.driver);
     asset = await page.ready(saved.length, catalogue.length);
     env.log("console asset " + asset + ", catalogue " + catalogue.length + " tracks");
@@ -252,7 +272,7 @@ async function measureLength(env: Env, page: Driver, known: Known, catalogue: Ha
  */
 async function waitForLateEdit(env: Env, known: Known, pending: Edit): Promise<void> {
   env.log("an edit was cut off: watching Up next for " + env.lateEditMs / 1000 + " s in case it still lands");
-  const end = Date.now() + env.lateEditMs;
+  const end = env.clock.now() + env.lateEditMs;
   for (;;) {
     const verdict = lateEdit((await player(env)).queue, pending);
     if (verdict === "other") throw new Error("Up next changed to neither the cut-off edit's queue nor the one before it");
@@ -261,8 +281,8 @@ async function waitForLateEdit(env: Env, known: Known, pending: Edit): Promise<v
       known.queue = pending.next;
       break;
     }
-    if (Date.now() >= end) break;
-    await new Promise((r) => setTimeout(r, Math.min(LATE_POLL_MS, env.lateEditMs)));
+    if (env.clock.now() >= end) break;
+    await env.clock.sleep(Math.min(LATE_POLL_MS, env.lateEditMs));
   }
   known.pending = null;
 }
