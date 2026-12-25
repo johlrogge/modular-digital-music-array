@@ -102,6 +102,8 @@ export type Action =
   | { readonly type: "resized"; readonly width: number }
   | { readonly type: "more" }
   | { readonly type: "menu-closed"; readonly key: RowKey }
+  /** A submenu (Set energy, Add to playlist) opened at the row, in the place of its menu: the row is open again. */
+  | { readonly type: "menu-reopened"; readonly key: RowKey }
   | { readonly type: "quick-done"; readonly key: RowKey; readonly quick: QuickId }
   /** The panel scrolled by `by` px under a drag (utsikt's autoscroll). */
   | { readonly type: "drag-scrolled"; readonly by: number }
@@ -233,6 +235,8 @@ export function update(state: State, action: Action): Step<State, Effect> {
       return none({ ...state, width: action.width });
     case "more":
       return none({ ...state, shown: Math.min(state.queue.length, state.shown) + PAGE });
+    case "menu-reopened":
+      return none(state.open === action.key || atOf(action.key) < 0 ? state : { ...state, open: action.key });
     case "menu-closed":
       return none(state.open === action.key ? { ...state, open: null } : state);
     case "quick-done": {
@@ -437,8 +441,18 @@ export interface Node {
   readonly preview: (track: ApiTrack) => unknown;
   /** Opens the editor on `track` from its row. */
   readonly editor: (row: HTMLElement, track: ApiTrack) => unknown;
-  /** Opens the track's menu at `anchor` with the `extra` items after its own; `onClose` when it closes. */
-  readonly menu: (anchor: HTMLElement, track: ApiTrack, extra: readonly (readonly [string, string, () => unknown])[], onClose: () => unknown) => unknown;
+  /**
+   * Opens the track's menu at `anchor` with the `extra` items after its own. The row draws the anchor's
+   * mark from the state, its one owner: `onOpen` when one of its menus opens again at it (a submenu,
+   * such as Set energy, in the place of the menu its item was in), `onClose` when one closes.
+   */
+  readonly menu: (
+    anchor: HTMLElement,
+    track: ApiTrack,
+    extra: readonly (readonly [string, string, () => unknown])[],
+    onOpen: () => unknown,
+    onClose: () => unknown,
+  ) => unknown;
 }
 
 /** What the panel needs from around it, so that tests can supply it. */
@@ -488,7 +502,8 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
           try {
             const { row, more } = drawnRow(box, effect.key);
             const extra = effect.extra.map((e) => [e.icon, e.label, () => dispatch(e.act)] as const);
-            node.menu(effect.compact ? row : more, effect.track, extra, closed);
+            const reopened = () => dispatch({ type: "menu-reopened", key: effect.key });
+            node.menu(effect.compact ? row : more, effect.track, extra, reopened, closed);
           } catch (error) {
             // No menu opened: the row isn't marked open, and the fault is said.
             fail(error);

@@ -565,6 +565,31 @@ Deno.test("near the panel's bottom a drag scrolls it, and the row lands as far a
 
 /* ------------------------------------------------------------ what is utsikt's stays utsikt's */
 
+Deno.test("a submenu from a row's menu (Set energy) stays anchored at the row across each event's redraw, and nothing but utsikt writes on the row", () => {
+  queued([A, B, C]);
+  const more = rowAt(1)!.querySelector(MENU_BUTTON)!;
+  const writes: unknown[] = [];
+  const toggle = more.classList.toggle;
+  (more.classList as { toggle: typeof toggle }).toggle = (...args) => (writes.push(args), toggle(...args));
+  try {
+    choose(1, "Set energy ›");
+    doc.animate();
+    const menu = doc.querySelector("#menu")!;
+    const marked = () => [rowAt(1)!.querySelector(MENU_BUTTON) === more, more.classList.contains("opening"), rowAt(1)!.classList.contains("sel")];
+    assertEquals([menu.querySelector(".mh .t")!.textContent, marked()], ["Energy", [true, true, true]]);
+    for (const event of EVENTS) {
+      core.emit(event);
+      doc.mutated();
+      assertEquals([event, doc.querySelector("#menu") === menu, marked()], [event, true, [true, true, true]]);
+    }
+    core.closeMenu();
+    doc.animate();
+    assertEquals([marked(), writes], [[true, false, false], []]);
+  } finally {
+    (more.classList as { toggle: typeof toggle }).toggle = toggle;
+  }
+});
+
 Deno.test("a mouse press after a touch swipe ends it: the click opens the menu, a mouse captures nothing", async () => {
   await withNode({ status: 200, body: { queue: [A, B, C], previous: [A, B, C] } }, async (node) => {
     queued([A, B, C]);

@@ -228,8 +228,12 @@ const panelNode = {
   mark: (t, mark, on) => (on ? actions.mark : actions.unmark)(t.hash, trackTitle(t), mark),
   preview: (t) => previewAction(t).run(),
   editor: (row, t) => editFrom(row, t),
-  // The row draws its own `opening` mark (trackRow.ts): the overlay layer leaves its class alone.
-  menu: (anchor, t, extra, onClose) => trackMenu(anchor, t, extra.map((e) => [...e]), { onClose, drawsMark: true }),
+  // The row draws its own `opening` mark (trackRow.ts), for its menu and the submenus its items open at
+  // the same anchor: the overlay layer leaves its class alone, and the panel's state is told of each.
+  menu: (anchor, t, extra, onOpen, onClose) => {
+    const marked = { onClose, drawsMark: true };
+    trackMenu(anchor, t, extra.map((e) => [...e]), { ...marked, submenu: { ...marked, onOpen } });
+  },
 };
 
 /** Each [data-queue] panel, and the dispatch of the utsikt App that draws it. */

@@ -88,12 +88,23 @@ export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, 
 
 /**
  * Menu for one track. `extra` is spliced in after the play, queue and preview items (openMenu's format);
- * `opts` goes to openMenu (opts.onClose).
+ * `opts` goes to openMenu (opts.onClose, opts.drawsMark); opts.submenu goes to the menus its items
+ * open at the same anchor (Set energy, Add to playlist: see openSubmenu).
  */
-export function trackMenu(anchor, track, extra, opts) {
+export function trackMenu(anchor, track, extra, opts = {}) {
   const label = trackTitle(track);
   const tech = [track.artist, bpmText(track, " BPM"), keyText(track.key)].filter(Boolean);
-  openMenu(anchor, trackMenuItems(anchor, track, extra), [label, tech.join(" · ")], opts);
+  openMenu(anchor, trackMenuItems(anchor, track, extra, opts.submenu), [label, tech.join(" · ")], opts);
+}
+
+/**
+ * Open a second-level menu at `anchor`, in the place of the one its item was chosen in. `opts` goes to
+ * openMenu; opts.onOpen runs first: an anchor that draws its own mark (drawsMark) is told its menu is open
+ * again, since the first one's onClose has run by then.
+ */
+function openSubmenu(anchor, items, head, opts = {}) {
+  if (opts.onOpen) opts.onOpen();
+  openMenu(anchor, items, head, opts);
 }
 
 /** The keys of a focused row (ADR-031 A6): the key handler and the hints in menus and buttons both read these. */
@@ -138,7 +149,7 @@ const previewItem = (track) => {
 };
 
 /** The items of trackMenu. Building them sends nothing: only choosing one can change what is heard. */
-export function trackMenuItems(anchor, track, extra) {
+export function trackMenuItems(anchor, track, extra, submenu = {}) {
   const items = [];
   const label = trackTitle(track);
   const set = setOf([track]);
@@ -156,8 +167,8 @@ export function trackMenuItems(anchor, track, extra) {
   const flip = (m) => () => (marks.includes(m) ? actions.unmark : actions.mark)(track.hash, label, m);
   items.push("-", ["heart", marks.includes(LIKED) ? "Unlike (M)" : "Like (M)", flip(LIKED)]);
   store.macros.forEach((m, i) => items.push(["tag", (marks.includes(m) ? "Remove " + markLabel(m) + " mark" : "Mark as " + markLabel(m)) + " (Shift+" + (i + 1) + ")", flip(m)]));
-  items.push(["sliders", "Set energy ›", () => energyMenu(anchor, [track], label)]);
-  items.push(["plus", "Add to playlist ›", () => playlistMenu(anchor, [track], label)]);
+  items.push(["sliders", "Set energy ›", () => energyMenu(anchor, [track], label, submenu)]);
+  items.push(["plus", "Add to playlist ›", () => playlistMenu(anchor, [track], label, submenu)]);
   const nav = goToItems(track);
   if (nav.length) items.push("-", ...nav);
   // A line the catalogue lacks (a placeholder) is not a track the console can name: it is not offered.
@@ -218,7 +229,7 @@ export async function moveSetToBin(tracks) {
  * Menu to set the energy (1..10) of `tracks`, or clear it: one entry per level, the level every
  * track already has checked, and Clear when any has one. No confirm: the toast offers Undo.
  */
-export function energyMenu(anchor, tracks, label) {
+export function energyMenu(anchor, tracks, label, opts = {}) {
   const now = tracks.map((t) => (store.tracks.get(t.hash) || t).energy ?? null);
   const same = now.every((e) => e === now[0]) ? now[0] : null;
   const items = [];
@@ -227,7 +238,7 @@ export function energyMenu(anchor, tracks, label) {
     items.push([level === same ? "check" : null, "Energy " + level + note, () => actions.setEnergy(tracks, level, label)]);
   }
   if (now.some((e) => e !== null)) items.push("-", ["close", "Clear energy", () => actions.setEnergy(tracks, null, label)]);
-  openMenu(anchor, items, ["Energy", label]);
+  openSubmenu(anchor, items, ["Energy", label], opts);
 }
 
 /** How many times an add tries: a stale version (409) comes with the playlist as it is now, and the add goes again against that. */
@@ -282,14 +293,14 @@ export async function addToPlaylist(name, hashes, duplicates = "Skip", before = 
  * Second-level menu: every playlist by name, picking one appends `tracks` to it. The playlist on
  * screen (its page or workbench) is disabled: the workbench holds its own version of it.
  */
-export function playlistMenu(anchor, tracks, label) {
+export function playlistMenu(anchor, tracks, label, opts = {}) {
   const names = (store.playlists || []).map((p) => p.name).sort((a, b) => a.localeCompare(b));
   const items = names.map((name) => {
     const here = location.hash === playlistHref(name) || location.hash.startsWith(playlistHref(name) + "/");
     return ["plus", name + (here ? " (this playlist)" : ""), () => addToPlaylist(name, tracks.map((t) => t.hash)), null, here];
   });
   if (!items.length) items.push([null, "No playlists yet", () => {}, null, true]);
-  openMenu(anchor, items, ["Add to playlist", label]);
+  openSubmenu(anchor, items, ["Add to playlist", label], opts);
 }
 
 /** What Enter does on a focused row: Shift+Enter plays it now (deliberate); plain Enter only opens the menu. */
