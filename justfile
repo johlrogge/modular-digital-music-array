@@ -96,6 +96,7 @@ console-js-check:
 # Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
 # Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
 # `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
+# The node is reached through an ssh tunnel to its console (admin@<host>, port 80 there); Deno and Chromium speak only to 127.0.0.1.
 [group('test')]
 console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags)
     #!/usr/bin/env bash
@@ -107,7 +108,7 @@ console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-m
     tmp="${TMPDIR:-/tmp}"
     mkdir -p "$out"
     MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
-        --allow-net={{host}},127.0.0.1 --allow-run="$chromium" --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
+        --allow-net=127.0.0.1 --allow-run="$chromium",ssh --allow-env=MDMA_CHROMIUM,PATH,TMPDIR,HOME,USER,SSH_AUTH_SOCK \
         --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
         projects/mdma-console/measure/upnext.ts measure {{quote(host)}} {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
