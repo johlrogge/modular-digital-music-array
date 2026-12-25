@@ -1,4 +1,4 @@
-// Copied from utsikt v0.17.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.18.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -45,6 +45,7 @@ export interface HostElement extends HostNode {
   select?(): void;
   /** Sends the pointer's next events to the element, until it is up. */
   setPointerCapture(pointerId: number): void;
+  hasPointerCapture(pointerId: number): boolean;
   /** For `autoscroll`: where the element is, and how far it is scrolled. */
   getBoundingClientRect(): { readonly top: number; readonly bottom: number };
   scrollTop: number;
@@ -511,12 +512,17 @@ export function renderer<A extends Tagged>(
     }
   }
 
-  // What the element owns, it takes from the browser before the action: the pointer, so
-  // that the gesture follows it outside the node even when the action takes the node
-  // away, and the key, whose default is stopped.
+  // What the element owns, it takes from the browser before the action: the pointer, on
+  // the first press or move that acts, so that the gesture follows it outside the node
+  // even when the action takes the node away, and the key, whose default is stopped.
   function claim(mounted: MountedElement<A>, type: string, event: Event): void {
-    if (type === "pointerdown" && mounted.capture === "pointer") {
-      mounted.node.setPointerCapture((event as PointerEvent).pointerId);
+    const { node, capture } = mounted;
+    const { pointerId, buttons } = event as PointerEvent;
+    // A hovering pointer, pressing nothing, is not captured.
+    const gesture = type === "pointerdown" || type === "pointermove";
+    const pressed = gesture && buttons !== 0;
+    if (pressed && capture && !node.hasPointerCapture(pointerId)) {
+      node.setPointerCapture(pointerId);
     }
     if (type === "keydown" && mounted.keys === "own") event.preventDefault();
   }
