@@ -13,6 +13,9 @@ import { type Driver, measureNode } from "./run.ts";
 import { compare, type Hash, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
 
 const say = (s: string) => console.error(s);
+
+/** The longest one page call (a fill of 10,000 rows included) or request to the node may take. */
+const CALL_TIMEOUT_MS = 120_000;
 const args = (...v: unknown[]) => v.map((x) => JSON.stringify(x)).join(",");
 
 /** The console's page at `origin` in `page`, driven through the probe. */
@@ -53,13 +56,17 @@ async function measure(node: string, label: string, outDir: string, runs: number
   const origin = "http://" + node;
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   await Deno.mkdir(outDir, { recursive: true });
-  let stop = false;
-  const onInt = () => {
-    stop = true;
-    say("interrupted: putting Up next back after the sample under way");
+  // Ctrl-C (or a SIGTERM) cuts off the page call under way; the run then closes the browser and
+  // restores. The listeners stay until the queue is back: a second Ctrl-C must not end the process before that.
+  const stop = new AbortController();
+  const onSignal = () => {
+    if (!stop.signal.aborted) say("interrupted: cutting off the page and putting Up next back");
+    stop.abort();
   };
-  // Held until the queue is back: a second Ctrl-C must not end the process before that.
-  Deno.addSignalListener("SIGINT", onInt);
+  const signals: Deno.Signal[] = ["SIGINT", "SIGTERM"];
+  for (const s of signals) Deno.addSignalListener(s, onSignal);
+  // Every browser started is closed on the way out, also one whose page never opened.
+  const browsers: (() => Promise<void>)[] = [];
   try {
     const result = await measureNode({
       origin,
@@ -69,7 +76,8 @@ async function measure(node: string, label: string, outDir: string, runs: number
       runs,
       warmups: WARMUPS,
       stamp,
-      interrupted: () => stop,
+      signal: stop.signal,
+      callTimeoutMs: CALL_TIMEOUT_MS,
       log: say,
       save: async (name, text) => {
         const file = outDir + "/" + name;
@@ -77,18 +85,14 @@ async function measure(node: string, label: string, outDir: string, runs: number
         return file;
       },
       open: async () => {
-        const browser = await launch(Deno.env.get("MDMA_CHROMIUM") || "chromium");
-        try {
-          return { driver: await pageDriver(browser.page, origin, cpuThrottle), close: browser.close };
-        } catch (e) {
-          await browser.close();
-          throw e;
-        }
+        const browser = await launch(Deno.env.get("MDMA_CHROMIUM") || "chromium", (close) => browsers.push(close));
+        return { driver: await pageDriver(browser.page, origin, cpuThrottle), close: browser.close };
       },
     });
     if (result) console.log(table(result));
   } finally {
-    Deno.removeSignalListener("SIGINT", onInt);
+    await Promise.all(browsers.map((close) => close()));
+    for (const s of signals) Deno.removeSignalListener(s, onSignal);
   }
 }
 

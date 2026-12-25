@@ -49,28 +49,77 @@ export interface Env {
   /** Write `text` to the file `name` in the output directory; its path. */
   save(name: string, text: string): Promise<string>;
   log(line: string): void;
-  /** Whether Ctrl-C was pressed: the run stops after the sample under way and restores. */
-  interrupted(): boolean;
+  /** Aborted by Ctrl-C: the page call under way is cut off and the run goes on to the restore. */
+  signal: AbortSignal;
+  /** The longest a page call or a request to the node may take before the run gives up on it and restores. */
+  callTimeoutMs: number;
   stamp: string;
 }
 
-async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url);
-  const text = await res.text();
-  if (!res.ok) throw new Error("GET " + url + ": " + res.status + " " + text.slice(0, 300));
-  return JSON.parse(text);
+/**
+ * `p`, unless `ms` pass first (a throw naming `what`) or `signal` aborts first ("interrupted"). What
+ * `p` was doing is not stopped, only no longer waited for: the browser is closed after, and the
+ * restore starts from what the node holds.
+ */
+export function within<T>(p: Promise<T>, what: string, ms: number, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new Error("interrupted"));
+  return new Promise<T>((resolve, reject) => {
+    let over = false;
+    const finish = (settle: () => void) => {
+      if (over) return;
+      over = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      settle();
+    };
+    const timer = setTimeout(() => finish(() => reject(new Error(what + " took over " + ms / 1000 + " s"))), ms);
+    const onAbort = () => finish(() => reject(new Error("interrupted")));
+    signal?.addEventListener("abort", onAbort);
+    p.then(
+      (v) => finish(() => resolve(v)),
+      (e) => finish(() => reject(e)),
+    );
+  });
 }
 
-const player = (env: Env) => getJson<PlayerAnswer>(env.origin + "/api/player");
+/** The driver, each call bounded by the timeout and cut off by Ctrl-C. */
+function bounded(env: Env, d: Driver): Driver {
+  const b = <T>(what: string, p: () => Promise<T>) => within(p(), what, env.callTimeoutMs, env.signal);
+  return {
+    ready: (q, c) => b("waiting for the page", () => d.ready(q, c)),
+    edit: (e, n) => b("an edit", () => d.edit(e, n)),
+    timedEdit: (e, n) => b("a timed edit", () => d.timedEdit(e, n)),
+    altMove: (at, key) => b("an Alt-move", () => d.altMove(at, key)),
+    firstDraw: () => b("a first draw", () => d.firstDraw()),
+    noChange: () => b("a no-change redraw", () => d.noChange()),
+    calm: () => b("waiting for the page to go quiet", () => d.calm()),
+  };
+}
+
+// Requests to the node are bounded by the timeout but not cut off by Ctrl-C: the restore makes them after it.
+function getJson<T>(env: Env, path: string): Promise<T> {
+  const get = async () => {
+    const res = await fetch(env.origin + path);
+    const text = await res.text();
+    if (!res.ok) throw new Error("GET " + path + ": " + res.status + " " + text.slice(0, 300));
+    return JSON.parse(text) as T;
+  };
+  return within(get(), "GET " + path, env.callTimeoutMs);
+}
+
+const player = (env: Env) => getJson<PlayerAnswer>(env, "/api/player");
 
 /** POST an edit from here, not through the page (the restore must work without the browser). */
-async function postEdit(env: Env, expect: Hash[], next: Hash[]): Promise<void> {
-  const res = await fetch(env.origin + "/api/queue/edit", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ expect, queue: next }),
-  });
-  if (!res.ok) throw new Error("the node refused the edit: " + res.status + " " + (await res.text()).slice(0, 300));
+function postEdit(env: Env, expect: Hash[], next: Hash[]): Promise<void> {
+  const post = async () => {
+    const res = await fetch(env.origin + "/api/queue/edit", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expect, queue: next }),
+    });
+    if (!res.ok) throw new Error("the node refused the edit: " + res.status + " " + (await res.text()).slice(0, 300));
+  };
+  return within(post(), "POST /api/queue/edit", env.callTimeoutMs);
 }
 
 /** The queue the node holds as the harness set it, and the one of an edit under way (null: none). */
@@ -84,7 +133,7 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Measure `env.node`: the samples, or a throw after the queue was put back (or after saying it could not be). */
 export async function measureNode(env: Env): Promise<Result | null> {
   const before = await player(env);
-  const catalogue = (await getJson<{ hash?: string }[]>(env.origin + "/api/tracks")).flatMap((t) => (t.hash ? [t.hash] : []));
+  const catalogue = (await getJson<{ hash?: string }[]>(env, "/api/tracks")).flatMap((t) => (t.hash ? [t.hash] : []));
   const no = refusals(before, catalogue);
   if (no.length) throw new Error("not measuring on " + env.node + ":\n  " + no.join("\n  "));
   const saved = before.queue.slice();
@@ -97,13 +146,15 @@ export async function measureNode(env: Env): Promise<Result | null> {
   let failure: unknown = null;
   let browser: { driver: Driver; close(): Promise<void> } | null = null;
   try {
-    browser = await env.open();
-    asset = await browser.driver.ready(saved.length, catalogue.length);
+    // A browser that never opens is the caller's to close (upnext.ts closes the one it started on every exit).
+    browser = await within(env.open(), "opening the console's page", env.callTimeoutMs, env.signal);
+    const page = bounded(env, browser.driver);
+    asset = await page.ready(saved.length, catalogue.length);
     env.log("console asset " + asset + ", catalogue " + catalogue.length + " tracks");
     for (const n of lengths(catalogue.length)) {
       const now = playbackRefusals(await player(env));
       if (now.length) throw new Error("stopped before " + n + " rows: " + now.join("; "));
-      series.push(...(await measureLength(env, browser.driver, known, catalogue, n)));
+      series.push(...(await measureLength(env, page, known, catalogue, n)));
     }
   } catch (e) {
     failure = e;
@@ -157,7 +208,7 @@ async function measureLength(env: Env, page: Driver, known: Known, catalogue: Ha
   const run = async (scenario: Scenario, once: (r: number) => Promise<number>) => {
     const ms: number[] = [];
     for (let r = 0; r < total; r++) {
-      if (env.interrupted()) throw new Error("interrupted");
+      if (env.signal.aborted) throw new Error("interrupted");
       const v = await once(r);
       if (r >= env.warmups) ms.push(v);
       await page.calm();

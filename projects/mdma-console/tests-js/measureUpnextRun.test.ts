@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 // The Up next measurement's run (measure/run.ts) against a fake node and a stubbed page: it refuses,
-// saves, measures and puts the queue back, also when Ctrl-C comes mid-edit, when an edit landed
+// saves, measures and puts the queue back, also when Ctrl-C comes mid-edit or cuts off a hung call, when a call times out, when an edit landed
 // that the harness never heard back from, and when the node will not take the restore.
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import type { Drawn, EditAnswer } from "../measure/probe.ts";
@@ -28,7 +28,17 @@ function queueNode(state = "paused") {
   return { node, live };
 }
 
-type Hooks = { onEdit?: (n: number, next: Hash[]) => void; afterEdit?: (n: number) => void; drew?: () => boolean; onCalm?: (n: number) => void };
+type Hooks = {
+  onEdit?: (n: number, next: Hash[]) => void;
+  afterEdit?: (n: number) => void;
+  /** Whether edit `n` hangs once the node has taken it: the page never answers. */
+  hangAfterEdit?: (n: number) => boolean;
+  /** Whether draw `n` (first draws and no-change redraws, counted together) hangs. */
+  hangDraw?: (n: number) => boolean;
+  drew?: () => boolean;
+  onCalm?: (n: number) => void;
+};
+const never = <T>() => new Promise<T>(() => {});
 
 /** A page that keeps its own copy of Up next and edits through the node, as the console does. Samples count up from 1. */
 function stubPage(hooks: Hooks = {}) {
@@ -42,11 +52,13 @@ function stubPage(hooks: Hooks = {}) {
     hooks.onEdit?.(n, next);
     const res = await fetch("/api/queue/edit", { method: "POST", body: JSON.stringify({ expect, queue: next }) });
     hooks.afterEdit?.(n);
+    if (hooks.hangAfterEdit?.(n)) return never();
     const body = JSON.parse(await res.text());
     queue = body.queue;
     return { ok: res.ok, queue: queue.slice(), ms: res.ok && timed ? ++tick : null };
   };
-  const draw = async (): Promise<Drawn> => ({ ms: ++tick, drew: hooks.drew ? hooks.drew() : true });
+  let draws = 0;
+  const draw = (): Promise<Drawn> => (hooks.hangDraw?.(++draws) ? never() : Promise.resolve({ ms: ++tick, drew: hooks.drew ? hooks.drew() : true }));
   const driver: Driver = {
     ready: async () => "stub01",
     edit: (e, n) => post(e, n, false),
@@ -76,7 +88,8 @@ function env(page: ReturnType<typeof stubPage>, over: Partial<Env> = {}) {
     runs: 2,
     warmups: 1,
     stamp: "T",
-    interrupted: () => false,
+    signal: new AbortController().signal,
+    callTimeoutMs: 10_000,
     log: (l) => log.push(l),
     save: async (name, text) => (files.set(name, text), "out/" + name),
     open: async () => {
@@ -139,9 +152,9 @@ Deno.test("a run saves Up next first, measures every length and scenario without
 Deno.test("Ctrl-C mid-edit lets the edit finish, then puts Up next back from it", async () => {
   const { node, live } = queueNode();
   try {
-    let stop = false;
-    const page = stubPage({ onEdit: (n) => void (n === 9 && (stop = true)) }); // during the fill to 60
-    const { env: e, files } = env(page, { interrupted: () => stop });
+    const stop = new AbortController();
+    const page = stubPage({ onEdit: (n) => void (n === 9 && stop.abort()) }); // during the fill to 60
+    const { env: e, files } = env(page, { signal: stop.signal });
     assertEquals(await rejects(measureNode(e)), "interrupted");
     assertEquals(live.queue, SAVED);
     assertEquals(files.has("upnext-dom-T-partial.json"), true);
@@ -230,6 +243,53 @@ Deno.test("a track that starts playing mid-run stops it before the next length, 
     assertEquals(why, "Up next is restored (3 rows), but the player is playing; it was paused");
     assertEquals(log.includes("the measurement failed first: stopped before 60 rows: a track is playing: pause or stop it first (the node would advance through the measured queue)"), true);
     assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("Ctrl-C cuts off a page call that hangs, closes the browser and puts Up next back", async () => {
+  const { node, live } = queueNode();
+  try {
+    const stop = new AbortController();
+    const page = stubPage({ hangDraw: (n) => n === 2 && (queueMicrotask(() => stop.abort()), true) });
+    const { env: e } = env(page, { signal: stop.signal });
+    assertEquals(await rejects(measureNode(e)), "interrupted");
+    assertEquals(page.closed, true);
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("Ctrl-C during an edit that the node took but the page never answered restores from that edit's queue", async () => {
+  const { node, live } = queueNode();
+  try {
+    const stop = new AbortController();
+    let pending: Hash[] = [];
+    const page = stubPage({
+      onEdit: (n, next) => void (n === 3 && (pending = next)),
+      hangAfterEdit: (n) => n === 3 && (queueMicrotask(() => stop.abort()), true),
+    });
+    const { env: e } = env(page, { signal: stop.signal });
+    assertEquals(await rejects(measureNode(e)), "interrupted");
+    const posts = node.posts().map((p) => p.body as { expect: Hash[]; queue: Hash[] });
+    assertEquals(posts[posts.length - 1], { expect: pending, queue: SAVED });
+    assertEquals(live.queue, SAVED);
+  } finally {
+    node.restore();
+  }
+});
+
+Deno.test("a page call that takes longer than the timeout ends the run, and Up next is put back", async () => {
+  const { node, live } = queueNode();
+  try {
+    const page = stubPage({ hangDraw: (n) => n === 1 });
+    const { env: e, log } = env(page, { callTimeoutMs: 20 });
+    assertEquals(await rejects(measureNode(e)), "a first draw took over 0.02 s");
+    assertEquals(page.closed, true);
+    assertEquals(live.queue, SAVED);
+    assertEquals(log[log.length - 1], "Up next restored (3 rows), player paused");
   } finally {
     node.restore();
   }

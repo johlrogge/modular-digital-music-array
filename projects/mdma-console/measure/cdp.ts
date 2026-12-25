@@ -19,9 +19,9 @@ export interface Page {
 /**
  * Start `binary` headless with a fresh profile in a temporary directory (removed on close), at a
  * desktop window size. It runs in its own process group, so a Ctrl-C at the terminal reaches only
- * the harness, which then finishes the sample under way and puts the queue back with the browser.
+ * the harness, which then cuts off the page call under way, closes the browser and puts the queue back.
  */
-export async function launch(binary: string): Promise<Browser> {
+export async function launch(binary: string, started: (close: () => Promise<void>) => void = () => {}): Promise<Browser> {
   const profileDir = await Deno.makeTempDir({ prefix: "mdma-measure-chromium-" });
   const command = new Deno.Command(binary, {
     args: [
@@ -55,20 +55,34 @@ export async function launch(binary: string): Promise<Browser> {
     throw new Error("could not start " + binary + ": " + e);
   }
   let ws: WebSocket | null = null;
-  const close = async () => {
+  // Idempotent, and bounded: a browser that ignores SIGTERM for 5 s gets SIGKILL. Every caller's
+  // exit path runs it, so neither the browser nor its profile outlives the harness (short of a kill -9 of it).
+  let closing: Promise<void> | null = null;
+  const signal = (sig: Deno.Signal) => {
     try {
-      ws?.close();
-    } catch {
-      /* already closed */
-    }
-    try {
-      child.kill("SIGTERM");
+      child.kill(sig);
     } catch {
       /* already gone */
     }
-    await child.status;
-    await removeProfile(profileDir);
   };
+  const close = () =>
+    (closing ??= (async () => {
+      try {
+        ws?.close();
+      } catch {
+        /* already closed */
+      }
+      signal("SIGTERM");
+      let timer = 0;
+      const exited = await Promise.race([child.status.then(() => true), new Promise<false>((r) => (timer = setTimeout(() => r(false), 5000)))]);
+      clearTimeout(timer);
+      if (!exited) {
+        signal("SIGKILL");
+        await child.status;
+      }
+      await removeProfile(profileDir);
+    })());
+  started(close); // before anything that may hang: the caller can close it even if launch never returns
   try {
     const endpoint = await devtoolsEndpoint(child.stderr);
     const target = await (await fetch("http://" + endpoint + "/json/new?about:blank", { method: "PUT" })).json();

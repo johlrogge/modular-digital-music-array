@@ -139,9 +139,13 @@ export async function installProbe(): Promise<string> {
         const ch = new MessageChannel();
         ch.port1.onmessage = () => {
           const ms = performance.now() - t0;
-          const d = drew();
-          gate.release();
-          resolve({ ms, drew: d });
+          try {
+            resolve({ ms, drew: drew() });
+          } catch (e) {
+            reject(e);
+          } finally {
+            gate.release(); // never left held: the page's answers and events would wait for good
+          }
         };
         ch.port2.postMessage(null);
       });
