@@ -1,0 +1,13 @@
+#!/bin/sh
+# REMOVE script for mdma-audio package
+# $1 = action (pre/post), $2 = pkgname, $3 = version, $4 = "yes" if upgrade
+case "$1" in
+post)
+    # Drop the service links (not on upgrade): the package owns /etc/sv/pipewire
+    # and /etc/sv/mdma-audio, so a link left behind would point at nothing and
+    # runsvdir would retry it every second. The logs are left alone.
+    if [ "$4" != "yes" ]; then
+        rm -f /var/service/pipewire /var/service/mdma-audio
+    fi
+    ;;
+esac
