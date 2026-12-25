@@ -91,7 +91,30 @@ console-js-check:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/mdma-console/static/js/ui/*.ts projects/mdma-console/tests-js/*.ts projects/mdma-console/tests-js/ui/*.ts projects/*/console/*.js
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/mdma-console/static/js/ui/*.ts projects/mdma-console/tests-js/*.ts projects/mdma-console/tests-js/ui/*.ts projects/mdma-console/measure/*.ts projects/*/console/*.js
+
+# Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
+# Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
+# `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
+[group('test')]
+console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # devenv.nix's chromium, not whatever the host has installed.
+    chromium="${DEVENV_PROFILE:-}/bin/chromium"
+    if [ -z "${DEVENV_PROFILE:-}" ] || [ ! -x "$chromium" ]; then echo "error: no chromium from devenv.nix: run this in the devenv shell (devenv shell -- just console-measure-upnext …)" >&2; exit 1; fi
+    out="$PWD/target/measure"
+    tmp="${TMPDIR:-/tmp}"
+    mkdir -p "$out"
+    MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
+        --allow-net={{host}},127.0.0.1 --allow-run="$chromium" --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
+        --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
+        projects/mdma-console/measure/upnext.ts measure {{quote(host)}} {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
+
+# Compare two Up next measurements (console-measure-upnext's JSON files): median and p95 of each, b's p95 over a's
+[group('test')]
+console-measure-upnext-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/upnext.ts compare {{quote(a)}} {{quote(b)}}
 
 # Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
 [group('test')]
