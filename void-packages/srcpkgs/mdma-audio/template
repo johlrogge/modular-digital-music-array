@@ -2,7 +2,7 @@
 # void-packages/srcpkgs/beacon/template for the contract).
 pkgname=mdma-audio
 version=0.67.1
-revision=2
+revision=3
 archs="aarch64"
 depends="pipewire wireplumber libspa-alsa alsa-pipewire"
 # Void's pipewire ships no /etc/sv/pipewire; this package does, in files/rootfs/

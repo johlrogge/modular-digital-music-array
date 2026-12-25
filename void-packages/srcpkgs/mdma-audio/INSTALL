@@ -18,11 +18,14 @@ post)
 
     # Ensure PipeWire is set up for headless operation:
     # - The pipewire runit service this package ships (/etc/sv/pipewire) is enabled
-    # - WirePlumber launched via PipeWire context.exec drop-in
-    if [ -f /usr/share/examples/wireplumber/10-wireplumber.conf ]; then
-        mkdir -p /etc/pipewire/pipewire.conf.d
-        ln -sf /usr/share/examples/wireplumber/10-wireplumber.conf \
-            /etc/pipewire/pipewire.conf.d/ 2>/dev/null || true
+    # - WirePlumber launched via PipeWire context.exec drop-in. Without it there is no audio
+    #   device, so a missing drop-in (wireplumber is a dependency) or a failed link fails the
+    #   install, as the beacon's provisioning used to.
+    WP_DROPIN=/usr/share/examples/wireplumber/10-wireplumber.conf
+    if ! { [ -f "$WP_DROPIN" ] && mkdir -p /etc/pipewire/pipewire.conf.d &&
+        ln -sf "$WP_DROPIN" /etc/pipewire/pipewire.conf.d/; }; then
+        echo "mdma-audio: cannot link $WP_DROPIN into /etc/pipewire/pipewire.conf.d" >&2
+        exit 1
     fi
     # Enable our pipewire service if not already enabled
     if [ -d /etc/sv/pipewire ] && [ ! -e /var/service/pipewire ]; then

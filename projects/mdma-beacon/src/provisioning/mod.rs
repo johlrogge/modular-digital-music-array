@@ -310,7 +310,7 @@ mod tests {
             "packages = [\"a\"]",
         )
         .unwrap();
-        let install = node_profile::merge(vec![profile])
+        let install = node_profile::merge(vec![profile], &[])
             .unwrap()
             .select(&[])
             .unwrap();

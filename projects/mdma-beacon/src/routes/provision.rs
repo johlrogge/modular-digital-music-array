@@ -120,6 +120,11 @@ impl IndexTemplate {
             .map(Html)
             .map_err(|e| AppError::Template(e.to_string()))
     }
+
+    /// The page explaining a refused provisioning, with an error status: nothing was changed.
+    fn refusal(self, status: StatusCode) -> Result<(StatusCode, Html<String>), AppError> {
+        self.into_html().map(|html| (status, html))
+    }
 }
 
 /// Shown when the drives differ from what the user confirmed.
@@ -449,10 +454,13 @@ pub async fn stream_events(
 }
 
 /// Handler for provisioning request
+///
+/// A refusal (no usable node profile: 503; the drives changed or their layout is refused: 409)
+/// answers the page explaining it with an error status.
 pub async fn provision(
     State(state): State<AppState>,
     RawForm(body): RawForm,
-) -> Result<Html<String>, AppError> {
+) -> Result<(StatusCode, Html<String>), AppError> {
     let (form, chosen) = parse_provision_body(&body).map_err(AppError::Validation)?;
     info!(
         "Received provisioning request: {:?}, optional packages {:?}",
@@ -511,7 +519,7 @@ pub async fn provision(
             // Refused before any stage runs and before any disk is read.
             tracing::error!("Provisioning refused, nothing was changed: {e}");
             return IndexTemplate::new(&state, hardware, (Vec::new(), None), &profile, None)
-                .into_html();
+                .refusal(StatusCode::SERVICE_UNAVAILABLE);
         }
     };
     info!(
@@ -540,7 +548,7 @@ pub async fn provision(
                     Some(&chosen),
                 )
             }
-            .into_html();
+            .refusal(StatusCode::CONFLICT);
         }
         tracing::warn!(
             "User confirmed WIPE ALL for {}: all data on the target drive(s) will be destroyed",
@@ -575,7 +583,7 @@ pub async fn provision(
                 }),
                 ..IndexTemplate::new(&state, hardware, drives, &profile, Some(&chosen))
             }
-            .into_html();
+            .refusal(StatusCode::CONFLICT);
         }
         // All other plan errors surface as normal AppErrors.
         return Err(AppError::Beacon(plan_err));
@@ -599,7 +607,7 @@ pub async fn provision(
         .render()
         .map_err(|e| AppError::Template(e.to_string()))?;
 
-    Ok(Html(html))
+    Ok((StatusCode::OK, Html(html)))
 }
 
 /// Handler for provision start signal from JavaScript
@@ -1341,10 +1349,7 @@ mod tests {
 
     // ---- node profiles (ADR-071) ----
 
-    const MDMA_TOML: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
-    ));
+    use crate::node_profiles::MDMA_TOML;
 
     fn mdma_profile() -> Result<NodeProfile, ProfileError> {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1441,6 +1446,32 @@ mod tests {
         assert!(!html.contains("id=\"provision_button\""), "{html}");
     }
 
+    #[test]
+    fn a_profile_declaring_the_beacon_admin_is_shown_on_the_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("mdma.toml"), MDMA_TOML).unwrap();
+        std::fs::write(
+            dir.path().join("home.toml"),
+            "packages = []\n[[user]]\nname = \"admin\"\nshell = \"/bin/sh\"\n",
+        )
+        .unwrap();
+        let (optional_packages, profile_error) =
+            profile_view(&node_profiles::load(dir.path()), None);
+        let html = IndexTemplate {
+            optional_packages,
+            profile_error,
+            ..template_for_tests()
+        }
+        .render()
+        .unwrap();
+        assert!(html.contains("id=\"profile-error\""), "{html}");
+        assert!(
+            html.contains("node profile home declares the user admin"),
+            "{html}"
+        );
+        assert!(!html.contains("id=\"provision_button\""), "{html}");
+    }
+
     fn template_for_tests() -> IndexTemplate {
         IndexTemplate {
             network: NetworkFallback::NoInstalledSystem,
@@ -1513,12 +1544,13 @@ mod tests {
     async fn provisioning_without_a_profile_is_refused_before_anything_starts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_state(dir.path());
-        let Html(html) = provision(
+        let (status, Html(html)) = provision(
             State(state.clone()),
             RawForm(axum::body::Bytes::from_static(VALID_BODY.as_bytes())),
         )
         .await
         .expect("a page, not an error");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(html.contains("id=\"profile-error\""), "{html}");
         assert!(
             state.provision_start.lock().await.is_none(),

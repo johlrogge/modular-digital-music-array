@@ -271,6 +271,13 @@ pub enum MergeError {
     NoProfiles,
     #[error("node profile {0} is listed twice")]
     DuplicateProfile(ProfileName),
+    #[error(
+        "node profile {profile} declares the user {user}, which the provisioning creates itself"
+    )]
+    ReservedUser {
+        user: UserName,
+        profile: ProfileName,
+    },
     #[error("user {user} is declared differently by node profiles {first} and {second} (groups or shell)")]
     UserConflict {
         user: UserName,
@@ -325,10 +332,11 @@ pub struct NodeProfile {
 
 /// Merge the installed profiles: packages, services, users and repositories are joined.
 ///
-/// Refused: no profile at all; one profile twice; a user declared with other groups or another
-/// shell; a package required by one profile and optional in another; an optional package
-/// declared differently (pre-checked or its services).
-pub fn merge(profiles: Vec<Profile>) -> Result<NodeProfile, MergeError> {
+/// Refused: no profile at all; one profile twice; a user in `reserved` (the caller creates it
+/// itself); a user declared with other groups or another shell; a package required by one
+/// profile and optional in another; an optional package declared differently (pre-checked or
+/// its services).
+pub fn merge(profiles: Vec<Profile>, reserved: &[UserName]) -> Result<NodeProfile, MergeError> {
     if profiles.is_empty() {
         return Err(MergeError::NoProfiles);
     }
@@ -368,6 +376,12 @@ pub fn merge(profiles: Vec<Profile>) -> Result<NodeProfile, MergeError> {
         }
         services.extend(profile.services);
         for user in profile.users {
+            if reserved.contains(&user.name) {
+                return Err(MergeError::ReservedUser {
+                    user: user.name,
+                    profile: profile.name,
+                });
+            }
             match users.get(&user.name) {
                 Some((first, known)) if !known.same_account(&user) => {
                     return Err(MergeError::UserConflict {
@@ -641,7 +655,7 @@ shell = "/bin/bash"
 
     #[test]
     fn two_profiles_are_joined() {
-        let node = merge(vec![profile("music", MUSIC), profile("home", HOME)]).expect("merge");
+        let node = merge(vec![profile("music", MUSIC), profile("home", HOME)], &[]).expect("merge");
         assert_eq!(strs(node.profiles()), ["home", "music"]);
 
         let install = node.select(&node.default_choice()).expect("select");
@@ -684,14 +698,14 @@ shell = "/bin/bash"
     #[test]
     fn merging_does_not_depend_on_the_order() {
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("home", HOME)]),
-            merge(vec![profile("home", HOME), profile("music", MUSIC)])
+            merge(vec![profile("music", MUSIC), profile("home", HOME)], &[]),
+            merge(vec![profile("home", HOME), profile("music", MUSIC)], &[])
         );
     }
 
     #[test]
     fn optional_services_come_only_with_their_package() {
-        let node = merge(vec![profile("music", MUSIC)]).unwrap();
+        let node = merge(vec![profile("music", MUSIC)], &[]).unwrap();
         assert_eq!(strs(&node.default_choice()), ["music-shop"]);
 
         let none = node.select(&[]).unwrap();
@@ -713,7 +727,7 @@ shell = "/bin/bash"
 
     #[test]
     fn a_choice_the_profiles_do_not_offer_is_refused() {
-        let node = merge(vec![profile("music", MUSIC)]).unwrap();
+        let node = merge(vec![profile("music", MUSIC)], &[]).unwrap();
         assert_eq!(node.select(&[pkg("vim")]), Err(NotOffered(pkg("vim"))));
         // A required package is not a choice either.
         assert_eq!(
@@ -724,13 +738,38 @@ shell = "/bin/bash"
 
     #[test]
     fn zero_profiles_are_refused() {
-        assert_eq!(merge(vec![]), Err(MergeError::NoProfiles));
+        assert_eq!(merge(vec![], &[]), Err(MergeError::NoProfiles));
+    }
+
+    #[test]
+    fn a_user_the_caller_reserves_is_refused() {
+        let admin = UserName::new("admin").unwrap();
+        let other = "packages = []\n[[user]]\nname = \"admin\"\nshell = \"/bin/sh\"";
+        assert_eq!(
+            merge(
+                vec![profile("music", MUSIC), profile("other", other)],
+                std::slice::from_ref(&admin)
+            ),
+            Err(MergeError::ReservedUser {
+                user: admin.clone(),
+                profile: name("other"),
+            })
+        );
+        assert!(merge(vec![profile("music", MUSIC)], &[admin]).is_ok());
+        assert_eq!(
+            MergeError::ReservedUser {
+                user: UserName::new("admin").unwrap(),
+                profile: name("other"),
+            }
+            .to_string(),
+            "node profile other declares the user admin, which the provisioning creates itself"
+        );
     }
 
     #[test]
     fn one_profile_twice_is_refused() {
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("music", MUSIC)]),
+            merge(vec![profile("music", MUSIC), profile("music", MUSIC)], &[]),
             Err(MergeError::DuplicateProfile(name("music")))
         );
     }
@@ -739,7 +778,7 @@ shell = "/bin/bash"
     fn one_user_with_other_groups_is_refused() {
         let other = "packages = []\n[[user]]\nname = \"music\"\ngroups = [\"audio\"]\nshell = \"/bin/bash\"";
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("other", other)]),
+            merge(vec![profile("music", MUSIC), profile("other", other)], &[]),
             Err(MergeError::UserConflict {
                 user: UserName::new("music").unwrap(),
                 first: name("music"),
@@ -752,7 +791,7 @@ shell = "/bin/bash"
     fn one_user_with_another_shell_is_refused() {
         let other = "packages = []\n[[user]]\nname = \"music\"\ngroups = [\"audio\", \"video\"]\nshell = \"/bin/sh\"";
         assert!(matches!(
-            merge(vec![profile("music", MUSIC), profile("other", other)]),
+            merge(vec![profile("music", MUSIC), profile("other", other)], &[]),
             Err(MergeError::UserConflict { .. })
         ));
     }
@@ -761,7 +800,7 @@ shell = "/bin/bash"
     fn a_package_required_in_one_profile_and_optional_in_another_is_refused() {
         let other = "packages = [\"music-shop\"]";
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("other", other)]),
+            merge(vec![profile("music", MUSIC), profile("other", other)], &[]),
             Err(MergeError::RequiredAndOptional {
                 package: pkg("music-shop"),
                 required_in: name("other"),
@@ -771,7 +810,7 @@ shell = "/bin/bash"
         // Within one profile too.
         let both = "packages = [\"a\"]\n[[optional_package]]\nname = \"a\"";
         assert!(matches!(
-            merge(vec![profile("both", both)]),
+            merge(vec![profile("both", both)], &[]),
             Err(MergeError::RequiredAndOptional { .. })
         ));
     }
@@ -780,7 +819,10 @@ shell = "/bin/bash"
     fn an_optional_package_declared_differently_is_refused() {
         let unchecked = "packages = []\n[[optional_package]]\nname = \"music-shop\"\nservices = [\"music-shop\"]";
         assert_eq!(
-            merge(vec![profile("music", MUSIC), profile("other", unchecked)]),
+            merge(
+                vec![profile("music", MUSIC), profile("other", unchecked)],
+                &[]
+            ),
             Err(MergeError::OptionalConflict {
                 package: pkg("music-shop"),
                 first: name("music"),
@@ -788,7 +830,7 @@ shell = "/bin/bash"
             })
         );
         let same = "packages = []\n[[optional_package]]\nname = \"music-shop\"\nchecked = true\nservices = [\"music-shop\"]";
-        assert!(merge(vec![profile("music", MUSIC), profile("other", same)]).is_ok());
+        assert!(merge(vec![profile("music", MUSIC), profile("other", same)], &[]).is_ok());
     }
 
     #[test]

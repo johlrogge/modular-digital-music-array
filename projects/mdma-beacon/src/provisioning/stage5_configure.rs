@@ -31,12 +31,12 @@
 
 use crate::actions::{Action, ActionId, PlannedAction};
 use crate::error::{BeaconError, Result};
-use crate::node_profiles::ProfileError;
+use crate::node_profiles::ADMIN_USER;
 use crate::provisioning::types::{
     ConfiguredFstab, ConfiguredSystem, MountPoint, Partition, WifiAction, WifiWrite,
 };
 use crate::types::{ConsolePassword, SshPublicKeys};
-use node_profile::{GroupName, LoginShell, NodeInstall, PackageName, User, UserName};
+use node_profile::{GroupName, LoginShell, NodeInstall, PackageName, ServiceName, User, UserName};
 use rpi_eeprom::{
     apply_eeprom_config, find_staged_eeprom_file, read_current_eeprom_config,
     verify_staged_eeprom_boot_order, EepromError, BOOT_ORDER_NVME_FIRST,
@@ -68,7 +68,6 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
         &self,
         input: &ConfiguredFstab,
     ) -> Result<PlannedAction<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem, Self>> {
-        refuse_beacon_users(&self.install)?;
         let assumed_output = ConfiguredSystem {
             fstab_configured: input.clone(),
         };
@@ -108,9 +107,8 @@ impl Action<ConfiguredFstab, ConfiguredSystem, ConfiguredSystem> for ConfigureSy
         configure_repositories(mount_root, &self.install).await?;
 
         // 7. Base packages, then the node profiles' packages
-        xbps_install(mount_root, "base", &VOID_PACKAGES).await?;
-        let profile_packages: Vec<&str> =
-            self.install.packages().map(PackageName::as_str).collect();
+        xbps_install(mount_root, "base", &base_packages()).await?;
+        let profile_packages: Vec<PackageName> = self.install.packages().cloned().collect();
         xbps_install(mount_root, "node profile", &profile_packages).await?;
 
         // 7b. Configure wifi (only when the user supplied a network). After the
@@ -279,31 +277,12 @@ fn configure_wifi(system: &ConfiguredSystem) -> Result<()> {
     Ok(())
 }
 
-/// The beacon's own login account: SSH keys and the console password go to it.
-const ADMIN_USER: &str = "admin";
-
 /// `admin`, in the group that gets passwordless sudo.
 fn admin_user() -> User {
     User {
         name: UserName::new(ADMIN_USER).expect("a valid user name"),
         groups: vec![GroupName::new("wheel").expect("a valid group name")],
         shell: LoginShell::new("/bin/bash").expect("a valid shell"),
-    }
-}
-
-/// A node profile may not declare the beacon's own account (its groups would be ignored).
-fn refuse_beacon_users(install: &NodeInstall) -> Result<()> {
-    match install
-        .users()
-        .iter()
-        .find(|u| u.name.as_str() == ADMIN_USER)
-    {
-        Some(user) => Err(ProfileError::BeaconUser {
-            profiles: joined(install.profiles()),
-            user: user.name.to_string(),
-        }
-        .into()),
-        None => Ok(()),
     }
 }
 
@@ -724,10 +703,19 @@ const VOID_PACKAGES: [&str; 9] = [
     "void-repo-nonfree",
 ];
 
+/// [`VOID_PACKAGES`], typed.
+fn base_packages() -> Vec<PackageName> {
+    VOID_PACKAGES
+        .iter()
+        .map(|p| PackageName::new(*p).expect("a valid package name"))
+        .collect()
+}
+
 /// Install packages into the target from the configured repositories (`what` names the set
 /// in the log and the error).
-async fn xbps_install(mount_root: &Path, what: &str, packages: &[&str]) -> Result<()> {
-    tracing::info!("Installing {what} packages: {}", packages.join(", "));
+async fn xbps_install(mount_root: &Path, what: &str, packages: &[PackageName]) -> Result<()> {
+    let names: Vec<&str> = packages.iter().map(PackageName::as_str).collect();
+    tracing::info!("Installing {what} packages: {}", names.join(", "));
     if packages.is_empty() {
         return Ok(());
     }
@@ -735,7 +723,7 @@ async fn xbps_install(mount_root: &Path, what: &str, packages: &[&str]) -> Resul
     let output = Command::new("xbps-install")
         .args(["-Sy", "-r"])
         .arg(mount_root)
-        .args(packages)
+        .args(&names)
         .output()
         .await
         .map_err(|e| BeaconError::command_failed(format!("xbps-install {what} packages"), e))?;
@@ -749,7 +737,7 @@ async fn xbps_install(mount_root: &Path, what: &str, packages: &[&str]) -> Resul
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(BeaconError::Provisioning(format!(
             "Failed to install {what} packages ({}): {}",
-            packages.join(" "),
+            names.join(" "),
             stderr.trim()
         )));
     }
@@ -759,6 +747,7 @@ async fn xbps_install(mount_root: &Path, what: &str, packages: &[&str]) -> Resul
 }
 
 /// The base system's runit services, always enabled (their packages are [`VOID_PACKAGES`]).
+/// Typed by [`base_services`].
 const BASE_SERVICES: [&str; 6] = [
     // Login prompt on the Pi 5 debug connector (#186); dir made by `setup_serial_getty`.
     SERIAL_GETTY_SERVICE,
@@ -773,21 +762,29 @@ const BASE_SERVICES: [&str; 6] = [
 /// The runit services to enable: the base services, the node profiles' services (those of the
 /// chosen optional packages included), and `wpa_supplicant` only when wifi is written.
 /// `KeepExisting` and `Nothing` neither enable nor disable it.
-fn services_to_enable(install: &NodeInstall, wifi: &WifiAction<'_>) -> Vec<String> {
-    let mut services: Vec<String> = BASE_SERVICES.iter().map(|s| s.to_string()).collect();
+fn services_to_enable(install: &NodeInstall, wifi: &WifiAction<'_>) -> Vec<ServiceName> {
+    let mut services = base_services();
     for service in install.services() {
-        if !services.iter().any(|s| s == service.as_str()) {
-            services.push(service.to_string());
+        if !services.contains(service) {
+            services.push(service.clone());
         }
     }
     if matches!(wifi, WifiAction::Write(_)) {
-        services.push("wpa_supplicant".to_string());
+        services.push(ServiceName::new("wpa_supplicant").expect("a valid service name"));
     }
     services
 }
 
+/// [`BASE_SERVICES`], typed.
+fn base_services() -> Vec<ServiceName> {
+    BASE_SERVICES
+        .iter()
+        .map(|s| ServiceName::new(*s).expect("a valid service name"))
+        .collect()
+}
+
 /// Enable runit services via symlinks
-async fn enable_services(mount_root: &Path, services: &[String]) -> Result<()> {
+async fn enable_services(mount_root: &Path, services: &[ServiceName]) -> Result<()> {
     tracing::info!("Enabling services (runit)");
 
     for service in services {
@@ -1338,20 +1335,16 @@ mod tests {
         useradd_args, users_to_create, write_boot_cmdline, IfMissing, Line, MountPoint, Partition,
         Rewritten,
     };
-    use node_profile::{merge, NodeInstall, PackageName, Profile, ProfileName};
+    use crate::node_profiles::MDMA_TOML;
+    use node_profile::{merge, NodeInstall, PackageName, Profile, ProfileName, ServiceName};
     use std::os::unix::fs::PermissionsExt;
 
     // ── node profiles (ADR-071, #276) ────────────────────────────────────────
 
-    const MDMA_TOML: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
-    ));
-
     /// The shipped MDMA profile with these optional packages chosen.
     fn mdma_install_with(chosen: Option<&[&str]>) -> NodeInstall {
         let profile = Profile::parse(ProfileName::new("mdma").unwrap(), MDMA_TOML).expect("parse");
-        let node = merge(vec![profile]).expect("merge");
+        let node = merge(vec![profile], &[]).expect("merge");
         let chosen = match chosen {
             None => node.default_choice(),
             Some(names) => names
@@ -1367,8 +1360,12 @@ mod tests {
         mdma_install_with(None)
     }
 
-    fn has(services: &[String], service: &str) -> bool {
-        services.iter().any(|s| s == service)
+    fn has(services: &[ServiceName], service: &str) -> bool {
+        services.iter().any(|s| s.as_str() == service)
+    }
+
+    fn names(services: &[ServiceName]) -> Vec<String> {
+        services.iter().map(|s| s.to_string()).collect()
     }
 
     fn sorted(mut items: Vec<String>) -> Vec<String> {
@@ -1449,8 +1446,8 @@ mod tests {
             &mdma_install(),
             &WifiAction::Write(WifiWrite::FromForm(&net)),
         );
-        assert_eq!(sorted(without.clone()), today(false));
-        assert_eq!(sorted(with), today(true));
+        assert_eq!(sorted(names(&without)), today(false));
+        assert_eq!(sorted(names(&with)), today(true));
         assert_eq!(without.len(), TODAY_SERVICES.len(), "no service twice");
     }
 
@@ -1507,27 +1504,10 @@ mod tests {
     fn a_user_without_groups_gets_no_group_option() {
         let text = "packages = []\n[[user]]\nname = \"hub\"\nshell = \"/bin/sh\"\n";
         let profile = Profile::parse(ProfileName::new("home").unwrap(), text).unwrap();
-        let install = merge(vec![profile]).unwrap().select(&[]).unwrap();
+        let install = merge(vec![profile], &[]).unwrap().select(&[]).unwrap();
         assert_eq!(
             useradd_args(&install.users()[0]),
             ["-m", "-s", "/bin/sh", "hub"]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_profile_declaring_the_beacon_admin_is_refused_at_plan() {
-        let text = "packages = []\n[[user]]\nname = \"admin\"\nshell = \"/bin/sh\"\n";
-        let profile = Profile::parse(ProfileName::new("home").unwrap(), text).unwrap();
-        let install = merge(vec![profile]).unwrap().select(&[]).unwrap();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let err = ConfigureSystemAction { install }
-            .plan(&fstab(dir.path(), None))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("declare the user admin, which is the beacon's own"),
-            "{err}"
         );
     }
 
@@ -2341,7 +2321,7 @@ mod tests {
         assert!(!has(&without, "wpa_supplicant"));
         let filtered: Vec<_> = with
             .iter()
-            .filter(|s| *s != "wpa_supplicant")
+            .filter(|s| s.as_str() != "wpa_supplicant")
             .cloned()
             .collect();
         assert_eq!(filtered, without);
@@ -2352,7 +2332,7 @@ mod tests {
         // #89: vlogger-based services (wpa_supplicant, dhcpcd, avahi-daemon)
         // log to /dev/log, which socklog-unix serves. A base service, not a profile's.
         let profile = Profile::parse(ProfileName::new("empty").unwrap(), "packages = []").unwrap();
-        let install = merge(vec![profile]).unwrap().select(&[]).unwrap();
+        let install = merge(vec![profile], &[]).unwrap().select(&[]).unwrap();
         let services = services_to_enable(&install, &WifiAction::Nothing);
         assert!(has(&services, "socklog-unix"));
         assert!(has(&services, "sshd"));
@@ -2361,6 +2341,12 @@ mod tests {
     #[test]
     fn void_packages_include_socklog_void() {
         assert!(VOID_PACKAGES.contains(&"socklog-void"));
+    }
+
+    #[test]
+    fn the_base_names_are_valid_typed_names() {
+        assert_eq!(super::base_packages().len(), VOID_PACKAGES.len());
+        assert_eq!(super::base_services().len(), 6);
     }
 
     #[tokio::test]

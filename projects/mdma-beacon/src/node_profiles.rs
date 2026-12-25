@@ -4,12 +4,24 @@
 
 use node_profile::{
     merge, InvalidName, MergeError, NodeProfile, NotOffered, ParseError, Profile, ProfileName,
+    UserName,
 };
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Where the profile packages put their files.
 pub const PROFILES_DIR: &str = "/usr/share/beacon/profiles.d";
+
+/// The beacon's own login account (SSH keys, console password, wheel sudo). No profile may
+/// declare it.
+pub const ADMIN_USER: &str = "admin";
+
+/// MDMA's shipped profile, the fixture of every test that needs a real one.
+#[cfg(test)]
+pub(crate) const MDMA_TOML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
+));
 
 /// Why the beacon has no node profile to provision from. Nothing was changed.
 #[derive(Debug, Error)]
@@ -44,8 +56,6 @@ pub enum ProfileError {
     Merge(MergeError),
     #[error(transparent)]
     NotOffered(#[from] NotOffered),
-    #[error("node profiles {profiles} declare the user {user}, which is the beacon's own")]
-    BeaconUser { profiles: String, user: String },
 }
 
 /// Read and merge every `*.toml` in `dir`. A missing directory is no profile at all.
@@ -95,7 +105,8 @@ pub fn load(dir: &Path) -> Result<NodeProfile, ProfileError> {
 }
 
 fn merge_installed(dir: &Path, profiles: Vec<Profile>) -> Result<NodeProfile, ProfileError> {
-    merge(profiles).map_err(|e| match e {
+    let reserved = [UserName::new(ADMIN_USER).expect("a valid user name")];
+    merge(profiles, &reserved).map_err(|e| match e {
         MergeError::NoProfiles => ProfileError::None {
             dir: dir.to_path_buf(),
             source: e,
@@ -107,11 +118,6 @@ fn merge_installed(dir: &Path, profiles: Vec<Profile>) -> Result<NodeProfile, Pr
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const MDMA_TOML: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
-    ));
 
     #[test]
     fn the_shipped_profile_loads_from_the_directory() {
@@ -170,6 +176,22 @@ mod tests {
             load(dir.path()),
             Err(ProfileError::FileName { .. })
         ));
+    }
+
+    #[test]
+    fn a_profile_declaring_the_beacon_admin_is_refused_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("home.toml"),
+            "packages = []\n[[user]]\nname = \"admin\"\nshell = \"/bin/sh\"\n",
+        )
+        .unwrap();
+        let err = load(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, ProfileError::Merge(MergeError::ReservedUser { .. })),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("declares the user admin"), "{err}");
     }
 
     #[test]
