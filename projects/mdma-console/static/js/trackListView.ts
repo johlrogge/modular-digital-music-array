@@ -1027,10 +1027,10 @@ export function mountList<S extends ListState, A extends Tagged, E>(
       const d = renderer(box, world.doc, (action: A) => gone || dispatch(action));
       draw = d;
       return (s) => {
+        // Drawn only once the draw ended: one that threw is tried again by the next action (ui/app.ts).
         if (gone || s === drawn) return;
-        const views = app.view(s);
+        d(app.view(s));
         drawn = s;
-        d(views);
       };
     },
     schedule: world.schedule,

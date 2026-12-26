@@ -189,3 +189,34 @@ Deno.test("a list in the page that moves by less than draws other rows draws not
   frame();
   assertEquals([told.at(-1), queued, still, ats()[0]], [13, [0, 0, 0, 0, 0], told, 41]);
 });
+
+Deno.test("a draw that throws partway is tried again by the next action, even one that keeps the state", () => {
+  // utsikt's "the next action tries again" (ui/app.ts): a state counts as drawn only once its draw ended.
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const reports: string[] = [];
+  const world = {
+    doc,
+    schedule: (draw: () => void) => draw(),
+    report: (e: unknown) => void reports.push((e as Error).message),
+    node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+    storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
+    sort: () => {},
+  };
+  const create = doc.createElementNS.bind(doc);
+  let fail = true;
+  doc.createElementNS = (namespace: string | null, tag: string) => {
+    if (fail && tag === "li") {
+      fail = false;
+      throw new Error("the page refused a row");
+    }
+    return create(namespace, tag);
+  };
+  const app = { init: { state: listInitial(source(plays), {}, PLAYED, 16), effects: [] }, update: listUpdate, view: (s: ListState) => [listView<ListAction>(s)] };
+  const { dispatch } = mountList<ListState, ListAction, ListEffect>(box as unknown as HTMLElement, app, world, (effect) => effect);
+  const before = box.querySelectorAll("li[data-at]").length;
+  dispatch({ type: "menu-closed", key: A + "#0" }); // no menu is open: the state stays the same
+  assertEquals([reports, before, box.querySelectorAll("li[data-at]").length], [["the page refused a row"], 0, 3]);
+});
