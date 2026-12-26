@@ -10,6 +10,10 @@
 // heights, the drop place is worked out from them and the pointer, never stored; the dragged row is a
 // gesture (Esc cancels it), the panel's scroller scrolls near its edges, and the row moves on letting go.
 //
+// The drawn rows are in the state, worked out by `update` (rowsOf): a row stays the same object until
+// something it shows changes, and the list it is drawn in too (listOf), so a one-row change draws that
+// row alone (trackRow's memo, utsikt's "Big lists: keep rows stable").
+//
 // Not here yet: the header's column resizers (utsikt#36, separators: the panel's list is compact at
 // its width, where the header is hidden). The `queue` view (S2) still draws queue.js's DOM rows.
 import { type Dispatch, start, type Step } from "./ui/app.js";
@@ -25,7 +29,9 @@ import {
   type QuickId,
   type ListAct,
   type RowAct,
+  type RowIn,
   type RowKey,
+  type RowMarks,
   rowIn,
   rowKeys,
   type RowPlayer,
@@ -40,8 +46,12 @@ import {
   swipeListOn,
   swipeRow,
   swipeScrolls,
+  swipeGate,
   swipeShown,
+  stable,
+  stableRow,
   trackRow,
+  withMarks,
 } from "./trackRow.js";
 import type { ApiTrack } from "../../types/api.d.ts";
 
@@ -92,6 +102,13 @@ export interface State extends Synced {
   readonly drag: Drag | null;
   /** The drawn rows' heights, by key, for a drag's drop place. */
   readonly heights: Readonly<Record<RowKey, number>>;
+  /**
+   * The drawn rows, worked out from the rest by `update` (rowsOf): a row is the same object as in the
+   * state before unless something it shows changed, so the draw skips it (trackRow's memo).
+   */
+  readonly rows: readonly RowIn[];
+  /** How the rows are drawn (listOf): the same object while nothing in it changed, or every row is drawn anew. */
+  readonly ctx: ListCtx;
 }
 
 /** A move in a row's menu: an Up next edit, as data. */
@@ -133,7 +150,7 @@ export type Effect =
   | { readonly type: "editor"; readonly key: RowKey; readonly track: ApiTrack };
 
 export function initial(synced: Synced, widths: Readonly<Record<string, number>>): Step<State, Effect> {
-  const state: State = {
+  const state: Omit<State, "rows" | "ctx"> = {
     ...synced,
     width: 0,
     widths,
@@ -147,7 +164,7 @@ export function initial(synced: Synced, widths: Readonly<Record<string, number>>
     drag: null,
     heights: {},
   };
-  return { state, effects: [] };
+  return { state: derived({ ...state, rows: [], ctx: listOf(state, null) }, null, true), effects: [] };
 }
 
 const none = (state: State): Step<State, Effect> => ({ state, effects: [] });
@@ -199,7 +216,80 @@ export function menuEntries(queue: readonly string[], at: number): MenuEntry[] {
   ];
 }
 
+/**
+ * What `action` makes of `state`, with the drawn rows and the list worked out again for the new state: each
+ * row the same object as before unless what it shows changed.
+ */
 export function update(state: State, action: Action): Step<State, Effect> {
+  const step = act(state, action);
+  if (step.state === state) return step;
+  // A sync may bring a new catalogue copy of any queued track: every drawn row is worked out from it again.
+  const fresh = action.type === "synced";
+  return { state: derived(step.state, state, fresh), effects: step.effects };
+}
+
+/** The list the rows of `s` are drawn in: `was` while nothing in it changed. */
+function listOf(s: Omit<State, "rows" | "ctx">, was: ListCtx | null): ListCtx {
+  const n = s.queue.length;
+  return stable(was ?? undefined, {
+    columns: columnsOf(s).shown.map((c: { id: string }) => c.id),
+    compact: isCompact(s.width),
+    reorder: { enabled: reorderAllowed({ count: n, filtered: false }), hint: REORDER_HINT },
+    previews: false,
+    quick: QUICK,
+    macros: s.macros,
+    measure: true, // a drag's drop place reads the rows' heights
+    dragging: s.drag !== null,
+    // What the rows' moves read of the swipe: only the swiped row's changes as the finger moves.
+    swipe: swipeGate(s.swipe),
+    count: n,
+  });
+}
+
+/** `next`, or `prev` when it holds the same rows: a state whose rows didn't change keeps its array. */
+const sameRows = (prev: readonly RowIn[], next: readonly RowIn[]) =>
+  prev.length === next.length && next.every((r, i) => r === prev[i]) ? prev : next;
+
+/**
+ * The rows `s` draws, from the rows of `was`, the state before. `fresh`: worked out from the tracks and the
+ * player again, as after a sync; otherwise, while the same rows are drawn, only what the list's state marks
+ * on them (the Tab stop, the open menu, a swipe, a drag) is.
+ */
+function rowsOf(s: State, was: State | null, fresh: boolean): readonly RowIn[] {
+  const drawn = Math.min(s.queue.length, s.shown);
+  const keys = rowKeys(s.queue.slice(0, drawn));
+  const stop = s.tabStop !== null && keys.includes(s.tabStop) ? s.tabStop : keys[0];
+  const to = s.drag ? dropAt(keys, s.heights, s.drag) : -1;
+  const swiped = swipeRow(s.swipe);
+  const marks = (key: RowKey, at: number): RowMarks => ({
+    tabStop: key === stop,
+    open: s.open === key,
+    busy: s.busy[key] ?? [],
+    swipe: swiped === key ? swipeShown(s.swipe) : null,
+    dragging: s.drag?.key === key,
+    drop: at === to,
+  });
+  const prev = was?.rows ?? [];
+  if (!fresh && was && was.shown === s.shown && was.coverFailed === s.coverFailed && prev.length === drawn) {
+    return sameRows(prev, prev.map((r, at) => withMarks(r, marks(r.key, at))));
+  }
+  const before = new Map(prev.map((r) => [r.key, r]));
+  const rows = keys.map((key, at) => {
+    const hash = s.queue[at]!;
+    const how = { sub: "artist", markCurrent: false, number: "", coverFailed: s.coverFailed.includes(key), ...marks(key, at) } as const;
+    return stableRow(before.get(key), rowIn(trackOf(s, hash), key, at, how, s.player, s.tracks.get(hash)));
+  });
+  return sameRows(prev, rows);
+}
+
+/** `s` with its rows and list worked out from the rest of it (`was`, the state before, for the objects to keep). */
+function derived(s: State, was: State | null, fresh: boolean): State {
+  const ctx = listOf(s, was?.ctx ?? null);
+  const rows = rowsOf(s, was, fresh);
+  return rows === s.rows && ctx === s.ctx ? s : { ...s, rows, ctx };
+}
+
+function act(state: State, action: Action): Step<State, Effect> {
   const keys = rowKeys(state.queue);
   const atOf = (key: RowKey) => keys.indexOf(key);
   switch (action.type) {
@@ -366,7 +456,7 @@ export function update(state: State, action: Action): Step<State, Effect> {
 const v = viewsOf<Action>();
 
 /** The columns that fit the list, as trackList.js picks them: every one while unmeasured or compact. */
-function columnsOf(s: State) {
+function columnsOf(s: Pick<State, "width" | "widths">) {
   const all = columnsFor(LIST_ID);
   const opts = { handle: true, actionsPx: actionsPxFor(false) };
   const shown = !s.width || isCompact(s.width) ? all : visibleColumns(all, s.width, s.widths, opts);
@@ -375,40 +465,10 @@ function columnsOf(s: State) {
 
 function list(s: State): View<Action> {
   const n = s.queue.length;
-  const keys = rowKeys(s.queue);
   const { shown, grid } = columnsOf(s);
-  const compact = isCompact(s.width);
-  const ctx: ListCtx = {
-    columns: shown.map((c: { id: string }) => c.id),
-    compact,
-    reorder: { enabled: reorderAllowed({ count: n, filtered: false }), hint: REORDER_HINT },
-    previews: false,
-    quick: QUICK,
-    macros: s.macros,
-    measure: true, // a drag's drop place reads the rows' heights
-    dragging: s.drag !== null,
-    swipe: s.swipe,
-    count: n,
-  };
-  const drawn = Math.min(n, s.shown);
-  const stop = s.tabStop !== null && keys.slice(0, drawn).includes(s.tabStop) ? s.tabStop : keys[0];
-  const to = s.drag ? dropAt(keys.slice(0, drawn), s.heights, s.drag) : -1;
-  const rows = s.queue.slice(0, drawn).map((hash, at) => {
-    const key = keys[at]!;
-    const row = rowIn(trackOf(s, hash), key, at, {
-      sub: "artist",
-      markCurrent: false,
-      number: "",
-      tabStop: key === stop,
-      open: s.open === key,
-      busy: s.busy[key] ?? [],
-      coverFailed: s.coverFailed.includes(key),
-      swipe: swipeRow(s.swipe) === key ? swipeShown(s.swipe) : null,
-      dragging: s.drag?.key === key,
-      drop: at === to,
-    }, s.player, s.tracks.get(hash));
-    return trackRow(row, ctx);
-  });
+  const compact = s.ctx.compact;
+  const drawn = s.rows.length;
+  const rows = s.rows.map((r) => trackRow(r, s.ctx));
   // The header is hidden while compact; its column resizers come with utsikt#36 (separators).
   const head = v(
     "div",

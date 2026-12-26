@@ -409,11 +409,12 @@ Deno.test("the view's drawn rows, its first row and the row an Alt-move focuses 
 
 Deno.test("a view sample holds the closed panel's redraw: it ran, in a frame callback, before the sample ended", async () => {
   await withProbe("view", {}, async (probe) => {
-    const title = lists.rowAt(panel, 1)!.querySelector(".t")!;
-    (title.firstChild as Any).data = "drawn before the change";
+    // The panel's count, not a row: a row nothing changed in is not drawn again (utsikt's memo).
+    const label = panel.querySelector(".q-label")!;
+    (label.firstChild as Any).data = "drawn before the change";
     // Read the panel as the sample ends: nothing runs between its end and this.
-    const [d, panelTitle] = await until(probe.noChange().then((d) => [d, title.textContent] as const));
-    assertEquals([d.changed, d.framed, panelTitle], [true, true, "Song b"]);
+    const [d, panelLabel] = await until(probe.noChange().then((d) => [d, label.textContent] as const));
+    assertEquals([d.changed, d.framed, panelLabel], [true, true, "Ready · 3 songs"]);
     assertEquals(player.classList.contains("open"), false);
   });
 });
@@ -463,10 +464,11 @@ Deno.test("a no-change redraw ends at the paint after the last frame callback it
 
 Deno.test("a no-change redraw that puts back what a draw left says the panel changed", async () => {
   await withProbe("panel", {}, async (probe) => {
-    const title = lists.rowAt(panel, 1)!.querySelector(".t")!;
-    (title.firstChild as Any).data = "drawn before the change";
+    // The panel's count, not a row: a row nothing changed in is not drawn again (utsikt's memo).
+    const label = panel.querySelector(".q-label")!;
+    (label.firstChild as Any).data = "drawn before the change";
     const d = await until(probe.noChange());
-    assertEquals([d.ms, d.changed, title.textContent], [FRAME_MS, true, "Song b"]);
+    assertEquals([d.ms, d.changed, label.textContent], [FRAME_MS, true, "Ready · 3 songs"]);
   });
 });
 

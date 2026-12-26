@@ -9,7 +9,7 @@
 // fit is left out, not `hidden`; a busy quick button is dimmed by the CSS (`.qa[aria-busy="true"]`), not
 // by an inline opacity. The li's position and the title cell's min-width are app.css rules too, since
 // utsikt takes no inline style.
-import { type View, viewsOf } from "./ui/view.js";
+import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
 import {
   actionsLabel,
@@ -150,6 +150,14 @@ export function swipeMoved(s: Swipe, key: RowKey, x: number, y: number, dir: "le
   return Object.freeze({ ...s, by: axis === "y" ? "scroll" : { row: key }, mx, my, axis });
 }
 
+/**
+ * What a row's moves read of the list's swipe `s` (takesSwipe): all of it while nothing has the touch, and
+ * then only its finger and what has it, so that a swipe's moves change it for no row but the one swiped.
+ */
+export function swipeGate(s: Swipe | null): Swipe | null {
+  return s && s.by !== null ? Object.freeze({ ...s, x0: 0, y0: 0, mx: 0, my: 0, axis: null }) : s;
+}
+
 /** The swipe `s` as a scroll for good: no row takes it after this. */
 export const swipeScrolls = (s: Swipe): Swipe => Object.freeze({ ...s, by: "scroll" });
 
@@ -235,7 +243,7 @@ export interface RowPreview {
 
 /**
  * One row, as plain frozen data: no function in it, so an unchanged row can be the same object from one
- * draw to the next (stableRow), as utsikt's memo will need (utsikt#33).
+ * draw to the next (stableRow), and utsikt's memo skips drawing it (trackRow).
  */
 export interface RowIn {
   readonly key: RowKey;
@@ -371,9 +379,28 @@ function same(a: unknown, b: unknown): boolean {
   return ka.length === kb.length && ka.every((k) => same((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
 }
 
+/** `next`, or `prev` when it holds the same plain data: what a draw compares by reference stays the same object. */
+export function stable<T>(prev: T | undefined, next: T): T {
+  return prev !== undefined && same(prev, next) ? prev : next;
+}
+
 /** `next`, or `prev` when nothing in it changed: an unchanged row stays the same object from draw to draw. */
-export function stableRow(prev: RowIn | undefined, next: RowIn): RowIn {
-  return prev && same(prev, next) ? prev : next;
+export const stableRow = (prev: RowIn | undefined, next: RowIn): RowIn => stable(prev, next);
+
+/** What a row shows of the list's state, as against its track's: what changes without a track or player change. */
+export type RowMarks = Pick<RowHow, "tabStop" | "open" | "busy" | "swipe" | "dragging" | "drop">;
+
+/** `r` with the list's marks of `marks`; `r` itself when they are the ones it has. */
+export function withMarks(r: RowIn, marks: RowMarks): RowIn {
+  return stableRow(r, Object.freeze({
+    ...r,
+    tabStop: marks.tabStop,
+    open: marks.open,
+    busy: Object.freeze([...marks.busy]),
+    swipe: marks.swipe ? Object.freeze({ dx: marks.swipe.dx, armed: marks.swipe.armed }) : null,
+    dragging: marks.dragging,
+    drop: marks.drop,
+  }));
 }
 
 const v = viewsOf<RowAct>();
@@ -498,16 +525,43 @@ function handle(r: RowIn, c: ListCtx, reorder: { readonly enabled: boolean; read
   );
 }
 
-/** One track as an li of a ul.trows: lists.js's trackRow, for a track the catalogue can name. */
-export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
+/** What a row's content is drawn from: the row and its list, one object while both stay the same (drawnOf). */
+interface Drawn {
+  readonly r: RowIn;
+  readonly c: ListCtx;
+}
+
+/** The last Drawn of each row object: the same row in the same list is the same Drawn, so its memo skips it. */
+const drawnRows = new WeakMap<RowIn, Drawn>();
+
+function drawnOf(r: RowIn, c: ListCtx): Drawn {
+  const was = drawnRows.get(r);
+  if (was?.c === c) return was;
+  const d = Object.freeze({ r, c });
+  drawnRows.set(r, d);
+  return d;
+}
+
+/** The hint under a row that a swipe uncovers: what letting go does, armed past the threshold. */
+const swipeHint = ({ r, c }: Drawn): ViewOf<RowAct, "div"> =>
+  v(
+    "div",
+    { key: "swipe", class: "swipe" + (c.quick.dir === "left" ? " left" : "") + (r.swipe?.armed ? " armed" : ""), "aria-hidden": "true" },
+    icon(c.quick.icon),
+    c.quick.label,
+  );
+
+/** A row's content: the handle, the cells, and what a press, a key and a swipe on it do. */
+function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
   const key = r.key;
   const open: RowAct = { type: "row-open", key, anchor: c.compact ? "row" : "more" };
   const press: RowAct = c.previews ? { type: "row-preview", key } : open;
   const reorders = !!c.reorder && c.reorder.enabled;
   const keys = ROW_KEYS + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
-  const row = v(
+  return v(
     "div",
     {
+      key: "row",
       // A compact list's menu is placed at the row (`opening`, as at the more button); `swiping` while a swipe moves it.
       class: "trow" + (r.current ? " current" : "") + (r.preview.previewing ? " previewing" : "") + (r.open ? " sel" : "") +
         (r.open && c.compact ? " opening" : "") + (r.swipe ? " swiping" : ""),
@@ -548,6 +602,17 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
     c.reorder ? handle(r, c, c.reorder) : null,
     c.columns.map((id) => cell(r, id, c.compact)),
   );
+}
+
+/**
+ * One track as an li of a ul.trows: lists.js's trackRow, for a track the catalogue can name. The li is
+ * drawn each time; its content is utsikt's memo of the row and the list (utsikt v0.20.0), so a row whose
+ * object and list are the ones of the last draw is skipped, nothing under it read or written. The drag's
+ * gesture is on the li, outside the memo, as utsikt asks of an overlay.
+ */
+export function trackRow(r: RowIn, c: ListCtx): ViewOf<RowAct, "li"> {
+  const key = r.key;
+  const d = drawnOf(r, c);
   const cls = [r.dragging && "dragging", r.drop && "drop"].filter(Boolean).join(" ");
   return v(
     "li",
@@ -559,7 +624,7 @@ export function trackRow(r: RowIn, c: ListCtx): View<RowAct> {
       overlay: r.dragging ? { kind: "gesture", close: { type: "row-drag-cancelled", key } } : undefined,
       ...(c.measure ? { watch: { resized: (size) => ({ type: "row-resized", key, height: size.height }) } } : {}),
     },
-    v("div", { class: "swipe" + (c.quick.dir === "left" ? " left" : "") + (r.swipe?.armed ? " armed" : ""), "aria-hidden": "true" }, icon(c.quick.icon), c.quick.label),
-    row,
+    memo("div", "swipe", swipeHint, d),
+    memo("div", "row", rowContent, d),
   );
 }

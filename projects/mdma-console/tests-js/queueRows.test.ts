@@ -48,6 +48,7 @@ function fresh(): void {
   core.closeMenu();
   (core.store.player as { state: string }).state = "idle";
   core.emit("player");
+  queued([]); // what a test wrote on a row's nodes goes with them: a row nothing changed in is not drawn again
   queued([A]);
   const list = panel.querySelector("ul.trows")!;
   for (const pointerId of [3, 7, 9]) list.pointer("pointercancel", { pointerType: "touch", pointerId });
@@ -110,22 +111,68 @@ function staleTitle(at: number): El {
   return title;
 }
 
+/** The catalogue holds a newer copy of B, titled `title`, while `fn` runs: the next event draws it. */
+function retitledB(title: string, fn: () => void): void {
+  const t = core.store.tracks.get(B)!;
+  core.store.tracks.set(B, { ...t, title });
+  try {
+    fn();
+  } finally {
+    core.store.tracks.set(B, t);
+  }
+}
+
 // The rows are utsikt's, keyed hash#nth (#274's plan): a redraw keeps a row's node, where the DOM rows
-// were made anew, so the focus never leaves it. That the redraw happened shows in the title it puts back.
+// were made anew, so the focus never leaves it. Each event reads the store anew, so the newer copy of a
+// track is what it draws; the row's title shows the redraw happened.
 for (const event of EVENTS) {
-  test("a " + event + " event draws the rows anew, and the focused row keeps the focus", () => {
+  test("a " + event + " event draws a row whose track changed, and the focused row keeps the focus", () => {
     queued([A, B, C]);
     const before = rowAt(1)!;
     before.focus();
-    const title = staleTitle(1);
-    core.emit(event);
-    doc.animate();
+    doc.animate(); // the focus is drawn: the row is the Tab stop
+    retitledB("Song b, newer", () => {
+      core.emit(event);
+      doc.animate();
+    });
     const after = rowAt(1)!;
-    assertEquals([after === before, title.textContent, active() === after], [true, "Song b", true]);
+    assertEquals([after === before, after.querySelector(".t")!.textContent, active() === after], [true, "Song b, newer", true]);
   });
 }
 
-test("a row's open menu stays anchored, and keeps the focus, while each event draws the rows anew", () => {
+// utsikt's memo (v0.20.0): a row whose data is the same object as at the last draw is skipped, nothing
+// under it read or written. What a test writes on a row's nodes shows which rows a draw went through.
+test("a one-row change of Up next draws that row alone: the others keep their nodes, as they were drawn", () => {
+  queued([A, B, C]);
+  rowAt(0)!.focus(); // the Tab stop is a row that stays: one that goes would move it
+  doc.animate();
+  doc.activeElement = null;
+  const [a, c] = [rowAt(0)!, rowAt(2)!];
+  for (const at of [0, 1, 2]) staleTitle(at);
+  queued([A, D, C]);
+  assertEquals(
+    [rowAt(0) === a, rowAt(2) === c, panel.querySelectorAll(".trow .t").map((t) => t.textContent)],
+    [true, true, ["drawn before the change", "Song d", "drawn before the change"]],
+  );
+});
+
+test("a row's menu opening draws that row alone, and its close draws it again", () => {
+  queued([A, B, C]);
+  rowAt(1)!.focus(); // the Tab stop is the row the menu is of, as the menu's close gives it the focus back
+  doc.animate();
+  const [first, , last] = [0, 1, 2].map(staleTitle);
+  clickedWithMouse(rowAt(1)!.querySelector(MENU_BUTTON)!);
+  doc.animate();
+  const opened = [rowAt(1)!.classList.contains("sel"), first!.textContent, last!.textContent];
+  core.closeMenu();
+  doc.animate();
+  assertEquals(
+    [opened, rowAt(1)!.classList.contains("sel"), first!.textContent, last!.textContent],
+    [[true, "drawn before the change", "drawn before the change"], false, "drawn before the change", "drawn before the change"],
+  );
+});
+
+test("a row's open menu stays anchored, and keeps the focus, while each event draws its row anew", () => {
   queued([A, B, C]);
   clickedWithMouse(rowAt(1)!.querySelector(MENU_BUTTON)!);
   doc.animate();
@@ -133,13 +180,15 @@ test("a row's open menu stays anchored, and keeps the focus, while each event dr
   assertEquals([menu !== null, rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, true]);
   for (const event of EVENTS) {
     const old = rowAt(1)!.querySelector(MENU_BUTTON)!;
-    const title = staleTitle(1);
-    core.emit(event);
-    doc.mutated();
+    // The event draws the newer copy of the track: the row is drawn anew, at the same nodes.
+    retitledB("Song b, " + event, () => {
+      core.emit(event);
+      doc.mutated();
+    });
     const anchor = rowAt(1)!.querySelector(MENU_BUTTON)!;
     assertEquals(
-      [event, title.textContent, anchor === old, anchor.classList.contains("opening"), doc.querySelector("#menu") === menu, menu.contains(active())],
-      [event, "Song b", true, true, true, true],
+      [event, rowAt(1)!.querySelector(".t")!.textContent, anchor === old, anchor.classList.contains("opening"), doc.querySelector("#menu") === menu, menu.contains(active())],
+      [event, "Song b, " + event, true, true, true, true],
     );
   }
   core.closeMenu();

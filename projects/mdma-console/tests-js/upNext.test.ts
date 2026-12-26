@@ -194,6 +194,28 @@ Deno.test("the click a browser gives after a swipe or a drag opens nothing; a pr
   assertEquals([click.effects, after(click.state, { type: "row-open", key, anchor: "row" }).effects.map((e) => e.type)], [[], ["menu"]]);
 });
 
+Deno.test("a one-row change keeps every other row the same object, and the list too, so the draw skips them", () => {
+  const s = start([A, B, C]);
+  const D = "sha256:d"; // not in the catalogue: a placeholder
+  const next = after(s, { type: "synced", ...synced([A, D, C]) }).state;
+  assertEquals([next.rows.map((r, i) => r === s.rows[i]), next.ctx === s.ctx, next.rows[1]!.hash], [[true, false, true], true, D]);
+  // A sync that changes nothing keeps every row.
+  assertEquals(after(next, { type: "synced", ...synced([A, D, C]) }).state.rows === next.rows, true);
+});
+
+Deno.test("what the list's state marks on a row changes that row alone: the menu, the Tab stop, a swipe's moves", () => {
+  const s = start([A, B, C]);
+  const same = (t: State) => t.rows.map((r, i) => r === s.rows[i]);
+  const opened = after(s, { type: "row-open", key: B + "#0", anchor: "more" }).state;
+  const stop = after(s, { type: "row-focus", key: C + "#0" }).state;
+  const touched = after(s, { type: "list-touched", pointerId: 1, x: 300, y: 0 }).state;
+  const swiped = after(touched, { type: "row-swipe-moved", key: B + "#0", pointerId: 1, x: 250, y: 0 }).state;
+  const further = after(swiped, { type: "row-swipe-moved", key: B + "#0", pointerId: 1, x: 200, y: 0 }).state;
+  assertEquals([same(opened), same(stop), same(touched)], [[true, false, true], [false, true, false], [true, true, true]]);
+  // Once a row has the swipe, its moves change neither the other rows nor the list they are drawn in.
+  assertEquals([further.rows.map((r, i) => r === swiped.rows[i]), further.ctx === swiped.ctx, further.rows[1]!.swipe], [[true, false, true], true, { dx: 100, armed: true }]);
+});
+
 Deno.test("the end of the list coming into view draws 60 rows more", () => {
   const many = Array.from({ length: 130 }, () => A);
   const s = start(many);
