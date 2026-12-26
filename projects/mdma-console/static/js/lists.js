@@ -923,16 +923,15 @@ const focusRowEl = (r) => {
  * (keys.js noModifiers: row keys are shortcuts, not typed characters), and any key while typing, are left alone. The row's own keys (M, N, L, P, Delete ...) are theirs.
  */
 function rowNav(e) {
-  if (e.defaultPrevented || !noModifiers(e) || typing()) return;
-  if (e.shiftKey && e.key !== "G") return;
+  if (e.defaultPrevented || typing()) return;
   const a = document.activeElement;
   const cur = a && a.closest(NAV);
   if (a && a !== document.body && !cur) return; // a button, link or other control has the keys
   if (e.key === "Escape") {
-    if (cur) a.blur(); // whatever in the row has the focus (a button too), not only the row
+    if (cur && noModifiers(e) && !e.shiftKey) a.blur(); // whatever in the row has the focus (a button too), not only the row
     return;
   }
-  const by = rowStepAction(e);
+  const by = rowStepAction(e); // the one guard for steps: no modifier but Shift on G
   if (by === null) return;
   if (!cur && !(e.key.toLowerCase() in VI_STEP || e.key === "g" || e.key === "G")) return;
   const step = typeof by === "number" ? by : 0;

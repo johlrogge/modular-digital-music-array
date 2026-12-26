@@ -856,21 +856,7 @@ test("Up next's head leaving it moves no focus: the new first row is the Tab sto
   assertEquals([rowAt(0) === first, first.getAttribute("tabindex"), first.focusCalls.length - calls, active()], [true, "0", 0, null]);
 });
 
-/** Up next of `n` songs, A, B, C and D over and over. */
-const songs = (n: number) => Array.from({ length: n }, (_, i) => [A, B, C, D][i % 4]!);
-
-test("Down on the panel's last drawn row draws 60 more and focuses the next one; End focuses Up next's last row", () => {
-  // The panel is shared by the tests, and keeps the pages an earlier one drew: this starts from as many as it draws.
-  queued(songs(1000));
-  const drawn = panel.querySelectorAll(".trow").length;
-  const next = steppedTo(drawn);
-  assertEquals([drawn < 1000, panel.querySelectorAll(".trow").length - drawn, next.closest("li")!.dataset.at], [true, 60, String(drawn)]);
-  doc.press("End");
-  doc.animate();
-  assertEquals([panel.querySelectorAll(".trow").length, active() === rowAt(999), rowAt(999)!.scrolls.length], [1000, true, 1]);
-  doc.activeElement = null;
-  queued([]);
-});
+// The panel's paging step is upNext.test.ts's, on a page of its own: this page's panel keeps the pages a test drew.
 
 test("a menu opened before the draw catches up opens at the track's row, found by key, not by an index the draw hasn't drawn", () => {
   queued([A, B]);

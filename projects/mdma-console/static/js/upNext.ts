@@ -28,9 +28,9 @@
 // The focus is the state's (utsikt's "Focus from the state"): a row key gives `row-step`, `update` moves
 // the Tab stop and counts the ask, and the row it went to carries the count (RowIn.focusAsk), so the draw
 // focuses it and scrolls it into view. Only a step's row carries it, so no redraw, and no row taking the
-// Tab stop because the one before went away, moves the focus. A step to a row not drawn yet (past the
-// drawn page, or End) draws it first and asks once it is drawn, since utsikt focuses no row a draw
-// creates. Not here yet: windowed rows (S2.3).
+// Tab stop because the one before went away, moves the focus. A step down past the drawn page draws the
+// next one and asks once it is drawn, since utsikt focuses no row a draw creates; End goes to the last
+// drawn row. Not here yet: windowed rows (S2.3).
 import { type Dispatch, start, type Step } from "./ui/app.js";
 import { type HostDocument, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
@@ -401,25 +401,28 @@ function landing(keys: readonly RowKey[], heights: State["heights"], drag: Drag)
   return keys.every((k) => heights[k] !== undefined) ? dropAt(keys, heights, drag) : keys.indexOf(drag.key);
 }
 
+/** `s` with the next page of rows drawn: PAGE more of those the narrowing shows. */
+const nextPage = (s: State): State => withKeys({ ...s, shown: Math.min(s.matched, s.shown) + PAGE });
+
 /**
- * A key's step from the drawn row `from` by `by`: among the rows the narrowing shows, clamped to its ends.
- * A row drawn now takes the Tab stop and the ask at once; past the drawn rows, the next page is drawn (End:
- * every row up to the last), and the ask waits for that draw.
+ * A key's step from the drawn row `from` by `by`, clamped to the drawn rows: Home and End go to the first
+ * and the last drawn row (drawing every row up to Up next's last waits for windowed rows, S2.3). A row
+ * drawn now takes the Tab stop and the ask at once; a step down from the last drawn row, while the
+ * narrowing shows more, draws the next page, and the ask waits for that draw.
  */
 function stepTo(state: State, from: RowKey, by: RowStep): Step<State, Effect> {
   const at = state.keys.indexOf(from);
   if (at < 0) return none(state);
-  const last = state.matched - 1;
-  const to = by === "first" ? 0 : by === "last" ? last : Math.max(0, Math.min(last, at + by));
-  if (to < state.keys.length) {
-    const key = state.keys[to]!;
-    return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
+  const last = state.keys.length - 1;
+  if (by === 1 && at === last && state.matched > state.keys.length) {
+    const next = nextPage(state);
+    const key = next.keys[at + 1]!;
+    const drawn: Effect = { type: "focus-drawn" };
+    return doing({ ...next, tabStop: key, stepped: key }, ...(state.drag ? [drawn, MEASURE_DRAWN] : [drawn]));
   }
-  const shown = by === "last" ? state.matched : state.keys.length + PAGE;
-  const next = withKeys({ ...state, shown });
-  const key = next.keys[to]!;
-  const drawn: Effect = { type: "focus-drawn" };
-  return doing({ ...next, tabStop: key, stepped: key }, ...(state.drag ? [drawn, MEASURE_DRAWN] : [drawn]));
+  const to = by === "first" ? 0 : by === "last" ? last : Math.max(0, Math.min(last, at + by));
+  const key = state.keys[to]!;
+  return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
 }
 
 type Keyed = Pick<State, "queue" | "shown" | "narrow" | "keys" | "ats" | "matched">;
@@ -515,7 +518,7 @@ function act(state: State, action: ViewAction): Step<State, Effect> {
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "more": {
-      const next = withKeys({ ...state, shown: Math.min(state.matched, state.shown) + PAGE });
+      const next = nextPage(state);
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "rows-measured": {

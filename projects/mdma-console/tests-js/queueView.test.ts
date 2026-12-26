@@ -358,12 +358,13 @@ test("narrowed, Down and End step only through the rows the view shows", async (
   await narrowedTo("aaa", [A]);
   rowAt(0).focus();
   doc.animate();
-  doc.press("ArrowDown");
+  const e = doc.press("ArrowDown");
+  const atKey = [e.defaultPrevented, doc.activeElement === rowAt(0), rowAt(2).focusCalls.length]; // no focus moved at the key
   doc.animate();
-  const down = doc.activeElement === rowAt(2); // B, at 1, is not shown
+  const down = [doc.activeElement === rowAt(2), rowAt(2).focusCalls.length]; // B, at 1, is not shown
   doc.press("End");
   doc.animate();
-  assertEquals([down, doc.activeElement === rowAt(4)], [true, true]);
+  assertEquals([atKey, down, doc.activeElement === rowAt(4)], [[true, true, 0], [true, 1], true]);
 });
 
 test("a player event and a row removed above keep the view's focused row, and ask for no focus again", () => {
@@ -384,11 +385,14 @@ test("a player event and a row removed above keep the view's focused row, and as
   );
 });
 
-test("End on the view's first page focuses Up next's last row, drawing the rows up to it", () => {
+test("End focuses the view's last drawn row, drawing no more; Down from it draws the next page and focuses its first row", () => {
   queued(Array.from({ length: 130 }, (_, i) => [A, B, C, D][i % 4]!));
   rowAt(0).focus();
   doc.animate();
   doc.press("End");
   doc.animate();
-  assertEquals([rows().length, doc.activeElement === rowAt(129), rowAt(129).scrolls.length], [130, true, 1]);
+  const end = [rows().length, doc.activeElement === rowAt(59), rowAt(59).scrolls.length];
+  doc.press("ArrowDown");
+  doc.animate();
+  assertEquals([end, rows().length, doc.activeElement === rowAt(60), rowAt(60).scrolls.length], [[60, true, 1], 120, true, 1]);
 });

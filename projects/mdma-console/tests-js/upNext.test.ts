@@ -662,14 +662,27 @@ Deno.test("a step past the last drawn row draws 60 more, and asks for its focus 
   assertEquals(asks(after(stepped.state, { type: "focus-asked" }).state), [[target, 1]]);
 });
 
-Deno.test("End goes to Up next's last row, drawing the rows up to it first; Home to its first", () => {
+Deno.test("End goes to the last drawn row and draws no more (Up next's last waits for windowed rows); Home to the first", () => {
   const many = Array.from({ length: 130 }, (_, i) => [A, B][i % 2]!);
   const s = start(many);
   const end = after(s, step(s.keys[3]!, "last"));
-  assertEquals([end.state.rows.length, end.state.tabStop, end.state.rows.at(-1)!.at, end.effects], [130, B + "#64", 129, [{ type: "focus-drawn" }]]);
-  const asked = after(end.state, { type: "focus-asked" }).state;
-  const home = after(asked, step(B + "#64", "first")).state;
-  assertEquals([asks(asked), asks(home)], [[[B + "#64", 1]], [[A + "#0", 2]]]);
+  assertEquals([end.state.rows.length, end.state.shown, end.state.tabStop, asks(end.state), end.effects], [60, 60, B + "#29", [[B + "#29", 1]], []]);
+  const home = after(end.state, step(B + "#29", "first")).state;
+  assertEquals(asks(home), [[A + "#0", 2]]);
+});
+
+Deno.test("on a page of its own, Down on the panel's last drawn row draws 60 more and then focuses the next row, once", () => {
+  const p = mounted(Array.from({ length: 130 }, (_, i) => [A, B][i % 2]!));
+  const trows = () => p.box.querySelectorAll(".trow");
+  trows()[59]!.focus();
+  p.frame();
+  const e = p.doc.press("ArrowDown");
+  p.frame();
+  const next = trows()[60]!;
+  assertEquals(
+    [e.defaultPrevented, trows().length, p.doc.activeElement === next, next.focusCalls.length, next.scrolls.length],
+    [true, 120, true, 1, 1],
+  );
 });
 
 Deno.test("a focus asked for after a click took the stepped row away asks nothing", () => {
