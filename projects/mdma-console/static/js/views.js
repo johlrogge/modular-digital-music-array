@@ -7,9 +7,10 @@ import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, sortKeyOf, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
-import { narrowedTracks, redrawList } from "./trackList.js";
+import { redrawList } from "./trackList.js";
+import { narrowedRows } from "./rowPane.js";
 import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY } from "./narrow.js";
-import { narrowOf, shownItems } from "./trackListView.js";
+import { narrowOf, pageKind, shownItems } from "./trackListView.js";
 import { LIBRARY_ID, libraryNote, libraryTracks } from "./libraryTracks.js";
 import { keptWidths, rowSource, world } from "./rowWorld.js";
 import { backLink, NONE } from "./collections.js";
@@ -246,6 +247,10 @@ function viewLibrary(root, params, query) {
 
 /* ============================================================ marked */
 
+/** Marked as a list in its page (rowPane.ts): in the store's sort. */
+const MARKED_KIND = pageKind("marked", "artist", "none", { kind: "sorted" });
+const NOTHING_MARKED = ["Nothing marked yet", "Press M on any track, or use the heart, to like it."];
+
 /**
  * The tracks carrying marks: `#/marked/:mark?`, chips All · Liked · one per macro mark (and the
  * mark in the address if it is another). The marks are the catalogue's (ApiTrack.marks), so a
@@ -273,18 +278,16 @@ function viewMarked(root, params) {
   drawChips();
   root.appendChild(chips);
 
-  const pane = narrowedTracks({
+  const pane = narrowedRows({
     key: "marked",
-    listId: "marked",
+    kind: MARKED_KIND,
     placeholder: "Filter marked tracks",
     tracks: () => pool(mark),
-    order: "global",
-    row: { sub: "artist" },
-    empty: { missing: () => ["Nothing marked yet", "Press M on any track, or use the heart, to like it."], none: NONE },
+    empty: { missing: () => NOTHING_MARKED, none: NONE },
   });
   root.appendChild(pane.el);
 
-  // A mark changed or the catalogue came: the counts change (the pane redraws itself).
+  // A mark changed or the catalogue came: the counts change (the pane reads its tracks again itself).
   onView("marks", drawChips);
   onView("tracks", drawChips);
   return () => pane.dispose();

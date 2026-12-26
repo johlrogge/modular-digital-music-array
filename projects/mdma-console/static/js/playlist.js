@@ -1,6 +1,7 @@
 // The playlist page: a collectionPage (collections.js) whose rows are the playlist's lines in file
 // order, duplicates kept. The library resolves every line (GET /api/playlists/{name}); a line it
-// could not resolve shows dimmed in its place (lists.js trackRow). The queue buttons act on the
+// could not resolve shows dimmed in its place (trackRow.ts, a row of the
+// track list model with no tabindex: a key steps past it). The queue buttons act on the
 // whole playlist through the server (core.js ofPlaylist), which leaves out the lines that cannot
 // play and says which; narrowed to a subset, they act on exactly the rows shown, which all have
 // a track. A line the library resolved but the console's catalogue lacks is a placeholder track
@@ -19,6 +20,7 @@ import { followJob, lifetime } from "./poll.js";
 import { binWithUndo } from "./destructive.js";
 import { restoreRequest, PLAYLIST_RESTORE_OWN } from "./bin.js";
 import { collectionPage, missing, LIBRARY_LINK, NO_MUSIC, NONE } from "./collections.js";
+import { pageKind } from "./trackListView.js";
 
 /** The page's state: "loading" until the fetch answers, then "ready", "notfound" or "failed", with the snapshot's `version` and `entries` when ready. */
 const settled = (status, snapshot = {}, error = null) => ({ status, version: snapshot.version, entries: snapshot.entries || [], error });
@@ -35,8 +37,10 @@ export async function load(name) {
 /** The rows of a playlist's `entries`, in file order. Rows need the catalogue to show their tracks: without it there are none. */
 export const rowsOf = (entries) => (store.order.length ? playlistRows(entries, (hash) => store.tracks.get(hash)) : []);
 
-/** The row shape of a playlist pane (lists.js trackRow): line numbers from 1, the artist under the title. */
+/** The row shape of the workbench's playlist pane (lists.js trackRow): line numbers from 1, the artist under the title. */
 export const PLAYLIST_ROW = { number: (t) => t.at + 1, sub: "artist" };
+/** The playlist page's list (rowPane.ts), the same shape: in file order, read-only. */
+const PLAYLIST_KIND = pageKind("playlist", "artist", "line", { kind: "own", reorder: false });
 
 // The note for a page without rows, by state. With the catalogue not loaded there are no rows to
 // show for any state but the failures.
@@ -45,7 +49,7 @@ export const notes = (name, state) => ({
   loading: () => ["Loading playlist", "One moment."],
   ready: () => (store.order.length ? EMPTY : NO_MUSIC),
   notfound: missing("Playlist", name),
-  failed: () => ["Couldn't load this playlist", reason(state.error) + " Open it again in a moment. ", LIBRARY_LINK],
+  failed: () => ["Couldn't load this playlist", reason(state.error) + " ", LIBRARY_LINK],
 });
 
 /**
@@ -381,12 +385,10 @@ function drawPlaylist(root, name, state, page, act) {
     },
     pane: {
       key: "playlist",
-      listId: "playlist",
+      kind: PLAYLIST_KIND,
       instance: name,
       placeholder: "Filter this playlist",
       tracks: () => rowsOf(state.entries),
-      order: "natural",
-      row: PLAYLIST_ROW,
       empty: { missing: notes(name, state)[state.status], none: NONE },
     },
   });

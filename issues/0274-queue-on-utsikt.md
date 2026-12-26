@@ -232,3 +232,21 @@ The first draw's flat ~250 ms and the library scroll's 62–91 ms, found by timi
 | 10,000 | 127 → 83 | 89 → 6.6 | 21 → 12 | 135 → 69 | 1.1 → 21 | 83 → 36 | 1,286 → 19 |
 
 Up next, `#/queue` first draw 246–268 → 34–37 ms at every length; the other scenarios are as before (view no-change 8–10, one-row 15–18, panel 4–14). Scroll now draws (the DOM list drew nothing until its next page) and is judged against the frame budget only.
+
+## S3.4 built (2026-12-26, `feature/page-lists`, utsikt v0.25.0, not merged)
+
+Marked, the album, artist and playlist pages draw their lists as roots of the track list model, through one pane, `rowPane.ts` `narrowedRows(o)`. It is trackList.js `narrowedTracks` without the DOM rows' hooks: `key`, `instance`, `kind`, `placeholder`, `tracks()`, `empty`, `above`, `onChange`. The narrowing bar stays narrow.js's DOM, and so do the artist's album grid (`above`) and a collection's header (`onChange`).
+
+- **Kinds** (trackListView.ts `pageKind`, which the library's Tracks tab uses too): what plays is marked, a swipe to the right queues the track last, and the list scrolls with the page. Marked and an artist are sorted in the store's sort, with the sorting header. An album is in its own order, with track numbers. A playlist is in file order, read-only, with line numbers and its unavailable lines (no tabindex, and steps go past them).
+- **Feeding:** the pane reads the page's tracks again (sorting them when the kind is sorted) on every answer of the bar. The bar is asked again on the catalogue, the marks and the sort. A player or notation event only feeds `sourced` with the same items, so it changes no node but the cells it affects, and the header is not drawn again. While the tracks read the same, the root keeps its items. On a marks event the tracks are sorted again, so a changed sort key reorders them, and on Marked a removed heart takes the row out.
+- **Notes from the state:** with no tracks, the page's own note is shown, with its link: "Album not found", "Empty playlist", "No music yet", "Nothing marked yet". The bar is hidden then, as before, since there is nothing to narrow. Otherwise libraryTracks.ts `libraryNote` is the one rule: a failed search, then the filters' note, then the page's words for no match (`none`). `listViews.ts` `note` takes the link.
+- **The window follows the grid:** an artist's album grid shrinks with a narrowing, and utsikt reads the list's place again after the root's draw, so the window follows.
+- **Retry advice once:** a playlist that fails to load no longer adds "Open it again in a moment." after errors.js `reason`, which already says when to try again. The workbench reads the same note.
+- **Left in the DOM world:** `narrowedTracks`, `trackList()`, `unavailableRow` and `pagedList` are now reached only from the workbench, plus trackRow.test.ts's parity cases and the library probe's test. `narrowedTracks`'s `above` lost its last caller and is gone. views.js's grids still use `redrawList`.
+- **Tests:** `rowPane.test.ts` covers the four routes on the fake page behind a fake node:
+  - Marked: sorted with sort buttons; a player event changes only the two rows; a heart takes a row out; nothing marked; narrowing, no match and a failed search.
+  - Album: its own order and numbers; narrowed header buttons, which a player event leaves alone; not found, with its link and no bar; a mark repaints the same heart; End and Home on 3,000 tracks.
+  - Artist: sorted with the grid of the shown rows; the window follows a grid that shrinks by 1,000 px with a narrowing.
+  - Playlist: line numbers; an unavailable line drawn without a tabindex, which Down and Up go past; the header counts it; a player event changes only its row; a narrowing never shows it; empty and failed notes.
+  - The note rule itself.
+- **Budget:** the JS budget goes from 185 to 187 KiB (measured 190944 B).

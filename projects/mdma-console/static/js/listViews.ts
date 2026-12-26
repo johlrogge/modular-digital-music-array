@@ -19,10 +19,16 @@ export const searchFailedWords = (reason: string): readonly [string, string] => 
 /** What a list shows in place of rows when the filters leave nothing: its title and text. */
 export const FILTERS_EMPTY_NOTE: readonly [string, string] = ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."];
 
-/** A note in place of rows. */
-export function note<A extends Tagged>(title: string, text: string): View<A> {
+/** A link after a note's text (lists.js emptyNote's): where to go instead. */
+export interface NoteLink {
+  readonly href: string;
+  readonly text: string;
+}
+
+/** A note in place of rows, with a `link` after its text when there is one. */
+export function note<A extends Tagged>(title: string, text: string, link?: NoteLink): View<A> {
   const v = viewsOf<A>();
-  return v("div", { class: "empty" }, v("b", {}, title), text);
+  return v("div", { class: "empty" }, v("b", {}, title), text, link ? v("a", { class: "link", href: link.href }, link.text) : null);
 }
 
 /** A note in place of rows while they load, or while something else is under way. */

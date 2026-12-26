@@ -11,7 +11,7 @@
 import { type Dispatch, type Step } from "./ui/app.js";
 import { type View } from "./ui/view.js";
 import { FILTERS_EMPTY_NOTE, note, searchFailedWords } from "./listViews.js";
-import { listInitial, type ListAction, type ListEffect, type ListKind, type ListSource, type ListState, listUpdate, listView, type ListWorld, mountList } from "./trackListView.js";
+import { listInitial, type ListAction, type ListEffect, type ListKind, type ListSource, type ListState, listUpdate, listView, type ListWorld, mountList, pageKind } from "./trackListView.js";
 
 /** The list's preset (trackListLogic.js) and the key its column widths are kept under. */
 export const LIBRARY_ID = "library";
@@ -21,17 +21,8 @@ export const NO_MUSIC_NOTE: readonly [string, string] = ["No music yet", "Your l
 /** What a tab shows when the words match none of its kind. */
 export const NO_MATCHES_NOTE: readonly [string, string] = ["No matches", "Check the spelling, or try another tab: the counts show where your words were found."];
 
-/** The library as a list: sorted, so it can't be reordered; what plays is marked; a swipe to the right queues the track last. */
-const KIND: ListKind = Object.freeze<ListKind>({
-  listId: LIBRARY_ID,
-  sub: "artist",
-  number: "none",
-  end: "none",
-  markCurrent: true,
-  quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
-  order: { kind: "sorted" },
-  scrolls: "page",
-});
+/** The library as a list in its page (pageKind): sorted, so it can't be reordered. */
+const KIND: ListKind = pageKind(LIBRARY_ID, "artist", "none", { kind: "sorted" });
 
 /** What the root is fed: the catalogue's hashes in the store's sort, and the store. */
 export type Source = ListSource & { readonly items: readonly string[] };
@@ -63,17 +54,18 @@ export interface Shown {
 /**
  * The note a library tab (the Tracks tab's rows, or views.js's grids) shows in the place of what it shows
  * none of, as [title, text]; null while it shows some. A failed search says so first, then a missing
- * catalogue, then nothing matching: the filters', when any are on, else the words'.
+ * catalogue, then nothing matching: the filters', when any are on, else the words' (`none`: the library's,
+ * unless a page says it its own way, as a collection's does in rowPane.ts).
  */
-export function libraryNote(t: Shown): readonly [string, string] | null {
+export function libraryNote(t: Shown, none: readonly [string, string] = NO_MATCHES_NOTE): readonly [string, string] | null {
   if (t.failed !== null) return searchFailedWords(t.failed);
   if (!t.catalogue) return NO_MUSIC_NOTE;
   if (t.shown) return null;
-  return t.filters ? FILTERS_EMPTY_NOTE : NO_MATCHES_NOTE;
+  return t.filters ? FILTERS_EMPTY_NOTE : none;
 }
 
-/** What the Tracks tab `s` shows, for its note. */
-const shownOf = (s: State): Shown => ({
+/** What the list `s` shows, for its note: any item at all counts as a catalogue. */
+export const shownOf = (s: ListState): Shown => ({
   failed: s.narrow.kind === "failed" ? s.narrow.reason : null,
   catalogue: s.items.length > 0,
   shown: s.matched,

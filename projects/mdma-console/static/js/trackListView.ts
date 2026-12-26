@@ -128,6 +128,24 @@ export interface ListKind {
   readonly scrolls: "self" | "page";
 }
 
+/**
+ * A list in a page of tracks (the library's Tracks tab, Marked, an album, an artist, a playlist): what plays
+ * is marked, a swipe to the right queues the track last, nothing is drawn at the end, and it scrolls with
+ * the page.
+ */
+export function pageKind(listId: string, sub: ListKind["sub"], number: ListKind["number"], order: Order): ListKind {
+  return Object.freeze<ListKind>({
+    listId,
+    sub,
+    number,
+    end: "none",
+    markCurrent: true,
+    quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
+    order,
+    scrolls: "page",
+  });
+}
+
 /** What a list is drawn from: its owner reads it from the store, on every event that may change a row. */
 export interface ListSource {
   /** The items, as the store has them: the rows are drawn from them. Replaced on a change, never edited. */

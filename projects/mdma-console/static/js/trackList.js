@@ -1,5 +1,6 @@
-// The one track list: Library, Up next, playlists, albums, artists, Marked and both workbench panes
-// are made by trackList() (and narrowedTracks(), the narrowing bar over it). The columns of each list
+// The DOM track list, left for the workbench's two panes (trackList(), and narrowedTracks(), the
+// narrowing bar over it); every other list is a root of trackListView.ts (#274 S3), and S4 moves the
+// workbench there and deletes this file. The columns of each list
 // are a preset (trackListLogic.js); this file is the thin UI over that logic: the header (sortable,
 // with column resizers), the width variable the header and every row read, the drag handle that is
 // always the first cell on the left, and the paged rows (lists.js trackRow / pagedList).
@@ -321,9 +322,9 @@ export function redrawList(region, prev, keep, make) {
 /* ============================================================ narrowed track pane */
 
 /**
- * A narrowing bar and a track list, with no page chrome: what an album, artist or playlist page
- * and the workbench are made of. Subscribes to "tracks" and "player" itself; call dispose() from
- * the view's cleanup.
+ * A narrowing bar and a track list, with no page chrome: what the workbench's two panes are made of
+ * (a page's list is rowPane.ts narrowedRows). Subscribes to "tracks" and "player" itself; call
+ * dispose() from the view's cleanup.
  * o.key: view key. o.instance: the name shown (resets the key's narrowing when it changes).
  * o.listId: the list's preset (trackListLogic PRESETS). o.placeholder. o.tracks(): the tracks in
  * natural order, evaluated on each draw; empty when unknown or the catalogue is not loaded.
@@ -333,7 +334,6 @@ export function redrawList(region, prev, keep, make) {
  * o.fetch(text, f): the lookup instead of narrow.js matchSet, with o.setOf(data) the Set of hashes in its
  * answer (default: the answer is the Set). o.relative (see narrowedView) and o.filtersHint(state, { text, f,
  * nFilters }): a line for filters that leave nothing, or null for the standard note. refreshSoon(opts) is refresh, debounced.
- * o.above(rows): node between the bar and the column header, or null.
  * o.empty: { missing() -> [title, text, link?] when o.tracks() is empty, none: [title, text] when
  * the text leaves nothing }. Filters and failed searches use the standard notes.
  * o.onChange({ all, rows, narrowed, failed }): after every draw; rows are the displayed tracks in
@@ -399,8 +399,6 @@ export function narrowedTracks(o) {
           region.appendChild(emptyNote(...(hint ? [FILTERS_EMPTY_NOTE[0], hint] : nFilters ? FILTERS_EMPTY_NOTE : o.empty.none)));
           return null;
         }
-        const above = o.above ? o.above(rows) : null;
-        if (above) region.appendChild(above);
         return trackList(region, rows, { ...row, listId: o.listId, sortable: global, onSort: (by) => setSort(by), initial });
       });
       // The Tab stop stays on its row (the focus, when a row had it, takes it there by itself).
