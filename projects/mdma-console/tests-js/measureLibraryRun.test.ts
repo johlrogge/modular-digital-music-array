@@ -5,7 +5,7 @@
 // when the run fails or is cut off mid-mark.
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import type { Drawn } from "../measure/gate.ts";
-import type { MarkAnswer, Sort } from "../measure/libraryProbe.ts";
+import type { MarkAnswer, Settled, Sort } from "../measure/libraryProbe.ts";
 import { type ApiTrack, type Hash, type LibraryResult, syntheticCatalogue } from "../measure/libraryPlan.ts";
 import { type LibraryDriver, type LibraryEnv, measureLibrary } from "../measure/libraryRun.ts";
 
@@ -49,8 +49,8 @@ type Hooks = {
   /** What the page's no-change sample changed and whether a frame callback ran. */
   noChange?: { changed: boolean; framed: boolean };
   scroll?: { changed: boolean; framed: boolean };
-  /** Whether settle `n` (from 1) saw the catalogue reload come. */
-  settled?: (n: number) => boolean;
+  /** What settle `n` (from 1) found, over what a node does today: the heart as the node's marks say, no Facts event, no reload. */
+  settled?: (n: number) => Partial<Settled>;
 };
 
 /** A page driven as libraryProbe.ts is: it draws the node's catalogue or the made-up one, its marks reach the fake node. */
@@ -81,7 +81,7 @@ function stubPage(fake: Fake, hooks: Hooks = {}) {
       if (hooks.lostMark?.(n)) return new Promise<MarkAnswer>(() => {});
       return { ok: true, marks: fake.marks.get(hash)!.slice(), ...(timed ? { ms: 7, changed: true, framed: true } : { ms: null, changed: null, framed: null }) };
     },
-    settle: async () => hooks.settled?.(++settles) ?? true,
+    settle: async (hash, on) => ({ painted: fake.marks.get(hash)!.includes("liked") === on, facts: 0, reloaded: false, ...hooks.settled?.(++settles) }),
     sortNow: async () => ({ ...sort }),
     setSort: async (s) => void (calls.push("sort back " + s.by + " " + s.dir), (sort = s)),
     async sort() {
@@ -204,6 +204,8 @@ Deno.test("a run measures the node's catalogue, then 1,000 and 10,000 made-up ro
     assertEquals([saved.realTracks, saved.markFacts, saved.synthetic.startsWith("synthetic: ")], [4, 12, true]);
     assertEquals(log.includes("marks put back (1 track): 12 mark facts written on fake.local"), true);
     assertEquals(log.some((l) => l.includes("up to 12 mark facts on fake.local")), true);
+    // What the marks did in the page, said for each length: repainted in place, nothing reloaded.
+    assertEquals(log.filter((l) => l.includes("one-row:")), Array(3).fill("  library one-row: 4 marks repainted the heart in place; 0 Facts events reached the page, 0 catalogue reloads followed"));
     assertEquals(fake.node.posts().length, 0);
   } finally {
     fake.node.restore();
@@ -302,25 +304,50 @@ Deno.test("an unmark cut off after it reached the node is counted from the node,
   }
 });
 
-Deno.test("a mark whose catalogue reload never comes fails the run, naming the sample, and the mark is taken off", async () => {
+Deno.test("a mark whose heart the page did not repaint fails the run, naming the sample, and the mark is taken off", async () => {
   const fake = marksNode();
   try {
-    const page = stubPage(fake, { settled: (n) => n !== 2 });
+    const page = stubPage(fake, { settled: (n) => (n === 2 ? { painted: false } : {}) });
     const { env: e } = env(page, fake);
     const why = await rejects(measureLibrary(e));
-    assertEquals(why.startsWith("library one-row sample 1 of 2 brought no catalogue reload within 5 s"), true);
+    assertEquals(why, "library one-row sample 1 of 2 left the heart of sha256:c pressed: the console did not repaint its answer in place");
     assertEquals(fake.liked(), ["sha256:b"]);
   } finally {
     fake.node.restore();
   }
 });
 
-Deno.test("the unmark after an odd count is held to its reload too", async () => {
+Deno.test("a mark followed by a Facts event whose catalogue reload never comes fails the run, naming the sample, and the mark is taken off", async () => {
   const fake = marksNode();
   try {
-    const page = stubPage(fake, { settled: (n) => n !== 4 });
+    const page = stubPage(fake, { settled: (n) => (n === 2 ? { facts: 1 } : {}) });
     const { env: e } = env(page, fake);
-    assertEquals((await rejects(measureLibrary(e))).startsWith("the unmark after library one-row brought no catalogue reload"), true);
+    const why = await rejects(measureLibrary(e));
+    assertEquals(why.startsWith("library one-row sample 1 of 2 was followed by 1 Facts event(s) but no catalogue reload within 5 s"), true);
+    assertEquals(fake.liked(), ["sha256:b"]);
+  } finally {
+    fake.node.restore();
+  }
+});
+
+Deno.test("a mark followed by a Facts event and its reload is counted, and the run goes on", async () => {
+  const fake = marksNode();
+  try {
+    const page = stubPage(fake, { settled: (n) => (n === 2 ? { facts: 1, reloaded: true } : {}) });
+    const { env: e, log } = env(page, fake);
+    assertEquals((await measureLibrary(e)) !== null, true);
+    assertEquals(log.filter((l) => l.includes("one-row:"))[0], "  library one-row: 4 marks repainted the heart in place; 1 Facts events reached the page, 1 catalogue reloads followed");
+  } finally {
+    fake.node.restore();
+  }
+});
+
+Deno.test("the unmark after an odd count is held to its heart too", async () => {
+  const fake = marksNode();
+  try {
+    const page = stubPage(fake, { settled: (n) => (n === 4 ? { painted: false } : {}) });
+    const { env: e } = env(page, fake);
+    assertEquals(await rejects(measureLibrary(e)), "the unmark after library one-row left the heart of sha256:c pressed: the console did not repaint its answer in place");
     assertEquals(fake.liked(), ["sha256:b"]);
   } finally {
     fake.node.restore();

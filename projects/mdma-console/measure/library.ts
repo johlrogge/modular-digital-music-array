@@ -15,7 +15,7 @@ import type { Page } from "./cdp.ts";
 import { args, cli, label, option, session, waitForApp } from "./cli.ts";
 import { connect } from "./address.ts";
 import { type Drawn, installGate } from "./gate.ts";
-import { installLibraryProbe, type MarkAnswer, type Sort } from "./libraryProbe.ts";
+import { installLibraryProbe, type MarkAnswer, type Settled, type Sort } from "./libraryProbe.ts";
 import { compare, type DrawnRow, type LibraryResult, MARK, PLACE, RUNS, syntheticCatalogue, table, WARMUPS } from "./libraryPlan.ts";
 import { type LibraryDriver, measureLibrary } from "./libraryRun.ts";
 import { productionNames } from "./refusals.ts";
@@ -45,7 +45,7 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
     firstDraw: () => call<Drawn>("firstDraw()"),
     noChange: () => call<Drawn>("noChange()"),
     mark: (hash, on, timed) => call<MarkAnswer>("mark(" + args(hash, MARK, on, timed) + ")"),
-    settle: () => call<boolean>("settle()"),
+    settle: (hash, on) => call<Settled>("settle(" + args(hash, on) + ")"),
     sortNow: () => call<Sort>("sortNow()"),
     setSort: (s) => call<void>("setSort(" + args(s) + ")"),
     sort: () => call<Drawn>("sort()"),

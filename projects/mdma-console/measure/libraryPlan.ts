@@ -28,8 +28,8 @@ export type Target = (typeof TARGETS)[number];
 
 /**
  * Where the library is measured, as the probe (libraryProbe.ts) takes it: the route, the element
- * whose DOM its samples watch, the list box that holds its rows, a drawn row in that box, and the
- * header button a sort sample clicks.
+ * whose DOM its samples watch, the list box that holds its rows, a drawn row in that box, the
+ * header button a sort sample clicks, and a row's heart (pressed: class `on`).
  */
 export interface Place {
   route: string;
@@ -37,6 +37,7 @@ export interface Place {
   rows: string;
   row: string;
   sort: string;
+  heart: string;
 }
 
 /**
@@ -60,6 +61,9 @@ export const PLACE: Place = {
   // The title column's sort button: trackList.js draws `.th[data-col=title] button[data-sort]`, and
   // columnHead.ts (brief D) the same `data-col` and `data-sort`.
   sort: '#view [data-col="title"] button[data-sort]',
+  // A row's heart: lists.js trackRow's `button.heart-btn`, `on` while the track is liked (its
+  // `_msync` repaints it in place on a "marks" event), and trackRow.ts's the same.
+  heart: ".heart-btn",
 };
 
 /** How the library is measured: where, its scenarios, the ones that may draw no change, and the ones judged against the frame budget alone. */

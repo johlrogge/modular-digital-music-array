@@ -7,10 +7,15 @@
 // "tracks" and "sort", as narrowedView does. Time moves only by frames (measureFrames.ts), with
 // timeouts that run once their time has come, so a settle's 5 s is 500 frames.
 //
-// A mark is the console's own actions.mark over POST /api/marks, timed from its answer; settle waits
-// for the catalogue reload and says when none came; End is a keydown on the focused row that lands
-// the focus on the last row; a sort sample is the title button's click; the drawn rows are read
-// from the list.
+// The page's event stream is the console's own (core.js startSync) over a stream the test speaks
+// for, as the gate wraps it. On a node it carries no Facts event after a mark today (the console's
+// bridge dials playback's events.sock; ACID's events are relayed on the gateway's): the fake node
+// sends none unless a test says one, and then as the console relays it, an owned log's without `log`.
+//
+// A mark is the console's own actions.mark over POST /api/marks, timed from its answer, which the
+// page applies in place (the row's heart); settle reads that heart and waits for a reload only when a
+// Facts event came; End is a keydown on the focused row that lands the focus on the last row; a sort
+// sample is the title button's click; the drawn rows are read from the list.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import { FRAME_MS, pageTime } from "./measureFrames.ts";
@@ -76,15 +81,38 @@ core.route("library/:tab?", (root: El) => {
   core.onView("sort", draw);
 });
 
+/** A server event stream the test speaks for: `say(event)` sends one, as the console's /player/events does. */
+class FakeEventSource {
+  static last: FakeEventSource | null = null;
+  readyState = 1;
+  #listeners: { type: string; fn: (e: unknown) => void }[] = [];
+  constructor(_url: string) {
+    FakeEventSource.last = this;
+  }
+  addEventListener(type: string, fn: (e: unknown) => void) {
+    this.#listeners.push({ type, fn });
+  }
+  say(data: unknown) {
+    for (const l of this.#listeners) if (l.type === "message") l.fn({ data: JSON.stringify(data) });
+  }
+  close() {}
+}
+
+/** A Facts event of the owned log as the console relays it (main.rs relay_json: no `log`), or of `log`. */
+const facts = (log?: string) => ({ type: "FactsAsserted", ...(log ? { log } : {}), entity: "sha256:c", count: 1, cursor: "line:9" });
+
 /** The node's catalogue as GET /api/tracks answers it, with the marks POST /api/marks changed. */
 const marks = new Map(HASHES.map((h) => [h, [] as string[]]));
 const tracks = () => TRACKS.map((t) => ({ ...t, marks: marks.get(t.hash)!.slice() }));
+/** Whether GET /api/tracks fails: a reload that never lands. */
+let tracksDown = false;
 
 /** The gate and the probe on the library's page, the node faked; the page's frames and fetch as they were after `fn`. */
 async function withProbe(fn: (probe: LibraryProbe, node: ReturnType<typeof fakeNode>) => Promise<void>): Promise<void> {
   for (const h of HASHES) marks.set(h, []);
+  tracksDown = false;
   const node = fakeNode({});
-  Object.defineProperty(node.answers, "GET /api/tracks", { get: () => ({ status: 200, body: tracks() }) });
+  Object.defineProperty(node.answers, "GET /api/tracks", { get: () => (tracksDown ? { status: 500, body: { error: "down" } } : { status: 200, body: tracks() }) });
   Object.defineProperty(node.answers, "POST /api/marks", {
     get: () => {
       const body = node.sent[node.sent.length - 1].body as { action: string; hashes: string[]; mark: string };
@@ -95,9 +123,11 @@ async function withProbe(fn: (probe: LibraryProbe, node: ReturnType<typeof fakeN
       return { status: 200, body: { changed: now.length === was.length ? [] : [h], tracks: tracks().filter((t) => t.hash === h) } };
     },
   });
-  const kept = { raf: g.requestAnimationFrame, caf: g.cancelAnimationFrame };
+  const kept = { raf: g.requestAnimationFrame, caf: g.cancelAnimationFrame, es: g.EventSource };
+  g.EventSource = FakeEventSource;
   try {
     installGate();
+    core.startSync();
     await core.loadCatalogue();
     hash = PLACE.route;
     core.renderRoute();
@@ -107,7 +137,7 @@ async function withProbe(fn: (probe: LibraryProbe, node: ReturnType<typeof fakeN
     await fn(probe, node);
   } finally {
     node.restore();
-    Object.assign(g, { requestAnimationFrame: kept.raf, cancelAnimationFrame: kept.caf });
+    Object.assign(g, { requestAnimationFrame: kept.raf, cancelAnimationFrame: kept.caf, EventSource: kept.es });
     doc.activeElement = null;
     time.clear();
   }
@@ -165,14 +195,62 @@ Deno.test("an untimed mark is the same call, with no sample", async () => {
   });
 });
 
-Deno.test("settle says the catalogue reload came once it does, and that none came after 5 s", async () => {
-  await withProbe(async (probe) => {
-    const waiting = probe.settle();
-    for (let i = 0; i < 20; i++) await frame();
-    core.loadCatalogue();
-    assertEquals(await until(waiting, 50), true);
+/** How many GET /api/tracks the page sent: a catalogue reload. */
+const reloadsSent = (node: ReturnType<typeof fakeNode>) => node.sent.filter((r) => r.method === "GET" && r.path === "/api/tracks").length;
+
+Deno.test("a mark's answer is applied in place: the heart repainted, the catalogue not loaded again, and settle says so without a wait", async () => {
+  await withProbe(async (probe, node) => {
+    const loads = reloadsSent(node);
+    await until(probe.mark("sha256:c", "liked", true, true));
     const t0 = time.now();
-    assertEquals(await until(probe.settle(), 700), false);
+    assertEquals(await until(probe.settle("sha256:c", true)), { painted: true, facts: 0, reloaded: false });
+    assertEquals(time.now() - t0 < 1000, true);
+    await until(probe.mark("sha256:c", "liked", false, true));
+    assertEquals(await until(probe.settle("sha256:c", false)), { painted: true, facts: 0, reloaded: false });
+    // Long after: still no reload, as on a node today.
+    for (let i = 0; i < 300; i++) await frame();
+    assertEquals(reloadsSent(node), loads);
+  });
+});
+
+Deno.test("settle says when the row's heart does not show the mark asked", async () => {
+  await withProbe(async (probe) => {
+    await until(probe.mark("sha256:c", "liked", true, true));
+    assertEquals((await until(probe.settle("sha256:c", false))).painted, false);
+    // A track the list does not draw has no heart to show it.
+    assertEquals((await until(probe.settle("sha256:none", true))).painted, false);
+  });
+});
+
+Deno.test("a Facts event of the owned log, held while the mark was timed, makes the page reload 2 s later; settle waits for it", async () => {
+  await withProbe(async (probe, node) => {
+    const loads = reloadsSent(node);
+    const marking = probe.mark("sha256:c", "liked", true, true);
+    await frame();
+    FakeEventSource.last!.say(facts());
+    await until(marking);
+    const t0 = time.now();
+    assertEquals(await until(probe.settle("sha256:c", true), 400), { painted: true, facts: 1, reloaded: true });
+    assertEquals(time.now() - t0 >= 2000, true);
+    assertEquals(reloadsSent(node), loads + 1);
+  });
+});
+
+Deno.test("another log's Facts event reloads nothing, and settle does not wait for it", async () => {
+  await withProbe(async (probe) => {
+    await until(probe.mark("sha256:c", "liked", true, true));
+    FakeEventSource.last!.say(facts("recordings"));
+    assertEquals(await until(probe.settle("sha256:c", true)), { painted: true, facts: 0, reloaded: false });
+  });
+});
+
+Deno.test("a Facts event whose reload never lands is said after 5 s", async () => {
+  await withProbe(async (probe) => {
+    await until(probe.mark("sha256:c", "liked", true, true));
+    tracksDown = true;
+    FakeEventSource.last!.say(facts());
+    const t0 = time.now();
+    assertEquals(await until(probe.settle("sha256:c", true), 700), { painted: true, facts: 1, reloaded: false });
     assertEquals(time.now() - t0 >= 5000, true);
   });
 });
