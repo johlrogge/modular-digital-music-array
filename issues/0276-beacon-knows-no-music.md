@@ -109,3 +109,7 @@ After the 1135 review, and Joakim's 1149 (same branch, 2026-12-26):
 - `apply` decides every change first (`decide_writes`): it re-reads the planned drives and the other drive and checks them all, then makes the changes, re-checking each drive right before its own change. A planned drive that is no longer writable refuses the run before the other drive is wiped.
 - `OtherDriveWipe` holds parsed types: `NvmeDisk` (a whole NVMe disk only) and `DrivesFingerprint` (16 hex digits).
 - `repartitioned_drives` builds the plan (`plan_layout`) and reads its drives, so the drive-choice rule lives only in stage 2. When no plan can be made, it reports none.
+- Final review fixes:
+  - A Wipe all refused because the scan failed (for example, a drive with no identity) now shows the scan's reason as its notice, not "the drives changed".
+  - Stage 2 binds Wipe all to the user's fingerprint as well (`wipe_all_fingerprint` in the config). It checks it when planning and in `apply` before any change; each step then rechecks its own drive's contents and identity.
+  - The identity is read only with each table (the `NvmeDrive` field is gone).

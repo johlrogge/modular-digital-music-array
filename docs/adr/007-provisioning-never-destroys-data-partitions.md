@@ -89,14 +89,25 @@ be able to deliberately wipe a unit, music and metadata included.
       refuses it for a drive the plan uses.
     - A fingerprint covers each drive's path, its identity (sysfs WWID and
       serial) and its partitions, so two identical drives that swapped paths
-      after a reboot are told apart. A drive with no identity is never
-      fingerprinted, so it cannot be wiped through a confirmation.
-    - Stage 2 compares the fingerprint when planning. In `apply` it first
-      re-reads and checks every drive it is about to change (the planned
-      drives must still be writable, the other drive must still match). A
-      refusal there leaves all of them untouched. Right before each change it
-      reads that drive once more (`WipeConfirmationStale`,
-      `ChangedSincePlanning`). The other drive is wiped first.
+      after a reboot are told apart. The identity is read from sysfs together
+      with each table, never kept from an earlier detection. A drive with no
+      identity is never fingerprinted, so it cannot be wiped through a
+      confirmation. That includes `WipeAll` of the planned drive: a non-blank
+      drive with no identity among the unit's drives stops it, and the page
+      says why ("... has no identity ...") rather than that the drives
+      changed.
+    - Both wipes are bound the same way. The `WipeAll` fingerprint (the unit's
+      drives that hold anything) is checked by the route when posted and by
+      stage 2 when planning and again in `apply` before any change
+      (`WipeAllUnconfirmed`, `WipeAllConfirmationStale`). The other drive's
+      fingerprint is checked the same way (`WipeConfirmationStale`).
+    - In `apply`, stage 2 first re-reads and checks every drive it is about
+      to change (the planned drives must still be writable, the other drive
+      must still match). A refusal there leaves all of them untouched. Right
+      before each change it reads that drive once more and requires the same
+      contents and the same identity (`ChangedSincePlanning`). This is per
+      drive, because the set-wide fingerprint no longer holds once the first
+      drive has been changed. The other drive is wiped first.
     - The wipe uses `WipeAll`'s path: every partition it destroys is logged,
       then `wipefs -a` runs on each partition and on the disk. That erases the
       filesystem signatures and the partition table (both GPT copies, or the
