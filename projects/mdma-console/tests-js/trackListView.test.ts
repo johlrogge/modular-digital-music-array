@@ -6,7 +6,7 @@
 // unavailable lines. Recently played on its page is queueView.test.ts; its own root, recentlyPlayed.test.ts.
 import { assertEquals } from "./fakeNode.ts";
 import { Browser } from "./fakeBrowser.ts";
-import { type ListAction, type ListEffect, listInitial, type ListItem, type ListKind, type ListState, listUpdate, runListEffect } from "../static/js/trackListView.ts";
+import { type ListAction, type ListEffect, listInitial, type ListItem, type ListKind, type ListState, listUpdate, listView, mountList, runListEffect } from "../static/js/trackListView.ts";
 import type { ApiTrack } from "../types/api.d.ts";
 
 const A = "sha256:a", B = "sha256:b";
@@ -140,4 +140,52 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
   runListEffect({ type: "moved", expect: [A, B], from: 0, to: 1 }, at);
   runListEffect({ type: "quick", key: A + "#0", at: 0 }, at);
   assertEquals(reports, ["track list history: its owner took no 'moved' effect", "track list history: its owner took no 'quick' effect"]);
+});
+
+Deno.test("a list in the page that moves by less than draws other rows draws nothing, and asks for no frame to measure it again", () => {
+  // The view's entrance (app.css `.view`'s fade: translateY(4px) over .24 s) moves the list under the
+  // window by a fraction of a pixel each frame. Each draw is followed by a frame that measures the list
+  // (utsikt's watch.viewport): were a told place that draws the same rows drawn again, every frame of
+  // the fade would draw, measure and draw again (#274: a first draw ~250 ms long, whatever the length).
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const draws: (() => void)[] = [];
+  const world = {
+    doc,
+    schedule: (draw: () => void) => void draws.push(draw),
+    report: (e: unknown) => {
+      throw e;
+    },
+    node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+    storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
+    sort: () => {},
+  };
+  const flush = () => draws.splice(0).forEach((draw) => draw());
+  const many: ListItem[] = Array.from({ length: 1000 }, (_, i) => (i % 2 ? A : B));
+  const app = { init: { state: listInitial(source(many), {}, PLAYED, 16), effects: [] }, update: listUpdate, view: (s: ListState) => [listView<ListAction>(s)] };
+  doc.viewport.resize(600);
+  mountList<ListState, ListAction, ListEffect>(box as unknown as HTMLElement, app, world, (effect) => effect);
+  flush();
+  const ul = box.querySelector("ul.trows")!;
+  ul.rect = { x: 0, y: 254, width: 1000, height: 60_000 };
+  const ats = () => box.querySelectorAll("li[data-at]").map((li) => Number(li.dataset.at));
+  const frame = () => {
+    doc.tick();
+    flush();
+  };
+  frame(); // what the window shows of the list, told: the rows it shows (and the overscan) drawn
+  const told = ats();
+  const queued: number[] = [];
+  for (let i = 0; i < 5; i++) {
+    ul.rect = { ...ul.rect, y: ul.rect.y - 0.2 };
+    frame();
+    queued.push(doc.frames.length);
+  }
+  const still = ats();
+  // A scroll that shows other rows draws them: 2,746 px down, less the overscan's four rows of 60 px.
+  doc.viewport.scroll(3000);
+  frame();
+  assertEquals([told.at(-1), queued, still, ats()[0]], [13, [0, 0, 0, 0, 0], told, 41]);
 });
