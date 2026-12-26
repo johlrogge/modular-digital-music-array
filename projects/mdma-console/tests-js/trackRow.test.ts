@@ -226,7 +226,7 @@ function approved(e: FakeElement): Shape | null {
 }
 
 /**
- * The utsikt li's shape without its place in the whole list (aria-posinset, aria-setsize), which the DOM
+ * The utsikt li's shape without its place among the rows the list shows (aria-posinset, aria-setsize), which the DOM
  * li doesn't say: a third approved difference, checked by itself below.
  */
 function unplaced(s: Shape): Shape {
@@ -273,7 +273,6 @@ for (const c of CASES) {
       // app.css rules, and the busy quick button's dimming is `.qa[aria-busy="true"]`.
       for (const li of lis) assertEquals(li.all("*").filter((e) => e.getAttribute("style") !== null).map((e) => e.tag), []);
       const styles = new Set(dom.flatMap(inlineStyles));
-      const swipeHint = c.hashes.some((h) => typeof h === "string") ? ["div.swipe opacity 0"] : [];
       const expected = new Set(["li position:relative", "div[title] min-width:0", ...(c.busyNext === undefined ? [] : ["button.qa opacity .55"])]);
       assertEquals([...styles].sort(), [...expected].sort());
     } finally {
@@ -555,7 +554,7 @@ Deno.test("trackRow: a row watches nothing: a change of its size gives no action
 
 /* ------------------------------------------------------------ the row's place, unavailable lines (#274 S3.1) */
 
-Deno.test("trackRow: the li says its place in the whole list, from 1; a longer list changes it on the li alone, drawing no row's content", () => {
+Deno.test("trackRow: the li says its place among the rows the list shows, from 1; a longer list changes it on the li alone, drawing no row's content", () => {
   const ul = doc.el("ul", { class: "trows" });
   doc.body.append(ul);
   const draw = renderer<RowAct>(ul, doc, () => {});

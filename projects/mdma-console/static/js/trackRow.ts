@@ -8,7 +8,7 @@
 // Deliberate differences from the DOM row (approved, Ludwig questions 789 and 794): a cell that does not
 // fit is left out, not `hidden`; a busy quick button is dimmed by the CSS (`.qa[aria-busy="true"]`), not
 // by an inline opacity. The li's position and the title cell's min-width are app.css rules too, since
-// utsikt takes no inline style. The li says its place in the whole list (aria-posinset, aria-setsize,
+// utsikt takes no inline style. The li says its place among the rows the list shows (aria-posinset, aria-setsize,
 // #274 S3.1), which the DOM row doesn't. An unavailable playlist line is a row of its own kind (UnavailableIn).
 import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
@@ -329,7 +329,10 @@ export type RowIn = TrackIn | UnavailableIn;
 /** Whether a key or a click can focus `r`: a track's row, or an unavailable line with an end cell. */
 export const focusable = (r: Pick<RowIn, "kind" | "end">): boolean => r.kind === "track" || r.end !== "";
 
-/** Where a row is in the whole list (`aria-posinset`, from 1, and `aria-setsize`), drawn on the li, outside the row's memo. */
+/**
+ * Where a row is among the rows its list shows, drawn or not (while narrowed, those the narrowing shows):
+ * `aria-posinset`, from 1, and `aria-setsize`, drawn on the li, outside the row's memo.
+ */
 export interface RowPos {
   readonly at: number;
   readonly of: number;
@@ -723,7 +726,7 @@ function unavailableContent({ r, c }: Drawn<UnavailableIn>): ViewOf<RowAct, "div
  * drawn each time; its content is utsikt's memo of the row and the list (utsikt v0.20.0), so a row whose
  * object and list are the ones of the last draw is skipped, nothing under it read or written. The drag's
  * gesture is on the li, outside the memo, as utsikt asks of an overlay, and so is `pos`, the row's place
- * in the whole list: in the memo, a list growing by one would draw every row again.
+ * among the rows its list shows: in the memo, a list growing by one would draw every row again.
  */
 export function trackRow(r: RowIn, c: ListCtx, pos: RowPos): ViewOf<RowAct, "li"> {
   const key = r.key;

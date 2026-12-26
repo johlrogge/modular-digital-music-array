@@ -33,7 +33,7 @@ function historySection() {
   const source = () => {
     const s = loader.state();
     const pages = { loaded: s.loaded, busy: s.busy, error: s.error ? reason(s.error) : null, failed: s.failed, more: s.more };
-    return { ...rowSource(), plays: s.rows, pages, now: Date.now() };
+    return { ...rowSource(), plays: s.rows, pages };
   };
   const root = recentlyPlayed(el, source(), keptWidths(HISTORY_ID), { ...world(), load: (op) => (op === "retry" ? loader.retry() : loader.more()) });
   const sync = () => root.dispatch({ type: "history-synced", ...source() });

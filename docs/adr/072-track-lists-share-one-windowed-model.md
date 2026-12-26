@@ -20,7 +20,7 @@ Proposed, 2026-12-26. From the design of #274 S3 (the console's other track list
 - **A list is data:** its items (hashes, plays, unavailable lines), a `ListKind` (preset, sub line, number, end cell, quick action, order `sorted | own{reorder}`, scroll source `self | page`) and a `Narrow`.
 - **Owners extend the state** (it is flat: an owner's state is a `ListState` with its own fields) **and turn the model's intent effects (`menu`, `moved`, `quick`) into their own edits; there are no callbacks.** An owner's effect that reaches the list's runner is reported as a fault.
 - **Lists are always windowed** (utsikt `windowed`, `watch.viewport` or the list's own scroll), with one row height per layout (wide, and compact at two lines), and with every row a key can reach kept drawn, so focus moves within one draw.
-- **Rows are found by their index** (`li[data-at]`). Each row's li says its place in the whole list (`aria-posinset`, `aria-setsize`), outside the row's memo.
+- **Rows are found by their index** (`li[data-at]`). Each row's li says its place among the rows the narrowing shows, drawn or not (`aria-posinset`, `aria-setsize`), outside the row's memo.
 - **The page-side wiring is one module, `rowWorld.js`:** the node a row's effects ask, the world, the store's snapshot the rows are drawn from, and the kept column widths.
 
 ## Alternatives

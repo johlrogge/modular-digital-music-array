@@ -35,6 +35,7 @@ function synced(queue: string[], tracks: ApiTrack[] = [track(A), track(B, { mark
     tracks: new Map(tracks.map((t) => [t.hash, t])),
     macros: [],
     notation: "camelot",
+    now: 0,
   };
 }
 

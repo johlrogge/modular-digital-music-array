@@ -34,6 +34,7 @@ import {
   mountList,
   moveEntries,
   type Narrow,
+  type NarrowAction,
   narrowed,
   REORDER_HINT,
   type RowNode,
@@ -63,7 +64,7 @@ const kind = (scrolls: ListKind["scrolls"]): ListKind =>
 const KINDS: Readonly<Record<Place, ListKind>> = { panel: kind("self"), view: kind("page") };
 
 /** What the panel reads from the store: queue.js reads it on each event. Its items are Up next, as the store has it. */
-export type Synced = Omit<ListSource, "items" | "now"> & { readonly items: readonly string[] };
+export type Synced = Omit<ListSource, "items"> & { readonly items: readonly string[] };
 
 /** Where a root of Up next is drawn: a full player's panel, or the `#/queue` view. */
 export type Place = "panel" | "view";
@@ -85,7 +86,7 @@ export type MenuEntry = ListMenuEntry<Action>;
 export type ViewAction =
   | Action
   | ColAct
-  | { readonly type: "narrowed"; readonly narrow: Narrow }
+  | NarrowAction
   /** The filter bar's Show all. */
   | { readonly type: "show-all" }
   | { readonly type: "now-cover-failed"; readonly hash: string };

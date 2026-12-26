@@ -29,12 +29,12 @@ export const rootNode = {
 export const world = () => ({ doc: document, schedule: (draw) => requestAnimationFrame(draw), report: reportFault, confirm: confirmDlg, node: rootNode, storage: browserStorage });
 
 /**
- * What every root's rows read from the store, beside their items: the player, the catalogue, the macros
- * and the key notation. Nothing in it is a pass over a list: a root reads the catalogue for the rows it
- * draws alone.
+ * What every root's rows read from the store, beside their items: the player, the catalogue, the macros,
+ * the key notation, and when it was read (the played-at cells are told from it). Nothing in it is a pass
+ * over a list: a root reads the catalogue for the rows it draws alone.
  */
 export function rowSource() {
-  return { player: { ...store.player }, tracks: store.tracks, macros: store.macros.slice(), notation: getKeyNotation() };
+  return { player: { ...store.player }, tracks: store.tracks, macros: store.macros.slice(), notation: getKeyNotation(), now: Date.now() };
 }
 
 /** The widths the user left the columns of the list `listId` at. */

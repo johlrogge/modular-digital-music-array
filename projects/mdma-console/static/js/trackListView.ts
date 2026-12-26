@@ -42,6 +42,7 @@ import {
   type Drag,
   dragBegan,
   dropAt,
+  focusable,
   type ListAct,
   type ListCtx,
   type QuickId,
@@ -124,8 +125,8 @@ export interface ListSource {
   readonly macros: readonly string[];
   /** The key notation the Key cells are written in: a change of it draws them anew. */
   readonly notation: string;
-  /** When the source was read (ms since the epoch): the played-at cells are told from it. Only a list with them reads it. */
-  readonly now?: number;
+  /** When the source was read (ms since the epoch, rowWorld.js rowSource): the played-at cells are told from it. */
+  readonly now: number;
 }
 
 /**
@@ -226,8 +227,11 @@ export type ListBaseAction =
   /** A menu's step up or down, on the items (`expect`) it was opened on: the owner's `moved`. */
   | { readonly type: "move"; readonly expect: readonly ListItem[]; readonly from: number; readonly to: number };
 
+/** A new narrowing of the list: the view's, never a panel's. */
+export type NarrowAction = { readonly type: "narrowed"; readonly narrow: Narrow };
+
 /** Everything the model takes: the base actions, the header's, and a narrowing. */
-export type ListAction = ListBaseAction | ColAct | { readonly type: "narrowed"; readonly narrow: Narrow };
+export type ListAction = ListBaseAction | ColAct | NarrowAction;
 
 /** What a list asks of the world, and what it asks its owner to do (`moved`, `quick`). */
 export type ListEffect<A = ListBaseAction> =
@@ -351,33 +355,27 @@ function numberOf(kind: ListKind, track: ApiTrack | null, at: number): string {
 /** What the end cell shows for `item` (ListKind.end): when it was played, told from the source's `now`. */
 function endOf(s: ListState, item: ListItem): string {
   if (s.kind.end === "none" || typeof item === "string" || !("playedAt" in item)) return "";
-  if (s.now === undefined) throw new Error("Recently played: synced without the time its played-at cells are told from");
   return playedText({ playedAt: item.playedAt }, s.now);
 }
-
-/**
- * Whether the row `key` can take the focus (trackRow.ts focusable): a track's. An unavailable line's key
- * begins with LINE; it takes the focus only with an end cell, and the model gives a line none (endOf).
- * Told by the key alone, so a sync reads no more of the items than the rows it draws.
- */
-const takesFocus = (key: RowKey) => !key.startsWith(LINE);
 
 /**
  * The rows `s` draws, from the rows of `was`, the state before. `fresh`: worked out from the tracks and the
  * player again, as after a sync; otherwise, while the same rows are drawn, only what the list's state marks
  * on them (the Tab stop, the open menu, a swipe, a drag) is. The list's length is in no row but the old
  * and the new last one (RowIn.last), so an item added last draws only those; a row's index is in its data, so
- * an insert or a remove draws again every drawn row after it.
+ * an insert or a remove draws again every drawn row after it. The Tab stop is the state's while its row is
+ * drawn, else the first row that takes the focus (trackRow.ts focusable), found as the rows are made.
  */
 function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly RowIn[] {
   const keys = s.keys;
   const drawn = keys.length;
-  const first = keys.find(takesFocus);
-  const stop = s.tabStop !== null && keys.includes(s.tabStop) ? s.tabStop : first;
+  let stop = s.tabStop !== null && keys.includes(s.tabStop) ? s.tabStop : null;
+  /** The Tab stop for the row `key` that can (`can`) take the focus: the first such one when the state has none drawn. */
+  const stopAt = (key: RowKey, can: boolean) => (stop === null && can ? (stop = key) : stop);
   const to = s.drag ? landing(keys, s.heights, s.drag) : -1;
   const swiped = swipeRow(s.swipe);
   // `i` is a row's place among the drawn rows; `at`, its index in the items (they differ while narrowed).
-  const marks = (key: RowKey, i: number): RowMarks => ({
+  const marks = (key: RowKey, i: number, stop: RowKey | null): RowMarks => ({
     tabStop: key === stop,
     focusAsk: key === stop && key === s.stepped ? s.asked : null,
     open: s.open === key,
@@ -388,7 +386,7 @@ function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly R
   });
   const prev = was?.rows ?? [];
   if (!fresh && was && was.keys === s.keys && was.coverFailed === s.coverFailed && prev.length === drawn) {
-    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, i))));
+    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, i, stopAt(r.key, focusable(r))))));
   }
   const before = new Map(prev.map((r) => [r.key, r]));
   const rows = keys.map((key, i): RowIn => {
@@ -396,14 +394,15 @@ function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly R
     const item = s.items[at]!;
     const hash = hashOf(item);
     const track = hash === null ? null : trackOf(s, hash);
+    const end = endOf(s, item);
     const how = {
       sub: s.kind.sub,
       markCurrent: s.kind.markCurrent,
       number: numberOf(s.kind, track, at),
-      end: endOf(s, item),
+      end,
       last: at === s.items.length - 1,
       coverFailed: s.coverFailed.includes(key),
-      ...marks(key, i),
+      ...marks(key, i, stopAt(key, focusable({ kind: track === null ? "unavailable" : "track", end }))),
     } as const;
     if (track === null) return stableRow(before.get(key), unavailableIn(item as { token: string; reason: string }, key, at, how));
     return stableRow(before.get(key), rowIn(track, key, at, how, s.player, s.tracks.get(track.hash)));
@@ -432,8 +431,8 @@ function landing(keys: readonly RowKey[], heights: ListState["heights"], drag: D
 /** `s` with the next page of rows drawn: PAGE more of those the narrowing shows. */
 const nextPage = <S extends ListState>(s: S): S => withKeys({ ...s, shown: Math.min(s.matched, s.shown) + PAGE });
 
-/** The drawn rows of `s` a key can step to, in order. */
-const stops = (s: ListState) => s.keys.filter(takesFocus);
+/** The drawn rows of `s` a key can step to, in order: those that take the focus (trackRow.ts focusable). */
+const stops = (s: ListState) => s.rows.filter(focusable).map((r) => r.key);
 
 /**
  * A key's step from the drawn row `from` by `by`, clamped to the drawn rows that take the focus: Home and
@@ -447,7 +446,7 @@ function stepTo<S extends ListState>(state: S, from: RowKey, by: RowStep): Step<
   if (at < 0) return none(state);
   const last = order.length - 1;
   if (by === 1 && at === last && state.matched > state.keys.length) {
-    const next = nextPage(state);
+    const next = derived(nextPage(state), state, false);
     const key = stops(next)[at + 1];
     if (key === undefined) return none(next);
     const drawn: ListEffect = { type: "focus-drawn" };

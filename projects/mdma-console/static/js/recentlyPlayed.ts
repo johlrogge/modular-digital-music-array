@@ -53,8 +53,8 @@ export interface Pages {
   readonly more: boolean;
 }
 
-/** What the root is fed: the plays loaded so far, newest first, how the pages stand, the store, and the time now. */
-export type Source = Omit<ListSource, "items" | "now"> & { readonly plays: readonly Play[]; readonly pages: Pages; readonly now: number };
+/** What the root is fed: the plays loaded so far, newest first, how the pages stand, and the store with the time it was read. */
+export type Source = Omit<ListSource, "items"> & { readonly plays: readonly Play[]; readonly pages: Pages };
 
 export type State = ListState & { readonly plays: readonly Play[]; readonly pages: Pages };
 

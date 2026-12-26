@@ -40,13 +40,13 @@ const PLAYED: ListKind = {
 const LINES: ListKind = { ...PLAYED, listId: "playlist", number: "line", end: "none", order: { kind: "own", reorder: true } };
 
 const NOW = 10 * 60_000;
-const source = (items: ListItem[], now: number | null = NOW) => ({
+const source = (items: ListItem[], now = NOW) => ({
   items,
   player: { state: "idle" as const, now: null, queue: [], output: null, muted: null, preview: null },
   tracks: new Map([[A, track(A)], [B, track(B)]]),
   macros: [],
   notation: "camelot",
-  ...(now === null ? {} : { now }),
+  now,
 });
 
 function after(state: ListState, ...actions: ListAction[]): { state: ListState; effects: ListEffect[] } {
@@ -69,15 +69,6 @@ Deno.test("a played-at list draws when each item was played, told from the time 
   assertEquals([later.rows[0] === s.rows[0], later.rows[1] === s.rows[1], later.rows[0]!.end], [true, true, "5 min ago"]);
 });
 
-Deno.test("a played-at list fed without the time says so, and draws nothing told from a made-up clock", () => {
-  let thrown = "";
-  try {
-    listInitial(source(plays, null), {}, PLAYED);
-  } catch (error) {
-    thrown = (error as Error).message;
-  }
-  assertEquals(thrown, "Recently played: synced without the time its played-at cells are told from");
-});
 
 Deno.test("a list that doesn't reorder has no handle, no moves in its menu, no Alt-move and no drag", () => {
   const s = listInitial(source(plays), {}, PLAYED);
