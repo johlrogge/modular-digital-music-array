@@ -1,0 +1,289 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// The `#/queue` view (#274, S2) on an in-memory page (fakeBrowser.ts) behind a faked node: queue.js's
+// route, drawn by core.js's router, with upNext.ts's utsikt root for Up next, narrow.js's bar above it
+// and Recently played below it. Everything happens through the page's own wiring: the router, the
+// player, queue and tracks events, clicks, keys and pointers.
+import { Browser, type El, install } from "./fakeBrowser.ts";
+import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
+
+const doc = new Browser();
+install(doc);
+const viewRoot = doc.el("section", { id: "view" });
+doc.body.append(
+  viewRoot,
+  doc.el("div", { id: "overlays" }),
+  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+);
+// The address bar: the router reads it; a test moves it and draws the route, as a hashchange does.
+let hash = "#/queue";
+(globalThis as Record<string, unknown>).location = {
+  get hash() {
+    return hash;
+  },
+};
+
+const A = "sha256:a", B = "sha256:b", C = "sha256:c", D = "sha256:d";
+const EDIT = "POST /api/queue/edit";
+const HISTORY = "GET /api/history?limit=50";
+const plays = { status: 200, body: { plays: [{ hash: C, at_ms: 2 }, { hash: D, at_ms: 1 }], next: null } };
+// One node for the page; a test sets the answers it needs.
+const node = fakeNode({ [HISTORY]: plays, [EDIT]: { status: 200, body: { queue: [], previous: [] } } });
+
+// Imported once the page is there, and wired as app.js wires it.
+const core = await import("../static/js/core.js");
+const lists = await import("../static/js/lists.js");
+const queue = await import("../static/js/queue.js");
+const { placeholderTrack } = await import("../static/js/logic.js");
+const { browserStorage } = await import("../static/js/storage.ts");
+const { widthsKey } = await import("../static/js/trackListLogic.js");
+core.init();
+lists.init();
+queue.init();
+core.route("settings", (root: El) => root.append(doc.el("h1")));
+/** The views' narrowing texts (core.js store.nb), by view key. */
+const narrowing = core.store.nb as Record<string, string>;
+for (const h of [A, B, C, D]) core.store.tracks.set(h, { ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist" });
+
+/** The route at `to` drawn, as the router draws it on a hashchange. */
+function go(to: string): void {
+  hash = to;
+  core.renderRoute();
+  doc.animate();
+}
+
+/** Up next is `hashes`, said by an event, and drawn. */
+function queued(hashes: string[]): void {
+  (core.store.player as { queue: string[] }).queue = hashes.slice();
+  core.emit("queue");
+  doc.animate();
+}
+
+const qview = () => viewRoot.querySelector(".qview")!;
+const history = () => viewRoot.querySelector(".qhistory")!;
+/** Up next's rows: [queue index, track] of each. */
+const rows = () => qview().querySelectorAll("li[data-at] .trow[data-mid]").map((r) => [r.closest("li")!.dataset.at, r.dataset.mid]);
+const rowAt = (at: number) => qview().querySelector('li[data-at="' + at + '"] .trow')!;
+const menuButton = (at: number) => rowAt(at).querySelector('button[aria-haspopup="menu"]')!;
+const clearButton = () => viewRoot.querySelector(".topbar button")!;
+const edits = () => node.posts().filter((s) => s.path === "/api/queue/edit").map((s) => s.body);
+const toastText = () => doc.querySelector("#toast-msg")!.textContent;
+
+/** The view's search: `text` typed into its bar, the server answering with `matched`. */
+async function narrowedTo(text: string, matched: string[]): Promise<void> {
+  node.answers["GET /api/tracks/match?q=" + text] = { status: 200, body: matched };
+  narrowing.queue = text;
+  core.emit("filters", "queue");
+  await settle();
+  doc.animate();
+}
+
+/** Each test starts on a fresh `#/queue`: nothing narrowed, no menu, the player idle, nothing sent. */
+function test(name: string, fn: () => void | Promise<void>): void {
+  Deno.test(name, async () => {
+    core.closeMenu();
+    narrowing.queue = "";
+    (core.store.player as { state: string; now: string | null }).state = "idle";
+    (core.store.player as { now: string | null }).now = null;
+    (core.store.player as { queue: string[] }).queue = [];
+    node.answers[HISTORY] = plays;
+    go("#/settings");
+    go("#/queue");
+    await settle();
+    doc.animate();
+    node.sent.splice(0);
+    doc.activeElement = null;
+    await fn();
+  });
+}
+
+test("the view draws Up next's rows by queue index, under the count, and says when nothing is queued", () => {
+  assertEquals(qview().text, "Next · 0 songsNothing queuedOpen any track and choose Queue next or Queue last.");
+  queued([A, B, A]);
+  assertEquals([rows(), qview().querySelector(".q-label")!.textContent], [[["0", A], ["1", B], ["2", A]], "Ready · 3 songs"]);
+});
+
+test("Now playing shows what plays, above the count", () => {
+  queued([A]);
+  Object.assign(core.store.player, { state: "playing", now: C });
+  core.emit("player");
+  doc.animate();
+  assertEquals([qview().querySelector(".qnow .t")!.textContent, qview().querySelectorAll(".q-label").map((l) => l.textContent)], ["Song c", ["Now playing", "Next · 1 song"]]);
+});
+
+test("the topbar's Clear clears the live Up next at once with 5 songs or fewer", async () => {
+  queued([A, B]);
+  (core.store.player as { queue: string[] }).queue = [A, B, C]; // newer than the rows: no event yet
+  clearButton().click();
+  await settle();
+  assertEquals(edits(), [{ expect: [A, B, C], queue: [] }]);
+});
+
+test("the topbar's Clear over 5 songs asks first: Cancel sends nothing, OK clears", async () => {
+  const six = [A, B, C, D, A, B];
+  queued(six);
+  clearButton().click();
+  doc.animate();
+  const choose = (label: string) => doc.querySelector("#confirm")!.querySelectorAll("button").find((b) => b.textContent === label)!.click();
+  assertEquals(doc.querySelector("#confirm p")!.textContent, "This removes 6 songs from Up next.");
+  choose("Cancel");
+  await settle();
+  doc.animate();
+  const cancelled = [edits().length, doc.querySelector("#confirm")];
+  clearButton().click();
+  doc.animate();
+  choose("Clear");
+  await settle();
+  assertEquals([cancelled, edits()], [[0, null], [{ expect: six, queue: [] }]]);
+});
+
+/** Opens the menu of the row at `at` and picks `label` in it. */
+function choose(at: number, label: string): void {
+  menuButton(at).click();
+  doc.animate();
+  doc.querySelector("#menu")!.querySelectorAll("button").find((b) => b.textContent!.includes(label))!.click();
+}
+
+test("the menu's Remove edits Up next by index, and a refusal is said with the rows as they were", async () => {
+  queued([A, B, A]);
+  node.answers[EDIT] = { status: 200, body: { queue: [A, B], previous: [A, B, A] } };
+  choose(2, "Remove from Up next");
+  await settle();
+  doc.animate();
+  assertEquals([edits(), rows()], [[{ expect: [A, B, A], queue: [A, B] }], [["0", A], ["1", B]]]);
+  node.answers[EDIT] = { status: 409, body: { error: "stale", queue: [A, B] } };
+  choose(0, "Remove from Up next");
+  await settle();
+  doc.animate();
+  assertEquals([toastText(), rows()], ["Up next changed, try again", [["0", A], ["1", B]]]);
+});
+
+test("Alt+Down moves a row, and the focus follows it", async () => {
+  queued([A, B, C]);
+  node.answers[EDIT] = { status: 200, body: { queue: [B, A, C], previous: [A, B, C] } };
+  rowAt(0).focus();
+  doc.animate();
+  doc.press("ArrowDown", { altKey: true });
+  await settle();
+  doc.animate();
+  assertEquals([edits(), rows().map(([, h]) => h), doc.activeElement === rowAt(1)], [[{ expect: [A, B, C], queue: [B, A, C] }], [B, A, C], true]);
+});
+
+test("narrowed, the view draws only the matching rows with the filter bar, offers no moves, and Show all clears the search", async () => {
+  queued([A, B, A, C]);
+  await narrowedTo("a", [A, C]);
+  const bar = qview().querySelector(".qfilter")!;
+  menuButton(2).click(); // A's second copy, drawn second
+  doc.animate();
+  const menu = doc.querySelector("#menu")!;
+  const opened = [menu.querySelector(".t")?.textContent, rowAt(2).querySelector('button[aria-haspopup="menu"]')!.classList.contains("opening")];
+  const labels = menu.querySelectorAll("button").map((b) => b.textContent).filter((t) => /Up next|Move to next|Move (up|down)/.test(t!)); // the Up next moves, not the track's own items
+  core.closeMenu();
+  doc.animate();
+  assertEquals(
+    [rows(), bar.querySelector(".msg")!.textContent, rowAt(0).closest("li")!.querySelector(".handle")!.classList.contains("off"), opened, labels],
+    [[["0", A], ["2", A], ["3", C]], "Showing 3 of 4 · filteredReordering is off while filtered", true, ["Song a", true], ["Move to next", "Remove from Up next"]],
+  );
+  bar.querySelector("button")!.click();
+  await settle();
+  doc.animate();
+  assertEquals([narrowing.queue, rows().length, qview().querySelector(".qfilter")], ["", 4, null]);
+});
+
+test("a narrowed row's Remove removes the copy the user sees", async () => {
+  queued([A, B, A]);
+  await narrowedTo("a", [A]);
+  node.answers[EDIT] = { status: 200, body: { queue: [A, B], previous: [A, B, A] } };
+  choose(2, "Remove from Up next");
+  await settle();
+  assertEquals(edits(), [{ expect: [A, B, A], queue: [A, B] }]);
+});
+
+test("a failed search shows no rows, never the unnarrowed ones", async () => {
+  queued([A, B]);
+  node.answers["GET /api/tracks/match?q=zz"] = "offline";
+  narrowing.queue = "zz";
+  core.emit("filters", "queue");
+  await settle();
+  doc.animate();
+  assertEquals([rows(), qview().querySelector(".qfilter .sub")!.textContent], [[], "Search failed, nothing shown"]);
+});
+
+/** The nodes changed under `el` while `fn` runs. */
+function changesUnder(el: El, fn: () => void): number {
+  let n = 0;
+  const watch = { target: el, changed: () => void n++ };
+  doc.recorders.add(watch);
+  try {
+    fn();
+  } finally {
+    doc.recorders.delete(watch);
+  }
+  return n;
+}
+
+test("a player event that changes nothing Up next shows changes no node in the view or in Recently played", async () => {
+  queued([A, B, C]);
+  await settle();
+  doc.animate();
+  const before = history().querySelectorAll(".trow").length;
+  const changed = [qview(), history()].map((el) =>
+    changesUnder(el, () => {
+      core.emit("player");
+      doc.animate();
+    })
+  );
+  assertEquals([before, changed], [2, [0, 0]]);
+});
+
+test("a play that starts reloads Recently played; a player event with the same play doesn't", async () => {
+  queued([A]);
+  Object.assign(core.store.player, { state: "playing", now: B });
+  core.emit("player");
+  core.emit("player");
+  await settle();
+  assertEquals(node.sent.filter((s) => s.path === "/api/history?limit=50").length, 1);
+});
+
+test("leaving the page mid-drag leaves no gesture listening on the document, and the view is fed no more", () => {
+  queued([A, B, C]);
+  const handle = rowAt(0).closest("li")!.querySelector(".handle")!;
+  const listening = () => doc.listeners.length + doc.capturing.length;
+  const idle = listening();
+  handle.pointer("pointerdown", { pointerId: 9, clientX: 10, clientY: 30 });
+  doc.animate();
+  const dragging = rowAt(0).closest("li")!.classList.contains("dragging");
+  const box = qview();
+  go("#/settings");
+  queued([C, B, A]);
+  assertEquals([dragging, listening(), box.children.length, viewRoot.querySelector(".qview")], [true, idle, 0, null]);
+});
+
+test("a column's divider resizes it by pointer and by keys, Enter puts it back, and the widths are kept", () => {
+  queued([A, B]);
+  const list = qview().querySelector(".tlist")!;
+  doc.resize(list, { width: 1000, height: 400 });
+  doc.animate();
+  /** The header cells laid out at `widths`, as the browser tells it after a draw. */
+  const laidOut = (widths: Record<string, number>) => {
+    for (const [id, width] of Object.entries(widths)) doc.resize(qview().querySelector('.th[data-col="' + id + '"]')!, { width, height: 32 });
+    doc.animate();
+  };
+  laidOut({ title: 400, bpm: 64, key: 72, energy: 72, duration: 56 });
+  const rz = () => qview().querySelector('.rz[data-col="bpm"]')!;
+  const kept = () => JSON.parse(browserStorage.get(widthsKey("queue")) ?? "{}");
+  rz().pointer("pointerdown", { pointerId: 3, clientX: 100 });
+  doc.animate();
+  rz().pointer("pointermove", { pointerId: 3, clientX: 110 });
+  rz().pointer("pointerup", { pointerId: 3, clientX: 110 });
+  doc.animate();
+  const dragged = kept();
+  laidOut({ bpm: 74, key: 62 });
+  rz().focus();
+  doc.press("ArrowLeft");
+  const stepped = kept();
+  doc.press("Enter");
+  doc.animate();
+  assertEquals([dragged, stepped, kept(), list.style.getPropertyValue("--tlist-cols").includes("64px")], [{ bpm: 74, key: 62 }, { bpm: 66, key: 70 }, { key: 70 }, true]);
+  browserStorage.set(widthsKey("queue"), "{}");
+});

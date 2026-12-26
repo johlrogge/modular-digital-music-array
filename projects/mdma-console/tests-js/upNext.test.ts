@@ -3,8 +3,9 @@
 // Up next's panel (upNext.ts) as a pure update: what each action makes of the state and which effects
 // it asks for. The panel on a page, with its rows, menus, Clear and swipes, is queueRows.test.ts.
 import { assertEquals } from "./fakeNode.ts";
-import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update, upNextPanel, view } from "../static/js/upNext.ts";
+import { type Action, clearAsk, type Effect, initial, menuEntries, narrowOf, panelView, queueView, type State, type Synced, update, upNextPanel, upNextView, type ViewAction } from "../static/js/upNext.ts";
 import { Browser } from "./fakeBrowser.ts";
+import { renderer } from "../static/js/ui/reconcile.ts";
 import { dragBegan, dropAt, rowKeys, swipeBegan, swipeEnd, swipeMoved, swipeShown, takesSwipe } from "../static/js/trackRow.ts";
 import type { ApiTrack } from "../types/api.d.ts";
 
@@ -40,7 +41,7 @@ function synced(queue: string[], tracks: ApiTrack[] = [track(A), track(B, { mark
 const start = (queue: string[]): State => initial(synced(queue), {}).state;
 
 /** The state and effects after `actions`, one after the other, from `state`. */
-function after(state: State, ...actions: Action[]): { state: State; effects: Effect[] } {
+function after(state: State, ...actions: ViewAction[]): { state: State; effects: Effect[] } {
   const effects: Effect[] = [];
   for (const action of actions) {
     const step = update(state, action);
@@ -74,13 +75,13 @@ Deno.test("Clear over 5 songs asks with a confirm, and its OK clears what was as
 });
 
 Deno.test("a row's menu edits: Move to next but on the first row, Remove, and the steps with room; no steps for one song", () => {
-  const labels = (queue: string[], at: number) => menuEntries(queue, at).map((e) => e.label);
+  const labels = (queue: string[], at: number) => menuEntries(queue, at, false).map((e) => e.label);
   assertEquals([labels([A, B, C], 0), labels([A, B, C], 2), labels([A], 0)], [
     ["Remove from Up next", "Move down (Alt+↓)"],
     ["Move to next", "Remove from Up next", "Move up (Alt+↑)"],
     ["Remove from Up next"],
   ]);
-  assertEquals(menuEntries([A, B, C], 1).map((e) => e.act), [
+  assertEquals(menuEntries([A, B, C], 1, false).map((e) => e.act), [
     { type: "move-to-next", expect: [A, B, C], at: 1 },
     { type: "remove", expect: [A, B, C], at: 1 },
     { type: "move", expect: [A, B, C], from: 1, to: 0 },
@@ -224,7 +225,7 @@ Deno.test("a one-row sync, its update and its view, reads as much of Up next at 
     const { list, reads } = readCounted(next);
     const tracks = new CountedTracks([[A, track(A)], [B, track(B)], [C, track(C)]]);
     const state = update(s, { type: "synced", ...synced(list), tracks }).state;
-    view(state);
+    panelView(state);
     return { reads: reads(), lookups: tracks.gets, drawn: state.rows.length, second: state.rows[1]!.hash };
   };
   const [small, big] = [cost(1000), cost(10000)];
@@ -298,6 +299,7 @@ Deno.test("a menu that fails to open is reported, and its row is not left open",
     report: (error) => reports.push(error),
     confirm: () => {},
     node: { edit: () => Promise.resolve(), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: fails },
+    storage: { get: () => null, set: () => {} },
   });
   flush();
   const row = box.querySelectorAll(".trow")[1]!;
@@ -325,6 +327,7 @@ function mounted(queue: string[]) {
     },
     confirm: () => {},
     node: { edit: (_, next) => (edits.push(next), Promise.resolve()), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+    storage: { get: () => null, set: () => {} },
   });
   /** Runs the frames asked for, the observers telling what they see after each, until none is asked for. */
   const frame = () => {
@@ -462,4 +465,165 @@ Deno.test("a resize under a drag, such as the switch to the compact layout, read
   const key = A + "#0";
   const s = after(start([A, B, C]), { type: "row-drag-began", key, pointerId: 1, y: 30 }, measured([A, B, C])).state;
   assertEquals([after(s, { type: "resized", width: 360 }).effects, after(start([A, B, C]), { type: "resized", width: 360 }).effects], [[{ type: "measure", when: "drawn" }], []]);
+});
+
+/* ------------------------------------------------------------ the view (#274, S2) */
+
+const viewStart = (queue: string[], s: Synced = synced(queue)): State => initial(s, {}, "view").state;
+const matching = (...hashes: string[]): ViewAction => ({ type: "narrowed", narrow: { kind: "matched", set: new Set(hashes) } });
+const failed: ViewAction = { type: "narrowed", narrow: { kind: "failed" } };
+
+Deno.test("narrow.js's states are the view's narrowing: all, the server's set, or none on a failure", () => {
+  const set = new Set([A]);
+  assertEquals(
+    [narrowOf({ kind: "all" }), narrowOf({ kind: "matched", data: set }).kind, (narrowOf({ kind: "matched", data: set }) as { set: unknown }).set === set, narrowOf({ kind: "failed" })],
+    [{ kind: "all" }, "matched", true, { kind: "failed" }],
+  );
+});
+
+Deno.test("a narrowed view draws only the rows its set holds, each keyed as in the whole Up next and at its queue index", () => {
+  const s = after(viewStart([A, B, A, C]), matching(A)).state;
+  assertEquals([s.rows.map((r) => [r.key, r.at]), s.matched], [[[A + "#0", 0], [A + "#1", 2]], 2]);
+  // B alone: its one copy, at 1.
+  assertEquals(after(viewStart([A, B, A, C]), matching(B)).state.rows.map((r) => [r.key, r.at]), [[B + "#0", 1]]);
+});
+
+Deno.test("a failed search draws no rows, never the unnarrowed ones; Show all asks to clear the narrowing", () => {
+  const s = after(viewStart([A, B]), failed).state;
+  assertEquals([s.rows.length, s.matched, after(s, { type: "show-all" }).effects], [0, 0, [{ type: "show-all" }]]);
+});
+
+Deno.test("the same narrowing told again changes nothing: the view isn't drawn again", () => {
+  const set = new Set([A]);
+  const s = after(viewStart([A, B]), { type: "narrowed", narrow: { kind: "matched", set } }).state;
+  const all = viewStart([A]);
+  assertEquals([update(s, { type: "narrowed", narrow: { kind: "matched", set } }).state === s, update(all, { type: "narrowed", narrow: { kind: "all" } }).state === all], [true, true]);
+});
+
+Deno.test("while narrowed, reordering is off: no handle, no menu steps, no drag, no Alt-move; a drag under way ends", () => {
+  const s = after(viewStart([A, B, C]), matching(A, B)).state;
+  const menu = after(s, { type: "row-open", key: B + "#0", anchor: "more" }).effects[0] as Extract<Effect, { type: "menu" }>;
+  assertEquals([s.ctx.reorder?.enabled, menu.at, menu.extra.map((e) => e.label)], [false, 1, ["Move to next", "Remove from Up next"]]);
+  assertEquals([after(s, { type: "row-drag-began", key: A + "#0", pointerId: 1, y: 0 }).state.drag, after(s, { type: "row-key", key: A + "#0", act: { type: "move", to: 1 } }).effects], [null, []]);
+  const dragging = after(viewStart([A, B, C]), { type: "row-drag-began", key: A + "#0", pointerId: 1, y: 0 }).state;
+  assertEquals([dragging.drag !== null, after(dragging, matching(A)).state.drag], [true, null]);
+});
+
+Deno.test("a narrowed row's edits go by its queue index: Remove from its menu removes the copy the user sees", () => {
+  const s = after(viewStart([A, B, A, C]), matching(A)).state;
+  const menu = after(s, { type: "row-open", key: A + "#1", anchor: "more" }).effects[0] as Extract<Effect, { type: "menu" }>;
+  const remove = menu.extra.find((e) => e.label === "Remove from Up next")!.act;
+  assertEquals(after(s, remove).effects.map((e) => e.type === "edit" && e.next), [[A, B, C]]);
+});
+
+Deno.test("a narrowed view draws 60 rows of those it shows, and 60 more as its end comes into view", () => {
+  const many = Array.from({ length: 200 }, (_, i) => [A, B][i % 2]!);
+  const s = after(viewStart(many), matching(A)).state;
+  const more = after(s, { type: "more" }).state;
+  assertEquals([s.rows.length, s.matched, s.rows.at(-1)!.at, more.rows.length], [60, 100, 118, 100]);
+});
+
+/** The view drawn from `s` on a fake page: the text of each top-level element, in order. */
+function drawnTexts(s: State): string[] {
+  const doc = new Browser();
+  const box = doc.el("div");
+  renderer<ViewAction>(box, doc, () => {})(queueView(s));
+  return box.children.map((c) => (c as unknown as { text: string }).text);
+}
+
+Deno.test("the view shows Now playing while something plays, then the count, the filter bar while narrowed, and the rows", () => {
+  const playing = synced([A, B]);
+  const nowC = { ...playing, player: { ...playing.player, now: C } };
+  const idle = { ...playing, player: { ...playing.player, state: "idle" as const, now: C } };
+  const texts = drawnTexts(after(viewStart([A, B], nowC), matching(A)).state);
+  assertEquals(texts.slice(0, 4), ["Now playing", "SCSong CArtist", "Next · 2 songs", "Showing 1 of 2 · filteredReordering is off while filteredShow all"]);
+  assertEquals(drawnTexts(viewStart([A, B], idle))[0], "Ready · 2 songs");
+  assertEquals(drawnTexts(after(viewStart([A, B]), failed).state), ["Next · 2 songs", "Showing 0 of 2 · filteredSearch failed, nothing shownShow all"]);
+  assertEquals(drawnTexts(viewStart([])), ["Next · 0 songs", "Nothing queuedOpen any track and choose Queue next or Queue last."]);
+});
+
+Deno.test("a column resized by a key is kept; a cell telling its width keeps nothing", () => {
+  const s = after(viewStart([A, B]), { type: "resized", width: 1000 }, { type: "col-measured", id: "bpm", px: 64 }, { type: "col-measured", id: "key", px: 72 });
+  assertEquals(s.effects, []);
+  assertEquals(after(s.state, { type: "col-stepped", id: "bpm", by: 8 }).effects, [{ type: "save-widths", widths: { bpm: 72, key: 64 } }]);
+});
+
+/** The view on a fake page, drawn from `queue`, its frames run when a test says; what its effects asked is collected. */
+function viewMounted(queue: string[]) {
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const frames: (() => void)[] = [];
+  const menus: (string | undefined)[] = [];
+  const asked: string[] = [];
+  const kept: [string, string][] = [];
+  const root = upNextView(box as unknown as HTMLElement, synced(queue), {}, {
+    doc,
+    schedule: (draw) => frames.push(draw),
+    report: (error) => {
+      throw error;
+    },
+    confirm: () => {},
+    node: {
+      edit: () => Promise.resolve(),
+      queue: () => Promise.resolve(),
+      mark: () => {},
+      preview: () => {},
+      editor: () => {},
+      menu: (anchor) => menus.push(anchor.closest("li")?.dataset.at),
+    },
+    storage: { get: () => null, set: (k, v) => kept.push([k, v]) },
+    clearNarrowing: () => asked.push("clear narrowing"),
+  });
+  const frame = () => {
+    while (frames.length) frames.splice(0).forEach((f) => f());
+  };
+  frame();
+  return { doc, box, root, frame, pending: () => frames.length, menus, asked, kept };
+}
+
+Deno.test("a narrowed row's menu opens at its own row, found by its queue index", () => {
+  const v = viewMounted([A, B, A, C]);
+  v.root.dispatch(matching(A, C));
+  v.frame();
+  const more = (at: string) => v.box.querySelector('li[data-at="' + at + '"] button[aria-haspopup="menu"]')!;
+  more("2").click(); // A's second copy, the second row drawn
+  more("3").click(); // C, the third row drawn, at 3
+  v.root.dispatch(matching(B)); // not drawn yet: the page still shows A, A, C
+  more("2").click(); // a row the narrowing took away opens nothing
+  v.frame();
+  more("1").click(); // B, the one row drawn now
+  assertEquals(v.menus, ["2", "3", "1"]);
+});
+
+Deno.test("a menu asked for before Up next's change is drawn opens at the row the page shows for it", () => {
+  const v = viewMounted([A, B, C]);
+  const bMenu = v.box.querySelector('li[data-at="1"] button[aria-haspopup="menu"]')!;
+  v.root.dispatch({ type: "synced", ...synced([C, A, B]) }); // B is at 2 now; the page still shows it at 1
+  bMenu.click();
+  assertEquals(v.menus, ["1"]);
+});
+
+Deno.test("the narrowing the view was told last, told again, asks for no draw; another one draws it", () => {
+  const v = viewMounted([A, B]);
+  const set = new Set([A]);
+  v.root.narrow({ kind: "all" });
+  const unchanged = v.pending();
+  v.root.narrow({ kind: "matched", set });
+  const changed = v.pending();
+  v.frame();
+  v.root.narrow({ kind: "matched", set });
+  assertEquals([unchanged, changed, v.pending(), v.box.querySelectorAll(".trow").length], [0, 1, 0, 1]);
+});
+
+Deno.test("the view's Show all clears the narrowing; a stopped view draws nothing and takes no action after", () => {
+  const v = viewMounted([A, B]);
+  v.root.dispatch(failed);
+  v.frame();
+  v.box.querySelector(".qfilter button")!.click();
+  v.root.stop();
+  const left = v.box.children.length;
+  v.root.dispatch({ type: "synced", ...synced([A, B, C]) });
+  v.frame();
+  assertEquals([v.asked, left, v.box.children.length], [["clear narrowing"], 0, 0]);
 });

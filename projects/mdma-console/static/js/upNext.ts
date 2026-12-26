@@ -1,10 +1,15 @@
-// Up next's panel (#274, S1), on utsikt (ADR-068): the full player's `[data-queue]` panel, one utsikt
-// root per panel, its rows trackRow.ts's, keyed `hash#nth`. A state, a pure update, a pure view; the
-// edits, the menu, the confirm, the queue and mark requests and the editor are effects, as data, and
-// `upNextPanel` runs them. Every edit goes through actions.editQueue(expect, next, label): `expect`
-// is the Up next the rows were drawn from (a menu's, the one it was opened on), and `next` is made by
-// index (logic.js), since a track may be queued twice. queue.js feeds it the store on the player,
-// queue, tracks, notation and marks events, and Clear's clicks.
+// Up next on utsikt (#274, ADR-068, ADR-071): one model with two views. The full player's `[data-queue]`
+// panels (S1) and the `#/queue` view (S2) are each a root of it, with its own UI state and its own view
+// function (panelView, queueView); their rows are trackRow.ts's, keyed `hash#nth`. A state, a pure update,
+// pure views; the edits, the menu, the confirm, the queue and mark requests and the editor are effects,
+// as data, and `upNextPanel` and `upNextView` run them. Every edit goes through actions.editQueue(expect,
+// next, label): `expect` is the Up next the rows were drawn from (a menu's, the one it was opened on), and
+// `next` is made by index (logic.js), since a track may be queued twice. queue.js feeds every mounted root
+// from one snapshot of the store on the player, queue, tracks, notation and marks events, and Clear's clicks.
+//
+// The view narrows (`Narrow`: all, the rows matching a search or filter, or none when the search failed);
+// a panel's dispatch type cannot carry a narrowing. While narrowed, reordering is off. A row is found on
+// the page by its queue index (`li[data-at]`), never by its order among the drawn rows.
 //
 // A drag on a row's handle reorders, as utsikt's README "Drag to reorder" does it, but the rows' heights
 // are read as the drag begins (and again when the drawn rows change under it), not watched: a watch on
@@ -16,16 +21,17 @@
 // something it shows changes, and the list it is drawn in too (listOf), so a one-row change draws that
 // row alone (trackRow's memo, utsikt's "Big lists: keep rows stable").
 //
-// Not here yet: the header's column resizers (utsikt#36, separators: the panel's list is compact at
-// its width, where the header is hidden). The `queue` view (S2) still draws queue.js's DOM rows.
+// The header is columnHead.ts's, with its column resizers (utsikt's separator); the widths are kept as
+// trackList.js keeps them. Not here yet: the focus from the state (S2.2) and windowed rows (S2.3).
 import { type Dispatch, start, type Step } from "./ui/app.js";
 import { type HostDocument, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { note } from "./listViews.js";
+import { note, sleeve } from "./listViews.js";
 import { MOVE_ITEMS } from "./trackList.js";
 import { plural } from "./format.js";
 import { isIdle, LIKED, moveToNext, placeholderTrack, removeAt, reorder, trackTitle } from "./logic.js";
-import { actionsPxFor, columnsFor, gridTemplate, isCompact, reorderAllowed, stepTarget, visibleColumns } from "./trackListLogic.js";
+import { actionsPxFor, columnsFor, gridTemplate, isCompact, reorderAllowed, serializeWidths, stepTarget, visibleColumns, widthsKey } from "./trackListLogic.js";
+import { type ColAct, type Cols, colsUpdate, columnHead, emptyCols } from "./columnHead.js";
 import {
   type ListCtx,
   type QuickId,
@@ -85,18 +91,55 @@ export interface Synced {
   readonly notation: string;
 }
 
+/** Where a root of Up next is drawn: a full player's panel, or the `#/queue` view. */
+export type Place = "panel" | "view";
+
+/**
+ * What the view shows of Up next: all of it, the rows whose track is in `set` (the server's answer to
+ * the view's search and filters, narrow.js matchSet), or none, when the search failed.
+ */
+export type Narrow =
+  | { readonly kind: "all" }
+  | { readonly kind: "matched"; readonly set: ReadonlySet<string> }
+  | { readonly kind: "failed" };
+
+const ALL: Narrow = Object.freeze({ kind: "all" });
+
+/** The Narrow of narrow.js's narrowedView state: on failure no rows, never the unnarrowed ones. */
+export function narrowOf(state: { readonly kind: string; readonly data?: unknown }): Narrow {
+  if (state.kind === "failed") return { kind: "failed" };
+  if (state.kind === "matched") return { kind: "matched", set: state.data as ReadonlySet<string> };
+  return ALL;
+}
+
+/** Whether `a` and `b` show the same rows: the same kind, and for a match, the same answer. */
+const sameNarrow = (a: Narrow, b: Narrow) => a.kind === b.kind && (a.kind !== "matched" || a.set === (b as typeof a).set);
+
+/** Whether `s` shows only some of Up next: reordering is off then. */
+const narrowed = (s: Pick<State, "narrow">) => s.narrow.kind !== "all";
+
 export interface State extends Synced {
+  readonly place: Place;
   /** The list's width, from utsikt's watch; 0 until it is measured (not compact, every column). */
   readonly width: number;
-  /** The columns' widths as the user left them (trackListLogic.js parseWidths). */
-  readonly widths: Readonly<Record<string, number>>;
-  /** How many rows are drawn. */
+  /** The header's columns: their widths as the user left them, as drawn, and a resize under way. */
+  readonly cols: Cols;
+  /** What the view shows of Up next; a panel shows all of it. */
+  readonly narrow: Narrow;
+  /** How many rows are drawn at most. */
   readonly shown: number;
   /**
-   * The keys of the drawn rows, in order (withKeys): worked out once for each Up next and each `shown`, and
-   * only for the rows drawn, as a row's key counts only the copies of its track before it.
+   * The keys of the drawn rows, in order (withKeys): worked out once for each Up next, narrowing and
+   * `shown`. A key counts the copies of its track before it in the whole Up next, so a row keeps its
+   * key whatever the narrowing leaves out.
    */
   readonly keys: readonly RowKey[];
+  /** The queue index of each drawn row, in the order of `keys`. */
+  readonly ats: readonly number[];
+  /** How many rows of Up next the narrowing shows, drawn or not: all of them while it is off. */
+  readonly matched: number;
+  /** The track whose cover failed to load in Now playing: its placeholder is drawn. */
+  readonly nowCoverFailed: string | null;
   /** The row in the Tab order; the first one when none, or when it is gone. */
   readonly tabStop: RowKey | null;
   /** The row whose menu is open. */
@@ -127,6 +170,18 @@ export interface MenuEntry {
   readonly label: string;
   readonly act: Action;
 }
+
+/** What the view's root is given and gives, beyond a panel's: the narrowing, the header, Now playing's cover. */
+export type ViewAction =
+  | Action
+  | ColAct
+  | { readonly type: "narrowed"; readonly narrow: Narrow }
+  /** The filter bar's Show all. */
+  | { readonly type: "show-all" }
+  | { readonly type: "now-cover-failed"; readonly hash: string };
+
+/** What a panel's root is given: no narrowing. */
+export type PanelAction = Action;
 
 export type Action =
   | RowAct
@@ -161,13 +216,19 @@ export type Effect =
   | { readonly type: "preview"; readonly track: ApiTrack }
   | { readonly type: "editor"; readonly key: RowKey; readonly track: ApiTrack }
   /** Read the drawn rows' heights for a drag: `now`, as drawn, or once the next draw has `drawn` the rows the state holds. */
-  | { readonly type: "measure"; readonly when: "now" | "drawn" };
+  | { readonly type: "measure"; readonly when: "now" | "drawn" }
+  /** Keep the columns' widths (trackListLogic.js widthsKey). */
+  | { readonly type: "save-widths"; readonly widths: Readonly<Record<string, number>> }
+  /** Clear the view's search and filters. */
+  | { readonly type: "show-all" };
 
-export function initial(synced: Synced, widths: Readonly<Record<string, number>>): Step<State, Effect> {
+export function initial(synced: Synced, widths: Readonly<Record<string, number>>, place: Place = "panel"): Step<State, Effect> {
   const state: Omit<State, "rows" | "ctx"> = withKeys({
     ...synced,
+    place,
     width: 0,
-    widths,
+    cols: emptyCols(widths),
+    narrow: ALL,
     shown: PAGE,
     tabStop: null,
     open: null,
@@ -178,6 +239,9 @@ export function initial(synced: Synced, widths: Readonly<Record<string, number>>
     drag: null,
     heights: {},
     keys: [],
+    ats: [],
+    matched: 0,
+    nowCoverFailed: null,
   });
   return { state: derived({ ...state, rows: [], ctx: listOf(state, null) }, null, true), effects: [] };
 }
@@ -216,9 +280,9 @@ export type Edit = Extract<Effect, { readonly type: "edit" }>;
 export const clearEdit = (queue: readonly string[]): Edit => ({ type: "edit", expect: queue, next: [], label: "Cleared Up next" });
 
 /** The Up next edits a row's menu offers, after the track's own items: Move to next, Remove, and the moves a step up or down. */
-export function menuEntries(queue: readonly string[], at: number): MenuEntry[] {
+export function menuEntries(queue: readonly string[], at: number, filtered: boolean): MenuEntry[] {
   const expect = queue;
-  const steps = reorderAllowed({ count: queue.length, filtered: false })
+  const steps = reorderAllowed({ count: queue.length, filtered })
     ? (MOVE_ITEMS as [number, string, string][]).flatMap(([step, icon, label]) => {
       const to = stepTarget({ at, last: at === queue.length - 1 }, step);
       return to === null ? [] : [{ icon, label, act: { type: "move", expect, from: at, to } as const }];
@@ -235,7 +299,7 @@ export function menuEntries(queue: readonly string[], at: number): MenuEntry[] {
  * What `action` makes of `state`, with the drawn rows and the list worked out again for the new state: each
  * row the same object as before unless what it shows changed.
  */
-export function update(state: State, action: Action): Step<State, Effect> {
+export function update(state: State, action: ViewAction): Step<State, Effect> {
   const step = act(state, action);
   if (step.state === state) return step;
   // A sync may bring a new catalogue copy of any queued track: every drawn row is worked out from it again.
@@ -249,7 +313,7 @@ function listOf(s: Omit<State, "rows" | "ctx">, was: ListCtx | null): ListCtx {
   return stable(was ?? undefined, {
     columns: columnsOf(s).shown.map((c: { id: string }) => c.id),
     compact: isCompact(s.width),
-    reorder: { enabled: reorderAllowed({ count: n, filtered: false }), hint: REORDER_HINT },
+    reorder: { enabled: reorderAllowed({ count: n, filtered: narrowed(s) }), hint: REORDER_HINT },
     previews: false,
     quick: QUICK,
     macros: s.macros,
@@ -276,22 +340,24 @@ function rowsOf(s: State, was: State | null, fresh: boolean): readonly RowIn[] {
   const stop = s.tabStop !== null && keys.includes(s.tabStop) ? s.tabStop : keys[0];
   const to = s.drag ? landing(keys, s.heights, s.drag) : -1;
   const swiped = swipeRow(s.swipe);
-  const marks = (key: RowKey, at: number): RowMarks => ({
+  // `i` is a row's place among the drawn rows; `at`, its queue index (they differ while narrowed).
+  const marks = (key: RowKey, i: number): RowMarks => ({
     tabStop: key === stop,
     open: s.open === key,
     busy: s.busy[key] ?? [],
     swipe: swiped === key ? swipeShown(s.swipe) : null,
     dragging: s.drag?.key === key,
-    drop: at === to,
+    drop: i === to,
   });
   const prev = was?.rows ?? [];
-  if (!fresh && was && was.shown === s.shown && was.coverFailed === s.coverFailed && prev.length === drawn) {
-    return sameRows(prev, prev.map((r, at) => withMarks(r, marks(r.key, at))));
+  if (!fresh && was && was.keys === s.keys && was.coverFailed === s.coverFailed && prev.length === drawn) {
+    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, i))));
   }
   const before = new Map(prev.map((r) => [r.key, r]));
-  const rows = keys.map((key, at) => {
+  const rows = keys.map((key, i) => {
+    const at = s.ats[i]!;
     const hash = s.queue[at]!;
-    const how = { sub: "artist", markCurrent: false, number: "", last: at === s.queue.length - 1, coverFailed: s.coverFailed.includes(key), ...marks(key, at) } as const;
+    const how = { sub: "artist", markCurrent: false, number: "", last: at === s.queue.length - 1, coverFailed: s.coverFailed.includes(key), ...marks(key, i) } as const;
     return stableRow(before.get(key), rowIn(trackOf(s, hash), key, at, how, s.player, s.tracks.get(hash)));
   });
   return sameRows(prev, rows);
@@ -315,33 +381,72 @@ function landing(keys: readonly RowKey[], heights: State["heights"], drag: Drag)
   return keys.every((k) => heights[k] !== undefined) ? dropAt(keys, heights, drag) : keys.indexOf(drag.key);
 }
 
-/** `s` with the keys of the rows it draws: the first `shown` of Up next. */
-function withKeys<S extends Pick<State, "queue" | "shown" | "keys">>(s: S): S {
-  return { ...s, keys: rowKeys(s.queue.slice(0, Math.min(s.queue.length, s.shown))) };
+type Keyed = Pick<State, "queue" | "shown" | "narrow" | "keys" | "ats" | "matched">;
+
+/**
+ * `s` with the rows it draws: the first `shown` of Up next, or while narrowed the first `shown` of those
+ * its narrowing shows (a pass over all of Up next, only then), each keyed as in the whole Up next.
+ */
+function withKeys<S extends Keyed>(s: S): S {
+  const n = s.queue.length;
+  if (s.narrow.kind === "all") {
+    const drawn = Math.min(n, s.shown);
+    return { ...s, keys: rowKeys(s.queue.slice(0, drawn)), ats: Array.from({ length: drawn }, (_, i) => i), matched: n };
+  }
+  if (s.narrow.kind === "failed") return { ...s, keys: [], ats: [], matched: 0 };
+  const set = s.narrow.set;
+  const all = rowKeys(s.queue);
+  const ats: number[] = [];
+  s.queue.forEach((hash, at) => set.has(hash) && ats.push(at));
+  const drawn = ats.slice(0, s.shown);
+  return { ...s, keys: drawn.map((at) => all[at]!), ats: drawn, matched: ats.length };
 }
 
-function act(state: State, action: Action): Step<State, Effect> {
-  // The drawn rows' keys: an action comes from a drawn row, or names one.
+/**
+ * `next`, whose drawn rows were worked out anew (withKeys), from `state`: a swipe or a drag of a row that
+ * went away is over, and so is a drag once the rows are narrowed; anything else waits for its row to come
+ * back or is drawn without it. A drag goes on over the rows drawn now, measured once they are.
+ */
+function rekeyed(state: State, next: State): Step<State, Effect> {
+  const present = new Set(next.keys);
+  const swiped = swipeRow(state.swipe);
+  const swipe = swiped === null || present.has(swiped) ? state.swipe : null;
+  if (!state.drag) return none({ ...next, swipe });
+  return present.has(state.drag.key) && !narrowed(next) ? doing({ ...next, swipe }, MEASURE_DRAWN) : none(dragEnded({ ...next, swipe }));
+}
+
+function act(state: State, action: ViewAction): Step<State, Effect> {
+  // The drawn rows' keys: an action comes from a drawn row, or names one. Its place among them, and its queue index.
   const keys = state.keys;
-  const atOf = (key: RowKey) => keys.indexOf(key);
+  const placeOf = (key: RowKey) => keys.indexOf(key);
+  const atOf = (key: RowKey) => state.ats[placeOf(key)] ?? -1;
   switch (action.type) {
     case "synced": {
       const { type: _, ...synced } = action;
-      const next = withKeys({ ...state, ...synced });
-      const present = new Set(next.keys);
-      // A swipe or a drag of a row that went away is over, and the heights of rows that went go too;
-      // anything else waits for its row to come back or is drawn without it.
-      const swiped = swipeRow(state.swipe);
-      const swipe = swiped === null || present.has(swiped) ? state.swipe : null;
-      if (!state.drag) return none({ ...next, swipe });
-      // A drag goes on over the rows drawn now, measured once they are.
-      return present.has(state.drag.key) ? doing({ ...next, swipe }, MEASURE_DRAWN) : none(dragEnded({ ...next, swipe }));
+      return rekeyed(state, withKeys({ ...state, ...synced }));
+    }
+    case "narrowed":
+      return sameNarrow(state.narrow, action.narrow) ? none(state) : rekeyed(state, withKeys({ ...state, narrow: action.narrow }));
+    case "show-all":
+      return doing(state, { type: "show-all" });
+    case "now-cover-failed":
+      return none(state.nowCoverFailed === action.hash ? state : { ...state, nowCoverFailed: action.hash });
+    case "col-measured":
+    case "col-resize-began":
+    case "col-resize-moved":
+    case "col-resize-ended":
+    case "col-stepped":
+    case "col-reset": {
+      const { cols, save } = colsUpdate(state.cols, action, columnsOf(state).shown);
+      if (cols === state.cols) return none(state);
+      const next = { ...state, cols };
+      return save ? doing(next, { type: "save-widths", widths: cols.widths }) : none(next);
     }
     case "drag-scrolled":
       return none(state.drag ? { ...state, drag: { ...state.drag, scroll: state.drag.scroll + action.by } } : state);
     case "row-drag-began":
       // A second pointer is ignored, and so is a list that can't be reordered now.
-      if (state.drag || !reorderAllowed({ count: state.queue.length, filtered: false }) || atOf(action.key) < 0) return none(state);
+      if (state.drag || !reorderAllowed({ count: state.queue.length, filtered: narrowed(state) }) || atOf(action.key) < 0) return none(state);
       // The drop place reads the rows' heights, read now, before a quick release could come.
       return doing({ ...state, drag: dragBegan(action.key, action.pointerId, action.y) }, { type: "measure", when: "now" });
     case "list-pressed":
@@ -357,7 +462,8 @@ function act(state: State, action: Action): Step<State, Effect> {
       if (action.type === "row-drag-moved") return none({ ...state, drag: { ...drag, y: action.y } });
       const next = dragEnded(state);
       if (action.type === "row-drag-dropped") return none(next);
-      // The rows move only now, on letting go: moving a node lets go of its pointer.
+      // The rows move only now, on letting go: moving a node lets go of its pointer. A drag lasts only while
+      // nothing is narrowed, so the drawn rows are Up next's first ones, a row's place its queue index.
       const from = atOf(drag.key);
       const to = landing(keys, state.heights, { ...drag, y: action.y });
       return from < 0 || to < 0 || to === from ? none(next) : doing(next, moveEdit(state, state.queue, from, to));
@@ -368,7 +474,7 @@ function act(state: State, action: Action): Step<State, Effect> {
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "more": {
-      const next = withKeys({ ...state, shown: Math.min(state.queue.length, state.shown) + PAGE });
+      const next = withKeys({ ...state, shown: Math.min(state.matched, state.shown) + PAGE });
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "rows-measured": {
@@ -449,7 +555,7 @@ function act(state: State, action: Action): Step<State, Effect> {
       at,
       compact: isCompact(state.width),
       track,
-      extra: menuEntries(state.queue, at),
+      extra: menuEntries(state.queue, at, narrowed(state)),
     });
   const queue = (quick: QuickId, busy: boolean): Step<State, Effect> => {
     const was = state.busy[action.key] ?? [];
@@ -484,8 +590,8 @@ function act(state: State, action: Action): Step<State, Effect> {
           return doing(state, { type: "editor", key: action.key, track });
         case "mark":
           return flip(act.mark);
-        case "move":
-          return doing(state, moveEdit(state, state.queue, at, act.to));
+        case "move": // the row gives none while reordering is off; one given before a narrowing was drawn moves nothing
+          return narrowed(state) ? none(state) : doing(state, moveEdit(state, state.queue, at, act.to));
         case "preview-step": // a preview row's; Up next has none
         case "repeat": // a held key that plays, previews, edits or marks does nothing again
           return none(state);
@@ -497,29 +603,24 @@ function act(state: State, action: Action): Step<State, Effect> {
 
 /* ------------------------------------------------------------ the view */
 
-const v = viewsOf<Action>();
+const v = viewsOf<ViewAction>();
 
 /** The columns that fit the list, as trackList.js picks them: every one while unmeasured or compact. */
-function columnsOf(s: Pick<State, "width" | "widths">) {
+function columnsOf(s: Pick<State, "width" | "cols">) {
   const all = columnsFor(LIST_ID);
   const opts = { handle: true, actionsPx: actionsPxFor(false) };
-  const shown = !s.width || isCompact(s.width) ? all : visibleColumns(all, s.width, s.widths, opts);
-  return { shown, grid: gridTemplate(shown, s.widths, opts) as string };
+  const widths = s.cols.widths;
+  const shown = !s.width || isCompact(s.width) ? all : visibleColumns(all, s.width, widths, opts);
+  return { shown, grid: gridTemplate(shown, widths, opts) as string };
 }
 
-function list(s: State): View<Action> {
-  const n = s.queue.length;
+/** The list's rows, under the header (hidden while compact), and its foot: the count, or the sentinel that draws more. */
+function list(s: State): View<ViewAction> {
+  const n = s.matched;
   const { shown, grid } = columnsOf(s);
   const compact = s.ctx.compact;
   const drawn = s.rows.length;
   const rows = s.rows.map((r) => trackRow(r, s.ctx));
-  // The header is hidden while compact; its column resizers come with utsikt#36 (separators).
-  const head = v(
-    "div",
-    { class: "thead", role: "group", "aria-label": "Columns" },
-    v("span", { "data-col": "handle" }),
-    shown.map((c: { id: string; label: string }) => v("div", { class: "th", "data-col": c.id }, v("span", { class: "lab" }, c.label))),
-  );
   const more = drawn < n
     ? v("div", { key: drawn, class: "loadmore", watch: { shown: { type: "more" } } }, "Showing " + drawn + " of " + n + " · loading more…")
     : v("div", { class: "loadmore" }, plural(n, "track"));
@@ -531,26 +632,72 @@ function list(s: State): View<Action> {
       style: { "--tlist-cols": grid },
       watch: { resized: ({ width }) => (width === s.width ? null : { type: "resized", width }) },
     },
-    head,
+    columnHead<ViewAction>(shown, s.cols, { handle: true }),
     // The rows' list hears a swipe's press, moves and end (utsikt v0.18.1's recipe: a ul gives pointer events).
     v("ul", { class: "trows", on: swipeListOn(s.settling, s.swipe) }, rows),
     more,
   );
 }
 
-export function view(s: State): View<Action>[] {
+/** How many songs Up next holds: Ready while nothing plays, Next while something does. */
+function countLabel(s: State): View<ViewAction> {
   const n = s.queue.length;
-  const label = v("div", { class: "q-label" }, (isIdle(s.player) && n ? "Ready · " : "Next · ") + plural(n, "song"));
+  return v("div", { class: "q-label" }, (isIdle(s.player) && n ? "Ready · " : "Next · ") + plural(n, "song"));
+}
+
+const nothingQueued = () => note<ViewAction>("Nothing queued", "Open any track and choose Queue next or Queue last.");
+
+/** A full player's Up next: its count and its list, in the panel's scroller. */
+export function panelView(s: State): View<ViewAction>[] {
   // The panel's scroller is drawn here (its root, [data-queue], is display:contents), so that it can
   // scroll itself near its edges while a drag lasts.
-  const scroller = (...kids: View<Action>[]): View<Action>[] => [
+  const scroller = (...kids: View<ViewAction>[]): View<ViewAction>[] => [
     v("div", {
       class: "q-scroll",
       autoscroll: s.drag ? { edge: AUTOSCROLL_EDGE, scrolled: (by) => ({ type: "drag-scrolled", by }) } : undefined,
     }, ...kids),
   ];
-  if (!n) return scroller(label, note("Nothing queued", "Open any track and choose Queue next or Queue last."));
-  return scroller(label, list(s));
+  return scroller(countLabel(s), s.queue.length ? list(s) : nothingQueued());
+}
+
+/** What plays, above the view's Up next, while something does. */
+function nowPlaying(s: State): View<ViewAction>[] {
+  const hash = s.player.now;
+  if (isIdle(s.player) || !hash) return [];
+  const t = s.tracks.get(hash) ?? null;
+  const cover = t?.cover_url && s.nowCoverFailed !== hash ? { src: t.cover_url, failed: { type: "now-cover-failed", hash } as const } : null;
+  return [
+    v("div", { class: "q-label" }, "Now playing"),
+    v(
+      "div",
+      { class: "qnow" },
+      sleeve<ViewAction>(t ? t.album || t.title || "?" : "?", cover),
+      v("div", {}, v("div", { class: "t" }, trackTitle(t)), v("div", { class: "m" }, t?.artist ?? "")),
+      v("span", { class: "eq", "aria-hidden": "true" }, v("i", {}), v("i", {}), v("i", {})),
+    ),
+  ];
+}
+
+/** The bar that says the view is narrowed, how much it shows, why reordering is off, and clears it. */
+function filterBar(s: State): View<ViewAction> {
+  return v(
+    "div",
+    { class: "qfilter", role: "status" },
+    v(
+      "div",
+      { class: "msg" },
+      "Showing " + s.matched + " of " + s.queue.length + " · filtered",
+      v("span", { class: "sub" }, s.narrow.kind === "failed" ? "Search failed, nothing shown" : REORDER_HINT),
+    ),
+    v("button", { type: "button", class: "btn ghost", on: { click: { type: "show-all" } } }, "Show all"),
+  );
+}
+
+/** The `#/queue` view's Up next: Now playing, the count, the filter bar while narrowed, and the rows it shows. */
+export function queueView(s: State): View<ViewAction>[] {
+  const head = [...nowPlaying(s), countLabel(s)];
+  if (!s.queue.length) return [...head, nothingQueued()];
+  return [...head, ...(narrowed(s) ? [filterBar(s)] : []), ...(s.keys.length ? [list(s)] : [])];
 }
 
 /* ------------------------------------------------------------ the effects */
@@ -577,7 +724,7 @@ export interface Node {
   ) => unknown;
 }
 
-/** What the panel needs from around it, so that tests can supply it. */
+/** What a root needs from around it, so that tests can supply it. */
 export interface World {
   readonly doc: HostDocument;
   readonly schedule: (draw: () => void) => void;
@@ -585,37 +732,73 @@ export interface World {
   /** Asks `title` with `text`, and calls `yes` on `ok`: core.js's confirmDlg. */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown) => unknown;
   readonly node: Node;
+  /** Where the columns' widths are kept (storage.js's browserStorage). */
+  readonly storage: { get(key: string): string | null; set(key: string, value: string): void };
+}
+
+/** What the view needs beyond a panel: Show all clears its search and filters (narrow.js clearNarrowing). */
+export interface ViewWorld extends World {
+  readonly clearNarrowing: () => void;
 }
 
 /**
- * The row drawn in `box` for `key` (`hash#nth`: the nth drawn row of that track, as lists.js rowsOfKey
- * finds a row), and its menu button. By key, not by index: the state may already hold an Up next the
- * last draw hasn't drawn.
+ * The page as a root last drew it: the keys of its rows and their queue indexes. A row is found on the
+ * page by the queue index it was drawn at (`li[data-at]`), never by its order among the drawn rows: the
+ * state may already hold an Up next, or a narrowing, the last draw hasn't drawn.
  */
-function drawnRow(box: HTMLElement, key: RowKey): { row: HTMLElement; more: HTMLElement } {
-  const cut = key.lastIndexOf("#");
-  const [hash, nth] = [key.slice(0, cut), Number(key.slice(cut + 1))];
-  const row = [...box.querySelectorAll<HTMLElement>(".trow[data-mid]")].filter((r) => r.dataset.mid === hash)[nth];
+type Drawn = Pick<State, "keys" | "ats">;
+
+/** The li drawn in `box` for `key`, and its row: by the queue index the last draw (`drawn`) gave it. */
+function drawnLi(box: HTMLElement, drawn: Drawn | null, key: RowKey): { li: HTMLElement; row: HTMLElement } | null {
+  const i = drawn ? drawn.keys.indexOf(key) : -1;
+  const li = i < 0 ? null : box.querySelector<HTMLElement>('li[data-at="' + drawn!.ats[i] + '"]');
+  const row = li?.querySelector<HTMLElement>(".trow[data-mid]");
+  return li && row ? { li, row } : null;
+}
+
+/** The row drawn in `box` for `key`, and its menu button. */
+function drawnRow(box: HTMLElement, drawn: Drawn | null, key: RowKey): { row: HTMLElement; more: HTMLElement } {
+  const row = drawnLi(box, drawn, key)?.row;
   const more = row?.querySelector<HTMLElement>('button[aria-haspopup="menu"]');
   if (!row || !more) throw new Error("Up next: no row drawn for " + key);
   return { row, more };
 }
 
-/** The heights of the rows drawn in `box`, by key (`hash#nth`, in the order they are drawn): each li's border box. */
-function drawnHeights(box: HTMLElement): Record<RowKey, number> {
-  const rows = [...box.querySelectorAll<HTMLElement>(".trow[data-mid]")];
-  const keys = rowKeys(rows.map((r) => r.dataset.mid ?? ""));
-  return Object.fromEntries(rows.map((r, i) => [keys[i]!, (r.closest("li") ?? r).getBoundingClientRect().height]));
+/** The heights of the rows drawn in `box`, by key: each li's border box. */
+function drawnHeights(box: HTMLElement, drawn: Drawn | null): Record<RowKey, number> {
+  return Object.fromEntries((drawn?.keys ?? []).flatMap((key) => {
+    const found = drawnLi(box, drawn, key);
+    return found ? [[key, found.li.getBoundingClientRect().height]] : [];
+  }));
 }
 
-/** Runs the panel on `box` from `synced`; feed it with the dispatch it returns. */
-export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<Record<string, number>>, world: World): Dispatch<Action> {
+/**
+ * Runs a root of Up next on `box` from `synced`, drawn by `view`. `stop()` draws nothing in `box` at once
+ * (utsikt asks for that when a gesture may be open, before the page empties the box) and drops every
+ * action and draw after it.
+ */
+function mounted(
+  box: HTMLElement,
+  synced: Synced,
+  widths: Readonly<Record<string, number>>,
+  world: World & { readonly clearNarrowing?: () => void },
+  place: Place,
+  view: (s: State) => View<ViewAction>[],
+): { dispatch: Dispatch<ViewAction>; stop: () => void } {
   const { node } = world;
-  return start({ init: initial(synced, widths), update, view }, {
-    mount: (dispatch) => renderer(box, world.doc, dispatch),
+  let gone = false;
+  let drawn: Drawn | null = null;
+  let draw: ((views: View<ViewAction>[]) => void) | null = null;
+  const dispatch = start({ init: initial(synced, widths, place), update, view: (s) => ((drawn = s), view(s)) }, {
+    mount: (dispatch) => {
+      const d = renderer(box, world.doc, (action: ViewAction) => gone || dispatch(action));
+      draw = d;
+      return (views) => gone || d(views);
+    },
     schedule: world.schedule,
     report: world.report,
     run(effect, dispatch) {
+      const act = (action: ViewAction) => gone || dispatch(action);
       const fail = (error: unknown) => world.report(error);
       switch (effect.type) {
         case "edit":
@@ -623,15 +806,15 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
           break;
         case "confirm": {
           const { yes } = effect;
-          world.confirm(effect.title, effect.text, effect.ok, () => dispatch(yes));
+          world.confirm(effect.title, effect.text, effect.ok, () => act(yes));
           break;
         }
         case "menu": {
-          const closed = () => dispatch({ type: "menu-closed", key: effect.key });
+          const closed = () => act({ type: "menu-closed", key: effect.key });
           try {
-            const { row, more } = drawnRow(box, effect.key);
-            const extra = effect.extra.map((e) => [e.icon, e.label, () => dispatch(e.act)] as const);
-            const reopened = () => dispatch({ type: "menu-reopened", key: effect.key });
+            const { row, more } = drawnRow(box, drawn, effect.key);
+            const extra = effect.extra.map((e) => [e.icon, e.label, () => act(e.act)] as const);
+            const reopened = () => act({ type: "menu-reopened", key: effect.key });
             node.menu(effect.compact ? row : more, effect.track, extra, reopened, closed);
           } catch (error) {
             // No menu opened: the row isn't marked open, and the fault is said.
@@ -642,7 +825,7 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
         }
         case "queue": {
           const { key, quick } = effect;
-          const done = effect.busy ? () => dispatch({ type: "quick-done", key, quick }) : () => {};
+          const done = effect.busy ? () => act({ type: "quick-done", key, quick }) : () => {};
           node.queue(quick, effect.track).catch(fail).finally(done);
           break;
         }
@@ -654,19 +837,59 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
           break;
         case "measure": {
           const { when } = effect;
-          const told = () => dispatch({ type: "rows-measured", heights: drawnHeights(box), when });
+          const told = () => act({ type: "rows-measured", heights: drawnHeights(box, drawn), when });
           if (effect.when === "now") told();
           else world.schedule(told); // after the draw the state asked for, which start() scheduled first
           break;
         }
         case "editor":
           try {
-            node.editor(drawnRow(box, effect.key).row, effect.track);
+            node.editor(drawnRow(box, drawn, effect.key).row, effect.track);
           } catch (error) {
             fail(error);
           }
           break;
+        case "save-widths":
+          world.storage.set(widthsKey(LIST_ID), serializeWidths(effect.widths));
+          break;
+        case "show-all":
+          if (world.clearNarrowing) world.clearNarrowing();
+          else fail(new Error("Up next: Show all in a root that narrows nothing"));
+          break;
       }
     },
   });
+  const stop = () => {
+    if (gone) return;
+    draw?.([]);
+    gone = true;
+  };
+  return { dispatch, stop };
+}
+
+/** Runs a full player's panel on `box` from `synced`; feed it with the dispatch it returns. */
+export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<Record<string, number>>, world: World): Dispatch<PanelAction> {
+  return mounted(box, synced, widths, world, "panel", panelView).dispatch;
+}
+
+/**
+ * Runs the `#/queue` view on `box` from `synced`; feed it with the dispatch it returns, tell it the
+ * narrowing with `narrow`, and stop it as the route ends. `narrow` dispatches only a narrowing other than
+ * the one it was given last: every dispatch asks utsikt for a draw, and narrow.js tells the same answer
+ * again on each refresh (a new catalogue), after the view's first draw maybe.
+ */
+export function upNextView(
+  box: HTMLElement,
+  synced: Synced,
+  widths: Readonly<Record<string, number>>,
+  world: ViewWorld,
+): { dispatch: Dispatch<ViewAction>; narrow: (narrow: Narrow) => void; stop: () => void } {
+  const root = mounted(box, synced, widths, world, "view", queueView);
+  let told = ALL;
+  const narrow = (n: Narrow) => {
+    if (sameNarrow(told, n)) return;
+    told = n;
+    root.dispatch({ type: "narrowed", narrow: n });
+  };
+  return { ...root, narrow };
 }

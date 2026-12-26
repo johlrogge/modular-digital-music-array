@@ -387,15 +387,15 @@ Deno.test("a sample whose call changes nothing in its target fails the run, nami
   }
 });
 
-Deno.test("the panel's no-change redraw may change nothing; the view's may not", async () => {
+// The view's edits that change nothing still fail the run: "a sample whose call changes nothing" above.
+Deno.test("a no-change redraw may change nothing in the panels and, on utsikt since #274 S2, in the view", async () => {
   const { node, live } = queueNode();
   try {
     const page = stubPage({ changed: (_, s) => s !== "no-change" });
-    const { env: e, files } = env(page);
-    assertEquals(await rejects(measureNode(e)), "view no-change warm-up 1 of 1 changed nothing in the Up next view (with the closed player's panel redrawing beside it): its call gave no DOM mutation there, so the sample holds no draw of it");
-    const partial = JSON.parse(files.get("upnext-dom-T-partial.json")!) as { series: { target: string; scenario: string }[] };
-    assertEquals(partial.series[0].target + " " + partial.series[0].scenario, "panel no-change");
-    assertEquals(live.queue, SAVED);
+    const { env: e } = env(page);
+    const result = await measureNode(e);
+    const noChange = result!.series.filter((s) => s.scenario === "no-change" && s.rows === 4).map((s) => s.target);
+    assertEquals([noChange, live.queue], [["panel", "closed-panel", "view"], SAVED]);
   } finally {
     node.restore();
   }

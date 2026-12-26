@@ -418,9 +418,10 @@ Deno.test("a view sample holds the closed panel's redraw: it ran, in a frame cal
     const label = panel.querySelector(".q-label")!;
     const drawn = label.textContent;
     (label.firstChild as Any).data = "drawn before the change";
-    // Read the panel as the sample ends: nothing runs between its end and this.
+    // Read the panel as the sample ends: nothing runs between its end and this. The view is on utsikt
+    // (#274, S2): its no-change redraw reconciles to the same nodes, so it changed nothing there.
     const [d, panelLabel] = await until(probe.noChange().then((d) => [d, label.textContent] as const));
-    assertEquals([d.changed, d.framed, panelLabel], [true, true, drawn]);
+    assertEquals([d.changed, d.framed, panelLabel], [false, true, drawn]);
     assertEquals(player.classList.contains("open"), false);
   });
 });

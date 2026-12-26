@@ -266,11 +266,11 @@ Deno.test("the closed panel alone is the panel with the player closed, on a rout
   assertEquals(Object.keys(PLANS["closed-panel"].notApplicable), ["first-draw", "alt-move"]);
 });
 
-Deno.test("the view is the queue route with the closed panel beside it, as a user on #/queue gets it, with all four scenarios, each of which must change it", () => {
+Deno.test("the view is the queue route with the closed panel beside it, as a user on #/queue gets it, with all four scenarios, each but its no-change redraw (utsikt's, since S2) required to change it", () => {
   assertEquals(PLANS.view.place, { route: "#/queue", region: "#view", rows: "#view .qview", player: "closed", shown: true, queueView: true });
   assertEquals(PLANS.view.name.includes("closed player's panel"), true);
   assertEquals(PLANS.view.scenarios, SCENARIOS);
-  assertEquals(PLANS.view.mayStayUnchanged, []);
+  assertEquals(PLANS.view.mayStayUnchanged, ["no-change"]);
 });
 
 Deno.test("a sample is named by its target, its scenario and which sample or warm-up it is", () => {

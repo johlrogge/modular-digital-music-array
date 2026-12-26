@@ -125,3 +125,11 @@ utsikt v0.21.0, memo on Up next's rows, one draw per edit, the sync per drawn ro
 | view (DOM) one-row | 101–211 → 82–117 | 363–1,550 → 363–379 |
 
 The panel's no-change is under 16 ms; its edits are 1–10 ms over it at cpu 1, the rest being the changed row's layout and paint (as profiled). 10,000 rows now cost about what 967 do (a few ms more on an edit). No fast samples; two slow tails at cpu 1.
+
+## S2.1 built (2026-12-26, `feature/upnext-view`, utsikt v0.22.0, not merged)
+
+The `#/queue` view is a second root of `upNext.ts` (ADR-071, Proposed): `queueView` draws Now playing, the count, the filter bar and the rows, paged by 60; the narrowing (all, matched, failed) is a field of its state, and reordering is off while it narrows. The header and its column resizers are `columnHead.ts` (utsikt's separator), for the panel too, where the compact layout hides them. queue.js feeds every mounted root from one snapshot; the `[data-qcount]` pills are found once. A row is found on the page by the queue index the root last drew it at (`li[data-at]`). Left in the DOM world:
+
+- the topbar, narrow.js's bar above the view, and Recently played below it (S3);
+- lists.js's `rowNav` moving the focus between utsikt rows (S2.2);
+- a drag near the page's top or bottom edge on `#/queue` no longer scrolls the page: utsikt's `autoscroll` scrolls an element, and the document scrolls there. It needs the same thing from utsikt as windowing's option (b), a window that follows the page's scroll.
