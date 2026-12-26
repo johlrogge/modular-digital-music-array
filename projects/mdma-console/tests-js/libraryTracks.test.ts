@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The library's Tracks tab (#274 S3.3) on an in-memory page (fakeBrowser.ts) behind a faked node:
-// views.js's route, drawn by core.js's router, with libraryTracks.ts's utsikt root for the rows,
+// views.js's route, drawn by core.js's router, with rowPane.ts's utsikt pane for the rows (libraryTracks.ts),
 // narrow.js's bar above them and lists.js's bulk bar while narrowed. Everything happens through the
 // page's own wiring: the router, the player, tracks and marks events, the bar's answers, clicks and keys.
 // The rows are found as the library harness (measure/library.ts) finds them.
@@ -192,7 +192,7 @@ test("a search that fails shows no rows, never the unnarrowed ones, and says why
   const busy = note();
   await searched("fails500", { status: 500, body: {} });
   assertEquals([offline, busy, note()], [
-    ["Search unavailableThe node did not answer.", 0, null],
+    ["Search unavailableThe node did not answer. Try again in a moment.", 0, null],
     "Search unavailableThe node can't do that right now. Try again in a moment.",
     "Search unavailableThe node hit a problem. Try again in a moment.",
   ]);
@@ -214,14 +214,14 @@ Deno.test("the library's note: a failed search first, then no catalogue, then no
   assertEquals(
     [
       libraryNote(shown),
-      libraryNote({ ...shown, failed: "The node did not answer.", catalogue: false, shown: 0 }),
+      libraryNote({ ...shown, failed: "The node did not answer. Try again in a moment.", catalogue: false, shown: 0 }),
       libraryNote({ ...shown, catalogue: false, shown: 0, filters: 2 }),
       libraryNote({ ...shown, shown: 0, filters: 2 }),
       libraryNote({ ...shown, shown: 0 }),
     ],
     [
       null,
-      ["Search unavailable", "The node did not answer."],
+      ["Search unavailable", "The node did not answer. Try again in a moment."],
       ["No music yet", "Your library is empty or still loading."],
       ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."],
       ["No matches", "Check the spelling, or try another tab: the counts show where your words were found."],

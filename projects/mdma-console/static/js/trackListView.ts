@@ -2,8 +2,8 @@
 // every row, list and column action, the view of the list (the header, the rows, the foot), and the
 // effects every list shares (the menu, the queue and mark requests, the preview, the editor, keeping
 // the widths, the sort) with their runner. Up next's panels and view (upNext.ts), Recently played
-// (recentlyPlayed.ts) and the library's Tracks tab (libraryTracks.ts) are roots of it; the other lists
-// follow in S3.
+// (recentlyPlayed.ts) and the pages' lists (rowPane.ts: the library's Tracks tab, Marked, an album, an artist,
+// a playlist) are roots of it; the workbench follows in S4.
 //
 // A sorted list (Order "sorted") is given its items in the store's sort by its owner, and draws a header
 // whose labels sort (columnHead.ts): a click gives the `sort` effect, which sorts the store (the world's

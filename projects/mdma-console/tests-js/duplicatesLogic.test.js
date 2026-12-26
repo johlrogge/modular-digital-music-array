@@ -288,7 +288,7 @@ Deno.test("each group's result: merged, changed meanwhile, refused with the stat
   same(failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } }), { kind: "silent", copies: 0, text: "Night Drive – Kessler: The node did not answer in time; it may still be merging." });
   same(failedOutcome(step, { status: 503, body: { error: "Timed out" } }).kind, "silent");
   same(failedOutcome(step, { status: 0 }).kind, "silent");
-  same(failedOutcome(step, { status: 503, body: { error: "Gateway not available" } }), { kind: "unsent", copies: 0, text: "Night Drive – Kessler: Couldn't merge: Gateway not available" });
+  same(failedOutcome(step, { status: 503, body: { error: "Gateway not available" } }), { kind: "unsent", copies: 0, text: "Night Drive – Kessler: Couldn't merge: Gateway not available. Try again in a moment." });
 });
 
 Deno.test("a run goes on after 409 and 422 and stops when the node does not answer, counting what was not tried", () => {
@@ -365,7 +365,7 @@ Deno.test("a typed refusal is the library's statement, and the list is refreshed
 });
 
 Deno.test("a merge that did nothing says the library's errors", () => {
-  same(mergeFailText(failed(merge.failed)), "Couldn't merge: " + merge.failed.body.error);
+  same(mergeFailText(failed(merge.failed)), "Couldn't merge: " + merge.failed.body.error + ". Try again in a moment.");
 });
 
 Deno.test("a purged copy or a fact from a newer mdma says the node's sentence", () => {
@@ -378,5 +378,5 @@ Deno.test("no answer in time may still be merging, for one group and for all; no
   same(mergeFailText({ status: 502, body: { error: "library service unreachable: Timed out" } }), maybe);
   same(mergeFailText({ status: 503, body: { error: "Timed out" } }), maybe);
   same(mergeFailText({ status: 0 }), maybe);
-  same(mergeFailText({ status: 503, body: { error: "Gateway not available" } }), "Couldn't merge: Gateway not available");
+  same(mergeFailText({ status: 503, body: { error: "Gateway not available" } }), "Couldn't merge: Gateway not available. Try again in a moment.");
 });

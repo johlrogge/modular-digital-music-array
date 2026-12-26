@@ -106,7 +106,7 @@ Deno.test("the track bin's refusals in words", () => {
   same(trackBinWhy(apiError(409, { error: "x", reason: "busy" })), "The library is busy; try again in a moment.");
   same(trackBinWhy(apiError(404, { error: "no such track" })), "That track is no longer in the library.");
   same(trackBinWhy(apiError(422, { error: "abc is not a full track hash" })), "abc is not a full track hash");
-  same(trackBinWhy(apiError(0, { error: "offline" })), "The node did not answer.");
+  same(trackBinWhy(apiError(0, { error: "offline" })), "The node did not answer. Try again in a moment.");
 });
 
 Deno.test("the recordings section is not running only when the node's sources say so; a failed read is a failure", () => {

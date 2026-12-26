@@ -75,7 +75,7 @@ Deno.test("bin: a failed bin says why and offers no Undo", async () => {
   const toast = fakeToast();
   const ok = await binWithUndo({ ...PLAYLIST, toast, bin: async () => Promise.reject(apiError(0)), restore: async () => ({}) });
   same(ok, false);
-  same(toast.said(), ["Couldn't delete: The node did not answer."]);
+  same(toast.said(), ["Couldn't delete: The node did not answer. Try again in a moment."]);
   same(toast.last().act, undefined);
 });
 
@@ -113,7 +113,7 @@ Deno.test("restore: a refusal with a reason says it, even on a 409", async () =>
 Deno.test("restore: any other failure says why, with the caller's words for a status", async () => {
   const own = { 404: "That is no longer in the bin" };
   same(await runRestore(async () => Promise.reject(apiError(404)), { own }), { kind: "failed", text: "That is no longer in the bin" });
-  same(await runRestore(async () => Promise.reject(apiError(0))), { kind: "failed", text: "Couldn't restore: The node did not answer." });
+  same(await runRestore(async () => Promise.reject(apiError(0))), { kind: "failed", text: "Couldn't restore: The node did not answer. Try again in a moment." });
 });
 
 Deno.test("bin: Undo toasts a taken name with the caller's action", async () => {
@@ -179,7 +179,7 @@ Deno.test("irreversible: a failure says why, and after still runs", async () => 
   const after = [];
   confirmIrreversible({ confirm, toast, title: "Empty?", what: "x", okLabel: "Empty", failWhat: "empty the bin", perform: async () => Promise.reject(apiError(0)), after: () => after.push(1) });
   await confirm.accept();
-  same(toast.said(), ["Couldn't empty the bin: The node did not answer."]);
+  same(toast.said(), ["Couldn't empty the bin: The node did not answer. Try again in a moment."]);
   same(after, [1]);
 });
 

@@ -584,7 +584,7 @@ Deno.test("narrow.js's states are the view's narrowing: all, the server's set wi
   const matched = narrowOf({ kind: "matched", data: set }, ctx) as { kind: string; set: unknown; filters: number };
   assertEquals(
     [narrowOf({ kind: "all" }, ctx), [matched.kind, matched.set === set, matched.filters], narrowOf({ kind: "failed", error: { status: 0 } }, ctx)],
-    [{ kind: "all" }, ["matched", true, 2], { kind: "failed", reason: "The node did not answer." }],
+    [{ kind: "all" }, ["matched", true, 2], { kind: "failed", reason: "The node did not answer. Try again in a moment." }],
   );
   // A lookup that answers more than the set (the library's) says where the set is in its answer.
   const library = narrowOf({ kind: "matched", data: { tracks: set, playlists: null } }, ctx, (data) => (data as { tracks: Set<string> }).tracks) as { set: unknown };

@@ -36,7 +36,7 @@ const views = await import("../static/js/views.js");
 const collections = await import("../static/js/collections.js");
 const playlist = await import("../static/js/playlist.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
-const { paneNote } = await import("../static/js/rowPane.ts");
+const { paneNote, sortedHashes } = await import("../static/js/rowPane.ts");
 core.init();
 lists.init();
 views.init();
@@ -372,25 +372,147 @@ test("an empty playlist says so with a link back, and a playlist that fails to l
   ]);
 });
 
-Deno.test("a pane's note: the page's own with no tracks, else the library's rule with the page's words for no match", () => {
+Deno.test("a pane's note, as the library's: a failed search first, then the page's own with no tracks, then the filters' or the page's words", () => {
   const none: readonly [string, string] = ["Nothing here matches", "Clear the text or the filters."];
   const missing = ["Album not found", "There is none.", { href: "#/library", text: "Back" }] as const;
   const s = (items: string[], narrow: unknown, matched: number) => ({ items, narrow, matched, missing, none }) as unknown as Parameters<typeof paneNote>[0];
   assertEquals(
     [
       paneNote(s([], { kind: "failed", reason: "The node did not answer." }, 0)),
+      paneNote(s([], { kind: "all" }, 0)),
       paneNote(s([A], { kind: "all" }, 1)),
       paneNote(s([A], { kind: "matched", set: new Set(), filters: 0 }, 0)),
       paneNote(s([A], { kind: "matched", set: new Set(), filters: 1 }, 0)),
       paneNote(s([A], { kind: "failed", reason: "The node did not answer." }, 0)),
     ],
     [
+      ["Search unavailable", "The node did not answer."],
       missing,
       null,
       none,
       ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."],
       ["Search unavailable", "The node did not answer."],
     ],
+  );
+});
+
+/* ------------------------------------------------------------ retry advice, the sort and read-only */
+
+const AGAIN = " Try again in a moment.";
+
+test("a playlist that fails to load advises trying again only when it can help: no answer, 503, 5xx in the node's words or not", async () => {
+  const said: Record<string, string | null> = {};
+  const answers: Record<string, Answer> = {
+    offline: "offline",
+    busy: { status: 503, body: { error: "library restarting" } },
+    broke: { status: 500, body: {} },
+    words: { status: 502, body: { error: "library unreachable" } },
+    refused: { status: 400, body: { error: "bad playlist name" } },
+    forbidden: { status: 403, body: {} },
+  };
+  for (const [name, answer] of Object.entries(answers)) {
+    node.answers["GET /api/playlists/" + name] = answer;
+    await go("#/playlist/" + name);
+    said[name] = note();
+  }
+  const failed = (why: string) => "Couldn't load this playlist" + why + " Back to Library";
+  assertEquals(said, {
+    offline: failed("The node did not answer." + AGAIN),
+    busy: failed("The node can't do that right now." + AGAIN),
+    broke: failed("The node hit a problem." + AGAIN),
+    words: failed("library unreachable." + AGAIN),
+    refused: failed("bad playlist name"),
+    forbidden: failed("The node refused that."),
+  });
+});
+
+test("a search that fails advises trying again only when it can help, once", async () => {
+  await go("#/marked");
+  const said: string[] = [];
+  const answers: [string, Answer][] = [
+    ["retryoffline", "offline"],
+    ["retry503", { status: 503, body: {} }],
+    ["retry500", { status: 500, body: {} }],
+    ["retrywords", { status: 500, body: { error: "index locked" } }],
+    ["retry400", { status: 400, body: { error: "bad query" } }],
+  ];
+  for (const [text, answer] of answers) {
+    await searched("marked", text, answer);
+    said.push(note()!);
+  }
+  assertEquals(said, [
+    "Search unavailableThe node did not answer." + AGAIN,
+    "Search unavailableThe node can't do that right now." + AGAIN,
+    "Search unavailableThe node hit a problem." + AGAIN,
+    "Search unavailableindex locked." + AGAIN,
+    "Search unavailablebad query",
+  ]);
+});
+
+/** Four tracks by energy A B C D, each liked, on the artist's album. */
+const ENERGIES = FOUR.map((t, i) => ({ ...t, energy: i + 1, marks: ["liked"] }));
+
+for (const [page, route] of [["Marked", "#/marked"], ["an artist page", "#/artist/Artist"]]) {
+  test("Set energy re-orders " + page + " sorted by energy, and a player event after it changes no node", async () => {
+    catalogue(ENERGIES);
+    store.sort = { by: "energy", dir: "asc" };
+    await go(route!);
+    const before = rows().map((r) => r[1]);
+    node.answers["POST /api/energy"] = { status: 200, body: { changed: [A], tracks: [{ ...ENERGIES[0]!, energy: 9 }] } };
+    await core.actions.setEnergy([ENERGIES[0]!], 9, "Delta");
+    await drawn();
+    const after = rows().map((r) => r[1]);
+    const changed = recorded();
+    core.emit("player");
+    await drawn();
+    assertEquals([before, after, changed], [[A, B, C, D], [B, C, D, A], []]);
+  });
+}
+
+test("a marks event that moves no sort key sorts nothing and asks the bar nothing: it feeds the root, and only its row is drawn", async () => {
+  catalogue(ENERGIES);
+  store.sort = { by: "energy", dir: "asc" };
+  await go("#/artist/Artist");
+  await searched("artist", "nokeymoves", { status: 200, body: [A, B, C, D] });
+  const hashes = sortedHashes();
+  const row = rowOf(B);
+  const changed = recorded();
+  node.sent.splice(0);
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...ENERGIES[1]!, marks: [] }] } };
+  await core.actions.unmark(B, "Charlie", "liked");
+  await drawn();
+  const gets = node.sent.filter((s) => s.method === "GET").map((s) => s.path);
+  assertEquals(
+    [sortedHashes() === hashes, gets, rows().map((r) => r[1]), changed.length > 0, changed.every((n) => row.contains(n))],
+    [true, [], [A, B, C, D], true, true],
+  );
+});
+
+test("the playlist page is read-only: no drag handle, Alt+Down moves nothing, and a swipe to the right queues the line's track last", async () => {
+  node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX };
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [B], previous: [] } };
+  await go("#/playlist/Mix");
+  const handles = viewRoot.querySelectorAll("ul.trows .handle").length;
+  const first = viewRoot.querySelector('li[data-at="0"] .trow')!;
+  first.focus();
+  doc.animate();
+  doc.press("ArrowDown", { altKey: true });
+  await drawn();
+  const moved = [node.posts().length, rows()];
+  const touch = (x: number) => ({ pointerType: "touch", pointerId: 7, clientX: x, clientY: 20 });
+  const row = rowOf(B);
+  row.pointer("pointerdown", touch(100));
+  doc.animate();
+  row.pointer("pointermove", touch(150));
+  doc.animate();
+  row.pointer("pointermove", touch(300));
+  doc.animate();
+  const hint = row.closest("li")!.querySelector(".swipe")!.textContent;
+  row.pointer("pointerup", touch(300));
+  await drawn();
+  assertEquals(
+    [handles, moved, hint, node.posts().map((s) => [s.path, s.body]), rows()],
+    [0, [0, [["0", A], ["2", B], ["3", A]]], "Queue last", [["/api/queue", { action: "last", hashes: [B] }]], [["0", A], ["2", B], ["3", A]]],
   );
 });
 

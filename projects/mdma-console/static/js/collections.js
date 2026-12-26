@@ -108,7 +108,7 @@ function viewAlbum(root, params) {
       kind: ALBUM_KIND,
       instance: name,
       placeholder: "Filter this album",
-      tracks: () => albumTracks(name),
+      rows: { order: "own", tracks: () => albumTracks(name) },
       empty: { missing: missing("Album", name), none: NONE },
     },
   });
@@ -149,7 +149,7 @@ function viewArtist(root, params) {
       kind: ARTIST_KIND,
       instance: name,
       placeholder: "Filter this artist",
-      tracks: () => catalogue().filter((t) => t.artist === name),
+      rows: { order: "sorted", keep: (t) => t.artist === name },
       above: artistAbove,
       empty: { missing: missing("Artist", name), none: NONE },
     },

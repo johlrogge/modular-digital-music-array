@@ -210,7 +210,7 @@ Deno.test("bandcamp line: an unavailable source is not running", () => {
 });
 
 Deno.test("bandcamp line: any other failure says why, as every view does", () => {
-  eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer.");
+  eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer. Try again in a moment.");
   eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem. Try again in a moment.");
   eq(bandcampLine(null, { status: 404, body: null, message: "HTTP 404" }), "That is no longer there.");
 });
@@ -257,7 +257,7 @@ Deno.test("upload row: a refusal carries the node's reason, not a transport erro
   const row = uploadRow("b.txt", { error: { status: 415, body: { error: "the name is not that of an audio file the library takes" } } });
   eq(JSON.stringify(row), JSON.stringify({ name: "b.txt", ok: false, text: "the name is not that of an audio file the library takes" }));
   eq(uploadRow("big.flac", { error: { status: 413, body: { error: "a file may have at most 4294967296 bytes" } } }).text, "a file may have at most 4294967296 bytes");
-  eq(uploadRow("a.flac", { error: { status: 0, body: { error: "offline" } } }).text, "The node did not answer.");
+  eq(uploadRow("a.flac", { error: { status: 0, body: { error: "offline" } } }).text, "The node did not answer. Try again in a moment.");
 });
 
 Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {

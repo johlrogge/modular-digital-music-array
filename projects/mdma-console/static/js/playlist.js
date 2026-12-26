@@ -388,7 +388,7 @@ function drawPlaylist(root, name, state, page, act) {
       kind: PLAYLIST_KIND,
       instance: name,
       placeholder: "Filter this playlist",
-      tracks: () => rowsOf(state.entries),
+      rows: { order: "own", tracks: () => rowsOf(state.entries) },
       empty: { missing: notes(name, state)[state.status], none: NONE },
     },
   });

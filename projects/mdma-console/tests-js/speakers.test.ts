@@ -75,7 +75,7 @@ Deno.test("speakers: a failed load says why and Try again loads again", async ()
     const p = page();
     await settle();
     p.draw();
-    assertEquals(p.body.text, "Couldn't load speakersThe node did not answer.Try again");
+    assertEquals(p.body.text, "Couldn't load speakersThe node did not answer. Try again in a moment.Try again");
     node.answers["GET /player/audio-outputs"] = LISTING["GET /player/audio-outputs"]!;
     p.body.all("button").find((b) => b.text === "Try again")!.fire("click");
     p.draw();
@@ -125,7 +125,7 @@ Deno.test("speakers: a refusal leaves the old speaker pressed, the focus on the 
     assertEquals(p.busy(), null);
     assertEquals(p.doc.activeElement === other, true);
     assertEquals(p.buttons()[1] === other, true);
-    assertEquals(p.said, ["Couldn't switch to alsa_b: no such device"]);
+    assertEquals(p.said, ["Couldn't switch to alsa_b: no such device. Try again in a moment."]);
     assertEquals(p.reports(), []);
   } finally {
     node.restore();
@@ -220,7 +220,7 @@ Deno.test("update: chosen starts one switch, and only switched changes the curre
   const chosen = update(ready(), { type: "chosen", speaker: B });
   assertEquals(chosen, { state: ready(B), effects: [{ type: "switch", speaker: B }] });
   const refused = update(chosen.state, { type: "refused", error: { status: 500, body: { error: "no such device" } } });
-  assertEquals(refused, { state: ready(), effects: [{ type: "say", text: "Couldn't switch to alsa_b: no such device" }] });
+  assertEquals(refused, { state: ready(), effects: [{ type: "say", text: "Couldn't switch to alsa_b: no such device. Try again in a moment." }] });
   const switched = update(chosen.state, { type: "switched" });
   assertEquals(switched.state, { ...ready(), current: "alsa_b" });
 });

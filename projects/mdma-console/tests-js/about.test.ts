@@ -111,7 +111,7 @@ Deno.test("about: a failed Bandcamp status says why", async () => {
   try {
     const p = page();
     await p.after();
-    assertEquals(p.bandcamp(), "The node did not answer.");
+    assertEquals(p.bandcamp(), "The node did not answer. Try again in a moment.");
     assertEquals(p.facts().slice(0, 2), ["Node: mdma-stage2", "Console version: 0.67.1"]);
     assertEquals(p.reports(), []);
   } finally {
@@ -193,7 +193,7 @@ Deno.test("update: init asks Bandcamp and the extensions", () => {
 Deno.test("update: each answer sets its own line and starts nothing", () => {
   const steps: [Action, Partial<State>][] = [
     [{ type: "bandcampRead", status: { connected: false } }, { bandcamp: "Bandcamp is not running" }],
-    [{ type: "bandcampFailed", error: { status: 0 } }, { bandcamp: "The node did not answer." }],
+    [{ type: "bandcampFailed", error: { status: 0 } }, { bandcamp: "The node did not answer. Try again in a moment." }],
     [{ type: "brokenRead", lines: ["a: b"] }, { broken: ["a: b"] }],
   ];
   for (const [action, changed] of steps) {
