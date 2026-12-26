@@ -113,3 +113,7 @@ After the 1135 review, and Joakim's 1149 (same branch, 2026-12-26):
   - A Wipe all refused because the scan failed (for example, a drive with no identity) now shows the scan's reason as its notice, not "the drives changed".
   - Stage 2 binds Wipe all to the user's fingerprint as well (`wipe_all_fingerprint` in the config). It checks it when planning and in `apply` before any change; each step then rechecks its own drive's contents and identity.
   - The identity is read only with each table (the `NvmeDrive` field is gone).
+
+## S3 merged into `feature/beacon-profiles` (2026-12-26, 98127ae2)
+
+Left for later, from the last review: `decide_writes` reads the drives again, apart from the scan `check_wipe_all` just compared, so a change in the microseconds between those two reads would become the decided state. Deriving the steps from that same scan closes it; not reachable today (no hot-plug, no other writer). For S4 on stage2 (Joakim's yes needed): a read-only `cat /sys/block/nvme0n1/wwid`, the INSTALL lines in the provisioning log, and the two xbps exit statuses noted above.
