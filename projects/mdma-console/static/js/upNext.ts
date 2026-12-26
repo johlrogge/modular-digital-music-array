@@ -20,7 +20,6 @@ import { reorderAllowed } from "./trackListLogic.js";
 import type { ColAct } from "./columnHead.js";
 import type { TrackIn } from "./trackRow.js";
 import {
-  AUTOSCROLL_EDGE,
   type ListBaseAction,
   type ListEffect,
   listInitial,
@@ -41,7 +40,7 @@ import {
   trackAt,
 } from "./trackListView.js";
 
-export { narrowOf, type Narrow, PAGE } from "./trackListView.js";
+export { narrowOf, type Narrow } from "./trackListView.js";
 
 /** The list's preset (trackListLogic.js) and the key its column widths are kept under. */
 export const LIST_ID = "queue";
@@ -60,7 +59,7 @@ const kind = (scrolls: ListKind["scrolls"]): ListKind =>
     order: { kind: "own", reorder: true },
     scrolls,
   });
-/** The panel's list scrolls in the panel's scroller (panelView); the view's with the page. */
+/** The panel's list scrolls itself, in the height the panel leaves it (panelView); the view's with the page. */
 const KINDS: Readonly<Record<Place, ListKind>> = { panel: kind("self"), view: kind("page") };
 
 /** What the panel reads from the store: queue.js reads it on each event. Its items are Up next, as the store has it. */
@@ -111,8 +110,9 @@ export type Effect =
   | { readonly type: "show-all" }
   | Exclude<ListEffect<Action>, { readonly type: "moved" | "quick" }>;
 
-export function initial(synced: Synced, widths: Readonly<Record<string, number>>, place: Place = "panel"): Step<State, Effect> {
-  const list = listInitial(synced, widths, KINDS[place]) as ListState & Pick<State, "items" | "rows">;
+/** A root of Up next drawn at `place`, its rows as high as the root font size `rem` (px) makes them. */
+export function initial(synced: Synced, widths: Readonly<Record<string, number>>, place: Place, rem: number): Step<State, Effect> {
+  const list = listInitial(synced, widths, KINDS[place], rem) as ListState & Pick<State, "items" | "rows">;
   return { state: { ...list, place, nowCoverFailed: null }, effects: [] };
 }
 
@@ -213,17 +213,13 @@ function countLabel(s: State): View<ViewAction> {
 
 const nothingQueued = () => note<ViewAction>("Nothing queued", "Open any track and choose Queue next or Queue last.");
 
-/** A full player's Up next: its count and its list, in the panel's scroller. */
+/**
+ * A full player's Up next: its count, then its list in the height left under it, whose rows scroll in
+ * their own `ul`, with the list's foot under them (app.css `.q-body`). The box is drawn here, since the
+ * panel's root, [data-queue], is display:contents.
+ */
 export function panelView(s: State): View<ViewAction>[] {
-  // The panel's scroller is drawn here (its root, [data-queue], is display:contents), so that it can
-  // scroll itself near its edges while a drag lasts.
-  const scroller = (...kids: View<ViewAction>[]): View<ViewAction>[] => [
-    v("div", {
-      class: "q-scroll",
-      autoscroll: s.drag ? { edge: AUTOSCROLL_EDGE, scrolled: (by) => ({ type: "drag-scrolled", by }) } : undefined,
-    }, ...kids),
-  ];
-  return scroller(countLabel(s), s.items.length ? listView<ViewAction>(s) : nothingQueued());
+  return [v("div", { class: "q-body" }, countLabel(s), s.items.length ? listView<ViewAction>(s) : nothingQueued())];
 }
 
 /** What plays, above the view's Up next, while something does. */
@@ -263,7 +259,7 @@ function filterBar(s: State): View<ViewAction> {
 export function queueView(s: State): View<ViewAction>[] {
   const head = [...nowPlaying(s), countLabel(s)];
   if (!s.items.length) return [...head, nothingQueued()];
-  return [...head, ...(narrowed(s) ? [filterBar(s)] : []), ...(s.keys.length ? [listView<ViewAction>(s)] : [])];
+  return [...head, ...(narrowed(s) ? [filterBar(s)] : []), ...(s.matched ? [listView<ViewAction>(s)] : [])];
 }
 
 /* ------------------------------------------------------------ the effects */
@@ -294,7 +290,7 @@ function mounted(
   place: Place,
   view: (s: State) => View<ViewAction>[],
 ): { dispatch: Dispatch<ViewAction>; stop: () => void } {
-  return mountList<State, ViewAction, Effect>(box, { init: initial(synced, widths, place), update, view }, world, (effect, act) => {
+  return mountList<State, ViewAction, Effect>(box, { init: initial(synced, widths, place, world.remPx()), update, view }, world, (effect, act) => {
     switch (effect.type) {
       case "edit":
         world.node.edit(effect.expect, effect.next, effect.label).catch(world.report);

@@ -162,7 +162,7 @@ export class El extends FakeElement {
     this.#changed();
   }
   /** The computed style a test gives it (getComputedStyle answers it): a shown block box unless a test says otherwise. */
-  computedStyle: { display: string; visibility: string } = { display: "block", visibility: "visible" };
+  computedStyle: { display: string; visibility: string; fontSize?: string } = { display: "block", visibility: "visible" };
   /** Nothing is styled here: shown, unless a test says otherwise. */
   checkVisibility(_options?: { visibilityProperty?: boolean; opacityProperty?: boolean }): boolean {
     return true;
@@ -219,6 +219,8 @@ export class El extends FakeElement {
 
 export class Browser extends FakeDocument {
   readonly body: El = new El(this, "body");
+  /** The root element: its font size is a browser's default, 16px, unless a test says otherwise (a larger text size). */
+  readonly documentElement: El = Object.assign(new El(this, "html"), { computedStyle: { display: "block", visibility: "visible", fontSize: "16px" } });
   /** What the page asked requestAnimationFrame for; utsikt's own `frame` and `tick` (autoscroll) are dom.ts's. */
   readonly animations: (() => void)[] = [];
   readonly watchers = new Set<() => void>();

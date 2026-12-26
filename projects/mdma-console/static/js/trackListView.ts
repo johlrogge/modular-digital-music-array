@@ -15,11 +15,18 @@
 // filters the items, so a row's `at` stays its index in the whole list; while it narrows, reordering is
 // off. A row is found on the page by that index (`li[data-at]`), never by its order among the drawn rows.
 //
-// A drag on a row's handle reorders, as utsikt's README "Drag to reorder" does it, but the rows' heights
-// are read as the drag begins (and again when the drawn rows change under it), not watched: a watch on
-// every row made each new row's first size report a second draw of every edit. The drop place is worked
-// out from them and the pointer, never stored; the dragged row is a gesture (Esc cancels it), and the
-// row moves on letting go.
+// Every list is windowed (#274 S3.2, utsikt's "Long lists"): only the rows near what is seen are drawn,
+// with a gap in the place of the rest, every row one height for its layout (trackListLogic.js rowPx: wide,
+// or compact at two lines, from the root font size). `windowOf(s)` is the one place the window is worked
+// out, from the state alone: the update draws the rows it gives (rowsOf), and the view lays them out with
+// utsikt's `windowed`, so both draw the same ones. What is seen comes from where the list scrolls
+// (ListKind.scrolls): the window, for a list in a page that scrolls (`watch.viewport`), or the list's own
+// `ul`, its height from `watch.resized` and its top from its `scroll`.
+//
+// A drag on a row's handle reorders, as utsikt's README "Drag to reorder" does it. Every row is one
+// height, so the drop place is arithmetic: the dragged row's place moved by how far the pointer went and
+// the list scrolled under it (`drag-scrolled`), in rows. It is never stored; the dragged row is a gesture
+// (Esc cancels it), and the row moves on letting go.
 //
 // The drawn rows are in the state, worked out by `listUpdate` (rowsOf): a row stays the same object until
 // something it shows changes, and the list it is drawn in too (listOf), so a one-row change draws that
@@ -27,21 +34,23 @@
 //
 // The focus is the state's (utsikt's "Focus from the state"): a row key gives `row-step`, the update moves
 // the Tab stop and counts the ask, and the row it went to carries the count (RowIn.focusAsk), so the draw
-// focuses it and scrolls it into view. Only a step's row carries it. A step down past the drawn page draws
-// the next one and asks once it is drawn, since utsikt focuses no row a draw creates; End goes to the last
-// drawn row. Not here yet: windowed rows (S3.2).
+// focuses it and scrolls it into view. Only a step's row carries it. A row a step goes to that isn't
+// drawn is drawn by the step, and takes the focus as the draw creates it (utsikt v0.25.0), so Home, End,
+// PageUp and PageDown reach the list's real ends and pages. Kept drawn wherever the window is (windowOf):
+// the Tab stop, so the focus never leaves the page with a row scrolled away; the dragged row, whose handle
+// holds the pointer; the row whose menu is open, the menu's anchor; and the swiped row, which holds the finger.
 import { type Dispatch, start, type Step } from "./ui/app.js";
 import { type HostDocument, renderer } from "./ui/reconcile.js";
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
+import { type Window, windowed } from "./ui/windowed.js";
 import { plural } from "./format.js";
 import { LIKED, placeholderTrack } from "./logic.js";
 import { playedText } from "./historyLogic.js";
-import { actionsPxFor, columnsFor, gridTemplate, isCompact, reorderAllowed, serializeWidths, stepTarget, visibleColumns, widthsKey } from "./trackListLogic.js";
+import { actionsPxFor, columnsFor, gridTemplate, isCompact, reorderAllowed, rowPx, serializeWidths, stepTarget, visibleColumns, widthsKey } from "./trackListLogic.js";
 import { type ColAct, type Cols, colsUpdate, columnHead, emptyCols } from "./columnHead.js";
 import {
   type Drag,
   dragBegan,
-  dropAt,
   focusable,
   type ListAct,
   type ListCtx,
@@ -50,7 +59,6 @@ import {
   type RowIn,
   type RowKey,
   rowIn,
-  rowKeys,
   type RowMarks,
   type RowPlayer,
   type RowStep,
@@ -72,8 +80,8 @@ import {
 } from "./trackRow.js";
 import type { ApiTrack } from "../../types/api.d.ts";
 
-/** How many rows are drawn at first, and how many more each time the end of the list comes into view. */
-export const PAGE = 60;
+/** How far beyond each edge of what is seen rows are drawn, in rows. */
+const OVERSCAN_ROWS = 4;
 /** Why a list that reorders doesn't while narrowed: the handle's hint and the filter bar's. */
 export const REORDER_HINT = "Reordering is off while filtered";
 /** How near the scroller's top or bottom (the window's, for a list in the page) a drag scrolls it, in px. */
@@ -107,7 +115,10 @@ export interface ListKind {
   /** The swipe's action: Queue last, or the owner's (a `quick` effect). */
   readonly quick: { readonly label: string; readonly icon: string; readonly dir: "left" | "right"; readonly does: "queue-last" | "owner" };
   readonly order: Order;
-  /** Where the list scrolls: its own scroller (a panel's), or with the page, whose edges a drag scrolls. */
+  /**
+   * Where the list scrolls: in its own `ul` (a panel's), which a drag scrolls near its edges, or with
+   * the page, whose window a drag scrolls near the viewport's edges.
+   */
   readonly scrolls: "self" | "page";
 }
 
@@ -153,25 +164,36 @@ const sameNarrow = (a: Narrow, b: Narrow) => a.kind === b.kind && (a.kind !== "m
 /** Whether `s` shows only some of its items: reordering is off then. */
 export const narrowed = (s: Pick<ListState, "narrow">) => s.narrow.kind !== "all";
 
+/** What is seen of the rows' list: how far the top of what is seen is below the list's top, and how high it is, in px. */
+export interface Seen {
+  readonly top: number;
+  readonly height: number;
+}
+
 export interface ListState extends ListSource {
   readonly kind: ListKind;
   /** The list's width, from utsikt's watch; 0 until it is measured (not compact, every column). */
   readonly width: number;
+  /** The root font size in px (ListWorld.remPx), read as the list was mounted: the rows' height is made from it. */
+  readonly rem: number;
   /** The header's columns: their widths as the user left them, as drawn, and a resize under way. */
   readonly cols: Cols;
   readonly narrow: Narrow;
-  /** How many rows are drawn at most. */
-  readonly shown: number;
-  /**
-   * The keys of the drawn rows, in order (withKeys): worked out once for each list of items, narrowing
-   * and `shown`. A key counts the copies of its track before it in the whole list, so a row keeps its
-   * key whatever the narrowing leaves out.
-   */
-  readonly keys: readonly RowKey[];
-  /** The index in the items of each drawn row, in the order of `keys`. */
-  readonly ats: readonly number[];
+  /** The indexes in the items of the rows the narrowing shows, in order; null while it shows them all. */
+  readonly matches: readonly number[] | null;
   /** How many rows the narrowing shows, drawn or not: all of them while it is off. */
   readonly matched: number;
+  /** What is seen of the list, where it scrolls (ListKind.scrolls): nothing, 0 high, until it is told. */
+  readonly seen: Seen;
+  /** The place of each drawn row among the rows the narrowing shows, in order (windowOf). */
+  readonly places: readonly number[];
+  /** The index in the items of each drawn row, in the order of `places`. */
+  readonly ats: readonly number[];
+  /**
+   * The keys of the drawn rows, in the order of `places` (keyAt). A key counts the copies of its track
+   * before it in the whole list, so a row keeps its key whatever the narrowing leaves out.
+   */
+  readonly keys: readonly RowKey[];
   /** The row in the Tab order; the first one that takes the focus when none, or when it is gone. */
   readonly tabStop: RowKey | null;
   /** The row a key last stepped to, while it is the Tab stop: it alone carries the focus ask. */
@@ -189,8 +211,6 @@ export interface ListState extends ListSource {
   readonly settling: boolean;
   /** A drag of a row to a new place, on its handle. */
   readonly drag: Drag | null;
-  /** The drawn rows' heights, by key, read as a drag begins and while it lasts (`measure`), for its drop place. */
-  readonly heights: Readonly<Record<RowKey, number>>;
   /**
    * The drawn rows, worked out from the rest by the update (rowsOf): a row is the same object as in the
    * state before unless something it shows changed, so the draw skips it (trackRow's memo).
@@ -213,15 +233,12 @@ export type ListBaseAction =
   | ListAct
   | ({ readonly type: "synced" } & ListSource)
   | { readonly type: "resized"; readonly width: number }
-  | { readonly type: "more" }
-  /** The drawn rows' heights (their li's border box), by key, read for a drag. */
-  | { readonly type: "rows-measured"; readonly heights: Readonly<Record<RowKey, number>>; readonly when: "now" | "drawn" }
+  /** What is seen of the list changed: the window's viewport (both), or the list's own scroll (`top`) or height. */
+  | { readonly type: "seen"; readonly top?: number; readonly height?: number }
   | { readonly type: "menu-closed"; readonly key: RowKey }
   /** A submenu (Set energy, Add to playlist) opened at the row, in the place of its menu: the row is open again. */
   | { readonly type: "menu-reopened"; readonly key: RowKey }
   | { readonly type: "quick-done"; readonly key: RowKey; readonly quick: QuickId }
-  /** The row a step went to is drawn now: its focus is asked for (the `focus-drawn` effect). */
-  | { readonly type: "focus-asked" }
   /** The scroller scrolled by `by` px under a drag (utsikt's autoscroll). */
   | { readonly type: "drag-scrolled"; readonly by: number }
   /** A menu's step up or down, on the items (`expect`) it was opened on: the owner's `moved`. */
@@ -241,10 +258,6 @@ export type ListEffect<A = ListBaseAction> =
   | { readonly type: "mark"; readonly track: ApiTrack; readonly mark: string; readonly on: boolean }
   | { readonly type: "preview"; readonly track: ApiTrack }
   | { readonly type: "editor"; readonly key: RowKey; readonly track: ApiTrack }
-  /** Ask for the stepped row's focus once the next draw has drawn it (`focus-asked`). */
-  | { readonly type: "focus-drawn" }
-  /** Read the drawn rows' heights for a drag: `now`, as drawn, or once the next draw has `drawn` the rows the state holds. */
-  | { readonly type: "measure"; readonly when: "now" | "drawn" }
   /** Keep the columns' widths (trackListLogic.js widthsKey). */
   | { readonly type: "save-widths"; readonly widths: Readonly<Record<string, number>> }
   /** The owner's: the row at `from` of `expect` goes to `to` (a drop, an Alt-move, a menu's step). */
@@ -252,15 +265,24 @@ export type ListEffect<A = ListBaseAction> =
   /** The owner's: a swipe committed the quick action of the row `key`, at `at` (ListKind.quick.does "owner"). */
   | { readonly type: "quick"; readonly key: RowKey; readonly at: number };
 
-/** The list of `source`, drawn as `kind`, with the widths the user left its columns at. */
-export function listInitial(source: ListSource, widths: Readonly<Record<string, number>>, kind: ListKind): ListState {
-  const state: Omit<ListState, "rows" | "ctx"> = withKeys({
+/**
+ * The list of `source`, drawn as `kind`, with the widths the user left its columns at, its rows as high
+ * as the root font size `rem` (px, ListWorld.remPx) makes them.
+ */
+export function listInitial(source: ListSource, widths: Readonly<Record<string, number>>, kind: ListKind, rem: number): ListState {
+  const state: Omit<ListState, "rows" | "ctx"> = narrowedTo({
     ...picked(source),
     kind,
     width: 0,
+    rem,
     cols: emptyCols(widths),
     narrow: ALL,
-    shown: PAGE,
+    matches: null,
+    matched: 0,
+    seen: { top: 0, height: 0 },
+    places: [],
+    ats: [],
+    keys: [],
     tabStop: null,
     stepped: null,
     asked: 0,
@@ -270,10 +292,6 @@ export function listInitial(source: ListSource, widths: Readonly<Record<string, 
     swipe: null,
     settling: false,
     drag: null,
-    heights: {},
-    keys: [],
-    ats: [],
-    matched: 0,
   });
   return derived({ ...state, rows: [], ctx: listOf(state, null) }, null, true);
 }
@@ -292,6 +310,99 @@ const LINE = "~";
 
 /** What a row's key is made of: its track's hash, or an unavailable line's token, apart from any hash. */
 const keyBase = (item: ListItem): string => hashOf(item) ?? LINE + (item as { token: string }).token;
+
+/** The keys of a list of items as far as they were asked for: in order, the copies of each base so far, and each key's index. */
+interface Keys {
+  readonly keys: RowKey[];
+  readonly copies: Map<string, number>;
+  readonly at: Map<RowKey, number>;
+}
+
+/**
+ * The keys of each list of items, worked out from its start only as far as a row was asked for. Items
+ * are replaced on a change, never edited, so a list's keys stay right; a draw of the rows near the top
+ * reads only those, at 10,000 rows as at 100.
+ */
+const keysOf = new WeakMap<readonly ListItem[], Keys>();
+
+/**
+ * The keys of `items` worked out up to `end`, or until `until` is among them: the nth copy of a base is
+ * `base#n`.
+ */
+function keysTo(items: readonly ListItem[], end: number, until?: RowKey): Keys {
+  let k = keysOf.get(items);
+  if (!k) keysOf.set(items, k = { keys: [], copies: new Map(), at: new Map() });
+  for (let at = k.keys.length; at < end && (until === undefined || !k.at.has(until)); at++) {
+    const base = keyBase(items[at]!);
+    const nth = k.copies.get(base) ?? 0;
+    k.copies.set(base, nth + 1);
+    const key = base + "#" + nth;
+    k.keys.push(key);
+    k.at.set(key, at);
+  }
+  return k;
+}
+
+/** The key of the item at `at` of `items`. */
+const keyAt = (items: readonly ListItem[], at: number): RowKey => keysTo(items, at + 1).keys[at]!;
+
+/** The keys of every row of `items`, in order. */
+export const rowKeys = (items: readonly ListItem[]): readonly RowKey[] => keysTo(items, items.length).keys.slice();
+
+/** The index in `items` of the row keyed `key`, or -1: a key not met yet reads the keys on until it is, or to the end. */
+const indexOfKey = (items: readonly ListItem[], key: RowKey): number => keysTo(items, items.length, key).at.get(key) ?? -1;
+
+type Placed = Pick<ListState, "items" | "matches" | "matched">;
+
+/** The index in the items of the row at `place` among those the narrowing shows. */
+const atOfPlace = (s: Placed, place: number): number => (s.matches ? s.matches[place]! : place);
+
+/** The place among the rows the narrowing shows of the item at `at`, or -1 when it shows none there. */
+function placeOfAt(s: Placed, at: number): number {
+  if (!s.matches) return at >= 0 && at < s.items.length ? at : -1;
+  let [lo, hi] = [0, s.matches.length - 1];
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const m = s.matches[mid]!;
+    if (m === at) return mid;
+    if (m < at) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return -1;
+}
+
+/** The place of the row keyed `key` among those the narrowing shows, or -1. */
+const placeOfKey = (s: Placed, key: RowKey): number => placeOfAt(s, indexOfKey(s.items, key));
+
+/** Every row's height in `s`, in px: one per layout (trackListLogic.js rowPx). */
+const rowHeight = (s: Pick<ListState, "width" | "rem">): number => rowPx(isCompact(s.width), s.rem);
+
+/** How far PageUp and PageDown move the focus, in rows: those seen, less one, and at least one. */
+export const page = (s: Pick<ListState, "width" | "rem" | "seen">): number => Math.max(1, Math.floor(s.seen.height / rowHeight(s)) - 1);
+
+type Windowed = Placed & Pick<ListState, "width" | "rem" | "seen" | "tabStop" | "drag" | "open" | "swipe">;
+
+/**
+ * The window of `s`: what is seen, the rows' height, the overscan, and the rows kept drawn wherever the
+ * window is (the Tab stop, the dragged row, the open menu's row and the swiped row). The update and the
+ * view both read it, so they draw the same rows.
+ */
+export function windowOf(s: Windowed): Window {
+  const row = rowHeight(s);
+  const kept = [s.tabStop, s.drag?.key ?? null, s.open, swipeRow(s.swipe)];
+  const keep = kept.flatMap((key) => (key === null ? [] : [placeOfKey(s, key)]));
+  return { top: s.seen.top, height: s.seen.height, row, overscan: OVERSCAN_ROWS * row, keep };
+}
+
+/** The places 0 to `n`, as `windowed` takes rows. */
+const placesTo = (n: number) => ({ length: n, slice: (start: number, end: number) => Array.from({ length: end - start }, (_, k) => start + k) });
+
+/** The places of the rows `s` draws, in order: `windowed`'s rows, without its gaps. */
+const drawnPlaces = (s: Windowed): number[] => windowed(placesTo(s.matched), windowOf(s), (place) => place, () => -1).filter((p) => p >= 0);
+
+/** `next`, or `prev` when it holds the same values: what didn't change keeps its array. */
+const sameList = <T>(prev: readonly T[] | undefined, next: readonly T[]): readonly T[] =>
+  prev && prev.length === next.length && next.every((x, i) => x === prev[i]) ? prev : next;
 
 /** The track drawn for `hash`: the catalogue's, or a placeholder. */
 const trackOf = (s: ListSource, hash: string): ApiTrack => s.tracks.get(hash) ?? placeholderTrack(hash);
@@ -353,10 +464,13 @@ function numberOf(kind: ListKind, track: ApiTrack | null, at: number): string {
 }
 
 /** What the end cell shows for `item` (ListKind.end): when it was played, told from the source's `now`. */
-function endOf(s: ListState, item: ListItem): string {
+function endOf(s: Pick<ListState, "kind" | "now">, item: ListItem): string {
   if (s.kind.end === "none" || typeof item === "string" || !("playedAt" in item)) return "";
   return playedText({ playedAt: item.playedAt }, s.now);
 }
+
+/** Whether the row of `item` takes the focus (trackRow.ts focusable): a track's, or an unavailable line with an end cell. */
+const takesFocus = (s: Pick<ListState, "kind" | "now">, item: ListItem) => focusable({ kind: hashOf(item) === null ? "unavailable" : "track", end: endOf(s, item) });
 
 /**
  * The rows `s` draws, from the rows of `was`, the state before. `fresh`: worked out from the tracks and the
@@ -364,29 +478,28 @@ function endOf(s: ListState, item: ListItem): string {
  * on them (the Tab stop, the open menu, a swipe, a drag) is. The list's length is in no row but the old
  * and the new last one (RowIn.last), so an item added last draws only those; a row's index is in its data, so
  * an insert or a remove draws again every drawn row after it. The Tab stop is the state's while its row is
- * drawn, else the first row that takes the focus (trackRow.ts focusable), found as the rows are made.
+ * drawn, else the first drawn row that takes the focus (trackRow.ts focusable), found as the rows are made.
  */
 function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly RowIn[] {
   const keys = s.keys;
-  const drawn = keys.length;
   let stop = s.tabStop !== null && keys.includes(s.tabStop) ? s.tabStop : null;
   /** The Tab stop for the row `key` that can (`can`) take the focus: the first such one when the state has none drawn. */
   const stopAt = (key: RowKey, can: boolean) => (stop === null && can ? (stop = key) : stop);
-  const to = s.drag ? landing(keys, s.heights, s.drag) : -1;
+  const to = s.drag ? landing(s, s.drag) : -1;
   const swiped = swipeRow(s.swipe);
-  // `i` is a row's place among the drawn rows; `at`, its index in the items (they differ while narrowed).
-  const marks = (key: RowKey, i: number, stop: RowKey | null): RowMarks => ({
+  // `place` is a row's place among the rows the narrowing shows; `at`, its index in the items (they differ while narrowed).
+  const marks = (key: RowKey, place: number, stop: RowKey | null): RowMarks => ({
     tabStop: key === stop,
     focusAsk: key === stop && key === s.stepped ? s.asked : null,
     open: s.open === key,
     busy: s.busy[key] ?? [],
     swipe: swiped === key ? swipeShown(s.swipe) : null,
     dragging: s.drag?.key === key,
-    drop: i === to,
+    drop: place === to,
   });
   const prev = was?.rows ?? [];
-  if (!fresh && was && was.keys === s.keys && was.coverFailed === s.coverFailed && prev.length === drawn) {
-    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, i, stopAt(r.key, focusable(r))))));
+  if (!fresh && was && was.keys === keys && was.places === s.places && was.coverFailed === s.coverFailed) {
+    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, s.places[i]!, stopAt(r.key, focusable(r))))));
   }
   const before = new Map(prev.map((r) => [r.key, r]));
   const rows = keys.map((key, i): RowIn => {
@@ -402,7 +515,7 @@ function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly R
       end,
       last: at === s.items.length - 1,
       coverFailed: s.coverFailed.includes(key),
-      ...marks(key, i, stopAt(key, focusable({ kind: track === null ? "unavailable" : "track", end }))),
+      ...marks(key, s.places[i]!, stopAt(key, focusable({ kind: track === null ? "unavailable" : "track", end }))),
     } as const;
     if (track === null) return stableRow(before.get(key), unavailableIn(item as { token: string; reason: string }, key, at, how));
     return stableRow(before.get(key), rowIn(track, key, at, how, s.player, s.tracks.get(track.hash)));
@@ -410,101 +523,120 @@ function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly R
   return sameRows(prev, rows);
 }
 
-/** `s` with its rows and list worked out from the rest of it (`was`, the state before, for the objects to keep). */
+/**
+ * `s` with its window's rows (windowOf: their places, indexes and keys), its rows and its list worked out
+ * from the rest of it (`was`, the state before, for the objects to keep).
+ */
 function derived<S extends ListState>(s: S, was: ListState | null, fresh: boolean): S {
   const ctx = listOf(s, was?.ctx ?? null);
-  const rows = rowsOf(s, was, fresh);
-  return rows === s.rows && ctx === s.ctx ? s : { ...s, rows, ctx };
+  const places = sameList(was?.places, drawnPlaces(s));
+  const ats = sameList(was?.ats, places.map((p) => atOfPlace(s, p)));
+  const keys = sameList(was?.keys, ats.map((at) => keyAt(s.items, at)));
+  const placed = places === s.places && ats === s.ats && keys === s.keys ? s : { ...s, places, ats, keys };
+  const rows = rowsOf(placed, was, fresh);
+  return rows === placed.rows && ctx === placed.ctx ? placed : { ...placed, rows, ctx };
 }
 
-/** The drag ended: its heights go with it, and, as after a swipe, the click the browser may give after it is ignored until the next press. */
-const dragEnded = <S extends ListState>(s: S): S => ({ ...s, drag: null, settling: true, heights: {} });
-
-/** The drawn rows changed under a drag: they are measured once drawn. */
-const MEASURE_DRAWN: ListEffect = { type: "measure", when: "drawn" };
-
-/** Where the drag lands among the drawn rows `keys` by their heights: where it was until every one is measured. */
-function landing(keys: readonly RowKey[], heights: ListState["heights"], drag: Drag): number {
-  return keys.every((k) => heights[k] !== undefined) ? dropAt(keys, heights, drag) : keys.indexOf(drag.key);
-}
-
-/** `s` with the next page of rows drawn: PAGE more of those the narrowing shows. */
-const nextPage = <S extends ListState>(s: S): S => withKeys({ ...s, shown: Math.min(s.matched, s.shown) + PAGE });
-
-/** The drawn rows of `s` a key can step to, in order: those that take the focus (trackRow.ts focusable). */
-const stops = (s: ListState) => s.rows.filter(focusable).map((r) => r.key);
+/** The drag ended: as after a swipe, the click the browser may give after it is ignored until the next press. */
+const dragEnded = <S extends ListState>(s: S): S => ({ ...s, drag: null, settling: true });
 
 /**
- * A key's step from the drawn row `from` by `by`, clamped to the drawn rows that take the focus: Home and
- * End go to the first and the last drawn one (drawing every row up to the list's last waits for windowed
- * rows, S3.2). A row drawn now takes the Tab stop and the ask at once; a step down from the last drawn
- * row, while the narrowing shows more, draws the next page, and the ask waits for that draw.
+ * Where the drag lands: its row's place, moved by how far the pointer went and the list scrolled under it,
+ * in rows, to the nearest, within the list. A drag lasts only while nothing is narrowed, so a place is an
+ * index; -1 when its row is gone.
+ */
+function landing(s: ListState, drag: Drag): number {
+  const from = placeOfKey(s, drag.key);
+  if (from < 0) return -1;
+  const by = Math.round((drag.y - drag.startY + drag.scroll) / rowHeight(s));
+  return Math.max(0, Math.min(s.matched - 1, from + by));
+}
+
+/** The place, from `from` on by `dir` and then back the other way, of the nearest row that takes the focus; -1 when none does. */
+function stopNear(s: ListState, from: number, dir: 1 | -1): number {
+  const takes = (place: number) => takesFocus(s, s.items[atOfPlace(s, place)]!);
+  for (let p = from; p >= 0 && p < s.matched; p += dir) if (takes(p)) return p;
+  for (let p = from - dir; p >= 0 && p < s.matched; p -= dir) if (takes(p)) return p;
+  return -1;
+}
+
+/**
+ * A key's step from the row `from` by `by`, among the rows the narrowing shows that take the focus, drawn
+ * or not: Home and End go to the first and the last of them, PageUp and PageDown a page (`page`) up or
+ * down, clamped to the ends. The row it goes to is the Tab stop, and so drawn, and carries the ask.
  */
 function stepTo<S extends ListState>(state: S, from: RowKey, by: RowStep): Step<S, ListEffect> {
-  const order = stops(state);
-  const at = order.indexOf(from);
-  if (at < 0) return none(state);
-  const last = order.length - 1;
-  if (by === 1 && at === last && state.matched > state.keys.length) {
-    const next = derived(nextPage(state), state, false);
-    const key = stops(next)[at + 1];
-    if (key === undefined) return none(next);
-    const drawn: ListEffect = { type: "focus-drawn" };
-    return doing({ ...next, tabStop: key, stepped: key }, ...(state.drag ? [drawn, MEASURE_DRAWN] : [drawn]));
-  }
-  const to = by === "first" ? 0 : by === "last" ? last : Math.max(0, Math.min(last, at + by));
-  const key = order[to]!;
+  const at = placeOfKey(state, from);
+  // A row that takes no focus gives no step; one that does may have gone since.
+  if (at < 0 || !takesFocus(state, state.items[atOfPlace(state, at)]!)) return none(state);
+  const last = state.matched - 1;
+  const move = (n: number) => stopNear(state, Math.max(0, Math.min(last, at + n)), n < 0 ? -1 : 1);
+  const to = by === "first"
+    ? stopNear(state, 0, 1)
+    : by === "last"
+    ? stopNear(state, last, -1)
+    : by === "page-up"
+    ? move(-page(state))
+    : by === "page-down"
+    ? move(page(state))
+    : move(by);
+  if (to < 0) return none(state);
+  const key = keyAt(state.items, atOfPlace(state, to));
   return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
 }
 
-type Keyed = Pick<ListState, "items" | "shown" | "narrow" | "keys" | "ats" | "matched">;
+type Narrowed = Pick<ListState, "items" | "narrow" | "matches" | "matched" | "seen">;
 
 /**
- * `s` with the rows it draws: the first `shown` of its items, or while narrowed the first `shown` of those
- * its narrowing shows (a pass over all of them, only then), each keyed as in the whole list.
+ * `s` with the rows its narrowing shows: all of them (no pass over the items), those its set holds (a
+ * pass), or none. With none, its owner draws no list, so the next one drawn is scrolled to its top: what
+ * is seen of it starts there.
  */
-function withKeys<S extends Keyed>(s: S): S {
-  const n = s.items.length;
-  if (s.narrow.kind === "all") {
-    const drawn = Math.min(n, s.shown);
-    return { ...s, keys: rowKeys(s.items.slice(0, drawn).map(keyBase)), ats: Array.from({ length: drawn }, (_, i) => i), matched: n };
-  }
-  if (s.narrow.kind === "failed") return { ...s, keys: [], ats: [], matched: 0 };
+function narrowedTo<S extends Narrowed>(s: S): S {
+  const shown = (matches: readonly number[] | null, matched: number): S => ({ ...s, matches, matched, seen: matched || !s.seen.top ? s.seen : { ...s.seen, top: 0 } });
+  if (s.narrow.kind === "all") return shown(null, s.items.length);
+  if (s.narrow.kind === "failed") return shown([], 0);
   const set = s.narrow.set;
-  const all = rowKeys(s.items.map(keyBase));
-  const ats: number[] = [];
+  const matches: number[] = [];
   s.items.forEach((item, at) => {
     const hash = hashOf(item);
-    if (hash !== null && set.has(hash)) ats.push(at);
+    if (hash !== null && set.has(hash)) matches.push(at);
   });
-  const drawn = ats.slice(0, s.shown);
-  return { ...s, keys: drawn.map((at) => all[at]!), ats: drawn, matched: ats.length };
+  return shown(matches, matches.length);
 }
 
 /**
- * `next`, whose drawn rows were worked out anew (withKeys), from `state`: a swipe or a drag of a row that
+ * `next`, whose items or narrowing are new (narrowedTo), from `state`: a swipe or a drag of a row that
  * went away is over, and so is a drag once the rows are narrowed; anything else waits for its row to come
- * back or is drawn without it. A drag goes on over the rows drawn now, measured once they are.
+ * back or is drawn without it.
  */
 function rekeyed<S extends ListState>(state: S, next: S): Step<S, ListEffect> {
-  const present = new Set(next.keys);
+  const present = (key: RowKey) => placeOfKey(next, key) >= 0;
   const swiped = swipeRow(state.swipe);
-  const swipe = swiped === null || present.has(swiped) ? state.swipe : null;
+  const swipe = swiped === null || present(swiped) ? state.swipe : null;
   if (!state.drag) return none({ ...next, swipe });
-  return present.has(state.drag.key) && !narrowed(next) ? doing({ ...next, swipe }, MEASURE_DRAWN) : none(dragEnded({ ...next, swipe }));
+  return none(present(state.drag.key) && !narrowed(next) ? { ...next, swipe } : dragEnded({ ...next, swipe }));
 }
 
 function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEffect> {
-  // The drawn rows' keys: an action comes from a drawn row, or names one. Its place among them, and its index in the items.
-  const keys = state.keys;
-  const placeOf = (key: RowKey) => keys.indexOf(key);
-  const atOf = (key: RowKey) => state.ats[placeOf(key)] ?? -1;
+  // An action comes from a row, drawn or once drawn, or names one: its index in the items, or -1 when the narrowing shows none such.
+  const atOf = (key: RowKey) => {
+    const place = placeOfKey(state, key);
+    return place < 0 ? -1 : atOfPlace(state, place);
+  };
   const quick = state.kind.quick;
   switch (action.type) {
     case "synced":
-      return rekeyed(state, withKeys({ ...state, ...picked(action) }));
+      return rekeyed(state, narrowedTo({ ...state, ...picked(action) }));
     case "narrowed":
-      return sameNarrow(state.narrow, action.narrow) ? none(state) : rekeyed(state, withKeys({ ...state, narrow: action.narrow }));
+      return sameNarrow(state.narrow, action.narrow) ? none(state) : rekeyed(state, narrowedTo({ ...state, narrow: action.narrow }));
+    case "seen": {
+      const seen = { top: action.top ?? state.seen.top, height: action.height ?? state.seen.height };
+      if (seen.top === state.seen.top && seen.height === state.seen.height) return none(state);
+      // A scroll that draws the same rows draws nothing: the state keeps what was seen when they were drawn.
+      const next = derived({ ...state, seen }, state, false);
+      return none(next.places === state.places && seen.height === state.seen.height ? state : next);
+    }
     case "col-measured":
     case "col-resize-began":
     case "col-resize-moved":
@@ -521,8 +653,7 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
     case "row-drag-began":
       // A second pointer is ignored, and so is a list that can't be reordered now.
       if (state.drag || !reorders(state) || atOf(action.key) < 0) return none(state);
-      // The drop place reads the rows' heights, read now, before a quick release could come.
-      return doing({ ...state, drag: dragBegan(action.key, action.pointerId, action.y) }, { type: "measure", when: "now" });
+      return none({ ...state, drag: dragBegan(action.key, action.pointerId, action.y) });
     case "list-pressed":
       return none(state.settling ? { ...state, settling: false } : state);
     case "row-drag-cancelled":
@@ -537,28 +668,14 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
       const next = dragEnded(state);
       if (action.type === "row-drag-dropped") return none(next);
       // The rows move only now, on letting go: moving a node lets go of its pointer. A drag lasts only while
-      // nothing is narrowed, so the drawn rows are the list's first ones, a row's place its index.
+      // nothing is narrowed, so a row's place is its index.
       const from = atOf(drag.key);
-      const to = landing(keys, state.heights, { ...drag, y: action.y });
+      const to = landing(state, { ...drag, y: action.y });
       return from < 0 || to < 0 || to === from ? none(next) : doing(next, { type: "moved", expect: state.items, from, to });
     }
-    case "resized": {
-      // Another width may wrap the rows anew, or switch to the compact layout: a drag reads them again once drawn.
-      const next = { ...state, width: action.width };
-      return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
-    }
-    case "more": {
-      const next = nextPage(state);
-      return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
-    }
-    case "rows-measured": {
-      // Heights only for a drag: one told after it ended is not kept.
-      if (!state.drag) return none(state);
-      const next = { ...state, heights: stable(state.heights, action.heights) };
-      // A press may come before the draw of a sync: the rows the state holds are read again once drawn, once.
-      const all = keys.every((k) => next.heights[k] !== undefined);
-      return all || action.when === "drawn" ? none(next) : doing(next, MEASURE_DRAWN);
-    }
+    case "resized":
+      // Another width may switch to the compact layout, whose rows are taller: the window follows (derived).
+      return none({ ...state, width: action.width });
     case "move":
       return doing(state, { type: "moved", expect: action.expect, from: action.from, to: action.to });
     case "menu-reopened":
@@ -575,8 +692,6 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
       return none(state.tabStop === action.key ? state : { ...state, tabStop: action.key, stepped: null });
     case "row-step":
       return stepTo(state, action.key, action.by);
-    case "focus-asked":
-      return none(state.stepped !== null && state.stepped === state.tabStop && keys.includes(state.stepped) ? { ...state, asked: state.asked + 1 } : state);
     case "row-cover-failed":
       return none(state.coverFailed.includes(action.key) ? state : { ...state, coverFailed: [...state.coverFailed, action.key] });
     case "list-touched":
@@ -611,7 +726,7 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
   // The rest act on a row's track.
   const at = atOf(action.key);
   const track = at < 0 ? null : trackAt(state, state.items, at);
-  if (track === null) return none(state); // a row an earlier action drew away, or an unavailable line
+  if (track === null) return none(state); // a row an earlier action took away, or an unavailable line
   const open = (): Step<S, ListEffect> =>
     doing({ ...state, open: action.key }, {
       type: "menu",
@@ -678,34 +793,60 @@ function columnsOf(s: Pick<ListState, "width" | "cols" | "kind">) {
   return { shown, grid: gridTemplate(shown, widths, opts) as string, handle: opts.handle };
 }
 
+/** A gap in the place of the rows not drawn before the row at `before` (utsikt's `windowed`). */
+const gap = (height: number, before: number) =>
+  v("li", { key: "gap " + before, class: "gap", "aria-hidden": "true", style: { "--height": height + "px" } });
+
 /**
- * The list: the header (hidden while compact), its rows, each saying its place among the rows the
- * narrowing shows, and its foot: the count, or the sentinel that draws more.
+ * What is seen of the rows' list, told by the `ul`: the window's viewport for a list in a page that
+ * scrolls; the list's own height and scroll for one that scrolls itself.
+ */
+function seenBy(s: ListState) {
+  const list = swipeListOn(s.settling, s.swipe);
+  if (s.kind.scrolls === "page") {
+    return { on: list, watch: { viewport: ({ top, height }: Seen) => ({ type: "seen", top, height }) as const } };
+  }
+  return {
+    on: { ...list, scroll: (e: { readonly currentTarget: { readonly scrollTop: number } }) => ({ type: "seen", top: e.currentTarget.scrollTop }) as const },
+    watch: { resized: ({ height }: { readonly height: number }) => (height === s.seen.height ? null : { type: "seen", height } as const) },
+  };
+}
+
+/**
+ * The list: the header (hidden while compact), the rows of its window, each saying its place among the
+ * rows the narrowing shows, with gaps in the place of the rest, and its foot, the count.
  */
 export function listView<A extends Tagged>(s: ListState): View<A | ListAction> {
   const n = s.matched;
   const { shown, grid, handle } = columnsOf(s);
   const compact = s.ctx.compact;
-  const drawn = s.rows.length;
-  const rows = s.rows.map((r, i) => trackRow(r, s.ctx, { at: i + 1, of: n }));
-  const more = drawn < n
-    ? v("div", { key: drawn, class: "loadmore", watch: { shown: { type: "more" } } }, "Showing " + drawn + " of " + n + " · loading more…")
-    : v("div", { class: "loadmore" }, plural(n, "track"));
+  const win = windowOf(s);
+  const drawn = new Map(s.places.map((place, i) => [place, s.rows[i]!]));
+  const rowAt = (place: number): RowIn => {
+    const r = drawn.get(place);
+    if (!r) throw new Error("track list " + s.kind.listId + ": its window draws place " + place + ", which its update didn't");
+    return r;
+  };
+  const rows = windowed({ length: n, slice: (start) => [rowAt(start)] }, win, (r, place) => trackRow(r, s.ctx, { at: place + 1, of: n }), gap);
   return v(
     "div",
     {
-      class: "tlist" + (handle ? " has-handle" : "") + (compact ? " compact" : ""),
+      class: "tlist" + (handle ? " has-handle" : "") + (compact ? " compact" : "") + (s.kind.scrolls === "self" ? " scrolls" : ""),
       "data-list": s.kind.listId,
       style: { "--tlist-cols": grid },
       watch: { resized: ({ width }) => (width === s.width ? null : { type: "resized", width }) },
-      // A list in a page that scrolls: a drag near the window's top or bottom scrolls the page (utsikt's
-      // `scrolls: "page"`). A list in a scroller of its own is scrolled by it (upNext.ts panelView).
-      autoscroll: s.kind.scrolls === "page" && s.drag ? { edge: AUTOSCROLL_EDGE, scrolled: (by) => ({ type: "drag-scrolled", by }), scrolls: "page" } : undefined,
     },
     columnHead<ListAction>(shown, s.cols, { handle }),
-    // The rows' list hears a swipe's press, moves and end (utsikt v0.18.1's recipe: a ul gives pointer events).
-    v("ul", { class: "trows", on: swipeListOn(s.settling, s.swipe) }, rows),
-    more,
+    // The rows' list hears a swipe's press, moves and end (utsikt v0.18.1's recipe: a ul gives pointer
+    // events), and tells what is seen of it. A drag near the edges of where it scrolls (its own, or the
+    // window's) scrolls that (utsikt's autoscroll).
+    v("ul", {
+      class: "trows windowed",
+      style: { "--row": win.row + "px" },
+      ...seenBy(s),
+      autoscroll: s.drag ? { edge: AUTOSCROLL_EDGE, scrolled: (by) => ({ type: "drag-scrolled", by }), scrolls: s.kind.scrolls } : undefined,
+    }, rows),
+    v("div", { class: "loadmore" }, plural(n, "track")),
   );
 }
 
@@ -740,6 +881,8 @@ export interface ListWorld {
   readonly node: RowNode;
   /** Where the columns' widths are kept (storage.js's browserStorage). */
   readonly storage: { get(key: string): string | null; set(key: string, value: string): void };
+  /** The root font size in px, which the rows' height is made from (trackListLogic.js rowPx). */
+  readonly remPx: () => number;
 }
 
 /**
@@ -749,28 +892,14 @@ export interface ListWorld {
  */
 type Drawn = Pick<ListState, "keys" | "ats">;
 
-/** The li drawn in `box` for `key`, and its row: by the index the last draw (`drawn`) gave it. */
-function drawnLi(box: HTMLElement, drawn: Drawn | null, key: RowKey): { li: HTMLElement; row: HTMLElement } | null {
+/** The row drawn in `box` for `key`, and its menu button: found by the index the last draw (`drawn`) gave it. */
+function drawnRow(box: HTMLElement, drawn: Drawn | null, key: RowKey): { row: HTMLElement; more: HTMLElement } {
   const i = drawn ? drawn.keys.indexOf(key) : -1;
   const li = i < 0 ? null : box.querySelector<HTMLElement>('li[data-at="' + drawn!.ats[i] + '"]');
   const row = li?.querySelector<HTMLElement>(".trow[data-mid]");
-  return li && row ? { li, row } : null;
-}
-
-/** The row drawn in `box` for `key`, and its menu button. */
-function drawnRow(box: HTMLElement, drawn: Drawn | null, key: RowKey): { row: HTMLElement; more: HTMLElement } {
-  const row = drawnLi(box, drawn, key)?.row;
   const more = row?.querySelector<HTMLElement>('button[aria-haspopup="menu"]');
   if (!row || !more) throw new Error("track list: no row drawn for " + key);
   return { row, more };
-}
-
-/** The heights of the rows drawn in `box`, by key: each li's border box. */
-function drawnHeights(box: HTMLElement, drawn: Drawn | null): Record<RowKey, number> {
-  return Object.fromEntries((drawn?.keys ?? []).flatMap((key) => {
-    const found = drawnLi(box, drawn, key);
-    return found ? [[key, found.li.getBoundingClientRect().height]] : [];
-  }));
 }
 
 /** Where a list's effect runs: its box, what it last drew, its world, its kind, and how to give it an action. */
@@ -814,16 +943,6 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
     case "preview":
       node.preview(e.track);
       break;
-    case "focus-drawn":
-      world.schedule(() => act({ type: "focus-asked" })); // after the draw the state asked for, which start() scheduled first
-      break;
-    case "measure": {
-      const { when } = e;
-      const told = () => act({ type: "rows-measured", heights: drawnHeights(box, drawn), when });
-      if (when === "now") told();
-      else world.schedule(told); // after the draw the state asked for, which start() scheduled first
-      break;
-    }
     case "editor":
       try {
         node.editor(drawnRow(box, drawn, e.key).row, e.track);

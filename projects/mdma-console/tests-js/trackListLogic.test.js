@@ -22,6 +22,7 @@ import {
   dropEdge,
   stepTarget,
   techLine,
+  rowPx,
 } from "../static/js/trackListLogic.js";
 import { reorder } from "../static/js/logic.js";
 
@@ -285,4 +286,9 @@ Deno.test("reorderAllowed: only for 2+ rows, never while filtered", () => {
   eq(reorderAllowed({ count: 3, filtered: false }), true);
   eq(reorderAllowed({ count: 3, filtered: true }), false);
   eq(reorderAllowed({ count: 1, filtered: false }), false);
+});
+
+Deno.test("rowPx: one row height per layout, 60px wide and two lines compact, taller with a larger root font, never under 60px", () => {
+  eq([rowPx(false, 16), rowPx(true, 16)], [60, 81]);
+  eq([rowPx(false, 24), rowPx(true, 24), rowPx(false, 10), rowPx(true, 10)], [80, 116, 60, 60]);
 });

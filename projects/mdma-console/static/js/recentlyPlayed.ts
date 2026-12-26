@@ -3,7 +3,8 @@
 // newest first, each saying when it was played; a swipe to the right queues the track last. The pages of
 // the history (historyLogic.js historyLoader, 50 at a time) are queue.js's, which feeds this root with
 // them and the store on every event that may change a row; More (or Retry, after a failure) asks it for
-// the next page, as an effect. Not windowed yet (S3.2).
+// the next page, as an effect. Its rows are windowed in the page that scrolls (#274 S3.2), as Up next's
+// view above it is: each watches its own list.
 import { type Dispatch, type Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { disabledWhen, note } from "./listViews.js";
@@ -79,8 +80,9 @@ const sourceOf = (s: Source, was: State | null): ListSource => ({
   now: s.now,
 });
 
-export function initial(source: Source, widths: Readonly<Record<string, number>>): Step<State, Effect> {
-  return { state: { ...listInitial(sourceOf(source, null), widths, KIND), plays: source.plays, pages: source.pages }, effects: [] };
+/** The section fed `source`, its rows as high as the root font size `rem` (px) makes them. */
+export function initial(source: Source, widths: Readonly<Record<string, number>>, rem: number): Step<State, Effect> {
+  return { state: { ...listInitial(sourceOf(source, null), widths, KIND, rem), plays: source.plays, pages: source.pages }, effects: [] };
 }
 
 export function update(state: State, action: Action): Step<State, Effect> {
@@ -130,7 +132,7 @@ export function recentlyPlayed(
   widths: Readonly<Record<string, number>>,
   world: HistoryWorld,
 ): { dispatch: Dispatch<Action>; stop: () => void } {
-  return mountList<State, Action, Effect>(box, { init: initial(source, widths), update, view: historyView }, world, (effect) => {
+  return mountList<State, Action, Effect>(box, { init: initial(source, widths, world.remPx()), update, view: historyView }, world, (effect) => {
     if (effect.type !== "load") return effect;
     world.load(effect.op);
     return null;

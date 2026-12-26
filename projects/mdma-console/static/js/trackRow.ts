@@ -10,6 +10,7 @@
 // by an inline opacity. The li's position and the title cell's min-width are app.css rules too, since
 // utsikt takes no inline style. The li says its place among the rows the list shows (aria-posinset, aria-setsize,
 // #274 S3.1), which the DOM row doesn't. An unavailable playlist line is a row of its own kind (UnavailableIn).
+// A row moves the focus a page on PageUp and PageDown (#274 S3.2), which a DOM row leaves to the browser.
 import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
 import {
@@ -18,6 +19,7 @@ import {
   handleTitle,
   keyPlace,
   ownsKey,
+  PAGE_KEYS,
   PLAY_NOW_QUICK,
   previewAction,
   QUEUE_LAST_QUICK,
@@ -35,18 +37,8 @@ import { lockAxis, shouldCommit } from "./swipeLogic.js";
 import { isIdle, LIKED, likeView, markLabel, trackTitle } from "./logic.js";
 import type { ApiPlayer, ApiTrack } from "../../types/api.d.ts";
 
-/** A row's identity in its list: the track's hash and which copy of it, `hash#nth` (a list may hold a track twice). */
+/** A row's identity in its list: the track's hash and which copy of it, `hash#nth` (a list may hold a track twice; trackListView.ts rowKeys). */
 export type RowKey = string;
-
-/** The keys of the rows of `hashes`, in order: the nth copy of a hash is `hash#n`. */
-export function rowKeys(hashes: readonly string[]): RowKey[] {
-  const seen = new Map<string, number>();
-  return hashes.map((hash) => {
-    const nth = seen.get(hash) ?? 0;
-    seen.set(hash, nth + 1);
-    return hash + "#" + nth;
-  });
-}
 
 /** A row's quick buttons: Play now, Queue next, Queue last. */
 export type QuickId = "now" | "next" | "last";
@@ -54,7 +46,7 @@ export type QuickId = "now" | "next" | "last";
 /** What a key in a row does: lists.js's rowKeyAction. */
 export type RowKeyAct = NonNullable<ReturnType<typeof rowKeyAction>>;
 
-/** Where a row key moves the focus: a row up or down, or the list's first or last row (lists.js rowStepAction). */
+/** Where a row key moves the focus: a row up or down, a page up or down, or the list's first or last row (lists.js rowStepAction). */
 export type RowStep = NonNullable<ReturnType<typeof rowStepAction>>;
 
 /** What a row gives. The page runs them: the menu (trackMenuItems), the queue actions, the editor. */
@@ -65,7 +57,7 @@ export type RowAct =
   | { readonly type: "row-like"; readonly key: RowKey }
   | { readonly type: "row-key"; readonly key: RowKey; readonly act: RowKeyAct }
   | { readonly type: "row-focus"; readonly key: RowKey }
-  /** A key moves the focus from the row `key` (Up/Down, j/k, Home/End, g/G): the page's state names the row it goes to. */
+  /** A key moves the focus from the row `key` (Up/Down, j/k, PageUp/PageDown, Home/End, g/G): the page's state names the row it goes to. */
   | { readonly type: "row-step"; readonly key: RowKey; readonly by: RowStep }
   | { readonly type: "row-cover-failed"; readonly key: RowKey }
   /**
@@ -222,22 +214,6 @@ export interface Drag {
 
 /** A press on the handle of the row `key` at `y`. */
 export const dragBegan = (key: RowKey, pointerId: number, y: number): Drag => Object.freeze({ key, pointerId, startY: y, y, scroll: 0 });
-
-/**
- * Where the dragged row lands among the rows `keys` (their heights by key, as the page read them): after
- * every other row whose middle its own passed, its middle moved by how far the pointer went and the list
- * scrolled. The index is the row's place once it is taken out and put back (logic.js reorder); -1 when the
- * dragged row is not among them.
- */
-export function dropAt(keys: readonly RowKey[], heights: Readonly<Record<RowKey, number>>, drag: Drag): number {
-  const from = keys.indexOf(drag.key);
-  if (from < 0) return -1;
-  const sizes = keys.map((k) => heights[k] ?? 0);
-  let top = 0;
-  const mids = sizes.map((h) => (top += h) - h / 2);
-  const mid = mids[from]! + drag.y - drag.startY + drag.scroll;
-  return mids.filter((m, i) => i !== from && m < mid).length;
-}
 
 /** The preview button and the preview row's words: previewAction without its run. */
 export interface RowPreview {
@@ -635,7 +611,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
   const open: RowAct = { type: "row-open", key, anchor: c.compact ? "row" : "more" };
   const press: RowAct = c.previews ? { type: "row-preview", key } : open;
   const reorders = !!c.reorder && c.reorder.enabled;
-  const keys = ROW_KEYS + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
+  const keys = ROW_KEYS + " " + PAGE_KEYS + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
   return v(
     "div",
     {

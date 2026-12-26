@@ -869,17 +869,22 @@ const VI_STEP = { j: 1, k: -1 };
 /** The step a row key asks for (-1 up, 1 down), or undefined: arrows, and j / k ignoring case. */
 export const rowStep = (e) => STEP[e.key] ?? VI_STEP[e.key.toLowerCase()];
 
+/** What the utsikt rows answer to beside ROW_KEYS: a page up or down (trackListView.ts page). */
+export const PAGE_KEYS = "PageUp PageDown";
+
 /**
  * Where a row key moves the focus along its list, from the key's fields alone: a step (-1 up, 1 down:
- * the arrows, j / k ignoring case), or one of its ends ("first": Home, g; "last": End, G, vim's end).
- * Null for any other key, and for one with Ctrl, Alt, Meta or AltGr, or with Shift but on G. One rule
- * for rowNav's DOM rows and trackRow.ts's.
- * @param {import("./keys.js").KeyLike} e @returns {1 | -1 | "first" | "last" | null}
+ * the arrows, j / k ignoring case), one of its ends ("first": Home, g; "last": End, G, vim's end), or a
+ * page ("page-up", "page-down": PageUp, PageDown). Null for any other key, and for one with Ctrl, Alt,
+ * Meta or AltGr, or with Shift but on G. One rule for rowNav's DOM rows and trackRow.ts's.
+ * @param {import("./keys.js").KeyLike} e @returns {1 | -1 | "first" | "last" | "page-up" | "page-down" | null}
  */
 export function rowStepAction(e) {
   if (!noModifiers(e) || (e.shiftKey && e.key !== "G")) return null;
   if (e.key === "Home" || e.key === "g") return "first";
   if (e.key === "End" || e.key === "G") return "last";
+  if (e.key === "PageUp") return "page-up";
+  if (e.key === "PageDown") return "page-down";
   return rowStep(e) ?? null;
 }
 
@@ -932,7 +937,8 @@ function rowNav(e) {
     return;
   }
   const by = rowStepAction(e); // the one guard for steps: no modifier but Shift on G
-  if (by === null) return;
+  // A page is the utsikt rows' alone: a DOM list leaves PageUp and PageDown to the browser, to scroll.
+  if (by === null || by === "page-up" || by === "page-down") return;
   if (!cur && !(e.key.toLowerCase() in VI_STEP || e.key === "g" || e.key === "G")) return;
   const step = typeof by === "number" ? by : 0;
   const list = cur ? cur.closest("ul.trows") : isShown(lastList) && shownRows(lastList).length ? lastList : $$("ul.trows").find((u) => isShown(u) && shownRows(u).length);

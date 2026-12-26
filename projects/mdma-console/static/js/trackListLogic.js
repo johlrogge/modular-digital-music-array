@@ -14,6 +14,20 @@ export const MAX_PX = 800;
 export const isCompact = (containerPx) => containerPx > 0 && containerPx < COMPACT_PX;
 
 /**
+ * A windowed track row's height (app.css `.trows.windowed > li`), one per layout: its padding (6px above
+ * and below) and its lines, in rem at the body's line-height 1.5: the title (1rem), one line wide and two
+ * compact, where it may wrap (its clamp), and the sub line (.875rem). Never under the wide row's 60px,
+ * `.trow`'s min-height. Made from the root font size (`remPx`), so a larger text size makes taller rows
+ * rather than clipped ones: 60px wide and 81px compact at 16px.
+ */
+const ROW_PAD_PX = 12;
+const ROW_MIN_PX = 60;
+const TITLE_LINE_REM = 1.5;
+const SUB_LINE_REM = 0.875 * 1.5;
+/** @param {boolean} compact @param {number} remPx @returns {number} */
+export const rowPx = (compact, remPx) => Math.max(ROW_MIN_PX, Math.ceil(ROW_PAD_PX + remPx * ((compact ? 2 : 1) * TITLE_LINE_REM + SUB_LINE_REM)));
+
+/**
  * The actions column's width: room for the buttons a row always shows, 40px each (.more-btn) with a
  * 2px gap: the heart and more, so two. A list whose rows add a button of their own (opts.end, the
  * workbench's tool) has three. The quick buttons and the preview button overlay the title (app.css .qas),

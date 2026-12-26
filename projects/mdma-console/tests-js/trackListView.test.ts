@@ -62,7 +62,7 @@ function after(state: ListState, ...actions: ListAction[]): { state: ListState; 
 const plays = [{ hash: A, playedAt: NOW - 5 * 60_000 }, { hash: B, playedAt: NOW - 30_000 }, { hash: A, playedAt: 0 }];
 
 Deno.test("a played-at list draws when each item was played, told from the time it was fed, keyed as copies of a track", () => {
-  const s = listInitial(source(plays), {}, PLAYED);
+  const s = listInitial(source(plays), {}, PLAYED, 16);
   assertEquals(s.rows.map((r) => [r.key, r.end]), [[A + "#0", "5 min ago"], [B + "#0", "just now"], [A + "#1", "10 min ago"]]);
   // Fed later, the same plays say so; the rows whose words are the same stay the same objects.
   const later = after(s, { type: "synced", ...source(plays, NOW + 20_000) }).state;
@@ -71,7 +71,7 @@ Deno.test("a played-at list draws when each item was played, told from the time 
 
 
 Deno.test("a list that doesn't reorder has no handle, no moves in its menu, no Alt-move and no drag", () => {
-  const s = listInitial(source(plays), {}, PLAYED);
+  const s = listInitial(source(plays), {}, PLAYED, 16);
   const menu = after(s, { type: "row-open", key: B + "#0", anchor: "more" }).effects[0] as Extract<ListEffect, { type: "menu" }>;
   assertEquals([s.ctx.reorder, menu.at, menu.track.hash, menu.extra], [null, 1, B, []]);
   assertEquals(after(s, { type: "row-key", key: A + "#0", act: { type: "move", to: 1 } }).effects, []);
@@ -79,7 +79,7 @@ Deno.test("a list that doesn't reorder has no handle, no moves in its menu, no A
 });
 
 Deno.test("a swipe to the right on a Queue last list queues the row's track last; no button waits for it", () => {
-  const s = listInitial(source(plays), {}, PLAYED);
+  const s = listInitial(source(plays), {}, PLAYED, 16);
   const key = B + "#0";
   const swiped = after(
     s,
@@ -96,7 +96,7 @@ Deno.test("a swipe to the right on a Queue last list queues the row's track last
 const lines: ListItem[] = [{ token: "t1", reason: "Not in the library" }, A, { token: "t2", reason: "Gone" }, B];
 
 Deno.test("unavailable lines are drawn in their place, numbered as lines, keyed apart from any track", () => {
-  const s = listInitial(source(lines), {}, LINES);
+  const s = listInitial(source(lines), {}, LINES, 16);
   assertEquals(s.rows.map((r) => [r.kind, r.key, r.at, r.number]), [
     ["unavailable", "~t1#0", 0, "1"],
     ["track", A + "#0", 1, "2"],
@@ -108,7 +108,7 @@ Deno.test("unavailable lines are drawn in their place, numbered as lines, keyed 
 });
 
 Deno.test("a key's step goes past the unavailable lines, and End and Home go to the last and first track", () => {
-  const s = listInitial(source(lines), {}, LINES);
+  const s = listInitial(source(lines), {}, LINES, 16);
   const down = after(s, { type: "row-step", key: A + "#0", by: 1 }).state;
   const home = after(down, { type: "row-step", key: B + "#0", by: "first" }).state;
   const end = after(home, { type: "row-step", key: A + "#0", by: "last" }).state;
@@ -119,7 +119,7 @@ Deno.test("a key's step goes past the unavailable lines, and End and Home go to 
 });
 
 Deno.test("a narrowing never matches an unavailable line", () => {
-  const s = after(listInitial(source(lines), {}, LINES), { type: "narrowed", narrow: { kind: "matched", set: new Set([A, B]) } }).state;
+  const s = after(listInitial(source(lines), {}, LINES, 16), { type: "narrowed", narrow: { kind: "matched", set: new Set([A, B]) } }).state;
   assertEquals([s.rows.map((r) => r.key), s.matched], [[A + "#0", B + "#0"], 2]);
 });
 
@@ -132,6 +132,7 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
     report: (e: unknown) => reports.push((e as Error).message),
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
   };
   const at = { box: doc.el("div") as unknown as HTMLElement, drawn: null, world, listId: "history", act: () => {} };
   runListEffect({ type: "moved", expect: [A, B], from: 0, to: 1 }, at);

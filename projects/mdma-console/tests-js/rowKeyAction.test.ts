@@ -104,10 +104,15 @@ Deno.test("rowStepAction: Up/Down and j/k step a row, Home/g and End/Shift+G go 
   assertEquals([by("Home"), by("g"), by("End"), by("G", { shiftKey: true }), by("G")], ["first", "first", "last", "last", "last"]);
 });
 
+Deno.test("rowStepAction: PageUp and PageDown move a page; with Shift, Ctrl, Alt or Meta nothing", () => {
+  assertEquals([by("PageUp"), by("PageDown")], ["page-up", "page-down"]);
+  for (const mod of ["shiftKey", "ctrlKey", "altKey", "metaKey"] as const) assertEquals([mod, by("PageUp", { [mod]: true }), by("PageDown", { [mod]: true })], [mod, null, null]);
+});
+
 Deno.test("rowStepAction: Shift (but on G), Ctrl, Alt and Meta, and any other key, step nothing", () => {
   assertEquals([by("ArrowDown", { shiftKey: true }), by("J", { shiftKey: true }), by("Home", { shiftKey: true })], [null, null, null]);
   for (const mod of ["ctrlKey", "altKey", "metaKey"] as const) {
     for (const k of ["ArrowUp", "ArrowDown", "j", "k", "Home", "End", "g"]) assertEquals([mod, k, by(k, { [mod]: true })], [mod, k, null]);
   }
-  assertEquals([by("Enter"), by("PageDown"), by("l"), by("Escape")], [null, null, null, null]);
+  assertEquals([by("Enter"), by("l"), by("Escape")], [null, null, null]);
 });

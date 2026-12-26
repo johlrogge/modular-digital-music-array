@@ -1,4 +1,4 @@
-// Copied from utsikt v0.24.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.25.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -269,12 +269,13 @@ export type Tag = keyof Tags;
 
 /**
  * An element that takes the focus when a draw creates it, and its text selected too, or
- * `{ when }` when a draw that keeps it finds the token changed. A draw that keeps it, its
- * token the same, leaves the focus where it is. It is scrolled to the nearest edge.
+ * `{ when }` when a draw that keeps it finds the token changed, or one that creates it
+ * has a token never drawn before; not on the first draw. The renderer keeps every token
+ * it has drawn. Otherwise the focus stays where it is. It is scrolled to the nearest edge.
  */
 export type Focus = "on-create" | "select-on-create" | FocusWhen;
 
-/** A token from the state, such as a count of the times it asked. */
+/** A token from the state: a count that every ask of the page counts up. */
 export interface FocusWhen {
   readonly when: Key;
 }
@@ -294,7 +295,11 @@ export interface Watch<A extends Tagged> {
    * new node, as for a new key, or `shown` dropped and put back, is observed anew.
    */
   readonly shown?: A;
-  /** When first watched, and once a frame after the window scrolls or resizes. */
+  /**
+   * In the frame after a draw, a scroll or a resize, when its top or height changed. An
+   * element that starts watching, as a new node or with `viewport` put back, is told in
+   * the next frame whatever its values.
+   */
   readonly viewport?: (seen: Viewport) => A | null;
 }
 

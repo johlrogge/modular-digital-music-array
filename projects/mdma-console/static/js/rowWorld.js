@@ -1,5 +1,6 @@
 // What every utsikt track list's root (trackListView.ts, ADR-072) is given by the page: the node its rows'
-// effects ask (core.js's actions, lists.js's menu and editor), the world around it, the store's snapshot
+// effects ask (core.js's actions, lists.js's menu and editor), the world around it (the root font size
+// its rows' height is made from among it), the store's snapshot
 // its rows are drawn from, and the widths the user left its columns at. One place for them, for queue.js
 // now and the other lists' pages next (#274 S3).
 import { trackTitle } from "./logic.js";
@@ -25,8 +26,18 @@ export const rootNode = {
   },
 };
 
+/**
+ * The root font size in px, which a list's rows are as high as (trackListLogic.js rowPx): larger with a
+ * larger text size. One that can't be read is a fault, said, never a guess.
+ */
+export function remPx() {
+  const px = parseFloat(getComputedStyle(document.documentElement).fontSize);
+  if (!(px > 0)) throw new Error("track lists: the root font size reads as '" + getComputedStyle(document.documentElement).fontSize + "'");
+  return px;
+}
+
 /** What every root needs from the page. */
-export const world = () => ({ doc: document, schedule: (draw) => requestAnimationFrame(draw), report: reportFault, confirm: confirmDlg, node: rootNode, storage: browserStorage });
+export const world = () => ({ doc: document, schedule: (draw) => requestAnimationFrame(draw), report: reportFault, confirm: confirmDlg, node: rootNode, storage: browserStorage, remPx });
 
 /**
  * What every root's rows read from the store, beside their items: the player, the catalogue, the macros,
