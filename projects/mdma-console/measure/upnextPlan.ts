@@ -1,6 +1,12 @@
 // The pure half of the Up next redraw measurement (#274, "Measure on stage2"): which queues the
 // harness installs, in which order, how it puts the node's queue back, and what the samples say.
-// run.ts runs a measurement with it; nothing here talks to a node or a browser.
+// run.ts runs a measurement with it; nothing here talks to a node or a browser. The stats, the
+// table and the comparison are every harness's (results.ts), the player's refusals too (refusals.ts).
+import { compare as compareOf, type Judge, overBudget as overBudgetOf, type Result as ResultOf, sampleName as sampleNameOf, type Series as SeriesOf, table as tableOf } from "./results.ts";
+import { type PlayerAnswer, playbackRefusals } from "./refusals.ts";
+
+export { BUDGET_MS, RUNS, summarize, type Summary, WARMUPS } from "./results.ts";
+export { type PlayerAnswer, playbackRefusals } from "./refusals.ts";
 
 /** A queue entry as the console's API speaks it: the track's hash. */
 export type Hash = string;
@@ -9,13 +15,6 @@ export type Hash = string;
 export interface Edit {
   expect: Hash[];
   next: Hash[];
-}
-
-/** What GET /api/player says, as far as the measurement cares. */
-export interface PlayerAnswer {
-  state: string;
-  queue: Hash[];
-  preview?: unknown;
 }
 
 /** The scenarios, in the order each queue length runs them. */
@@ -108,21 +107,10 @@ export const PLANS: Record<Target, TargetPlan> = {
 export const places = (): Record<Target, Place> => Object.fromEntries(TARGETS.map((t) => [t, PLANS[t].place])) as Record<Target, Place>;
 
 /** One sample as the messages name it: its target, its scenario, and which sample or warm-up of how many. */
-export function sampleName(target: Target, scenario: Scenario, r: number, warmups: number, runs: number): string {
-  const which = r < warmups ? "warm-up " + (r + 1) + " of " + warmups : "sample " + (r - warmups + 1) + " of " + runs;
-  return target + " " + scenario + " " + which;
-}
+export const sampleName = (target: Target, scenario: Scenario, r: number, warmups: number, runs: number): string => sampleNameOf(target, scenario, r, warmups, runs);
 
 /** The redraws: the scenarios whose p95 decides whether utsikt's `memo` is needed. A first draw is not one. */
 export const REDRAWS: readonly Scenario[] = ["no-change", "one-row", "alt-move"];
-
-/** A frame's budget: a redraw whose p95 is over it asks for `memo`. */
-export const BUDGET_MS = 16;
-
-export const RUNS = 20;
-
-/** Runs before each scenario's samples, discarded: the first ones after a fill warm the browser's caches and JIT. */
-export const WARMUPS = 3;
 
 /** The queue lengths: 60, the library's count, 1,000 and 10,000, shortest first, each once. */
 export function lengths(libraryCount: number): number[] {
@@ -206,18 +194,6 @@ export function altMoves(base: Hash[], runs: number): AltMove[] {
 }
 
 /**
- * Why the node must not be measured as its player stands, or []: while a track plays the node moves
- * through Up next by itself (it would play the harness's tracks); a preview goes back to a track.
- * Checked before the start and again before each queue length.
- */
-export function playbackRefusals(player: PlayerAnswer): string[] {
-  const why: string[] = [];
-  if (player.state === "playing") why.push("a track is playing: pause or stop it first (the node would advance through the measured queue)");
-  if (player.preview != null) why.push("a preview is running: end it first");
-  return why;
-}
-
-/**
  * Why the harness must not start on this node, or [] when it may: the player's refusals, and a
  * queued hash the catalogue lacks, which could not be put back (the node resolves every hash of an
  * edit), so the queue could not be restored exactly.
@@ -295,102 +271,34 @@ export function missedEdit(ok: boolean, got: Hash[], edit: Edit): string | null 
   return [refused, queue].filter(Boolean).join(", ");
 }
 
-/* ------------------------------------------------------------ stats */
-
-export interface Summary {
-  n: number;
-  median: number;
-  p95: number;
-  min: number;
-  max: number;
-}
-
-/** Median (mean of the middle two of an even count) and nearest-rank p95 of `samples`, in their unit. */
-export function summarize(samples: number[]): Summary {
-  if (!samples.length) throw new Error("no samples");
-  const s = samples.slice().sort((a, b) => a - b);
-  const mid = s.length >> 1;
-  const median = s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
-  const p95 = s[Math.ceil(0.95 * s.length) - 1];
-  return { n: s.length, median, p95, min: s[0], max: s[s.length - 1] };
-}
-
 /* ------------------------------------------------------------ results */
 
 /** The samples of one scenario of one target at one queue length, in ms. */
-export interface Series {
-  target: Target;
-  rows: number;
-  scenario: Scenario;
-  ms: number[];
-}
+export type Series = SeriesOf<Target, Scenario>;
 
 /** One run of the harness, as saved: what was measured where, and every sample. */
-export interface Result {
-  label: string;
-  node: string;
-  asset: string;
-  cpuThrottle: number;
-  at: string;
-  series: Series[];
-}
-
-const ms = (v: number) => v.toFixed(1);
-
-/** Whether a series is a redraw over the budget at p95. */
-export const overBudget = (s: Series): boolean => REDRAWS.includes(s.scenario) && summarize(s.ms).p95 > BUDGET_MS;
-
-/** A series' first columns: its target, length and scenario. */
-const where = (s: Series) => [s.target.padEnd(12), String(s.rows).padStart(6), s.scenario.padEnd(10)].join("  ");
-
-/** The result as a table: one line per target, queue length and scenario, median and p95 in ms; a redraw over budget is marked. */
-export function table(r: Result): string {
-  const head = r.label + " (" + r.node + ", asset " + r.asset + ", cpu x" + r.cpuThrottle + ", " + r.at + ")";
-  const lines = r.series.map((s) => {
-    const m = summarize(s.ms);
-    return [where(s), ms(m.median).padStart(8), ms(m.p95).padStart(8), overBudget(s) ? "  over " + BUDGET_MS + " ms" : ""].join("  ");
-  });
-  return [head, "target          rows  scenario      median      p95", ...lines].join("\n");
-}
+export type Result = ResultOf<Series>;
 
 /**
- * A result whose every series names its target, or a throw: a file from before the panel and the
- * view were measured apart holds samples of both at once, which compare with neither.
+ * How its results read: every series names one of the three targets (a file from before the panel
+ * and the view were measured apart holds samples of both at once, which compare with neither), and
+ * the redraws are held to the frame budget, never a first draw.
  */
-function targeted(r: Result): Result {
-  if (r.series.some((s) => !TARGETS.includes(s.target))) {
-    throw new Error(r.label + ": its series name no target: it was measured on #/queue before the panel and the view were measured apart (#274), so each sample holds both; measure it again");
-  }
-  return r;
-}
+const JUDGE: Judge<Series> = {
+  targets: TARGETS,
+  unknownTarget: "its series name no target: it was measured on #/queue before the panel and the view were measured apart (#274), so each sample holds both; measure it again",
+  budgeted: REDRAWS,
+};
+
+/** Whether a series is a redraw over the budget at p95. */
+export const overBudget = (s: Series): boolean => overBudgetOf(JUDGE, s);
+
+/** The result as a table: one line per target, queue length and scenario, median and p95 in ms; a redraw over budget is marked. */
+export const table = (r: Result): string => tableOf(JUDGE, r);
 
 /**
  * Two results side by side, `a` (today's rows) against `b` (the candidate): median and p95 of each,
  * and b's p95 over a's, a series only against the same target, length and scenario. Series only
  * one of them has are listed as missing, never dropped.
  */
-export function compare(a: Result, b: Result): string {
-  targeted(a);
-  targeted(b);
-  const key = (s: Series) => s.target + " " + s.rows + " " + s.scenario;
-  const bs = new Map(b.series.map((s) => [key(s), s]));
-  const seen = new Set<string>();
-  const lines: string[] = [];
-  const cell = (s: Series | undefined) => (s ? ms(summarize(s.ms).median).padStart(8) + ms(summarize(s.ms).p95).padStart(8) : "     missing    ");
-  const row = (s: Series, x: Series | undefined, y: Series | undefined) => {
-    const ratio = x && y ? (summarize(y.ms).p95 / summarize(x.ms).p95).toFixed(2) + "x" : "";
-    const flag = (x && overBudget(x)) || (y && overBudget(y)) ? "  over " + BUDGET_MS + " ms" : "";
-    lines.push([where(s), cell(x), cell(y), ratio.padStart(7)].join("  ") + flag);
-  };
-  for (const s of a.series) {
-    seen.add(key(s));
-    row(s, s, bs.get(key(s)));
-  }
-  for (const s of b.series) if (!seen.has(key(s))) row(s, undefined, s);
-  return [
-    "a: " + a.label + " (asset " + a.asset + ", cpu x" + a.cpuThrottle + ")",
-    "b: " + b.label + " (asset " + b.asset + ", cpu x" + b.cpuThrottle + ")",
-    "target          rows  scenario    a median   a p95  b median   b p95  b/a p95",
-    ...lines,
-  ].join("\n");
-}
+export const compare = (a: Result, b: Result): string => compareOf(JUDGE, a, b);
