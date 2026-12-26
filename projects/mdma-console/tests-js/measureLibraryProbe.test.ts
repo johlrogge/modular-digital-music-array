@@ -66,9 +66,32 @@ const HASHES = ["sha256:a", "sha256:b", "sha256:c", "sha256:d"];
 const TRACKS = HASHES.map((h, i) => ({ ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist", added: "2026-12-0" + (i + 1) + "T00:00:00Z", marks: [] as string[] }));
 
 lists.init();
+/**
+ * A windowed list's stand-in (utsikt's, static/js/ui/windowed.ts): `rows` rows of ROW_PX each, the
+ * page scrolling, and only the rows of the viewport and OVERSCAN_PX around it drawn, again on every
+ * scroll. Null: the DOM list, as views.js draws it today.
+ */
+let windowedRows: number | null = null;
+const ROW_PX = 50;
+const OVERSCAN_PX = 200;
+let drawWindow = () => {};
+
 core.route("library/:tab?", (root: El) => {
   const box = doc.el("div");
   root.append(box);
+  if (windowedRows !== null) {
+    const n = windowedRows;
+    const ul = doc.el("ul", { class: "trows" });
+    box.append(ul);
+    drawWindow = () => {
+      const y = g.window.scrollY as number;
+      const first = Math.max(0, Math.floor((y - OVERSCAN_PX) / ROW_PX));
+      const last = Math.min(n, Math.ceil((y + g.window.innerHeight + OVERSCAN_PX) / ROW_PX));
+      ul.replaceChildren(...Array.from({ length: last - first }, (_, k) => doc.el("li", { "data-at": String(first + k) }, doc.el("div", { class: "trow", "data-mid": "sha256:w" + (first + k), tabindex: "0" }))));
+    };
+    drawWindow();
+    return;
+  }
   let list: { destroy(): void } | null = null;
   const draw = () => {
     list?.destroy();
@@ -310,9 +333,56 @@ Deno.test("deep mounts the list anew at the top, scrolls until it draws the row,
   });
 });
 
-Deno.test("deep fails, naming the row, when the list never draws it", async () => {
+Deno.test("deep fails, naming the row, when the page never moves", async () => {
   await withProbe(async (probe) => {
-    assertEquals(await rejects(until(probe.deep(1000), 1200)), "the library drew no row 1000 after 500 scrolls of four viewports");
+    assertEquals(await rejects(until(probe.deep(1000), 200)), "the page stopped scrolling at 0 px before the library drew row 1000: 20 scrolls moved nothing");
+  });
+});
+
+/** The probe over the windowed stand-in of `rows` rows, the page scrolling as a browser's does (to its end at most); the steps it was scrolled by. */
+async function withWindowed(rows: number, fn: (probe: LibraryProbe, steps: number[]) => Promise<void>): Promise<void> {
+  const w = g.window;
+  const kept = { scrollBy: w.scrollBy, scrollTo: w.scrollTo };
+  const steps: number[] = [];
+  const to = (y: number) => {
+    w.scrollY = Math.max(0, Math.min(rows * ROW_PX - w.innerHeight, y));
+    drawWindow();
+  };
+  windowedRows = rows;
+  w.scrollTo = (_x: number, y: number) => to(y);
+  w.scrollBy = (_x: number, dy: number) => (steps.push(dy), to(w.scrollY + dy));
+  try {
+    await withProbe((probe) => fn(probe, steps));
+  } finally {
+    windowedRows = null;
+    Object.assign(w, kept, { scrollY: 0 });
+  }
+}
+
+Deno.test("deep reaches row 1,000 of a windowed list of 10,000 that draws only the rows near the scroll position: one viewport a step, so no row is passed undrawn", async () => {
+  await withWindowed(10000, async (probe, steps) => {
+    const drawn = await until(probe.deep(1000), 400);
+    assertEquals(steps.length > 0 && steps.every((dy) => dy === g.window.innerHeight), true);
+    // Four viewports a step would have passed row 1,000: its window is 1,200 px tall.
+    assertEquals(drawn, (g.window.innerHeight + 2 * OVERSCAN_PX) / ROW_PX);
+    assertEquals((view.querySelector('li[data-at="999"]') as Any).scrolls, [{ block: "start" }]);
+  });
+});
+
+Deno.test("deep fails, naming the row, when a windowed list ends before it", async () => {
+  await withWindowed(500, async (probe) => {
+    assertEquals(await rejects(until(probe.deep(1000), 400)), "the page stopped scrolling at 24200 px before the library drew row 1000: 20 scrolls moved nothing");
+  });
+});
+
+Deno.test("a scroll sample moves the page one viewport, and fails loudly when it moved nothing", async () => {
+  await withWindowed(10000, async (probe) => {
+    await until(probe.top());
+    const d = await until(probe.scroll());
+    assertEquals([g.window.scrollY, d.changed], [g.window.innerHeight, true]);
+  });
+  await withProbe(async (probe) => {
+    assertEquals(await rejects(until(probe.scroll())), "the scroll moved nothing: the page stayed at 0 px");
   });
 });
 

@@ -86,10 +86,12 @@ export interface LibraryProbe {
   scroll(): Promise<Drawn>;
   end(): Promise<Drawn>;
   /**
-   * Not timed: from `top`, the page scrolled down four viewports at a time until the list draws row
+   * Not timed: from `top`, the page scrolled down one viewport at a time until the list draws row
    * `row` (its `li[data-at]` of row - 1), that row then scrolled to the top of the page, then quiet.
    * The same steps each time, for both builds: today's list pages rows in as its sentinel comes
-   * near, a windowed one draws the rows on screen. How many rows the list then draws.
+   * near; a windowed one draws a viewport and its overscan, so a step of one viewport never passes
+   * a row undrawn. A throw when the page stops moving before the row is drawn. How many rows the
+   * list then draws.
    */
   deep(row: number): Promise<number>;
   calm(): Promise<void>;
@@ -114,8 +116,10 @@ export async function installLibraryProbe(place: Place): Promise<string> {
   const MARKS_PATH = "/api/marks";
   // Paints a `show` may take before the library is called not drawn.
   const MAX_FRAMES = 1000;
-  // Scrolls a `deep` may take before its row is called never drawn.
-  const MAX_DEEP_STEPS = 500;
+  // Scrolls of one viewport a `deep` may take before its row is called never drawn, and in a row
+  // that move nothing before the page is called stuck.
+  const MAX_DEEP_STEPS = 2000;
+  const MAX_STILL_STEPS = 20;
   // How long a mark's catalogue reload may take to come: core.js reloads 2 s after the last Facts event.
   const SETTLE_MS = 5000;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -217,7 +221,12 @@ export async function installLibraryProbe(place: Place): Promise<string> {
       row.focus({ preventScroll: true });
       await gate.calm();
     },
-    scroll: () => sample(() => window.scrollBy(0, window.innerHeight)),
+    async scroll() {
+      const y = window.scrollY;
+      const d = await sample(() => window.scrollBy(0, window.innerHeight));
+      if (window.scrollY === y) throw new Error("the scroll moved nothing: the page stayed at " + y + " px");
+      return d;
+    },
     end() {
       const a = document.activeElement as HTMLElement | null;
       if (!a || !a.closest(".trow")) return Promise.reject(new Error("no focused row for End"));
@@ -226,13 +235,20 @@ export async function installLibraryProbe(place: Place): Promise<string> {
     async deep(row) {
       await probe.top();
       const at = () => rowsBox()?.querySelector('li[data-at="' + (row - 1) + '"]') as HTMLElement | null;
+      // Steps in a row that left the page where it was: today's list at its end until its next page lands.
+      let still = 0;
       for (let i = 0; i < MAX_DEEP_STEPS && !at(); i++) {
-        window.scrollBy(0, window.innerHeight * 4);
+        const y = window.scrollY;
+        window.scrollBy(0, window.innerHeight);
         await nextPaint();
         await nextPaint();
+        still = window.scrollY === y ? still + 1 : 0;
+        if (still >= MAX_STILL_STEPS && !at()) {
+          throw new Error("the page stopped scrolling at " + y + " px before the library drew row " + row + ": " + MAX_STILL_STEPS + " scrolls moved nothing");
+        }
       }
       const li = at();
-      if (!li) throw new Error("the library drew no row " + row + " after " + MAX_DEEP_STEPS + " scrolls of four viewports");
+      if (!li) throw new Error("the library drew no row " + row + " after " + MAX_DEEP_STEPS + " scrolls of one viewport");
       li.scrollIntoView({ block: "start" });
       await gate.calm();
       return rowsBox()?.querySelectorAll(place.row).length ?? 0;
