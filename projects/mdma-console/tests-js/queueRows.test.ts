@@ -546,11 +546,10 @@ test("a swipe can start on a row's button: past the slop the row takes the finge
 
 /* ------------------------------------------------------------ drag to reorder */
 
-/** Up next is `hashes`, drawn, and each row tells utsikt it is 60px tall, as a browser's ResizeObserver would. */
+/** Up next is `hashes`, drawn, and each row's li is 60px tall, as a drag reads it when it begins. */
 function queuedTall(hashes: string[]): void {
   queued(hashes);
-  for (const li of panel.querySelectorAll("li")) doc.resize(li, { width: 300, height: 60 });
-  doc.animate();
+  for (const li of panel.querySelectorAll("li")) li.rect = { x: 0, y: 0, width: 300, height: 60 };
 }
 
 const handleAt = (at: number) => rowAt(at)!.closest("li")!.querySelector(".handle")!;

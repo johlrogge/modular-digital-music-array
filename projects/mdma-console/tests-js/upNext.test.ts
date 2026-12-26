@@ -188,7 +188,7 @@ Deno.test("the click a browser gives after a swipe or a drag opens nothing; a pr
   }).state;
   const pressed = after(s, { type: "list-pressed" }, { type: "row-open", key, anchor: "row" });
   assertEquals(pressed.effects.map((e) => e.type), ["menu"]);
-  const dragged = after(tall([A, B]), { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "row-drag-ended", key, pointerId: 1, y: 30 }).state;
+  const dragged = after(tall([A, B]), { type: "row-drag-began", key, pointerId: 1, y: 30 }, measured([A, B]), { type: "row-drag-ended", key, pointerId: 1, y: 30 }).state;
   assertEquals([dragged.settling, after(dragged, { type: "row-open", key, anchor: "row" }).effects], [true, []]);
   const click = after(s, { type: "row-open", key, anchor: "row" });
   assertEquals([click.effects, after(click.state, { type: "row-open", key, anchor: "row" }).effects.map((e) => e.type)], [[], ["menu"]]);
@@ -246,6 +246,62 @@ Deno.test("a menu that fails to open is reported, and its row is not left open",
   assertEquals([reports.map((e) => (e as Error).message), row.classList.contains("sel")], [["no menu"], false]);
 });
 
+/**
+ * The panel on a fake page, drawn from `queue`: its draws are counted, and run only when a test says
+ * (`frame`); after each, the observers tell what they see, as a browser's do after a draw.
+ */
+function mounted(queue: string[]) {
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const frames: (() => void)[] = [];
+  const edits: (readonly string[])[] = [];
+  let draws = 0;
+  const dispatch = upNextPanel(box as unknown as HTMLElement, synced(queue), {}, {
+    doc,
+    schedule: (draw) => frames.push(() => (draws++, draw())),
+    report: (error) => {
+      throw error;
+    },
+    confirm: () => {},
+    node: { edit: (_, next) => (edits.push(next), Promise.resolve()), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+  });
+  /** Runs the frames asked for, the observers telling what they see after each, until none is asked for. */
+  const frame = () => {
+    while (frames.length) {
+      frames.splice(0).forEach((f) => f());
+      doc.deliver();
+    }
+  };
+  frame();
+  const counted = () => {
+    const was = draws;
+    frame();
+    return draws - was;
+  };
+  return { doc, box, dispatch, frame, counted, edits };
+}
+
+Deno.test("a one-row edit with no drag draws the panel once: no row's size asks for another draw", () => {
+  const p = mounted([A, B, C]);
+  for (const li of p.box.querySelectorAll("li")) p.doc.resize(li, { width: 300, height: 52 });
+  assertEquals(p.counted(), 0);
+  p.dispatch({ type: "synced", ...synced([A, C, C]) });
+  assertEquals([p.counted(), p.box.querySelectorAll(".trow").map((r) => r.dataset.mid)], [1, [A, C, C]]);
+});
+
+Deno.test("a drag lands by the rows' real heights, read as it begins, even when let go before the drag is drawn", () => {
+  const p = mounted([A, B, C]);
+  // Middles 20, 90 and 160: by 140, A's middle reaches 160, past B's alone. Rows of 60 each would put it past C's too.
+  const heights = [40, 100, 40];
+  p.box.querySelectorAll("li").forEach((li, i) => (li.rect = { x: 0, y: 0, width: 300, height: heights[i]! }));
+  const handle = p.box.querySelector(".handle")!;
+  handle.pointer("pointerdown", { pointerId: 1, clientY: 0, button: 0 });
+  handle.pointer("pointerup", { pointerId: 1, clientY: 140, button: 0 });
+  assertEquals(p.edits, [[B, A, C]]);
+  p.frame();
+});
+
 Deno.test("a dragged row lands after every other row whose middle its own passed, by the pointer and the scroll, rows of any height", () => {
   const keys = ["a#0", "b#0", "c#0"];
   const heights = { "a#0": 40, "b#0": 100, "c#0": 40 }; // middles 20, 90, 160
@@ -255,10 +311,14 @@ Deno.test("a dragged row lands after every other row whose middle its own passed
   assertEquals(dropAt(keys, heights, dragBegan("gone#0", 1, 0)), -1);
 });
 
-/** `queue` with each row 60px tall, as utsikt's watch tells. */
-function tall(queue: string[]): State {
-  return { ...start(queue), heights: Object.fromEntries(rowKeys(queue).map((k) => [k, 60])) };
-}
+/** `queue`'s panel, whose rows are 60px tall each, as `measured` reads them. */
+const tall = (queue: string[]): State => start(queue);
+
+/** What the panel reads of `queue`'s drawn rows as a drag begins: each 60px tall. */
+const measured = (queue: string[]): Action => ({ type: "rows-measured", heights: Object.fromEntries(rowKeys(queue).map((k) => [k, 60])) });
+
+/** The effect of a drag that begins: the drawn rows' heights, read at once. */
+const MEASURE: Effect = { type: "measure", when: "now" };
 
 Deno.test("a drag moves its row by index on letting go; a second pointer, a drop on its own place and Esc move nothing", () => {
   const s = tall([A, B, A]);
@@ -266,24 +326,57 @@ Deno.test("a drag moves its row by index on letting go; a second pointer, a drop
   const moved = after(
     s,
     { type: "row-drag-began", key, pointerId: 1, y: 150 },
+    measured([A, B, A]),
     { type: "row-drag-began", key: B + "#0", pointerId: 2, y: 90 }, // ignored
     { type: "row-drag-ended", key: B + "#0", pointerId: 2, y: 0 }, // not its pointer
     { type: "row-drag-moved", key, pointerId: 1, y: 10 },
     { type: "row-drag-ended", key, pointerId: 1, y: 10 },
   );
-  assertEquals([moved.state.drag, moved.effects], [null, [{ type: "edit", expect: [A, B, A], next: [A, A, B], label: 'Moved "Song A"' }]]);
-  assertEquals(after(s, { type: "row-drag-began", key, pointerId: 1, y: 150 }, { type: "row-drag-ended", key, pointerId: 1, y: 155 }).effects, []);
-  const cancelled = after(s, { type: "row-drag-began", key, pointerId: 1, y: 150 }, { type: "row-drag-cancelled", key }, { type: "row-drag-ended", key, pointerId: 1, y: 10 });
-  assertEquals([cancelled.state.drag, cancelled.effects], [null, []]);
+  assertEquals([moved.state.drag, moved.effects], [null, [MEASURE, { type: "edit", expect: [A, B, A], next: [A, A, B], label: 'Moved "Song A"' }]]);
+  const began = { type: "row-drag-began", key, pointerId: 1, y: 150 } as const;
+  assertEquals(after(s, began, measured([A, B, A]), { type: "row-drag-ended", key, pointerId: 1, y: 155 }).effects, [MEASURE]);
+  const cancelled = after(s, began, measured([A, B, A]), { type: "row-drag-cancelled", key }, { type: "row-drag-ended", key, pointerId: 1, y: 10 });
+  assertEquals([cancelled.state.drag, cancelled.effects], [null, [MEASURE]]);
 });
 
 Deno.test("a drag counts what the panel scrolled under it, and ends when its row goes or the browser takes the pointer", () => {
   const s = tall([A, B, C]);
   const key = A + "#0";
-  const scrolled = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "drag-scrolled", by: 100 }, { type: "row-drag-ended", key, pointerId: 1, y: 60 });
-  assertEquals(scrolled.effects, [{ type: "edit", expect: [A, B, C], next: [B, C, A], label: 'Moved "Song A"' }]);
-  const gone = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "synced", ...synced([B, C]) });
-  assertEquals([gone.state.drag, Object.keys(gone.state.heights)], [null, [B + "#0", C + "#0"]]);
+  const began = { type: "row-drag-began", key, pointerId: 1, y: 30 } as const;
+  const scrolled = after(s, began, measured([A, B, C]), { type: "drag-scrolled", by: 100 }, { type: "row-drag-ended", key, pointerId: 1, y: 60 });
+  assertEquals(scrolled.effects, [MEASURE, { type: "edit", expect: [A, B, C], next: [B, C, A], label: 'Moved "Song A"' }]);
+  // The drag ends with its row, and its heights go with it.
+  const gone = after(s, began, measured([A, B, C]), { type: "synced", ...synced([B, C]) });
+  assertEquals([gone.state.drag, gone.state.heights], [null, {}]);
   assertEquals(after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "row-drag-dropped", key, pointerId: 1 }).state.drag, null);
   assertEquals(after(tall([A]), { type: "row-drag-began", key, pointerId: 1, y: 30 }).state.drag, null); // one song: nothing to reorder
+});
+
+Deno.test("a drag reads the rows' heights as it begins, keeps them while it lasts, and lets them go when it ends", () => {
+  const s = start([A, B, C]);
+  const key = A + "#0";
+  const began = after(s, { type: "row-drag-began", key, pointerId: 1, y: 30 });
+  const told = after(began.state, measured([A, B, C])).state;
+  const ended = after(told, { type: "row-drag-dropped", key, pointerId: 1 }).state;
+  assertEquals([began.effects, Object.keys(told.heights).length, ended.heights], [[MEASURE], 3, {}]);
+  // Heights told with no drag under way are not kept: nothing measures the rows then.
+  assertEquals(after(s, measured([A, B, C])).state === s, true);
+});
+
+Deno.test("until the drawn rows are measured, the dragged row lands where it was: no line, and letting go moves nothing", () => {
+  const key = A + "#0";
+  const unmeasured = after(start([A, B, C]), { type: "row-drag-began", key, pointerId: 1, y: 30 }, { type: "row-drag-moved", key, pointerId: 1, y: 400 });
+  assertEquals(unmeasured.state.rows.map((r) => r.drop), [true, false, false]);
+  assertEquals(after(unmeasured.state, { type: "row-drag-ended", key, pointerId: 1, y: 400 }).effects, []);
+});
+
+Deno.test("rows drawn anew under a drag, by a sync or more rows, are measured once drawn", () => {
+  const key = A + "#0";
+  const many = Array.from({ length: 70 }, (_, i) => [A, B, C][i % 3]!);
+  const s = after(start(many), { type: "row-drag-began", key, pointerId: 1, y: 30 }, measured(many.slice(0, 60))).state;
+  const drawn: Effect = { type: "measure", when: "drawn" };
+  assertEquals([after(s, { type: "synced", ...synced(many.slice(1).concat(A)) }).effects, after(s, { type: "more" }).effects], [[drawn], [drawn]]);
+  // Until they are, the new rows have no height: the row lands where it was.
+  const more = after(s, { type: "more" }, { type: "row-drag-moved", key, pointerId: 1, y: 400 }).state;
+  assertEquals(more.rows.findIndex((r) => r.drop), 0);
 });

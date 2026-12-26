@@ -60,8 +60,6 @@ export type RowAct =
   | { readonly type: "row-key"; readonly key: RowKey; readonly act: RowKeyAct }
   | { readonly type: "row-focus"; readonly key: RowKey }
   | { readonly type: "row-cover-failed"; readonly key: RowKey }
-  /** The row's height, when the list measures its rows (ListCtx.measure): a drag's drop position reads it. */
-  | { readonly type: "row-resized"; readonly key: RowKey; readonly height: number }
   /**
    * A touch moved on the row while the list's swipe is under way, and the row takes it (takesSwipe):
    * where it is now, not how far it went, so a move that comes before the draw loses nothing.
@@ -218,7 +216,7 @@ export interface Drag {
 export const dragBegan = (key: RowKey, pointerId: number, y: number): Drag => Object.freeze({ key, pointerId, startY: y, y, scroll: 0 });
 
 /**
- * Where the dragged row lands among the rows `keys` (their heights by key, utsikt's `watch.resized`): after
+ * Where the dragged row lands among the rows `keys` (their heights by key, as the page read them): after
  * every other row whose middle its own passed, its middle moved by how far the pointer went and the list
  * scrolled. The index is the row's place once it is taken out and put back (logic.js reorder); -1 when the
  * dragged row is not among them.
@@ -299,8 +297,6 @@ export interface ListCtx {
   readonly quick: { readonly label: string; readonly icon: string; readonly dir: "left" | "right" };
   /** The node's macro marks, in key order (Shift+1, ...). */
   readonly macros: readonly string[];
-  /** Each row tells its height (row-resized), for a drag's drop position: utsikt's `watch.resized`. */
-  readonly measure: boolean;
   /** How many rows the list has: a row at either end has no room to move past it (rowKeyAction). */
   readonly count: number;
   /** A drag is under way in the list: no handle starts another (a second pointer captures nothing). */
@@ -622,7 +618,6 @@ export function trackRow(r: RowIn, c: ListCtx): ViewOf<RowAct, "li"> {
       ...(cls ? { class: cls } : {}),
       // Esc cancels the drag: the dragged row is a gesture on utsikt's overlay stack, which keeps its node.
       overlay: r.dragging ? { kind: "gesture", close: { type: "row-drag-cancelled", key } } : undefined,
-      ...(c.measure ? { watch: { resized: (size) => ({ type: "row-resized", key, height: size.height }) } } : {}),
     },
     memo("div", "swipe", swipeHint, d),
     memo("div", "row", rowContent, d),

@@ -142,7 +142,6 @@ function ctxOf(c: Case): ListCtx {
     previews: !!c.previews,
     quick: c.quick ?? DEFAULT_QUICK,
     macros: core.store.macros,
-    measure: false,
     count: c.hashes.length,
     dragging: false,
     swipe: null,
@@ -507,10 +506,8 @@ Deno.test("trackRow: a drag in the state marks the row being dragged", () => {
   assertEquals(r.li.getAttribute("class"), null);
 });
 
-Deno.test("trackRow: a list that measures its rows hears each row's height; one that doesn't observes nothing", () => {
-  const measured = one({}, { measure: true });
-  doc.resize(measured.li, { width: 600, height: 52 });
-  const quiet = one({});
-  doc.resize(quiet.li, { width: 600, height: 52 });
-  assertEquals([measured.acts, quiet.acts], [[{ type: "row-resized", key: A + "#0", height: 52 }], []]);
+Deno.test("trackRow: a row watches nothing: a change of its size gives no action (a drag reads the rows' heights as it begins, upNext.ts)", () => {
+  const r = one({ dragging: true });
+  doc.resize(r.li, { width: 600, height: 52 });
+  assertEquals(r.acts, []);
 });
