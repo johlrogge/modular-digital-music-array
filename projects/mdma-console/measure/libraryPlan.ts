@@ -19,7 +19,7 @@ export interface ApiTrack {
 }
 
 /** The scenarios, in the order each length runs them. */
-export const SCENARIOS = ["first-draw", "no-change", "one-row", "sort", "scroll", "end"] as const;
+export const SCENARIOS = ["first-draw", "no-change", "one-row", "sort", "scroll", "end", "no-change-deep"] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
 /** One target: the library's Tracks tab, as a user on `#/library/tracks` gets it. */
@@ -28,8 +28,8 @@ export type Target = (typeof TARGETS)[number];
 
 /**
  * Where the library is measured, as the probe (libraryProbe.ts) takes it: the route, the element
- * whose DOM its samples watch, the list box that holds its rows, a drawn row in that box, and the
- * header button a sort sample clicks.
+ * whose DOM its samples watch, the list box that holds its rows, a drawn row in that box, the
+ * header button a sort sample clicks, and a row's heart (pressed: class `on`).
  */
 export interface Place {
   route: string;
@@ -37,6 +37,7 @@ export interface Place {
   rows: string;
   row: string;
   sort: string;
+  heart: string;
 }
 
 /**
@@ -60,6 +61,9 @@ export const PLACE: Place = {
   // The title column's sort button: trackList.js draws `.th[data-col=title] button[data-sort]`, and
   // columnHead.ts (brief D) the same `data-col` and `data-sort`.
   sort: '#view [data-col="title"] button[data-sort]',
+  // A row's heart: lists.js trackRow's `button.heart-btn`, `on` while the track is liked (its
+  // `_msync` repaints it in place on a "marks" event), and trackRow.ts's the same.
+  heart: ".heart-btn",
 };
 
 /** How the library is measured: where, its scenarios, the ones that may draw no change, and the ones judged against the frame budget alone. */
@@ -85,9 +89,19 @@ export const PLAN: TargetPlan = {
   name: "the library's Tracks tab",
   place: PLACE,
   scenarios: SCENARIOS,
-  mayStayUnchanged: ["no-change"],
+  mayStayUnchanged: ["no-change", "no-change-deep"],
   budgetOnly: ["scroll", "end"],
 };
+
+/**
+ * The row the deep no-change redraw scrolls to before its `player` event (libraryProbe.ts `deep`): a
+ * length shorter than this has no deep series. Today's list then draws again every row it paged in
+ * on every event; a windowed one only those on screen.
+ */
+export const DEEP_ROW = 1000;
+
+/** Whether a length of `rows` has the deep no-change redraw. */
+export const hasDepth = (rows: number): boolean => rows >= DEEP_ROW;
 
 /** One sample as the messages name it. */
 export const sampleName = (scenario: Scenario, r: number, warmups: number, runs: number): string => sampleNameOf("library", scenario, r, warmups, runs);

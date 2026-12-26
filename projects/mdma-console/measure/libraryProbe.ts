@@ -11,12 +11,19 @@
 // - no-change: a `player` event, which every mute or state change sends;
 // - one-row: a real mark or unmark of one drawn track through the console's own actions.mark and
 //   actions.unmark (POST /api/marks), the path a row's heart takes; timed from its answer, as an
-//   edit is in Up next's probe (gate.ts `arm`);
+//   edit is in Up next's probe (gate.ts `arm`). The answer carries the track as it is now: core.js
+//   puts it in the store and fires "marks", and lists.js repaints the row's heart in place (`_msync`);
+//   the catalogue is not loaded again. Only a Facts event of the owned log makes core.js reload it
+//   (2 s after the last one), and on a node none reaches the page today: the console's event bridge
+//   dials playback's events.sock, not the gateway's, which is where ACID's events are relayed;
 // - sort: a click on the title column's sort button;
 // - scroll: the page scrolled one viewport down (the library follows the page's scroll);
 // - End: an End keydown on the focused row, dispatched in the page so the sample starts with it
-//   (lists.js rowNav and trackRow.ts read only its key; no default action is wanted).
-import type { Drawn, Gate, Watch } from "./gate.ts";
+//   (lists.js rowNav and trackRow.ts read only its key; no default action is wanted);
+// - no-change deep: a `player` event with the page scrolled to a fixed row (`deep`): today's list
+//   draws again every row it has paged in (trackList.js redrawList keeps their count), which a
+//   windowed list does not.
+import type { Drawn, Gate, Heard, Watch } from "./gate.ts";
 import type { DrawnRow, Place } from "./libraryPlan.ts";
 
 /** What the probe answers for a mark or unmark. */
@@ -28,6 +35,16 @@ export interface MarkAnswer {
   ms: number | null;
   changed: boolean | null;
   framed: boolean | null;
+}
+
+/** What a mark left in the page (`settle`). */
+export interface Settled {
+  /** Whether the row of the track is drawn and its heart shows the mark as asked (pressed for a mark). */
+  painted: boolean;
+  /** The Facts events of the owned log the console was handed since the mark was sent: each makes core.js reload the catalogue. */
+  facts: number;
+  /** Whether the catalogue was loaded again since the mark was sent. */
+  reloaded: boolean;
 }
 
 /** The sort the page holds (store.sort). */
@@ -50,15 +67,33 @@ export interface LibraryProbe {
   noChange(): Promise<Drawn>;
   /** Mark (`on`) or unmark `hash` with the mark through the console's own action; timed from its answer when `timed`. */
   mark(hash: string, mark: string, on: boolean, timed: boolean): Promise<MarkAnswer>;
-  /** After a mark: wait for the catalogue reload its Facts event brings (up to 5 s), then for the page to go quiet. Whether it came. */
-  settle(): Promise<boolean>;
+  /**
+   * After the last mark of `hash`: whether its row's heart shows it `on`; then, if a Facts event of the
+   * owned log reached the console since that mark was sent, a wait for the catalogue reload it brings
+   * (up to 5 s); then for the page to go quiet.
+   */
+  settle(hash: string, on: boolean): Promise<Settled>;
   sortNow(): Sort;
   setSort(sort: Sort): Promise<void>;
   sort(): Promise<Drawn>;
-  /** Not timed: the page at the top, the focus on the first drawn row, then quiet. */
+  /**
+   * Not timed: the library mounted anew at the top of the page (its first page of rows only, as a
+   * first visit draws it), the focus on its first row, then quiet. Every sample that starts here
+   * starts from the same page: End and scroll page rows in, and a page left scrolled down makes the
+   * next draw page rows in up to where it is.
+   */
   top(): Promise<void>;
   scroll(): Promise<Drawn>;
   end(): Promise<Drawn>;
+  /**
+   * Not timed: from `top`, the page scrolled down one viewport at a time until the list draws row
+   * `row` (its `li[data-at]` of row - 1), that row then scrolled to the top of the page, then quiet.
+   * The same steps each time, for both builds: today's list pages rows in as its sentinel comes
+   * near; a windowed one draws a viewport and its overscan, so a step of one viewport never passes
+   * a row undrawn. A throw when the page stops moving before the row is drawn. How many rows the
+   * list then draws.
+   */
+  deep(row: number): Promise<number>;
   calm(): Promise<void>;
   drawnRows(): DrawnRow[];
 }
@@ -76,10 +111,15 @@ export async function installLibraryProbe(place: Place): Promise<string> {
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
   const narrow: Any = await import(base + "narrow.js");
+  const logic: Any = await import(base + "logic.js");
   const store = core.store;
   const MARKS_PATH = "/api/marks";
   // Paints a `show` may take before the library is called not drawn.
   const MAX_FRAMES = 1000;
+  // Scrolls of one viewport a `deep` may take before its row is called never drawn, and in a row
+  // that move nothing before the page is called stuck.
+  const MAX_DEEP_STEPS = 2000;
+  const MAX_STILL_STEPS = 20;
   // How long a mark's catalogue reload may take to come: core.js reloads 2 s after the last Facts event.
   const SETTLE_MS = 5000;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -95,6 +135,11 @@ export async function installLibraryProbe(place: Place): Promise<string> {
   const sample = (start: () => void) => gate.sample(watched, start);
   let reloads = 0;
   core.on("tracks", () => reloads++);
+  // The events core.js reloads the catalogue for (handleServerEvent): a Facts event that logic.js
+  // ownedLogEvent, the page's own, calls the owned log's. Only what every measured build exports.
+  const ownedFacts = (ev: Heard): boolean => ev.type.startsWith("Facts") && logic.ownedLogEvent(ev);
+  // What the page had heard and loaded when the last mark was sent.
+  let atMark = { facts: 0, reloads: 0 };
 
   const probe: LibraryProbe = {
     async ready(catalogueLength) {
@@ -129,6 +174,7 @@ export async function installLibraryProbe(place: Place): Promise<string> {
       if (!t) throw new Error("the page's catalogue has no track " + hash + " to mark");
       const call = () => (on ? core.actions.mark(hash, t.title || hash, mark) : core.actions.unmark(hash, t.title || hash, mark));
       const marks = () => core.marksOf(hash).slice();
+      atMark = { facts: gate.heard(ownedFacts), reloads };
       if (!timed) return { ok: await call(), marks: marks(), ms: null, changed: null, framed: null };
       const before = gate.sent(MARKS_PATH);
       const outcome = gate.arm(MARKS_PATH, watched, "the mark");
@@ -142,12 +188,17 @@ export async function installLibraryProbe(place: Place): Promise<string> {
       if ("error" in o) throw new Error(o.error);
       return { ok: ok && o.took, marks: marks(), ms: o.drawn.ms, changed: o.drawn.changed, framed: o.drawn.framed };
     },
-    async settle() {
-      const from = reloads;
-      const t0 = performance.now();
-      while (reloads === from && performance.now() - t0 < SETTLE_MS) await sleep(100);
+    async settle(hash, on) {
+      // Quiet first: a Facts event the timed sample held back has been handed over by then.
       await gate.calm();
-      return reloads > from;
+      const row = rowsBox()?.querySelector('.trow[data-mid="' + hash + '"]') ?? null;
+      const heart = row?.querySelector(place.heart) ?? null;
+      const painted = !!heart && heart.classList.contains("on") === on;
+      const facts = () => gate.heard(ownedFacts) - atMark.facts;
+      const t0 = performance.now();
+      while (facts() > 0 && reloads === atMark.reloads && performance.now() - t0 < SETTLE_MS) await sleep(100);
+      await gate.calm();
+      return { painted, facts: facts(), reloaded: reloads > atMark.reloads };
     },
     sortNow: () => ({ by: store.sort.by, dir: store.sort.dir }),
     async setSort(s) {
@@ -162,17 +213,45 @@ export async function installLibraryProbe(place: Place): Promise<string> {
       }),
     async top() {
       window.scrollTo(0, 0);
+      history.replaceState(null, "", place.route);
+      core.renderRoute();
       await gate.calm();
       const row = firstRow();
       if (!row) throw new Error("the library draws no row to focus");
       row.focus({ preventScroll: true });
       await gate.calm();
     },
-    scroll: () => sample(() => window.scrollBy(0, window.innerHeight)),
+    async scroll() {
+      const y = window.scrollY;
+      const d = await sample(() => window.scrollBy(0, window.innerHeight));
+      if (window.scrollY === y) throw new Error("the scroll moved nothing: the page stayed at " + y + " px");
+      return d;
+    },
     end() {
       const a = document.activeElement as HTMLElement | null;
       if (!a || !a.closest(".trow")) return Promise.reject(new Error("no focused row for End"));
       return sample(() => a.dispatchEvent(new KeyboardEvent("keydown", { key: "End", code: "End", bubbles: true, cancelable: true })));
+    },
+    async deep(row) {
+      await probe.top();
+      const at = () => rowsBox()?.querySelector('li[data-at="' + (row - 1) + '"]') as HTMLElement | null;
+      // Steps in a row that left the page where it was: today's list at its end until its next page lands.
+      let still = 0;
+      for (let i = 0; i < MAX_DEEP_STEPS && !at(); i++) {
+        const y = window.scrollY;
+        window.scrollBy(0, window.innerHeight);
+        await nextPaint();
+        await nextPaint();
+        still = window.scrollY === y ? still + 1 : 0;
+        if (still >= MAX_STILL_STEPS && !at()) {
+          throw new Error("the page stopped scrolling at " + y + " px before the library drew row " + row + ": " + MAX_STILL_STEPS + " scrolls moved nothing");
+        }
+      }
+      const li = at();
+      if (!li) throw new Error("the library drew no row " + row + " after " + MAX_DEEP_STEPS + " scrolls of one viewport");
+      li.scrollIntoView({ block: "start" });
+      await gate.calm();
+      return rowsBox()?.querySelectorAll(place.row).length ?? 0;
     },
     calm: () => gate.calm(),
     drawnRows() {

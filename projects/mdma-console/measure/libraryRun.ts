@@ -5,10 +5,12 @@
 // (Joakim's choice), each a fact in the node's log for good. Every track it marked is unmarked
 // again on every way out, a failure or Ctrl-C included, and the count of facts is said.
 import type { Drawn } from "./gate.ts";
-import type { MarkAnswer, Sort } from "./libraryProbe.ts";
+import type { MarkAnswer, Settled, Sort } from "./libraryProbe.ts";
 import {
   type ApiTrack,
+  DEEP_ROW,
   type DrawnRow,
+  hasDepth,
   type Hash,
   type Length,
   type LibraryResult,
@@ -35,13 +37,15 @@ export interface LibraryDriver {
   firstDraw(): Promise<Drawn>;
   noChange(): Promise<Drawn>;
   mark(hash: Hash, on: boolean, timed: boolean): Promise<MarkAnswer>;
-  settle(): Promise<boolean>;
+  settle(hash: Hash, on: boolean): Promise<Settled>;
   sortNow(): Promise<Sort>;
   setSort(sort: Sort): Promise<void>;
   sort(): Promise<Drawn>;
   top(): Promise<void>;
   scroll(): Promise<Drawn>;
   end(): Promise<Drawn>;
+  /** Not timed: from the top, scrolled to row `row`; how many rows the list draws. */
+  deep(row: number): Promise<number>;
   calm(): Promise<void>;
   drawnRows(): Promise<DrawnRow[]>;
 }
@@ -94,13 +98,14 @@ function bounded(env: LibraryEnv, d: LibraryDriver): LibraryDriver {
     firstDraw: () => b("a first draw", () => d.firstDraw()),
     noChange: () => b("a no-change redraw", () => d.noChange()),
     mark: (hash, on, timed) => b(on ? "a mark" : "an unmark", () => d.mark(hash, on, timed)),
-    settle: () => b("waiting for the mark's catalogue reload", () => d.settle()),
+    settle: (hash, on) => b("settling the mark", () => d.settle(hash, on)),
     sortNow: () => b("reading the sort", () => d.sortNow()),
     setSort: (s) => b("putting the sort back", () => d.setSort(s)),
     sort: () => b("a sort", () => d.sort()),
     top: () => b("going to the top", () => d.top()),
     scroll: () => b("a scroll", () => d.scroll()),
     end: () => b("an End", () => d.end()),
+    deep: (row) => b("scrolling to row " + row, () => d.deep(row)),
     calm: () => b("waiting for the page to go quiet", () => d.calm()),
     drawnRows: () => b("reading the drawn rows", () => d.drawnRows()),
   };
@@ -230,7 +235,9 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
   if (rows !== len.rows) throw new Error("the page holds " + rows + " tracks where " + len.rows + " (" + len.catalogue + ") were served");
   env.log("library: " + len.rows + " rows (" + len.catalogue + ")");
   await page.show();
-  await page.calm();
+  // From the top, with only the first page of rows: the last length's End left the page scrolled
+  // down, and a draw there pages rows in up to where it is (seen on stage2: 6–9 s first draws).
+  await page.top();
   const total = env.warmups + env.runs;
   const run = async (scenario: Scenario, once: (r: number) => Promise<Sampled>) => {
     const ms: number[] = [];
@@ -250,16 +257,28 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
       await page.top();
       const hash = oneRowTrack(await page.drawnRows(), real);
       // A failure here leaves the track to unmarkAll, which runs on every way out.
+      const seen = { facts: 0, reloads: 0, marks: 0 };
+      const settle = async (name: string, on: boolean) => {
+        const s = await settled(page, name, hash, on);
+        seen.marks++;
+        seen.facts += s.facts;
+        if (s.reloaded) seen.reloads++;
+      };
       await run(scenario, async (r) => {
-        const a = await markCall(page, marked, hash, r % 2 === 0, true);
-        await settled(page, sampleName(scenario, r, env.warmups, env.runs));
+        const on = r % 2 === 0;
+        const a = await markCall(page, marked, hash, on, true);
+        await settle(sampleName(scenario, r, env.warmups, env.runs), on);
         return a;
       });
       // An odd count leaves it marked: off again before the next scenario, not timed.
       if (total % 2 === 1) {
         await markCall(page, marked, hash, false, false);
-        await settled(page, "the unmark after library one-row");
+        await settle("the unmark after library one-row", false);
       }
+      env.log(
+        "  library one-row: " + seen.marks + " marks repainted the heart in place; " + seen.facts + " Facts events reached the page, " +
+          seen.reloads + " catalogue reloads followed",
+      );
     } else if (scenario === "sort") {
       // The sort is the page's (its local storage, in a profile the browser's close removes): put
       // back for the scenarios after, so they draw the order the first ones did.
@@ -276,18 +295,33 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
         await page.top();
         return page.end();
       });
+    } else if (scenario === "no-change-deep" && hasDepth(len.rows)) {
+      // The same steps each sample, from a fresh list at the top; no mark, so no fact.
+      const drawn = new Set<number>();
+      await run(scenario, async () => {
+        drawn.add(await page.deep(DEEP_ROW));
+        return page.noChange();
+      });
+      env.log("  library no-change-deep: scrolled to row " + DEEP_ROW + " from the top each sample, the list drawing " + [...drawn].join(" or ") + " rows");
     }
   }
 }
 
 /**
- * Wait for the catalogue reload a mark's Facts event brings, or throw naming the call (`name`): a
- * reload that never came may land in a later sample, which would then hold its redraw.
+ * What a mark of `hash` (`on`) left in the page, or a throw naming the call (`name`): the answer is
+ * applied in place (the row's heart repainted, no catalogue reload), so its heart must show it; and
+ * a Facts event that reached the page must have brought its catalogue reload within 5 s, or the
+ * reload could land in a later sample, which would then hold its redraw.
  */
-async function settled(page: LibraryDriver, name: string): Promise<void> {
-  if (!(await page.settle())) {
-    throw new Error(name + " brought no catalogue reload within 5 s: its Facts event never came, so the reload could land in a later sample");
+async function settled(page: LibraryDriver, name: string, hash: Hash, on: boolean): Promise<Settled> {
+  const s = await page.settle(hash, on);
+  if (!s.painted) {
+    throw new Error(name + " left the heart of " + hash + " " + (on ? "unpressed" : "pressed") + ": the console did not repaint its answer in place");
   }
+  if (s.facts > 0 && !s.reloaded) {
+    throw new Error(name + " was followed by " + s.facts + " Facts event(s) but no catalogue reload within 5 s, so the reload could land in a later sample");
+  }
+  return s;
 }
 
 /**

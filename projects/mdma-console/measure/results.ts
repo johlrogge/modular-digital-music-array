@@ -78,7 +78,7 @@ const ms = (v: number) => v.toFixed(1);
 export const overBudget = <Se extends Series>(j: Judge<Se>, s: Se): boolean => j.budgeted.includes(s.scenario) && summarize(s.ms).p95 > BUDGET_MS;
 
 /** A series' first columns: its target, length and scenario. */
-const where = (s: Series) => [s.target.padEnd(12), String(s.rows).padStart(6), s.scenario.padEnd(10)].join("  ");
+const where = (s: Series) => [s.target.padEnd(12), String(s.rows).padStart(6), s.scenario.padEnd(14)].join("  ");
 
 const noted = <Se extends Series>(j: Judge<Se>, s: Se) => {
   const n = j.note ? j.note(s) : "";
@@ -92,7 +92,7 @@ export function table<Se extends Series>(j: Judge<Se>, r: Result<Se>): string {
     const m = summarize(s.ms);
     return [where(s), ms(m.median).padStart(8), ms(m.p95).padStart(8), overBudget(j, s) ? "  over " + BUDGET_MS + " ms" : ""].join("  ") + noted(j, s);
   });
-  return [head, "target          rows  scenario      median      p95", ...lines].join("\n");
+  return [head, "target          rows  scenario          median      p95", ...lines].join("\n");
 }
 
 /** A result whose every series names one of the harness's targets, or a throw saying why it compares with nothing. */
@@ -129,7 +129,7 @@ export function compare<Se extends Series>(j: Judge<Se>, a: Result<Se>, b: Resul
   return [
     "a: " + a.label + " (asset " + a.asset + ", cpu x" + a.cpuThrottle + ")",
     "b: " + b.label + " (asset " + b.asset + ", cpu x" + b.cpuThrottle + ")",
-    "target          rows  scenario    a median   a p95  b median   b p95  b/a p95",
+    "target          rows  scenario        a median   a p95  b median   b p95  b/a p95",
     ...lines,
   ].join("\n");
 }
