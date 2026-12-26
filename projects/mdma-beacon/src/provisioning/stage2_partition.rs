@@ -104,6 +104,18 @@ pub enum LayoutError {
     NoIdentity { device: String },
 
     #[error(
+        "Wipe all was not bound to the drives the user saw. Refusing to continue: no data was \
+         changed, the data partitions were left untouched."
+    )]
+    WipeAllUnconfirmed,
+
+    #[error(
+        "The drives changed since Wipe all was confirmed. Refusing to continue: no data was \
+         changed, the data partitions were left untouched."
+    )]
+    WipeAllConfirmationStale,
+
+    #[error(
         "Refusing to write the partition table of {device}: it now has partitions. \
          No data was changed; the data partitions were left untouched."
     )]
@@ -512,6 +524,44 @@ fn expected_labels(plan: &PartitionPlan) -> Vec<(String, Vec<String>)> {
     }
 }
 
+/// The fingerprint a Wipe all is confirmed against: of the unit's drives (those stage 1
+/// validated, the same ones the page lists) that hold anything, their identity included. A
+/// drive with no identity among them refuses it.
+pub(crate) fn wipe_all_fingerprint(
+    drives: &ValidatedDrives,
+    scanned: &[ScannedDrive],
+) -> std::result::Result<DrivesFingerprint, LayoutError> {
+    let unit: Vec<&str> = std::iter::once(drives.primary())
+        .chain(drives.secondary())
+        .map(|d| d.device.as_str())
+        .collect();
+    let described = scanned
+        .iter()
+        .filter(|d| unit.contains(&d.device.as_str()) && !d.table.is_blank())
+        .map(describe_drive)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(drives_fingerprint(&described))
+}
+
+/// A Wipe all runs only as confirmed: with the fingerprint of what the user saw, and only
+/// while the drives still match it. Other policies need nothing.
+pub(crate) fn check_wipe_all(
+    policy: ExistingDataPolicy,
+    confirmed: Option<&DrivesFingerprint>,
+    drives: &ValidatedDrives,
+    scanned: &[ScannedDrive],
+) -> std::result::Result<(), LayoutError> {
+    if policy != ExistingDataPolicy::WipeAll {
+        return Ok(());
+    }
+    let confirmed = confirmed.ok_or(LayoutError::WipeAllUnconfirmed)?;
+    if wipe_all_fingerprint(drives, scanned)? == *confirmed {
+        Ok(())
+    } else {
+        Err(LayoutError::WipeAllConfirmationStale)
+    }
+}
+
 /// A confirmed wipe of a drive the plan does not use is valid only for such a drive, found
 /// with exactly the contents the user confirmed.
 pub(crate) fn check_other_wipe(
@@ -835,6 +885,14 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
             );
         }
 
+        // A Wipe all is bound to what the user saw, as the other-drive wipe is.
+        check_wipe_all(
+            input.config.existing_data,
+            input.config.wipe_all_fingerprint.as_ref(),
+            &input.drives,
+            &scanned,
+        )?;
+
         // Existing drives are never rewritten: they either match the plan
         // (marked Exists, no-op) or provisioning aborts here, before anything
         // is changed.
@@ -874,7 +932,18 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
         let plan = &planned_output.plan;
 
         // Every drive about to change is re-read and checked first (aborting if one cannot be
-        // read): a refusal leaves all of them untouched.
+        // read): a refusal leaves all of them untouched. A Wipe all must still match what the
+        // user saw; each step then rechecks its own drive (contents and identity).
+        let unit: Vec<String> = std::iter::once(planned_output.validated.drives.primary())
+            .chain(planned_output.validated.drives.secondary())
+            .map(|d| d.device.as_str().to_string())
+            .collect();
+        check_wipe_all(
+            config.existing_data,
+            config.wipe_all_fingerprint.as_ref(),
+            &planned_output.validated.drives,
+            &scan_nvme_drives(&unit).map_err(LayoutError::from)?,
+        )?;
         let steps = decide_writes(
             plan,
             config.existing_data,
@@ -911,6 +980,7 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
                     device,
                     context,
                     destroyed,
+                    ..
                 } => {
                     if !destroyed.is_empty() {
                         log_destroyed(device, destroyed);
@@ -940,6 +1010,9 @@ pub(crate) enum WriteStep {
         device: String,
         context: &'static str,
         destroyed: Vec<OnDiskPartition>,
+        /// Who the drive was when the step was decided: the same drive must be there when
+        /// it runs.
+        identity: Option<DriveIdentity>,
     },
 }
 
@@ -1020,6 +1093,7 @@ pub(crate) fn decide_writes(
             device: device.to_string(),
             context,
             destroyed: partitions_to_destroy(device, &current.table, policy)?,
+            identity: current.identity.clone(),
         });
     }
     if let Some(wipe) = wipe_other {
@@ -1053,9 +1127,17 @@ pub(crate) fn recheck(
             (device, destroyed, drive.table.destroyed_by_wipe(device))
         }
         WriteStep::WriteTable {
-            device, destroyed, ..
+            device,
+            destroyed,
+            identity,
+            ..
         } => {
             let drive = read(device)?;
+            if drive.identity != *identity {
+                return Err(LayoutError::ChangedSincePlanning {
+                    device: device.clone(),
+                });
+            }
             (
                 device,
                 destroyed,
@@ -1233,6 +1315,7 @@ mod tests {
                 existing_data: ExistingDataPolicy::Preserve,
                 wifi: crate::types::WifiSetup::None,
                 wipe_other: None,
+                wipe_all_fingerprint: None,
             },
             drives: secondary
                 .map(|s| ValidatedDrives::TwoDrives(primary.clone(), s))
@@ -1941,7 +2024,7 @@ mod tests {
     /// On the planned drive its planned labels and OS-named partitions are no unexpected data;
     /// on an unused drive an OS-named partition is (Joakim, 1149).
     #[test]
-    fn unexpected_data_ignores_planned_labels_and_os_partitions() {
+    fn unexpected_data_skips_the_planned_layout_but_counts_an_unused_drives_root() {
         let scan = vec![
             scanned(
                 "/dev/nvme0n1",
@@ -2294,6 +2377,122 @@ mod tests {
         );
     }
 
+    // ── Wipe all bound to what the user saw, in stage 2 too ───────────────────
+
+    fn unit_drives() -> ValidatedDrives {
+        create_validated_drives(512, Some(512)).drives
+    }
+
+    /// What the page fingerprints for a Wipe all: the unit's drives that hold anything.
+    fn page_fingerprint_of(scan: &[ScannedDrive]) -> DrivesFingerprint {
+        let shown: Vec<ExistingDrive> = scan
+            .iter()
+            .filter(|d| !d.table.is_blank())
+            .map(|d| describe_drive(d).unwrap())
+            .collect();
+        drives_fingerprint(&shown)
+    }
+
+    #[test]
+    fn a_wipe_all_runs_only_against_the_fingerprint_the_user_confirmed() {
+        let scan = vec![
+            scanned(
+                "/dev/nvme0n1",
+                gpt(&["boot", "root", "var", "metadata", "music"]),
+            ),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        let seen = page_fingerprint_of(&scan);
+        // The page and stage 2 fingerprint the same drives the same way.
+        assert_eq!(
+            wipe_all_fingerprint(&unit_drives(), &scan),
+            Ok(seen.clone())
+        );
+        assert_eq!(
+            check_wipe_all(WIPE, Some(&seen), &unit_drives(), &scan),
+            Ok(())
+        );
+        // Other policies need no confirmation.
+        assert_eq!(
+            check_wipe_all(ExistingDataPolicy::Preserve, None, &unit_drives(), &scan),
+            Ok(())
+        );
+        assert_eq!(
+            check_wipe_all(WIPE, None, &unit_drives(), &scan),
+            Err(LayoutError::WipeAllUnconfirmed)
+        );
+        // The drive changed, or a twin drive now has its path: refused.
+        let changed = vec![
+            scanned("/dev/nvme0n1", gpt(&["boot", "root"])),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        let twin = vec![
+            scanned_as(
+                "/dev/nvme0n1",
+                "TWIN",
+                gpt(&["boot", "root", "var", "metadata", "music"]),
+            ),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        for now in [changed, twin] {
+            assert_eq!(
+                check_wipe_all(WIPE, Some(&seen), &unit_drives(), &now),
+                Err(LayoutError::WipeAllConfirmationStale)
+            );
+        }
+    }
+
+    /// A non-blank drive with no identity stops a Wipe all: it cannot be fingerprinted.
+    #[test]
+    fn a_drive_without_identity_stops_a_wipe_all() {
+        let scan = vec![
+            ScannedDrive {
+                device: "/dev/nvme0n1".into(),
+                table: gpt(&["boot"]),
+                identity: None,
+            },
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        let any = DrivesFingerprint::parse("0123456789abcdef").unwrap();
+        assert_eq!(
+            check_wipe_all(WIPE, Some(&any), &unit_drives(), &scan),
+            Err(LayoutError::NoIdentity {
+                device: "/dev/nvme0n1".into()
+            })
+        );
+        // A blank drive needs none: there is nothing on it to lose.
+        let blank = vec![ScannedDrive {
+            device: "/dev/nvme0n1".into(),
+            table: OnDiskTable::NoTable,
+            identity: None,
+        }];
+        let seen = page_fingerprint_of(&blank);
+        assert_eq!(
+            check_wipe_all(WIPE, Some(&seen), &unit_drives(), &blank),
+            Ok(())
+        );
+    }
+
+    /// Right before its table is written a drive must still be the drive it was.
+    #[test]
+    fn a_planned_drive_swapped_for_its_twin_is_refused_right_before_writing() {
+        let scan = vec![
+            scanned("/dev/nvme0n1", gpt(&["boot"])),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        let steps = decide_writes(&dual_plan(false), WIPE, None, reader(scan)).unwrap();
+        let twin = vec![
+            scanned_as("/dev/nvme0n1", "TWIN", gpt(&["boot"])),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        assert_eq!(
+            recheck(&steps[0], WIPE, None, reader(twin)),
+            Err(LayoutError::ChangedSincePlanning {
+                device: "/dev/nvme0n1".into()
+            })
+        );
+    }
+
     // ── Every change decided before the first one ─────────────────────────────
 
     fn reader(
@@ -2333,6 +2532,7 @@ mod tests {
                     device: "/dev/nvme0n1".into(),
                     context: "primary",
                     destroyed: Vec::new(),
+                    identity: scan[0].identity.clone(),
                 },
             ]
         );

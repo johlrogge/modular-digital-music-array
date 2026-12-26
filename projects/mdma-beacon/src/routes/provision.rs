@@ -139,6 +139,15 @@ impl IndexTemplate {
 /// Shown when the drives differ from what the user confirmed.
 const DRIVES_CHANGED_NOTICE: &str = "The drives changed since this page was loaded. Nothing was changed; review the list and confirm again.";
 
+/// Why a Wipe all was refused when posted: the scan's own reason when the drives could not be
+/// read or fingerprinted (a drive with no identity, say), else that they changed.
+fn wipe_refusal_notice(scan_error: &Option<String>) -> String {
+    match scan_error {
+        Some(reason) => format!("The drives could not be checked: {reason}"),
+        None => DRIVES_CHANGED_NOTICE.to_string(),
+    }
+}
+
 /// Context passed to the template when stage 2 refuses the disk layout.
 #[derive(Debug, Clone)]
 struct LayoutErrorContext {
@@ -610,6 +619,10 @@ pub async fn provision(
             &form.wipe_other_fingerprint,
         )
         .map_err(AppError::Validation)?,
+        // What the user saw when confirming Wipe all; stage 2 binds the wipe to it too.
+        wipe_all_fingerprint: (form.existing_data == ExistingDataPolicy::WipeAll)
+            .then(|| DrivesFingerprint::parse(&form.wipe_fingerprint).ok())
+            .flatten(),
     };
 
     let hardware = state.hardware.lock().await.clone();
@@ -642,12 +655,10 @@ pub async fn provision(
         let (current, scan_error) = load_existing_drives(&targets).await;
         let scan = scan_error.is_none().then_some(current.as_slice());
         if !wipe_fingerprint_confirmed(&form.wipe_fingerprint, scan) {
-            tracing::warn!(
-                "WIPE ALL refused for {}: the drives changed since the page was loaded; nothing was changed",
-                form.hostname
-            );
+            let notice = wipe_refusal_notice(&scan_error);
+            tracing::warn!("WIPE ALL refused for {}: {}", form.hostname, notice);
             return IndexTemplate {
-                notice: Some(DRIVES_CHANGED_NOTICE.to_string()),
+                notice: Some(notice),
                 ..IndexTemplate::new(
                     &state,
                     hardware,
@@ -1234,6 +1245,25 @@ mod tests {
         assert!(html.contains("name=\"wipe_other_device\" value=\"/dev/nvme1n1\""));
         assert!(html.contains("name=\"wipe_other_fingerprint\" value=\"0123456789abcdef\""));
         assert!(html.contains("name=\"wipe_other_confirmation\" value=\"WIPE\""));
+    }
+
+    /// A drive with no identity makes the scan fail (describe_existing_drives gives this
+    /// error's text): the refusal says so, not that the drives changed.
+    #[test]
+    fn a_wipe_refused_by_a_drive_without_identity_says_why() {
+        let reason = LayoutError::NoIdentity {
+            device: "/dev/nvme1n1".into(),
+        }
+        .to_string();
+        let notice = wipe_refusal_notice(&Some(reason));
+        assert!(notice.contains("/dev/nvme1n1 has no identity"), "{notice}");
+        assert!(
+            !notice.contains("changed since this page was loaded"),
+            "{notice}"
+        );
+        assert_eq!(wipe_refusal_notice(&None), DRIVES_CHANGED_NOTICE);
+        // And a scan that failed never confirms the wipe.
+        assert!(!wipe_fingerprint_confirmed(FP, None));
     }
 
     const FP: &str = "0123456789abcdef";

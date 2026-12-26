@@ -623,6 +623,9 @@ pub struct ProvisionConfig {
     /// A drive the plan does not use, which the user confirmed to wipe on its own (typed
     /// confirmation, bound to its fingerprint): its data would otherwise stop the run.
     pub wipe_other: Option<OtherDriveWipe>,
+    /// With `WipeAll`: the fingerprint of the drives the user saw when confirming it. Stage 2
+    /// refuses a `WipeAll` without it, or when the drives no longer match it.
+    pub wipe_all_fingerprint: Option<DrivesFingerprint>,
 }
 
 /// The user's own confirmation to wipe a drive the plan does not use (Joakim, Ludwig question

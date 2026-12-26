@@ -54,7 +54,6 @@ pub(crate) struct OnDiskPartition {
 }
 
 impl OnDiskPartition {
-    /// One-line description for logs and the confirmation page.
     /// How it is named among a drive's data: its GPT name, or "unnamed partition <node>".
     pub(crate) fn data_name(&self) -> String {
         match self.name.as_deref() {
@@ -63,6 +62,7 @@ impl OnDiskPartition {
         }
     }
 
+    /// One-line description for logs and the confirmation page.
     pub(crate) fn describe(&self) -> String {
         let size = self
             .size_bytes

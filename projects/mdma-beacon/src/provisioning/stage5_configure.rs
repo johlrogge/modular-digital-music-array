@@ -2032,6 +2032,7 @@ mod tests {
             existing_data,
             wifi,
             wipe_other: None,
+            wipe_all_fingerprint: None,
         };
         ConfiguredFstab {
             installed: InstalledPackages {
