@@ -69,13 +69,22 @@ const clearButton = () => viewRoot.querySelector(".topbar button")!;
 const edits = () => node.posts().filter((s) => s.path === "/api/queue/edit").map((s) => s.body);
 const toastText = () => doc.querySelector("#toast-msg")!.textContent;
 
-/** The view's search: `text` typed into its bar, the server answering with `matched`. */
+/**
+ * The view's search: `text` typed into its bar, the server answering with `matched`. narrow.js keeps an
+ * answer per query for the module's life (cleared by narrow.js init's tracks listener, which needs the
+ * filter sheet's page): so each test searches for a text of its own, and this checks the node was asked.
+ */
 async function narrowedTo(text: string, matched: string[]): Promise<void> {
-  node.answers["GET /api/tracks/match?q=" + text] = { status: 200, body: matched };
+  const path = "/api/tracks/match?q=" + text;
+  node.answers["GET " + path] = { status: 200, body: matched };
+  const asked = () => node.sent.filter((s) => s.path === path).length;
+  const before = asked();
   narrowing.queue = text;
   core.emit("filters", "queue");
   await settle();
   doc.animate();
+  // The view drew this test's answer, not one narrow.js kept from another test.
+  if (asked() !== before + 1) throw new Error("the view did not ask the node for " + path);
 }
 
 /** Each test starts on a fresh `#/queue`: nothing narrowed, no menu, the player idle, nothing sent. */
@@ -171,7 +180,7 @@ test("Alt+Down moves a row, and the focus follows it", async () => {
 
 test("narrowed, the view draws only the matching rows with the filter bar, offers no moves, and Show all clears the search", async () => {
   queued([A, B, A, C]);
-  await narrowedTo("a", [A, C]);
+  await narrowedTo("ac", [A, C]);
   const bar = qview().querySelector(".qfilter")!;
   menuButton(2).click(); // A's second copy, drawn second
   doc.animate();
@@ -191,12 +200,13 @@ test("narrowed, the view draws only the matching rows with the filter bar, offer
 });
 
 test("a narrowed row's Remove removes the copy the user sees", async () => {
-  queued([A, B, A]);
-  await narrowedTo("a", [A]);
-  node.answers[EDIT] = { status: 200, body: { queue: [A, B], previous: [A, B, A] } };
+  queued([A, B, A, C]);
+  await narrowedTo("aa", [A]);
+  const shown = rows(); // its own answer: A's two copies, not C
+  node.answers[EDIT] = { status: 200, body: { queue: [A, B, C], previous: [A, B, A, C] } };
   choose(2, "Remove from Up next");
   await settle();
-  assertEquals(edits(), [{ expect: [A, B, A], queue: [A, B] }]);
+  assertEquals([shown, edits()], [[["0", A], ["2", A]], [{ expect: [A, B, A, C], queue: [A, B, C] }]]);
 });
 
 test("a failed search shows no rows, never the unnarrowed ones", async () => {
