@@ -89,7 +89,7 @@ function stubPage(fake: Fake, hooks: Hooks = {}) {
       sort = { by: "title", dir: sort.by === "title" && sort.dir === "asc" ? "desc" : "asc" };
       return drawn();
     },
-    top: async () => {},
+    top: async () => void calls.push("top"),
     scroll: async () => drawn(hooks.scroll ?? { changed: false, framed: false }),
     end: async () => drawn({ changed: false, framed: false }),
     calm: async () => {},
@@ -195,6 +195,11 @@ Deno.test("a run measures the node's catalogue, then 1,000 and 10,000 made-up ro
     for (const s of result.series) assertEquals(s.ms.length, 2);
     // The served catalogue: the node's own, then the made-up lengths; the browser is told, the node never.
     assertEquals(page.calls.filter((c) => c.startsWith("catalogue")), ["catalogue null", "catalogue 1000", "catalogue 10000"]);
+    // Each length starts from the top of a freshly mounted list, never where the last one's End left the page.
+    for (const n of ["null", "1000", "10000"]) {
+      const at = page.calls.indexOf("catalogue " + n);
+      assertEquals(page.calls.slice(at, at + 3), ["catalogue " + n, "show", "top"]);
+    }
     // One drawn real track, not liked (the second row, a, is first; b is liked): marked, unmarked, marked, and off again untimed.
     assertEquals(page.calls.filter((c) => c.includes("mark")).slice(0, 4), ["mark sha256:c", "unmark sha256:c", "mark sha256:c", "unmark sha256:c untimed"]);
     assertEquals(fake.liked(), ["sha256:b"]);

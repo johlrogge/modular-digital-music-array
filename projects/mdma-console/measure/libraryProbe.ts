@@ -73,7 +73,12 @@ export interface LibraryProbe {
   sortNow(): Sort;
   setSort(sort: Sort): Promise<void>;
   sort(): Promise<Drawn>;
-  /** Not timed: the page at the top, the focus on the first drawn row, then quiet. */
+  /**
+   * Not timed: the library mounted anew at the top of the page (its first page of rows only, as a
+   * first visit draws it), the focus on its first row, then quiet. Every sample that starts here
+   * starts from the same page: End and scroll page rows in, and a page left scrolled down makes the
+   * next draw page rows in up to where it is.
+   */
   top(): Promise<void>;
   scroll(): Promise<Drawn>;
   end(): Promise<Drawn>;
@@ -190,6 +195,8 @@ export async function installLibraryProbe(place: Place): Promise<string> {
       }),
     async top() {
       window.scrollTo(0, 0);
+      history.replaceState(null, "", place.route);
+      core.renderRoute();
       await gate.calm();
       const row = firstRow();
       if (!row) throw new Error("the library draws no row to focus");

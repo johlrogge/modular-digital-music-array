@@ -21,7 +21,7 @@ import { assertEquals, fakeNode } from "./fakeNode.ts";
 import { FRAME_MS, pageTime } from "./measureFrames.ts";
 import { installGate } from "../measure/gate.ts";
 import { installLibraryProbe, type LibraryProbe } from "../measure/libraryProbe.ts";
-import { PLACE } from "../measure/libraryPlan.ts";
+import { PLACE, syntheticCatalogue } from "../measure/libraryPlan.ts";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
@@ -252,6 +252,47 @@ Deno.test("a Facts event whose reload never lands is said after 5 s", async () =
     const t0 = time.now();
     assertEquals(await until(probe.settle("sha256:c", true), 700), { painted: true, facts: 1, reloaded: false });
     assertEquals(time.now() - t0 >= 5000, true);
+  });
+});
+
+/** What the region draws, without the values that name a track: every element's tag, classes and attribute names, in order. */
+function shape(e: El): string[] {
+  const own = e.tagName + "." + (e.getAttribute("class") ?? "") + "[" + [...(e as Any).attributes.keys()].sort().join(",") + "]";
+  return [own, ...(e.children as Any[]).filter((c) => typeof c.tagName === "string").flatMap((c) => shape(c as El))];
+}
+
+Deno.test("a made-up catalogue draws what a real one of its length does: the same elements, row for row", async () => {
+  await withProbe(async (probe) => {
+    // A real catalogue of 8: every track its own, each with a cover; the made-up one copies its first 4 up to 8.
+    const real8 = (real: unknown[]) =>
+      Array.from({ length: 8 }, (_, i) => ({ ...(real[i % real.length] as object), hash: "sha256:r" + i, title: "Real " + i, album: "Album " + i, cover_url: "/covers/" + i + ".jpg", added: "2026-11-" + String(10 + i) + "T00:00:00Z" }));
+    const drawn = async (serve: (real: unknown[], n: number) => unknown[]) => {
+      assertEquals(await until(probe.catalogue(8, serve)), 8);
+      await until(probe.top());
+      const d = await until(probe.firstDraw());
+      return { d: [d.drew, d.changed], shape: shape(view), rows: probe.drawnRows().length };
+    };
+    const real = await drawn((r) => real8(r));
+    const made = await drawn((r, n) => syntheticCatalogue(real8(r).slice(0, 4), n));
+    assertEquals(made, real);
+    assertEquals(real.rows, 8);
+  });
+});
+
+Deno.test("top mounts the library anew at the top of the page, the focus on its first row", async () => {
+  await withProbe(async (probe) => {
+    const w = g.window;
+    const kept = w.scrollTo;
+    w.scrollTo = (_x: number, y: number) => void (w.scrollY = y);
+    try {
+      const list = view.querySelector(PLACE.rows);
+      w.scrollY = 5000;
+      await until(probe.top());
+      assertEquals([view.querySelector(PLACE.rows) !== list, w.scrollY, doc.activeElement === rowOf("sha256:d")], [true, 0, true]);
+    } finally {
+      w.scrollTo = kept;
+      w.scrollY = 0;
+    }
   });
 });
 

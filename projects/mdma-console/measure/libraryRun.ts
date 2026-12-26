@@ -230,7 +230,9 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
   if (rows !== len.rows) throw new Error("the page holds " + rows + " tracks where " + len.rows + " (" + len.catalogue + ") were served");
   env.log("library: " + len.rows + " rows (" + len.catalogue + ")");
   await page.show();
-  await page.calm();
+  // From the top, with only the first page of rows: the last length's End left the page scrolled
+  // down, and a draw there pages rows in up to where it is (seen on stage2: 6–9 s first draws).
+  await page.top();
   const total = env.warmups + env.runs;
   const run = async (scenario: Scenario, once: (r: number) => Promise<Sampled>) => {
     const ms: number[] = [];
