@@ -16,15 +16,11 @@ import { browserStorage } from "./storage.js";
 import { captureDrag } from "./pointer.js";
 import { pagedList, emptyNote, addKeys, setRove, rowFocus, keyPlace, rowKeyAction, rowRove, rowsOfKey, REORDER_KEYS } from "./lists.js";
 import { narrowedView, matchSet, setSort, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { MOVE_ITEMS } from "./trackListView.js";
 import { columnsFor, gridTemplate, visibleColumns, actionsPxFor, tradeWidths, tradePartner, resetWidth, parseWidths, serializeWidths, widthsKey, ariaSort, dropIndex, dropEdge, stepTarget, moveTargets, isCompact, MAX_PX } from "./trackListLogic.js";
 
 /** How far one arrow key press moves a column's edge, in px. */
 const KEY_STEP = 8;
-/** The menu's two moves, [step, icon, label] (the keys are lists.js's REORDER_KEYS): trackList.js's rows and upNext.ts's. */
-export const MOVE_ITEMS = [
-  [-1, "up", "Move up (Alt+↑)"],
-  [1, "down", "Move down (Alt+↓)"],
-];
 
 /* ============================================================ reorder */
 

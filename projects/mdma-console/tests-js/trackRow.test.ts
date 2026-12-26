@@ -29,7 +29,7 @@ doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }
 const core = await import("../static/js/core.js");
 const { trackList } = await import("../static/js/trackList.js");
 const { columnsFor, visibleColumns, actionsPxFor, isCompact } = await import("../static/js/trackListLogic.js");
-const { trackRow, rowIn, rowKeys, stableRow, swipeBegan } = await import("../static/js/trackRow.ts");
+const { trackRow, rowIn, rowKeys, stableRow, swipeBegan, unavailableIn } = await import("../static/js/trackRow.ts");
 type RowIn = import("../static/js/trackRow.ts").RowIn;
 type ListCtx = import("../static/js/trackRow.ts").ListCtx;
 type RowAct = import("../static/js/trackRow.ts").RowAct;
@@ -63,13 +63,22 @@ const IDLE: RowPlayer = { state: "idle", now: null, queue: [], output: null, mut
 const PREVIEWING_A: RowPlayer = { ...IDLE, state: "playing", now: A, preview: { back_to: null, back_at_ms: null, back_transport: null } };
 const PLAYING_C: RowPlayer = { ...IDLE, state: "playing", now: C };
 
+/** A playlist line the library could not resolve: lists.js's `{ kind: "unresolved" }`. */
+interface Line {
+  token: string;
+  reason: string;
+}
+
 /** How a list is drawn: its preset, its width (0: not measured), and the trackList options that matter to a row. */
 interface Case {
   name: string;
   listId: string;
   px: number;
   player: RowPlayer;
-  hashes: string[];
+  /** The rows: a track's hash, or an unavailable line. */
+  hashes: (string | Line)[];
+  /** The text each row's end cell shows (Recently played's played-at), as trackList's `end` draws it. */
+  end?: string;
   reorder?: { enabled: boolean; hint: string };
   previews?: boolean;
   sub?: "artist" | "album";
@@ -94,6 +103,11 @@ const CASES: Case[] = [
   { name: "the workbench's preview rows, A previewing", listId: "wb-lib", px: 0, player: PREVIEWING_A, hashes: [A, B, C], previews: true },
   { name: "the workbench's preview rows, A's preview paused", listId: "wb-lib", px: 0, player: { ...PREVIEWING_A, state: "paused" }, hashes: [A, C], previews: true },
   { name: "the library with a busy Queue next on B", listId: "library", px: 0, player: IDLE, hashes: [A, B, C], busyNext: 1 },
+  { name: "Recently played, with when each was played, while C plays", listId: "history", px: 0, player: PLAYING_C, hashes: [C, A], markCurrent: false, end: "5 min ago" },
+  { name: "Recently played, compact", listId: "history", px: 360, player: IDLE, hashes: [A, B], markCurrent: false, end: "2 h ago" },
+  { name: "a playlist with an unavailable line", listId: "playlist", px: 0, player: IDLE, hashes: [A, { token: "t1", reason: "Not in the library" }, C], sub: "album" },
+  { name: "a playlist with an unavailable line, too narrow for some columns", listId: "playlist", px: 700, player: IDLE, hashes: [A, { token: "t1", reason: "Not in the library" }], sub: "album" },
+  { name: "an unavailable line with an end cell", listId: "playlist", px: 0, player: IDLE, hashes: [A, { token: "t2", reason: "Gone" }], end: "just now" },
 ];
 
 const QUEUE = "POST /api/queue";
@@ -103,7 +117,7 @@ async function domRows(c: Case): Promise<El[]> {
   core.store.player = { ...core.store.player, ...c.player } as typeof core.store.player;
   const box = doc.el("div");
   doc.body.append(box);
-  const rows = c.hashes.map((h, at) => ({ ...core.store.tracks.get(h)!, at }));
+  const rows = c.hashes.map((h, at) => (typeof h === "string" ? { ...core.store.tracks.get(h)!, at } : { kind: "unresolved", at, ...h }));
   resized.length = 0;
   trackList(box, rows, {
     listId: c.listId,
@@ -114,6 +128,7 @@ async function domRows(c: Case): Promise<El[]> {
     quick: c.quick && { ...c.quick, run() {} },
     number: (t: { at: number }) => t.at + 1,
     reorder: c.reorder && { enabled: () => c.reorder!.enabled, disabledHint: c.reorder.hint, onMove() {} },
+    end: c.end === undefined ? undefined : () => [core.h("span", { class: "sub played-at", text: c.end })],
   });
   const wrap = box.querySelector(".tlist")!;
   if (c.px) {
@@ -133,7 +148,7 @@ async function domRows(c: Case): Promise<El[]> {
 /** The context trackRow.ts gets for `c`: the columns that fit, as trackList.js measures them. */
 function ctxOf(c: Case): ListCtx {
   const all = columnsFor(c.listId);
-  const opts = { handle: !!c.reorder, actionsPx: actionsPxFor(false) };
+  const opts = { handle: !!c.reorder, actionsPx: actionsPxFor(c.end !== undefined) };
   const shown = !c.px || isCompact(c.px) ? all : visibleColumns(all, c.px, {}, opts);
   return {
     columns: shown.map((col: { id: string }) => col.id),
@@ -150,12 +165,13 @@ function ctxOf(c: Case): ListCtx {
 /** trackRow.ts's rows for `c`, drawn by utsikt into a ul.trows. */
 function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
   const player = c.player;
-  const keys = rowKeys(c.hashes);
-  const rows = c.hashes.map((h, at) => {
+  const keys = rowKeys(c.hashes.map((h) => (typeof h === "string" ? h : "~" + h.token)));
+  const rows = c.hashes.map((h, at): RowIn => {
     const how: RowHow = {
       sub: c.sub ?? "artist",
       markCurrent: c.markCurrent ?? true,
       number: String(at + 1),
+      end: c.end ?? "",
       last: at === c.hashes.length - 1,
       tabStop: at === 0,
       focusAsk: null,
@@ -166,13 +182,14 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
       dragging: false,
       drop: false,
     };
+    if (typeof h !== "string") return unavailableIn(h, keys[at]!, at, how);
     return rowIn({ ...core.store.tracks.get(h)!, at }, keys[at]!, at, how, player, core.store.tracks.get(h));
   });
   const ul = doc.el("ul", { class: "trows" });
   doc.body.append(ul);
   const acts: RowAct[] = [];
   const ctx = ctxOf(c);
-  renderer<RowAct>(ul, doc, (a) => acts.push(a))(rows.map((r) => trackRow(r, ctx)));
+  renderer<RowAct>(ul, doc, (a) => acts.push(a))(rows.map((r, i) => trackRow(r, ctx, { at: i + 1, of: rows.length })));
   return { lis: ul.querySelectorAll("li"), rows, acts };
 }
 
@@ -206,6 +223,15 @@ function approved(e: FakeElement): Shape | null {
   const s = shape(e);
   const attrs = e.tag === "button" ? Object.fromEntries(Object.entries({ ...s.attrs, type: "button" }).sort(([a], [b]) => a.localeCompare(b))) : s.attrs;
   return { ...s, attrs, kids: e.children.filter((n): n is FakeElement => n instanceof FakeElement).map(approved).filter((k): k is Shape => k !== null) };
+}
+
+/**
+ * The utsikt li's shape without its place among the rows the list shows (aria-posinset, aria-setsize), which the DOM
+ * li doesn't say: a third approved difference, checked by itself below.
+ */
+function unplaced(s: Shape): Shape {
+  const { "aria-posinset": _at, "aria-setsize": _of, ...attrs } = s.attrs;
+  return { ...s, attrs };
 }
 
 /** Where two lists of shapes differ, as "path: utsikt | dom" lines; none when they are the same. */
@@ -242,7 +268,7 @@ for (const c of CASES) {
       const dom = await domRows(c);
       const { lis } = viewRows(c);
       assertEquals(lis.length, c.hashes.length);
-      assertEquals(differences(lis.map(shape), dom.map(approved)), []);
+      assertEquals(differences(lis.map((li) => unplaced(shape(li))), dom.map(approved)), []);
       // What the utsikt row has no inline style for: the li's position and the title cell's min-width are
       // app.css rules, and the busy quick button's dimming is `.qa[aria-busy="true"]`.
       for (const li of lis) assertEquals(li.all("*").filter((e) => e.getAttribute("style") !== null).map((e) => e.tag), []);
@@ -393,7 +419,7 @@ Deno.test("trackRow: a cover that fails to load says so, and the row then draws 
 
 /* ------------------------------------------------------------ RowIn: plain and stable */
 
-const how: RowHow = { sub: "artist", markCurrent: true, number: "1", last: true, tabStop: true, focusAsk: null, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
+const how: RowHow = { sub: "artist", markCurrent: true, number: "1", end: "", last: true, tabStop: true, focusAsk: null, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
 const inOf = (hash: string, player: RowPlayer = IDLE, more: Partial<RowHow> = {}) =>
   rowIn({ ...core.store.tracks.get(hash)!, at: 0 }, hash + "#0", 0, { ...how, ...more }, player, core.store.tracks.get(hash));
 
@@ -441,7 +467,7 @@ function one(more: Partial<RowHow>, ctx: Partial<ListCtx> = {}) {
   doc.body.append(ul);
   const acts: RowAct[] = [];
   const draw = renderer<RowAct>(ul, doc, (a) => acts.push(a));
-  const drawWith = (m: Partial<RowHow>) => draw([trackRow(inOf(A, IDLE, m), { ...ctxOf(LIB), ...ctx })]);
+  const drawWith = (m: Partial<RowHow>) => draw([trackRow(inOf(A, IDLE, m), { ...ctxOf(LIB), ...ctx }, { at: 1, of: 1 })]);
   drawWith(more);
   return { li: ul.querySelector("li")!, acts, draw: drawWith };
 }
@@ -524,4 +550,53 @@ Deno.test("trackRow: a row watches nothing: a change of its size gives no action
   const r = one({ dragging: true });
   doc.resize(r.li, { width: 600, height: 52 });
   assertEquals(r.acts, []);
+});
+
+/* ------------------------------------------------------------ the row's place, unavailable lines (#274 S3.1) */
+
+Deno.test("trackRow: the li says its place among the rows the list shows, from 1; a longer list changes it on the li alone, drawing no row's content", () => {
+  const ul = doc.el("ul", { class: "trows" });
+  doc.body.append(ul);
+  const draw = renderer<RowAct>(ul, doc, () => {});
+  const rows = [inOf(A), inOf(C)];
+  const ctx = ctxOf(LIB);
+  draw(rows.map((r, i) => trackRow(r, ctx, { at: i + 1, of: 2 })));
+  const placed = () => ul.querySelectorAll("li").map((li) => [li.getAttribute("aria-posinset"), li.getAttribute("aria-setsize")]);
+  const was = placed();
+  let inside = 0;
+  const watch = { target: ul, changed: (node: FakeElement) => void (node.tag !== "li" && inside++) };
+  doc.recorders.add(watch);
+  try {
+    draw(rows.map((r, i) => trackRow(r, ctx, { at: i + 1, of: 3 })));
+  } finally {
+    doc.recorders.delete(watch);
+  }
+  assertEquals([was, placed(), inside], [[["1", "2"], ["2", "2"]], [["1", "3"], ["2", "3"]], 0]);
+});
+
+/** An unavailable line drawn alone, with `end` as its end cell's text, and what it gives. */
+function line(end: string) {
+  const ul = doc.el("ul", { class: "trows" });
+  doc.body.append(ul);
+  const acts: RowAct[] = [];
+  const r = unavailableIn({ token: "t9", reason: "Not in the library" }, "~t9#0", 4, { ...how, end, number: "5" });
+  renderer<RowAct>(ul, doc, (a) => acts.push(a))([trackRow(r, ctxOf(CASES[4]!), { at: 5, of: 9 })]);
+  return { li: ul.querySelector("li")!, row: ul.querySelector(".trow")!, acts };
+}
+
+Deno.test("trackRow: an unavailable line with no end cell has no tabindex and gives nothing, a click or the focus", () => {
+  const { li, row, acts } = line("");
+  row.click();
+  row.focus();
+  assertEquals([li.getAttribute("data-at"), row.getAttribute("tabindex"), row.getAttribute("data-token"), row.getAttribute("aria-keyshortcuts"), acts], ["4", null, "t9", null, []]);
+});
+
+Deno.test("trackRow: an unavailable line with an end cell takes the focus, says so, and steps from it; it opens no menu", () => {
+  const { row, acts } = line("just now");
+  row.click();
+  row.focus();
+  const down = doc.press("ArrowDown");
+  const open = doc.press("Enter");
+  assertEquals([row.getAttribute("tabindex"), row.querySelector(".played-at")!.textContent, down.defaultPrevented, open.defaultPrevented], ["0", "just now", true, false]);
+  assertEquals(acts, [{ type: "row-focus", key: "~t9#0" }, { type: "row-step", key: "~t9#0", by: 1 }]);
 });

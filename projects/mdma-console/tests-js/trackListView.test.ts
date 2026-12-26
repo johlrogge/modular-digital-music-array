@@ -1,0 +1,140 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// The one track list model (trackListView.ts, #274 S3.1, ADR-072) beyond what Up next's tests
+// (upNext.test.ts, queueView.test.ts, queueRows.test.ts) already guard: lists of other kinds (one that
+// doesn't reorder, with a played-at end cell and a swipe that queues last) and items that are
+// unavailable lines. Recently played on its page is queueView.test.ts; its own root, recentlyPlayed.test.ts.
+import { assertEquals } from "./fakeNode.ts";
+import { Browser } from "./fakeBrowser.ts";
+import { type ListAction, type ListEffect, listInitial, type ListItem, type ListKind, type ListState, listUpdate, runListEffect } from "../static/js/trackListView.ts";
+import type { ApiTrack } from "../types/api.d.ts";
+
+const A = "sha256:a", B = "sha256:b";
+const track = (hash: string): ApiTrack => ({
+  hash,
+  title: "Song " + hash.slice(-1).toUpperCase(),
+  artist: "Artist",
+  album: null,
+  track_number: 3,
+  disc: null,
+  bpm: null,
+  key: null,
+  energy: null,
+  duration_secs: null,
+  added: null,
+  cover_url: null,
+  spectrum_url: null,
+  marks: [],
+});
+
+const PLAYED: ListKind = {
+  listId: "history",
+  sub: "artist",
+  number: "none",
+  end: "played-at",
+  markCurrent: false,
+  quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
+  order: { kind: "own", reorder: false },
+  scrolls: "page",
+};
+const LINES: ListKind = { ...PLAYED, listId: "playlist", number: "line", end: "none", order: { kind: "own", reorder: true } };
+
+const NOW = 10 * 60_000;
+const source = (items: ListItem[], now = NOW) => ({
+  items,
+  player: { state: "idle" as const, now: null, queue: [], output: null, muted: null, preview: null },
+  tracks: new Map([[A, track(A)], [B, track(B)]]),
+  macros: [],
+  notation: "camelot",
+  now,
+});
+
+function after(state: ListState, ...actions: ListAction[]): { state: ListState; effects: ListEffect[] } {
+  const effects: ListEffect[] = [];
+  for (const action of actions) {
+    const step = listUpdate(state, action);
+    state = step.state;
+    effects.push(...step.effects);
+  }
+  return { state, effects };
+}
+
+const plays = [{ hash: A, playedAt: NOW - 5 * 60_000 }, { hash: B, playedAt: NOW - 30_000 }, { hash: A, playedAt: 0 }];
+
+Deno.test("a played-at list draws when each item was played, told from the time it was fed, keyed as copies of a track", () => {
+  const s = listInitial(source(plays), {}, PLAYED);
+  assertEquals(s.rows.map((r) => [r.key, r.end]), [[A + "#0", "5 min ago"], [B + "#0", "just now"], [A + "#1", "10 min ago"]]);
+  // Fed later, the same plays say so; the rows whose words are the same stay the same objects.
+  const later = after(s, { type: "synced", ...source(plays, NOW + 20_000) }).state;
+  assertEquals([later.rows[0] === s.rows[0], later.rows[1] === s.rows[1], later.rows[0]!.end], [true, true, "5 min ago"]);
+});
+
+
+Deno.test("a list that doesn't reorder has no handle, no moves in its menu, no Alt-move and no drag", () => {
+  const s = listInitial(source(plays), {}, PLAYED);
+  const menu = after(s, { type: "row-open", key: B + "#0", anchor: "more" }).effects[0] as Extract<ListEffect, { type: "menu" }>;
+  assertEquals([s.ctx.reorder, menu.at, menu.track.hash, menu.extra], [null, 1, B, []]);
+  assertEquals(after(s, { type: "row-key", key: A + "#0", act: { type: "move", to: 1 } }).effects, []);
+  assertEquals(after(s, { type: "row-drag-began", key: A + "#0", pointerId: 1, y: 0 }).state.drag, null);
+});
+
+Deno.test("a swipe to the right on a Queue last list queues the row's track last; no button waits for it", () => {
+  const s = listInitial(source(plays), {}, PLAYED);
+  const key = B + "#0";
+  const swiped = after(
+    s,
+    { type: "list-touched", pointerId: 1, x: 0, y: 0 },
+    { type: "row-swipe-moved", key, pointerId: 1, x: 150, y: 0 },
+    { type: "list-swipe-ended", pointerId: 1 },
+  );
+  assertEquals([swiped.state.swipe, swiped.effects], [null, [{ type: "queue", key, quick: "last", track: track(B), busy: false }]]);
+  // To the left is the wrong way: nothing is queued.
+  const wrong = after(s, { type: "list-touched", pointerId: 1, x: 300, y: 0 }, { type: "row-swipe-moved", key, pointerId: 1, x: 150, y: 0 }, { type: "list-swipe-ended", pointerId: 1 });
+  assertEquals(wrong.effects, []);
+});
+
+const lines: ListItem[] = [{ token: "t1", reason: "Not in the library" }, A, { token: "t2", reason: "Gone" }, B];
+
+Deno.test("unavailable lines are drawn in their place, numbered as lines, keyed apart from any track", () => {
+  const s = listInitial(source(lines), {}, LINES);
+  assertEquals(s.rows.map((r) => [r.kind, r.key, r.at, r.number]), [
+    ["unavailable", "~t1#0", 0, "1"],
+    ["track", A + "#0", 1, "2"],
+    ["unavailable", "~t2#0", 2, "3"],
+    ["track", B + "#0", 3, "4"],
+  ]);
+  // The first row that takes the focus is the Tab stop: a line with no end cell takes none.
+  assertEquals(s.rows.map((r) => r.tabStop), [false, true, false, false]);
+});
+
+Deno.test("a key's step goes past the unavailable lines, and End and Home go to the last and first track", () => {
+  const s = listInitial(source(lines), {}, LINES);
+  const down = after(s, { type: "row-step", key: A + "#0", by: 1 }).state;
+  const home = after(down, { type: "row-step", key: B + "#0", by: "first" }).state;
+  const end = after(home, { type: "row-step", key: A + "#0", by: "last" }).state;
+  assertEquals([down.tabStop, home.tabStop, end.tabStop], [B + "#0", A + "#0", B + "#0"]);
+  // A line's key steps nowhere, and acts on nothing.
+  assertEquals(after(s, { type: "row-step", key: "~t1#0", by: 1 }).state === s, true);
+  assertEquals(after(s, { type: "row-open", key: "~t2#0", anchor: "more" }).effects, []);
+});
+
+Deno.test("a narrowing never matches an unavailable line", () => {
+  const s = after(listInitial(source(lines), {}, LINES), { type: "narrowed", narrow: { kind: "matched", set: new Set([A, B]) } }).state;
+  assertEquals([s.rows.map((r) => r.key), s.matched], [[A + "#0", B + "#0"], 2]);
+});
+
+Deno.test("an owner's effect that reaches the list's runner is a fault, said, never dropped", () => {
+  const doc = new Browser();
+  const reports: string[] = [];
+  const world = {
+    doc,
+    schedule: () => {},
+    report: (e: unknown) => reports.push((e as Error).message),
+    node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+    storage: { get: () => null, set: () => {} },
+  };
+  const at = { box: doc.el("div") as unknown as HTMLElement, drawn: null, world, listId: "history", act: () => {} };
+  runListEffect({ type: "moved", expect: [A, B], from: 0, to: 1 }, at);
+  runListEffect({ type: "quick", key: A + "#0", at: 0 }, at);
+  assertEquals(reports, ["track list history: its owner took no 'moved' effect", "track list history: its owner took no 'quick' effect"]);
+});

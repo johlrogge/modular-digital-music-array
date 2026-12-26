@@ -396,3 +396,60 @@ test("End focuses the view's last drawn row, drawing no more; Down from it draws
   doc.animate();
   assertEquals([end, rows().length, doc.activeElement === rowAt(60), rowAt(60).scrolls.length], [[60, true, 1], 120, true, 1]);
 });
+
+/* ------------------------------------------------------------ Recently played on utsikt (#274 S3.1) */
+
+/** Recently played's rows: [index, track, when played] of each. */
+const played = () =>
+  history().querySelectorAll("li[data-at] .trow[data-mid]").map((r) => [r.closest("li")!.dataset.at, r.dataset.mid, r.querySelector(".played-at")!.textContent]);
+
+test("Recently played draws each play as a track row, newest first, with when it was played", async () => {
+  await settle();
+  doc.animate();
+  // The plays are at 2 and 1 ms after the epoch: days ago, told from the time the root was fed.
+  assertEquals([history().querySelector(".q-label")!.textContent, played().map(([at, hash, when]) => [at, hash, / days ago$/.test(when!)])], [
+    "Recently played",
+    [["0", C, true], ["1", D, true]],
+  ]);
+});
+
+test("a swipe right on a Recently played row queues its track last, and changes no Up next", async () => {
+  await settle();
+  doc.animate();
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [D], skipped: [] } };
+  const row = history().querySelectorAll(".trow")[1]!; // D
+  const touch = (x: number) => ({ pointerType: "touch", pointerId: 7, clientX: x, clientY: 20 });
+  row.pointer("pointerdown", touch(100));
+  doc.animate(); // the press is drawn: the rows know of the swipe
+  row.pointer("pointermove", touch(150));
+  doc.animate();
+  row.pointer("pointermove", touch(260));
+  doc.animate();
+  const hint = row.closest("li")!.querySelector(".swipe")!.getAttribute("class");
+  row.pointer("pointerup", touch(260));
+  await settle();
+  doc.animate();
+  const queued = node.posts().filter((s) => s.path === "/api/queue").map((s) => s.body);
+  assertEquals([hint, queued.length, JSON.stringify(queued[0]).includes(D), edits()], ["swipe armed", 1, true, []]);
+});
+
+test("More loads Recently played's next 50 plays after the last one shown, and the rows follow on", async () => {
+  const fifty = Array.from({ length: 50 }, (_, i) => ({ hash: [A, B, C, D][i % 4]!, at_ms: 1000 - i }));
+  node.answers[HISTORY] = { status: 200, body: { plays: fifty, next: fifty[49] } };
+  go("#/settings");
+  go("#/queue");
+  await settle();
+  doc.animate();
+  const before = played().length;
+  const more = () => history().querySelector(".more-history")!;
+  const path = "/api/history?limit=50&before=951&before_hash=" + encodeURIComponent(B);
+  node.answers["GET " + path] = { status: 200, body: { plays: [{ hash: C, at_ms: 5 }], next: null } };
+  const label = more().textContent;
+  more().click();
+  await settle();
+  doc.animate();
+  assertEquals(
+    [before, label, node.sent.filter((s) => s.path === path).length, played().length, played().at(-1)!.slice(0, 2), history().querySelector(".more-history")],
+    [50, "More", 1, 51, ["50", C], null],
+  );
+});
