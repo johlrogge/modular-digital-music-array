@@ -313,6 +313,14 @@ Deno.test("a list emptied while scrolled down starts at its top when it has rows
   assertEquals([emptied.seen, runs(again)], [{ top: 0, height: 600 }, [[0, 13]]]);
 });
 
+Deno.test("a scroll that moves the window builds each drawn row once: two catalogue reads a row", () => {
+  const tracks = new CountedTracks([[A, track(A)], [B, track(B)]]);
+  const s = after(seenStart(many(1000), 600), { type: "synced", ...synced(many(1000)), tracks }).state;
+  tracks.gets = 0;
+  const down = update(s, { type: "seen", top: 6000, height: 600 }).state;
+  assertEquals([down.rows.length, tracks.gets], [18, 2 * 18]);
+});
+
 Deno.test("a scroll that draws the same rows changes nothing; one that draws others draws them, each at its index", () => {
   const s = seenStart(many(1000), 600, 30); // rows 0 to 14
   assertEquals(update(s, { type: "seen", top: 50, height: 600 }).state === s, true);

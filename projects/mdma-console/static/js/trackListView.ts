@@ -345,10 +345,6 @@ function keysTo(items: readonly ListItem[], end: number, until?: RowKey): Keys {
 
 /** The key of the item at `at` of `items`. */
 const keyAt = (items: readonly ListItem[], at: number): RowKey => keysTo(items, at + 1).keys[at]!;
-
-/** The keys of every row of `items`, in order. */
-export const rowKeys = (items: readonly ListItem[]): readonly RowKey[] => keysTo(items, items.length).keys.slice();
-
 /** The index in `items` of the row keyed `key`, or -1: a key not met yet reads the keys on until it is, or to the end. */
 const indexOfKey = (items: readonly ListItem[], key: RowKey): number => keysTo(items, items.length, key).at.get(key) ?? -1;
 
@@ -507,15 +503,14 @@ function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly R
     const item = s.items[at]!;
     const hash = hashOf(item);
     const track = hash === null ? null : trackOf(s, hash);
-    const end = endOf(s, item);
     const how = {
       sub: s.kind.sub,
       markCurrent: s.kind.markCurrent,
       number: numberOf(s.kind, track, at),
-      end,
+      end: endOf(s, item),
       last: at === s.items.length - 1,
       coverFailed: s.coverFailed.includes(key),
-      ...marks(key, s.places[i]!, stopAt(key, focusable({ kind: track === null ? "unavailable" : "track", end }))),
+      ...marks(key, s.places[i]!, stopAt(key, takesFocus(s, item))),
     } as const;
     if (track === null) return stableRow(before.get(key), unavailableIn(item as { token: string; reason: string }, key, at, how));
     return stableRow(before.get(key), rowIn(track, key, at, how, s.player, s.tracks.get(track.hash)));
@@ -634,8 +629,9 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
       const seen = { top: action.top ?? state.seen.top, height: action.height ?? state.seen.height };
       if (seen.top === state.seen.top && seen.height === state.seen.height) return none(state);
       // A scroll that draws the same rows draws nothing: the state keeps what was seen when they were drawn.
-      const next = derived({ ...state, seen }, state, false);
-      return none(next.places === state.places && seen.height === state.seen.height ? state : next);
+      // Otherwise listUpdate works the new rows out, once.
+      const next = { ...state, seen };
+      return none(seen.height === state.seen.height && sameList(state.places, drawnPlaces(next)) === state.places ? state : next);
     }
     case "col-measured":
     case "col-resize-began":
