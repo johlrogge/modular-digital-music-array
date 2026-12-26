@@ -662,19 +662,21 @@ mod tests {
                 label: "gpt".to_string(),
                 partitions: parts,
             },
+            identity: None,
         }
     }
 
     #[rstest]
     #[case::none(vec![], RootCandidate::None)]
     #[case::blank_drive(
-        vec![ScannedDrive { device: "/dev/nvme0n1".into(), table: OnDiskTable::NoTable }],
+        vec![ScannedDrive { device: "/dev/nvme0n1".into(), table: OnDiskTable::NoTable, identity: None }],
         RootCandidate::None
     )]
     #[case::signature_only(
         vec![ScannedDrive {
             device: "/dev/nvme0n1".into(),
             table: OnDiskTable::Unrecognised { signature: "ext4".into() },
+            identity: None,
         }],
         RootCandidate::None
     )]
@@ -685,6 +687,7 @@ mod tests {
                 label: "dos".into(),
                 partitions: vec![part("/dev/nvme0n1p1", Some("root"))],
             },
+            identity: None,
         }],
         RootCandidate::None
     )]

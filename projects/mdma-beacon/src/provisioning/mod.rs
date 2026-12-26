@@ -284,6 +284,7 @@ mod tests {
                 capacity: StorageCapacity::from(512_000_000_000u64),
                 model: Some("Test NVMe".to_string()),
                 is_formatted: false,
+                identity: None,
             }],
             memory_mb: Some(8192),
             serial: Some("test123".to_string()),

@@ -3,7 +3,7 @@
 //! Uses consolidated types from crate::types and storage_primitives.
 
 use crate::error::{BeaconError, Result};
-use crate::types::{ByteSize, DevicePath};
+use crate::types::{ByteSize, DevicePath, DriveIdentity};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -15,6 +15,8 @@ pub struct NvmeDrive {
     pub capacity: ByteSize,
     pub model: Option<String>,
     pub is_formatted: bool,
+    /// Who the drive is (sysfs WWID and serial); `None` when sysfs names neither.
+    pub identity: Option<DriveIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -69,11 +71,13 @@ pub async fn detect_nvme_drives() -> Result<Vec<NvmeDrive>> {
         let device = DevicePath::new(device_path)
             .map_err(|e| BeaconError::Hardware(format!("Invalid device path: {}", e)))?;
 
+        let identity = crate::block_devices::read_identity(device.as_str());
         drives.push(NvmeDrive {
             device,
             capacity: ByteSize::new(capacity),
             model,
             is_formatted,
+            identity,
         });
     }
 

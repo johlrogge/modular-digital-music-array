@@ -2,11 +2,12 @@ use crate::hardware::HardwareInfo;
 use crate::network_fallback::NetworkFallback;
 use crate::node_profiles::{self, ProfileError};
 use crate::provisioning;
-use crate::provisioning::types::{ByteSize, ProvisionConfig, UnitType};
+use crate::provisioning::types::{ProvisionConfig, UnitType};
 use crate::provisioning::{drives_fingerprint, ExistingDrive, LayoutError};
+use crate::provisioning::{DriveInfo, ValidatedDrives};
 use crate::server::AppState;
-use crate::types::OtherDriveWipe;
 use crate::types::{ConsolePassword, ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
+use crate::types::{DrivesFingerprint, NvmeDisk, OtherDriveWipe};
 use askama::Template;
 use axum::{
     extract::{RawForm, State},
@@ -100,14 +101,11 @@ impl IndexTemplate {
         chosen: Option<&[PackageName]>,
     ) -> Self {
         let (optional_packages, profile_error) = profile_view(profile, chosen);
-        let drives: Vec<(String, ByteSize)> = hardware
-            .nvme_drives
-            .iter()
-            .map(|d| (d.device.as_str().to_string(), d.capacity))
-            .collect();
-        let repartitioned = match profile {
-            Ok(node) => provisioning::repartitioned_drives(&drives, node.partitions()),
-            Err(_) => Vec::new(),
+        let repartitioned = match (profile, page_drives(&hardware)) {
+            (Ok(node), Some(drives)) => {
+                provisioning::repartitioned_drives(&drives, node.partitions())
+            }
+            _ => Vec::new(),
         };
         let existing_drives = data_lost_only_on(existing_drives, &repartitioned);
         IndexTemplate {
@@ -175,7 +173,7 @@ struct LayoutErrorContext {
 #[derive(Debug, Clone)]
 struct OtherDriveOffer {
     drive: ExistingDrive,
-    fingerprint: String,
+    fingerprint: DrivesFingerprint,
 }
 
 /// The offer to wipe a drive the plan does not use: when its data stopped the run, or it
@@ -186,11 +184,26 @@ fn other_drive_offer(err: &LayoutError, drives: &[ExistingDrive]) -> Option<Othe
         LayoutError::WipeConfirmationStale { device } => device,
         _ => return None,
     };
-    let drive = drives.iter().find(|d| d.device == *device)?.clone();
-    Some(OtherDriveOffer {
-        fingerprint: drives_fingerprint(std::slice::from_ref(&drive)),
-        drive,
-    })
+    let mut drive = drives.iter().find(|d| d.device == *device)?.clone();
+    let fingerprint = drives_fingerprint(std::slice::from_ref(&drive));
+    // The plan does not use it: everything on it is lost, OS-named partitions too (1149).
+    drive.data = drive.all_data.clone();
+    Some(OtherDriveOffer { drive, fingerprint })
+}
+
+/// The drives as stage 1 takes them (the first is the primary), for deciding which ones a
+/// wipe repartitions. None for a machine stage 1 refuses (no drive, or more than two).
+fn page_drives(hardware: &HardwareInfo) -> Option<ValidatedDrives> {
+    let info = |d: &crate::hardware::NvmeDrive| DriveInfo {
+        device: d.device.clone(),
+        size_bytes: d.capacity,
+        model: d.model.clone().unwrap_or_else(|| "Unknown".to_string()),
+    };
+    match hardware.nvme_drives.as_slice() {
+        [one] => Some(ValidatedDrives::OneDrive(info(one))),
+        [primary, secondary] => Some(ValidatedDrives::TwoDrives(info(primary), info(secondary))),
+        _ => None,
+    }
 }
 
 /// The form value of a policy, as the radio group posts it.
@@ -254,14 +267,15 @@ fn resolve_wipe_other(
              Nothing was changed."
         ));
     }
-    if fingerprint.is_empty() {
-        return Err(format!(
+    let fingerprint = DrivesFingerprint::parse(fingerprint).map_err(|_| {
+        format!(
             "The wipe of {device} was not bound to what the page showed of it. Nothing was changed."
-        ));
-    }
+        )
+    })?;
+    let device = NvmeDisk::parse(device).map_err(|e| format!("{e}. Nothing was changed."))?;
     Ok(Some(OtherDriveWipe {
-        device: device.to_string(),
-        fingerprint: fingerprint.to_string(),
+        device,
+        fingerprint,
     }))
 }
 
@@ -365,7 +379,7 @@ fn limit_to_targets(drives: Vec<ExistingDrive>, targets: &[String]) -> Vec<Exist
 /// (the scan failed) never matches, and neither does a missing fingerprint.
 fn wipe_fingerprint_confirmed(submitted: &str, current: Option<&[ExistingDrive]>) -> bool {
     match current {
-        Some(drives) => !submitted.is_empty() && submitted == drives_fingerprint(drives),
+        Some(drives) => !submitted.is_empty() && submitted == drives_fingerprint(drives).as_str(),
         None => false,
     }
 }
@@ -386,7 +400,7 @@ fn page_fingerprint(drives: &[ExistingDrive], error: &Option<String>) -> String 
     if error.is_some() {
         String::new()
     } else {
-        drives_fingerprint(drives)
+        drives_fingerprint(drives).to_string()
     }
 }
 
@@ -843,7 +857,7 @@ mod tests {
             version: "v".into(),
             build_time: "t",
             layout_error,
-            wipe_fingerprint: drives_fingerprint(&drives),
+            wipe_fingerprint: drives_fingerprint(&drives).to_string(),
             existing_drives: drives,
             existing_drives_error: None,
             wipe_word: WIPE_CONFIRMATION,
@@ -864,11 +878,19 @@ mod tests {
         .unwrap()
     }
 
+    /// A drive identity for tests: a serial derived from the path.
+    fn test_identity(device: &str) -> crate::types::DriveIdentity {
+        crate::types::DriveIdentity::from_sysfs(None, Some(&format!("serial-of-{device}")))
+            .expect("identity")
+    }
+
     fn drive(device: &str, partitions: &[&str]) -> ExistingDrive {
         ExistingDrive {
             device: device.into(),
             partitions: partitions.iter().map(|p| p.to_string()).collect(),
             data: Vec::new(),
+            identity: test_identity(device),
+            all_data: Vec::new(),
         }
     }
 
@@ -903,7 +925,7 @@ mod tests {
     fn matching_fingerprint_is_confirmed() {
         let drives = vec![drive("/dev/nvme0n1", &["p1 (label: boot)"])];
         let fp = drives_fingerprint(&drives);
-        assert!(wipe_fingerprint_confirmed(&fp, Some(&drives)));
+        assert!(wipe_fingerprint_confirmed(fp.as_str(), Some(&drives)));
     }
 
     #[test]
@@ -911,10 +933,10 @@ mod tests {
         let drives = vec![drive("/dev/nvme0n1", &["p1 (label: boot)"])];
         let fp = drives_fingerprint(&drives);
         let swapped = vec![drive("/dev/nvme0n1", &["p1 (label: music)"])];
-        assert!(!wipe_fingerprint_confirmed(&fp, Some(&swapped)));
+        assert!(!wipe_fingerprint_confirmed(fp.as_str(), Some(&swapped)));
         assert!(!wipe_fingerprint_confirmed("", Some(&drives)));
         assert!(!wipe_fingerprint_confirmed("", Some(&[])));
-        assert!(!wipe_fingerprint_confirmed(&fp, None));
+        assert!(!wipe_fingerprint_confirmed(fp.as_str(), None));
     }
 
     #[test]
@@ -971,6 +993,8 @@ mod tests {
                 device: "/dev/nvme0n1".into(),
                 partitions: vec![format!("{evil} (label: {evil})")],
                 data: vec![evil.into()],
+                identity: test_identity("/dev/nvme0n1"),
+                all_data: vec![evil.into()],
             }],
         );
         assert!(!html.contains(evil), "unescaped markup in page");
@@ -986,6 +1010,8 @@ mod tests {
             device: device.into(),
             partitions: vec![format!("{device}p1 (label: music, size: 1 MB)")],
             data: vec!["music".into()],
+            identity: test_identity(device),
+            all_data: vec!["music".into()],
         };
         let drives = data_lost_only_on(
             vec![with_data("/dev/nvme0n1"), with_data("/dev/nvme1n1")],
@@ -1015,6 +1041,8 @@ mod tests {
                 device: "/dev/nvme0n1".into(),
                 partitions: vec!["/dev/nvme0n1p5 (label: music, size: 3072 MB)".into()],
                 data: vec!["music".into(), "photos".into()],
+                identity: test_identity("/dev/nvme0n1"),
+                all_data: vec!["music".into(), "photos".into()],
             }],
         );
         assert!(html.contains("/dev/nvme0n1p5 (label: music, size: 3072 MB)"));
@@ -1079,6 +1107,8 @@ mod tests {
             device: "/dev/nvme1n1".into(),
             partitions: vec!["/dev/nvme1n1p1 (label: photos, size: 1 MB)".into()],
             data: vec!["photos".into()],
+            identity: test_identity("/dev/nvme1n1"),
+            all_data: vec!["photos".into()],
         }
     }
 
@@ -1118,6 +1148,34 @@ mod tests {
         // The user's own policy is re-posted, not turned into a wipe of the planned drive.
         assert!(html.contains("type=\"hidden\" name=\"existing_data\" value=\"preserve\""));
         assert!(!html.contains("type=\"hidden\" name=\"existing_data\" value=\"wipe_all\""));
+    }
+
+    /// Joakim, 1149: an old system drive in the unused slot is offered with its own wipe, and
+    /// all of it is listed as lost, its OS-named partitions too.
+    #[test]
+    fn an_old_system_drive_in_the_unused_slot_is_offered_with_all_of_it_as_data() {
+        let old_system = ExistingDrive {
+            device: "/dev/nvme1n1".into(),
+            identity: test_identity("/dev/nvme1n1"),
+            partitions: vec!["/dev/nvme1n1p1 (label: boot, size: 512 MB)".into()],
+            data: Vec::new(),
+            all_data: vec!["boot".into(), "root".into(), "var".into()],
+        };
+        let err = LayoutError::DataOnOtherDrive {
+            device: "/dev/nvme0n1".into(),
+            other: "/dev/nvme1n1".into(),
+            labels: "boot, root, var".into(),
+        };
+        let drives = vec![old_system];
+        let ctx = context_for(&err, "wipe_all", &drives);
+        assert_eq!(
+            ctx.other_drive.as_ref().unwrap().drive.data,
+            ["boot", "root", "var"]
+        );
+        let html = render(Some(ctx), drives);
+        assert!(html
+            .contains("Data that will be lost on /dev/nvme1n1: <strong>boot, root, var</strong>"));
+        assert!(html.contains("type=\"text\" name=\"wipe_other_confirmation\""));
     }
 
     #[test]
@@ -1169,31 +1227,42 @@ mod tests {
             "a wipe of the planned drive resolves unexpected data on it"
         );
         ctx.confirmed_other = Some(OtherDriveWipe {
-            device: "/dev/nvme1n1".into(),
-            fingerprint: "f".into(),
+            device: NvmeDisk::parse("/dev/nvme1n1").unwrap(),
+            fingerprint: DrivesFingerprint::parse(FP).unwrap(),
         });
         let html = render(Some(ctx), vec![]);
         assert!(html.contains("name=\"wipe_other_device\" value=\"/dev/nvme1n1\""));
-        assert!(html.contains("name=\"wipe_other_fingerprint\" value=\"f\""));
+        assert!(html.contains("name=\"wipe_other_fingerprint\" value=\"0123456789abcdef\""));
         assert!(html.contains("name=\"wipe_other_confirmation\" value=\"WIPE\""));
     }
+
+    const FP: &str = "0123456789abcdef";
 
     #[test]
     fn an_other_drive_wipe_needs_its_own_typed_confirmation() {
         assert_eq!(resolve_wipe_other("", "", ""), Ok(None));
-        assert_eq!(resolve_wipe_other("  ", "WIPE", "f"), Ok(None));
-        let err = resolve_wipe_other("/dev/nvme1n1", "", "f").unwrap_err();
+        assert_eq!(resolve_wipe_other("  ", "WIPE", FP), Ok(None));
+        let err = resolve_wipe_other("/dev/nvme1n1", "", FP).unwrap_err();
         assert!(
             err.contains("Wiping /dev/nvme1n1 requires typing WIPE"),
             "{err}"
         );
-        assert!(resolve_wipe_other("/dev/nvme1n1", "wipe", "f").is_err());
+        assert!(resolve_wipe_other("/dev/nvme1n1", "wipe", FP).is_err());
         assert!(resolve_wipe_other("/dev/nvme1n1", "WIPE", "").is_err());
+        // Parsed: a whole NVMe disk and a real fingerprint only.
+        assert!(resolve_wipe_other("/dev/nvme1n1", "WIPE", "f").is_err());
+        for device in ["/dev/nvme1n1p1", "/dev/sda", "/dev/nvme1"] {
+            let err = resolve_wipe_other(device, "WIPE", FP).unwrap_err();
+            assert!(err.contains("not a whole NVMe disk"), "{device}: {err}");
+        }
+        for device in ["nvme1n1", "/etc/passwd"] {
+            assert!(resolve_wipe_other(device, "WIPE", FP).is_err(), "{device}");
+        }
         assert_eq!(
-            resolve_wipe_other("/dev/nvme1n1", "WIPE", "f"),
+            resolve_wipe_other("/dev/nvme1n1", "WIPE", FP),
             Ok(Some(OtherDriveWipe {
-                device: "/dev/nvme1n1".into(),
-                fingerprint: "f".into(),
+                device: NvmeDisk::parse("/dev/nvme1n1").unwrap(),
+                fingerprint: DrivesFingerprint::parse(FP).unwrap(),
             }))
         );
     }

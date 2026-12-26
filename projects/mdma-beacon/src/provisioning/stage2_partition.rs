@@ -24,9 +24,11 @@ use crate::error::Result;
 use crate::provisioning::types::{
     ByteSize, CompletedPartitionedDrives, DataPartition, DataSize, DevicePath, DriveInfo,
     MountPoint, OsMount, Partition, PartitionPlan, PartitionSize, PartitionState,
-    PartitionedDrives, ValidatedHardware,
+    PartitionedDrives, ValidatedDrives, ValidatedHardware,
 };
-use crate::types::{ExistingDataPolicy, OtherDriveWipe, ValidationError};
+use crate::types::{
+    DriveIdentity, DrivesFingerprint, ExistingDataPolicy, OtherDriveWipe, ValidationError,
+};
 
 /// Data partitions found on a drive where the plan does not expect them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,13 @@ pub enum LayoutError {
     WipeOfPlannedDrive { device: String },
 
     #[error(
+        "{device} has no identity (sysfs names neither its WWID nor its serial), so a wipe \
+         confirmation could not tell it from another drive. Refusing to continue: no data was \
+         changed, the data partitions were left untouched."
+    )]
+    NoIdentity { device: String },
+
+    #[error(
         "Refusing to write the partition table of {device}: it now has partitions. \
          No data was changed; the data partitions were left untouched."
     )]
@@ -154,9 +163,14 @@ pub(crate) fn unexpected_data(
                 .find(|(device, _)| *device == drive.device)
                 .map(|(_, labels)| labels.as_slice())
                 .unwrap_or(&[]);
-            let labels: Vec<String> = drive
-                .table
-                .protected()
+            // On a drive the plan does not use every partition is data, OS-named ones too
+            // (Joakim, 1149); on a planned drive every one but an OS-named one (1115, 1135).
+            let found = if planned_here.is_empty() {
+                drive.table.all_data()
+            } else {
+                drive.table.protected()
+            };
+            let labels: Vec<String> = found
                 .into_iter()
                 .filter(|l| !planned_here.contains(l))
                 .collect();
@@ -382,51 +396,37 @@ async fn wipe_signatures(device: &str, destroyed: &[OnDiskPartition]) -> Result<
     Ok(())
 }
 
-/// Wipe the drive the user confirmed on its own (Joakim, 1135), through the same path as a
-/// `WipeAll` drive: re-read its table right now (aborting if unreadable), refuse unless it
-/// still holds what the user confirmed, log everything destroyed, then `wipefs -a` each
-/// partition and the disk. That erases the filesystem signatures and the partition table
-/// (GPT, both copies, or MBR); no new table is written, so the drive is left blank.
-async fn wipe_other_drive(wipe: &OtherDriveWipe) -> Result<()> {
-    let drive = ScannedDrive {
-        device: wipe.device.clone(),
-        table: read_table(&wipe.device).map_err(LayoutError::from)?,
-    };
-    check_other_wipe(wipe, std::slice::from_ref(&drive), false)?;
-    let destroyed = drive.table.destroyed_by_wipe(&wipe.device);
-    tracing::warn!(
-        "WIPE of {} confirmed by the user (a drive the plan does not use): ALL {} existing \
-         partition(s) or signatures on it will be destroyed:",
-        wipe.device,
-        destroyed.len()
-    );
-    for partition in &destroyed {
-        tracing::warn!("  WILL DESTROY {}", partition.describe());
-    }
-    wipe_signatures(&wipe.device, &destroyed).await?;
-    tracing::warn!(
-        "{} wiped as confirmed by the user; it is left without a partition table",
-        wipe.device
-    );
-    Ok(())
-}
-
 /// What an NVMe drive currently holds, for the confirmation page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingDrive {
     pub device: String,
+    /// Who the drive is, whatever its path (sysfs WWID and serial).
+    pub identity: DriveIdentity,
     /// One description per partition (node, label, size).
     pub partitions: Vec<String>,
-    /// The labels that are data (every one but an OS label), named apart so the user sees
-    /// what a wipe loses.
+    /// What a wipe of it loses if the plan repartitions it: every partition but an OS-named
+    /// one (ADR-007 §8, Joakim, 1115 and 1135).
     pub data: Vec<String>,
+    /// What a wipe of it loses if the plan does not use it: every partition, OS-named ones
+    /// included (Joakim, 1149).
+    pub all_data: Vec<String>,
 }
 
 /// What one scanned drive holds, as the confirmation page shows it and as its fingerprint is
-/// computed: by the page, and again by stage 2 right before a wipe.
-pub(crate) fn describe_drive(drive: &ScannedDrive) -> ExistingDrive {
-    ExistingDrive {
+/// computed: by the page, and again by stage 2 right before a wipe. A drive without an
+/// identity is refused: its fingerprint could not tell it from another drive.
+pub(crate) fn describe_drive(
+    drive: &ScannedDrive,
+) -> std::result::Result<ExistingDrive, LayoutError> {
+    let identity = drive
+        .identity
+        .clone()
+        .ok_or_else(|| LayoutError::NoIdentity {
+            device: drive.device.clone(),
+        })?;
+    Ok(ExistingDrive {
         device: drive.device.clone(),
+        identity,
         partitions: drive
             .table
             .destroyed_by_wipe(&drive.device)
@@ -434,46 +434,52 @@ pub(crate) fn describe_drive(drive: &ScannedDrive) -> ExistingDrive {
             .map(OnDiskPartition::describe)
             .collect(),
         data: drive.table.protected(),
-    }
+        all_data: drive.table.all_data(),
+    })
 }
 
 /// Read every NVMe drive and list those that have partitions. These are what
-/// a `WipeAll` would destroy. Errors (unreadable table) are returned as text.
+/// a `WipeAll` would destroy. Errors (unreadable table, a drive without identity) are
+/// returned as text.
 pub fn describe_existing_drives() -> std::result::Result<Vec<ExistingDrive>, String> {
     let scanned = scan_nvme_drives(&[]).map_err(|e| LayoutError::from(e).to_string())?;
-    Ok(scanned
+    scanned
         .iter()
         .filter(|drive| !drive.table.is_blank())
-        .map(describe_drive)
-        .collect())
+        .map(|drive| describe_drive(drive).map_err(|e| e.to_string()))
+        .collect()
 }
 
 /// The fingerprint of one drive's contents, as the page computed it for its own confirmation.
-pub(crate) fn drive_fingerprint(drive: &ScannedDrive) -> String {
-    drives_fingerprint(std::slice::from_ref(&describe_drive(drive)))
+pub(crate) fn drive_fingerprint(
+    drive: &ScannedDrive,
+) -> std::result::Result<DrivesFingerprint, LayoutError> {
+    Ok(drives_fingerprint(std::slice::from_ref(&describe_drive(
+        drive,
+    )?)))
 }
 
-/// A deterministic fingerprint of what the drives hold (device paths and
-/// partition descriptions, including whole-disk signatures), independent of
-/// the order they were listed in. Stable within a beacon run; it is posted
-/// back with the wipe confirmation so a swapped drive is detected.
-pub fn drives_fingerprint(drives: &[ExistingDrive]) -> String {
+/// A deterministic fingerprint of what the drives hold: each drive's path, its identity and
+/// its partition descriptions (whole-disk signatures included), independent of the order they
+/// were listed in. Stable within a beacon run; it is posted back with a wipe confirmation, so
+/// a changed drive, or two drives that swapped paths, are noticed.
+pub fn drives_fingerprint(drives: &[ExistingDrive]) -> DrivesFingerprint {
     use std::hash::{Hash, Hasher};
 
-    let mut normalised: Vec<(&str, Vec<&str>)> = drives
+    let mut normalised: Vec<(&str, &DriveIdentity, Vec<&str>)> = drives
         .iter()
         .map(|d| {
             let mut partitions: Vec<&str> = d.partitions.iter().map(String::as_str).collect();
             partitions.sort_unstable();
-            (d.device.as_str(), partitions)
+            (d.device.as_str(), &d.identity, partitions)
         })
         .collect();
-    normalised.sort_unstable();
+    normalised.sort_unstable_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
 
     // `DefaultHasher::new()` uses fixed keys, so this is deterministic.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     normalised.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    DrivesFingerprint::of_hash(hasher.finish())
 }
 
 /// Devices and planned labels per drive of the plan.
@@ -515,19 +521,19 @@ pub(crate) fn check_other_wipe(
 ) -> std::result::Result<(), LayoutError> {
     if planned {
         return Err(LayoutError::WipeOfPlannedDrive {
-            device: wipe.device.clone(),
+            device: wipe.device.to_string(),
         });
     }
     let drive = scanned
         .iter()
-        .find(|d| d.device == wipe.device)
+        .find(|d| d.device == wipe.device.as_str())
         .ok_or_else(|| LayoutError::Unreadable {
-            device: wipe.device.clone(),
+            device: wipe.device.to_string(),
             reason: "drive was not found when scanning".to_string(),
         })?;
-    if drive_fingerprint(drive) != wipe.fingerprint {
+    if drive_fingerprint(drive)? != wipe.fingerprint {
         return Err(LayoutError::WipeConfirmationStale {
-            device: wipe.device.clone(),
+            device: wipe.device.to_string(),
         });
     }
     Ok(())
@@ -557,14 +563,14 @@ pub(crate) fn reconcile_plan(
             .any(|(d, labels)| d == device && !labels.is_empty())
     };
     if let Some(wipe) = wipe_other {
-        check_other_wipe(wipe, scanned, planned(&wipe.device))?;
+        check_other_wipe(wipe, scanned, planned(wipe.device.as_str()))?;
     }
     let mut foreign = unexpected_data(scanned, &expected);
     if policy == ExistingDataPolicy::WipeAll {
         foreign.retain(|f| !planned(&f.device));
     }
     if let Some(wipe) = wipe_other {
-        foreign.retain(|f| f.device != wipe.device);
+        foreign.retain(|f| f.device != wipe.device.as_str());
     }
     let (on_planned, elsewhere): (Vec<ForeignData>, Vec<ForeignData>) =
         foreign.into_iter().partition(|f| planned(&f.device));
@@ -624,18 +630,18 @@ fn rest_on_secondary(primary: ByteSize, secondary: ByteSize) -> bool {
     (primary.gigabytes() as f64) < (secondary.gigabytes() as f64 * REST_ON_PRIMARY_RATIO)
 }
 
-/// The drives that stage 2 would repartition for these NVMe drives (in their order, the
-/// first is the primary) and data partitions: the primary, and the secondary when the rest
-/// partition goes there. A wipe destroys only these; data on any other drive aborts it.
-pub fn repartitioned_drives(drives: &[(String, ByteSize)], data: &[DataPartition]) -> Vec<String> {
-    let mut repartitioned: Vec<String> =
-        drives.first().map(|(d, _)| d.clone()).into_iter().collect();
-    if let [(_, primary), (secondary, secondary_size), ..] = drives {
-        if data.iter().any(DataPartition::is_rest) && rest_on_secondary(*primary, *secondary_size) {
-            repartitioned.push(secondary.clone());
-        }
+/// The drives that stage 2 would repartition: those the plan for these drives gives
+/// partitions. A wipe destroys only these; data on any other drive aborts it. When no plan can
+/// be made (a drive too small), none: provisioning refuses such drives anyway.
+pub fn repartitioned_drives(drives: &ValidatedDrives, data: &[DataPartition]) -> Vec<String> {
+    match plan_layout(drives, data) {
+        Ok(plan) => planned_drives_of(&plan)
+            .into_iter()
+            .filter(|(_, partitions, _)| !partitions.is_empty())
+            .map(|(device, _, _)| device.to_string())
+            .collect(),
+        Err(_) => Vec::new(),
     }
-    repartitioned
 }
 
 /// Where the rest partition goes.
@@ -655,7 +661,15 @@ pub(crate) fn build_partition_plan(
     input: &ValidatedHardware,
     data: &[DataPartition],
 ) -> Result<PartitionPlan> {
-    let primary = input.drives.primary();
+    plan_layout(&input.drives, data)
+}
+
+/// The layout for these drives, whatever the unit and the rest of the configuration.
+pub(crate) fn plan_layout(
+    drives: &ValidatedDrives,
+    data: &[DataPartition],
+) -> Result<PartitionPlan> {
+    let primary = drives.primary();
     let fixed: Vec<&DataPartition> = data.iter().filter(|p| !p.is_rest()).collect();
     let fixed_gb: u64 = fixed
         .iter()
@@ -669,7 +683,7 @@ pub(crate) fn build_partition_plan(
     let overhead = PartitionSize::from_gb(ROOT_SIZE_GB + VAR_SIZE_GB + fixed_gb);
     let remaining = primary.size_bytes.saturating_sub(overhead);
 
-    let rest_on = match (data.iter().find(|p| p.is_rest()), input.drives.secondary()) {
+    let rest_on = match (data.iter().find(|p| p.is_rest()), drives.secondary()) {
         (None, _) => RestOn::Nowhere,
         (Some(rest), None) => {
             // Checked on a single drive only, as before node profiles (#276).
@@ -750,7 +764,7 @@ pub(crate) fn build_partition_plan(
     }
 
     let partitions = numbered(&primary.device, on_primary)?;
-    Ok(match input.drives.secondary() {
+    Ok(match drives.secondary() {
         Some(secondary) => PartitionPlan::DualDrive {
             primary_device: primary.clone(),
             primary_partitions: partitions,
@@ -856,190 +870,288 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
         planned_output: &PartitionedDrives,
     ) -> Result<CompletedPartitionedDrives> {
         tracing::info!("Stage 2: Partition drives - executing plan");
+        let config = &planned_output.validated.config;
+        let plan = &planned_output.plan;
 
-        // Helper to write the partition table of an EMPTY drive with sfdisk
-        async fn write_partition_table_sfdisk(
-            device_path: &str,
-            partitions: &[PartitionState],
-            context: &str,
-            policy: ExistingDataPolicy,
-        ) -> Result<()> {
-            use std::process::Stdio;
-            use tokio::io::AsyncWriteExt;
+        // Every drive about to change is re-read and checked first (aborting if one cannot be
+        // read): a refusal leaves all of them untouched.
+        let steps = decide_writes(
+            plan,
+            config.existing_data,
+            config.wipe_other.as_ref(),
+            read_drive,
+        )?;
 
-            // Collect partitions that need to be created
-            let mut planned_partitions = Vec::new();
-
-            for (partition_num, partition_state) in (1..).zip(partitions.iter()) {
-                match partition_state {
-                    PartitionState::Planned(partition) => {
-                        planned_partitions.push((partition_num, partition.clone()));
+        for step in &steps {
+            // Right before each change its drive is read once more and must still be as decided.
+            recheck(
+                step,
+                config.existing_data,
+                config.wipe_other.as_ref(),
+                read_drive,
+            )?;
+            match step {
+                WriteStep::WipeOther { device, destroyed } => {
+                    tracing::warn!(
+                        "WIPE of {} confirmed by the user (a drive the plan does not use): ALL \
+                         {} existing partition(s) or signatures on it will be destroyed:",
+                        device,
+                        destroyed.len()
+                    );
+                    for partition in destroyed {
+                        tracing::warn!("  WILL DESTROY {}", partition.describe());
                     }
-                    PartitionState::Exists(partition) => {
-                        let log_msg = if context.is_empty() {
-                            format!(
-                                "Partition {} already exists: {} (label: {})",
-                                partition_num,
-                                partition.mount_point,
-                                partition.label()
-                            )
-                        } else {
-                            format!(
-                                "{} partition {} already exists: {} (label: {})",
-                                context,
-                                partition_num,
-                                partition.mount_point,
-                                partition.label()
-                            )
-                        };
-                        tracing::info!("{}", log_msg);
-                    }
+                    wipe_signatures(device, destroyed).await?;
+                    tracing::warn!(
+                        "{} wiped as confirmed by the user; it is left without a partition table",
+                        device
+                    );
                 }
-            }
-
-            // The table is written all-or-nothing. A mix of new and existing
-            // partitions means the plan is inconsistent: refuse.
-            if count_to_create(device_path, partitions)? == 0 {
-                tracing::info!("All partitions already exist on {}", device_path);
-                return Ok(());
-            }
-
-            // The disk may have changed since planning: re-read it right now
-            // (aborting if unreadable). Without WipeAll only a verified empty
-            // drive is written.
-            let current = read_table(device_path).map_err(LayoutError::from)?;
-            let destroyed = partitions_to_destroy(device_path, &current, policy)?;
-            if !destroyed.is_empty() {
-                log_destroyed(device_path, &destroyed);
-                wipe_signatures(device_path, &destroyed).await?;
-            }
-
-            // Build sfdisk input - complete partition table
-            let sfdisk_input = build_sfdisk_input(partitions);
-
-            // Log what we're creating
-            for (num, partition) in &planned_partitions {
-                let log_msg = if context.is_empty() {
-                    format!(
-                        "Will create partition {}: {} ({} MB, label: {})",
-                        num,
-                        partition.mount_point,
-                        partition.size.megabytes(),
-                        partition.label()
-                    )
-                } else {
-                    format!(
-                        "Will create {} partition {}: {} ({} MB, label: {})",
-                        context,
-                        num,
-                        partition.mount_point,
-                        partition.size.megabytes(),
-                        partition.label()
-                    )
-                };
-                tracing::info!("{}", log_msg);
-            }
-
-            tracing::info!("Writing partition table to {} with sfdisk", device_path);
-            tracing::debug!("sfdisk input:\n{}", sfdisk_input);
-
-            // Run sfdisk with stdin
-            // `--wipe*` always: erase stale filesystem signatures in the
-            // areas the new partitions occupy, so nothing old survives a WipeAll.
-            let mut child = tokio::process::Command::new("sfdisk")
-                .args(["--wipe", "always", "--wipe-partitions", "always"])
-                .arg(device_path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
-                    crate::error::BeaconError::Provisioning(format!(
-                        "Failed to spawn sfdisk: {}",
-                        e
-                    ))
-                })?;
-
-            // Write partition table to stdin
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(sfdisk_input.as_bytes())
-                    .await
-                    .map_err(|e| {
-                        crate::error::BeaconError::Provisioning(format!(
-                            "Failed to write to sfdisk stdin: {}",
-                            e
-                        ))
-                    })?;
-                drop(stdin); // Close stdin to signal EOF
-            }
-
-            // Wait for sfdisk to complete
-            let output = child.wait_with_output().await.map_err(|e| {
-                crate::error::BeaconError::Provisioning(format!("Failed to wait for sfdisk: {}", e))
-            })?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                return Err(crate::error::BeaconError::Provisioning(format!(
-                    "sfdisk failed to create partitions on {}:\nstdout: {}\nstderr: {}",
-                    device_path, stdout, stderr
-                )));
-            }
-
-            tracing::info!(
-                "Successfully created {} partition(s) on {}",
-                planned_partitions.len(),
-                device_path
-            );
-
-            // Wait for kernel to re-read partition table
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-            Ok(())
-        }
-
-        // First the drive the user confirmed to wipe on its own (if any): refused, before any
-        // drive is written, unless it still holds exactly what the user saw.
-        if let Some(wipe) = &planned_output.validated.config.wipe_other {
-            wipe_other_drive(wipe).await?;
-        }
-
-        // Process the plan based on drive configuration
-        let policy = planned_output.validated.config.existing_data;
-        match &planned_output.plan {
-            PartitionPlan::SingleDrive { device, partitions } => {
-                write_partition_table_sfdisk(device.device.as_str(), partitions, "", policy)
-                    .await?;
-            }
-            PartitionPlan::DualDrive {
-                primary_device,
-                primary_partitions,
-                secondary_device,
-                secondary_partitions,
-            } => {
-                write_partition_table_sfdisk(
-                    primary_device.device.as_str(),
-                    primary_partitions,
-                    "primary",
-                    policy,
-                )
-                .await?;
-
-                write_partition_table_sfdisk(
-                    secondary_device.device.as_str(),
-                    secondary_partitions,
-                    "secondary",
-                    policy,
-                )
-                .await?;
+                WriteStep::WriteTable {
+                    device,
+                    context,
+                    destroyed,
+                } => {
+                    if !destroyed.is_empty() {
+                        log_destroyed(device, destroyed);
+                        wipe_signatures(device, destroyed).await?;
+                    }
+                    let partitions = planned_partitions_of(plan, device);
+                    write_partition_table_sfdisk(device, partitions, context).await?;
+                }
             }
         }
 
         tracing::info!("Partition stage complete");
         Ok(planned_output.clone().into_completed())
     }
+}
+
+/// One change stage 2 makes to a drive, decided before any of them is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WriteStep {
+    /// Wipe a drive the plan does not use, as the user confirmed on its own (Joakim, 1135).
+    WipeOther {
+        device: String,
+        destroyed: Vec<OnDiskPartition>,
+    },
+    /// Write the planned table to a drive, after wiping what it holds (`WipeAll` only).
+    WriteTable {
+        device: String,
+        context: &'static str,
+        destroyed: Vec<OnDiskPartition>,
+    },
+}
+
+/// The planned drives with their partitions and the context used in the log.
+fn planned_drives_of(plan: &PartitionPlan) -> Vec<(&str, &[PartitionState], &'static str)> {
+    match plan {
+        PartitionPlan::SingleDrive { device, partitions } => {
+            vec![(device.device.as_str(), partitions.as_slice(), "")]
+        }
+        PartitionPlan::DualDrive {
+            primary_device,
+            primary_partitions,
+            secondary_device,
+            secondary_partitions,
+        } => vec![
+            (
+                primary_device.device.as_str(),
+                primary_partitions.as_slice(),
+                "primary",
+            ),
+            (
+                secondary_device.device.as_str(),
+                secondary_partitions.as_slice(),
+                "secondary",
+            ),
+        ],
+    }
+}
+
+fn planned_partitions_of<'a>(plan: &'a PartitionPlan, device: &str) -> &'a [PartitionState] {
+    planned_drives_of(plan)
+        .into_iter()
+        .find(|(d, _, _)| *d == device)
+        .map(|(_, partitions, _)| partitions)
+        .unwrap_or(&[])
+}
+
+/// Read a drive right now: its table and its identity. A failed read aborts.
+fn read_drive(device: &str) -> std::result::Result<ScannedDrive, LayoutError> {
+    Ok(ScannedDrive {
+        device: device.to_string(),
+        table: read_table(device)?,
+        identity: crate::block_devices::read_identity(device),
+    })
+}
+
+/// Decide every change before making any: each planned drive that gets a new table is read
+/// and must be writable (blank, or destroyed under `WipeAll`), and the drive confirmed to be
+/// wiped on its own must still be what the user confirmed. Any refusal comes before the first
+/// change, so it leaves every drive untouched. The confirmed other drive is wiped first.
+pub(crate) fn decide_writes(
+    plan: &PartitionPlan,
+    policy: ExistingDataPolicy,
+    wipe_other: Option<&OtherDriveWipe>,
+    read: impl Fn(&str) -> std::result::Result<ScannedDrive, LayoutError>,
+) -> std::result::Result<Vec<WriteStep>, LayoutError> {
+    let mut steps = Vec::new();
+    for (device, partitions, context) in planned_drives_of(plan) {
+        for (n, state) in (1..).zip(partitions) {
+            if let PartitionState::Exists(p) = state {
+                tracing::info!(
+                    "{context} partition {n} already exists: {} (label: {})",
+                    p.mount_point,
+                    p.label()
+                );
+            }
+        }
+        // The table is written all-or-nothing. A mix of new and existing partitions means the
+        // plan is inconsistent: refuse.
+        if count_to_create(device, partitions)? == 0 {
+            if !partitions.is_empty() {
+                tracing::info!("All partitions already exist on {}", device);
+            }
+            continue;
+        }
+        let current = read(device)?;
+        steps.push(WriteStep::WriteTable {
+            device: device.to_string(),
+            context,
+            destroyed: partitions_to_destroy(device, &current.table, policy)?,
+        });
+    }
+    if let Some(wipe) = wipe_other {
+        let drive = read(wipe.device.as_str())?;
+        check_other_wipe(wipe, std::slice::from_ref(&drive), false)?;
+        steps.insert(
+            0,
+            WriteStep::WipeOther {
+                device: wipe.device.to_string(),
+                destroyed: drive.table.destroyed_by_wipe(&drive.device),
+            },
+        );
+    }
+    Ok(steps)
+}
+
+/// Right before a step runs: its drive, read again, must still give exactly that step.
+pub(crate) fn recheck(
+    step: &WriteStep,
+    policy: ExistingDataPolicy,
+    wipe_other: Option<&OtherDriveWipe>,
+    read: impl Fn(&str) -> std::result::Result<ScannedDrive, LayoutError>,
+) -> std::result::Result<(), LayoutError> {
+    let (device, destroyed, now) = match step {
+        WriteStep::WipeOther { device, destroyed } => {
+            let wipe = wipe_other.ok_or_else(|| LayoutError::ChangedSincePlanning {
+                device: device.clone(),
+            })?;
+            let drive = read(device)?;
+            check_other_wipe(wipe, std::slice::from_ref(&drive), false)?;
+            (device, destroyed, drive.table.destroyed_by_wipe(device))
+        }
+        WriteStep::WriteTable {
+            device, destroyed, ..
+        } => {
+            let drive = read(device)?;
+            (
+                device,
+                destroyed,
+                partitions_to_destroy(device, &drive.table, policy)?,
+            )
+        }
+    };
+    if now == *destroyed {
+        Ok(())
+    } else {
+        Err(LayoutError::ChangedSincePlanning {
+            device: device.clone(),
+        })
+    }
+}
+
+/// Write the planned table of a drive that is blank now (`decide_writes` and `recheck` made
+/// sure of that, or it was just wiped under `WipeAll`).
+async fn write_partition_table_sfdisk(
+    device_path: &str,
+    partitions: &[PartitionState],
+    context: &str,
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let sfdisk_input = build_sfdisk_input(partitions);
+    let planned: Vec<(usize, &Partition)> = (1..)
+        .zip(partitions)
+        .filter_map(|(n, s)| match s {
+            PartitionState::Planned(p) => Some((n, p)),
+            PartitionState::Exists(_) => None,
+        })
+        .collect();
+    for (num, partition) in &planned {
+        tracing::info!(
+            "Will create {context} partition {}: {} ({} MB, label: {})",
+            num,
+            partition.mount_point,
+            partition.size.megabytes(),
+            partition.label()
+        );
+    }
+
+    tracing::info!("Writing partition table to {} with sfdisk", device_path);
+    tracing::debug!("sfdisk input:\n{}", sfdisk_input);
+
+    // `--wipe*` always: erase stale filesystem signatures in the areas the new partitions
+    // occupy, so nothing old survives a WipeAll.
+    let mut child = tokio::process::Command::new("sfdisk")
+        .args(["--wipe", "always", "--wipe-partitions", "always"])
+        .arg(device_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            crate::error::BeaconError::Provisioning(format!("Failed to spawn sfdisk: {}", e))
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(sfdisk_input.as_bytes())
+            .await
+            .map_err(|e| {
+                crate::error::BeaconError::Provisioning(format!(
+                    "Failed to write to sfdisk stdin: {}",
+                    e
+                ))
+            })?;
+        drop(stdin); // Close stdin to signal EOF
+    }
+
+    let output = child.wait_with_output().await.map_err(|e| {
+        crate::error::BeaconError::Provisioning(format!("Failed to wait for sfdisk: {}", e))
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(crate::error::BeaconError::Provisioning(format!(
+            "sfdisk failed to create partitions on {}:\nstdout: {}\nstderr: {}",
+            device_path, stdout, stderr
+        )));
+    }
+
+    tracing::info!(
+        "Successfully created {} partition(s) on {}",
+        planned.len(),
+        device_path
+    );
+
+    // Wait for kernel to re-read partition table
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    Ok(())
 }
 
 /// GPT type GUID for the boot partition (Microsoft Basic Data).
@@ -1094,6 +1206,7 @@ mod tests {
     use super::*;
     use crate::block_devices::{combine_with_signature, interpret_signature_probe, parse_sfdisk};
     use crate::node_profiles::{mdma_data, mdma_partitions};
+    use crate::types::NvmeDisk;
     use rstest::rstest;
     use storage_primitives::ByteSize;
 
@@ -1728,10 +1841,17 @@ mod tests {
 
     // ── Reconcile: whole plan and cross-drive scan ────────────────────────────
 
+    /// A scanned drive whose identity is derived from its path (`serial-of-<path>`).
     fn scanned(device: &str, table: OnDiskTable) -> ScannedDrive {
+        scanned_as(device, &format!("serial-of-{device}"), table)
+    }
+
+    /// A scanned drive with this serial: the same drive keeps it whatever path it gets.
+    fn scanned_as(device: &str, serial: &str, table: OnDiskTable) -> ScannedDrive {
         ScannedDrive {
             device: device.to_string(),
             table,
+            identity: DriveIdentity::from_sysfs(None, Some(serial)),
         }
     }
 
@@ -1818,6 +1938,8 @@ mod tests {
         ));
     }
 
+    /// On the planned drive its planned labels and OS-named partitions are no unexpected data;
+    /// on an unused drive an OS-named partition is (Joakim, 1149).
     #[test]
     fn unexpected_data_ignores_planned_labels_and_os_partitions() {
         let scan = vec![
@@ -1827,6 +1949,24 @@ mod tests {
             ),
             scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["root"])),
         ];
+        let planned_only = vec![(
+            "/dev/nvme0n1".to_string(),
+            vec![
+                "boot".to_string(),
+                "root".to_string(),
+                "var".to_string(),
+                "metadata".to_string(),
+                "music".to_string(),
+            ],
+        )];
+        assert_eq!(
+            unexpected_data(&scan, &planned_only),
+            vec![ForeignData {
+                device: "/dev/nvme1n1".into(),
+                labels: vec!["root".into()],
+            }]
+        );
+        let scan = &scan[..1];
         let expected = vec![(
             "/dev/nvme0n1".to_string(),
             vec![
@@ -1837,7 +1977,7 @@ mod tests {
                 "music".to_string(),
             ],
         )];
-        assert_eq!(unexpected_data(&scan, &expected), vec![]);
+        assert_eq!(unexpected_data(scan, &expected), vec![]);
     }
 
     // ── Every non-OS label is data (ADR-007 §8, Joakim, 1115) ─────────────────
@@ -1963,8 +2103,8 @@ mod tests {
     fn confirmed(scan: &[ScannedDrive], device: &str) -> OtherDriveWipe {
         let drive = scan.iter().find(|d| d.device == device).unwrap();
         OtherDriveWipe {
-            device: device.into(),
-            fingerprint: drive_fingerprint(drive),
+            device: NvmeDisk::parse(device).unwrap(),
+            fingerprint: drive_fingerprint(drive).unwrap(),
         }
     }
 
@@ -2064,9 +2204,205 @@ mod tests {
         );
     }
 
+    // ── A drive's identity in its fingerprint ─────────────────────────────────
+
     #[test]
-    fn os_partitions_on_the_other_drive_do_not_abort() {
-        let mut plan = dual_plan(false);
+    fn drives_that_differ_only_in_identity_have_other_fingerprints() {
+        let table = || gpt_on("/dev/nvme1n1", &["photos"]);
+        let a = describe_drive(&scanned_as("/dev/nvme1n1", "SERIAL-A", table())).unwrap();
+        let b = describe_drive(&scanned_as("/dev/nvme1n1", "SERIAL-B", table())).unwrap();
+        assert_eq!(a.partitions, b.partitions);
+        assert_ne!(
+            drives_fingerprint(std::slice::from_ref(&a)),
+            drives_fingerprint(std::slice::from_ref(&b))
+        );
+        // Two identical drives that swapped paths: the pair's fingerprint changes too.
+        let before = [
+            describe_drive(&scanned_as("/dev/nvme0n1", "SERIAL-A", gpt(&["x"]))).unwrap(),
+            describe_drive(&scanned_as(
+                "/dev/nvme1n1",
+                "SERIAL-B",
+                gpt_on("/dev/nvme1n1", &["x"]),
+            ))
+            .unwrap(),
+        ];
+        let after = [
+            describe_drive(&scanned_as("/dev/nvme0n1", "SERIAL-B", gpt(&["x"]))).unwrap(),
+            describe_drive(&scanned_as(
+                "/dev/nvme1n1",
+                "SERIAL-A",
+                gpt_on("/dev/nvme1n1", &["x"]),
+            ))
+            .unwrap(),
+        ];
+        assert_ne!(drives_fingerprint(&before), drives_fingerprint(&after));
+    }
+
+    #[test]
+    fn a_wipe_confirmed_for_one_drive_is_refused_on_its_twin_at_the_same_path() {
+        let table = || gpt_on("/dev/nvme1n1", &["photos"]);
+        let seen = vec![
+            scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+            scanned_as("/dev/nvme1n1", "SERIAL-A", table()),
+        ];
+        let wipe = confirmed(&seen, "/dev/nvme1n1");
+        // After a reboot the twin drive has that path.
+        let swapped = vec![
+            scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+            scanned_as("/dev/nvme1n1", "SERIAL-B", table()),
+        ];
+        assert_eq!(
+            check_other_wipe(&wipe, &swapped, false),
+            Err(LayoutError::WipeConfirmationStale {
+                device: "/dev/nvme1n1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_drive_without_identity_is_never_fingerprinted() {
+        let anonymous = ScannedDrive {
+            device: "/dev/nvme1n1".into(),
+            table: gpt_on("/dev/nvme1n1", &["photos"]),
+            identity: None,
+        };
+        let no_identity = LayoutError::NoIdentity {
+            device: "/dev/nvme1n1".into(),
+        };
+        assert_eq!(describe_drive(&anonymous), Err(no_identity.clone()));
+        assert_eq!(drive_fingerprint(&anonymous), Err(no_identity));
+        let wipe = confirmed(&other_drive_with_photos(), "/dev/nvme1n1");
+        assert_eq!(
+            check_other_wipe(&wipe, &[anonymous], false),
+            Err(LayoutError::NoIdentity {
+                device: "/dev/nvme1n1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_identity_needs_a_wwid_or_a_serial() {
+        assert_eq!(DriveIdentity::from_sysfs(None, None), None);
+        assert_eq!(DriveIdentity::from_sysfs(Some(" \n"), Some("")), None);
+        let id = DriveIdentity::from_sysfs(Some("eui.0025\n"), Some("  S4X  \n")).unwrap();
+        assert_eq!(id.to_string(), "wwid eui.0025, serial S4X");
+        assert_eq!(
+            DriveIdentity::from_sysfs(None, Some("S4X"))
+                .unwrap()
+                .to_string(),
+            "serial S4X"
+        );
+    }
+
+    // ── Every change decided before the first one ─────────────────────────────
+
+    fn reader(
+        drives: Vec<ScannedDrive>,
+    ) -> impl Fn(&str) -> std::result::Result<ScannedDrive, LayoutError> {
+        move |device| {
+            drives
+                .iter()
+                .find(|d| d.device == device)
+                .cloned()
+                .ok_or_else(|| LayoutError::Unreadable {
+                    device: device.into(),
+                    reason: "not found".into(),
+                })
+        }
+    }
+
+    #[test]
+    fn the_other_drive_is_wiped_first_once_every_drive_is_checked() {
+        let scan = other_drive_with_photos();
+        let wipe = confirmed(&scan, "/dev/nvme1n1");
+        let steps = decide_writes(
+            &dual_plan(false),
+            ExistingDataPolicy::Preserve,
+            Some(&wipe),
+            reader(scan.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [
+                WriteStep::WipeOther {
+                    device: "/dev/nvme1n1".into(),
+                    destroyed: scan[1].table.destroyed_by_wipe("/dev/nvme1n1"),
+                },
+                WriteStep::WriteTable {
+                    device: "/dev/nvme0n1".into(),
+                    context: "primary",
+                    destroyed: Vec::new(),
+                },
+            ]
+        );
+        for step in &steps {
+            recheck(
+                step,
+                ExistingDataPolicy::Preserve,
+                Some(&wipe),
+                reader(scan.clone()),
+            )
+            .unwrap();
+        }
+    }
+
+    /// A planned drive that is no longer writable refuses the run before the other drive is
+    /// wiped: both drives are left untouched.
+    #[test]
+    fn a_planned_drive_that_changed_refuses_before_the_other_drive_is_wiped() {
+        let scan = other_drive_with_photos();
+        let wipe = confirmed(&scan, "/dev/nvme1n1");
+        let now = vec![scanned("/dev/nvme0n1", gpt(&["new"])), scan[1].clone()];
+        assert_eq!(
+            decide_writes(
+                &dual_plan(false),
+                ExistingDataPolicy::Preserve,
+                Some(&wipe),
+                reader(now)
+            ),
+            Err(LayoutError::ChangedSincePlanning {
+                device: "/dev/nvme0n1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_whose_drive_changed_after_the_decision_is_refused() {
+        let scan = other_drive_with_photos();
+        let wipe = confirmed(&scan, "/dev/nvme1n1");
+        let steps = decide_writes(
+            &dual_plan(false),
+            ExistingDataPolicy::Preserve,
+            Some(&wipe),
+            reader(scan.clone()),
+        )
+        .unwrap();
+        let changed = vec![
+            scanned("/dev/nvme0n1", gpt(&["new"])),
+            scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["photos", "films"])),
+        ];
+        for step in &steps {
+            assert!(
+                recheck(
+                    step,
+                    ExistingDataPolicy::Preserve,
+                    Some(&wipe),
+                    reader(changed.clone())
+                )
+                .is_err(),
+                "{step:?}"
+            );
+        }
+    }
+
+    /// Joakim, 1149: on a drive the plan does not use every partition is data, OS-named ones
+    /// too. An old MDMA system drive in the unused slot stops even a Wipe all, until it is
+    /// wiped on its own confirmation.
+    #[rstest]
+    #[case(ExistingDataPolicy::Preserve)]
+    #[case(ExistingDataPolicy::WipeAll)]
+    fn an_old_system_drive_in_the_unused_slot_stops_the_run(#[case] policy: ExistingDataPolicy) {
         let scan = vec![
             scanned("/dev/nvme0n1", OnDiskTable::NoTable),
             scanned(
@@ -2074,7 +2410,38 @@ mod tests {
                 gpt_on("/dev/nvme1n1", &["boot", "root", "var"]),
             ),
         ];
-        reconcile_plan(&mut plan, &scan).unwrap();
+        let mut plan = dual_plan(false);
+        assert_eq!(
+            super::reconcile_plan(&mut plan, &scan, policy, None),
+            Err(LayoutError::DataOnOtherDrive {
+                device: "/dev/nvme0n1".into(),
+                other: "/dev/nvme1n1".into(),
+                labels: "boot, root, var".into(),
+            })
+        );
+        // Its own confirmation lets the run go on.
+        let wipe = confirmed(&scan, "/dev/nvme1n1");
+        super::reconcile_plan(&mut dual_plan(false), &scan, policy, Some(&wipe)).unwrap();
+        // The wipe page lists all of it as data.
+        let described = describe_drive(&scan[1]).unwrap();
+        assert_eq!(described.all_data, ["boot", "root", "var"]);
+        assert!(
+            described.data.is_empty(),
+            "as a planned drive it would hold no data"
+        );
+    }
+
+    #[rstest]
+    #[case(ExistingDataPolicy::Preserve)]
+    #[case(ExistingDataPolicy::WipeAll)]
+    fn an_empty_drive_in_the_unused_slot_still_passes(#[case] policy: ExistingDataPolicy) {
+        for empty in [OnDiskTable::NoTable, gpt_on("/dev/nvme1n1", &[])] {
+            let scan = vec![
+                scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+                scanned("/dev/nvme1n1", empty),
+            ];
+            super::reconcile_plan(&mut dual_plan(false), &scan, policy, None).unwrap();
+        }
     }
 
     /// The drives the page says a wipe repartitions are the drives the plan gives partitions.
@@ -2099,18 +2466,16 @@ mod tests {
                     .filter(|(_, labels)| !labels.is_empty())
                     .map(|(device, _)| device)
                     .collect();
-                let drives: Vec<(String, ByteSize)> = std::iter::once(input.drives.primary())
-                    .chain(input.drives.secondary())
-                    .map(|d| (d.device.to_string(), d.size_bytes))
-                    .collect();
                 assert_eq!(
-                    repartitioned_drives(&drives, &data),
+                    repartitioned_drives(&input.drives, &data),
                     planned,
                     "{primary} {secondary:?}"
                 );
             }
         }
-        assert!(repartitioned_drives(&[], &mdma_partitions()).is_empty());
+        // No plan for a drive too small: nothing would be repartitioned.
+        let small = create_validated_drives(100, None);
+        assert!(repartitioned_drives(&small.drives, &mdma_partitions()).is_empty());
     }
 
     /// MDMA's profile on a provisioned node: its own layout is found, nothing is planned and

@@ -62,6 +62,12 @@ pub enum ValidationError {
     #[error("device path cannot be empty")]
     DevicePathEmpty,
 
+    #[error("not a whole NVMe disk such as /dev/nvme0n1: {0}")]
+    NotAnNvmeDisk(String),
+
+    #[error("not a drive fingerprint (16 hex digits): {0:?}")]
+    InvalidFingerprint(String),
+
     #[error("Drive too small: {0}")]
     DriveToSmall(String),
 
@@ -624,9 +630,96 @@ pub struct ProvisionConfig {
 /// refuses if its fingerprint changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtherDriveWipe {
-    pub device: String,
-    /// The fingerprint of what the user saw on it.
-    pub fingerprint: String,
+    pub device: NvmeDisk,
+    /// The fingerprint of what the user saw on it, its identity included.
+    pub fingerprint: DrivesFingerprint,
+}
+
+/// A whole NVMe disk, `/dev/nvme<c>n<n>`: never a partition, never another kind of device.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NvmeDisk(DevicePath);
+
+impl NvmeDisk {
+    pub fn parse(path: &str) -> Result<Self, ValidationError> {
+        let device = DevicePath::new(path)?;
+        let name = path.strip_prefix("/dev/").unwrap_or_default();
+        if crate::block_devices::is_nvme_disk_name(name) {
+            Ok(NvmeDisk(device))
+        } else {
+            Err(ValidationError::NotAnNvmeDisk(path.to_string()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for NvmeDisk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The fingerprint of what drives hold, their identity included: 16 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DrivesFingerprint(String);
+
+impl DrivesFingerprint {
+    pub fn parse(text: &str) -> Result<Self, ValidationError> {
+        if text.len() == 16 && text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+            Ok(DrivesFingerprint(text.to_string()))
+        } else {
+            Err(ValidationError::InvalidFingerprint(text.to_string()))
+        }
+    }
+
+    pub(crate) fn of_hash(hash: u64) -> Self {
+        DrivesFingerprint(format!("{hash:016x}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DrivesFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Who a drive is, whatever path it has today: its namespace WWID and its controller serial
+/// from sysfs (`/sys/block/<disk>/wwid`, `/sys/block/<disk>/device/serial`). At least one is
+/// present; a drive with neither has no identity and is never fingerprinted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DriveIdentity {
+    wwid: Option<String>,
+    serial: Option<String>,
+}
+
+impl DriveIdentity {
+    /// From the two sysfs files' contents, trimmed; blank ones count as absent.
+    pub fn from_sysfs(wwid: Option<&str>, serial: Option<&str>) -> Option<Self> {
+        let clean = |s: Option<&str>| {
+            s.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (wwid, serial) = (clean(wwid), clean(serial));
+        (wwid.is_some() || serial.is_some()).then_some(DriveIdentity { wwid, serial })
+    }
+}
+
+impl fmt::Display for DriveIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.wwid, &self.serial) {
+            (Some(w), Some(s)) => write!(f, "wwid {w}, serial {s}"),
+            (Some(w), None) => write!(f, "wwid {w}"),
+            (None, Some(s)) => write!(f, "serial {s}"),
+            (None, None) => f.write_str("no identity"),
+        }
+    }
 }
 
 /// The wifi the installed system is given. Secrets stay out of `Debug`: the
