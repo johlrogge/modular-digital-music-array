@@ -77,6 +77,7 @@ const sourceOf = (s: Source, was: State | null): ListSource => ({
   tracks: s.tracks,
   macros: s.macros,
   notation: s.notation,
+  sort: s.sort,
   now: s.now,
 });
 

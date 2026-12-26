@@ -36,7 +36,7 @@ const { listInitial, listUpdate } = await import("../static/js/trackListView.ts"
 /** The keys a list of `items` gives its rows, read from the rows of a list model (trackListView.ts) that draws them all. */
 function rowKeys(items: readonly (string | { token: string; reason: string })[]): string[] {
   const kind = { listId: "playlist", sub: "artist", number: "line", end: "none", markCurrent: false, quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" }, order: { kind: "own", reorder: false }, scrolls: "page" } as const;
-  const source = { items, player: IDLE, tracks: core.store.tracks, macros: [], notation: "camelot", now: 0 };
+  const source = { items, player: IDLE, tracks: core.store.tracks, macros: [], notation: "camelot", sort: { by: "added", dir: "desc" } as const, now: 0 };
   const all = listUpdate(listInitial(source, {}, kind, 16), { type: "seen", top: 0, height: 60 * items.length }).state;
   return all.rows.map((r) => r.key);
 }

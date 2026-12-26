@@ -1,0 +1,247 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// The library's Tracks tab (#274 S3.3) on an in-memory page (fakeBrowser.ts) behind a faked node:
+// views.js's route, drawn by core.js's router, with libraryTracks.ts's utsikt root for the rows,
+// narrow.js's bar above them and lists.js's bulk bar while narrowed. Everything happens through the
+// page's own wiring: the router, the player, tracks and marks events, the bar's answers, clicks and keys.
+// The rows are found as the library harness (measure/library.ts) finds them.
+import { Browser, type El, install } from "./fakeBrowser.ts";
+import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
+import type { ApiTrack } from "../types/api.d.ts";
+
+const doc = new Browser();
+install(doc);
+const viewRoot = doc.el("section", { id: "view" });
+doc.body.append(
+  viewRoot,
+  doc.el("div", { id: "overlays" }),
+  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+);
+let hash = "#/library/tracks";
+(globalThis as Record<string, unknown>).location = {
+  get hash() {
+    return hash;
+  },
+  set hash(to: string) {
+    hash = to;
+  },
+};
+
+const A = "sha256:a", B = "sha256:b", C = "sha256:c", D = "sha256:d";
+const node = fakeNode({});
+
+const core = await import("../static/js/core.js");
+const lists = await import("../static/js/lists.js");
+const views = await import("../static/js/views.js");
+const { placeholderTrack } = await import("../static/js/logic.js");
+core.init();
+lists.init();
+views.init();
+core.route("settings", (root: El) => root.append(doc.el("h1")));
+const store = core.store as unknown as {
+  nb: Record<string, string>;
+  f: Record<string, unknown>;
+  sort: { by: string; dir: string };
+  order: string[];
+  tracks: Map<string, ApiTrack>;
+  player: { state: string; now: string | null };
+};
+
+/** A track titled `title`, added on day `day` of 2026. */
+const track = (h: string, title: string, day: number): ApiTrack => ({ ...placeholderTrack(h), title, artist: "Artist", added: "2026-01-" + String(day).padStart(2, "0") + "T00:00:00Z" });
+/** Four tracks: by title A B C D, added newest first D B C A. */
+const FOUR = [track(A, "Alpha", 1), track(B, "Bravo", 3), track(C, "Charlie", 2), track(D, "Delta", 4)];
+
+/** The catalogue is `tracks`, said by an event, and drawn. */
+async function catalogued(tracks: ApiTrack[]): Promise<void> {
+  store.tracks = new Map(tracks.map((t) => [t.hash, t]));
+  store.order = tracks.map((t) => t.hash);
+  core.emit("tracks");
+  await drawn();
+}
+
+/** What the page has to do settled, and its frames drawn, with what the window shows of the list told. */
+async function drawn(): Promise<void> {
+  await settle();
+  doc.animate();
+  doc.tick();
+  doc.animate();
+}
+
+/** The route at `to` drawn, as the router draws it on a hashchange. */
+async function go(to: string): Promise<void> {
+  hash = to;
+  core.renderRoute();
+  await drawn();
+}
+
+/** The rows, as the harness finds them: [place, track] of each. */
+const rows = () => viewRoot.querySelectorAll("#view ul.trows li[data-at] .trow[data-mid]").map((r) => [r.closest("li")!.dataset.at, r.dataset.mid]);
+const rowOf = (h: string) => viewRoot.querySelector('.trow[data-mid="' + h + '"]')!;
+const sortButton = (col: string) => viewRoot.querySelector('[data-col="' + col + '"] button[data-sort]')!;
+const note = () => viewRoot.querySelector(".section .empty")?.textContent ?? null;
+const bulk = () => viewRoot.querySelector(".bulk");
+
+/**
+ * The bar's search: `text` typed into it, the server answering with `matched` (or failing). narrow.js
+ * keeps an answer per query for the module's life, so each test searches for a text of its own.
+ */
+async function searched(text: string, answer: Answer): Promise<void> {
+  const path = "/api/library/match?" + new URLSearchParams({ ...(text ? { q: text } : {}), ...(store.f.lib && (store.f.lib as { unanalysed?: boolean }).unanalysed ? { unanalysed: "true" } : {}) });
+  node.answers["GET " + path] = answer;
+  const before = node.sent.filter((s) => s.path === path).length;
+  store.nb.lib = text;
+  core.emit("filters", "lib");
+  await drawn();
+  if (node.sent.filter((s) => s.path === path).length !== before + 1) throw new Error("the tab did not ask the node for " + path);
+}
+
+/** The bar's search text taken away, nothing else on: the tab asks nothing and shows every row. */
+async function cleared(): Promise<void> {
+  store.nb.lib = "";
+  core.emit("filters", "lib");
+  await drawn();
+}
+
+/** Each test starts on a fresh `#/library/tracks`: the four tracks, nothing narrowed, newest first, the player idle. */
+function test(name: string, fn: () => void | Promise<void>): void {
+  Deno.test(name, async () => {
+    core.closeMenu();
+    store.nb.lib = "";
+    store.f.lib = {}; // every filter at its default (narrow.js filtersOf)
+    store.sort = { by: "added", dir: "desc" };
+    Object.assign(store.player, { state: "idle", now: null });
+    store.tracks = new Map(FOUR.map((t) => [t.hash, t]));
+    store.order = FOUR.map((t) => t.hash);
+    await go("#/settings");
+    await go("#/library/tracks");
+    node.sent.splice(0);
+    doc.activeElement = null;
+    await fn();
+  });
+}
+
+test("the tab draws the catalogue in the store's sort, a row per track by its place, under a header whose labels sort", () => {
+  assertEquals(
+    [rows(), sortButton("title").getAttribute("aria-label"), sortButton("added").getAttribute("aria-label"), sortButton("added").getAttribute("data-sort")],
+    [[["0", D], ["1", B], ["2", C], ["3", A]], "Title / Artist", "Added, sorted descending", "descending"],
+  );
+});
+
+test("a click on a column's label sorts by it, and again the other way, saying so in its label", async () => {
+  sortButton("title").click();
+  await drawn();
+  const up = [store.sort, rows().map((r) => r[1]), sortButton("title").getAttribute("aria-label"), sortButton("added").getAttribute("aria-label")];
+  sortButton("title").click();
+  await drawn();
+  assertEquals([up, rows().map((r) => r[1]), sortButton("title").getAttribute("aria-label")], [
+    [{ by: "title", dir: "asc" }, [A, B, C, D], "Title / Artist, sorted ascending", "Added"],
+    [D, C, B, A],
+    "Title / Artist, sorted descending",
+  ]);
+});
+
+test("a player event changes no node but the rows of what stopped and started playing, and only their class", async () => {
+  Object.assign(store.player, { state: "playing", now: A });
+  core.emit("player");
+  await drawn();
+  const changed: El[] = [];
+  doc.recorders.add({ target: viewRoot, changed: (n) => void changed.push(n as El) });
+  const [list, rowA, rowB] = [viewRoot.querySelector("ul.trows"), rowOf(A), rowOf(B)];
+  core.emit("player"); // the same player again
+  await drawn();
+  const same = changed.splice(0);
+  Object.assign(store.player, { now: B });
+  core.emit("player");
+  await drawn();
+  const moved = [...new Set(changed)];
+  assertEquals(
+    [same, moved.length, moved.includes(rowA) && moved.includes(rowB), rowA.classList.contains("current"), rowB.classList.contains("current")],
+    [[], 2, true, false, true],
+  );
+  // The same nodes: nothing around the rows was built again.
+  assertEquals([viewRoot.querySelector("ul.trows") === list, rowOf(A) === rowA, rowOf(B) === rowB], [true, true, true]);
+});
+
+test("a search narrows the rows to the server's answer in the sort, with the bulk bar over them and the tabs' counts", async () => {
+  await searched("narrows", { status: 200, body: { tracks: [A, B], playlists: [] } });
+  assertEquals(
+    [rows(), bulk()!.querySelector(".kicker")!.textContent, viewRoot.querySelector('[role="tab"] .n')!.textContent],
+    [[["1", B], ["3", A]], "2 tracks match", "2"],
+  );
+  await cleared();
+  assertEquals([rows().length, bulk()], [4, null]);
+});
+
+test("a search that matches nothing says so in the rows' place, and with filters on, says the filters do", async () => {
+  await searched("nothingatall", { status: 200, body: { tracks: [], playlists: [] } });
+  const words = [note(), rows().length, bulk()];
+  store.f.lib = { unanalysed: true };
+  await searched("nothingfiltered", { status: 200, body: { tracks: [], playlists: [] } });
+  assertEquals([words, note()], [
+    ["No matchesCheck the spelling, or try another tab: the counts show where your words were found.", 0, null],
+    "Nothing matches these filtersTry a wider tempo range or turn on keys that mix well.",
+  ]);
+});
+
+test("a search that fails shows no rows, never the unnarrowed ones, and says why", async () => {
+  await searched("fails", "offline");
+  assertEquals([note(), rows().length, bulk()], ["Search unavailableThe node did not answer. Try again in a moment.", 0, null]);
+});
+
+test("with no catalogue the tab says there is no music yet, and draws the rows when the catalogue comes", async () => {
+  await catalogued([]);
+  const none = note();
+  await catalogued(FOUR);
+  assertEquals([none, note(), rows().length], ["No music yetYour library is empty or still loading.", null, 4]);
+});
+
+test("End on 10,000 rows focuses the last one as the draw creates it, after a gap; Home the first", async () => {
+  const many = Array.from({ length: 10000 }, (_, i) => track("sha256:" + i.toString(16).padStart(5, "0"), "Song " + i, 1 + (i % 28)));
+  const page = doc.viewport;
+  Object.assign(page, { pageHeight: 1e9 });
+  page.resize(600);
+  try {
+    await catalogued(many);
+    const first = viewRoot.querySelector('li[data-at="0"] .trow')!;
+    first.focus();
+    doc.animate();
+    doc.press("End");
+    doc.animate();
+    const last = viewRoot.querySelector('li[data-at="9999"] .trow');
+    const drawnAts = viewRoot.querySelectorAll("li[data-at]").map((li) => Number(li.dataset.at));
+    const end = [drawnAts.length < 40, drawnAts.at(-1), last !== null && doc.activeElement === last, viewRoot.querySelector(".loadmore")!.textContent];
+    doc.press("Home");
+    doc.animate();
+    assertEquals([end, doc.activeElement === viewRoot.querySelector('li[data-at="0"] .trow')], [[true, 9999, true, "10000 tracks"], true]);
+  } finally {
+    page.scrollTo(0, 0);
+    page.resize(0);
+    Object.assign(page, { pageHeight: Infinity });
+  }
+});
+
+test("a mark repaints the row's heart in place: the same button, pressed", async () => {
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...FOUR[1]!, marks: ["liked"] }] } };
+  const heart = rowOf(B).querySelector(".heart-btn")!;
+  const before = heart.classList.contains("on");
+  heart.click();
+  await drawn();
+  const sent = node.posts().map((s) => [s.path, s.body]);
+  assertEquals([before, sent, rowOf(B).querySelector(".heart-btn") === heart, heart.classList.contains("on")], [
+    false,
+    [["/api/marks", { action: "mark", hashes: [B], mark: "liked" }]],
+    true,
+    true,
+  ]);
+});
+
+test("the bulk bar acts on the narrowed rows, in the order they are drawn", async () => {
+  await searched("bulk", { status: 200, body: { tracks: [A, D], playlists: [] } });
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [D, A], previous: [] } };
+  // lists.js's queue buttons take their click as the `onclick` property, which the fake page doesn't dispatch to.
+  const queueLast = bulk()!.querySelectorAll("button").find((b) => b.textContent === "Queue last") as unknown as { onclick: () => void };
+  queueLast.onclick();
+  await drawn();
+  assertEquals(node.posts().map((s) => [s.path, s.body]), [["/api/queue", { action: "last", hashes: [D, A] }]]);
+});

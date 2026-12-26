@@ -17,7 +17,7 @@ import { note, sleeve } from "./listViews.js";
 import { plural } from "./format.js";
 import { isIdle, moveToNext, removeAt, reorder, trackTitle } from "./logic.js";
 import { reorderAllowed } from "./trackListLogic.js";
-import type { ColAct } from "./columnHead.js";
+import type { ColAct, SortAct } from "./columnHead.js";
 import type { TrackIn } from "./trackRow.js";
 import {
   type ListBaseAction,
@@ -85,6 +85,8 @@ export type MenuEntry = ListMenuEntry<Action>;
 export type ViewAction =
   | Action
   | ColAct
+  /** The header's sort, which Up next, in its own order, never draws. */
+  | SortAct
   | NarrowAction
   /** The filter bar's Show all. */
   | { readonly type: "show-all" }

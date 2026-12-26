@@ -17,6 +17,7 @@ import { lifetime } from "./poll.js";
 import { debounce, latest } from "./flow.js";
 import { safeStorage } from "./storage.js";
 import { pressOnly } from "./lists.js";
+import { FILTERS_EMPTY_NOTE, searchFailedWords } from "./listViews.js";
 
 /** Key of the Library view's narrowing state. */
 export const LIBRARY_KEY = "lib";
@@ -615,9 +616,8 @@ function narrowBar(o) {
 /* ============================================================ narrowed view */
 
 /** What a view shows in place of rows when the search failed with `error` (the `error` of a { kind: "failed" } state). */
-export const searchFailedNote = (error) => ["Search unavailable", reason(error) + " Try again in a moment."];
-/** What a view shows in place of rows when the filters leave nothing. */
-export const FILTERS_EMPTY_NOTE = ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."];
+export const searchFailedNote = (error) => searchFailedWords(reason(error));
+export { FILTERS_EMPTY_NOTE };
 
 /**
  * The controller of a narrowed view: owns the narrowing bar, the stale-reply guard, the debounce

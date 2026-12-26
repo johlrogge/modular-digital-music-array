@@ -7,8 +7,12 @@
 // Deliberate differences from trackList.js's resizer (Joakim, #274 S2): the divider is utsikt's `div`,
 // not a `span`; there is no double-click reset (Enter resets); no `aria-valuetext`. A column with no
 // partner to trade with draws no divider (left out, not hidden).
+//
+// A sorted list's header (#274 S3.3) draws a button in the place of the label of each column that sorts
+// (`sortKey`), with trackList.js's `data-sort` and label: a click gives `col-sort`, which the list's owner
+// turns into the store's sort (narrow.js setSort). The sort is the store's, drawn as it is told.
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
-import { MAX_PX, resetWidth, tradePartner, tradeWidths } from "./trackListLogic.js";
+import { ariaSort, MAX_PX, resetWidth, tradePartner, tradeWidths } from "./trackListLogic.js";
 
 /** How far Left and Right move a divider, in px (trackList.js's KEY_STEP). */
 export const KEY_STEP = 8;
@@ -19,7 +23,18 @@ export interface Column {
   readonly label: string;
   readonly minPx?: number;
   readonly fixed?: boolean;
+  /** What a click on its label sorts by (store.sort.by), in a sorted list. */
+  readonly sortKey?: string;
 }
+
+/** A list's sort as the store holds it (core.js store.sort). */
+export interface Sort {
+  readonly by: string;
+  readonly dir: "asc" | "desc";
+}
+
+/** A click on a sorting column's label: sort by `by` (by the same again, the other way). */
+export type SortAct = { readonly type: "col-sort"; readonly by: string };
 
 export type ColAct =
   /** A header cell's width, as drawn (utsikt's `resized`). */
@@ -91,7 +106,7 @@ export function colsUpdate(c: Cols, a: ColAct, shown: readonly Column[]): { cols
   return unchanged({ ...c, widths: tradeWidths(c.widths, r.id, r.aPx, r.partner, r.bPx, a.x - r.startX) });
 }
 
-const v = viewsOf<ColAct>();
+const v = viewsOf<ColAct | SortAct>();
 
 /** What each key on a divider does; any other key stays the browser's. */
 const keyed = (id: string): Readonly<Record<string, ColAct>> => ({
@@ -101,7 +116,7 @@ const keyed = (id: string): Readonly<Record<string, ColAct>> => ({
 });
 
 /** The divider after column `col`, which trades width with the next one. */
-function divider(col: Column, c: Cols): View<ColAct> {
+function divider(col: Column, c: Cols): View<ColAct | SortAct> {
   const id = col.id;
   const keys = keyed(id);
   const ended = ({ pointerId }: PointerEvent): ColAct => ({ type: "col-resize-ended", pointerId });
@@ -130,11 +145,31 @@ function divider(col: Column, c: Cols): View<ColAct> {
 }
 
 /**
+ * The label of `col`: while `sort` is the list's and the column sorts, a button that sorts by it, saying
+ * how it sorts now (trackList.js's `data-sort` and label); otherwise its text.
+ */
+function label(col: Column, sort: Sort | null): View<SortAct | ColAct> {
+  const by = col.sortKey;
+  if (sort === null || by === undefined) return v("span", { class: "lab" }, col.label);
+  const now: string = ariaSort(by, sort);
+  return v(
+    "button",
+    { type: "button", "data-sort": now, "aria-label": now === "none" ? col.label : col.label + ", sorted " + now, on: { click: { type: "col-sort", by } } },
+    col.label,
+  );
+}
+
+/**
  * The header of a list showing the columns `shown`: a label per column, each cell telling its width, and
  * a divider after each column that has a partner to trade with. `handle`: the list has a drag handle
- * column first. The header is a group of controls, not a table row: the rows are not a table either.
+ * column first. `sort`: a sorted list's sort, which its columns' labels change; null for a list in its
+ * own order. The header is a group of controls, not a table row: the rows are not a table either.
  */
-export function columnHead<A extends Tagged>(shown: readonly Column[], c: Cols, o: { readonly handle: boolean }): View<A | ColAct> {
+export function columnHead<A extends Tagged>(
+  shown: readonly Column[],
+  c: Cols,
+  o: { readonly handle: boolean; readonly sort: Sort | null },
+): View<A | ColAct | SortAct> {
   return v(
     "div",
     { class: "thead", role: "group", "aria-label": "Columns" },
@@ -148,7 +183,7 @@ export function columnHead<A extends Tagged>(shown: readonly Column[], c: Cols, 
           "data-col": col.id,
           watch: { resized: ({ width }) => (Math.round(width) === c.px[col.id] ? null : { type: "col-measured", id: col.id, px: width }) },
         },
-        v("span", { class: "lab" }, col.label),
+        label(col, o.sort),
         !col.fixed && tradePartner(shown, col.id) !== null ? divider(col, c) : null,
       )
     ),

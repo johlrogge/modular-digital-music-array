@@ -10,6 +10,11 @@ export function disabledWhen(off: boolean): "disabled" | "enabled" {
   return off ? "disabled" : "enabled";
 }
 
+/** What a list shows in place of rows when the search failed, `reason` saying why (errors.js reason): its title and text. */
+export const searchFailedWords = (reason: string): readonly [string, string] => ["Search unavailable", reason + " Try again in a moment."];
+/** What a list shows in place of rows when the filters leave nothing: its title and text. */
+export const FILTERS_EMPTY_NOTE: readonly [string, string] = ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."];
+
 /** A note in place of rows. */
 export function note<A extends Tagged>(title: string, text: string): View<A> {
   const v = viewsOf<A>();
