@@ -1,4 +1,4 @@
-// Copied from utsikt v0.18.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.21.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -6,6 +6,8 @@ import { closed, keyed, type Opened, type Overlay, traits } from "./overlay.js";
 import {
   type Autoscroll,
   type Element,
+  type Focus,
+  type FocusWhen,
   type Size,
   type Style,
   type SvgTags,
@@ -40,7 +42,8 @@ export interface HostElement extends HostNode {
     removeProperty(name: string): unknown;
   };
   /** Takes the focus, if the element can have it. */
-  focus(): void;
+  focus(options?: { preventScroll: boolean }): void;
+  scrollIntoView(options: { block: "nearest" }): void;
   /** Selects a field's text; other elements have none. */
   select?(): void;
   /** Sends the pointer's next events to the element, until it is up. */
@@ -127,11 +130,14 @@ interface MountedElement<A extends Tagged> {
   attrs: Element<A>["attrs"];
   on: Element<A>["on"];
   overlay: Element<A>["overlay"];
+  focus: Focus | undefined;
   capture: Element<A>["capture"];
   keys: Element<A>["keys"];
   watch: Element<A>["watch"];
   style: Style;
   children: readonly Mounted<A>[];
+  /** The memo it was last drawn from, if it was drawn whole. */
+  memo: Element<A>["memo"];
 }
 
 /** An entry that an observer of the kind gives. */
@@ -154,8 +160,8 @@ export function renderer<A extends Tagged>(
   // The open overlays, the top one last, and those that this draw opened.
   let stack: Open<A>[] = [];
   let opened: Open<A>[] = [];
-  // The element that this draw created to take the focus, the last one if many.
-  let focusing: { node: HostElement; select: boolean } | null = null;
+  // The elements that ask for the focus in this draw, in document order.
+  let asking: { node: HostElement; select: boolean }[] = [];
   // Counts the draws, so that one that a blur started inside another can be told.
   let draws = 0;
   // The events that a node's own listener turned into an action.
@@ -282,7 +288,7 @@ export function renderer<A extends Tagged>(
     trail = [];
     lost = null;
     opened = [];
-    focusing = null;
+    asking = [];
     patchChildren(top, views);
     const { kept, dropped } = closed(
       stack,
@@ -293,23 +299,24 @@ export function renderer<A extends Tagged>(
     scrolls();
     // One move of the focus per draw, since each move gives the element it leaves a
     // blur, and a blur may draw again: read all first, and then move it once.
-    const created = focusing;
+    const asked = asking.findLast(({ node }) => !behind(node));
     const last = opened.at(-1);
     const restore = lost && !root.contains(doc.activeElement) ? lost : null;
     lost = null;
     // A blur that drew again has put the focus where the newer draw wants it.
     const newer = () => draws !== draw;
-    if (created && (focusCreated(created) || newer())) return;
+    if (asked && (focusAsked(asked) || newer())) return;
     if (last && (focusFirst(last.mounted) || newer())) return;
     if (restore && !dropped.toReversed().some(focusOpener)) refocus(restore);
   };
 
-  function focusCreated(
+  function focusAsked(
     { node, select }: { node: HostElement; select: boolean },
   ): boolean {
     if (!root.contains(node)) return false;
-    node.focus();
+    node.focus({ preventScroll: true });
     if (doc.activeElement !== node) return false;
+    node.scrollIntoView({ block: "nearest" });
     if (select) node.select?.();
     return true;
   }
@@ -394,11 +401,13 @@ export function renderer<A extends Tagged>(
       attrs: {},
       on: {},
       overlay: undefined,
+      focus: undefined,
       capture: undefined,
       keys: undefined,
       watch: undefined,
       style: {},
       children: [],
+      memo: undefined,
     };
   }
 
@@ -408,29 +417,42 @@ export function renderer<A extends Tagged>(
       return { identity, node: doc.createTextNode(view) };
     }
     const namespace = namespaces[view.tag] ?? root.namespaceURI;
-    const mounted = emptyElement(
-      identity,
-      doc.createElementNS(namespace, view.tag),
-    );
-    if (view.focus) {
-      focusing = {
-        node: mounted.node,
-        select: view.focus === "select-on-create",
-      };
-    }
-    return mounted;
+    return emptyElement(identity, doc.createElementNS(namespace, view.tag));
   }
 
-  function patch(mounted: Mounted<A>, view: View<A>): void {
+  function patch(mounted: Mounted<A>, view: View<A>, created: boolean): void {
     if (typeof view === "string") {
       const { node } = mounted as MountedText;
       if (node.data !== view) node.data = view;
       return;
     }
     const element = mounted as MountedElement<A>;
+    const { memo } = view;
+    const last = element.memo;
+    // Unset until the draw is done, so that a draw that throws is not skipped next time.
+    element.memo = undefined;
+    if (memo) {
+      if (memo.template !== last?.template || memo.data !== last.data) {
+        const drawn = memo.template(memo.data as never);
+        if (drawn.tag !== view.tag) {
+          throw new Error(`memo: ${drawn.tag} for ${view.tag}`);
+        }
+        patch(element, drawn, created);
+      }
+      return void (element.memo = memo);
+    }
     // An overlay opens before those inside it, which are above it on the stack.
     if (view.overlay && !element.overlay) open(element, view.overlay);
     element.overlay = view.overlay;
+    // Before the children, so in document order. A new element asks with `on-create`,
+    // and one that a draw keeps when its `when` changed.
+    const when = whenOf(view.focus);
+    const asks = created
+      ? typeof view.focus === "string"
+      : when !== undefined && when !== whenOf(element.focus);
+    const select = view.focus === "select-on-create";
+    if (asks) asking.push({ node: element.node, select });
+    element.focus = view.focus;
     // Children first: an option without a value of its own has its text as value.
     patchChildren(element, view.children);
     patchAttrs(element, view.attrs);
@@ -532,9 +554,8 @@ export function renderer<A extends Tagged>(
     views: readonly View<A>[],
   ): void {
     const unclaimed = Map.groupBy(parent.children, (child) => child.identity);
-    const children = views.map((view) =>
-      unclaimed.get(identityOf(view))?.shift() ?? create(view)
-    );
+    const found = views.map((view) => unclaimed.get(identityOf(view))?.shift());
+    const children = found.map((child, i) => child ?? create(views[i]!));
     for (const child of [...unclaimed.values()].flat()) {
       if (child.node.contains(doc.activeElement)) {
         const at = parent.children.indexOf(child);
@@ -547,7 +568,7 @@ export function renderer<A extends Tagged>(
     parent.children = children;
     views.forEach((view, i) => {
       trail.push({ parent, before: i - 1, after: i + 1 });
-      patch(children[i]!, view);
+      patch(children[i]!, view, found[i] === undefined);
       trail.pop();
     });
   }
@@ -607,6 +628,10 @@ function identityOf(view: View<Tagged>): string {
     ? `${view.tag}!${overlay.kind}`
     : view.tag;
   return view.key === undefined ? tag : `${tag} ${view.key}`;
+}
+
+function whenOf(focus: Focus | undefined): FocusWhen["when"] | undefined {
+  return typeof focus === "object" ? focus.when : undefined;
 }
 
 /** The element and every element below it, in document order. */

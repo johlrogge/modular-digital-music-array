@@ -142,8 +142,6 @@ function ctxOf(c: Case): ListCtx {
     previews: !!c.previews,
     quick: c.quick ?? DEFAULT_QUICK,
     macros: core.store.macros,
-    measure: false,
-    count: c.hashes.length,
     dragging: false,
     swipe: null,
   };
@@ -158,6 +156,7 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
       sub: c.sub ?? "artist",
       markCurrent: c.markCurrent ?? true,
       number: String(at + 1),
+      last: at === c.hashes.length - 1,
       tabStop: at === 0,
       open: false,
       busy: at === c.busyNext ? ["next"] : [],
@@ -380,7 +379,7 @@ Deno.test("trackRow: a cover that fails to load says so, and the row then draws 
 
 /* ------------------------------------------------------------ RowIn: plain and stable */
 
-const how: RowHow = { sub: "artist", markCurrent: true, number: "1", tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
+const how: RowHow = { sub: "artist", markCurrent: true, number: "1", last: true, tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
 const inOf = (hash: string, player: RowPlayer = IDLE, more: Partial<RowHow> = {}) =>
   rowIn({ ...core.store.tracks.get(hash)!, at: 0 }, hash + "#0", 0, { ...how, ...more }, player, core.store.tracks.get(hash));
 
@@ -507,10 +506,8 @@ Deno.test("trackRow: a drag in the state marks the row being dragged", () => {
   assertEquals(r.li.getAttribute("class"), null);
 });
 
-Deno.test("trackRow: a list that measures its rows hears each row's height; one that doesn't observes nothing", () => {
-  const measured = one({}, { measure: true });
-  doc.resize(measured.li, { width: 600, height: 52 });
-  const quiet = one({});
-  doc.resize(quiet.li, { width: 600, height: 52 });
-  assertEquals([measured.acts, quiet.acts], [[{ type: "row-resized", key: A + "#0", height: 52 }], []]);
+Deno.test("trackRow: a row watches nothing: a change of its size gives no action (a drag reads the rows' heights as it begins, upNext.ts)", () => {
+  const r = one({ dragging: true });
+  doc.resize(r.li, { width: 600, height: 52 });
+  assertEquals(r.acts, []);
 });

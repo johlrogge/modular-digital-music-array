@@ -1,4 +1,4 @@
-// Copied from utsikt v0.18.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.21.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -29,8 +29,8 @@ type Toggle<N extends keyof typeof toggles> = N | (typeof toggles)[N];
 /** What an event does. A function that returns null ignores the event. */
 export type Handler<A extends Tagged, Ev> = A | ((event: Ev) => A | null);
 
-export interface Element<A extends Tagged> {
-  readonly tag: Tag;
+export interface Element<A extends Tagged, T extends Tag = Tag> {
+  readonly tag: T;
   readonly key: Key | undefined;
   readonly attrs: Readonly<Record<string, Value>>;
   readonly on: Readonly<Record<string, Handler<A, never>>>;
@@ -42,6 +42,11 @@ export interface Element<A extends Tagged> {
   readonly autoscroll: Autoscroll<A> | undefined;
   readonly style: Style;
   readonly children: readonly View<A>[];
+  /** Drawn by `template(data)`, and skipped while both are the same as last time. */
+  readonly memo?: {
+    readonly template: (data: never) => Element<A>;
+    readonly data: unknown;
+  };
 }
 
 export type View<A extends Tagged> = Element<A> | string;
@@ -60,7 +65,7 @@ interface Tags extends SvgTags {
   h5: Plain;
   h6: Plain;
   p: Plain;
-  span: { attrs: unknown; events: Pointer };
+  span: Pointing;
   b: Plain;
   small: Plain;
   em: Plain;
@@ -71,9 +76,14 @@ interface Tags extends SvgTags {
   pre: Plain;
   blockquote: Plain;
   hr: Plain;
-  ul: Plain;
-  ol: Plain;
-  li: Row;
+  /** A list that scrolls, such as a long one drawn in part, tells it with `scroll`. */
+  ul: { attrs: unknown; events: Pointer | "scroll" };
+  ol: Pointing;
+  /** Where the row is in the whole list, when not all of it is drawn. */
+  li: {
+    attrs: Row["attrs"] & { "aria-setsize"?: number; "aria-posinset"?: number };
+    events: Row["events"];
+  };
   dl: Plain;
   dt: Plain;
   dd: Plain;
@@ -191,6 +201,12 @@ type Pointer =
   | "pointercancel"
   | "lostpointercapture";
 
+/** A tag that hears a gesture, such as a list hearing a swipe's press and end. */
+interface Pointing {
+  attrs: unknown;
+  events: Pointer;
+}
+
 interface Plain {
   attrs: unknown;
   events: never;
@@ -240,10 +256,16 @@ export type Style = { readonly [name: `--${string}`]: string };
 export type Tag = keyof Tags;
 
 /**
- * An element that takes the focus when a draw creates it, and its text selected too.
- * A draw that keeps it leaves the focus where it is.
+ * An element that takes the focus when a draw creates it, and its text selected too, or
+ * `{ when }` when a draw that keeps it finds the token changed. A draw that keeps it, its
+ * token the same, leaves the focus where it is. It is scrolled to the nearest edge.
  */
-export type Focus = "on-create" | "select-on-create";
+export type Focus = "on-create" | "select-on-create" | FocusWhen;
+
+/** A token from the state, such as a count of the times it asked. */
+export interface FocusWhen {
+  readonly when: Key;
+}
 
 /** The size of an element's content box, in CSS pixels. */
 export interface Size {
@@ -272,8 +294,9 @@ export interface Autoscroll<A extends Tagged> {
   readonly scrolled: (by: number) => A | null;
 }
 
-/** The tags that can take the focus when created. */
+/** The tags that can take the focus when created, and those that can take it on `when`. */
 type Focusable = "input" | "textarea" | "button";
+type Rows = "div" | "li";
 
 /**
  * The first `pointerdown` or `pointermove` that gives an action captures the pointer
@@ -315,10 +338,17 @@ export type Attrs<T extends Tag, A extends Tagged> =
   & CommonAttrs
   & Tags[T]["attrs"]
   & {
-    on?: { [E in Tags[T]["events"]]?: Handler<A, EventOn<T, E>> };
+    /** A tag that gives no events takes no `on`: an empty map would take any key. */
+    on?:
+      | ([Tags[T]["events"]] extends [never] ? never : {
+        [E in Tags[T]["events"]]?: Handler<A, EventOn<T, E>>;
+      })
+      | undefined;
     /** Puts the element on top of the page, until the view leaves it out. */
     overlay?: (T extends Overlaid ? Overlay<A> : never) | undefined;
-    focus?: (T extends Focusable ? Focus : never) | undefined;
+    focus?:
+      | (T extends Focusable ? Focus : T extends Rows ? FocusWhen : never)
+      | undefined;
     capture?: (T extends Capturing ? Capture : never) | undefined;
     keys?: (T extends Keyed ? Keys : never) | undefined;
     watch?: Watch<A> | undefined;
@@ -331,7 +361,7 @@ export type H<A extends Tagged> = <T extends Tag>(
   tag: T,
   attrs: Attrs<T, A>,
   ...children: Child<A>[]
-) => Element<A>;
+) => Element<A, T>;
 
 /** `h` for views whose events give actions of type `A`. */
 export function viewsOf<A extends Tagged>(): H<A> {
@@ -364,4 +394,21 @@ export function viewsOf<A extends Tagged>(): H<A> {
     style: style ?? {},
     children: children.flat().filter((child) => child !== null),
   });
+}
+
+/**
+ * An element that `template(data)` draws, matched as a plain one with its tag and key.
+ * While `template` and `data` are the same references as at the last draw, the draw
+ * skips it and all below it. An inline closure is new each time, so it never skips.
+ */
+export function memo<A extends Tagged, T extends Tag, D>(
+  tag: T,
+  key: Key,
+  template: (data: D) => Element<A, NoInfer<T>>,
+  data: D,
+): Element<A, T> {
+  return {
+    ...viewsOf<A>()(tag, { key } as Attrs<T, A>),
+    memo: { template, data } as NonNullable<Element<A>["memo"]>,
+  };
 }

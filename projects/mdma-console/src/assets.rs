@@ -198,7 +198,10 @@ mod tests {
     // Raised 173 to 174 KiB with utsikt v0.17.0 (drag to reorder: the gesture overlay, autoscroll); measured 177506 B
     // Raised 174 to 175 KiB with drag to reorder in Up next's panel (#274 S1: the handle, dropAt, autoscroll); measured 178454 B
     // Raised 175 to 176 KiB with utsikt v0.18.0's swipe recipe in Up next's panel (#274 S1: the list hears the press, a row takes the finger past the slop); measured 179405 B
-    const JS_BUDGET_GZ: usize = 176 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 176 to 177 KiB with utsikt v0.21.0 (memo, state-driven focus, and windowed.ts, which install copies and no page imports yet); measured 180337 B
+    // Up next's rows on utsikt's memo, their heights read as a drag begins, and its sync without a pass over the queue (#274): measured 181169 B, so 177 KiB holds
+    // Raised 177 to 178 KiB with Up next's review fixes (#274: a per-row last flag for the moves, a drag reading its rows again after a sync, a resize or an unfinished read); measured 181298 B
+    const JS_BUDGET_GZ: usize = 178 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

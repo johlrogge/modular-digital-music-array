@@ -1,4 +1,4 @@
-// Copied from utsikt v0.18.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.21.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -19,10 +19,11 @@ type Listeners = { type: string; listener: (event: Event) => void }[];
 
 class FakeNode implements HostNode {
   parent: FakeElement | null = null;
+  /** Its place among its parent's children, so that a big list is quick to walk. */
+  index = 0;
 
   get nextSibling(): FakeNode | null {
-    const siblings = this.parent?.children ?? [];
-    return siblings[siblings.indexOf(this) + 1] ?? null;
+    return this.parent?.children[this.index + 1] ?? null;
   }
 
   contains(other: HostNode | null): boolean {
@@ -47,6 +48,9 @@ export class FakeElement extends FakeNode implements HostElement {
   readonly style = new FakeStyle();
   /** How often `value` was written by the page, as opposed to `type`. */
   valueWrites = 0;
+  /** The options of each `focus` call, and of each `scrollIntoView`, in order. */
+  readonly focusCalls: ({ preventScroll: boolean } | undefined)[] = [];
+  readonly scrolls: { block: "nearest" }[] = [];
   #value = "";
 
   constructor(
@@ -80,18 +84,28 @@ export class FakeElement extends FakeNode implements HostElement {
   }
 
   override contains(other: HostNode | null): boolean {
-    return other === this || this.children.some((c) => c.contains(other));
+    for (let at = other as FakeNode | null; at; at = at.parent) {
+      if (at === this) return true;
+    }
+    return false;
+  }
+
+  #reindex(from: number): void {
+    this.children.slice(from).forEach((child, i) => child.index = from + i);
   }
 
   getAttribute(name: string): string | null {
+    this.doc.touches++;
     return this.attributes.get(name) ?? null;
   }
 
   setAttribute(name: string, value: string): void {
+    this.doc.touches++;
     this.attributes.set(name, value);
   }
 
   removeAttribute(name: string): void {
+    this.doc.touches++;
     this.attributes.delete(name);
   }
 
@@ -100,22 +114,28 @@ export class FakeElement extends FakeNode implements HostElement {
   }
 
   insertBefore(node: FakeNode, before: FakeNode | null): void {
+    this.doc.touches++;
     node.parent?.removeChild(node);
     const at = before === null
       ? this.children.length
-      : this.children.indexOf(before);
+      : before.parent === this
+      ? before.index
+      : -1;
     if (at < 0) throw new Error("insertBefore: not a child");
     this.children.splice(at, 0, node);
     node.parent = this;
+    this.#reindex(at);
     if (node instanceof FakeElement) node.#removed = false;
   }
 
   removeChild(node: FakeNode): void {
-    const at = this.children.indexOf(node);
+    this.doc.touches++;
+    const at = node.parent === this ? node.index : -1;
     if (at < 0) throw new Error("removeChild: not a child");
     if (node.contains(this.doc.activeElement)) this.doc.activeElement = null;
     this.children.splice(at, 1);
     node.parent = null;
+    this.#reindex(at);
     if (node instanceof FakeElement) node.#removed = true;
     // As in a browser, a node that leaves the document loses its pointers' capture.
     for (const [id, at] of this.doc.pointers) {
@@ -132,7 +152,8 @@ export class FakeElement extends FakeNode implements HostElement {
     return this.parent ? this.parent.connected : !this.#removed;
   }
 
-  focus(): void {
+  focus(options?: { preventScroll: boolean }): void {
+    this.focusCalls.push(options);
     const field = ["input", "textarea", "button", "select"].includes(this.tag);
     const can = this.parent !== null && !this.attributes.has("disabled") &&
       (field || this.attributes.has("tabindex") ||
@@ -147,6 +168,11 @@ export class FakeElement extends FakeNode implements HostElement {
     }
     this.fire("focus");
     this.doc.dispatch(this, "focusin");
+  }
+
+  /** Only records the call: the fake has no layout to scroll. */
+  scrollIntoView(options: { block: "nearest" }): void {
+    this.scrolls.push(options);
   }
 
   /** What a user does: leave the field, so that nothing has the focus. */
@@ -395,6 +421,11 @@ export class FakeDocument implements HostDocument {
   readonly capturing: Listeners = [];
   /** The pointers that are down, each with the element that captured it, if one did. */
   readonly pointers = new Map<number, FakeElement | null>();
+  /**
+   * How often an attribute was read, set or removed, and a child inserted or removed. A
+   * move counts twice: `insertBefore` removes the node from where it was first.
+   */
+  touches = 0;
 
   /** The last observer made of each kind. */
   resizer: FakeObserver<Entry<"resize">> | undefined;

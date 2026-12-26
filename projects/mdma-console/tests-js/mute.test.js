@@ -21,6 +21,7 @@ function playerEvents(fn) {
 const idle = { state: "idle", now: null, queue: [], output: "running" };
 
 Deno.test("the player answer carries the mute; an old node's has none", () => {
+  applyPlayer({ ...idle }); // unmuted, whatever a test before left
   eq(playerEvents(() => applyPlayer({ ...idle, muted: true })), 1);
   eq(store.player.muted, true);
   applyPlayer({ ...idle });

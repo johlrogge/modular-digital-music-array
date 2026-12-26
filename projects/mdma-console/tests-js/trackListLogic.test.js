@@ -197,11 +197,16 @@ Deno.test("dropEdge: which edge of the target row the drop line sits on", () => 
   eq(dropEdge(2, 2), null);
 });
 
-Deno.test("stepTarget: Alt+Up/Down by one, never out of the list", () => {
-  eq(stepTarget(2, -1, 5), 1);
-  eq(stepTarget(2, 1, 5), 3);
-  eq(stepTarget(0, -1, 5), null);
-  eq(stepTarget(4, 1, 5), null);
+Deno.test("stepTarget: Alt+Up/Down by one, never above the first row nor below the last", () => {
+  const mid = { at: 2, last: false };
+  eq(stepTarget(mid, -1), 1);
+  eq(stepTarget(mid, 1), 3);
+  eq(stepTarget({ at: 0, last: false }, -1), null);
+  eq(stepTarget({ at: 4, last: true }, 1), null);
+  eq(stepTarget({ at: 4, last: true }, -1), 3);
+  // The only row is first and last: it moves nowhere.
+  eq(stepTarget({ at: 0, last: true }, -1), null);
+  eq(stepTarget({ at: 0, last: true }, 1), null);
 });
 
 Deno.test("techLine: bpm, key and energy for the compact row", () => {
