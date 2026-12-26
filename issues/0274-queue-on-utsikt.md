@@ -249,7 +249,7 @@ The library's Tracks tab, Marked, and the album, artist and playlist pages draw 
   - Every answer of the bar reads the items and feeds `sourced` and `narrowed`.
   - The catalogue asks the bar again, which is left alone while it is typed in (`catalogueRefresh`, which the library's grids use too).
   - A player or notation event only feeds `sourced` with the same items, so it changes only the cells it affects, and the header is not drawn again.
-  - A marks event reads the items and feeds them, with no bar re-ask. It sorts again only if a key moved, as after Set energy. On Marked, a removed heart takes the row out.
+  - A marks event asks the bar again while the pane is narrowed, since a mark filter's or an energy range's answer changes with the marks (narrow.js empties its answers on "marks"). The DOM pages did so, and the Tracks tab had lost it in S3.3. Unnarrowed, it reads the items and feeds them, with no bar re-ask. Either way it sorts again only if a key moved, as after Set energy. On Marked, a removed heart takes the row out. "No music yet" is one note: collections.js `NO_MUSIC` is libraryTracks.ts `NO_MUSIC_NOTE` with the link back.
   - While the items read the same, the root keeps them and the page's DOM around it is left alone.
   - The rows shown come from `shownItems` in the pane alone, for `above` and `onChange`.
 - **Notes from the state:** `listNote(shown, { missing, none })` is the one rule, in the library's order: a failed search first, then the page's note for no items with its link ("No music yet", "Album not found", "Empty playlist", "Nothing marked yet"), then the filters' note, then the page's words for no match. `libraryNote` is that rule with the library's notes. A page under `narrowedRows` hides its bar while it has no tracks, as before. `listViews.ts` `note` takes the link.
@@ -270,7 +270,8 @@ The library's Tracks tab, Marked, and the album, artist and playlist pages draw 
   - The note rule itself.
   - Each retry class, on a playlist's load and in a search.
   - Set energy reorders Marked and an artist page sorted by energy, and a player event after it changes no node.
-  - A marks event that moves no key keeps the same sorted array, asks the bar nothing and draws only its row.
+  - An unnarrowed marks event that moves no key keeps the same sorted array, asks the bar nothing and draws only its row. A narrowed one asks the bar again.
+  - Under a Liked filter, un-hearting takes the row out; under an energy range, Set energy out of it does. Both on an album and on the Tracks tab. The test page runs narrow.js `init`, as app.js does.
   - The playlist page is read-only.
   - `errors.test.js` tests the advice by class. The library's tests (`libraryTracks.test.ts`) pass unchanged on the pane, but for the offline search's advice.
 - **Budget:** the JS budget goes from 185 to 187 KiB (measured 190970 B).

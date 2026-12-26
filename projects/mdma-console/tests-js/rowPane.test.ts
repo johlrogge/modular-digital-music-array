@@ -37,7 +37,13 @@ const collections = await import("../static/js/collections.js");
 const playlist = await import("../static/js/playlist.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
 const { paneNote, sortedHashes } = await import("../static/js/rowPane.ts");
+const narrow = await import("../static/js/narrow.js");
 core.init();
+// As app.js: narrow.js empties its answers on "tracks" and "marks" before any page hears them. Its filter
+// sheet is given the fields it wires.
+for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
+doc.body.append(doc.el("button", { "data-close-filters": "" }));
+narrow.init();
 lists.init();
 views.init();
 collections.init();
@@ -118,7 +124,7 @@ function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
     core.closeMenu();
     doc.recorders.clear();
-    for (const key of ["marked", "album", "artist", "playlist"]) {
+    for (const key of ["marked", "album", "artist", "playlist", "lib"]) {
       store.nb[key] = "";
       store.f[key] = {};
     }
@@ -469,11 +475,10 @@ for (const [page, route] of [["Marked", "#/marked"], ["an artist page", "#/artis
   });
 }
 
-test("a marks event that moves no sort key sorts nothing and asks the bar nothing: it feeds the root, and only its row is drawn", async () => {
+test("an unnarrowed marks event that moves no sort key sorts nothing and asks the bar nothing: it feeds the root, and only its row is drawn", async () => {
   catalogue(ENERGIES);
   store.sort = { by: "energy", dir: "asc" };
   await go("#/artist/Artist");
-  await searched("artist", "nokeymoves", { status: 200, body: [A, B, C, D] });
   const hashes = sortedHashes();
   const row = rowOf(B);
   const changed = recorded();
@@ -487,6 +492,59 @@ test("a marks event that moves no sort key sorts nothing and asks the bar nothin
     [true, [], [A, B, C, D], true, true],
   );
 });
+
+test("a narrowed pane asks the bar again on a marks event: its answer may hang on the marks", async () => {
+  catalogue(ENERGIES);
+  await go("#/artist/Artist");
+  await searched("artist", "markreask", { status: 200, body: [A, B] });
+  node.sent.splice(0);
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...ENERGIES[1]!, marks: [] }] } };
+  await core.actions.unmark(B, "Charlie", "liked");
+  await drawn();
+  assertEquals(node.sent.filter((s) => s.method === "GET").map((s) => s.path), ["/api/tracks/match?q=markreask"]);
+});
+
+/**
+ * The view `key`'s filters set to `f` (no text), the server answering `tracks` for them: the library's
+ * lookup (`library`) answers its own shape.
+ */
+async function filtered(key: string, f: Record<string, string>, tracks: string[], library = false): Promise<void> {
+  store.f[key] = f;
+  answerFilters(key, tracks, library);
+  core.emit("filters", key);
+  await drawn();
+}
+/** The answer to the view `key`'s filters as they are, from now: `tracks`. */
+function answerFilters(key: string, tracks: string[], library = false): void {
+  const qs = narrow.matchQuery(narrow.filtersOf(key), "");
+  node.answers["GET " + (library ? "/api/library/match?" : "/api/tracks/match?") + qs] = { status: 200, body: library ? { tracks, playlists: [] } : tracks };
+}
+
+for (const [where, route, key, library] of [["an album", "#/album/Album", "album", false], ["the Tracks tab", "#/library/tracks", "lib", true]] as const) {
+  test("under a Liked filter, un-hearting a row on " + where + " takes it out", async () => {
+    catalogue(FOUR);
+    await go(route);
+    await filtered(key, { mark: "liked" }, [A, C], library);
+    const before = rows().map((r) => r[1]);
+    node.answers["POST /api/marks"] = { status: 200, body: { changed: [C], tracks: [{ ...FOUR[2]!, marks: [] }] } };
+    answerFilters(key, [A], library);
+    rowOf(C).querySelector(".heart-btn")!.click();
+    await drawn();
+    assertEquals([before.sort(), rows().map((r) => r[1])], [[A, C], [A]]);
+  });
+
+  test("under an energy range, Set energy out of it on " + where + " takes the row out", async () => {
+    catalogue(ENERGIES);
+    await go(route);
+    await filtered(key, { emin: "1", emax: "5" }, [A, B, C, D], library);
+    const before = rows().length;
+    node.answers["POST /api/energy"] = { status: 200, body: { changed: [A], tracks: [{ ...ENERGIES[0]!, energy: 9 }] } };
+    answerFilters(key, [B, C, D], library);
+    await core.actions.setEnergy([ENERGIES[0]!], 9, "Delta");
+    await drawn();
+    assertEquals([before, rows().map((r) => r[1]).includes(A), rows().length], [4, false, 3]);
+  });
+}
 
 test("the playlist page is read-only: no drag handle, Alt+Down moves nothing, and a swipe to the right queues the line's track last", async () => {
   node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX };

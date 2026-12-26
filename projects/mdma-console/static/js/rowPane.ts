@@ -10,7 +10,8 @@
 // a track's hash, or an unavailable playlist line. The root is fed `sourced` on every event that may
 // change a row and `narrowed` with each answer of the bar. A player or notation event feeds the same
 // items, so it changes only the cells it affects; a marks event reads the items again (a track may leave
-// Marked, or move in the sort) and asks the bar nothing. While the items read the same, the root keeps
+// Marked, or move in the sort), and asks the bar again only while narrowed, as a mark filter's or an
+// energy range's answer changes with it. While the items read the same, the root keeps
 // them, and the page's DOM around the rows is left alone.
 //
 // The notes in the place of rows are drawn from the root's state by one rule (listNote): a failed search,
@@ -275,9 +276,18 @@ export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar)
     tell(true);
   }
 
-  /** A marks event: the items read again (sorted again only if a key moved), fed, and the page told if they changed. */
+  /**
+   * A marks event. While narrowed, the bar is asked again: its answer may hang on the marks or the energy
+   * (a mark filter, an energy range; narrow.js empties its answers on "marks"), and the answer reads the
+   * items. Unnarrowed, the items are read and fed, and the page told if they changed. Either way a sorted
+   * list is sorted again only if a key moved.
+   */
   function marked(changed?: readonly string[]): void {
     if (rows.order === "sorted") sortKeysMoved(changed);
+    if (narrow.kind !== "all") {
+      view().refresh({ keep: true });
+      return;
+    }
     read();
     feed();
     tell(false);

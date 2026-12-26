@@ -12,6 +12,7 @@ import { albumOrder, groupAlbums, coverOf } from "./logic.js";
 import { queueButtons, btn, sectionHead, albumCard, backLink, pageHead, moveSetToBin } from "./lists.js";
 import { narrowedRows } from "./rowPane.js";
 import { pageKind } from "./trackListView.js";
+import { NO_MUSIC_NOTE } from "./libraryTracks.js";
 import { SETTINGS_LINK } from "./links.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
@@ -70,7 +71,8 @@ export function collectionPage(root, o) {
   return () => pane.dispose();
 }
 
-export const NO_MUSIC = ["No music yet", "Your library is empty or still loading. ", LIBRARY_LINK];
+/** The library's "No music yet" (libraryTracks.ts), with the way back to it. */
+export const NO_MUSIC = [NO_MUSIC_NOTE[0], NO_MUSIC_NOTE[1] + " ", LIBRARY_LINK];
 
 /** The note for a page whose name the library does not have (or whose catalogue is not loaded yet). */
 export const missing = (noun, name) => () =>
