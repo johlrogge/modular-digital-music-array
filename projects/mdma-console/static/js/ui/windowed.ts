@@ -1,4 +1,4 @@
-// Copied from utsikt v0.22.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.24.0. Change it there, not here. To update, read UPDATING.md there.
 // A long list drawn in part: the rows near the visible part, the kept ones, and gaps
 // that hold the place of the rest. Pure, and generic in what a row is drawn as.
 

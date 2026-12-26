@@ -1,4 +1,4 @@
-// Copied from utsikt v0.22.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.24.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -12,6 +12,7 @@ import type {
   HostObserver,
   HostObservers,
   HostText,
+  HostViewport,
 } from "../../static/js/ui/reconcile.ts";
 import type { Size } from "../../static/js/ui/view.ts";
 
@@ -200,13 +201,15 @@ export class FakeElement extends FakeNode implements HostElement {
     this.selection = [0, this.value.length];
   }
 
-  /** Where the element is on the screen, for `getBoundingClientRect`; a test sets it. */
+  /**
+   * Where the element is on the page, which a test sets. As in a browser, its client
+   * rect is that less the window's scroll.
+   */
   rect = { x: 0, y: 0, width: 0, height: 0 };
 
-  getBoundingClientRect() {
+  getBoundingClientRect(): FakeRect {
     const { x, y, width, height } = this.rect;
-    const box = { left: x, top: y, right: x + width, bottom: y + height };
-    return { ...this.rect, ...box };
+    return new FakeRect(x, y - this.doc.viewport.scrollY, width, height);
   }
 
   /** How high its content is, and its box; a test sets them. */
@@ -428,6 +431,94 @@ export class FakeObserver<E> implements HostObserver {
   }
 }
 
+/** The window: its height, how far the page is scrolled, and its listeners. */
+/** As a browser's DOMRect: its sides are getters, so a spread of it is empty. */
+export class FakeRect {
+  readonly #x: number;
+  readonly #y: number;
+  readonly #width: number;
+  readonly #height: number;
+
+  constructor(x: number, y: number, width: number, height: number) {
+    this.#x = x;
+    this.#y = y;
+    this.#width = width;
+    this.#height = height;
+  }
+
+  get x(): number {
+    return this.#x;
+  }
+  get y(): number {
+    return this.#y;
+  }
+  get width(): number {
+    return this.#width;
+  }
+  get height(): number {
+    return this.#height;
+  }
+  get left(): number {
+    return this.#x;
+  }
+  get top(): number {
+    return this.#y;
+  }
+  get right(): number {
+    return this.#x + this.#width;
+  }
+  get bottom(): number {
+    return this.#y + this.#height;
+  }
+}
+
+export class FakeViewport implements HostViewport {
+  innerHeight = 0;
+  scrollY = 0;
+  /** How high the page is, for `scrollTo`; endless unless a test sets it. */
+  pageHeight = Infinity;
+  readonly listeners: (Listeners[number] & { passive: boolean })[] = [];
+
+  addEventListener(
+    type: string,
+    listener: (event: Event) => void,
+    options?: { passive?: true },
+  ): void {
+    this.listeners.push({ type, listener, passive: options?.passive ?? false });
+  }
+
+  removeEventListener(type: string, listener: (event: Event) => void): void {
+    const at = this.listeners.findIndex((l) =>
+      l.type === type && l.listener === listener
+    );
+    if (at >= 0) this.listeners.splice(at, 1);
+  }
+
+  /** What a user does: scroll the page so that its top is `y` px above the window's. */
+  scroll(y: number): void {
+    this.scrollY = y;
+    this.#fire("scroll");
+  }
+
+  /** As in a browser: kept between 0 and the page's end, and heard if it moved. */
+  scrollTo(_x: number, y: number): void {
+    const end = Math.max(0, this.pageHeight - this.innerHeight);
+    const to = Math.min(end, Math.max(0, y));
+    if (to !== this.scrollY) this.scroll(to);
+  }
+
+  /** What a user does: make the window `height` px high. */
+  resize(height: number): void {
+    this.innerHeight = height;
+    this.#fire("resize");
+  }
+
+  #fire(type: string): void {
+    const event = { type, currentTarget: this } as unknown as Event;
+    for (const l of [...this.listeners]) if (l.type === type) l.listener(event);
+  }
+}
+
 /** The keys held with a press. */
 export interface Held {
   readonly shiftKey?: boolean;
@@ -464,6 +555,8 @@ export class FakeDocument implements HostDocument {
         isIntersecting: el.inView,
       })),
   };
+
+  readonly viewport = new FakeViewport();
 
   /** The callbacks that `frame` queued, for the next `tick`. */
   readonly frames: (() => void)[] = [];

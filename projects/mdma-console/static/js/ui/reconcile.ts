@@ -1,4 +1,4 @@
-// Copied from utsikt v0.22.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.24.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -54,19 +54,32 @@ export interface HostElement extends HostNode {
   scrollTop: number;
 }
 
-export interface HostDocument {
-  readonly activeElement: HostNode | null;
-  /** For Esc and Tab in an overlay, and a click outside a menu. */
+/** What the renderer listens to: the document, and the window. */
+export interface HostTarget {
   addEventListener(
     type: string,
     listener: (event: Event) => void,
-    options?: { capture: true },
+    options?: Listening,
   ): void;
   removeEventListener(
     type: string,
     listener: (event: Event) => void,
-    options?: { capture: true },
+    options?: Listening,
   ): void;
+}
+
+type Listening = { readonly capture?: true; readonly passive?: true };
+
+/** For `watch.viewport` and `autoscroll`: the window's height, scroll and resize. */
+export interface HostViewport extends HostTarget {
+  readonly innerHeight: number;
+  readonly scrollY: number;
+  scrollTo(x: number, y: number): void;
+}
+
+/** Its listeners are for Esc and Tab in an overlay, and a click outside a menu. */
+export interface HostDocument extends HostTarget {
+  readonly activeElement: HostNode | null;
   createElementNS(namespace: string | null, tag: string): HostElement;
   createTextNode(data: string): HostText;
   /** For `outside`: the elements a modal makes inert. */
@@ -75,6 +88,8 @@ export interface HostDocument {
   readonly observers?: HostObservers;
   /** Runs the callback before the next repaint; without it, requestAnimationFrame. */
   frame?(callback: () => void): void;
+  /** Without it, the browser's window. */
+  readonly viewport?: HostViewport;
 }
 
 /** Makes the observers for `watch`, one of each per renderer, on first use. */
@@ -217,7 +232,7 @@ export function renderer<A extends Tagged>(
   }
   // The document hears from this renderer only while an overlay is open, so a page
   // that is dropped, or drawn empty first, leaves nothing behind.
-  const listen = toggled(doc, [
+  const listen = toggled(() => doc, [
     ["keydown", onKeydown],
     ["click", onClickBegins, { capture: true }],
   ]);
@@ -259,6 +274,7 @@ export function renderer<A extends Tagged>(
     mounted.watch = view;
     resizing(mounted, view?.resized !== undefined);
     showing(mounted, view?.shown !== undefined);
+    viewed(mounted, view?.viewport !== undefined);
   }
   // A removed element is observed and scrolled no more.
   function forget(mounted: MountedElement<A>): void {
@@ -274,7 +290,7 @@ export function renderer<A extends Tagged>(
   let requested = false;
   const onPointermove = (e: Event) =>
     void (pointerY = (e as PointerEvent).clientY);
-  const track = toggled(doc, [["pointermove", onPointermove, {
+  const track = toggled(() => doc, [["pointermove", onPointermove, {
     capture: true,
   }]]);
   function autoscroll(mounted: MountedElement<A>, view?: Autoscroll<A>): void {
@@ -296,11 +312,63 @@ export function renderer<A extends Tagged>(
     for (const mounted of [...scrolling.keys()]) {
       const view = scrolling.get(mounted);
       if (!view || pointerY === null) continue;
-      const by = scrollBy(mounted.node, view.edge, pointerY);
+      const scroller = scrollers[view.scrolls ?? "self"](mounted.node);
+      const by = scrollBy(scroller, view.edge, pointerY);
       const action = by === 0 ? null : view.scrolled(by);
       if (action) dispatch(action);
     }
     scrolls();
+  }
+  // The elements whose view has `viewport`, each told in the frame after it starts, and
+  // all in the frame after the window scrolls or resizes, heard only while one watches.
+  // The window is found when the first element watches, or a page autoscroll scrolls,
+  // so that a host without one, such as deno, fails only then. The scroller an
+  // autoscroll moves is the element's or the window's.
+  const { window } = globalThis as { window?: HostViewport };
+  const viewport = (field = "watch.viewport") =>
+    doc.viewport ?? window ?? noViewport(field);
+  type Scrolls = NonNullable<Autoscroll<A>["scrolls"]>;
+  const scrollers: Record<Scrolls, (node: HostElement) => Scroller> = {
+    self: (node) => {
+      const { top, bottom } = node.getBoundingClientRect();
+      const to = (y: number) => void (node.scrollTop = y);
+      return { top, bottom, at: () => node.scrollTop, to };
+    },
+    page: () => {
+      const page = viewport('autoscroll "page"');
+      const to = (y: number) => page.scrollTo(0, y);
+      return { top: 0, bottom: page.innerHeight, at: () => page.scrollY, to };
+    },
+  };
+  const viewing = new Set<MountedElement<A>>();
+  let due = new Set<MountedElement<A>>();
+  const onViewport = () => tell(viewing);
+  const hear = toggled(() => viewport(), [
+    ["scroll", onViewport, { passive: true }],
+    ["resize", onViewport, { passive: true }],
+  ]);
+  function viewed(mounted: MountedElement<A>, on: boolean): void {
+    if (on === viewing.has(mounted)) return;
+    if (on) viewing.add(mounted);
+    else viewing.delete(mounted);
+    hear(viewing.size > 0);
+    if (on) tell([mounted]);
+  }
+  function tell(some: Iterable<MountedElement<A>>): void {
+    if (due.size === 0) frame(viewFrame);
+    for (const mounted of some) due.add(mounted);
+  }
+  // A dropped or removed element's `watch` has no `viewport`, so it gives nothing.
+  function viewFrame(): void {
+    const told = due;
+    due = new Set();
+    for (const { node, watch } of told) {
+      const action = watch?.viewport?.({
+        top: -node.getBoundingClientRect().top,
+        height: viewport().innerHeight,
+      });
+      if (action) dispatch(action);
+    }
   }
   return (views) => {
     const draw = ++draws;
@@ -612,17 +680,29 @@ export function renderer<A extends Tagged>(
   }
 }
 
+/** What `autoscroll` scrolls: its edges on screen, how far it is scrolled, and how. */
+interface Scroller {
+  readonly top: number;
+  readonly bottom: number;
+  at(): number;
+  to(y: number): void;
+}
+
 /**
  * Scrolls by up to 20px, linearly more the nearer the pointer is to the top or bottom
  * edge, as far as the browser lets it, and returns how far.
  */
-function scrollBy(node: HostElement, edge: number, y: number): number {
-  const { top, bottom } = node.getBoundingClientRect();
+function scrollBy(scroller: Scroller, edge: number, y: number): number {
+  const { top, bottom } = scroller;
   const step = (gap: number) =>
     gap < edge ? Math.ceil(20 * Math.min(1, (edge - gap) / edge)) : 0;
-  const from = node.scrollTop;
-  node.scrollTop = from + step(bottom - y) - step(y - top);
-  return node.scrollTop - from;
+  const from = scroller.at();
+  scroller.to(from + step(bottom - y) - step(y - top));
+  return scroller.at() - from;
+}
+
+function noViewport(field: string): never {
+  throw new Error(`${field}: no window, and the document gives no viewport`);
 }
 
 function missing(id: string): never {
@@ -632,20 +712,21 @@ function missing(id: string): never {
 type Listener = readonly [
   type: string,
   listener: (event: Event) => void,
-  options?: { capture: true },
+  options?: Listening,
 ];
 
-/** Adds the document's listeners when turned on, and removes them when turned off. */
+/** Adds the listeners when turned on, and removes them when turned off. */
 function toggled(
-  doc: HostDocument,
+  target: () => HostTarget,
   listeners: readonly Listener[],
 ): (on: boolean) => void {
   let listening = false;
   return (on) => {
     if (on === listening) return;
+    const at = target();
     listening = on;
     const change = on ? "addEventListener" : "removeEventListener";
-    for (const [type, l, options] of listeners) doc[change](type, l, options);
+    for (const [type, l, options] of listeners) at[change](type, l, options);
   };
 }
 
