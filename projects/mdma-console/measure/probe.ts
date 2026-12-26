@@ -1,35 +1,26 @@
-// The page side of the Up next measurement, in two parts sent to the console's page as source text
-// (`String(fn)`), so neither may use anything from this file's scope:
-//
-// - `installGate` runs before the page's own scripts (Page.addScriptToEvaluateOnNewDocument). It
-//   wraps fetch and EventSource so that while it is held no answer and no server event reaches the
-//   console: the Recently played page a first draw asks for, or a QueueChanged, lands after the
-//   sample, never inside it, and never before an edit's own answer. It counts the requests in flight,
-//   for `calm`, and it wraps requestAnimationFrame, so a sample knows when the frame callbacks its
-//   call asked for (utsikt's draw is one) have run. The console's own code is not touched.
-// - `installProbe` runs once the page has loaded, as `window.__upnext`. It imports the console's
-//   modules from the URL the page loaded them from (so it shares their store and event bus) and
-//   times what the console does. It never draws a row itself: the rows are whatever the deployed
-//   console draws, the one variable of the measurement.
+// The page side of the Up next measurement: `installProbe`, sent to the console's page as source
+// text (`String(fn)`), so it may use nothing from this file's scope. It runs once the page has
+// loaded, as `window.__upnext`, over the gate (gate.ts, installed before the page's own scripts:
+// the hold, the frame watch, the sample, the timed calls and `calm`). It imports the console's
+// modules from the URL the page loaded them from (so it shares their store and event bus) and times
+// what the console does. It never draws a row itself: the rows are whatever the deployed console
+// draws, the one variable of the measurement.
 //
 // A sample measures one target (upnextPlan.ts PLANS: the full player's panel open or closed, or the
-// `#/queue` view with the closed panel beside it) and watches its region with a MutationObserver.
-// Its time holds everything that runs until it ends, so the view's holds the closed panel's redraw. It spans from its start (the call that redraws,
-// or for an edit the moment its answer's body has been read) to the first paint after the last of
-// what the call caused: a change in the region, or a frame callback asked for since the start. A
-// paint is a requestAnimationFrame callback posting a MessageChannel message, which runs after that
-// frame's style, layout and paint. The sample goes on, frame by frame, until QUIET_FRAMES paints in
-// a row find no change and no frame callback is left: the frames after the last change are not in
-// its time. It says whether the region changed at all, and whether a watched frame callback ran; the
+// `#/queue` view with the closed panel beside it) and watches its region (gate.ts `sample`). Its
+// time holds everything that runs until it ends, so the view's holds the closed panel's redraw. The
 // run decides what a sample that changed nothing means (PLANS mayStayUnchanged): without a frame
 // callback either, it is never taken for a draw.
 //
 // An edit's sample used to start at its answer while a QueueChanged from the server could get there
 // first: the node tells the console of the new queue (SSE) as soon as playback has it, the console
 // asks GET /api/player and draws the queue from that answer, and when that lands before the edit's
-// own answer, the edit's answer changes nothing and the sample holds no redraw. So the gate is held
-// from the moment a timed edit is sent, letting through only that edit's answer.
+// own answer, the edit's answer changes nothing and the sample holds no redraw. So a timed edit is
+// armed (gate.ts `arm`): the gate is held from its send, letting through only that edit's answer.
+import type { Drawn, Gate, Outcome, Watch } from "./gate.ts";
 import type { DrawnRow, Place, Target } from "./upnextPlan.ts";
+
+export { type Drawn, type FrameWatch, type Gate, installGate } from "./gate.ts";
 
 /** What the probe answers for a queue edit. */
 export interface EditAnswer {
@@ -42,17 +33,6 @@ export interface EditAnswer {
   changed: boolean | null;
   /** Whether a frame callback asked for in its sample ran (null: not timed). */
   framed: boolean | null;
-}
-
-/**
- * One sample of a draw: how long, whether Up next's first row was there at the end, whether the
- * target changed, and whether a frame callback asked for since its start ran (utsikt's draw is one).
- */
-export interface Drawn {
-  ms: number;
-  drew: boolean;
-  changed: boolean;
-  framed: boolean;
 }
 
 /** The probe's methods, as the harness calls them through `window.__upnext`. */
@@ -72,135 +52,8 @@ export interface Probe {
   drawnRows(): DrawnRow[];
 }
 
-/** The gate, as the probe uses it (`window.__gate`). */
-export interface Gate {
-  /** Hold every answer and server event; one whose URL holds `except` goes through. */
-  hold(except?: string): void;
-  release(): void;
-  inflight(): number;
-  /** Count the frame callbacks asked for from now on, until `unwatchFrames`. */
-  watchFrames(): FrameWatch;
-  unwatchFrames(): void;
-  /** Call `fn` after the next frame's paint (not a frame callback the watch counts). */
-  afterPaint(fn: () => void): void;
-}
-
-/** The frame callbacks asked for while watched: how many have not run yet, and whether one ran since `ran` was last cleared. */
-export interface FrameWatch {
-  pending: Set<object>;
-  ran: boolean;
-}
-
 // deno-lint-ignore no-explicit-any
 type Any = any;
-
-export function installGate(): void {
-  const w = globalThis as Any;
-  let held = false;
-  let pass: string | null = null;
-  let waiting: (() => void)[] = [];
-  let inflight = 0;
-  const open = (url: string) => (held && !(pass !== null && url.includes(pass)) ? new Promise<void>((r) => waiting.push(r)) : Promise.resolve());
-  const raf0 = w.requestAnimationFrame.bind(w);
-  const caf0 = w.cancelAnimationFrame.bind(w);
-  let watch: FrameWatch | null = null;
-  const byId = new Map<number, { watch: FrameWatch; entry: object }>();
-  const gate: Gate = {
-    hold: (except) => {
-      held = true;
-      pass = except ?? null;
-    },
-    release: () => {
-      held = false;
-      pass = null;
-      const go = waiting;
-      waiting = [];
-      for (const f of go) f();
-    },
-    inflight: () => inflight,
-    watchFrames: () => (watch = { pending: new Set(), ran: false }),
-    unwatchFrames: () => void (watch = null),
-    afterPaint: (fn) =>
-      raf0(() => {
-        const ch = new MessageChannel();
-        ch.port1.onmessage = () => {
-          ch.port1.close(); // done: an open port would keep a test's event loop alive
-          ch.port2.close();
-          fn();
-        };
-        ch.port2.postMessage(null);
-      }),
-  };
-  w.__gate = gate;
-  w.requestAnimationFrame = (callback: (t: number) => void) => {
-    const mine = watch;
-    const entry = {};
-    const id: number = raf0((t: number) => {
-      if (mine) {
-        mine.pending.delete(entry);
-        mine.ran = true;
-      }
-      byId.delete(id);
-      callback(t);
-    });
-    if (mine) {
-      mine.pending.add(entry);
-      byId.set(id, { watch: mine, entry });
-    }
-    return id;
-  };
-  w.cancelAnimationFrame = (id: number) => {
-    const asked = byId.get(id);
-    if (asked) asked.watch.pending.delete(asked.entry);
-    byId.delete(id);
-    caf0(id);
-  };
-  const fetch0 = w.fetch.bind(w);
-  w.fetch = async (...args: Any[]) => {
-    const url = String(args[0] instanceof Request ? args[0].url : args[0]);
-    inflight++;
-    try {
-      let res;
-      try {
-        res = await fetch0(...args);
-      } catch (e) {
-        await open(url);
-        throw e;
-      }
-      await open(url);
-      return res;
-    } finally {
-      inflight--;
-    }
-  };
-  const ES = w.EventSource;
-  if (ES) {
-    // The console sets onopen, onerror and onmessage; each event reaches them once the gate is open.
-    w.EventSource = class {
-      real: Any;
-      onopen: Any = null;
-      onerror: Any = null;
-      onmessage: Any = null;
-      constructor(url: string, opts?: Any) {
-        this.real = new ES(url, opts);
-        for (const type of ["open", "error", "message"]) {
-          this.real.addEventListener(type, (e: Any) =>
-            open("").then(() => {
-              const fn = (this as Any)["on" + type];
-              if (fn) fn.call(this, e);
-            }),
-          );
-        }
-      }
-      get readyState() {
-        return this.real.readyState;
-      }
-      close() {
-        this.real.close();
-      }
-    };
-  }
-}
 
 export async function installProbe(places: Record<Target, Place>): Promise<string> {
   const w = globalThis as Any;
@@ -216,9 +69,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   const EDIT_PATH = "/api/queue/edit";
   // The queue view's rows box (queue.js): drawn on #/queue, and on no route the panel is measured on.
   const QUEUE_VIEW = places.view.rows;
-  // Paints in a row with no change and no frame callback left, before a sample ends.
-  const QUIET_FRAMES = 2;
-  // Paints a sample may take before its target is called never settling; and a `show`, before its page is called not there.
+  // Paints a `show` may take before its page is called not there.
   const MAX_FRAMES = 1000;
   // How long the full player's opening or closing may take (app.css: .32 s at most) before a show fails.
   const TRANSITIONS_MS = 5000;
@@ -231,123 +82,23 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     if (!target) throw new Error("no target shown: call show first");
     return places[target];
   };
-  const region = () => document.querySelector(place().region) as Element | null;
   // Up next's own rows in the target (Place.rows): never Recently played's, below the view's.
   const rowsBox = () => document.querySelector(place().rows) as Element | null;
   const drew = () => !!rowsBox() && !!lists.rowAt(rowsBox(), 0);
   // The rows' markup, as lists.js rowAt finds one: an <li data-at> holding a `.trow[data-mid]`.
   const DRAWN_ROW = "li[data-at] .trow[data-mid]";
+  // What a sample of the shown target watches: its region, and whether Up next's first row is there.
+  const watched = (): Watch => ({
+    box: document.querySelector(place().region),
+    region: place().region,
+    missing: "no " + target + " to watch: " + place().region + " is not on the page",
+    drew,
+  });
+  const sample = (start: () => void) => gate.sample(watched, start);
 
-  // One sample of the target (see the header): hold the gate, watch the region and the frame
-  // callbacks, run `start`, end at the paint after the last of what it caused. Whether Up next's
-  // first row is there is read before the gate opens again.
-  let sampling = false;
-  const sample = (start: () => void) =>
-    new Promise<Drawn>((resolve, reject) => {
-      const box = region();
-      if (!box) {
-        gate.release(); // an edit's hold, taken at its send, if this is an edit's sample
-        reject(new Error("no " + target + " to watch: " + place().region + " is not on the page"));
-        return;
-      }
-      sampling = true;
-      gate.hold();
-      const frames = gate.watchFrames();
-      let active = false;
-      let changed = false;
-      let framed = false;
-      const seen = new MutationObserver(() => {
-        active = true;
-        changed = true;
-      });
-      seen.observe(box, { childList: true, subtree: true, attributes: true, characterData: true });
-      const t0 = performance.now();
-      const done = (settle: () => void) => {
-        seen.disconnect();
-        gate.unwatchFrames();
-        sampling = false;
-        try {
-          settle();
-        } finally {
-          gate.release(); // never left held: the page's answers and events would wait for good
-        }
-      };
-      try {
-        start();
-      } catch (e) {
-        done(() => reject(e));
-        return;
-      }
-      let end = t0;
-      let paints = 0;
-      let quiet = 0;
-      const step = () =>
-        gate.afterPaint(() => {
-          paints++;
-          // The mutation records of the frame's work were delivered (microtasks) before this message.
-          if (paints === 1 || active || frames.ran) {
-            end = performance.now();
-            quiet = 0;
-          } else quiet++;
-          if (frames.ran) framed = true;
-          active = false;
-          frames.ran = false;
-          if (quiet >= QUIET_FRAMES && frames.pending.size === 0) {
-            return done(() => resolve({ ms: end - t0, drew: drew(), changed, framed }));
-          }
-          if (paints >= MAX_FRAMES) {
-            return done(() => reject(new Error(place().region + " was still changing, or a frame callback was still asked for, after " + MAX_FRAMES + " frames")));
-          }
-          step();
-        });
-      step();
-    });
-
-  // A timed edit holds the gate from its send (see the header), letting only its own answer through.
-  // Its sample starts when that answer's body has been read: what follows, until the target has
-  // drawn it, is the console applying the queue (applyQueue, the "queue" event, the rows). Its
-  // outcome says whether the node took the edit (a 2xx answer); an edit whose request failed (no
-  // answer at all) ends it with the error, so a wait for it never hangs.
-  type Outcome = { drawn: Drawn; took: boolean } | { error: string };
-  let armed: ((o: Outcome) => void) | null = null;
-  let editsSent = 0;
-  const fetch1 = w.fetch;
-  w.fetch = async (...args: Any[]) => {
-    const url = String(args[0] instanceof Request ? args[0].url : args[0]);
-    const isEdit = url.includes(EDIT_PATH);
-    if (isEdit) editsSent++;
-    const timed = isEdit && armed !== null;
-    if (timed) gate.hold(EDIT_PATH);
-    let res: Any;
-    try {
-      res = await fetch1(...args);
-    } catch (e) {
-      const done = isEdit ? armed : null;
-      if (done) {
-        armed = null;
-        if (!sampling) gate.release();
-        done({ error: "the edit got no answer: " + String(e) });
-      }
-      throw e;
-    }
-    if (isEdit) {
-      const text = res.text.bind(res);
-      res.text = async () => {
-        const body = await text();
-        const done = armed;
-        armed = null;
-        if (done) {
-          sample(() => {}).then(
-            (drawn) => done({ drawn, took: res.ok }),
-            (e) => done({ error: String(e instanceof Error ? e.message : e) }),
-          );
-        }
-        return body;
-      };
-    }
-    return res;
-  };
-  const arm = () => new Promise<Outcome>((r) => (armed = r));
+  // A timed edit's outcome says whether the node took the edit (a 2xx answer); an edit whose
+  // request failed (no answer at all) ends it with the error, so a wait for it never hangs.
+  const arm = () => gate.arm(EDIT_PATH, watched, "the edit");
   let keyedOutcome: Promise<Outcome> | null = null;
   let sentBeforeKey = 0;
 
@@ -456,7 +207,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       const timed = arm();
       const ok = await edit(expect, next);
       const o = ok ? await timed : null;
-      armed = null;
+      gate.disarm();
       if (o && "error" in o) throw new Error(o.error);
       return answer(ok, o ? o.drawn : null);
     },
@@ -475,7 +226,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       return row.contains(document.activeElement);
     },
     armKey() {
-      sentBeforeKey = editsSent;
+      sentBeforeKey = gate.sent(EDIT_PATH);
       keyedOutcome = arm();
     },
     // Called once the key was handled: DevTools answers a key event after the page's handlers ran,
@@ -486,8 +237,8 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
       const outcome = keyedOutcome;
       keyedOutcome = null;
       if (!outcome) throw new Error("armKey first");
-      if (editsSent === sentBeforeKey) {
-        armed = null;
+      if (gate.sent(EDIT_PATH) === sentBeforeKey) {
+        gate.disarm();
         throw new Error("the key sent no edit: no POST /api/queue/edit started while it was handled");
       }
       const o = await outcome;
@@ -505,14 +256,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     },
     // Between samples: no request in flight, then a frame and 50 ms, twice in a row, so one sample's
     // aftermath (a Recently played page, a refetched player) never lands in the next.
-    async calm() {
-      let quiet = 0;
-      for (let i = 0; i < 200 && quiet < 2; i++) {
-        await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 50)));
-        quiet = gate.inflight() === 0 ? quiet + 1 : 0;
-      }
-      if (quiet < 2) throw new Error("the page never went quiet: " + gate.inflight() + " request(s) still in flight");
-    },
+    calm: () => gate.calm(),
   };
   w.__upnext = probe;
   return asset;
