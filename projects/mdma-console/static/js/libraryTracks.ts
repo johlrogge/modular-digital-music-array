@@ -52,17 +52,37 @@ export function update(state: State, action: Action): Step<State, Effect> {
   return listUpdate(state, action);
 }
 
-/** The note in the place of the rows `s` shows none of, or null while it shows some. */
-function emptyOf(s: State): readonly [string, string] | null {
-  if (s.narrow.kind === "failed") return searchFailedWords(s.narrow.reason);
-  if (!s.items.length) return NO_MUSIC_NOTE;
-  if (s.matched) return null;
-  return s.narrow.kind === "matched" && s.narrow.filters ? FILTERS_EMPTY_NOTE : NO_MATCHES_NOTE;
+/** What a library tab shows, as its empty note reads it: why the search failed, if it did, whether there is a catalogue, how much the tab shows, and how many filter groups are on. */
+export interface Shown {
+  readonly failed: string | null;
+  readonly catalogue: boolean;
+  readonly shown: number;
+  readonly filters: number;
 }
+
+/**
+ * The note a library tab (the Tracks tab's rows, or views.js's grids) shows in the place of what it shows
+ * none of, as [title, text]; null while it shows some. A failed search says so first, then a missing
+ * catalogue, then nothing matching: the filters', when any are on, else the words'.
+ */
+export function libraryNote(t: Shown): readonly [string, string] | null {
+  if (t.failed !== null) return searchFailedWords(t.failed);
+  if (!t.catalogue) return NO_MUSIC_NOTE;
+  if (t.shown) return null;
+  return t.filters ? FILTERS_EMPTY_NOTE : NO_MATCHES_NOTE;
+}
+
+/** What the Tracks tab `s` shows, for its note. */
+const shownOf = (s: State): Shown => ({
+  failed: s.narrow.kind === "failed" ? s.narrow.reason : null,
+  catalogue: s.items.length > 0,
+  shown: s.matched,
+  filters: s.narrow.kind === "matched" ? s.narrow.filters : 0,
+});
 
 /** The tab: its rows, or the note in their place. */
 export function libraryView(s: State): View<Action>[] {
-  const empty = emptyOf(s);
+  const empty = libraryNote(shownOf(s));
   return [empty ? note<Action>(...empty) : listView<Action>(s)];
 }
 

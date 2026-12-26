@@ -8,9 +8,9 @@ import { art } from "./art.js";
 import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
 import { narrowedTracks, redrawList } from "./trackList.js";
-import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY, searchFailedNote, FILTERS_EMPTY_NOTE } from "./narrow.js";
+import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY } from "./narrow.js";
 import { narrowOf, shownItems } from "./trackListView.js";
-import { LIBRARY_ID, libraryTracks, NO_MATCHES_NOTE, NO_MUSIC_NOTE } from "./libraryTracks.js";
+import { LIBRARY_ID, libraryNote, libraryTracks } from "./libraryTracks.js";
 import { keptWidths, rowSource, world } from "./rowWorld.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
@@ -169,15 +169,13 @@ function viewLibrary(root, params, query) {
     segWrap.appendChild(seg);
 
     if (tab === "tracks") return drawTracks(state, ctx);
+    const narrow = narrowOf(state, ctx, (data) => data.tracks);
+    const empty = libraryNote({ failed: narrow.kind === "failed" ? narrow.reason : null, catalogue: store.order.length > 0, shown: counts[tab], filters: nFilters });
     redrawList(region, null, keep, () => {
       const box = h("div", { class: "section", style: "margin-top:var(--s-4)" });
       region.appendChild(box);
-      if (failed) {
-        box.appendChild(emptyNote(...searchFailedNote(state.error)));
-      } else if (!store.order.length) {
-        box.appendChild(emptyNote(...NO_MUSIC_NOTE));
-      } else if (!counts[tab]) {
-        box.appendChild(emptyNote(...(nFilters ? FILTERS_EMPTY_NOTE : NO_MATCHES_NOTE)));
+      if (empty) {
+        box.appendChild(emptyNote(...empty));
       } else {
         const grid = h("div", { class: "grid" });
         const items = tab === "albums" ? albums : tab === "artists" ? artists : playlists.slice().sort((a, b) => collate(a.name, b.name));

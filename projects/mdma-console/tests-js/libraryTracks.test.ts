@@ -34,6 +34,7 @@ const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
+const { libraryNote } = await import("../static/js/libraryTracks.ts");
 core.init();
 lists.init();
 views.init();
@@ -184,9 +185,48 @@ test("a search that matches nothing says so in the rows' place, and with filters
   ]);
 });
 
-test("a search that fails shows no rows, never the unnarrowed ones, and says why", async () => {
-  await searched("fails", "offline");
-  assertEquals([note(), rows().length, bulk()], ["Search unavailableThe node did not answer. Try again in a moment.", 0, null]);
+test("a search that fails shows no rows, never the unnarrowed ones, and says why once: offline, 503 and 500", async () => {
+  await searched("failsoffline", "offline");
+  const offline = [note(), rows().length, bulk()];
+  await searched("fails503", { status: 503, body: {} });
+  const busy = note();
+  await searched("fails500", { status: 500, body: {} });
+  assertEquals([offline, busy, note()], [
+    ["Search unavailableThe node did not answer.", 0, null],
+    "Search unavailableThe node can't do that right now. Try again in a moment.",
+    "Search unavailableThe node hit a problem. Try again in a moment.",
+  ]);
+});
+
+test("a grid tab draws its notes by the same rule as the Tracks tab: a failed search, then nothing matching", async () => {
+  await go("#/library/albums");
+  await searched("gridfails", { status: 500, body: {} });
+  const failed = note();
+  await searched("gridnone", { status: 200, body: { tracks: [], playlists: [] } });
+  assertEquals([failed, note()], [
+    "Search unavailableThe node hit a problem. Try again in a moment.",
+    "No matchesCheck the spelling, or try another tab: the counts show where your words were found.",
+  ]);
+});
+
+Deno.test("the library's note: a failed search first, then no catalogue, then nothing shown, the filters' when any are on", () => {
+  const shown = { failed: null, catalogue: true, shown: 3, filters: 0 };
+  assertEquals(
+    [
+      libraryNote(shown),
+      libraryNote({ ...shown, failed: "The node did not answer.", catalogue: false, shown: 0 }),
+      libraryNote({ ...shown, catalogue: false, shown: 0, filters: 2 }),
+      libraryNote({ ...shown, shown: 0, filters: 2 }),
+      libraryNote({ ...shown, shown: 0 }),
+    ],
+    [
+      null,
+      ["Search unavailable", "The node did not answer."],
+      ["No music yet", "Your library is empty or still loading."],
+      ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."],
+      ["No matches", "Check the spelling, or try another tab: the counts show where your words were found."],
+    ],
+  );
 });
 
 test("with no catalogue the tab says there is no music yet, and draws the rows when the catalogue comes", async () => {
