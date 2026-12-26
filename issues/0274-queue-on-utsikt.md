@@ -111,3 +111,17 @@ At 10,000 rows the panel still draws about 60 rows; the extra 4–5 ms is O(n) w
 Estimated: memo (utsikt v0.20.0) saves about 14 ms; dropping the second draw about 7 ms (less once memo is in); making the sync incremental about 3 ms at 10,000 rows. What remains, about 23 ms, is native work on the changed row.
 
 Files: the session's scratchpad `profile-panel/` (122 CPU profiles, 20 traces, the served JS the lines refer to).
+
+## After the panel speed-up (2026-12-26, develop 456362dd, stage2 console asset c3afaeca)
+
+utsikt v0.21.0, memo on Up next's rows, one draw per edit, the sync per drawn row (Joakim, Ludwig question 1084). p95 in ms at 60 / 967 / 1,000 / 10,000 rows, before → after (JSON: `target/measure/upnext-utsikt-2026-12-26T02-00-47-896Z.json` cpu 1, `…T01-56-31-093Z.json` cpu 4):
+
+| target / scenario | cpu 1 | cpu 4 |
+|---|---|---|
+| panel no-change | 15–30 → 6.1–7.7 | 58–191 → 25–28 |
+| panel one-row | 35–71 → 18.8–26.4 | 160–630 → 84–94 |
+| panel Alt-move | 21–36 → 17.2–25.0 | 109–435 → 72–83 |
+| closed panel one-row | 29–42 → 17.5–20.1 | 122–538 → 62–70 |
+| view (DOM) one-row | 101–211 → 82–117 | 363–1,550 → 363–379 |
+
+The panel's no-change is under 16 ms; its edits are 1–10 ms over it at cpu 1, the rest being the changed row's layout and paint (as profiled). 10,000 rows now cost about what 967 do (a few ms more on an edit). No fast samples; two slow tails at cpu 1.
