@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Deploys must gate on boot-health and reboot through the guard
@@ -17,3 +17,5 @@ Done when:
 - it's considered whether `boot-health` should refuse the kernel update itself on the old layout, for example through an xbps pre-install check.
 
 Also: `migrate-bootfs` leaves `/etc/fstab` at 0600 (it moves a `mktemp` file into place); it should be 0644, like `/etc/fstab.pre-65`.
+
+Closed without doing: production updates only through the Updates page, the console reboots through boot-health, and nodes from 0.26.1 on have p1 at /boot.

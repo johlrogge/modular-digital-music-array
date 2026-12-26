@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Track identity tiers: audio hash and acoustic fingerprint with certainty-based matching
@@ -20,3 +20,5 @@ Not doing: PCM hashing of lossy formats; their decoders are only accurate within
 Notes: the PCM hasher must respect `valid_samples` (the last `AudioSegment` is zero-padded), trim leading and trailing digital zeros, and fix sample order, interleaving and format. New `MusicValue` variants follow the usual pattern. Compute at ingest and on demand, with a backfill pass. Idea: once AIFF is ingestible, re-encode it to FLAC at ingest; tier 1b keeps its identity. Whether two releases of the same audio should merge is out of scope.
 
 Unblocks: #54 (ambiguous report), #52 (stale facts on replaced files), and importing Rekordbox-only tracks.
+
+Done: tiers 1 and 1b plus dedup (85960f61, bbe9d00a, d17fb237). Tier 2 fingerprinting is deferred in ROADMAP's What to Defer.

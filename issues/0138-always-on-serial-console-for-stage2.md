@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Always-on serial console: stage2's GPIO UART logged by prod over USB
@@ -17,3 +17,5 @@ Done when:
 - it is decided whether this becomes a product feature or stays a dev rig.
 
 While in there, revisit the beacon cmdline's Pi 3 leftovers (`smsc95xx.turbo_mode`, `dwc_otg.lpm_enable`, `elevator=noop`) and `kgdboc` on the console UART.
+
+Closed without doing: superseded by the laptop serial console on ttyAMA10 (#186, runbook).

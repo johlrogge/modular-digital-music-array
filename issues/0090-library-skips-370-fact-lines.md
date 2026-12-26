@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Library skips 370 fact lines on every load
@@ -17,3 +17,5 @@ Done when:
 4. it's decided whether the CLI's offline replica (`library_projection::project_lines`) reports the same counts.
 
 Related: #86 (play events keyed by short hashes), ADR-011.
+
+Closed without doing: tolerant facts (c329ba7d) count unparseable_lines and newer_kinds; the rest can come back.

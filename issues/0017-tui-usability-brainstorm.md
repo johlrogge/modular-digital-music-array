@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # TUI usability brainstorm: keybindings, focus, contextual help, command palette
@@ -14,3 +14,5 @@ Joakim's notes from the 0.19.0 release window. Brainstorm first; done is a redes
 - Every keybinding action should also be reachable from the `:` command palette.
 
 Helix and Kakoune conventions are the nearest reference.
+
+Closed without doing: untouched since 0.19; the TUI is not the direction (console plus remote).

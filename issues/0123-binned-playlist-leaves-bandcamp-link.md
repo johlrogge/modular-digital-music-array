@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Binning or deleting a linked playlist leaves an orphan Bandcamp link
@@ -12,3 +12,5 @@ After a linked local playlist is binned and purged, its entry stays in mdma-band
 Worse (comment, stage2, 2026-11-19): a new playlist with the binned one's name (`chill-openers`) picked up the old link and base, and sync treated every base item as a local deletion.
 
 Done when bin parks the link with the bin entry, restore brings it back and purge drops it; an orphan link counts as unlinked; there is an Unlink action (source request, console route, button); and linking always resets the base. A fix was in progress on `feature/bandcamp-playlist-picker` at the time of the comment. Stage2 had two orphan links then: picker-test to soft-meditation, heavier to heavier.
+
+Done: 54906da3 (prune orphans, unlink, fresh base). The lasting design is ROADMAP Priority 19.

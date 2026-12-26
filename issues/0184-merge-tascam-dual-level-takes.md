@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Recordings: merge Tascam dual-level takes to recover clipped peaks
@@ -14,3 +14,5 @@ Joakim's idea (2026-12-05): the DR-40X's dual mode writes a second copy of a tak
 - Normalize only up, never down; export the merged master; the console shows how many clipped samples were recovered.
 
 Related: #177, recordings export and normalize (0.50.x). Done when there is a design and a first slice to build.
+
+Closed without doing: an idea waiting for a design; not scheduled.

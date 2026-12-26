@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Search: measure scaling at 10k and 100k tracks; consider automata for fuzzy matching
@@ -13,3 +13,5 @@ A beta tester found console search "impressively fast, much faster than iTunes" 
 2. Compare typo-tolerant and prefix matching through e.g. an FST and Levenshtein automaton (the `fst` crate's approach) with today's, on quality (typos, diacritics like "Ängarna", "&" versus "and") and cost (build time, memory, update cost).
 
 Search and ranking stay in `library_projection`. Not urgent. Done when the measurements and the comparison are reported.
+
+Closed without doing: not planned or not urgent by its own text; the decided text stays in this file.

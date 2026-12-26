@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Extensible node: optional packages chosen at provisioning, each announcing what it provides
@@ -14,3 +14,5 @@ To build on: the gateway finds sources in `/run/mdma/sources/*.sock`; its `Ident
 Design questions: a manifest per package (for example `/usr/share/mdma/capabilities.d/*.toml`), runtime registration with the gateway, or both; what a capability is; how the CLI caches them per node next to its offline replica; versioning against ADR-004's redeploy-together rule; how the beacon offers packages and how upgrades add or remove them; and authentication, eventually.
 
 Done first: an ADR, before any implementation.
+
+Done: ADR-038 §6.5 (mdma-plugin tag, Optional plugins on the Updates page). The profile half is #276.

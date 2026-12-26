@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # rekordbox import: choose BPM and key once per library track
@@ -15,3 +15,5 @@ Done when:
 - enrichment is driven from the `matched_by_hash` groups, removing the `grid_written` set and the `grid_choices[hash]` indexing;
 - BPM and key conflicts are reported like `grid-conflict`;
 - cues are decided per group too, preferring the copy that isn't an MDMA export, or reporting the differences.
+
+Closed without doing: the XML enrich path gets maintenance only (ROADMAP).

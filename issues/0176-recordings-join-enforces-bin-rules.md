@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Recordings join must enforce the bin rules (ADR-039 amendment item 9)
@@ -15,3 +15,5 @@ Done when join ships with these, each tested:
 - binning A hides everything joined into A, and purging A purges them too;
 - unjoining a binned recording is refused;
 - purge counts a take as used while any non-purged recording, joined ones included, holds it.
+
+Closed without doing: join doesn't exist; the rules are in the ADR-039 amendment, item 9.

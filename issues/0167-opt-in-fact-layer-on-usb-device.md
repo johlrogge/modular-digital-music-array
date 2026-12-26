@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Opt-in fact layer stored on the USB device itself
@@ -15,3 +15,5 @@ Joakim's idea (2026-12-02), to plan later, not part of the recordings slices: a 
 Design questions: a separate log per device merged as a layer (ADR-035) and which side is authoritative; robustness on exFAT/FAT (append-only, checksummed records tolerating a torn tail); writes from several nodes (latest-wins per key and source); a recorder formatting the card (new identity, or re-adopt by content); space on small sticks and whether firmware such as the DR-40X tolerates the directory; and how it relates to label-associated stick sync and the recordings join.
 
 Done when there is a plan (and ADR) answering these.
+
+Closed without doing: an idea waiting for a design; not scheduled.

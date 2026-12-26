@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # /var/log/<svc> missing on a fresh image: INSTALL post hook may not run in the chroot
@@ -11,3 +11,5 @@ On a freshly flashed beacon SD card, `/var/log/beacon` did not exist on first bo
 Hypotheses: xbps-install in the void-mklive chroot skips INSTALL post hooks; the mkdir failed silently; or something undid it later. Workaround: `mkdir -p /var/log/beacon` after first boot.
 
 Next step: on a fresh flash, check whether all 8 services lack their log directory or only some. Done when every service's log directory exists on first boot of a fresh image.
+
+Closed without doing: not seen again in later flashes; feature/beacon-profiles makes each INSTALL create its log dir.

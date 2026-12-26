@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Finer BPM precision; import rekordbox grids from a USB stick's ANLZ files
@@ -16,3 +16,5 @@ Plan (Joakim, 2026-12-08):
 3. Ask cdj-media for a finer tempo or exact beat times in its API (a wish issue once step 1 lands).
 
 Related: ADR-005 (rekordbox is the master for grids), #203, #247, ADR-048.
+
+Done: c672337a (nano-BPM grids) and 4b1eec14 (stick import of grids). The tempo-map half is deferred in ROADMAP.

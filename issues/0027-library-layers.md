@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Library layers: temporary and exploratory track collections
@@ -12,3 +12,5 @@ Architecture brainstorm. Layers are named groups of tracks that can be switched 
 Open questions: can a track be in several layers; is promotion a move or an extra tag; is a crate-digging track the same entity as the one later bought on bandcamp; layers as persisted facts (probably); does ytdl write to a layer by default.
 
 Done is a design settled before ytdl lands, so the main library isn't the wrong default. Related: #26 (remove a single track).
+
+Done: settled in ADR-038 (Library layers).

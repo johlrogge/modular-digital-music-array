@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # rekordbox export: CaseFoldedUri newtype with ASCII case folding
@@ -16,3 +16,5 @@ Done when:
 - tests cover short hash plus case mismatch together, a case-mismatched update in `playlist_updates`, and that the refreshed entry wins on a case mismatch.
 
 Only the rekordbox export path; other string comparisons stay as they are. Related: #23 (rekordbox export end-to-end test).
+
+Closed without doing: the rekordbox XML path gets maintenance only (ROADMAP).

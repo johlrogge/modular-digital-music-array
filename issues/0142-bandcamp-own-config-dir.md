@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Give mdma-bandcamp its own config dir; return /etc/mdma to root 0755
@@ -17,3 +17,5 @@ Done when:
 - the permission model is recorded in ADR-038 §6.5.
 
 See also #137.
+
+Closed without doing: moot while mdma has NOPASSWD sudo (#157); revisit with #157.

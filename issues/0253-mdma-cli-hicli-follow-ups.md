@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # mdma-cli: hicli follow-ups and error wording
@@ -14,3 +14,5 @@ mdma-cli is on hicli 0.7.0 (ADR-015). Wording changes need Joakim's approval, an
 - Code: split `output.rs` into `failure.rs` and move `ctx.rs`'s connect builders there; rename `resolve_tracks_or_abort`; `source check-updates` exits 1 on errors; context on bare `io::Error` `?` in `transfer.rs`; a help page per source.
 
 Gaps found in hicli become hicli issues. Done when each point is done.
+
+Closed without doing: folded into #207.

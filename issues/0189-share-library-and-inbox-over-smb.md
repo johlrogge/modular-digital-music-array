@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Share the music library and an ingest inbox as network drives for Mac
@@ -17,3 +17,5 @@ Joakim (2026-12-05): show Mac users the symlinked music library as a network dri
 - Samba must not cause playback dropouts on a Pi 5.
 
 Done when both shares work from Finder on a node, installed as a plugin.
+
+Done: 812a79e8 (mdma-share plugin).

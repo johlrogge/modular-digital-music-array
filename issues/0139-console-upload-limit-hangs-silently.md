@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Console upload: 500 MiB limit per batch, hangs silently
@@ -15,3 +15,5 @@ Done when:
 - the server streams each field to disk, limits per file (sized for long 24-bit/96 kHz AIFFs), surfaces multipart errors, and logs uploads and failures;
 - a partial batch leaves the landed files ingestable;
 - the upload view hides Bandcamp's in-flight FLACs in the inbox or labels them "from Bandcamp", and "ingest all" during a sync doesn't race Bandcamp's auto-ingest.
+
+Done: 318a40ee (one streamed PUT per file, per-file "too large").

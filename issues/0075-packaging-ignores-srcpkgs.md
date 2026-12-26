@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Packaging: create-service-package.sh ignores most of void-packages/srcpkgs
@@ -14,3 +14,5 @@ Decided (option A): `void-packages/srcpkgs/<pkg>` is the single source of truth.
 Done when, as well, `scripts/ci/verify-packages.sh` (`just pkg-verify`) runs after `pkg-build-all` and before signing and fails on a missing service dir or file, INSTALL/REMOVE differing from the srcpkg, mismatched depends, conf_files or version, or a dirty `git status --porcelain`; a static variant runs in the `test` job, and `ci-simulate` runs it too.
 
 Note: #72's comment says beacon-wifi shipped in 0.30.0, so part of this may be done; check what remains.
+
+Done: 99367f0e (--srcpkg, verify-packages.sh).

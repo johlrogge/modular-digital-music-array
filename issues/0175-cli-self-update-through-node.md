@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # CLI self-update through the node (version-matched)
@@ -16,3 +16,5 @@ Joakim's idea (2026-12-03): the CLI asks its node for a newer CLI, the node fetc
 - Trust: start with SHA256SUMS over HTTPS (signing with minisign later). Overlaps #169.
 
 Done when tests cover version comparison and the warning, a fake release server (hash mismatch refused), each platform mapping to its own asset, unknown platforms refused, the wrong binary format refused, replace in a temp dir, the non-writable hint, and a resumed download.
+
+Done: dd2c78d2 (mdma self-update).

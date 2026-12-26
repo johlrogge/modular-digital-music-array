@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Inbox: sweep folders left empty by non-audio deletes
@@ -11,3 +11,5 @@ On stage2 (develop 2e553a01, 2026-12-06): emptied inbox folders are removed only
 Options: the inbox walk removes empty subfolders older than about a minute, never the root, with an injected clock for deterministic tests (the age guard avoids racing a Finder copy); or the console shows "N folders hold only non-audio files" with a confirmed "Clean up". User files are never deleted automatically.
 
 Done when empty folders no longer linger. Not blocking 0.55.0.
+
+Closed without doing: not blocking, by its own text.

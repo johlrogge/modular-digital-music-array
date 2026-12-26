@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # polylith_check: pre-existing violations
@@ -15,3 +15,5 @@ Labels: bug
 4. All 46 bricks lack `version.workspace = true`; one mechanical commit.
 
 Done when `polylith_check` reports none of them.
+
+Closed without doing: polylith_check is in no recipe or CI.

@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Library projection follow-ups: refcount index, live cover cache, redundant retracts
@@ -15,3 +15,5 @@ Leftovers from the reviews of the read-your-writes projection (ADR-011):
 4. `catch_up_after_write` swallows read errors, so dedup can miss (doubled facts) and back-to-back replaces can lose ancestors. Propagate the error from ingest and `assert_replaces_facts`.
 
 Done when each point is fixed or split into its own issue.
+
+Done or moot: still_asserted is gone, the cover cache is rebuilt on catch-up, and the catch-up warning is documented as deliberate.

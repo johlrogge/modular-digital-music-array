@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Bandcamp sync: collection fetch returns each item three times
@@ -16,3 +16,5 @@ Also check:
 - `/bandcamp/status` reporting `downloads_active: 240` after the sync finished.
 
 Done when the collection is de-duplicated by item id, paging never refetches (with a test of overlapping pages), and the unique count is logged.
+
+Closed without doing: harmless by its own text or has a workaround; untouched.

@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Offline edits: map client time to node time when an outbox is pushed
@@ -19,3 +19,5 @@ Decided (Joakim, 2026-12-11): every sync goes through the node, and conflicts ar
 - ADR-063 precedence still decides between claimants; between two User edits the user decides.
 
 Belongs in an ADR-016 amendment when offline edits are scheduled. Related: ADR-001 amendment 2026-12-11 (b), ADR-063.
+
+Closed without doing: not planned or not urgent by its own text; the decided text stays in this file.

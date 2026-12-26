@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # mdma-usb: unmount once after a marker write left the card mounted
@@ -12,3 +12,5 @@ From the slice 3a review. When `WriteMarker` answers `MarkerWritten { unmount_er
 Done when, on `LeftMounted`, the registrar sends one `Unmount` for that device and logs the result, with a test on the fake hardware.
 
 Leave unless seen on hardware: a write slower than the 30 s `ADMIN_TIMEOUT` reports `MarkerNotWritten` while admin finishes it, and a retry writes the card a second time with a new id.
+
+Closed without doing: a small refactor, untouched.

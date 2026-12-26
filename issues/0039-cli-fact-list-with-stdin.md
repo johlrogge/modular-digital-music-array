@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # CLI: rename `mdma facts <hash>` to `mdma fact list`, and read stdin
@@ -17,3 +17,5 @@ Done when:
 - the tests against `mdma facts` are updated, and a new one covers stdin.
 
 Related: #8 (mdma view end to end test).
+
+Closed without doing: the stdin half exists (mdma facts -); the rename belongs to #207.

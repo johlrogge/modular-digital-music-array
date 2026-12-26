@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 needs: [33]
 ---
 
@@ -13,3 +13,5 @@ The `v0.20.2` master push (run `26693535377`) failed in "Setup cross-compilation
 When it fires: rerun the failed jobs; if that fails twice, commit a `devenv update` and trigger again.
 
 Done when #33 (weekly devenv update) has landed and about four weekly update cycles pass without a recurrence. If that isn't enough, slim the CI devenv shell so fewer derivations depend on such patches.
+
+Closed without doing: one transient failure in 0.20.2, no recurrence logged.

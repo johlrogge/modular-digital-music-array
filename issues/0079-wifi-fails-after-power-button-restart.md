@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Wifi fails after a power-button restart (BCM43455 in a bad state, ASSOC-REJECT status 16)
@@ -14,3 +14,5 @@ Hypothesis: with the default EEPROM `POWER_OFF_ON_HALT=0` the PMIC keeps the chi
 Fix options, most root-cause first: set `POWER_OFF_ON_HALT=1` through provisioning or mdma-admin (`rpi-eeprom-config`), checking the button still wakes the board and the service-mode tooling; reload brcmfmac once at boot before wpa_supplicant; a watchdog reloading on status 16 or `TEMP-DISABLED`. Also persist wpa_supplicant's log: it logs through `vlogger` to a syslog no node runs; give its runit log service an svlogd dir (`/var/log/wpa_supplicant`).
 
 Done when, on stage, three or more short-press shutdowns and button starts each associate without help and the NVMe stays up. Related: #77 (power button), #72 (beacon wifi).
+
+Closed without doing: untouched since Nov 2; the radio and case suspicion lives in #255.

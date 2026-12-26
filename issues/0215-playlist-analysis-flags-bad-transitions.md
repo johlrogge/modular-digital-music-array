@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Opt-in playlist analysis: flag transitions that don't mix well
@@ -14,3 +14,5 @@ For each adjacent pair, check BPM within the chosen tolerance and key within the
 Shape: a pure function in `library_search` over the playlist's tracks reusing `KeyReach` and `BpmTolerance`; a console API call per playlist; an opt-in toggle in the playlist pane marking row boundaries (maybe reusing the insertion-cursor styling); preferences are the user's relative-filter settings. Later: energy flow and set roles (ROADMAP Priority 20 M8). Needs a short ADR or an ADR-062 amendment.
 
 Done when the toggle shows the flagged transitions in the console.
+
+Closed without doing: not planned or not urgent by its own text; the decided text stays in this file.

@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Restart sshd after an openssh upgrade in the update path
@@ -16,3 +16,5 @@ Done when:
 - whether the 1970 boot clock (no RTC battery?) affects sshd is checked.
 
 See #187 for the later finding that an OpenSSL downgrade alone doesn't break sshd.
+
+Closed without doing: harmless by its own text or has a workaround; untouched.

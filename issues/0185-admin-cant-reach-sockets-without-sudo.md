@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Admin user can't reach MDMA sockets on the node without sudo
@@ -11,3 +11,5 @@ On stage2 (2026-12-05) the service sockets are `srwxr-xr-x mdma:mdma` (`/run/mdm
 Options: group-writable sockets (0770) with an `mdma` group that provisioning adds admin to; or keep it and document that local use goes through sudo or the gateway on 5555.
 
 Done when this is decided, before covers sweep and on-node recording are used on prod, and built or documented accordingly.
+
+Closed without doing: sudo works.

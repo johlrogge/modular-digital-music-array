@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Packages can start service jobs on install (e.g. a spectrum backfill)
@@ -12,3 +12,5 @@ Joakim (2026-12-17): a package update that adds derived data (today spectrum fil
 Open: how a package declares a job (xbps post-install hook, or a marker the service picks up at startup). The job runs on the identity lane with its normal pacing and free-space refusal, never on the install path, and is idempotent.
 
 Not planned yet; until then the CLI backfill is the way (beat grid editor slice 1c-3). Done when an update that adds derived data starts its own backfill.
+
+Closed without doing: not planned or not urgent by its own text; the decided text stays in this file.

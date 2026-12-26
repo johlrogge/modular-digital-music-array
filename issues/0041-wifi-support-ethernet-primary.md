@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # Wifi: credentials at provisioning, ethernet primary with wifi fallback
@@ -18,3 +18,5 @@ Phase 1, provisioning still over ethernet:
 Done when a Pi provisioned with wifi routes over eth0 with the cable in, is found over mDNS with console and gateway reachable when it's pulled, and prefers eth0 again when it's replugged.
 
 Phase 2, provisioning without ethernet through an access point (`welcome-to-mdma`, hostapd), is a separate issue later. Wifi changes after provisioning belong on the console's admin page.
+
+Done: 5fe26349 (phase 1). Phase 2 was declared a separate issue.

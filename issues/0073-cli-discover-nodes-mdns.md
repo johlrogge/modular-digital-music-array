@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 ---
 
 # CLI: discover MDMA nodes over mDNS/DNS-SD and remember the chosen one
@@ -18,3 +18,5 @@ The CLI should work right after download, without `MDMA_NODE`: find nodes on the
 Phases: A, the avahi file and identity request; B, `node_discovery` and the CLI; C, the beacon also publishes `_mdma-beacon._tcp` on port 80 with TXT `kind=beacon` and `id=<installed hostname>` when #72's read-only root is available, keeping the hostname `welcome-to-mdma` (several beacons on one network are not supported, so no renaming); D, the TUI uses `node_discovery`.
 
 Joakim verifies on macOS (expect the Local Network prompt). Phase A needed packaging to ship the gateway's `REMOVE` and `depends="avahi"` (#75).
+
+Done: 1205aa20 (node_discovery, _mdma._tcp in the gateway run script).
