@@ -336,6 +336,25 @@ test("the panel draws 60 rows at first, and the rest when the end of the list co
   queued([]);
 });
 
+test("a change of the key notation alone draws the Key cells anew, in the new notation", () => {
+  const t = core.store.tracks.get(A)!;
+  const was = core.getKeyNotation();
+  core.store.tracks.set(A, { ...t, key: { musical: "A minor", camelot: "8A", open_key: "1m" } });
+  try {
+    core.setKeyNotation("camelot");
+    queued([A, B]);
+    const cell = () => rowAt(0)!.querySelector('[data-col="key"]')!.textContent;
+    const before = cell();
+    core.setKeyNotation("musical"); // the notation event, and nothing else
+    doc.animate();
+    assertEquals([before, cell()], ["8A", "A minor"]);
+  } finally {
+    core.store.tracks.set(A, t);
+    core.setKeyNotation(was);
+    doc.animate();
+  }
+});
+
 test("a marks event draws the heart anew", () => {
   queued([A, B]);
   const heart = () => rowAt(0)!.querySelector(".heart-btn")!.classList.contains("on");
