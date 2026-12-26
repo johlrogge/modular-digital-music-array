@@ -182,7 +182,7 @@ export function init() {
         key: KEY,
         placeholder: "Filter Up next",
         fetch: matchSet,
-        render: (state) => upNext.narrow(narrowOf(state)),
+        render: (state) => upNext.dispatch({ type: "narrowed", narrow: narrowOf(state) }),
       });
       root.appendChild(view.el);
       root.appendChild(box);

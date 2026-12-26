@@ -579,7 +579,7 @@ function viewMounted(queue: string[]) {
     while (frames.length) frames.splice(0).forEach((f) => f());
   };
   frame();
-  return { doc, box, root, frame, pending: () => frames.length, menus, asked, kept };
+  return { doc, box, root, frame, menus, asked, kept };
 }
 
 Deno.test("a narrowed row's menu opens at its own row, found by its queue index", () => {
@@ -602,18 +602,6 @@ Deno.test("a menu asked for before Up next's change is drawn opens at the row th
   v.root.dispatch({ type: "synced", ...synced([C, A, B]) }); // B is at 2 now; the page still shows it at 1
   bMenu.click();
   assertEquals(v.menus, ["1"]);
-});
-
-Deno.test("the narrowing the view was told last, told again, asks for no draw; another one draws it", () => {
-  const v = viewMounted([A, B]);
-  const set = new Set([A]);
-  v.root.narrow({ kind: "all" });
-  const unchanged = v.pending();
-  v.root.narrow({ kind: "matched", set });
-  const changed = v.pending();
-  v.frame();
-  v.root.narrow({ kind: "matched", set });
-  assertEquals([unchanged, changed, v.pending(), v.box.querySelectorAll(".trow").length], [0, 1, 0, 1]);
 });
 
 Deno.test("the view's Show all clears the narrowing; a stopped view draws nothing and takes no action after", () => {

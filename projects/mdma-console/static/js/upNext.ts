@@ -872,24 +872,12 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
   return mounted(box, synced, widths, world, "panel", panelView).dispatch;
 }
 
-/**
- * Runs the `#/queue` view on `box` from `synced`; feed it with the dispatch it returns, tell it the
- * narrowing with `narrow`, and stop it as the route ends. `narrow` dispatches only a narrowing other than
- * the one it was given last: every dispatch asks utsikt for a draw, and narrow.js tells the same answer
- * again on each refresh (a new catalogue), after the view's first draw maybe.
- */
+/** Runs the `#/queue` view on `box` from `synced`; feed it with the dispatch it returns, and stop it as the route ends. */
 export function upNextView(
   box: HTMLElement,
   synced: Synced,
   widths: Readonly<Record<string, number>>,
   world: ViewWorld,
-): { dispatch: Dispatch<ViewAction>; narrow: (narrow: Narrow) => void; stop: () => void } {
-  const root = mounted(box, synced, widths, world, "view", queueView);
-  let told = ALL;
-  const narrow = (n: Narrow) => {
-    if (sameNarrow(told, n)) return;
-    told = n;
-    root.dispatch({ type: "narrowed", narrow: n });
-  };
-  return { ...root, narrow };
+): { dispatch: Dispatch<ViewAction>; stop: () => void } {
+  return mounted(box, synced, widths, world, "view", queueView);
 }
