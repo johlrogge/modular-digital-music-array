@@ -257,21 +257,20 @@ test("a play that starts reloads Recently played; a player event with the same p
 
 test("a drag held near the window's bottom scrolls the page, and the row lands under the pointer after the scroll", async () => {
   const page = doc.viewport;
-  Object.assign(page, { innerHeight: 200, pageHeight: 1000 });
+  Object.assign(page, { innerHeight: 180, pageHeight: 1000 });
   try {
     queued([A, B, C, D]);
-    for (const li of qview().querySelectorAll("li")) li.rect = { x: 0, y: 0, width: 300, height: 60 };
     node.answers[EDIT] = { status: 200, body: { queue: [B, C, D, A], previous: [A, B, C, D] } };
     const handle = rowAt(0).closest("li")!.querySelector(".handle")!;
     const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
     handle.pointer("pointerdown", mouse(30));
     doc.animate(); // the drag is drawn: the view autoscrolls the page, and hears where the pointer goes
-    handle.pointer("pointermove", mouse(199)); // to 199 alone, A lands after C (middle 150), not D (210)
+    handle.pointer("pointermove", mouse(179)); // 149px alone is 2.48 rows of 60px: A would land after C, not D
     doc.animate();
     doc.tick();
     doc.animate();
     const scrolled = page.scrollY;
-    handle.pointer("pointerup", mouse(199));
+    handle.pointer("pointerup", mouse(179));
     await settle();
     doc.animate();
     assertEquals([scrolled > 11, edits()], [true, [{ expect: [A, B, C, D], queue: [B, C, D, A] }]]);
@@ -385,16 +384,101 @@ test("a player event and a row removed above keep the view's focused row, and as
   );
 });
 
-test("End focuses the view's last drawn row, drawing no more; Down from it draws the next page and focuses its first row", () => {
-  queued(Array.from({ length: 130 }, (_, i) => [A, B, C, D][i % 4]!));
-  rowAt(0).focus();
+/** The window `innerHeight` px high, scrolled to `y`, while `fn` runs; the frame after each is run, and what it tells drawn. */
+async function inWindow(innerHeight: number, fn: (scroll: (y: number) => void) => void | Promise<void>): Promise<void> {
+  const page = doc.viewport;
+  const drawn = () => {
+    doc.tick();
+    doc.animate();
+  };
+  Object.assign(page, { pageHeight: 1e9 });
+  page.resize(innerHeight);
+  drawn();
+  try {
+    await fn((y) => {
+      page.scrollTo(0, y);
+      drawn();
+    });
+  } finally {
+    page.scrollTo(0, 0);
+    page.resize(0);
+    drawn();
+    Object.assign(page, { pageHeight: Infinity });
+  }
+}
+
+/** The `data-at` of the rows drawn in `el`, as runs: [first, last] of each. */
+function runsIn(el: El): [number, number][] {
+  const out: [number, number][] = [];
+  for (const li of el.querySelectorAll("li[data-at]")) {
+    const at = Number(li.dataset.at);
+    const last = out.at(-1);
+    if (last && last[1] === at - 1) last[1] = at;
+    else out.push([at, at]);
+  }
+  return out;
+}
+
+test("End on 10,000 rows of the view focuses the last one as the draw creates it, after a gap; Home the first, PageDown a page on", async () => {
+  await inWindow(600, () => {
+    queued(Array.from({ length: 10000 }, (_, i) => [A, B, C, D][i % 4]!));
+    doc.tick(); // the new list tells what the window shows of it
+    doc.animate();
+    rowAt(0).focus();
+    doc.animate();
+    doc.press("End");
+    doc.animate();
+    const end = [runsIn(qview()), doc.activeElement === rowAt(9999), rowAt(9999).focusCalls.length, rowAt(9999).scrolls.length];
+    doc.press("Home");
+    doc.animate();
+    doc.press("PageDown"); // 600px of 60px rows: a page is 9
+    doc.animate();
+    assertEquals([end, doc.activeElement === rowAt(9), rowAt(9).focusCalls.length], [[[[0, 13], [9999, 9999]], true, 1, 1], true, 1]);
+  });
+});
+
+test("a drag held at the window's bottom scrolls the page across rows not drawn, keeps its row and pointer, and lands as far as the page went", async () => {
+  await inWindow(600, async () => {
+    queued([D, ...Array.from({ length: 999 }, (_, i) => [A, B, C][i % 3]!)]);
+    doc.tick();
+    doc.animate();
+    const li = rowAt(0).closest("li")!;
+    const handle = li.querySelector(".handle")!;
+    const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
+    handle.pointer("pointerdown", mouse(30));
+    doc.animate();
+    handle.pointer("pointermove", mouse(599));
+    for (let i = 0; i < 100; i++) {
+      doc.tick();
+      doc.animate();
+    }
+    const scrolled = doc.viewport.scrollY;
+    const during = [runsIn(qview())[0], runsIn(qview()).at(-1)![0] > 20, rowAt(0).closest("li") === li, li.classList.contains("dragging"), handle.captured];
+    handle.pointer("pointerup", mouse(599));
+    await settle();
+    doc.animate();
+    const moved = edits()[0] as { expect: string[]; queue: string[] };
+    assertEquals([scrolled > 600, during, moved.queue.indexOf(D)], [true, [[0, 0], true, true, true, 9], Math.round((569 + scrolled) / 60)]);
+  });
+});
+
+test("Up next and Recently played are windowed on one page, each by what the window shows of its own list", async () => {
+  const fifty = Array.from({ length: 50 }, (_, i) => ({ hash: [A, B, C, D][i % 4]!, at_ms: 1000 - i }));
+  node.answers[HISTORY] = { status: 200, body: { plays: fifty, next: null } };
+  go("#/settings");
+  go("#/queue");
+  await settle();
   doc.animate();
-  doc.press("End");
-  doc.animate();
-  const end = [rows().length, doc.activeElement === rowAt(59), rowAt(59).scrolls.length];
-  doc.press("ArrowDown");
-  doc.animate();
-  assertEquals([end, rows().length, doc.activeElement === rowAt(60), rowAt(60).scrolls.length], [[60, true, 1], 120, true, 1]);
+  await inWindow(600, (scroll) => {
+    queued(Array.from({ length: 1000 }, (_, i) => [A, B, C, D][i % 4]!));
+    // Where each list is on the page: Up next's 1,000 rows of 60px from 100, Recently played's from 60,200.
+    qview().querySelector("ul.trows")!.rect = { x: 0, y: 100, width: 300, height: 60000 };
+    history().querySelector("ul.trows")!.rect = { x: 0, y: 60200, width: 300, height: 3000 };
+    scroll(30100); // Up next's 500th row at the top
+    const middle = [runsIn(qview()), runsIn(history())];
+    scroll(60200 + 600); // Recently played's 10th row at the top
+    assertEquals([middle, runsIn(qview()), runsIn(history())], [[[[496, 513]], [[0, 13]]], [[986, 999]], [[6, 23]]]);
+  });
 });
 
 /* ------------------------------------------------------------ Recently played on utsikt (#274 S3.1) */
@@ -440,16 +524,19 @@ test("More loads Recently played's next 50 plays after the last one shown, and t
   go("#/queue");
   await settle();
   doc.animate();
-  const before = played().length;
-  const more = () => history().querySelector(".more-history")!;
-  const path = "/api/history?limit=50&before=951&before_hash=" + encodeURIComponent(B);
-  node.answers["GET " + path] = { status: 200, body: { plays: [{ hash: C, at_ms: 5 }], next: null } };
-  const label = more().textContent;
-  more().click();
-  await settle();
-  doc.animate();
-  assertEquals(
-    [before, label, node.sent.filter((s) => s.path === path).length, played().length, played().at(-1)!.slice(0, 2), history().querySelector(".more-history")],
-    [50, "More", 1, 51, ["50", C], null],
-  );
+  // A window that shows every row: the list draws them all.
+  await inWindow(4000, async () => {
+    const before = played().length;
+    const more = () => history().querySelector(".more-history")!;
+    const path = "/api/history?limit=50&before=951&before_hash=" + encodeURIComponent(B);
+    node.answers["GET " + path] = { status: 200, body: { plays: [{ hash: C, at_ms: 5 }], next: null } };
+    const label = more().textContent;
+    more().click();
+    await settle();
+    doc.animate();
+    assertEquals(
+      [before, label, node.sent.filter((s) => s.path === path).length, played().length, played().at(-1)!.slice(0, 2), history().querySelector(".more-history")],
+      [50, "More", 1, 51, ["50", C], null],
+    );
+  });
 });

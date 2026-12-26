@@ -28,8 +28,18 @@ doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }
 
 const core = await import("../static/js/core.js");
 const { trackList } = await import("../static/js/trackList.js");
+const { PAGE_KEYS, ROW_KEYS } = await import("../static/js/lists.js");
 const { columnsFor, visibleColumns, actionsPxFor, isCompact } = await import("../static/js/trackListLogic.js");
-const { trackRow, rowIn, rowKeys, stableRow, swipeBegan, unavailableIn } = await import("../static/js/trackRow.ts");
+const { trackRow, rowIn, stableRow, swipeBegan, unavailableIn } = await import("../static/js/trackRow.ts");
+const { listInitial, listUpdate } = await import("../static/js/trackListView.ts");
+
+/** The keys a list of `items` gives its rows, read from the rows of a list model (trackListView.ts) that draws them all. */
+function rowKeys(items: readonly (string | { token: string; reason: string })[]): string[] {
+  const kind = { listId: "playlist", sub: "artist", number: "line", end: "none", markCurrent: false, quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" }, order: { kind: "own", reorder: false }, scrolls: "page" } as const;
+  const source = { items, player: IDLE, tracks: core.store.tracks, macros: [], notation: "camelot", now: 0 };
+  const all = listUpdate(listInitial(source, {}, kind, 16), { type: "seen", top: 0, height: 60 * items.length }).state;
+  return all.rows.map((r) => r.key);
+}
 type RowIn = import("../static/js/trackRow.ts").RowIn;
 type ListCtx = import("../static/js/trackRow.ts").ListCtx;
 type RowAct = import("../static/js/trackRow.ts").RowAct;
@@ -215,13 +225,17 @@ function shape(e: FakeElement): Shape {
 }
 
 /**
- * The DOM row's shape with what the differences change: hidden cells left out, and a button's type said
- * (utsikt requires it). The busy button's inline opacity is not in a shape: inlineStyles checks it.
+ * The DOM row's shape with what the differences change: hidden cells left out, a button's type said
+ * (utsikt requires it), and the page keys among the row's keys, since an utsikt row moves the focus a
+ * page on PageUp and PageDown where a DOM row leaves them to the browser (#274 S3.2). The busy button's
+ * inline opacity is not in a shape: inlineStyles checks it.
  */
 function approved(e: FakeElement): Shape | null {
   if (e.getAttribute("hidden") !== null && e.getAttribute("data-col") !== null) return null;
   const s = shape(e);
-  const attrs = e.tag === "button" ? Object.fromEntries(Object.entries({ ...s.attrs, type: "button" }).sort(([a], [b]) => a.localeCompare(b))) : s.attrs;
+  const keys = s.attrs["aria-keyshortcuts"];
+  const paged = keys === undefined ? s.attrs : { ...s.attrs, "aria-keyshortcuts": keys.replace(ROW_KEYS, ROW_KEYS + " " + PAGE_KEYS) };
+  const attrs = e.tag === "button" ? Object.fromEntries(Object.entries({ ...paged, type: "button" }).sort(([a], [b]) => a.localeCompare(b))) : paged;
   return { ...s, attrs, kids: e.children.filter((n): n is FakeElement => n instanceof FakeElement).map(approved).filter((k): k is Shape => k !== null) };
 }
 

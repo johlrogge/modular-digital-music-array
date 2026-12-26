@@ -286,7 +286,7 @@ input[type=range].slider:disabled{cursor:default;opacity:.5}
   .player .inner{max-width:none;padding:var(--s-5) var(--s-6)}
   .player .grid2{flex:1;display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:var(--s-7);min-height:0}
   .player .side{display:flex;flex-direction:column;min-height:0;background:color-mix(in srgb,var(--surface) 80%,transparent);border-radius:var(--r-md);padding:var(--s-4);box-shadow:inset 0 0 0 1px var(--line)}
-  .player .side .q-scroll{overflow:auto;flex:1}
+  .player .side .q-body{display:flex;flex-direction:column;flex:1;min-height:0}
   .player .sec .q-btn{display:none}
 }
 @media (max-width:1023px){ .player .grid2{flex:1;display:flex;flex-direction:column;min-height:0} .scrim{display:none} }
@@ -442,6 +442,16 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
    widths), and it hides the columns that do not fit with [hidden]. */
 .tlist [data-col][hidden]{display:none!important}
 .trows{list-style:none;margin:0;padding:0;position:relative}
+/* A windowed list (trackListView.ts, utsikt's "Long lists"): every row is --row high (trackListLogic.js rowPx, one
+   height per layout, from the root font size), and a gap holds the place of the rows not drawn. The row fills its li,
+   and its focus ring is drawn inside it, which the li would clip. */
+.trows.windowed > li{height:var(--row);box-sizing:border-box;overflow:hidden}
+.trows.windowed > li > .trow{height:100%;box-sizing:border-box}
+.trows.windowed > li > .trow:focus-visible{outline-offset:-2px}
+.trows > li.gap{height:var(--height)}
+/* A list that scrolls itself (the full player's Up next): its rows scroll in the height left to them, the foot under them. */
+.tlist.scrolls{display:flex;flex-direction:column;flex:0 1 auto;min-height:0}
+.tlist.scrolls > .trows{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 .tlist-drop{position:absolute;left:0;right:0;height:2px;margin-top:-1px;background:var(--accent-strong);pointer-events:none;z-index:6}
 .tlist.has-handle .trow{grid-template-columns:auto auto minmax(0,1fr) auto}
 .trow .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;white-space:normal;overflow-wrap:anywhere}
@@ -471,7 +481,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .trows > li.drop{box-shadow:0 -2px 0 var(--accent-strong)}
 .trows > li.dragging ~ li.drop{box-shadow:0 2px 0 var(--accent-strong)}
 .trows > li.dragging.drop{box-shadow:none}
-/* Up next's panel root (upNext.ts) draws its own scroller, so the root itself takes no box. */
+/* Up next's panel root (upNext.ts) draws its own box (.q-body), so the root itself takes none. */
 .q-panel{display:contents}
 .thead{display:none}
 .heart-btn{display:none}
@@ -571,7 +581,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .npbar .pp:disabled,.npbar [data-next]:disabled,.player [data-next]:disabled{opacity:.4;cursor:default}
 .player .pp:disabled{opacity:.5;cursor:default}
 /* == queue == */
-.side .q-scroll .empty{padding:var(--s-5) var(--s-2)}
+.side .q-body .empty{padding:var(--s-5) var(--s-2)}
 /* == lists == */
 /* == narrow == */
 /* == collections == */

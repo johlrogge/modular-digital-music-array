@@ -325,15 +325,45 @@ test("a queue event's sync and draw read as much of Up next at 10,000 songs as a
   assertEquals(big, small);
 });
 
-test("the panel draws 60 rows at first, and the rest when the end of the list comes into view", () => {
-  const many = Array.from({ length: 61 }, (_, i) => [A, B, C, D][i % 4]!);
-  queued(many);
-  const foot = panel.querySelector(".loadmore")!;
-  assertEquals([panel.querySelectorAll("li").length, foot.textContent], [60, "Showing 60 of 61 · loading more…"]);
-  doc.show(foot);
+test("the panel's list draws the rows its height shows and 4 beyond, the count under them, and its own scroll draws the rows it comes to", () => {
+  queued(Array.from({ length: 1000 }, (_, i) => [A, B, C, D][i % 4]!));
+  const ul = panel.querySelector("ul.trows")!;
+  const drawn = () => panel.querySelectorAll("li[data-at]").map((li) => Number(li.dataset.at));
+  const scroll = (top: number) => {
+    ul.scrollTop = top;
+    ul.fire("scroll");
+    doc.animate();
+  };
+  Object.assign(ul, { scrollHeight: 60000, clientHeight: 600 });
+  doc.resize(ul, { width: 300, height: 600 }); // the panel's layout gives the list its height
   doc.animate();
-  assertEquals([panel.querySelectorAll("li").length, panel.querySelector(".loadmore")!.textContent], [61, "61 tracks"]);
-  queued([]);
+  try {
+    // 60px rows (the panel is not measured here, so not compact): 10 seen, 4 more below.
+    assertEquals([drawn(), panel.querySelector(".loadmore")!.textContent], [Array.from({ length: 14 }, (_, i) => i), "1000 tracks"]);
+    rowAt(1)!.focus(); // the Tab stop, kept drawn wherever the list scrolls
+    doc.animate();
+    scroll(60000);
+    assertEquals([drawn(), doc.activeElement === rowAt(1)], [[1, ...Array.from({ length: 14 }, (_, i) => 986 + i)], true]);
+  } finally {
+    scroll(0);
+    doc.resize(ul, { width: 0, height: 0 });
+    doc.animate();
+    queued([]);
+  }
+});
+
+test("a DOM list leaves PageUp and PageDown to the browser, to scroll: rowNav steps on none of them", () => {
+  const rows = [0, 1, 2].map((i) => doc.el("div", { class: "trow", tabindex: i ? "-1" : "0" }));
+  const list = doc.el("ul", { class: "trows" }, ...rows.map((r) => doc.el("li", {}, r)));
+  doc.body.append(list);
+  try {
+    rows[0]!.focus();
+    const keys = ["PageDown", "PageUp"].map((key) => doc.press(key).defaultPrevented);
+    const end = doc.press("End").defaultPrevented; // the keys it does take
+    assertEquals([keys, end, doc.activeElement === rows[2]], [[false, false], true, true]);
+  } finally {
+    list.remove();
+  }
 });
 
 test("a change of the key notation alone draws the Key cells anew, in the new notation", () => {
@@ -588,12 +618,6 @@ test("a swipe can start on a row's button: past the slop the row takes the finge
 
 /* ------------------------------------------------------------ drag to reorder */
 
-/** Up next is `hashes`, drawn, and each row's li is 60px tall, as a drag reads it when it begins. */
-function queuedTall(hashes: string[]): void {
-  queued(hashes);
-  for (const li of panel.querySelectorAll("li")) li.rect = { x: 0, y: 0, width: 300, height: 60 };
-}
-
 const handleAt = (at: number) => rowAt(at)!.closest("li")!.querySelector(".handle")!;
 const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
 /** Each row's li classes, in order: where the drag is and where it would land. */
@@ -601,12 +625,12 @@ const marks = () => panel.querySelectorAll("li").map((li) => li.getAttribute("cl
 
 test("a drag on a row's handle shows where it lands, and letting go moves it there through the edit route", async () => {
   await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
-    queuedTall([A, B, C]);
+    queued([A, B, C]);
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
     doc.animate();
     assertEquals([handle.captured, marks()], [9, ["dragging drop", "", ""]]); // where it began, it lands on itself: no line
-    handle.pointer("pointermove", mouse(160)); // past the middles of B (90) and C (150)
+    handle.pointer("pointermove", mouse(160)); // 130px down: two 60px rows, to the nearest
     doc.animate();
     assertEquals(marks(), ["dragging", "", "drop"]);
     handle.pointer("pointerup", mouse(160));
@@ -619,7 +643,7 @@ test("a drag on a row's handle shows where it lands, and letting go moves it the
 
 test("Esc cancels a drag: nothing moves, and the pointer's letting go does nothing more", async () => {
   await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
-    queuedTall([A, B, C]);
+    queued([A, B, C]);
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
     handle.pointer("pointermove", mouse(160));
@@ -636,7 +660,7 @@ test("Esc cancels a drag: nothing moves, and the pointer's letting go does nothi
 
 test("a drag the browser takes (pointercancel), or one let go where it began, moves nothing", async () => {
   await withNode({ status: 200, body: { queue: [B, C, A], previous: [A, B, C] } }, async (node) => {
-    queuedTall([A, B, C]);
+    queued([A, B, C]);
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
     handle.pointer("pointermove", mouse(160));
@@ -653,7 +677,7 @@ test("a drag the browser takes (pointercancel), or one let go where it began, mo
 
 test("a drag the node refuses is said, and the rows stay as they were", async () => {
   await withNode({ status: 409, body: { error: "stale", queue: [A, B, C] } }, async (node) => {
-    queuedTall([A, B, C]);
+    queued([A, B, C]);
     const handle = handleAt(2);
     handle.pointer("pointerdown", mouse(150));
     handle.pointer("pointermove", mouse(20));
@@ -667,7 +691,7 @@ test("a drag the node refuses is said, and the rows stay as they were", async ()
 
 test("the click after a drag opens no menu, and only the main button drags", async () => {
   await withNode({ status: 200, body: { queue: [B, A, C], previous: [A, B, C] } }, async (node) => {
-    queuedTall([A, B, C]);
+    queued([A, B, C]);
     const handle = handleAt(0);
     handle.pointer("pointerdown", { ...mouse(30), button: 2 });
     assertEquals([handle.captured, marks()], [null, ["", "", ""]]);
@@ -684,7 +708,7 @@ test("the click after a drag opens no menu, and only the main button drags", asy
 
 test("a single song does not drag: its handle is off and captures nothing", async () => {
   await withNode({ status: 200, body: { queue: [A], previous: [A] } }, async (node) => {
-    queuedTall([A]);
+    queued([A]);
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
     handle.pointer("pointermove", mouse(200));
@@ -694,20 +718,21 @@ test("a single song does not drag: its handle is off and captures nothing", asyn
   });
 });
 
-test("near the panel's bottom a drag scrolls it, and the row lands as far as the scroll took it", async () => {
+test("near the bottom of the panel's list a drag scrolls the list, and the row lands as far as the scroll took it", async () => {
   await withNode({ status: 200, body: { queue: [B, C, D, A], previous: [A, B, C, D] } }, async (node) => {
-    queuedTall([A, B, C, D]);
-    const scroller = panel.querySelector(".q-scroll")!;
-    Object.assign(scroller, { rect: { x: 0, y: 0, width: 300, height: 200 }, scrollHeight: 1000, clientHeight: 200 });
+    queued([A, B, C, D]);
+    // The list is the panel's scroller (its own height, from the panel's layout).
+    const scroller = panel.querySelector("ul.trows")!;
+    Object.assign(scroller, { rect: { x: 0, y: 0, width: 300, height: 180 }, scrollHeight: 1000, clientHeight: 180 });
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
     doc.animate(); // the drag is drawn: the list now autoscrolls, and hears where the pointer goes
-    handle.pointer("pointermove", mouse(199)); // to 199 alone, it lands after C (150), not D (210)
+    handle.pointer("pointermove", mouse(179)); // 149px alone is 2.48 rows of 60px: it would land after C, not D
     doc.animate();
     doc.tick();
     doc.animate();
     const scrolled = scroller.scrollTop as number;
-    handle.pointer("pointerup", mouse(199));
+    handle.pointer("pointerup", mouse(179));
     await settle();
     doc.animate();
     assertEquals([scrolled > 11, edits(node)], [true, [{ expect: [A, B, C, D], queue: [B, C, D, A] }]]);

@@ -37,6 +37,7 @@ function mounted(first: Source) {
     },
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
     load: (op) => loads.push(op),
   });
   const frame = () => {
