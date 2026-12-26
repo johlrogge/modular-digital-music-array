@@ -12,8 +12,8 @@
 // <node> is reached at <address>, the one its ssh config gives (scripts/deploy/node-address.sh, run by
 // the recipe; address.ts): Deno and Chromium speak only to that, over plain HTTP.
 import { altKey, type Page } from "./cdp.ts";
-import { args, cli, label, option, session, waitForApp } from "./cli.ts";
-import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
+import { args, cli, label, openConsole, option, session } from "./cli.ts";
+import { type Drawn, type EditAnswer, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
 import { connect } from "./address.ts";
 import { compare, type DrawnRow, type Hash, places, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
@@ -32,11 +32,7 @@ const LATE_EDIT_MS = CALL_TIMEOUT_MS + 30_000;
  */
 async function pageDriver(page: Page, origin: string, cpuThrottle: number): Promise<Driver> {
   const call = <T>(expr: string) => page.evaluate<T>("window.__upnext." + expr);
-  if (cpuThrottle !== 1) await page.send("Emulation.setCPUThrottlingRate", { rate: cpuThrottle });
-  await page.send("Page.enable");
-  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: "(" + String(installGate) + ")()" });
-  await page.send("Page.navigate", { url: origin + "/#/queue" });
-  await waitForApp(page);
+  await openConsole(page, origin + "/#/queue", cpuThrottle);
   await page.evaluate("(" + String(installProbe) + ")(" + args(places()) + ")");
   return {
     ready: (q, c) => call<{ asset: string }>("ready(" + args(q, c) + ")").then((r) => r.asset),

@@ -1019,11 +1019,19 @@ export function mountList<S extends ListState, A extends Tagged, E>(
   let gone = false;
   let drawn: Drawn | null = null;
   let draw: ((views: View<A>[]) => void) | null = null;
-  const dispatch = start({ init: app.init, update: app.update, view: (s: S) => ((drawn = s), app.view(s)) }, {
+  // utsikt draws after every action, and measures a list in the page in the frame after every draw. An
+  // action whose update keeps the state, such as a place told that draws the same rows, draws nothing:
+  // else a list that moves under the window (the view's entrance fade) is drawn and measured each frame.
+  const dispatch = start<S, A, E, S>({ init: app.init, update: app.update, view: (s) => s }, {
     mount: (dispatch) => {
       const d = renderer(box, world.doc, (action: A) => gone || dispatch(action));
       draw = d;
-      return (views) => gone || d(views);
+      return (s) => {
+        // Drawn only once the draw ended: one that threw is tried again by the next action (ui/app.ts).
+        if (gone || s === drawn) return;
+        d(app.view(s));
+        drawn = s;
+      };
     },
     schedule: world.schedule,
     report: world.report,
