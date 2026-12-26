@@ -1,17 +1,17 @@
 // Home and Library views. Library has the tabs Tracks / Albums / Artists / Playlists; only Tracks
 // is fully built here, the other tabs show a plain card grid that the browsing phase replaces.
-// lists.js and narrow.js supply the cards and the narrowing bar; the Tracks tab's rows are a root of
-// the track list model on utsikt (libraryTracks.ts, #274 S3.3), fed from here.
+// lists.js and narrow.js supply the cards and the narrowing bar; the Tracks tab's rows are a pane of
+// rowPane.ts under this page's bar (libraryTracks.ts, #274 S3.3), and so is Marked's list.
 import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, albumHref, enc, plural } from "./core.js";
 import { greeting } from "./format.js";
 import { art } from "./art.js";
-import { groupAlbums, groupArtists, sortTracks, sortKeyOf, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
+import { groupAlbums, groupArtists, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
-import { narrowedTracks, redrawList } from "./trackList.js";
+import { redrawList } from "./trackList.js";
+import { catalogueRefresh, narrowedRows, rowPane } from "./rowPane.js";
 import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY } from "./narrow.js";
-import { narrowOf, shownItems } from "./trackListView.js";
-import { LIBRARY_ID, libraryNote, libraryTracks } from "./libraryTracks.js";
-import { keptWidths, rowSource, world } from "./rowWorld.js";
+import { narrowOf, pageKind } from "./trackListView.js";
+import { LIBRARY_KIND, libraryNote, NO_MATCHES_NOTE, NO_MUSIC_NOTE } from "./libraryTracks.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
 import { mountHomeNav } from "./navUi.js";
@@ -99,57 +99,19 @@ function viewLibrary(root, params, query) {
   const region = h("div");
 
   /**
-   * The Tracks tab's rows (libraryTracks.ts), mounted at the bar's first answer so that a narrowing kept
-   * from before draws narrowed at once; null until then, and on the other tabs.
+   * The Tracks tab's rows (rowPane.ts, libraryTracks.ts), under this page's bar: the catalogue in the
+   * store's sort, and the bulk bar over the rows shown while narrowed. Null on the other tabs.
    */
-  let tracksRoot = null;
-  /** The bulk bar's place, above the rows: it acts on the rows shown, while narrowed. */
-  const bulk = h("div");
-  /**
-   * The catalogue's hashes in the store's sort, what they were sorted from, and each track's sort key as
-   * it was sorted (`keys`): sorted again only when the catalogue or the sort is new, or a track's key changed.
-   */
-  let sorted = { order: null, sort: null, items: [], keys: new Map() };
-  function sortedItems() {
-    if (sorted.order !== store.order || sorted.sort !== store.sort) {
-      const tracks = sortTracks(catalogue(), store.sort.by, store.sort.dir);
-      const key = sortKeyOf(store.sort.by);
-      sorted = { order: store.order, sort: store.sort, items: tracks.map((t) => t.hash), keys: new Map(tracks.map((t) => [t.hash, key(t)])) };
-    }
-    return sorted.items;
-  }
-  const source = () => ({ ...rowSource(), items: sortedItems() });
-  /** The Tracks tab is told of the store: the rows whose cells changed are drawn again, and nothing else. */
-  const feed = () => tracksRoot && tracksRoot.dispatch({ type: "sourced", ...source() });
-  /**
-   * A marks event: core.js put the node's copies of the `changed` tracks in the catalogue (a mark, or Set
-   * energy). One whose sort key is no longer the one it was sorted by puts the rows out of order: they are
-   * sorted again, and the bar's answer drawn again (the bulk bar acts on the rows in their order). Otherwise
-   * the rows are fed, and only the cells that changed are drawn.
-   */
-  function marked(changed) {
-    const key = sortKeyOf(store.sort.by);
-    const moved = (changed || []).some((hash) => sorted.keys.has(hash) && store.tracks.has(hash) && key(store.tracks.get(hash)) !== sorted.keys.get(hash));
-    if (!moved) return feed();
-    sorted = { ...sorted, order: null };
-    view.refresh({ keep: true });
-  }
-
-  /** The Tracks tab, for the bar's answer: the rows (fed and narrowed), and the bulk bar over the rows shown while narrowed. */
-  function drawTracks(state, ctx) {
-    const narrow = narrowOf(state, ctx, (data) => data.tracks);
-    if (tracksRoot) feed();
-    else {
-      const box = h("div");
-      region.appendChild(h("div", { class: "section", style: "margin-top:var(--s-4)" }, [bulk, box]));
-      tracksRoot = libraryTracks(box, source(), keptWidths(LIBRARY_ID), world());
-    }
-    tracksRoot.dispatch({ type: "narrowed", narrow });
-    const items = sortedItems();
-    const shown = ctx.narrowed ? shownItems(items, narrow) : null;
-    const bar = ctx.narrowed ? bulkBar((shown ? shown.map((at) => items[at]) : items).map((hash) => store.tracks.get(hash))) : null;
-    bulk.replaceChildren(...(bar ? [bar] : []));
-  }
+  const tracksPane = tab === "tracks"
+    ? rowPane({
+      kind: LIBRARY_KIND,
+      rows: { order: "sorted" },
+      empty: { missing: () => NO_MUSIC_NOTE, none: NO_MATCHES_NOTE },
+      setOf: (data) => data.tracks,
+      above: (rows, narrowed) => (narrowed ? bulkBar(rows) : null),
+    }, () => view)
+    : null;
+  if (tracksPane) region.appendChild(h("div", { class: "section", style: "margin-top:var(--s-4)" }, [tracksPane.el]));
 
   function placeholder() {
     const n = { tracks: store.order.length, albums: groupAlbums(catalogue()).length, artists: groupArtists(catalogue()).length };
@@ -186,7 +148,7 @@ function viewLibrary(root, params, query) {
     segWrap.innerHTML = "";
     segWrap.appendChild(seg);
 
-    if (tab === "tracks") return drawTracks(state, ctx);
+    if (tracksPane) return tracksPane.answer(state, ctx);
     const narrow = narrowOf(state, ctx, (data) => data.tracks);
     const empty = libraryNote({ failed: narrow.kind === "failed" ? narrow.reason : null, catalogue: store.order.length > 0, shown: counts[tab], filters: nFilters });
     redrawList(region, null, keep, () => {
@@ -230,21 +192,26 @@ function viewLibrary(root, params, query) {
   if (query.focus) setTimeout(view.focus, 60);
 
   // Same query, different data or Play now visibility: keep the scroll, and keep typing intact. The
-  // Tracks tab's rows are told of the player, the marks and the notation without a refresh: only the
-  // cells those change are drawn again. A new catalogue is a new answer (and sorted again) either way.
-  onView("tracks", () => view.refresh({ bar: !view.el.contains(document.activeElement), keep: true }));
+  // Tracks tab's pane hears the catalogue, the player, the marks and the notation itself (rowPane.ts):
+  // only the cells those change are drawn again. The grids are drawn again for a new catalogue, and for
+  // the player (a card's play button shows only while idle).
   onView("playlists", () => view.refresh({ keep: true }));
-  onView("player", () => (tab === "tracks" ? feed() : view.refresh({ keep: true })));
-  onView("marks", marked);
-  onView("notation", feed);
+  if (!tracksPane) {
+    onView("tracks", catalogueRefresh(view));
+    onView("player", () => view.refresh({ keep: true }));
+  }
 
   return () => {
     view.dispose();
-    if (tracksRoot) tracksRoot.stop();
+    if (tracksPane) tracksPane.dispose();
   };
 }
 
 /* ============================================================ marked */
+
+/** Marked as a list in its page (rowPane.ts): in the store's sort. */
+const MARKED_KIND = pageKind("marked", "artist", "none", { kind: "sorted" });
+const NOTHING_MARKED = ["Nothing marked yet", "Press M on any track, or use the heart, to like it."];
 
 /**
  * The tracks carrying marks: `#/marked/:mark?`, chips All · Liked · one per macro mark (and the
@@ -258,7 +225,9 @@ function viewMarked(root, params) {
     const all = [LIKED, ...store.macros];
     return !mark || all.includes(mark) ? all : [...all, mark];
   };
-  const pool = (m) => catalogue().filter((t) => (m ? t.marks.includes(m) : t.marks.length > 0));
+  /** Whether `t` carries the mark `m`, or any live mark for "All". */
+  const marked = (m) => (t) => (m ? t.marks.includes(m) : t.marks.length > 0);
+  const pool = (m) => catalogue().filter(marked(m));
 
   root.appendChild(backLink("#/library/tracks", "Library"));
   root.appendChild(topbar("Marked"));
@@ -273,18 +242,16 @@ function viewMarked(root, params) {
   drawChips();
   root.appendChild(chips);
 
-  const pane = narrowedTracks({
+  const pane = narrowedRows({
     key: "marked",
-    listId: "marked",
+    kind: MARKED_KIND,
     placeholder: "Filter marked tracks",
-    tracks: () => pool(mark),
-    order: "global",
-    row: { sub: "artist" },
-    empty: { missing: () => ["Nothing marked yet", "Press M on any track, or use the heart, to like it."], none: NONE },
+    rows: { order: "sorted", keep: marked(mark) },
+    empty: { missing: () => NOTHING_MARKED, none: NONE },
   });
   root.appendChild(pane.el);
 
-  // A mark changed or the catalogue came: the counts change (the pane redraws itself).
+  // A mark changed or the catalogue came: the counts change (the pane reads its tracks again itself).
   onView("marks", drawChips);
   onView("tracks", drawChips);
   return () => pane.dispose();

@@ -1,8 +1,8 @@
 // Album, artist and playlist pages. A collection page is three parts: a back link, a header
-// (collectionHeader: art, title, buttons) and a track pane (lists.js narrowedTracks: the narrowing
-// bar and the rows). collectionPage() composes them; the album and artist pages are
-// configurations of it, and so is the playlist page (playlist.js). Browsing never changes playback;
-// only Play now does. The buttons come from lists.js queueButtons. NO_MUSIC and
+// (collectionHeader: art, title, buttons) and a track pane (rowPane.ts narrowedRows: the narrowing
+// bar and the rows, a root of the track list model). collectionPage() composes them; the album and
+// artist pages are configurations of it, and so is the playlist page (playlist.js). Browsing never
+// changes playback; only Play now does. The buttons come from lists.js queueButtons. NO_MUSIC and
 // missing() are the notes shared by every page that needs the catalogue (playlist.js too).
 import { h, route, store, catalogue, artistHref, plural, setOf } from "./core.js";
 import { exclusive } from "./flow.js";
@@ -10,7 +10,9 @@ import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
 import { queueButtons, btn, sectionHead, albumCard, backLink, pageHead, moveSetToBin } from "./lists.js";
-import { narrowedTracks } from "./trackList.js";
+import { narrowedRows } from "./rowPane.js";
+import { pageKind } from "./trackListView.js";
+import { NO_MUSIC_NOTE } from "./libraryTracks.js";
 import { SETTINGS_LINK } from "./links.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
@@ -51,14 +53,14 @@ export { SETTINGS_LINK, backLink, pageHead }; // defined in links.js and lists.j
 /**
  * A collection page drawn into `root`: back link, header, pane. Returns the router's cleanup.
  * o.back: { href, text }. o.header: collectionHeader's cfg. o.headerWhenEmpty(): true to draw the
- * header for a collection with no tracks (its actions are still needed). o.pane: narrowedTracks'
+ * header for a collection with no tracks (its actions are still needed). o.pane: narrowedRows
  * options (the page adds onChange, which redraws the header from the pane's displayed rows).
  */
 export function collectionPage(root, o) {
   root.appendChild(h("div", { class: "coll-bar" }, [backLink(o.back.href, o.back.text)]));
   const head = h("div");
   root.appendChild(head);
-  const pane = narrowedTracks({
+  const pane = narrowedRows({
     ...o.pane,
     onChange: ({ all, rows, narrowed }) => {
       head.innerHTML = "";
@@ -69,7 +71,8 @@ export function collectionPage(root, o) {
   return () => pane.dispose();
 }
 
-export const NO_MUSIC = ["No music yet", "Your library is empty or still loading. ", LIBRARY_LINK];
+/** The library's "No music yet" (libraryTracks.ts), with the way back to it. */
+export const NO_MUSIC = [NO_MUSIC_NOTE[0], NO_MUSIC_NOTE[1] + " ", LIBRARY_LINK];
 
 /** The note for a page whose name the library does not have (or whose catalogue is not loaded yet). */
 export const missing = (noun, name) => () =>
@@ -78,6 +81,9 @@ export const missing = (noun, name) => () =>
 export const NONE = ["Nothing here matches", "Clear the text or the filters to see everything again."];
 
 /* ============================================================ album */
+
+/** An album's list: in its own order (disc, then track), with the track numbers. */
+const ALBUM_KIND = pageKind("album", "artist", "track", { kind: "own", reorder: false });
 
 const albumTracks = (name) => catalogue().filter((t) => t.album === name).sort(albumOrder);
 
@@ -101,18 +107,19 @@ function viewAlbum(root, params) {
     },
     pane: {
       key: "album",
-      listId: "album",
+      kind: ALBUM_KIND,
       instance: name,
       placeholder: "Filter this album",
-      tracks: () => albumTracks(name),
-      order: "natural",
-      row: { number: (t) => t.track_number || "", sub: "artist" },
+      rows: { order: "own", tracks: () => albumTracks(name) },
       empty: { missing: missing("Album", name), none: NONE },
     },
   });
 }
 
 /* ============================================================ artist */
+
+/** An artist's list: in the store's sort, the album under each title. */
+const ARTIST_KIND = pageKind("artist", "album", "none", { kind: "sorted" });
 
 /** The artist's albums as cards, then the "Tracks N" heading. An album shows when any of its tracks is among `rows`. */
 function artistAbove(rows) {
@@ -141,12 +148,10 @@ function viewArtist(root, params) {
     },
     pane: {
       key: "artist",
-      listId: "artist",
+      kind: ARTIST_KIND,
       instance: name,
       placeholder: "Filter this artist",
-      tracks: () => catalogue().filter((t) => t.artist === name),
-      order: "global",
-      row: { sub: "album" },
+      rows: { order: "sorted", keep: (t) => t.artist === name },
       above: artistAbove,
       empty: { missing: missing("Artist", name), none: NONE },
     },

@@ -132,8 +132,8 @@ Deno.test("updates: failed lists say why, and each Try again loads its own list 
     assertEquals(p.summary(), "");
     assertEquals(
       p.body.text,
-      "Couldn't load the packagesThe node did not answer.Try againCheck for updates" +
-        "Optional pluginsCouldn't load the optional pluginsThe node did not answer.Try again",
+      "Couldn't load the packagesThe node did not answer. Try again in a moment.Try againCheck for updates" +
+        "Optional pluginsCouldn't load the optional pluginsThe node did not answer. Try again in a moment.Try again",
     );
     node.answers["GET /api/plugins"] = LISTING["GET /api/plugins"]!;
     p.body.all("button").filter((b) => b.text === "Try again")[1]!.fire("click");
@@ -211,7 +211,7 @@ Deno.test("updates: a failed check toasts why and releases the buttons", async (
     await p.after();
     p.press("Check for updates");
     await p.after();
-    assertEquals(p.said, ["Couldn't check for updates: The node did not answer."]);
+    assertEquals(p.said, ["Couldn't check for updates: The node did not answer. Try again in a moment."]);
     assertEquals(p.held(), [false, false, false]);
     assertEquals(p.reports(), []);
   } finally {
@@ -416,7 +416,7 @@ Deno.test("updates: a failed ask for the last job on load is said, not dropped",
   try {
     const p = page();
     await p.after();
-    assertEquals(p.problem(), "Couldn't read how the last job went: no status file");
+    assertEquals(p.problem(), "Couldn't read how the last job went: no status file. Try again in a moment.");
     assertEquals(p.held(), [false, false, false]);
     assertEquals(p.reports(), []);
   } finally {

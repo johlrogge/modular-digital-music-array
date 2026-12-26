@@ -18,6 +18,9 @@ export function classify(e) {
   return s >= 500 ? "server" : "other";
 }
 
+/** The classes of a node that didn't answer, or couldn't: trying again later can help with these alone. */
+const DOWN = ["network", "unavailable", "server"];
+
 /** @param {Failure | null | undefined} e */
 export const isNetwork = (e) => classify(e) === "network";
 /** @param {Failure | null | undefined} e */
@@ -28,7 +31,7 @@ export const isConflict = (e) => classify(e) === "conflict";
  * The node did not answer, or could not: a reason to show the player as offline.
  * @param {Failure | null | undefined} e
  */
-export const isDown = (e) => ["network", "unavailable", "server"].includes(classify(e));
+export const isDown = (e) => DOWN.includes(classify(e));
 
 /**
  * The sentence the node itself sent with the failure, or null.
@@ -47,26 +50,44 @@ const WORDING = {
   network: "The node did not answer.",
   gone: "That is no longer there.",
   conflict: "That changed elsewhere. Try again.",
-  unavailable: "The node can't do that right now. Try again in a moment.",
+  unavailable: "The node can't do that right now.",
 };
 // These say what the node said when it said anything.
 /** @type {Record<string, string>} */
-const FALLBACK = { refused: "The node refused that.", server: "The node hit a problem. Try again in a moment." };
+const FALLBACK = { refused: "The node refused that.", server: "The node hit a problem." };
 
 /**
- * Why a request failed, in words for the user.
+ * What follows why a request failed when trying again can help (a node down, DOWN): said here alone, so
+ * no caller says it a second time.
+ */
+const AGAIN = " Try again in a moment.";
+
+/**
+ * `words`, and when the failure `e` is of a class that trying again can help, the advice to.
+ * @param {string} words
+ * @param {Failure | null | undefined} e
+ */
+const advised = (words, e) => (!isDown(e) ? words : (/[.!?]$/.test(words) ? words : words + ".") + AGAIN);
+
+/**
+ * Why a request failed, in words for the user, and whether to try again in a moment: after a node that
+ * didn't answer, couldn't (503) or hit a problem (5xx, in its own words or ours), never after a refusal.
  * @param {Failure | null | undefined} e
  */
 export function reason(e) {
   const kind = classify(e);
-  return WORDING[kind] || nodeSaid(e) || FALLBACK[kind] || (e && e.message) || "Something went wrong.";
+  return advised(WORDING[kind] || nodeSaid(e) || FALLBACK[kind] || (e && e.message) || "Something went wrong.", e);
 }
 
 /**
- * What the node said about the failure in its own words, else the wording of its class (never the client's "offline").
+ * What the node said about the failure in its own words, else the wording of its class (never the client's
+ * "offline"), with the advice to try again as `reason` gives it.
  * @param {Failure | null | undefined} e
  */
-export const nodeWords =(e) => (isNetwork(e) ? reason(e) : nodeSaid(e) || reason(e));
+export function nodeWords(e) {
+  const said = isNetwork(e) ? null : nodeSaid(e);
+  return said ? advised(said, e) : reason(e);
+}
 
 /**
  * The parsed body of an answer's `text`: "" is null, JSON is parsed. Text that is no JSON is the body

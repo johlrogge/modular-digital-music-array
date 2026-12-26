@@ -232,3 +232,46 @@ The first draw's flat ~250 ms and the library scroll's 62–91 ms, found by timi
 | 10,000 | 127 → 83 | 89 → 6.6 | 21 → 12 | 135 → 69 | 1.1 → 21 | 83 → 36 | 1,286 → 19 |
 
 Up next, `#/queue` first draw 246–268 → 34–37 ms at every length; the other scenarios are as before (view no-change 8–10, one-row 15–18, panel 4–14). Scroll now draws (the DOM list drew nothing until its next page) and is judged against the frame budget only.
+
+## S3.4 built (2026-12-26, `feature/page-lists`, utsikt v0.25.0, not merged)
+
+The library's Tracks tab, Marked, and the album, artist and playlist pages draw their lists as panes of one module, `rowPane.ts`. It is trackList.js `narrowedTracks` without the DOM rows' hooks.
+
+- `rowPane(o, view)` is the pane under a bar the page draws itself. The library uses it, since its grid tabs share the bar. The pane takes each of the bar's answers.
+- `narrowedRows(o)` is narrow.js's bar over a pane, for the other four pages.
+- The options are `kind`, `rows` (`{ order: "sorted", keep? }` or `{ order: "own", tracks() }`), `empty: { missing(), none }`, `above(rows, narrowed)`, `onChange` and `setOf`. `narrowedRows` adds `key`, `instance` and `placeholder`.
+- The bar stays narrow.js's DOM, and so do the library's bulk bar and the artist's album grid (`above`), and a collection's header (`onChange`).
+- libraryTracks.ts's own root is gone. What is left there is the tab's kind, its notes and `libraryNote`.
+
+- **Kinds** (trackListView.ts `pageKind`, which the library's Tracks tab uses too): what plays is marked, a swipe to the right queues the track last, and the list scrolls with the page. Marked and an artist are sorted in the store's sort, with the sorting header. An album is in its own order, with track numbers. A playlist is in file order, read-only, with line numbers and its unavailable lines (no tabindex, and steps go past them).
+- **One sort:** `sortedHashes()` holds views.js's former sort-key cache. It sorts the catalogue's hashes again only when the catalogue or the sort is new, or when a changed track's key differs from the one it was sorted by. A sorted pane keeps its tracks from that one sort, so the Tracks tab, Marked and an artist sort nothing on their own.
+- **Feeding and events, in one place:**
+  - Every answer of the bar reads the items and feeds `sourced` and `narrowed`.
+  - The catalogue asks the bar again, which is left alone while it is typed in (`catalogueRefresh`, which the library's grids use too).
+  - A player or notation event only feeds `sourced` with the same items, so it changes only the cells it affects, and the header is not drawn again.
+  - A marks event asks the bar again while the pane is narrowed, since a mark filter's or an energy range's answer changes with the marks (narrow.js empties its answers on "marks"). The DOM pages did so, and the Tracks tab had lost it in S3.3. Unnarrowed, it reads the items and feeds them, with no bar re-ask. Either way it sorts again only if a key moved, as after Set energy. On Marked, a removed heart takes the row out. "No music yet" is one note: collections.js `NO_MUSIC` is libraryTracks.ts `NO_MUSIC_NOTE` with the link back.
+  - While the items read the same, the root keeps them and the page's DOM around it is left alone.
+  - The rows shown come from `shownItems` in the pane alone, for `above` and `onChange`.
+- **Notes from the state:** `listNote(shown, { missing, none })` is the one rule, in the library's order: a failed search first, then the page's note for no items with its link ("No music yet", "Album not found", "Empty playlist", "Nothing marked yet"), then the filters' note, then the page's words for no match. `libraryNote` is that rule with the library's notes. A page under `narrowedRows` hides its bar while it has no tracks, as before. `listViews.ts` `note` takes the link.
+- **Read-only playlist:** no drag handle, Alt+arrows move nothing, and a swipe to the right queues the line's track last.
+- **The window follows the grid:** an artist's album grid shrinks with a narrowing, and utsikt reads the list's place again after the root's draw, so the window follows.
+- **Retry advice, from errors.js alone:** `reason` (and `nodeWords`) add " Try again in a moment." for each class where trying again can help, the classes of `isDown`:
+  - no answer: "The node did not answer. Try again in a moment.", which a failed search had lost in S3.3;
+  - a 503;
+  - any 5xx, in the node's words or ours, with a full stop added to words that lack one.
+  - A refusal (400, 403), a gone (404, 410), a conflict or any other status gets none.
+  - The playlist page's load failure no longer adds its own "Open it again in a moment.", and no caller of `reason` adds its own advice now. A failed load's "Try again" button still follows the note.
+- **Left in the DOM world:** `narrowedTracks`, `trackList()`, `unavailableRow` and `pagedList` are now reached only from the workbench, plus trackRow.test.ts's parity cases and the library probe's test. `narrowedTracks`'s `above` lost its last caller and is gone. views.js's grids still use `redrawList`.
+- **Tests:** `rowPane.test.ts` covers the four routes on the fake page behind a fake node:
+  - Marked: sorted with sort buttons; a player event changes only the two rows; a heart takes a row out; nothing marked; narrowing, no match and a failed search.
+  - Album: its own order and numbers; narrowed header buttons, which a player event leaves alone; not found, with its link and no bar; a mark repaints the same heart; End and Home on 3,000 tracks.
+  - Artist: sorted with the grid of the shown rows; the window follows a grid that shrinks by 1,000 px with a narrowing.
+  - Playlist: line numbers; an unavailable line drawn without a tabindex, which Down and Up go past; the header counts it; a player event changes only its row; a narrowing never shows it; empty and failed notes.
+  - The note rule itself.
+  - Each retry class, on a playlist's load and in a search.
+  - Set energy reorders Marked and an artist page sorted by energy, and a player event after it changes no node.
+  - An unnarrowed marks event that moves no key keeps the same sorted array, asks the bar nothing and draws only its row. A narrowed one asks the bar again.
+  - Under a Liked filter, un-hearting takes the row out; under an energy range, Set energy out of it does. Both on an album and on the Tracks tab. The test page runs narrow.js `init`, as app.js does.
+  - The playlist page is read-only.
+  - `errors.test.js` tests the advice by class. The library's tests (`libraryTracks.test.ts`) pass unchanged on the pane, but for the offline search's advice.
+- **Budget:** the JS budget goes from 185 to 187 KiB (measured 190970 B).

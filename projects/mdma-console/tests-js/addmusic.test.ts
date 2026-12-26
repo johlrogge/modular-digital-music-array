@@ -239,7 +239,7 @@ Deno.test("add music: a failed load says why, and Try again loads again", async 
   try {
     const p = page();
     await p.after();
-    assertEquals(p.empty(), ["Couldn't load the inboxThe node did not answer."]);
+    assertEquals(p.empty(), ["Couldn't load the inboxThe node did not answer. Try again in a moment."]);
     assertEquals(p.heading(), "Inbox");
     assertEquals(p.held("Ingest all"), true);
     assertEquals(p.time.waiting(), 0);
@@ -326,7 +326,7 @@ Deno.test("add music: a failed upload is that file's row, and the next file stil
     await p.after();
     p.choose(file("a.txt"), file("b.flac"));
     await p.after();
-    assertEquals(p.rows("Upload results"), [["a.txt", "not an audio file"], ["b.flac", "The node did not answer."]]);
+    assertEquals(p.rows("Upload results"), [["a.txt", "not an audio file"], ["b.flac", "The node did not answer. Try again in a moment."]]);
     assertEquals(p.input().getAttribute("disabled"), null);
     assertEquals(p.said, []);
     assertEquals(p.reports(), []);
@@ -383,7 +383,7 @@ Deno.test("add music: a failed ingest says why and lets go of the row", async ()
     await p.after();
     p.press("Ingest b.flac");
     await p.after();
-    assertEquals(p.said, ["Couldn't ingest b.flac: library is down"]);
+    assertEquals(p.said, ["Couldn't ingest b.flac: library is down. Try again in a moment."]);
     assertEquals(p.actions("Inbox")[1], ["Ingest b.flac", "Remove b.flac"]);
     assertEquals(p.reports(), []);
   } finally {
@@ -433,7 +433,7 @@ Deno.test("add music: a failed Ingest all says why and lets go", async () => {
     await p.after();
     p.press("Ingest all");
     await p.after();
-    assertEquals(p.said, ["Couldn't ingest: The node did not answer."]);
+    assertEquals(p.said, ["Couldn't ingest: The node did not answer. Try again in a moment."]);
     assertEquals(p.held("Ingest all"), false);
     assertEquals(p.actions("Inbox")[0], ["Ingest a.flac", "Remove a.flac"]);
   } finally {
@@ -538,7 +538,7 @@ Deno.test("add music: a removed file that the node still lists is read again, no
     p.press("Remove a.flac");
     p.asked[0]!.yes();
     await p.after();
-    assertEquals(p.said, ["Couldn't remove a.flac: disk full"]);
+    assertEquals(p.said, ["Couldn't remove a.flac: disk full. Try again in a moment."]);
     assertEquals(reads(node), 2);
     assertEquals(p.actions("Inbox")[0], ["Ingest a.flac", "Remove a.flac"]);
   } finally {

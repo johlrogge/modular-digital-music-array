@@ -178,7 +178,7 @@ Deno.test("bandcamp: an offline node says so, and the poll keeps looking", async
   try {
     const p = page();
     await p.after();
-    assertEquals(p.status(), "The node did not answer.");
+    assertEquals(p.status(), "The node did not answer. Try again in a moment.");
     assertEquals(p.held(), [true, true, false]);
     node.answers[STATUS] = ok(SIGNED_IN);
     await p.time.pass(POLL_MS);
@@ -254,7 +254,7 @@ Deno.test("bandcamp: a refused action says why and lets go of the buttons", asyn
     await p.after();
     p.press("Pause downloads");
     await p.after();
-    assertEquals(p.said, ["Couldn't pause downloads: The node did not answer."]);
+    assertEquals(p.said, ["Couldn't pause downloads: The node did not answer. Try again in a moment."]);
     assertEquals(p.held(), [false, false, false]);
     assertEquals(looks(node), 2);
   } finally {
@@ -283,7 +283,7 @@ Deno.test("bandcamp: a poll redraw keeps the typed text, the focus and the field
       assertEquals(field.value, "jo");
       assertEquals(field.valueWrites, writes);
     }
-    assertEquals(p.status(), "The node did not answer.");
+    assertEquals(p.status(), "The node did not answer. Try again in a moment.");
     assertEquals(looks(node), 3);
     assertEquals(p.reports(), []);
   } finally {
@@ -380,7 +380,7 @@ Deno.test("bandcamp: the configured name stays through an outage, with no value 
     const field = p.username();
     const writes = field.valueWrites;
     const outages: [Answer, string][] = [
-      ["offline", "The node did not answer."],
+      ["offline", "The node did not answer. Try again in a moment."],
       [{ status: 503, body: { error: "bandcamp is down" } }, "Bandcamp is not running"],
       [ok({ connected: false, configured_username: "" }), "Bandcamp is not running"],
       [ok({ ...SIGNED_IN, configured_username: "" }), "Signed in"],

@@ -2,8 +2,8 @@
 // every row, list and column action, the view of the list (the header, the rows, the foot), and the
 // effects every list shares (the menu, the queue and mark requests, the preview, the editor, keeping
 // the widths, the sort) with their runner. Up next's panels and view (upNext.ts), Recently played
-// (recentlyPlayed.ts) and the library's Tracks tab (libraryTracks.ts) are roots of it; the other lists
-// follow in S3.
+// (recentlyPlayed.ts) and the pages' lists (rowPane.ts: the library's Tracks tab, Marked, an album, an artist,
+// a playlist) are roots of it; the workbench follows in S4.
 //
 // A sorted list (Order "sorted") is given its items in the store's sort by its owner, and draws a header
 // whose labels sort (columnHead.ts): a click gives the `sort` effect, which sorts the store (the world's
@@ -126,6 +126,24 @@ export interface ListKind {
    * the page, whose window a drag scrolls near the viewport's edges.
    */
   readonly scrolls: "self" | "page";
+}
+
+/**
+ * A list in a page of tracks (the library's Tracks tab, Marked, an album, an artist, a playlist): what plays
+ * is marked, a swipe to the right queues the track last, nothing is drawn at the end, and it scrolls with
+ * the page.
+ */
+export function pageKind(listId: string, sub: ListKind["sub"], number: ListKind["number"], order: Order): ListKind {
+  return Object.freeze<ListKind>({
+    listId,
+    sub,
+    number,
+    end: "none",
+    markCurrent: true,
+    quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
+    order,
+    scrolls: "page",
+  });
 }
 
 /** What a list is drawn from: its owner reads it from the store, on every event that may change a row. */

@@ -201,7 +201,7 @@ Deno.test("bin: a failed section says why, blocks Empty bin, and Try again reads
   try {
     const p = page();
     await p.after();
-    assertEquals(p.shown()[1], ["Playlists", "Couldn't load playlistsThe node did not answer."]);
+    assertEquals(p.shown()[1], ["Playlists", "Couldn't load playlistsThe node did not answer. Try again in a moment."]);
     assertEquals(p.bar(), []);
     node.answers[PLAYLISTS] = ok([playlist]);
     p.press("Try again");
