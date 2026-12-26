@@ -15,6 +15,7 @@
 // edit or the edit got no answer.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
+import { FRAME_MS, pageTime } from "./measureFrames.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe, type Probe } from "../measure/probe.ts";
 import { places, type Target } from "../measure/upnextPlan.ts";
 
@@ -27,46 +28,9 @@ install(doc, { mutations: "recorded" });
 
 /* ------------------------------------------------------------ time, frames, paints, tasks */
 
-const FRAME_MS = 10;
-let now = 0;
-Object.defineProperty(performance, "now", { configurable: true, value: () => now });
-// A paint's message (probe.ts afterPaint posts one from a frame callback): delivered by `frame`, after the frame.
-const posted: (() => void)[] = [];
-g.MessageChannel = class {
-  port1 = { onmessage: null as (() => void) | null, close() {} };
-  port2 = { postMessage: () => void posted.push(() => this.port1.onmessage?.()), close() {} };
-};
-let frames = 0;
-const tasks = new Map<number, (() => void)[]>();
-/** Run `fn` as a task after the paint of the `k`th frame from now: a long task the frame did not wait for. */
-const later = (k: number, fn: () => void) => tasks.set(frames + k, [...(tasks.get(frames + k) ?? []), fn]);
-
-/**
- * One frame: first the microtasks the task before it left (a browser drains them at the end of every
- * task, before any frame callback), then its callbacks, their mutation records, the paint's messages,
- * then the tasks after it.
- */
-async function frame(): Promise<void> {
-  await settle();
-  frames++;
-  now += FRAME_MS;
-  doc.animate();
-  await settle();
-  for (const m of posted.splice(0)) m();
-  await settle();
-  for (const t of tasks.get(frames) ?? []) t();
-  tasks.delete(frames);
-  await settle();
-}
-
-/** `p`, once frames have let it settle (at most `max` of them). */
-async function until<T>(p: Promise<T>, max = 50): Promise<T> {
-  let over = false;
-  const watched = p.finally(() => (over = true));
-  for (let i = 0; i < max && !over; i++) await frame();
-  if (!over) throw new Error("still under way after " + max + " frames");
-  return watched;
-}
+// measureFrames.ts: setTimeout stays fakeBrowser.ts's, which never runs.
+const time = pageTime(doc);
+const { frame, later, until } = time;
 
 /* ------------------------------------------------------------ the page */
 
@@ -229,8 +193,7 @@ async function withProbe(
     Object.assign(g, { requestAnimationFrame: kept.raf, cancelAnimationFrame: kept.caf, EventSource: kept.es });
     doc.activeElement = null;
     transition?.end(); // its end was a task, cleared below
-    tasks.clear();
-    posted.splice(0);
+    time.clear();
   }
 }
 
@@ -372,9 +335,9 @@ Deno.test("a transition of the player still running after 5 s fails the show, na
   try {
     await withProbe("view", {}, async (probe) => {
       endless = true;
-      const t0 = now;
+      const t0 = time.now();
       const why = await rejects(until(probe.show("panel"), 600));
-      assertEquals([why, now - t0 >= 5000], ["could not show panel: the full player's transitions (opacity) were still running after 5 s", true]);
+      assertEquals([why, time.now() - t0 >= 5000], ["could not show panel: the full player's transitions (opacity) were still running after 5 s", true]);
     });
   } finally {
     endless = false;
@@ -495,7 +458,7 @@ Deno.test("a first draw of the view is the router mounting it: it changes the vi
 
 Deno.test("a target that never stops changing fails the sample, naming its region", async () => {
   await withProbe("panel", {}, async (probe) => {
-    const again = () => later(1, () => (panel.setAttribute("data-n", String(frames)), again()));
+    const again = () => later(1, () => (panel.setAttribute("data-n", String(time.frames())), again()));
     again();
     const why = await rejects(until(probe.noChange(), 1100));
     assertEquals(why, "#player [data-queue] was still changing, or a frame callback was still asked for, after 1000 frames");

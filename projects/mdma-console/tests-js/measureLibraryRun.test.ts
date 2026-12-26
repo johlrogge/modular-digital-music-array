@@ -49,6 +49,8 @@ type Hooks = {
   /** What the page's no-change sample changed and whether a frame callback ran. */
   noChange?: { changed: boolean; framed: boolean };
   scroll?: { changed: boolean; framed: boolean };
+  /** Whether settle `n` (from 1) saw the catalogue reload come. */
+  settled?: (n: number) => boolean;
 };
 
 /** A page driven as libraryProbe.ts is: it draws the node's catalogue or the made-up one, its marks reach the fake node. */
@@ -57,6 +59,7 @@ function stubPage(fake: Fake, hooks: Hooks = {}) {
   const calls: string[] = [];
   let marks = 0;
   let sorts = 0;
+  let settles = 0;
   let sort: Sort = { by: "added", dir: "desc" };
   const drawn = (over: Partial<Drawn> = {}): Drawn => ({ ms: 5, drew: true, changed: true, framed: true, ...over });
   const real = () => ((fake.node.answers["GET /api/tracks"] as { body: ApiTrack[] }).body);
@@ -78,7 +81,7 @@ function stubPage(fake: Fake, hooks: Hooks = {}) {
       if (hooks.lostMark?.(n)) return new Promise<MarkAnswer>(() => {});
       return { ok: true, marks: fake.marks.get(hash)!.slice(), ...(timed ? { ms: 7, changed: true, framed: true } : { ms: null, changed: null, framed: null }) };
     },
-    settle: async () => true,
+    settle: async () => hooks.settled?.(++settles) ?? true,
     sortNow: async () => ({ ...sort }),
     setSort: async (s) => void (calls.push("sort back " + s.by + " " + s.dir), (sort = s)),
     async sort() {
@@ -237,6 +240,9 @@ Deno.test("a mark cut off after it reached the node is waited for, then taken of
     assertEquals(fake.liked(), ["sha256:b"]);
     assertEquals(clock.slept(), 100);
     assertEquals(log.some((l) => l.startsWith("a mark call was cut off: waiting 0.1 s")), true);
+    // The cut-off mark landed on the node: one fact, and the put-back's unmark another.
+    assertEquals(log.includes("the mark the run stopped on landed on fake.local: counted"), true);
+    assertEquals(log.includes("marks put back (1 track): 2 mark facts written on fake.local"), true);
   } finally {
     fake.node.restore();
   }
@@ -276,6 +282,46 @@ Deno.test("a no-change redraw may change nothing if a frame callback ran; scroll
     assertEquals((await measureLibrary(e))!.series.length, 18);
     const { env: e2 } = env(stubPage(fake, { noChange: { changed: false, framed: false } }), fake);
     assertEquals((await rejects(measureLibrary(e2))).startsWith("library no-change warm-up 1 of 1 changed nothing in the library's Tracks tab and ran no frame callback"), true);
+  } finally {
+    fake.node.restore();
+  }
+});
+
+Deno.test("an unmark cut off after it reached the node is counted from the node, and nothing is left to take off", async () => {
+  const fake = marksNode();
+  try {
+    const stop = new AbortController();
+    const page = stubPage(fake, { lostMark: (n) => n === 2 && (queueMicrotask(() => stop.abort()), true) });
+    const { env: e, log } = env(page, fake, { signal: stop.signal });
+    assertEquals(await rejects(measureLibrary(e)), "interrupted");
+    assertEquals([fake.liked(), fake.node.posts().length], [["sha256:b"], 0]);
+    assertEquals(log.includes("the unmark the run stopped on landed on fake.local: counted"), true);
+    assertEquals(log.includes("marks put back (1 track): 2 mark facts written on fake.local"), true);
+  } finally {
+    fake.node.restore();
+  }
+});
+
+Deno.test("a mark whose catalogue reload never comes fails the run, naming the sample, and the mark is taken off", async () => {
+  const fake = marksNode();
+  try {
+    const page = stubPage(fake, { settled: (n) => n !== 2 });
+    const { env: e } = env(page, fake);
+    const why = await rejects(measureLibrary(e));
+    assertEquals(why.startsWith("library one-row sample 1 of 2 brought no catalogue reload within 5 s"), true);
+    assertEquals(fake.liked(), ["sha256:b"]);
+  } finally {
+    fake.node.restore();
+  }
+});
+
+Deno.test("the unmark after an odd count is held to its reload too", async () => {
+  const fake = marksNode();
+  try {
+    const page = stubPage(fake, { settled: (n) => n !== 4 });
+    const { env: e } = env(page, fake);
+    assertEquals((await rejects(measureLibrary(e))).startsWith("the unmark after library one-row brought no catalogue reload"), true);
+    assertEquals(fake.liked(), ["sha256:b"]);
   } finally {
     fake.node.restore();
   }

@@ -21,13 +21,16 @@ export function playbackRefusals(player: PlayerAnswer): string[] {
 
 /**
  * The production names in scripts/deploy/check-host.sh, the one place they are defined: its
- * `PRODUCTION_NAMES=(…)` line. A throw when the text has no such line, so a moved list is never
- * read as "nothing is production".
+ * `PRODUCTION_NAMES=(…)` line. A throw when the text has no such line, or an entry that is not a
+ * plain normalised name (`[a-z0-9.-]+`, as check-host.sh compares them: a quoted or uppercase
+ * entry would never match), so a changed list is never read as "nothing is production".
  */
 export function productionNames(checkHost: string): string[] {
   const m = checkHost.match(/^PRODUCTION_NAMES=\(([^)]*)\)/m);
   const names = m ? m[1].trim().split(/\s+/).filter(Boolean) : [];
   if (!names.length) throw new Error("no PRODUCTION_NAMES=(…) line in check-host.sh: cannot tell production from stage2");
+  const odd = names.filter((n) => !/^[a-z0-9.-]+$/.test(n));
+  if (odd.length) throw new Error("check-host.sh's PRODUCTION_NAMES holds " + odd.join(", ") + ", not a plain name ([a-z0-9.-]+): cannot tell production from stage2");
   return names;
 }
 

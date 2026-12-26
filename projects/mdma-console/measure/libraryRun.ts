@@ -72,12 +72,16 @@ export interface LibraryEnv {
 
 type Reached = LibraryEnv & { origin: string };
 
-/** The marks the run wrote: every track it sent a mark call for, the facts that landed, and whether a call was cut off. */
+/** The marks the run wrote: every track it sent a mark call for, the facts known to have landed, and the call whose landing is not known. */
 interface Marked {
   touched: Set<Hash>;
   facts: number;
-  /** A call whose answer the run never had: it may have landed, or still land. */
-  cutOff: boolean;
+  /**
+   * The call the run stopped on without knowing whether it landed (null: none): one it never had an
+   * answer to (`cutOff`: it may still land) or one the page said did not land. unmarkAll reads the
+   * node and counts it when its effect shows there.
+   */
+  unsure: { hash: Hash; on: boolean; cutOff: boolean } | null;
 }
 
 /** The driver, each call bounded by the timeout and cut off by Ctrl-C. */
@@ -122,7 +126,7 @@ export async function measureLibrary(env: LibraryEnv): Promise<LibraryResult | n
       markFactsAtMost(steps.length, env.warmups, env.runs) + " mark facts on " + env.node + ", for good",
   );
 
-  const marked: Marked = { touched: new Set(), facts: 0, cutOff: false };
+  const marked: Marked = { touched: new Set(), facts: 0, unsure: null };
   const series: LibrarySeries[] = [];
   let asset = "unknown";
   let failure: unknown = null;
@@ -176,8 +180,9 @@ export async function measureLibrary(env: LibraryEnv): Promise<LibraryResult | n
 /**
  * Take the mark off every track the run marked, from here, not through the page (the browser may be
  * gone): the console's POST /api/marks, as the page's unmark sends it. The node's marks are read
- * first, after `lateMarkMs` when a call was cut off; each touched track still marked is unmarked,
- * then the marks are read again. Says how many facts the run wrote.
+ * first, after `lateMarkMs` when a call was cut off; a call whose landing was not known is counted
+ * when the node shows it (a mark: the track is marked; an unmark: it is not); each touched track
+ * still marked is unmarked, then the marks are read again. Says how many facts the run wrote.
  */
 async function unmarkAll(at: Reached, marked: Marked): Promise<void> {
   const failed = (why: string) =>
@@ -187,11 +192,17 @@ async function unmarkAll(at: Reached, marked: Marked): Promise<void> {
     return;
   }
   try {
-    if (marked.cutOff) {
+    const unsure = marked.unsure;
+    if (unsure?.cutOff) {
       at.log("a mark call was cut off: waiting " + at.lateMarkMs / 1000 + " s in case it still lands, then putting the marks back");
       await at.clock.sleep(at.lateMarkMs);
     }
     const now = new Map((await tracksOf(at)).map((t) => [t.hash, t]));
+    if (unsure && liked(now.get(unsure.hash)) === unsure.on) {
+      marked.facts++;
+      at.log("the " + (unsure.on ? "mark" : "unmark") + " the run stopped on landed on " + at.node + ": counted");
+    }
+    marked.unsure = null;
     for (const hash of marked.touched) {
       if (!liked(now.get(hash))) continue;
       const answer = await postJson<{ changed?: Hash[] }>(at, "/api/marks", { action: "unmark", hashes: [hash], mark: MARK }, "the unmark");
@@ -241,13 +252,13 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
       // A failure here leaves the track to unmarkAll, which runs on every way out.
       await run(scenario, async (r) => {
         const a = await markCall(page, marked, hash, r % 2 === 0, true);
-        await page.settle();
+        await settled(page, sampleName(scenario, r, env.warmups, env.runs));
         return a;
       });
       // An odd count leaves it marked: off again before the next scenario, not timed.
       if (total % 2 === 1) {
         await markCall(page, marked, hash, false, false);
-        await page.settle();
+        await settled(page, "the unmark after library one-row");
       }
     } else if (scenario === "sort") {
       // The sort is the page's (its local storage, in a profile the browser's close removes): put
@@ -270,9 +281,20 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
 }
 
 /**
+ * Wait for the catalogue reload a mark's Facts event brings, or throw naming the call (`name`): a
+ * reload that never came may land in a later sample, which would then hold its redraw.
+ */
+async function settled(page: LibraryDriver, name: string): Promise<void> {
+  if (!(await page.settle())) {
+    throw new Error(name + " brought no catalogue reload within 5 s: its Facts event never came, so the reload could land in a later sample");
+  }
+}
+
+/**
  * One mark (`on`) or unmark of `hash` through the page, counted: its track is touched before the
  * call, a fact counted once it landed (the page's marks afterwards as asked). A call with no answer
- * is cut off (unmarkAll waits for it); one that did not land is a throw.
+ * is cut off (unmarkAll waits for it); one the page says did not land is a throw. Either is left
+ * unsure, for unmarkAll to count from the node.
  */
 async function markCall(page: LibraryDriver, marked: Marked, hash: Hash, on: boolean, timed: boolean): Promise<MarkAnswer> {
   marked.touched.add(hash);
@@ -280,11 +302,14 @@ async function markCall(page: LibraryDriver, marked: Marked, hash: Hash, on: boo
   try {
     a = await page.mark(hash, on, timed);
   } catch (e) {
-    marked.cutOff = true;
+    marked.unsure = { hash, on, cutOff: true };
     throw e;
   }
   const landed = a.marks.includes(MARK) === on;
-  if (!a.ok || !landed) throw new Error((on ? "the mark of " : "the unmark of ") + hash + " did not land: " + (a.ok ? "the page's marks are " + JSON.stringify(a.marks) : "the console did not take it"));
+  if (!a.ok || !landed) {
+    marked.unsure = { hash, on, cutOff: false };
+    throw new Error((on ? "the mark of " : "the unmark of ") + hash + " did not land: " + (a.ok ? "the page's marks are " + JSON.stringify(a.marks) : "the console did not take it"));
+  }
   marked.facts++;
   return a;
 }

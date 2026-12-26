@@ -194,11 +194,12 @@ const JUDGE: Judge<LibrarySeries> = {
   budgeted: SCENARIOS.filter((s) => s !== "first-draw"),
   budgetOnly: PLAN.budgetOnly,
   note: (s) => (s.catalogue === "synthetic" ? "synthetic" : ""),
+  pairBy: (s) => s.catalogue,
 };
 
 /** The result as a table, then what the made-up rows are and how many mark facts the run wrote. */
 export const table = (r: LibraryResult): string =>
   tableOf(JUDGE, r) + "\n" + r.markFacts + " mark facts written on " + r.node + " (" + MARK + ", on and off again)\n" + "rows marked synthetic: " + r.synthetic;
 
-/** Two results side by side, a series only against the same target, length and scenario; scroll and End against the budget alone. */
+/** Two results side by side, a series only against the same target, length, scenario and catalogue (a real series never against a made-up one); scroll and End against the budget alone. */
 export const compare = (a: LibraryResult, b: LibraryResult): string => compareOf(JUDGE, a, b);

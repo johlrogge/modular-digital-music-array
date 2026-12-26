@@ -149,6 +149,14 @@ Deno.test("a comparison pairs series by target, length and scenario, and holds s
   assertEquals(out[6].includes("end") && out[6].includes("missing") && out[6].includes("budget"), true);
 });
 
+Deno.test("a comparison never pairs a real series with a made-up one of the same length and scenario", () => {
+  const a = result("dom", [series(1000, "sort", [100], "real")]);
+  const b = result("utsikt", [series(1000, "sort", [40], "synthetic")]);
+  const out = compare(a, b).split("\n");
+  assertEquals(out.length, 5);
+  assertEquals([out[3].includes("missing"), out[3].includes("0.40x"), out[4].includes("missing"), out[4].endsWith("synthetic")], [true, false, true, true]);
+});
+
 Deno.test("a comparison refuses an Up next file", () => {
   const upnext = { ...result("upnext", []), series: [{ target: "view", rows: 60, scenario: "no-change", ms: [2] }] } as unknown as LibraryResult;
   throws(() => compare(upnext, result("utsikt", [])), "upnext: its series name a target other than the library");
@@ -158,6 +166,14 @@ Deno.test("production's names are check-host.sh's, its one list; a text without 
   assertEquals(productionNames('#!/usr/bin/env bash\nset -f\nPRODUCTION_NAMES=(mdma-johlyroger pi)\nSTAGE_HOST="x"\n'), ["mdma-johlyroger", "pi"]);
   throws(() => productionNames("#!/usr/bin/env bash\n"), "no PRODUCTION_NAMES");
   throws(() => productionNames("PRODUCTION_NAMES=()\n"), "no PRODUCTION_NAMES");
+  // A quoted or uppercase entry would never match a normalised name: refused, never failing open.
+  throws(() => productionNames('PRODUCTION_NAMES=("mdma-johlyroger" pi)\n'), 'holds "mdma-johlyroger", not a plain name');
+  throws(() => productionNames("PRODUCTION_NAMES=(Pi)\n"), "holds Pi");
+});
+
+Deno.test("the real check-host.sh names mdma-johlyroger as production", async () => {
+  const text = await Deno.readTextFile(new URL("../../../scripts/deploy/check-host.sh", import.meta.url));
+  assertEquals(productionNames(text).includes("mdma-johlyroger"), true);
 });
 
 Deno.test("production is refused by its name or by its address, as check-host.sh compares them, and stage2 is not", () => {

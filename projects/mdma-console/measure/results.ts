@@ -68,6 +68,8 @@ export interface Judge<Se extends Series = Series> {
   budgetOnly?: readonly string[];
   /** A word after a series' line (the library's "synthetic"), or "". */
   note?: (s: Se) => string;
+  /** What else a series must share to be paired (the library's catalogue: a real series never against a made-up one). */
+  pairBy?: (s: Se) => string;
 }
 
 const ms = (v: number) => v.toFixed(1);
@@ -101,14 +103,14 @@ function targeted<Se extends Series>(j: Judge<Se>, r: Result<Se>): Result<Se> {
 
 /**
  * Two results side by side, `a` (today's rows) against `b` (the candidate): median and p95 of each,
- * and b's p95 over a's, a series only against the same target, length and scenario. A budget-only
+ * and b's p95 over a's, a series only against the same target, length and scenario (and `pairBy`). A budget-only
  * scenario gets no ratio, only the budget's mark. Series only one of them has are listed as
  * missing, never dropped.
  */
 export function compare<Se extends Series>(j: Judge<Se>, a: Result<Se>, b: Result<Se>): string {
   targeted(j, a);
   targeted(j, b);
-  const key = (s: Series) => s.target + " " + s.rows + " " + s.scenario;
+  const key = (s: Se) => s.target + " " + s.rows + " " + s.scenario + (j.pairBy ? " " + j.pairBy(s) : "");
   const bs = new Map(b.series.map((s) => [key(s), s]));
   const seen = new Set<string>();
   const lines: string[] = [];
