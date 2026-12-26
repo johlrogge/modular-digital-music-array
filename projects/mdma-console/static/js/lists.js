@@ -869,6 +869,20 @@ const VI_STEP = { j: 1, k: -1 };
 /** The step a row key asks for (-1 up, 1 down), or undefined: arrows, and j / k ignoring case. */
 export const rowStep = (e) => STEP[e.key] ?? VI_STEP[e.key.toLowerCase()];
 
+/**
+ * Where a row key moves the focus along its list, from the key's fields alone: a step (-1 up, 1 down:
+ * the arrows, j / k ignoring case), or one of its ends ("first": Home, g; "last": End, G, vim's end).
+ * Null for any other key, and for one with Ctrl, Alt, Meta or AltGr, or with Shift but on G. One rule
+ * for rowNav's DOM rows and trackRow.ts's.
+ * @param {import("./keys.js").KeyLike} e @returns {1 | -1 | "first" | "last" | null}
+ */
+export function rowStepAction(e) {
+  if (!noModifiers(e) || (e.shiftKey && e.key !== "G")) return null;
+  if (e.key === "Home" || e.key === "g") return "first";
+  if (e.key === "End" || e.key === "G") return "last";
+  return rowStep(e) ?? null;
+}
+
 /** Rows that can take the focus: track rows, and unavailable lines that have buttons. A row with no actions has no tabindex. */
 const NAV = ".trow[tabindex]";
 const shownRows = (scope) => $$(NAV, scope).filter((r) => r.offsetParent !== null);
@@ -898,8 +912,10 @@ const focusRowEl = (r) => {
 };
 
 /**
- * The one place row keys live. From a row, Up/Down and j/k step along its list, Home/End and g/G go
- * to its ends, and Esc lets go of it. From the bare page (nothing has the focus) only j, k, g and G
+ * Row keys for the DOM rows (rowStepAction says what a key does). From a row, Up/Down and j/k step along
+ * its list, Home/End and g/G go to its ends, and Esc lets go of it. An utsikt row (trackRow.ts) steps by
+ * its own action and its draw's focus, and utsikt stops the key's default, so only its Esc and the bare
+ * page's keys come here. From the bare page (nothing has the focus) only j, k, g and G
  * enter a list (the arrows and Home/End stay the browser's, to scroll): the one last used, else the
  * first shown, j/k at its roving row. j and k ignore case; g and G do not (vim: G is the end).
  * Tab, h and l are not taken: Tab moves between lists natively (Left/Right beat
@@ -916,12 +932,10 @@ function rowNav(e) {
     if (cur) a.blur(); // whatever in the row has the focus (a button too), not only the row
     return;
   }
-  const vi = e.key.toLowerCase();
-  const step = rowStep(e);
-  const first = e.key === "Home" || e.key === "g";
-  const end = e.key === "End" || e.key === "G";
-  if (!cur && !(vi in VI_STEP || e.key === "g" || e.key === "G")) return;
-  if (!step && !first && !end) return;
+  const by = rowStepAction(e);
+  if (by === null) return;
+  if (!cur && !(e.key.toLowerCase() in VI_STEP || e.key === "g" || e.key === "G")) return;
+  const step = typeof by === "number" ? by : 0;
   const list = cur ? cur.closest("ul.trows") : isShown(lastList) && shownRows(lastList).length ? lastList : $$("ul.trows").find((u) => isShown(u) && shownRows(u).length);
   if (!list) return;
   const rows = shownRows(list);
@@ -930,7 +944,7 @@ function rowNav(e) {
   // From the bare page, the list's Tab stop as drawn (rowRove reads it the same way), whoever drew it.
   const stop = rows.find((r) => r.getAttribute("tabindex") === "0");
   if (step) to = cur ? rows[Math.max(0, Math.min(last, rows.indexOf(cur) + step))] : stop || rows[0];
-  else to = first ? rows[0] : rows[last];
+  else to = by === "first" ? rows[0] : rows[last];
   if (!to) return;
   e.preventDefault();
   focusRowEl(to);

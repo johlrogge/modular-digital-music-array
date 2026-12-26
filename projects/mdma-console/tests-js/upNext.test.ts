@@ -615,3 +615,82 @@ Deno.test("the view's Show all clears the narrowing; a stopped view draws nothin
   v.frame();
   assertEquals([v.asked, left, v.box.children.length], [["clear narrowing"], 0, 0]);
 });
+
+/* ------------------------------------------------------------ focus from the state (#274, S2.2) */
+
+/** Each drawn row that carries a focus token (RowIn.focusAsk): its key and the token. */
+const asks = (s: State) => s.rows.filter((r) => r.focusAsk !== null).map((r) => [r.key, r.focusAsk]);
+const step = (key: string, by: 1 | -1 | "first" | "last"): ViewAction => ({ type: "row-step", key, by });
+
+Deno.test("a key step moves the Tab stop among the drawn rows and asks for its focus; a step past an end asks again", () => {
+  const s = start([A, B, C]);
+  const down = after(s, step(A + "#0", 1)).state;
+  const end = after(down, step(B + "#0", "last")).state;
+  const past = after(end, step(C + "#0", 1)).state;
+  const home = after(past, step(C + "#0", "first")).state;
+  const up = after(home, step(A + "#0", -1)).state;
+  assertEquals(asks(s), []); // a first draw asks for nothing
+  assertEquals([down.tabStop, asks(down)], [B + "#0", [[B + "#0", 1]]]);
+  assertEquals([end.tabStop, asks(end), asks(past), asks(home), asks(up)], [C + "#0", [[C + "#0", 2]], [[C + "#0", 3]], [[A + "#0", 4]], [[A + "#0", 5]]]);
+  // Only the old and the new Tab stop change object: the draw skips the rest.
+  assertEquals(down.rows.map((r, i) => r === s.rows[i]), [false, false, true]);
+});
+
+Deno.test("only the row a step went to carries the ask: a click elsewhere takes it away, a removed head's next row asks nothing", () => {
+  const stepped = after(start([A, B, C]), step(A + "#0", 1)).state;
+  const clicked = after(stepped, { type: "row-focus", key: C + "#0" }).state;
+  assertEquals([clicked.tabStop, asks(clicked)], [C + "#0", []]);
+  // The playing track leaves Up next's head: the new first row is the Tab stop, and takes no focus.
+  const played = after(start([A, B, C]), { type: "synced", ...synced([B, C]) }).state;
+  assertEquals([played.rows[0]!.tabStop, asks(played)], [true, []]);
+});
+
+Deno.test("a player event and a row removed above keep the stepped row's ask as it was: nothing asks for the focus again", () => {
+  const s = after(start([A, B, C]), step(A + "#0", 1), step(B + "#0", 1)).state; // C, asked twice
+  const evented = after(s, { type: "synced", ...synced([A, B, C]), player: { ...s.player, state: "paused" } }).state;
+  const removed = after(s, { type: "synced", ...synced([B, C]) }).state; // A, above C, goes
+  assertEquals([asks(evented), evented.tabStop, asks(removed), removed.tabStop], [[[C + "#0", 2]], C + "#0", [[C + "#0", 2]], C + "#0"]);
+});
+
+Deno.test("a step past the last drawn row draws 60 more, and asks for its focus once they are drawn", () => {
+  const many = Array.from({ length: 130 }, (_, i) => [A, B][i % 2]!);
+  const s = start(many);
+  const stepped = after(s, step(s.keys[59]!, 1));
+  const target = stepped.state.keys[60]!;
+  // utsikt focuses no row a draw creates: the row is drawn first, then asked for.
+  assertEquals([stepped.state.rows.length, stepped.state.tabStop, stepped.effects], [120, target, [{ type: "focus-drawn" }]]);
+  assertEquals(asks(after(stepped.state, { type: "focus-asked" }).state), [[target, 1]]);
+});
+
+Deno.test("End goes to Up next's last row, drawing the rows up to it first; Home to its first", () => {
+  const many = Array.from({ length: 130 }, (_, i) => [A, B][i % 2]!);
+  const s = start(many);
+  const end = after(s, step(s.keys[3]!, "last"));
+  assertEquals([end.state.rows.length, end.state.tabStop, end.state.rows.at(-1)!.at, end.effects], [130, B + "#64", 129, [{ type: "focus-drawn" }]]);
+  const asked = after(end.state, { type: "focus-asked" }).state;
+  const home = after(asked, step(B + "#64", "first")).state;
+  assertEquals([asks(asked), asks(home)], [[[B + "#64", 1]], [[A + "#0", 2]]]);
+});
+
+Deno.test("a focus asked for after a click took the stepped row away asks nothing", () => {
+  const many = Array.from({ length: 130 }, () => A);
+  const s = start(many);
+  const stepped = after(s, step(s.keys[59]!, 1)).state;
+  const clicked = after(stepped, { type: "row-focus", key: A + "#2" }, { type: "focus-asked" }).state;
+  assertEquals(asks(clicked), []);
+});
+
+Deno.test("narrowed, a step goes only through the rows the view shows", () => {
+  const s = after(viewStart([A, B, A, C, A]), matching(A)).state;
+  const down = after(s, step(A + "#0", 1)).state;
+  const end = after(down, step(A + "#1", "last")).state;
+  assertEquals(
+    [down.tabStop, asks(down), end.tabStop, asks(end), end.rows.find((r) => r.tabStop)!.at],
+    [A + "#1", [[A + "#1", 1]], A + "#2", [[A + "#2", 2]], 4],
+  );
+});
+
+Deno.test("a step from a row that went away does nothing", () => {
+  const s = start([A, B]);
+  assertEquals(update(s, step(C + "#0", 1)).state === s, true);
+});

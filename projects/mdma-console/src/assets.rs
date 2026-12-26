@@ -202,7 +202,8 @@ mod tests {
     // Up next's rows on utsikt's memo, their heights read as a drag begins, and its sync without a pass over the queue (#274): measured 181169 B, so 177 KiB holds
     // Raised 177 to 178 KiB with Up next's review fixes (#274: a per-row last flag for the moves, a drag reading its rows again after a sync, a resize or an unfinished read); measured 181298 B
     // Raised 178 to 179 KiB with the queue view on utsikt (#274 S2.1: columnHead.ts, queueView in upNext.ts; queue.js's DOM rows, filter bar and Now playing out) and utsikt v0.22.0; measured 182625 B
-    const JS_BUDGET_GZ: usize = 179 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 179 to 180 KiB with Up next's focus from the state (#274 S2.2: row-step, rowStepAction, the focus ask and the paging step); measured 183573 B
+    const JS_BUDGET_GZ: usize = 180 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

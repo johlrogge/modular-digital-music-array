@@ -779,6 +779,99 @@ test("the panel's Tab stop is the row's own: lists.js writes no tabindex or _rov
   doc.activeElement = null;
 });
 
+// Focus from the state (#274, S2.2): a row key gives an action, utsikt stops its default (so lists.js's
+// rowNav leaves it), and the draw focuses the row the state names, scrolling it into view: one focus and
+// one scroll, both at the draw, none at the key.
+const KEY_STEPS: [string, { shiftKey?: boolean }, number, number][] = [
+  ["ArrowDown", {}, 0, 1],
+  ["j", {}, 0, 1],
+  ["ArrowUp", {}, 2, 1],
+  ["k", {}, 2, 1],
+  ["Home", {}, 2, 0],
+  ["g", {}, 2, 0],
+  ["End", {}, 0, 2],
+  ["G", { shiftKey: true }, 0, 2],
+];
+for (const [key, held, from, to] of KEY_STEPS) {
+  test(key + " on a panel row moves the focus from row " + from + " to row " + to + " at the draw, through utsikt alone", () => {
+    queued([A, B, C]);
+    rowAt(from)!.focus();
+    doc.animate();
+    const target = rowAt(to)!;
+    const [focused, scrolled] = [target.focusCalls.length, target.scrolls.length];
+    const e = doc.press(key, held);
+    const atKey = [e.defaultPrevented, active() === rowAt(from), target.focusCalls.length - focused, target.scrolls.length - scrolled];
+    doc.animate();
+    const tabs = panel.querySelectorAll(".trow").map((r) => r.getAttribute("tabindex"));
+    assertEquals(
+      [atKey, active() === target, target.focusCalls.length - focused, target.scrolls.length - scrolled, tabs[to]],
+      [[true, true, 0, 0], true, 1, 1, "0"],
+    );
+    doc.activeElement = null;
+  });
+}
+
+/** The panel's row at `at` focused by a key step from the row above it, as a user gets there. */
+function steppedTo(at: number): El {
+  rowAt(at - 1)!.focus();
+  doc.animate();
+  doc.press("ArrowDown");
+  doc.animate();
+  const row = rowAt(at)!;
+  if (active() !== row) throw new Error("the step did not focus row " + at);
+  return row;
+}
+
+test("a player event keeps a stepped row's focus and Tab stop, and asks for no focus or scroll again", () => {
+  queued([A, B, C]);
+  const row = steppedTo(2);
+  const [focused, scrolled] = [row.focusCalls.length, row.scrolls.length];
+  (core.store.player as { state: string }).state = "paused";
+  core.emit("player");
+  doc.animate();
+  assertEquals([rowAt(2) === row, active() === row, row.getAttribute("tabindex"), row.focusCalls.length - focused, row.scrolls.length - scrolled], [true, true, "0", 0, 0]);
+  doc.activeElement = null;
+});
+
+test("a row removed above the focused one keeps the focus on the same row, its node and Tab stop", () => {
+  queued([A, B, C]);
+  const row = steppedTo(2); // C
+  const [focused, scrolled] = [row.focusCalls.length, row.scrolls.length];
+  queued([B, C]); // A, above it, goes
+  assertEquals(
+    [rowAt(1) === row, active() === row, row.dataset.mid, row.getAttribute("tabindex"), row.focusCalls.length - focused, row.scrolls.length - scrolled],
+    [true, true, C, "0", 0, 0],
+  );
+  doc.activeElement = null;
+});
+
+test("Up next's head leaving it moves no focus: the new first row is the Tab stop, and the page keeps its focus", () => {
+  queued([A, B, C]);
+  rowAt(0)!.focus(); // A is the Tab stop, and the focus leaves the page
+  doc.animate();
+  doc.activeElement = null;
+  const first = rowAt(1)!; // B, which becomes the first row
+  const calls = first.focusCalls.length;
+  queued([B, C]);
+  assertEquals([rowAt(0) === first, first.getAttribute("tabindex"), first.focusCalls.length - calls, active()], [true, "0", 0, null]);
+});
+
+/** Up next of `n` songs, A, B, C and D over and over. */
+const songs = (n: number) => Array.from({ length: n }, (_, i) => [A, B, C, D][i % 4]!);
+
+test("Down on the panel's last drawn row draws 60 more and focuses the next one; End focuses Up next's last row", () => {
+  // The panel is shared by the tests, and keeps the pages an earlier one drew: this starts from as many as it draws.
+  queued(songs(1000));
+  const drawn = panel.querySelectorAll(".trow").length;
+  const next = steppedTo(drawn);
+  assertEquals([drawn < 1000, panel.querySelectorAll(".trow").length - drawn, next.closest("li")!.dataset.at], [true, 60, String(drawn)]);
+  doc.press("End");
+  doc.animate();
+  assertEquals([panel.querySelectorAll(".trow").length, active() === rowAt(999), rowAt(999)!.scrolls.length], [1000, true, 1]);
+  doc.activeElement = null;
+  queued([]);
+});
+
 test("a menu opened before the draw catches up opens at the track's row, found by key, not by an index the draw hasn't drawn", () => {
   queued([A, B]);
   (core.store.player as { queue: string[] }).queue = [C, A, B];
