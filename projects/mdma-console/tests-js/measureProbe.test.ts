@@ -259,6 +259,8 @@ Deno.test("the panel is shown on the settings route with the player open, the cl
 });
 
 Deno.test("on an idle node the player is opened with its classes, which the show says; the bar's click would not open it", async () => {
+  // Idle, whatever a test before left: a timed edit's QueueChanged makes the page read the node's player, paused there.
+  (core.store.player as { state: string }).state = "idle";
   await withProbe("view", {}, async (probe) => {
     clicks.length = 0;
     const note = await until(probe.show("panel"), 1100);
