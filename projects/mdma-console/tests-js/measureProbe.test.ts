@@ -3,7 +3,8 @@
 // and upNext.ts's real panel on an in-memory page (fakeBrowser.ts, its MutationObserver told of
 // every change as a browser's is) behind a faked node, the gate and the probe installed as the
 // harness installs them. Time, frames and the paint after them move only when a test says (`frame`):
-// a frame runs the frame callbacks, then the microtasks (the mutation records), then the messages a
+// a frame first drains the microtasks the task before it left, as a browser does at the end of every
+// task, then runs the frame callbacks, then the microtasks (the mutation records), then the messages a
 // paint posts, then the tasks a test put after it. So a sample's time is a count of frames.
 //
 // A sample ends at the paint after the last change of its target or the last frame callback its call
@@ -40,8 +41,13 @@ const tasks = new Map<number, (() => void)[]>();
 /** Run `fn` as a task after the paint of the `k`th frame from now: a long task the frame did not wait for. */
 const later = (k: number, fn: () => void) => tasks.set(frames + k, [...(tasks.get(frames + k) ?? []), fn]);
 
-/** One frame: its callbacks, their mutation records, the paint's messages, then the tasks after it. */
+/**
+ * One frame: first the microtasks the task before it left (a browser drains them at the end of every
+ * task, before any frame callback), then its callbacks, their mutation records, the paint's messages,
+ * then the tasks after it.
+ */
 async function frame(): Promise<void> {
+  await settle();
   frames++;
   now += FRAME_MS;
   doc.animate();
