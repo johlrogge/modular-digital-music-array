@@ -17,3 +17,5 @@ His clarifications:
 - A tutorial mode: compare the decks' beat phase and tempo and tell a learning DJ which way to nudge the jog wheel or move the pitch fader.
 
 It needs the spectrum of what each CDJ has loaded: match it to the library (a stick exported from MDMA), else fall back to the CDJ's own waveform. Prior art: Joakim's `prodj` repo. Builds on slice 1e's scrolling renderer, slice 2's grid model and ADR-054 W5 (profiles per node). Not planned.
+
+Kept in the 2026-12-26 sweep: Joakim says the vision changes to allow this screen (it clashes with VISION's "There is no DJ console" and "the node has no screen of its own" as written).
