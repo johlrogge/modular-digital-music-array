@@ -261,6 +261,63 @@ test("End on 10,000 rows focuses the last one as the draw creates it, after a ga
   }
 });
 
+/** Four tracks with every sort key set, A lowest by each, D highest. */
+const KEYED = ["a", "b", "c", "d"].map((x, i) => ({
+  ...track("sha256:" + x, "Title " + x, i + 1),
+  artist: "Artist " + x,
+  album: "Album " + x,
+  bpm: 100 + i,
+  energy: 1 + i,
+}));
+
+/** The list sorted by `by` ascending, drawn. */
+async function sortedBy(by: string): Promise<void> {
+  store.sort = { by, dir: "asc" };
+  core.emit("sort");
+  await drawn();
+}
+
+test("Set energy re-orders a list sorted by energy, and a player event after it still changes no node", async () => {
+  await catalogued(KEYED);
+  await sortedBy("energy");
+  const before = rows().map((r) => r[1]);
+  node.answers["POST /api/energy"] = { status: 200, body: { changed: [A], tracks: [{ ...KEYED[0]!, energy: 9 }] } };
+  await core.actions.setEnergy([KEYED[0]!], 9, "Title a");
+  await drawn();
+  const after = rows().map((r) => r[1]);
+  const changed: El[] = [];
+  doc.recorders.add({ target: viewRoot, changed: (n) => void changed.push(n as El) });
+  core.emit("player");
+  await drawn();
+  assertEquals([before, after, changed], [[A, B, C, D], [B, C, D, A], []]);
+});
+
+test("a track the node answers with another value of the sort's key is sorted again, whichever key the list is sorted by", async () => {
+  const moved: Record<string, Partial<ApiTrack>> = { title: { title: "Zulu" }, artist: { artist: "Zz" }, album: { album: "Zz" }, bpm: { bpm: 200 }, added: { added: "2027-01-01T00:00:00Z" }, energy: { energy: 10 } };
+  const orders: Record<string, unknown> = {};
+  for (const [by, change] of Object.entries(moved)) {
+    await catalogued(KEYED);
+    await sortedBy(by);
+    node.answers["POST /api/marks"] = { status: 200, body: { changed: [A], tracks: [{ ...KEYED[0]!, ...change, marks: ["liked"] }] } };
+    await core.actions.mark(A, "Title a");
+    await drawn();
+    orders[by] = rows().map((r) => r[1]);
+  }
+  assertEquals(orders, Object.fromEntries(Object.keys(moved).map((by) => [by, [B, C, D, A]])));
+});
+
+test("a mark that changes no sort key keeps the order and draws only its row again", async () => {
+  await catalogued(KEYED);
+  await sortedBy("energy");
+  const row = rowOf(B);
+  const changed: El[] = [];
+  doc.recorders.add({ target: viewRoot, changed: (n) => void changed.push(n as El) });
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...KEYED[1]!, marks: ["liked"] }] } };
+  await core.actions.mark(B, "Title b");
+  await drawn();
+  assertEquals([rows().map((r) => r[1]), changed.length > 0, changed.every((n) => row.contains(n))], [[A, B, C, D], true, true]);
+});
+
 test("a mark repaints the row's heart in place: the same button, pressed", async () => {
   node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...FOUR[1]!, marks: ["liked"] }] } };
   const heart = rowOf(B).querySelector(".heart-btn")!;

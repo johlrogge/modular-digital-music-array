@@ -5,7 +5,7 @@
 import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, albumHref, enc, plural } from "./core.js";
 import { greeting } from "./format.js";
 import { art } from "./art.js";
-import { groupAlbums, groupArtists, sortTracks, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
+import { groupAlbums, groupArtists, sortTracks, sortKeyOf, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
 import { narrowedTracks, redrawList } from "./trackList.js";
 import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY } from "./narrow.js";
@@ -105,17 +105,35 @@ function viewLibrary(root, params, query) {
   let tracksRoot = null;
   /** The bulk bar's place, above the rows: it acts on the rows shown, while narrowed. */
   const bulk = h("div");
-  /** The catalogue's hashes in the store's sort, and what they were sorted from: sorted again only when that changed. */
-  let sorted = { order: null, sort: null, items: [] };
+  /**
+   * The catalogue's hashes in the store's sort, what they were sorted from, and each track's sort key as
+   * it was sorted (`keys`): sorted again only when the catalogue or the sort is new, or a track's key changed.
+   */
+  let sorted = { order: null, sort: null, items: [], keys: new Map() };
   function sortedItems() {
     if (sorted.order !== store.order || sorted.sort !== store.sort) {
-      sorted = { order: store.order, sort: store.sort, items: sortTracks(catalogue(), store.sort.by, store.sort.dir).map((t) => t.hash) };
+      const tracks = sortTracks(catalogue(), store.sort.by, store.sort.dir);
+      const key = sortKeyOf(store.sort.by);
+      sorted = { order: store.order, sort: store.sort, items: tracks.map((t) => t.hash), keys: new Map(tracks.map((t) => [t.hash, key(t)])) };
     }
     return sorted.items;
   }
   const source = () => ({ ...rowSource(), items: sortedItems() });
   /** The Tracks tab is told of the store: the rows whose cells changed are drawn again, and nothing else. */
   const feed = () => tracksRoot && tracksRoot.dispatch({ type: "sourced", ...source() });
+  /**
+   * A marks event: core.js put the node's copies of the `changed` tracks in the catalogue (a mark, or Set
+   * energy). One whose sort key is no longer the one it was sorted by puts the rows out of order: they are
+   * sorted again, and the bar's answer drawn again (the bulk bar acts on the rows in their order). Otherwise
+   * the rows are fed, and only the cells that changed are drawn.
+   */
+  function marked(changed) {
+    const key = sortKeyOf(store.sort.by);
+    const moved = (changed || []).some((hash) => sorted.keys.has(hash) && store.tracks.has(hash) && key(store.tracks.get(hash)) !== sorted.keys.get(hash));
+    if (!moved) return feed();
+    sorted = { ...sorted, order: null };
+    view.refresh({ keep: true });
+  }
 
   /** The Tracks tab, for the bar's answer: the rows (fed and narrowed), and the bulk bar over the rows shown while narrowed. */
   function drawTracks(state, ctx) {
@@ -217,7 +235,7 @@ function viewLibrary(root, params, query) {
   onView("tracks", () => view.refresh({ bar: !view.el.contains(document.activeElement), keep: true }));
   onView("playlists", () => view.refresh({ keep: true }));
   onView("player", () => (tab === "tracks" ? feed() : view.refresh({ keep: true })));
-  onView("marks", feed);
+  onView("marks", marked);
   onView("notation", feed);
 
   return () => {
