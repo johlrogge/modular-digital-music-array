@@ -61,16 +61,19 @@ Deno.test("rowKeyAction: a held key that plays, previews, edits or marks is take
 });
 
 Deno.test("rowKeyAction: Alt+Up / Alt+Down move the row a step while the list can be reordered, else nothing", () => {
-  const third = { reorder: { at: 2, count: 5 } };
+  const third = { reorder: { at: 2, last: false } };
   assertEquals(act("ArrowUp", { altKey: true }, third), { type: "move", to: 1 });
   assertEquals(act("ArrowDown", { altKey: true }, third), { type: "move", to: 3 });
   assertEquals(act("ArrowUp", { altKey: true }), null);
 });
 
 Deno.test("rowKeyAction: Alt+Up on the first row and Alt+Down on the last are not the row's: the browser keeps them", () => {
-  assertEquals(act("ArrowUp", { altKey: true }, { reorder: { at: 0, count: 3 } }), null);
-  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 2, count: 3 } }), null);
-  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 0, count: 1 } }), null);
+  // As trackList.js's DOM rows give it (`last` from their items) and trackRow.ts's (RowIn.last).
+  assertEquals(act("ArrowUp", { altKey: true }, { reorder: { at: 0, last: false } }), null);
+  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 2, last: true } }), null);
+  assertEquals(act("ArrowUp", { altKey: true }, { reorder: { at: 2, last: true } }), { type: "move", to: 1 });
+  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 0, last: false } }), { type: "move", to: 1 });
+  assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 0, last: true } }), null); // the only row
 });
 
 Deno.test("rowKeyAction: Ctrl, Alt and Meta make a key the browser's or the system's, not the row's", () => {

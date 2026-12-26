@@ -111,7 +111,7 @@ function attachReorder(li, row, ul, reorder, rows, drag) {
   });
   row.addEventListener("keydown", (e) => {
     const at = items().indexOf(li);
-    const key = rowKeyAction(e, { place: keyPlace(e.target, row), reorder: reorder.enabled() ? { at, count: items().length } : null });
+    const key = rowKeyAction(e, { place: keyPlace(e.target, row), reorder: reorder.enabled() ? { at, last: at === items().length - 1 } : null });
     if (!key || key.type !== "move") return;
     e.preventDefault();
     reorder.onMove(...moveTargets(rows, at, key.to), { focus: true });
@@ -265,7 +265,7 @@ export function trackList(container, rows, o = {}) {
     !reorder || !reorder.enabled()
       ? []
       : MOVE_ITEMS.flatMap(([step, iconId, label]) => {
-          const to = stepTarget(i, step, rows.length);
+          const to = stepTarget({ at: i, last: i === rows.length - 1 }, step);
           return to === null ? [] : [[iconId, label, () => reorder.onMove(...moveTargets(rows, i, to))]];
         });
   // trackRow decorates a row before pagedList appends it to its ul, so the ul is looked up from the wrapper.

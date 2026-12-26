@@ -334,8 +334,8 @@ const REPEAT = { type: "repeat" };
 
 /**
  * What a key does to a track row, from the key's fields alone: one rule for lists.js's DOM rows and trackRow.ts's.
- * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now: its index `at` in the list's `count`
- * rows; null while it can't), macros (the node's macro marks).
+ * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now: its index `at`, and whether it is the
+ * list's `last` row; null while it can't), macros (the node's macro marks).
  * Null when it is not the row's key; otherwise the row takes it (its default is stopped), and:
  * "move" (Alt+Up/Down, to the index a step away; with no room there, as on the first row's Alt+Up, the key is
  * not the row's and the browser keeps it), "play-now" (Shift+Enter), "open" (Enter,
@@ -345,14 +345,14 @@ const REPEAT = { type: "repeat" };
  * queue request adds the track again.
  * @typedef {{ type: "move", to: number } | { type: "preview-step", step: number } | { type: "play-now" | "open" | "preview" | "edit" | "repeat" } | { type: "queue", which: "next" | "last" } | { type: "mark", mark: string }} RowKeyAct
  * @param {import("./keys.js").KeyLike & { repeat?: boolean }} e
- * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: { at: number, count: number } | null, macros?: readonly string[] }} ctx
+ * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: { at: number, last: boolean } | null, macros?: readonly string[] }} ctx
  * @returns {RowKeyAct | null}
  */
 export function rowKeyAction(e, { place, previews = false, reorder = null, macros = [] }) {
   if (!ownsKey(place, e.key)) return null;
   const step = reorder ? MOVE_STEP[chord(e)] : undefined;
   if (step) {
-    const to = stepTarget(reorder.at, step, reorder.count);
+    const to = stepTarget(reorder, step);
     return to === null ? null : { type: "move", to };
   }
   if (!noModifiers(e)) return null;

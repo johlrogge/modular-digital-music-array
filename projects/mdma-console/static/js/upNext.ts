@@ -220,7 +220,7 @@ export function menuEntries(queue: readonly string[], at: number): MenuEntry[] {
   const expect = queue;
   const steps = reorderAllowed({ count: queue.length, filtered: false })
     ? (MOVE_ITEMS as [number, string, string][]).flatMap(([step, icon, label]) => {
-      const to = stepTarget(at, step, queue.length);
+      const to = stepTarget({ at, last: at === queue.length - 1 }, step);
       return to === null ? [] : [{ icon, label, act: { type: "move", expect, from: at, to } as const }];
     })
     : [];

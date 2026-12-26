@@ -593,8 +593,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
           const act = rowKeyAction(event, {
             place: keyPlace(event.target, event.currentTarget),
             previews: c.previews,
-            // A step is one row up or down, so the rows as far as it reaches stand for the list's count.
-            reorder: reorders ? { at: r.at, count: r.last ? r.at + 1 : r.at + 2 } : null,
+            reorder: reorders ? { at: r.at, last: r.last } : null,
             macros: c.macros,
           });
           return act ? { type: "row-key", key, act } : null;

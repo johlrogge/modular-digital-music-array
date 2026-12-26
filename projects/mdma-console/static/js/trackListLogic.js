@@ -197,10 +197,15 @@ export const moveTargets = (rows, from, to) => [rows[from]?.at ?? from, rows[to]
 /** Which edge of row `to` the drop line sits on for a row dragged from `from`: below it going down, above it going up, none for no move. */
 export const dropEdge = (from, to) => (to === from ? null : to > from ? "bottom" : "top");
 
-/** The row place Alt+Up (-1) / Alt+Down (1) moves the row at `at` to, or null at the ends of a list of `count`. */
-export function stepTarget(at, step, count) {
-  const to = at + step;
-  return to < 0 || to >= count ? null : to;
+/**
+ * The row place Alt+Up (-1) / Alt+Down (1) moves the row at `at` to: null above the first row, and below
+ * the row that is `last`.
+ * @param {{ at: number, last: boolean }} row
+ * @param {number} step
+ */
+export function stepTarget({ at, last }, step) {
+  if (step < 0 ? at === 0 : last) return null;
+  return at + step;
 }
 
 /** The bpm, key and energy line a compact row shows under the title ("120 · 8A · E7"). */
