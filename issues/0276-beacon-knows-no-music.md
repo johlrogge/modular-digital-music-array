@@ -92,3 +92,12 @@ After review (same branch, 2026-12-26):
 - `beacon` (revision 3) depends on `mdma-node-profile>=0.67.1_2` (revision 2, the first with `[[partition]]`). `verify-packages.sh` fails when the minimum isn't the profile package's current version and revision.
 - `/home` is refused as a mount.
 - ADR-071 §9 records that a later profile whose name sorts first and declares a fixed partition reorders the layout; an existing node then gets a Mismatch refusal.
+
+Joakim, Ludwig question 1135 (same branch, 2026-12-26; ADR-007 §8 and the new §11, decided):
+
+- Protect unnamed partitions too. Data is now every partition not named boot, root or var: unnamed GPT partitions ("unnamed partition <node>"), every partition of an MBR or other non-GPT table (sfdisk gives those no name), and a whole-disk signature without a table. They count in the cross-drive scan and in the "data that will be lost" lists. An unreadable table still aborts. Only a drive with no table and no signature holds no data. Data on a planned drive where the plan doesn't expect it (an unnamed partition, say) is refused as `UnexpectedData`, which Wipe all of that drive resolves; before, it came out as `DataOnOtherDrive` with no wipe offered.
+- Offer to wipe that drive too, after its own confirmation. When data on a drive the plan doesn't use stops the run, the refusal page gets one more confirmation block, `#wipe-other`. It lists that drive's partitions and its data that will be lost, and the user types WIPE in its own field. It posts `wipe_other_device` and `wipe_other_fingerprint` (that drive's fingerprint) and re-posts the user's own policy. Without the confirmation the run stays refused, and Wipe all alone never covers that drive.
+  - Stage 2 refuses it for a planned drive (`WipeOfPlannedDrive`) and for a drive that changed (`WipeConfirmationStale`). It checks when planning, and again in `apply` before any drive is written, after re-reading the table.
+  - The wipe is Wipe all's own `wipe_signatures`: `wipefs -a` on each partition, then on the disk. That erases the filesystem signatures and the partition table. No new table is written, so the drive is left blank.
+  - The form fields re-posted by both blocks moved into `templates/repost_fields.html`.
+  - The "Data that will be lost" line appears only for the drives that a wipe repartitions (`repartitioned_drives`, which shares stage 2's rest-on-secondary rule).
