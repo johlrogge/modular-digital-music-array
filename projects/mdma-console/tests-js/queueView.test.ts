@@ -323,3 +323,76 @@ test("a column's divider resizes it by pointer and by keys, Enter puts it back, 
   assertEquals([dragged, stepped, kept(), list.style.getPropertyValue("--tlist-cols").includes("64px")], [{ bpm: 74, key: 62 }, { bpm: 66, key: 70 }, { key: 70 }, true]);
   browserStorage.set(widthsKey("queue"), "{}");
 });
+
+// Focus from the state (#274, S2.2), as in the panel (queueRows.test.ts): the key gives an action, and
+// the draw focuses the row and scrolls it into view, once.
+const KEY_STEPS: [string, { shiftKey?: boolean }, number, number][] = [
+  ["ArrowDown", {}, 0, 1],
+  ["j", {}, 0, 1],
+  ["ArrowUp", {}, 2, 1],
+  ["k", {}, 2, 1],
+  ["Home", {}, 2, 0],
+  ["g", {}, 2, 0],
+  ["End", {}, 0, 2],
+  ["G", { shiftKey: true }, 0, 2],
+];
+for (const [key, held, from, to] of KEY_STEPS) {
+  test(key + " on a view row moves the focus from row " + from + " to row " + to + " at the draw, through utsikt alone", () => {
+    queued([A, B, C]);
+    rowAt(from).focus();
+    doc.animate();
+    const target = rowAt(to);
+    const [focused, scrolled] = [target.focusCalls.length, target.scrolls.length];
+    const e = doc.press(key, held);
+    const atKey = [e.defaultPrevented, doc.activeElement === rowAt(from), target.focusCalls.length - focused, target.scrolls.length - scrolled];
+    doc.animate();
+    assertEquals(
+      [atKey, doc.activeElement === target, target.focusCalls.length - focused, target.scrolls.length - scrolled, target.getAttribute("tabindex")],
+      [[true, true, 0, 0], true, 1, 1, "0"],
+    );
+  });
+}
+
+test("narrowed, Down and End step only through the rows the view shows", async () => {
+  queued([A, B, A, C, A]);
+  await narrowedTo("aaa", [A]);
+  rowAt(0).focus();
+  doc.animate();
+  const e = doc.press("ArrowDown");
+  const atKey = [e.defaultPrevented, doc.activeElement === rowAt(0), rowAt(2).focusCalls.length]; // no focus moved at the key
+  doc.animate();
+  const down = [doc.activeElement === rowAt(2), rowAt(2).focusCalls.length]; // B, at 1, is not shown
+  doc.press("End");
+  doc.animate();
+  assertEquals([atKey, down, doc.activeElement === rowAt(4)], [[true, true, 0], [true, 1], true]);
+});
+
+test("a player event and a row removed above keep the view's focused row, and ask for no focus again", () => {
+  queued([A, B, C]);
+  rowAt(1).focus();
+  doc.animate();
+  doc.press("ArrowDown");
+  doc.animate();
+  const row = rowAt(2); // C
+  const [focused, scrolled] = [row.focusCalls.length, row.scrolls.length];
+  (core.store.player as { state: string }).state = "paused";
+  core.emit("player");
+  doc.animate();
+  queued([B, C]); // A, above it, goes
+  assertEquals(
+    [rowAt(1) === row, doc.activeElement === row, row.getAttribute("tabindex"), row.focusCalls.length - focused, row.scrolls.length - scrolled],
+    [true, true, "0", 0, 0],
+  );
+});
+
+test("End focuses the view's last drawn row, drawing no more; Down from it draws the next page and focuses its first row", () => {
+  queued(Array.from({ length: 130 }, (_, i) => [A, B, C, D][i % 4]!));
+  rowAt(0).focus();
+  doc.animate();
+  doc.press("End");
+  doc.animate();
+  const end = [rows().length, doc.activeElement === rowAt(59), rowAt(59).scrolls.length];
+  doc.press("ArrowDown");
+  doc.animate();
+  assertEquals([end, rows().length, doc.activeElement === rowAt(60), rowAt(60).scrolls.length], [[60, true, 1], 120, true, 1]);
+});

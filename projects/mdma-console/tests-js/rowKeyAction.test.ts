@@ -4,7 +4,7 @@
 // utsikt rows both ask rowKeyAction, so the two can't answer a key differently. Pure: a key is its
 // fields, and where it was pressed is a word.
 import { assertEquals } from "./fakeNode.ts";
-import { ownsKey, rowKeyAction } from "../static/js/lists.js";
+import { ownsKey, rowKeyAction, rowStepAction } from "../static/js/lists.js";
 
 type Held = { shiftKey?: boolean; ctrlKey?: boolean; altKey?: boolean; metaKey?: boolean; repeat?: boolean };
 const press = (key: string, held: Held = {}) => ({ key, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, repeat: false, ...held });
@@ -95,4 +95,19 @@ Deno.test("ownsKey: the row's own keys, by where they were pressed", () => {
   assertEquals([ownsKey("row", "Enter"), ownsKey("row", " "), ownsKey("row", "e")], [true, true, true]);
   assertEquals([ownsKey("control", "Enter"), ownsKey("control", " "), ownsKey("control", "e")], [false, false, true]);
   assertEquals([ownsKey("outside", "e"), ownsKey("outside", "Enter")], [false, false]);
+});
+
+const by = (key: string, held: Held = {}) => rowStepAction(press(key, held));
+
+Deno.test("rowStepAction: Up/Down and j/k step a row, Home/g and End/Shift+G go to the list's ends", () => {
+  assertEquals([by("ArrowUp"), by("ArrowDown"), by("k"), by("j"), by("K"), by("J")], [-1, 1, -1, 1, -1, 1]);
+  assertEquals([by("Home"), by("g"), by("End"), by("G", { shiftKey: true }), by("G")], ["first", "first", "last", "last", "last"]);
+});
+
+Deno.test("rowStepAction: Shift (but on G), Ctrl, Alt and Meta, and any other key, step nothing", () => {
+  assertEquals([by("ArrowDown", { shiftKey: true }), by("J", { shiftKey: true }), by("Home", { shiftKey: true })], [null, null, null]);
+  for (const mod of ["ctrlKey", "altKey", "metaKey"] as const) {
+    for (const k of ["ArrowUp", "ArrowDown", "j", "k", "Home", "End", "g"]) assertEquals([mod, k, by(k, { [mod]: true })], [mod, k, null]);
+  }
+  assertEquals([by("Enter"), by("PageDown"), by("l"), by("Escape")], [null, null, null, null]);
 });

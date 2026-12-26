@@ -158,6 +158,7 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
       number: String(at + 1),
       last: at === c.hashes.length - 1,
       tabStop: at === 0,
+      focusAsk: null,
       open: false,
       busy: at === c.busyNext ? ["next"] : [],
       coverFailed: false,
@@ -341,6 +342,19 @@ Deno.test("trackRow: a key the row takes gives rowKeyAction's answer, and the br
   assertEquals([shift.defaultPrevented, alt.defaultPrevented, other.defaultPrevented], [true, true, false]);
 });
 
+Deno.test("trackRow: Up/Down, j/k, Home/End and g/G give a step from the row, on it or on a button in it, and stop the default", () => {
+  const { row, acts } = drawn(CASES[5]);
+  row(1).focus();
+  const keys = [["ArrowDown"], ["ArrowUp"], ["j"], ["k"], ["Home"], ["End"], ["g"], ["G", { shiftKey: true }]] as const;
+  const pressed = keys.map(([k, held]) => doc.press(k, held));
+  row(1).querySelector(".heart-btn")!.focus();
+  const onButton = doc.press("ArrowDown");
+  const shifted = doc.press("ArrowDown", { shiftKey: true });
+  assertEquals(acts.filter((a) => a.type !== "row-focus").map((a) => (a as { by: unknown }).by), [1, -1, 1, -1, "first", "last", "first", "last", 1]);
+  assertEquals(acts.filter((a) => a.type === "row-step").every((a) => a.key === B + "#0"), true);
+  assertEquals([pressed.every((e) => e.defaultPrevented), onButton.defaultPrevented, shifted.defaultPrevented], [true, true, false]);
+});
+
 Deno.test("trackRow: Alt+Up on the first row and Alt+Down on the last give nothing and keep the browser's default", () => {
   const { row, acts } = drawn(CASES[5]);
   row(0).focus();
@@ -379,7 +393,7 @@ Deno.test("trackRow: a cover that fails to load says so, and the row then draws 
 
 /* ------------------------------------------------------------ RowIn: plain and stable */
 
-const how: RowHow = { sub: "artist", markCurrent: true, number: "1", last: true, tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
+const how: RowHow = { sub: "artist", markCurrent: true, number: "1", last: true, tabStop: true, focusAsk: null, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
 const inOf = (hash: string, player: RowPlayer = IDLE, more: Partial<RowHow> = {}) =>
   rowIn({ ...core.store.tracks.get(hash)!, at: 0 }, hash + "#0", 0, { ...how, ...more }, player, core.store.tracks.get(hash));
 

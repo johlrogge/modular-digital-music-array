@@ -16,6 +16,7 @@ import {
   CELL_FMT,
   handleTitle,
   keyPlace,
+  ownsKey,
   PLAY_NOW_QUICK,
   previewAction,
   QUEUE_LAST_QUICK,
@@ -25,6 +26,7 @@ import {
   ROW_KEYS,
   rowKeyAction,
   rowLabel,
+  rowStepAction,
   SWIPE_THRESHOLD,
 } from "./lists.js";
 import { COLUMNS, techLine } from "./trackListLogic.js";
@@ -51,6 +53,9 @@ export type QuickId = "now" | "next" | "last";
 /** What a key in a row does: lists.js's rowKeyAction. */
 export type RowKeyAct = NonNullable<ReturnType<typeof rowKeyAction>>;
 
+/** Where a row key moves the focus: a row up or down, or the list's first or last row (lists.js rowStepAction). */
+export type RowStep = NonNullable<ReturnType<typeof rowStepAction>>;
+
 /** What a row gives. The page runs them: the menu (trackMenuItems), the queue actions, the editor. */
 export type RowAct =
   | { readonly type: "row-open"; readonly key: RowKey; readonly anchor: "row" | "more" }
@@ -59,6 +64,8 @@ export type RowAct =
   | { readonly type: "row-like"; readonly key: RowKey }
   | { readonly type: "row-key"; readonly key: RowKey; readonly act: RowKeyAct }
   | { readonly type: "row-focus"; readonly key: RowKey }
+  /** A key moves the focus from the row `key` (Up/Down, j/k, Home/End, g/G): the page's state names the row it goes to. */
+  | { readonly type: "row-step"; readonly key: RowKey; readonly by: RowStep }
   | { readonly type: "row-cover-failed"; readonly key: RowKey }
   /**
    * A touch moved on the row while the list's swipe is under way, and the row takes it (takesSwipe):
@@ -278,6 +285,12 @@ export interface RowIn {
   readonly busy: readonly QuickId[];
   /** The list's one row in the Tab order (the roving tabindex). */
   readonly tabStop: boolean;
+  /**
+   * The page's token for asking the focus to this row (utsikt's `focus: { when }`), on the row a key
+   * stepped to; null on the others. A draw that keeps the row and finds the token changed focuses it and
+   * scrolls it into view; one with the same token asks nothing, so a redraw leaves the focus where it is.
+   */
+  readonly focusAsk: number | null;
   /** Its menu is open (`.sel`). */
   readonly open: boolean;
   /** The swipe on it, from the page's state (utsikt's pointer events); null at rest. */
@@ -320,6 +333,7 @@ export interface RowHow {
   /** It is the list's last row (RowIn.last). */
   readonly last: boolean;
   readonly tabStop: boolean;
+  readonly focusAsk: number | null;
   readonly open: boolean;
   readonly busy: readonly QuickId[];
   readonly coverFailed: boolean;
@@ -367,6 +381,7 @@ export function rowIn(
     playing: player.state === "playing",
     busy: Object.freeze([...how.busy]),
     tabStop: how.tabStop,
+    focusAsk: how.focusAsk,
     open: how.open,
     swipe: how.swipe ? Object.freeze({ dx: how.swipe.dx, armed: how.swipe.armed }) : null,
     dragging: how.dragging,
@@ -390,13 +405,14 @@ export function stable<T>(prev: T | undefined, next: T): T {
 export const stableRow = (prev: RowIn | undefined, next: RowIn): RowIn => stable(prev, next);
 
 /** What a row shows of the list's state, as against its track's: what changes without a track or player change. */
-export type RowMarks = Pick<RowHow, "tabStop" | "open" | "busy" | "swipe" | "dragging" | "drop">;
+export type RowMarks = Pick<RowHow, "tabStop" | "focusAsk" | "open" | "busy" | "swipe" | "dragging" | "drop">;
 
 /** `r` with the list's marks of `marks`; `r` itself when they are the ones it has. */
 export function withMarks(r: RowIn, marks: RowMarks): RowIn {
   return stableRow(r, Object.freeze({
     ...r,
     tabStop: marks.tabStop,
+    focusAsk: marks.focusAsk,
     open: marks.open,
     busy: Object.freeze([...marks.busy]),
     swipe: marks.swipe ? Object.freeze({ dx: marks.swipe.dx, armed: marks.swipe.armed }) : null,
@@ -569,6 +585,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
         (r.open && c.compact ? " opening" : "") + (r.swipe ? " swiping" : ""),
       "data-mid": r.hash,
       tabindex: r.tabStop ? "0" : "-1",
+      focus: r.focusAsk === null ? undefined : { when: r.focusAsk },
       role: "button",
       keys: "own",
       "aria-keyshortcuts": keys,
@@ -587,16 +604,14 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
             ? { type: "row-swipe-moved", key, pointerId, x, y }
             : null,
         click: (event) => (fromControl(event) ? null : press),
-        // The row owns the keys it acts on (utsikt stops their default); a key it gives null for, such as
-        // Alt+Up on the first row, stays the browser's.
+        // The row owns the keys it acts on (utsikt stops their default, so lists.js's rowNav leaves them);
+        // a key it gives null for, such as Alt+Up on the first row, stays the browser's.
         keydown: (event) => {
-          const act = rowKeyAction(event, {
-            place: keyPlace(event.target, event.currentTarget),
-            previews: c.previews,
-            reorder: reorders ? { at: r.at, last: r.last } : null,
-            macros: c.macros,
-          });
-          return act ? { type: "row-key", key, act } : null;
+          const place = keyPlace(event.target, event.currentTarget);
+          const act = rowKeyAction(event, { place, previews: c.previews, reorder: reorders ? { at: r.at, last: r.last } : null, macros: c.macros });
+          if (act) return { type: "row-key", key, act };
+          const by = ownsKey(place, event.key) ? rowStepAction(event) : null;
+          return by === null ? null : { type: "row-step", key, by };
         },
         focusin: { type: "row-focus", key },
       },

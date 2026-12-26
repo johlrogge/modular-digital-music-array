@@ -23,7 +23,14 @@
 // row alone (trackRow's memo, utsikt's "Big lists: keep rows stable").
 //
 // The header is columnHead.ts's, with its column resizers (utsikt's separator); the widths are kept as
-// trackList.js keeps them. Not here yet: the focus from the state (S2.2) and windowed rows (S2.3).
+// trackList.js keeps them.
+//
+// The focus is the state's (utsikt's "Focus from the state"): a row key gives `row-step`, `update` moves
+// the Tab stop and counts the ask, and the row it went to carries the count (RowIn.focusAsk), so the draw
+// focuses it and scrolls it into view. Only a step's row carries it, so no redraw, and no row taking the
+// Tab stop because the one before went away, moves the focus. A step down past the drawn page draws the
+// next one and asks once it is drawn, since utsikt focuses no row a draw creates; End goes to the last
+// drawn row. Not here yet: windowed rows (S2.3).
 import { type Dispatch, start, type Step } from "./ui/app.js";
 import { type HostDocument, renderer } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
@@ -44,6 +51,7 @@ import {
   rowIn,
   rowKeys,
   type RowPlayer,
+  type RowStep,
   type Drag,
   dragBegan,
   dropAt,
@@ -143,6 +151,10 @@ export interface State extends Synced {
   readonly nowCoverFailed: string | null;
   /** The row in the Tab order; the first one when none, or when it is gone. */
   readonly tabStop: RowKey | null;
+  /** The row a key last stepped to, while it is the Tab stop: it alone carries the focus ask. */
+  readonly stepped: RowKey | null;
+  /** How many times a step asked for the focus: the token the stepped row carries (RowIn.focusAsk). */
+  readonly asked: number;
   /** The row whose menu is open. */
   readonly open: RowKey | null;
   /** The quick buttons whose request is out, by row. */
@@ -196,6 +208,8 @@ export type Action =
   /** A submenu (Set energy, Add to playlist) opened at the row, in the place of its menu: the row is open again. */
   | { readonly type: "menu-reopened"; readonly key: RowKey }
   | { readonly type: "quick-done"; readonly key: RowKey; readonly quick: QuickId }
+  /** The row a step went to is drawn now: its focus is asked for (the `focus-drawn` effect). */
+  | { readonly type: "focus-asked" }
   /** The panel scrolled by `by` px under a drag (utsikt's autoscroll). */
   | { readonly type: "drag-scrolled"; readonly by: number }
   /** Clear was pressed, with Up next as it is then. */
@@ -216,6 +230,8 @@ export type Effect =
   | { readonly type: "mark"; readonly track: ApiTrack; readonly mark: string; readonly on: boolean }
   | { readonly type: "preview"; readonly track: ApiTrack }
   | { readonly type: "editor"; readonly key: RowKey; readonly track: ApiTrack }
+  /** Ask for the stepped row's focus once the next draw has drawn it (`focus-asked`). */
+  | { readonly type: "focus-drawn" }
   /** Read the drawn rows' heights for a drag: `now`, as drawn, or once the next draw has `drawn` the rows the state holds. */
   | { readonly type: "measure"; readonly when: "now" | "drawn" }
   /** Keep the columns' widths (trackListLogic.js widthsKey). */
@@ -232,6 +248,8 @@ export function initial(synced: Synced, widths: Readonly<Record<string, number>>
     narrow: ALL,
     shown: PAGE,
     tabStop: null,
+    stepped: null,
+    asked: 0,
     open: null,
     busy: {},
     coverFailed: [],
@@ -344,6 +362,7 @@ function rowsOf(s: State, was: State | null, fresh: boolean): readonly RowIn[] {
   // `i` is a row's place among the drawn rows; `at`, its queue index (they differ while narrowed).
   const marks = (key: RowKey, i: number): RowMarks => ({
     tabStop: key === stop,
+    focusAsk: key === stop && key === s.stepped ? s.asked : null,
     open: s.open === key,
     busy: s.busy[key] ?? [],
     swipe: swiped === key ? swipeShown(s.swipe) : null,
@@ -380,6 +399,30 @@ const MEASURE_DRAWN: Effect = { type: "measure", when: "drawn" };
 /** Where the drag lands among the drawn rows `keys` by their heights: where it was until every one is measured. */
 function landing(keys: readonly RowKey[], heights: State["heights"], drag: Drag): number {
   return keys.every((k) => heights[k] !== undefined) ? dropAt(keys, heights, drag) : keys.indexOf(drag.key);
+}
+
+/** `s` with the next page of rows drawn: PAGE more of those the narrowing shows. */
+const nextPage = (s: State): State => withKeys({ ...s, shown: Math.min(s.matched, s.shown) + PAGE });
+
+/**
+ * A key's step from the drawn row `from` by `by`, clamped to the drawn rows: Home and End go to the first
+ * and the last drawn row (drawing every row up to Up next's last waits for windowed rows, S2.3). A row
+ * drawn now takes the Tab stop and the ask at once; a step down from the last drawn row, while the
+ * narrowing shows more, draws the next page, and the ask waits for that draw.
+ */
+function stepTo(state: State, from: RowKey, by: RowStep): Step<State, Effect> {
+  const at = state.keys.indexOf(from);
+  if (at < 0) return none(state);
+  const last = state.keys.length - 1;
+  if (by === 1 && at === last && state.matched > state.keys.length) {
+    const next = nextPage(state);
+    const key = next.keys[at + 1]!;
+    const drawn: Effect = { type: "focus-drawn" };
+    return doing({ ...next, tabStop: key, stepped: key }, ...(state.drag ? [drawn, MEASURE_DRAWN] : [drawn]));
+  }
+  const to = by === "first" ? 0 : by === "last" ? last : Math.max(0, Math.min(last, at + by));
+  const key = state.keys[to]!;
+  return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
 }
 
 type Keyed = Pick<State, "queue" | "shown" | "narrow" | "keys" | "ats" | "matched">;
@@ -475,7 +518,7 @@ function act(state: State, action: ViewAction): Step<State, Effect> {
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "more": {
-      const next = withKeys({ ...state, shown: Math.min(state.matched, state.shown) + PAGE });
+      const next = nextPage(state);
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "rows-measured": {
@@ -515,7 +558,12 @@ function act(state: State, action: ViewAction): Step<State, Effect> {
     case "move":
       return doing(state, moveEdit(state, action.expect, action.from, action.to));
     case "row-focus":
-      return none(state.tabStop === action.key ? state : { ...state, tabStop: action.key });
+      // A click, or Tab: the Tab stop moves there, and no row carries a step's ask any more.
+      return none(state.tabStop === action.key ? state : { ...state, tabStop: action.key, stepped: null });
+    case "row-step":
+      return stepTo(state, action.key, action.by);
+    case "focus-asked":
+      return none(state.stepped !== null && state.stepped === state.tabStop && keys.includes(state.stepped) ? { ...state, asked: state.asked + 1 } : state);
     case "row-cover-failed":
       return none(state.coverFailed.includes(action.key) ? state : { ...state, coverFailed: [...state.coverFailed, action.key] });
     case "list-touched":
@@ -838,6 +886,9 @@ function mounted(
           break;
         case "preview":
           node.preview(effect.track);
+          break;
+        case "focus-drawn":
+          world.schedule(() => act({ type: "focus-asked" })); // after the draw the state asked for, which start() scheduled first
           break;
         case "measure": {
           const { when } = effect;
