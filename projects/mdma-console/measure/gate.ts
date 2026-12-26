@@ -18,7 +18,7 @@
 // - A timed call (`arm`): the gate is held from the moment the call's request is sent, letting only
 //   its own answer through, and its sample starts once that answer's body has been read. That closes
 //   the race where a server event (a QueueChanged, a Facts event) gets its own refetch drawn first.
-// - What the console heard (`heard`): every server event the gate handed it, by type and log, so a
+// - What the console heard (`heard`): every server event the gate handed it, as it came, so a
 //   probe can tell whether an event that makes the console refetch (a Facts event: the catalogue) came.
 // - The served catalogue (`serveTracks`): while it is on, GET /api/tracks is answered from the
 //   node's real answer and a function the harness gives (the library's made-up catalogue,
@@ -72,10 +72,10 @@ export interface Gate {
   heard(match: (ev: Heard) => boolean): number;
 }
 
-/** A server event the console was handed, as far as a probe asks: its type and, for an ACID event, its log. */
+/** A server event the console was handed, as it came (parsed from the stream's JSON). */
 export interface Heard {
   type: string;
-  log?: string;
+  [field: string]: unknown;
 }
 
 /** The frame callbacks asked for while watched: how many have not run yet, and whether one ran since `ran` was last cleared. */
@@ -314,7 +314,7 @@ export function installGate(): void {
               if (type === "message") {
                 try {
                   const ev = JSON.parse(e.data);
-                  if (ev && typeof ev.type === "string") heard.push(typeof ev.log === "string" ? { type: ev.type, log: ev.log } : { type: ev.type });
+                  if (ev && typeof ev.type === "string") heard.push(ev);
                 } catch {
                   /* a keepalive, as the console reads it */
                 }

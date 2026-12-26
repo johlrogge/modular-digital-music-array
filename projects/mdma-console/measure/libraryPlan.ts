@@ -19,7 +19,7 @@ export interface ApiTrack {
 }
 
 /** The scenarios, in the order each length runs them. */
-export const SCENARIOS = ["first-draw", "no-change", "one-row", "sort", "scroll", "end"] as const;
+export const SCENARIOS = ["first-draw", "no-change", "one-row", "sort", "scroll", "end", "no-change-deep"] as const;
 export type Scenario = (typeof SCENARIOS)[number];
 
 /** One target: the library's Tracks tab, as a user on `#/library/tracks` gets it. */
@@ -89,9 +89,19 @@ export const PLAN: TargetPlan = {
   name: "the library's Tracks tab",
   place: PLACE,
   scenarios: SCENARIOS,
-  mayStayUnchanged: ["no-change"],
+  mayStayUnchanged: ["no-change", "no-change-deep"],
   budgetOnly: ["scroll", "end"],
 };
+
+/**
+ * The row the deep no-change redraw scrolls to before its `player` event (libraryProbe.ts `deep`): a
+ * length shorter than this has no deep series. Today's list then draws again every row it paged in
+ * on every event; a windowed one only those on screen.
+ */
+export const DEEP_ROW = 1000;
+
+/** Whether a length of `rows` has the deep no-change redraw. */
+export const hasDepth = (rows: number): boolean => rows >= DEEP_ROW;
 
 /** One sample as the messages name it. */
 export const sampleName = (scenario: Scenario, r: number, warmups: number, runs: number): string => sampleNameOf("library", scenario, r, warmups, runs);

@@ -52,6 +52,7 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
     top: () => call<void>("top()"),
     scroll: () => call<Drawn>("scroll()"),
     end: () => call<Drawn>("end()"),
+    deep: (row) => call<number>("deep(" + args(row) + ")"),
     calm: () => call<void>("calm()"),
     drawnRows: () => call<DrawnRow[]>("drawnRows()"),
   };

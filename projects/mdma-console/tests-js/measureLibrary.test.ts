@@ -15,6 +15,8 @@ import {
   PLAN,
   ROWS,
   SCENARIOS,
+  DEEP_ROW,
+  hasDepth,
   syntheticCatalogue,
   table,
 } from "../measure/libraryPlan.ts";
@@ -39,10 +41,11 @@ Deno.test("the library is its Tracks tab: the route, the whole view watched, and
   assertEquals(PLACE.sort, '#view [data-col="title"] button[data-sort]');
 });
 
-Deno.test("six scenarios, in order; only the no-change redraw may leave the DOM as it was, and scroll and End are held to the frame budget alone", () => {
-  assertEquals(SCENARIOS, ["first-draw", "no-change", "one-row", "sort", "scroll", "end"]);
+Deno.test("seven scenarios, in order; only the no-change redraws may leave the DOM as it was, scroll and End are held to the frame budget alone, and the deep one needs row 1,000", () => {
+  assertEquals(SCENARIOS, ["first-draw", "no-change", "one-row", "sort", "scroll", "end", "no-change-deep"]);
   assertEquals(PLAN.scenarios, SCENARIOS);
-  assertEquals(PLAN.mayStayUnchanged, ["no-change"]);
+  assertEquals(PLAN.mayStayUnchanged, ["no-change", "no-change-deep"]);
+  assertEquals([DEEP_ROW, hasDepth(967), hasDepth(1000), hasDepth(10000)], [1000, false, true, true]);
   assertEquals(PLAN.budgetOnly, ["scroll", "end"]);
 });
 

@@ -236,10 +236,15 @@ Deno.test("a Facts event of the owned log, held while the mark was timed, makes 
   });
 });
 
-Deno.test("another log's Facts event reloads nothing, and settle does not wait for it", async () => {
-  await withProbe(async (probe) => {
+Deno.test("another log's Facts event, or one whose log is null, reloads nothing, and settle does not wait for it", async () => {
+  await withProbe(async (probe, node) => {
+    const loads = reloadsSent(node);
     await until(probe.mark("sha256:c", "liked", true, true));
     FakeEventSource.last!.say(facts("recordings"));
+    // Handed on as it came: a null `log` is no owned log to core.js, so none to settle either.
+    FakeEventSource.last!.say({ ...facts(), log: null });
+    for (let i = 0; i < 300; i++) await frame();
+    assertEquals(reloadsSent(node), loads);
     assertEquals(await until(probe.settle("sha256:c", true)), { painted: true, facts: 0, reloaded: false });
   });
 });
@@ -293,6 +298,21 @@ Deno.test("top mounts the library anew at the top of the page, the focus on its 
       w.scrollTo = kept;
       w.scrollY = 0;
     }
+  });
+});
+
+Deno.test("deep mounts the list anew at the top, scrolls until it draws the row, brings that row to the top, and says how many rows it draws", async () => {
+  await withProbe(async (probe) => {
+    const list = view.querySelector(PLACE.rows);
+    assertEquals(await until(probe.deep(3)), 4);
+    assertEquals(view.querySelector(PLACE.rows) !== list, true);
+    assertEquals((view.querySelector('li[data-at="2"]') as Any).scrolls, [{ block: "start" }]);
+  });
+});
+
+Deno.test("deep fails, naming the row, when the list never draws it", async () => {
+  await withProbe(async (probe) => {
+    assertEquals(await rejects(until(probe.deep(1000), 1200)), "the library drew no row 1000 after 500 scrolls of four viewports");
   });
 });
 

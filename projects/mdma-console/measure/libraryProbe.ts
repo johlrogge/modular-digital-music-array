@@ -19,7 +19,10 @@
 // - sort: a click on the title column's sort button;
 // - scroll: the page scrolled one viewport down (the library follows the page's scroll);
 // - End: an End keydown on the focused row, dispatched in the page so the sample starts with it
-//   (lists.js rowNav and trackRow.ts read only its key; no default action is wanted).
+//   (lists.js rowNav and trackRow.ts read only its key; no default action is wanted);
+// - no-change deep: a `player` event with the page scrolled to a fixed row (`deep`): today's list
+//   draws again every row it has paged in (trackList.js redrawList keeps their count), which a
+//   windowed list does not.
 import type { Drawn, Gate, Heard, Watch } from "./gate.ts";
 import type { DrawnRow, Place } from "./libraryPlan.ts";
 
@@ -82,6 +85,13 @@ export interface LibraryProbe {
   top(): Promise<void>;
   scroll(): Promise<Drawn>;
   end(): Promise<Drawn>;
+  /**
+   * Not timed: from `top`, the page scrolled down four viewports at a time until the list draws row
+   * `row` (its `li[data-at]` of row - 1), that row then scrolled to the top of the page, then quiet.
+   * The same steps each time, for both builds: today's list pages rows in as its sentinel comes
+   * near, a windowed one draws the rows on screen. How many rows the list then draws.
+   */
+  deep(row: number): Promise<number>;
   calm(): Promise<void>;
   drawnRows(): DrawnRow[];
 }
@@ -99,10 +109,13 @@ export async function installLibraryProbe(place: Place): Promise<string> {
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
   const narrow: Any = await import(base + "narrow.js");
+  const logic: Any = await import(base + "logic.js");
   const store = core.store;
   const MARKS_PATH = "/api/marks";
   // Paints a `show` may take before the library is called not drawn.
   const MAX_FRAMES = 1000;
+  // Scrolls a `deep` may take before its row is called never drawn.
+  const MAX_DEEP_STEPS = 500;
   // How long a mark's catalogue reload may take to come: core.js reloads 2 s after the last Facts event.
   const SETTLE_MS = 5000;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -118,8 +131,9 @@ export async function installLibraryProbe(place: Place): Promise<string> {
   const sample = (start: () => void) => gate.sample(watched, start);
   let reloads = 0;
   core.on("tracks", () => reloads++);
-  // The Facts events core.js reloads the catalogue for (handleServerEvent: logic.js ownedLogEvent).
-  const ownedFacts = (ev: Heard) => ev.type.startsWith("Facts") && (ev.log === undefined || ev.log === "library");
+  // The events core.js reloads the catalogue for (handleServerEvent): a Facts event that logic.js
+  // ownedLogEvent, the page's own, calls the owned log's. Only what every measured build exports.
+  const ownedFacts = (ev: Heard): boolean => ev.type.startsWith("Facts") && logic.ownedLogEvent(ev);
   // What the page had heard and loaded when the last mark was sent.
   let atMark = { facts: 0, reloads: 0 };
 
@@ -208,6 +222,20 @@ export async function installLibraryProbe(place: Place): Promise<string> {
       const a = document.activeElement as HTMLElement | null;
       if (!a || !a.closest(".trow")) return Promise.reject(new Error("no focused row for End"));
       return sample(() => a.dispatchEvent(new KeyboardEvent("keydown", { key: "End", code: "End", bubbles: true, cancelable: true })));
+    },
+    async deep(row) {
+      await probe.top();
+      const at = () => rowsBox()?.querySelector('li[data-at="' + (row - 1) + '"]') as HTMLElement | null;
+      for (let i = 0; i < MAX_DEEP_STEPS && !at(); i++) {
+        window.scrollBy(0, window.innerHeight * 4);
+        await nextPaint();
+        await nextPaint();
+      }
+      const li = at();
+      if (!li) throw new Error("the library drew no row " + row + " after " + MAX_DEEP_STEPS + " scrolls of four viewports");
+      li.scrollIntoView({ block: "start" });
+      await gate.calm();
+      return rowsBox()?.querySelectorAll(place.row).length ?? 0;
     },
     calm: () => gate.calm(),
     drawnRows() {

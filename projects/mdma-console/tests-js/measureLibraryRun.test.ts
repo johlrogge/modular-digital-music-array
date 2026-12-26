@@ -72,7 +72,7 @@ function stubPage(fake: Fake, hooks: Hooks = {}) {
     },
     show: async () => void calls.push("show"),
     firstDraw: async () => drawn(),
-    noChange: async () => drawn(hooks.noChange),
+    noChange: async () => (calls.push("no-change"), drawn(hooks.noChange)),
     async mark(hash, on, timed) {
       const n = ++marks;
       calls.push((on ? "mark " : "unmark ") + hash + (timed ? "" : " untimed"));
@@ -90,8 +90,9 @@ function stubPage(fake: Fake, hooks: Hooks = {}) {
       return drawn();
     },
     top: async () => void calls.push("top"),
-    scroll: async () => drawn(hooks.scroll ?? { changed: false, framed: false }),
-    end: async () => drawn({ changed: false, framed: false }),
+    scroll: async () => (calls.push("scroll"), drawn(hooks.scroll ?? { changed: false, framed: false })),
+    end: async () => (calls.push("end"), drawn({ changed: false, framed: false })),
+    deep: async (row) => (calls.push("deep " + row), 1020),
     calm: async () => {},
     drawnRows: async () => tracks.slice(0, 3).map((t, at) => ({ at, hash: t.hash })),
   };
@@ -188,10 +189,19 @@ Deno.test("a run measures the node's catalogue, then 1,000 and 10,000 made-up ro
     const result = (await measureLibrary(e))!;
     assertEquals(page.closed, true);
     const scenarios = ["first-draw", "no-change", "one-row", "sort", "scroll", "end"];
+    // The deep no-change redraw only where there is a row 1,000 to scroll to.
     assertEquals(
       result.series.map((s) => s.rows + " " + s.catalogue + " " + s.scenario),
-      [4, 1000, 10000].flatMap((n) => scenarios.map((s) => n + " " + (n === 4 ? "real" : "synthetic") + " " + s)),
+      [4, 1000, 10000].flatMap((n) => [...scenarios, ...(n >= 1000 ? ["no-change-deep"] : [])].map((s) => n + " " + (n === 4 ? "real" : "synthetic") + " " + s)),
     );
+    // Every scroll and End sample starts right after a fresh top; every deep one is a player event right after scrolling to row 1,000.
+    page.calls.forEach((c, i) => {
+      if (c === "scroll" || c === "end") assertEquals(page.calls[i - 1], "top");
+      if (c.startsWith("deep")) assertEquals([c, page.calls[i + 1]], ["deep 1000", "no-change"]);
+    });
+    assertEquals(page.calls.filter((c) => c === "scroll" || c === "end").length, 3 * 2 * 3);
+    assertEquals(page.calls.filter((c) => c.startsWith("deep")).length, 2 * 3);
+    assertEquals(log.filter((l) => l.includes("no-change-deep:")), Array(2).fill("  library no-change-deep: scrolled to row 1000 from the top each sample, the list drawing 1020 rows"));
     for (const s of result.series) assertEquals(s.ms.length, 2);
     // The served catalogue: the node's own, then the made-up lengths; the browser is told, the node never.
     assertEquals(page.calls.filter((c) => c.startsWith("catalogue")), ["catalogue null", "catalogue 1000", "catalogue 10000"]);
@@ -286,7 +296,7 @@ Deno.test("a no-change redraw may change nothing if a frame callback ran; scroll
   const fake = marksNode();
   try {
     const { env: e } = env(stubPage(fake, { noChange: { changed: false, framed: true } }), fake);
-    assertEquals((await measureLibrary(e))!.series.length, 18);
+    assertEquals((await measureLibrary(e))!.series.length, 20); // the deep one too, at 1,000 and 10,000 rows
     const { env: e2 } = env(stubPage(fake, { noChange: { changed: false, framed: false } }), fake);
     assertEquals((await rejects(measureLibrary(e2))).startsWith("library no-change warm-up 1 of 1 changed nothing in the library's Tracks tab and ran no frame callback"), true);
   } finally {

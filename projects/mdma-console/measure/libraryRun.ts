@@ -8,7 +8,9 @@ import type { Drawn } from "./gate.ts";
 import type { MarkAnswer, Settled, Sort } from "./libraryProbe.ts";
 import {
   type ApiTrack,
+  DEEP_ROW,
   type DrawnRow,
+  hasDepth,
   type Hash,
   type Length,
   type LibraryResult,
@@ -42,6 +44,8 @@ export interface LibraryDriver {
   top(): Promise<void>;
   scroll(): Promise<Drawn>;
   end(): Promise<Drawn>;
+  /** Not timed: from the top, scrolled to row `row`; how many rows the list draws. */
+  deep(row: number): Promise<number>;
   calm(): Promise<void>;
   drawnRows(): Promise<DrawnRow[]>;
 }
@@ -101,6 +105,7 @@ function bounded(env: LibraryEnv, d: LibraryDriver): LibraryDriver {
     top: () => b("going to the top", () => d.top()),
     scroll: () => b("a scroll", () => d.scroll()),
     end: () => b("an End", () => d.end()),
+    deep: (row) => b("scrolling to row " + row, () => d.deep(row)),
     calm: () => b("waiting for the page to go quiet", () => d.calm()),
     drawnRows: () => b("reading the drawn rows", () => d.drawnRows()),
   };
@@ -290,6 +295,14 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
         await page.top();
         return page.end();
       });
+    } else if (scenario === "no-change-deep" && hasDepth(len.rows)) {
+      // The same steps each sample, from a fresh list at the top; no mark, so no fact.
+      const drawn = new Set<number>();
+      await run(scenario, async () => {
+        drawn.add(await page.deep(DEEP_ROW));
+        return page.noChange();
+      });
+      env.log("  library no-change-deep: scrolled to row " + DEEP_ROW + " from the top each sample, the list drawing " + [...drawn].join(" or ") + " rows");
     }
   }
 }
