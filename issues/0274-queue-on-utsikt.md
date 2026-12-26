@@ -220,3 +220,15 @@ The first draw's flat ~250 ms and the library scroll's 62–91 ms, found by timi
   - an action from the measure frame (`watch.viewport`) is drawn in the same frame, not the next (today `schedule` is a requestAnimationFrame inside one);
   - `refocus` focuses with `preventScroll`, so a lost focus never scrolls the page away from where the user is.
 - **Next, perhaps:** a list in the page could start from the window's height rather than 0. Its first draw would then draw the rows seen at once, not 4 rows and then the rest a frame later: about one frame and one draw saved.
+
+## S3.1–S3.3 measured with the draw-cost fix (2026-12-26, develop 4b349912, stage2 console asset 804ed1d8, cpu 1, machine idle)
+
+`target/measure/library-utsikt-2026-12-26T18-30-05-653Z.json`, `upnext-utsikt-2026-12-26T18-34-25-580Z.json`. p95 in ms, library DOM baseline → utsikt:
+
+| rows | first draw | no-change | one-row | sort | scroll | End | no-change deep |
+|---|---|---|---|---|---|---|---|
+| 967 | 78 → 51 | 59 → 7.9 | 18 → 12 | 69 → 26 | 1.8 → 25 | 78 → 40 | – |
+| 1,000 | 71 → 36 | 62 → 7.2 | 22 → 13 | 72 → 24 | 1.2 → 23 | 171 → 44 | 1,168 → 11 |
+| 10,000 | 127 → 83 | 89 → 6.6 | 21 → 12 | 135 → 69 | 1.1 → 21 | 83 → 36 | 1,286 → 19 |
+
+Up next, `#/queue` first draw 246–268 → 34–37 ms at every length; the other scenarios are as before (view no-change 8–10, one-row 15–18, panel 4–14). Scroll now draws (the DOM list drew nothing until its next page) and is judged against the frame budget only.
