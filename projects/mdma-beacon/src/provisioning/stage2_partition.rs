@@ -22,9 +22,9 @@ use crate::block_devices::{
 };
 use crate::error::Result;
 use crate::provisioning::types::{
-    CompletedPartitionedDrives, DataPartition, DataSize, DevicePath, DriveInfo, MountPoint,
-    OsMount, Partition, PartitionPlan, PartitionSize, PartitionState, PartitionedDrives,
-    ValidatedHardware,
+    ByteSize, CompletedPartitionedDrives, DataPartition, DataSize, DevicePath, DriveInfo,
+    MountPoint, OsMount, Partition, PartitionPlan, PartitionSize, PartitionState,
+    PartitionedDrives, ValidatedHardware,
 };
 use crate::types::{ExistingDataPolicy, ValidationError};
 
@@ -487,6 +487,26 @@ const VAR_SIZE_GB: u64 = 8;
 /// least this many times the size of the secondary; otherwise it gets the whole secondary.
 const REST_ON_PRIMARY_RATIO: f64 = 1.5;
 
+/// With two drives, whether the rest partition gets the whole secondary. Compares the raw
+/// drive sizes, not what is left after the other partitions.
+fn rest_on_secondary(primary: ByteSize, secondary: ByteSize) -> bool {
+    (primary.gigabytes() as f64) < (secondary.gigabytes() as f64 * REST_ON_PRIMARY_RATIO)
+}
+
+/// The drives that stage 2 would repartition for these NVMe drives (in their order, the
+/// first is the primary) and data partitions: the primary, and the secondary when the rest
+/// partition goes there. A wipe destroys only these; data on any other drive aborts it.
+pub fn repartitioned_drives(drives: &[(String, ByteSize)], data: &[DataPartition]) -> Vec<String> {
+    let mut repartitioned: Vec<String> =
+        drives.first().map(|(d, _)| d.clone()).into_iter().collect();
+    if let [(_, primary), (secondary, secondary_size), ..] = drives {
+        if data.iter().any(DataPartition::is_rest) && rest_on_secondary(*primary, *secondary_size) {
+            repartitioned.push(secondary.clone());
+        }
+    }
+    repartitioned
+}
+
 /// Where the rest partition goes.
 enum RestOn<'a> {
     /// No profile declares one.
@@ -547,10 +567,7 @@ pub(crate) fn build_partition_plan(
             RestOn::Primary(rest)
         }
         (Some(rest), Some(secondary)) => {
-            // Compare the raw drive sizes, not what is left after the other partitions.
-            let primary_much_larger = (primary.size_bytes.gigabytes() as f64)
-                >= (secondary.size_bytes.gigabytes() as f64 * REST_ON_PRIMARY_RATIO);
-            if primary_much_larger {
+            if !rest_on_secondary(primary.size_bytes, secondary.size_bytes) {
                 // The secondary is left unpartitioned for future expansion.
                 tracing::info!(
                     "Two-drive (primary larger): {} on primary ({}GB left after the other \
@@ -1730,6 +1747,42 @@ mod tests {
             ),
         ];
         reconcile_plan(&mut plan, &scan).unwrap();
+    }
+
+    /// The drives the page says a wipe repartitions are the drives the plan gives partitions.
+    #[test]
+    fn repartitioned_drives_are_the_plans_drives() {
+        let fixed: Vec<DataPartition> = mdma_partitions()
+            .into_iter()
+            .filter(|p| !p.is_rest())
+            .collect();
+        for data in [mdma_partitions(), fixed] {
+            for (primary, secondary) in [
+                (512, None),
+                (512, Some(512)),
+                (730, Some(512)),
+                (768, Some(512)),
+                (2048, Some(512)),
+            ] {
+                let input = create_validated_drives(primary, secondary);
+                let plan = build_partition_plan(&input, &data).unwrap();
+                let planned: Vec<String> = expected_labels(&plan)
+                    .into_iter()
+                    .filter(|(_, labels)| !labels.is_empty())
+                    .map(|(device, _)| device)
+                    .collect();
+                let drives: Vec<(String, ByteSize)> = std::iter::once(input.drives.primary())
+                    .chain(input.drives.secondary())
+                    .map(|d| (d.device.to_string(), d.size_bytes))
+                    .collect();
+                assert_eq!(
+                    repartitioned_drives(&drives, &data),
+                    planned,
+                    "{primary} {secondary:?}"
+                );
+            }
+        }
+        assert!(repartitioned_drives(&[], &mdma_partitions()).is_empty());
     }
 
     /// MDMA's profile on a provisioned node: its own layout is found, nothing is planned and

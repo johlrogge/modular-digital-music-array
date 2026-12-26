@@ -21,7 +21,8 @@ mod stage6_finalize;
 pub use stage0_safety::CheckRaspberryPiAction;
 pub use stage1_validate::ValidateHardwareAction;
 pub use stage2_partition::{
-    describe_existing_drives, ExistingDrive, LayoutError, PartitionDrivesAction,
+    describe_existing_drives, repartitioned_drives, ExistingDrive, LayoutError,
+    PartitionDrivesAction,
 };
 pub use stage3_format::FormatPartitionsAction;
 pub use stage4_install::InstallSystemAction;

@@ -2,7 +2,7 @@ use crate::hardware::HardwareInfo;
 use crate::network_fallback::NetworkFallback;
 use crate::node_profiles::{self, ProfileError};
 use crate::provisioning;
-use crate::provisioning::types::{ProvisionConfig, UnitType};
+use crate::provisioning::types::{ByteSize, ProvisionConfig, UnitType};
 use crate::provisioning::{ExistingDrive, LayoutError};
 use crate::server::AppState;
 use crate::types::{ConsolePassword, ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
@@ -99,6 +99,16 @@ impl IndexTemplate {
         chosen: Option<&[PackageName]>,
     ) -> Self {
         let (optional_packages, profile_error) = profile_view(profile, chosen);
+        let drives: Vec<(String, ByteSize)> = hardware
+            .nvme_drives
+            .iter()
+            .map(|d| (d.device.as_str().to_string(), d.capacity))
+            .collect();
+        let repartitioned = match profile {
+            Ok(node) => provisioning::repartitioned_drives(&drives, node.partitions()),
+            Err(_) => Vec::new(),
+        };
+        let existing_drives = data_lost_only_on(existing_drives, &repartitioned);
         IndexTemplate {
             hardware,
             version: crate::update::full_version(),
@@ -250,6 +260,24 @@ fn target_devices(hardware: &HardwareInfo) -> Vec<String> {
         .nvme_drives
         .iter()
         .map(|d| d.device.as_str().to_string())
+        .collect()
+}
+
+/// A wipe repartitions only the `repartitioned` drives; any other drive keeps its data (and
+/// data there aborts the wipe), so it is never shown as losing any.
+fn data_lost_only_on(drives: Vec<ExistingDrive>, repartitioned: &[String]) -> Vec<ExistingDrive> {
+    drives
+        .into_iter()
+        .map(|d| {
+            if repartitioned.contains(&d.device) {
+                d
+            } else {
+                ExistingDrive {
+                    data: Vec::new(),
+                    ..d
+                }
+            }
+        })
         .collect()
 }
 
@@ -863,6 +891,35 @@ mod tests {
         assert!(!html.contains(evil), "unescaped markup in page");
         assert!(!html.contains(evil_ssid), "unescaped SSID in page");
         assert!(html.contains("&lt;script&gt;"));
+    }
+
+    /// A drive the plan does not repartition loses nothing to a wipe: its data is not listed
+    /// as lost (the wipe would abort on it instead).
+    #[test]
+    fn only_a_repartitioned_drive_is_shown_losing_data() {
+        let with_data = |device: &str| ExistingDrive {
+            device: device.into(),
+            partitions: vec![format!("{device}p1 (label: music, size: 1 MB)")],
+            data: vec!["music".into()],
+        };
+        let drives = data_lost_only_on(
+            vec![with_data("/dev/nvme0n1"), with_data("/dev/nvme1n1")],
+            &["/dev/nvme0n1".to_string()],
+        );
+        assert_eq!(drives[0].data, ["music"]);
+        assert!(drives[1].data.is_empty());
+        // Its partitions are still listed as found.
+        assert_eq!(drives[1].partitions.len(), 1);
+
+        let html = render(None, drives);
+        assert!(
+            html.contains("Data that will be lost on /dev/nvme0n1"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("Data that will be lost on /dev/nvme1n1"),
+            "{html}"
+        );
     }
 
     #[test]
