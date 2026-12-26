@@ -1,4 +1,4 @@
-// Copied from utsikt v0.21.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.24.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -53,8 +53,19 @@ export type View<A extends Tagged> = Element<A> | string;
 
 /** The tags in use, with the attributes and events each one takes. */
 interface Tags extends SvgTags {
-  /** With tabindex -1, a menu with nothing enabled in it can still have the focus. */
-  div: Row;
+  /**
+   * With tabindex -1, a menu with nothing enabled in it can still have the focus. As a
+   * separator that moves, such as a column resizer, it tells where it is.
+   */
+  div: {
+    attrs: Row["attrs"] & {
+      "aria-orientation"?: "vertical" | "horizontal";
+      "aria-valuenow"?: number;
+      "aria-valuemin"?: number;
+      "aria-valuemax"?: number;
+    };
+    events: Row["events"];
+  };
   header: Plain;
   section: { attrs: { tabindex?: "-1" }; events: never };
   article: Plain;
@@ -230,7 +241,8 @@ interface CommonAttrs {
     | "alertdialog"
     | "menu"
     | "menuitem"
-    | "button";
+    | "button"
+    | "separator";
   "aria-modal"?: "true";
   /** What a press opens. */
   "aria-haspopup"?: "menu" | "dialog";
@@ -282,14 +294,26 @@ export interface Watch<A extends Tagged> {
    * new node, as for a new key, or `shown` dropped and put back, is observed anew.
    */
   readonly shown?: A;
+  /** When first watched, and once a frame after the window scrolls or resizes. */
+  readonly viewport?: (seen: Viewport) => A | null;
+}
+
+/** Where the window's viewport is, for an element in a page that scrolls, in px. */
+export interface Viewport {
+  /** How far the viewport's top is below the element's top: `-rect.top`. */
+  readonly top: number;
+  /** The viewport's height. */
+  readonly height: number;
 }
 
 /**
  * A scrolling element, such as a list during a drag, that scrolls itself each frame
- * while the pointer is within `edge` px of its top or bottom, faster the nearer.
+ * while the pointer is within `edge` px of its top or bottom, faster the nearer. With
+ * `scrolls: "page"`, the window's top and bottom, and the page scrolls.
  */
 export interface Autoscroll<A extends Tagged> {
   readonly edge: number;
+  readonly scrolls?: "self" | "page";
   /** How far it scrolled in a frame, in px, up when negative; never 0. */
   readonly scrolled: (by: number) => A | null;
 }

@@ -55,6 +55,20 @@ Deno.test("the pill shows the Up next count after Play now", async () => {
   });
 });
 
+Deno.test("the pills are found once, when the page starts: a change of Up next searches the page for none", async () => {
+  await withNode({}, () => {
+    const asked: string[] = [];
+    const all = doc.querySelectorAll.bind(doc);
+    doc.querySelectorAll = (selector: string) => (asked.push(selector), all(selector));
+    try {
+      core.applyQueue(["sha256:a", "sha256:b"]);
+    } finally {
+      doc.querySelectorAll = all;
+    }
+    assertEquals([shown(), asked.filter((s) => s.includes("data-qcount"))], [["2", false], []]);
+  });
+});
+
 Deno.test("an emptied Up next hides the pill", async () => {
   await withNode({}, () => {
     core.applyQueue(["sha256:a"]);

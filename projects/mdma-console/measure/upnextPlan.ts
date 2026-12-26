@@ -97,9 +97,9 @@ export const PLANS: Record<Target, TargetPlan> = {
     // closed panel's redraw, which runs in the same frames: a user on #/queue pays for both.
     place: { route: "#/queue", region: "#view", rows: "#view .qview", player: "closed", shown: true, queueView: true },
     scenarios: SCENARIOS,
-    // The DOM track list rebuilds its rows on every redraw. Once S2 puts the view on utsikt, its
-    // no-change redraw may change nothing too, and goes here.
-    mayStayUnchanged: [],
+    // The view is on utsikt since S2 (#274): its no-change redraw reconciles to the same nodes, as the
+    // panels' does, so it may change nothing; its edits and first draw still must change it.
+    mayStayUnchanged: ["no-change"],
     notApplicable: {},
   },
 };
