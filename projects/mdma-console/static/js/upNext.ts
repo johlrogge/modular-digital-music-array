@@ -135,7 +135,7 @@ export type Action =
   | { readonly type: "resized"; readonly width: number }
   | { readonly type: "more" }
   /** The drawn rows' heights (their li's border box), by key, read for a drag. */
-  | { readonly type: "rows-measured"; readonly heights: Readonly<Record<RowKey, number>> }
+  | { readonly type: "rows-measured"; readonly heights: Readonly<Record<RowKey, number>>; readonly when: "now" | "drawn" }
   | { readonly type: "menu-closed"; readonly key: RowKey }
   /** A submenu (Set energy, Add to playlist) opened at the row, in the place of its menu: the row is open again. */
   | { readonly type: "menu-reopened"; readonly key: RowKey }
@@ -256,7 +256,6 @@ function listOf(s: Omit<State, "rows" | "ctx">, was: ListCtx | null): ListCtx {
     dragging: s.drag !== null,
     // What the rows' moves read of the swipe: only the swiped row's changes as the finger moves.
     swipe: swipeGate(s.swipe),
-    count: n,
   });
 }
 
@@ -267,7 +266,9 @@ const sameRows = (prev: readonly RowIn[], next: readonly RowIn[]) =>
 /**
  * The rows `s` draws, from the rows of `was`, the state before. `fresh`: worked out from the tracks and the
  * player again, as after a sync; otherwise, while the same rows are drawn, only what the list's state marks
- * on them (the Tab stop, the open menu, a swipe, a drag) is.
+ * on them (the Tab stop, the open menu, a swipe, a drag) is. The list's length is in no row but the old
+ * and the new last one (RowIn.last), so a song queued last draws only those; a row's index is in its data, so
+ * an insert or a remove draws again every drawn row after it.
  */
 function rowsOf(s: State, was: State | null, fresh: boolean): readonly RowIn[] {
   const keys = s.keys;
@@ -290,7 +291,7 @@ function rowsOf(s: State, was: State | null, fresh: boolean): readonly RowIn[] {
   const before = new Map(prev.map((r) => [r.key, r]));
   const rows = keys.map((key, at) => {
     const hash = s.queue[at]!;
-    const how = { sub: "artist", markCurrent: false, number: "", coverFailed: s.coverFailed.includes(key), ...marks(key, at) } as const;
+    const how = { sub: "artist", markCurrent: false, number: "", last: at === s.queue.length - 1, coverFailed: s.coverFailed.includes(key), ...marks(key, at) } as const;
     return stableRow(before.get(key), rowIn(trackOf(s, hash), key, at, how, s.player, s.tracks.get(hash)));
   });
   return sameRows(prev, rows);
@@ -361,15 +362,23 @@ function act(state: State, action: Action): Step<State, Effect> {
       const to = landing(keys, state.heights, { ...drag, y: action.y });
       return from < 0 || to < 0 || to === from ? none(next) : doing(next, moveEdit(state, state.queue, from, to));
     }
-    case "resized":
-      return none({ ...state, width: action.width });
+    case "resized": {
+      // Another width may wrap the rows anew, or switch to the compact layout: a drag reads them again once drawn.
+      const next = { ...state, width: action.width };
+      return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
+    }
     case "more": {
       const next = withKeys({ ...state, shown: Math.min(state.queue.length, state.shown) + PAGE });
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
-    case "rows-measured":
+    case "rows-measured": {
       // Heights only for a drag: one told after it ended is not kept.
-      return none(state.drag ? { ...state, heights: stable(state.heights, action.heights) } : state);
+      if (!state.drag) return none(state);
+      const next = { ...state, heights: stable(state.heights, action.heights) };
+      // A press may come before the draw of a sync: the rows the state holds are read again once drawn, once.
+      const all = keys.every((k) => next.heights[k] !== undefined);
+      return all || action.when === "drawn" ? none(next) : doing(next, MEASURE_DRAWN);
+    }
     case "menu-reopened":
       return none(state.open === action.key || atOf(action.key) < 0 ? state : { ...state, open: action.key });
     case "menu-closed":
@@ -644,7 +653,8 @@ export function upNextPanel(box: HTMLElement, synced: Synced, widths: Readonly<R
           node.preview(effect.track);
           break;
         case "measure": {
-          const told = () => dispatch({ type: "rows-measured", heights: drawnHeights(box) });
+          const { when } = effect;
+          const told = () => dispatch({ type: "rows-measured", heights: drawnHeights(box), when });
           if (effect.when === "now") told();
           else world.schedule(told); // after the draw the state asked for, which start() scheduled first
           break;

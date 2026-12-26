@@ -142,7 +142,6 @@ function ctxOf(c: Case): ListCtx {
     previews: !!c.previews,
     quick: c.quick ?? DEFAULT_QUICK,
     macros: core.store.macros,
-    count: c.hashes.length,
     dragging: false,
     swipe: null,
   };
@@ -157,6 +156,7 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
       sub: c.sub ?? "artist",
       markCurrent: c.markCurrent ?? true,
       number: String(at + 1),
+      last: at === c.hashes.length - 1,
       tabStop: at === 0,
       open: false,
       busy: at === c.busyNext ? ["next"] : [],
@@ -379,7 +379,7 @@ Deno.test("trackRow: a cover that fails to load says so, and the row then draws 
 
 /* ------------------------------------------------------------ RowIn: plain and stable */
 
-const how: RowHow = { sub: "artist", markCurrent: true, number: "1", tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
+const how: RowHow = { sub: "artist", markCurrent: true, number: "1", last: true, tabStop: true, open: false, busy: [], coverFailed: false, swipe: null, dragging: false, drop: false };
 const inOf = (hash: string, player: RowPlayer = IDLE, more: Partial<RowHow> = {}) =>
   rowIn({ ...core.store.tracks.get(hash)!, at: 0 }, hash + "#0", 0, { ...how, ...more }, player, core.store.tracks.get(hash));
 

@@ -245,8 +245,13 @@ export interface RowPreview {
  */
 export interface RowIn {
   readonly key: RowKey;
-  /** The row's index in its list's rows (Up next: its queue index), `data-at`. */
+  /**
+   * The row's index in its list's rows (Up next: its queue index), `data-at`, and what Alt+Up and Alt+Down
+   * move it by: an insert or a remove changes it for every row after, so those rows are drawn again.
+   */
   readonly at: number;
+  /** It is the list's last row: Alt+Down moves it nowhere. Only the old and the new last row change when the list grows. */
+  readonly last: boolean;
   readonly hash: string;
   readonly title: string;
   readonly artist: string;
@@ -297,8 +302,6 @@ export interface ListCtx {
   readonly quick: { readonly label: string; readonly icon: string; readonly dir: "left" | "right" };
   /** The node's macro marks, in key order (Shift+1, ...). */
   readonly macros: readonly string[];
-  /** How many rows the list has: a row at either end has no room to move past it (rowKeyAction). */
-  readonly count: number;
   /** A drag is under way in the list: no handle starts another (a second pointer captures nothing). */
   readonly dragging: boolean;
   /** The list's swipe under way, from the page's state: a row's moves say whether it takes it (takesSwipe). */
@@ -314,6 +317,8 @@ export interface RowHow {
   /** Whether the row of what plays is marked (Up next doesn't). */
   readonly markCurrent: boolean;
   readonly number: string;
+  /** It is the list's last row (RowIn.last). */
+  readonly last: boolean;
   readonly tabStop: boolean;
   readonly open: boolean;
   readonly busy: readonly QuickId[];
@@ -346,6 +351,7 @@ export function rowIn(
   return Object.freeze({
     key,
     at,
+    last: how.last,
     hash: t.hash,
     title,
     artist: t.artist || "",
@@ -587,7 +593,8 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
           const act = rowKeyAction(event, {
             place: keyPlace(event.target, event.currentTarget),
             previews: c.previews,
-            reorder: reorders ? { at: r.at, count: c.count } : null,
+            // A step is one row up or down, so the rows as far as it reaches stand for the list's count.
+            reorder: reorders ? { at: r.at, count: r.last ? r.at + 1 : r.at + 2 } : null,
             macros: c.macros,
           });
           return act ? { type: "row-key", key, act } : null;

@@ -241,6 +241,28 @@ Deno.test("a one-row change keeps every other row the same object, and the list 
   assertEquals(after(next, { type: "synced", ...synced([A, D, C]) }).state.rows === next.rows, true);
 });
 
+/** Which of `s`'s drawn rows `t` keeps, as objects, and whether it keeps the list: a kept row in a kept list is not drawn again. */
+const kept = (s: State, t: State) => ({ rows: s.rows.map((r) => t.rows.includes(r)), ctx: t.ctx === s.ctx });
+
+Deno.test("a song queued last beyond the drawn rows draws none of them again", () => {
+  const long = Array.from({ length: 100 }, (_, i) => [A, B, C][i % 3]!);
+  const s = start(long);
+  const t = after(s, { type: "synced", ...synced([...long, A]) }).state;
+  assertEquals(kept(s, t), { rows: Array(60).fill(true), ctx: true });
+});
+
+Deno.test("a song queued last among the drawn rows draws only itself and the row that was last", () => {
+  const s = start([A, B, C]);
+  const t = after(s, { type: "synced", ...synced([A, B, C, A]) }).state;
+  assertEquals([kept(s, t), t.rows.length, t.rows[2]!.last, t.rows[3]!.last], [{ rows: [true, true, false], ctx: true }, 4, false, true]);
+});
+
+Deno.test("a removed song draws again only the rows after it, whose index changed", () => {
+  const s = start([A, B, C, A, C]);
+  const t = after(s, { type: "synced", ...synced([A, B, A, C]) }).state; // the first C goes
+  assertEquals(kept(s, t), { rows: [true, true, false, false, false], ctx: true });
+});
+
 Deno.test("what the list's state marks on a row changes that row alone: the menu, the Tab stop, a swipe's moves", () => {
   const s = start([A, B, C]);
   const same = (t: State) => t.rows.map((r, i) => r === s.rows[i]);
@@ -353,7 +375,11 @@ Deno.test("a dragged row lands after every other row whose middle its own passed
 const tall = (queue: string[]): State => start(queue);
 
 /** What the panel reads of `queue`'s drawn rows as a drag begins: each 60px tall. */
-const measured = (queue: string[]): Action => ({ type: "rows-measured", heights: Object.fromEntries(rowKeys(queue).map((k) => [k, 60])) });
+const measured = (queue: string[], when: "now" | "drawn" = "now"): Action => ({
+  type: "rows-measured",
+  heights: Object.fromEntries(rowKeys(queue).map((k) => [k, 60])),
+  when,
+});
 
 /** The effect of a drag that begins: the drawn rows' heights, read at once. */
 const MEASURE: Effect = { type: "measure", when: "now" };
@@ -417,4 +443,23 @@ Deno.test("rows drawn anew under a drag, by a sync or more rows, are measured on
   // Until they are, the new rows have no height: the row lands where it was.
   const more = after(s, { type: "more" }, { type: "row-drag-moved", key, pointerId: 1, y: 400 }).state;
   assertEquals(more.rows.findIndex((r) => r.drop), 0);
+});
+
+Deno.test("a drag pressed before a sync is drawn reads the rows again once drawn, and then moves its row", () => {
+  const D = "sha256:d";
+  const key = A + "#0";
+  const ahead = after(start([A, B, C]), { type: "synced", ...synced([A, D, C]) }).state; // the page still shows A, B, C
+  const pressed = after(ahead, { type: "row-drag-began", key, pointerId: 1, y: 30 }, measured([A, B, C]));
+  assertEquals(pressed.effects, [MEASURE, { type: "measure", when: "drawn" }]);
+  const drawn = after(pressed.state, measured([A, D, C], "drawn"));
+  assertEquals(drawn.effects, []);
+  assertEquals(after(drawn.state, { type: "row-drag-ended", key, pointerId: 1, y: 200 }).effects.map((e) => e.type === "edit" && e.next), [[D, C, A]]);
+  // Rows still not all measured once drawn ask nothing more: no measure follows another for ever.
+  assertEquals(after(pressed.state, measured([A, B, C], "drawn")).effects, []);
+});
+
+Deno.test("a resize under a drag, such as the switch to the compact layout, reads the rows again once drawn; one with no drag reads nothing", () => {
+  const key = A + "#0";
+  const s = after(start([A, B, C]), { type: "row-drag-began", key, pointerId: 1, y: 30 }, measured([A, B, C])).state;
+  assertEquals([after(s, { type: "resized", width: 360 }).effects, after(start([A, B, C]), { type: "resized", width: 360 }).effects], [[{ type: "measure", when: "drawn" }], []]);
 });
