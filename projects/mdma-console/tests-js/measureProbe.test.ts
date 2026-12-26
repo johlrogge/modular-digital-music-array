@@ -411,10 +411,11 @@ Deno.test("a view sample holds the closed panel's redraw: it ran, in a frame cal
   await withProbe("view", {}, async (probe) => {
     // The panel's count, not a row: a row nothing changed in is not drawn again (utsikt's memo).
     const label = panel.querySelector(".q-label")!;
+    const drawn = label.textContent;
     (label.firstChild as Any).data = "drawn before the change";
     // Read the panel as the sample ends: nothing runs between its end and this.
     const [d, panelLabel] = await until(probe.noChange().then((d) => [d, label.textContent] as const));
-    assertEquals([d.changed, d.framed, panelLabel], [true, true, "Ready · 3 songs"]);
+    assertEquals([d.changed, d.framed, panelLabel], [true, true, drawn]);
     assertEquals(player.classList.contains("open"), false);
   });
 });
@@ -466,9 +467,10 @@ Deno.test("a no-change redraw that puts back what a draw left says the panel cha
   await withProbe("panel", {}, async (probe) => {
     // The panel's count, not a row: a row nothing changed in is not drawn again (utsikt's memo).
     const label = panel.querySelector(".q-label")!;
+    const drawn = label.textContent;
     (label.firstChild as Any).data = "drawn before the change";
     const d = await until(probe.noChange());
-    assertEquals([d.ms, d.changed, label.textContent], [FRAME_MS, true, "Ready · 3 songs"]);
+    assertEquals([d.ms, d.changed, label.textContent], [FRAME_MS, true, drawn]);
   });
 });
 

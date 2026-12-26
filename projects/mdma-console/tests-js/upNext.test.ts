@@ -3,7 +3,7 @@
 // Up next's panel (upNext.ts) as a pure update: what each action makes of the state and which effects
 // it asks for. The panel on a page, with its rows, menus, Clear and swipes, is queueRows.test.ts.
 import { assertEquals } from "./fakeNode.ts";
-import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update, upNextPanel } from "../static/js/upNext.ts";
+import { type Action, clearAsk, type Effect, initial, menuEntries, type State, type Synced, update, upNextPanel, view } from "../static/js/upNext.ts";
 import { Browser } from "./fakeBrowser.ts";
 import { dragBegan, dropAt, rowKeys, swipeBegan, swipeEnd, swipeMoved, swipeShown, takesSwipe } from "../static/js/trackRow.ts";
 import type { ApiTrack } from "../types/api.d.ts";
@@ -192,6 +192,44 @@ Deno.test("the click a browser gives after a swipe or a drag opens nothing; a pr
   assertEquals([dragged.settling, after(dragged, { type: "row-open", key, anchor: "row" }).effects], [true, []]);
   const click = after(s, { type: "row-open", key, anchor: "row" });
   assertEquals([click.effects, after(click.state, { type: "row-open", key, anchor: "row" }).effects.map((e) => e.type)], [[], ["menu"]]);
+});
+
+/** `items` behind a count of the reads of its rows (index reads, as `slice`, `map` and a loop make them). */
+function readCounted(items: string[]): { readonly list: string[]; readonly reads: () => number } {
+  let reads = 0;
+  const list = new Proxy(items, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  return { list, reads: () => reads };
+}
+
+/** A catalogue behind a count of its lookups. */
+class CountedTracks extends Map<string, ApiTrack> {
+  gets = 0;
+  override get(hash: string): ApiTrack | undefined {
+    this.gets++;
+    return super.get(hash);
+  }
+}
+
+Deno.test("a one-row sync, its update and its view, reads as much of Up next at 10,000 rows as at 1,000: the drawn rows, once", () => {
+  const cost = (n: number) => {
+    const queue = Array.from({ length: n }, (_, i) => [A, B, C][i % 3]!);
+    const s = start(queue);
+    const next = queue.slice();
+    next[1] = C; // a drawn row changes
+    const { list, reads } = readCounted(next);
+    const tracks = new CountedTracks([[A, track(A)], [B, track(B)], [C, track(C)]]);
+    const state = update(s, { type: "synced", ...synced(list), tracks }).state;
+    view(state);
+    return { reads: reads(), lookups: tracks.gets, drawn: state.rows.length, second: state.rows[1]!.hash };
+  };
+  const [small, big] = [cost(1000), cost(10000)];
+  assertEquals(big, small);
+  assertEquals([big.drawn, big.second, big.reads <= 2 * big.drawn, big.lookups <= 2 * big.drawn], [60, C, true, true]);
 });
 
 Deno.test("a one-row change keeps every other row the same object, and the list too, so the draw skips them", () => {

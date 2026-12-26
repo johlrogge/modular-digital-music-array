@@ -71,10 +71,13 @@ const QUICK = { label: "Remove", icon: "trash", dir: "left" } as const;
 
 /** What the panel reads from the store: queue.js reads it on each event. */
 export interface Synced {
-  /** Up next, as the store has it: the rows are drawn from it. */
+  /** Up next, as the store has it: the rows are drawn from it. The store replaces it on a change, never edits it. */
   readonly queue: readonly string[];
   readonly player: RowPlayer;
-  /** The catalogue's copy of each queued track; a hash it lacks is drawn as a placeholder. */
+  /**
+   * The catalogue, as the store has it: a marks event edits it in place, so each sync works the rows out
+   * from it again (update). A hash it lacks is drawn as a placeholder.
+   */
   readonly tracks: ReadonlyMap<string, ApiTrack>;
   /** The node's macro marks, in key order. */
   readonly macros: readonly string[];
@@ -89,6 +92,11 @@ export interface State extends Synced {
   readonly widths: Readonly<Record<string, number>>;
   /** How many rows are drawn. */
   readonly shown: number;
+  /**
+   * The keys of the drawn rows, in order (withKeys): worked out once for each Up next and each `shown`, and
+   * only for the rows drawn, as a row's key counts only the copies of its track before it.
+   */
+  readonly keys: readonly RowKey[];
   /** The row in the Tab order; the first one when none, or when it is gone. */
   readonly tabStop: RowKey | null;
   /** The row whose menu is open. */
@@ -156,7 +164,7 @@ export type Effect =
   | { readonly type: "measure"; readonly when: "now" | "drawn" };
 
 export function initial(synced: Synced, widths: Readonly<Record<string, number>>): Step<State, Effect> {
-  const state: Omit<State, "rows" | "ctx"> = {
+  const state: Omit<State, "rows" | "ctx"> = withKeys({
     ...synced,
     width: 0,
     widths,
@@ -169,7 +177,8 @@ export function initial(synced: Synced, widths: Readonly<Record<string, number>>
     settling: false,
     drag: null,
     heights: {},
-  };
+    keys: [],
+  });
   return { state: derived({ ...state, rows: [], ctx: listOf(state, null) }, null, true), effects: [] };
 }
 
@@ -261,8 +270,8 @@ const sameRows = (prev: readonly RowIn[], next: readonly RowIn[]) =>
  * on them (the Tab stop, the open menu, a swipe, a drag) is.
  */
 function rowsOf(s: State, was: State | null, fresh: boolean): readonly RowIn[] {
-  const drawn = Math.min(s.queue.length, s.shown);
-  const keys = rowKeys(s.queue.slice(0, drawn));
+  const keys = s.keys;
+  const drawn = keys.length;
   const stop = s.tabStop !== null && keys.includes(s.tabStop) ? s.tabStop : keys[0];
   const to = s.drag ? landing(keys, s.heights, s.drag) : -1;
   const swiped = swipeRow(s.swipe);
@@ -305,21 +314,27 @@ function landing(keys: readonly RowKey[], heights: State["heights"], drag: Drag)
   return keys.every((k) => heights[k] !== undefined) ? dropAt(keys, heights, drag) : keys.indexOf(drag.key);
 }
 
+/** `s` with the keys of the rows it draws: the first `shown` of Up next. */
+function withKeys<S extends Pick<State, "queue" | "shown" | "keys">>(s: S): S {
+  return { ...s, keys: rowKeys(s.queue.slice(0, Math.min(s.queue.length, s.shown))) };
+}
+
 function act(state: State, action: Action): Step<State, Effect> {
-  const keys = rowKeys(state.queue);
+  // The drawn rows' keys: an action comes from a drawn row, or names one.
+  const keys = state.keys;
   const atOf = (key: RowKey) => keys.indexOf(key);
   switch (action.type) {
     case "synced": {
       const { type: _, ...synced } = action;
-      const present = new Set(rowKeys(synced.queue));
+      const next = withKeys({ ...state, ...synced });
+      const present = new Set(next.keys);
       // A swipe or a drag of a row that went away is over, and the heights of rows that went go too;
       // anything else waits for its row to come back or is drawn without it.
       const swiped = swipeRow(state.swipe);
       const swipe = swiped === null || present.has(swiped) ? state.swipe : null;
-      const next = { ...state, ...synced, swipe };
-      if (!state.drag) return none(next);
+      if (!state.drag) return none({ ...next, swipe });
       // A drag goes on over the rows drawn now, measured once they are.
-      return present.has(state.drag.key) ? doing(next, MEASURE_DRAWN) : none(dragEnded(next));
+      return present.has(state.drag.key) ? doing({ ...next, swipe }, MEASURE_DRAWN) : none(dragEnded({ ...next, swipe }));
     }
     case "drag-scrolled":
       return none(state.drag ? { ...state, drag: { ...state.drag, scroll: state.drag.scroll + action.by } } : state);
@@ -343,13 +358,13 @@ function act(state: State, action: Action): Step<State, Effect> {
       if (action.type === "row-drag-dropped") return none(next);
       // The rows move only now, on letting go: moving a node lets go of its pointer.
       const from = atOf(drag.key);
-      const to = landing(keys.slice(0, Math.min(keys.length, state.shown)), state.heights, { ...drag, y: action.y });
+      const to = landing(keys, state.heights, { ...drag, y: action.y });
       return from < 0 || to < 0 || to === from ? none(next) : doing(next, moveEdit(state, state.queue, from, to));
     }
     case "resized":
       return none({ ...state, width: action.width });
     case "more": {
-      const next = { ...state, shown: Math.min(state.queue.length, state.shown) + PAGE };
+      const next = withKeys({ ...state, shown: Math.min(state.queue.length, state.shown) + PAGE });
       return state.drag ? doing(next, MEASURE_DRAWN) : none(next);
     }
     case "rows-measured":

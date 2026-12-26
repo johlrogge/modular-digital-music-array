@@ -207,16 +207,14 @@ export function updateCounts() {
 
 /* ------------------------------------------------------------ the panels (upNext.ts) */
 
-/** What the panels read from the store: Up next, the player, the catalogue's copy of each queued track, the macros and the key notation. */
+/**
+ * What the panels read from the store: Up next, the player, the catalogue, the macros and the key notation.
+ * Nothing in it is a pass over Up next: the store's queue is replaced on each change, never edited (core.js
+ * applyQueue), so the panel holds it as it is, and it reads the catalogue for the rows it draws alone.
+ */
 function synced() {
   const p = store.player;
-  const queue = p.queue.slice();
-  const tracks = new Map();
-  for (const hash of queue) {
-    const t = store.tracks.get(hash);
-    if (t) tracks.set(hash, t);
-  }
-  return { queue, player: { ...p, queue }, tracks, macros: store.macros.slice(), notation: getKeyNotation() };
+  return { queue: p.queue, player: { ...p }, tracks: store.tracks, macros: store.macros.slice(), notation: getKeyNotation() };
 }
 
 const QUICK_RUN = { now: actions.playNow, next: actions.queueNext, last: actions.queueLast };

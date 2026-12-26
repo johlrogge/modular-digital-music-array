@@ -302,6 +302,29 @@ test("the panel counts its songs: Ready while nothing plays, Next while it does,
   playerIs("idle");
 });
 
+test("a queue event's sync and draw read as much of Up next at 10,000 songs as at 1,000", () => {
+  /** The reads of Up next's songs (index reads) that a one-song change of an Up next of `n` makes, through the page's own wiring. */
+  const reads = (n: number) => {
+    queued(Array.from({ length: n }, (_, i) => [A, B, C, D][i % 4]!));
+    const next = (core.store.player as { queue: string[] }).queue.slice();
+    next[1] = D;
+    let count = 0;
+    (core.store.player as { queue: string[] }).queue = new Proxy(next, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) count++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    core.emit("queue");
+    doc.animate();
+    return { count, drawn: rowAt(1)!.dataset.mid };
+  };
+  const [small, big] = [reads(1000), reads(10000)];
+  queued([]);
+  // The same reads, whatever else of the page a test left drawn: the panel reads its drawn rows (upNext.test.ts counts them).
+  assertEquals(big, small);
+});
+
 test("the panel draws 60 rows at first, and the rest when the end of the list comes into view", () => {
   const many = Array.from({ length: 61 }, (_, i) => [A, B, C, D][i % 4]!);
   queued(many);
