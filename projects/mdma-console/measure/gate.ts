@@ -18,6 +18,8 @@
 // - A timed call (`arm`): the gate is held from the moment the call's request is sent, letting only
 //   its own answer through, and its sample starts once that answer's body has been read. That closes
 //   the race where a server event (a QueueChanged, a Facts event) gets its own refetch drawn first.
+// - What the console heard (`heard`): every server event the gate handed it, as it came, so a
+//   probe can tell whether an event that makes the console refetch (a Facts event: the catalogue) came.
 // - The served catalogue (`serveTracks`): while it is on, GET /api/tracks is answered from the
 //   node's real answer and a function the harness gives (the library's made-up catalogue,
 //   libraryPlan.ts syntheticCatalogue): only the browser sees it, nothing is written on the node.
@@ -66,6 +68,14 @@ export interface Gate {
   calm(): Promise<void>;
   /** Answer GET /api/tracks with `serve(the node's answer)` from now on; null: the node's answer as it is. */
   serveTracks(serve: ((real: unknown[]) => unknown[]) | null): void;
+  /** How many server events `match` holds were handed to the console since the gate was installed (after the gate let them through). */
+  heard(match: (ev: Heard) => boolean): number;
+}
+
+/** A server event the console was handed, as it came (parsed from the stream's JSON). */
+export interface Heard {
+  type: string;
+  [field: string]: unknown;
 }
 
 /** The frame callbacks asked for while watched: how many have not run yet, and whether one ran since `ran` was last cleared. */
@@ -90,6 +100,7 @@ export function installGate(): void {
   let inflight = 0;
   const sentUrls: string[] = [];
   let serving: ((real: unknown[]) => unknown[]) | null = null;
+  const heard: Heard[] = [];
   const open = (url: string) => (held && !(pass !== null && url.includes(pass)) ? new Promise<void>((r) => waiting.push(r)) : Promise.resolve());
   const raf0 = w.requestAnimationFrame.bind(w);
   const caf0 = w.cancelAnimationFrame.bind(w);
@@ -197,6 +208,7 @@ export function installGate(): void {
       if (quiet < 2) throw new Error("the page never went quiet: " + inflight + " request(s) still in flight");
     },
     serveTracks: (serve) => void (serving = serve),
+    heard: (match) => heard.filter(match).length,
   };
   w.__gate = gate;
   w.requestAnimationFrame = (callback: (t: number) => void) => {
@@ -299,6 +311,14 @@ export function installGate(): void {
         for (const type of ["open", "error", "message"]) {
           this.real.addEventListener(type, (e: Any) =>
             open("").then(() => {
+              if (type === "message") {
+                try {
+                  const ev = JSON.parse(e.data);
+                  if (ev && typeof ev.type === "string") heard.push(ev);
+                } catch {
+                  /* a keepalive, as the console reads it */
+                }
+              }
               const fn = (this as Any)["on" + type];
               if (fn) fn.call(this, e);
             }),
