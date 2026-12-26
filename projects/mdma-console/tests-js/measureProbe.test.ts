@@ -161,6 +161,9 @@ core.init();
 lists.init();
 queue.init();
 core.route("settings/:page?", (root: El) => root.append(doc.el("h1", {}, doc.el("span")))); // settings.js's place: no queue drawn
+// The page's first route, drawn at its start as app.js's startRouter draws it. Without it the address bar says
+// #/queue and nothing drew the view: a test that came first and showed the view found no route change to draw it.
+core.renderRoute();
 
 const EDIT = "POST /api/queue/edit";
 const PLAYER = "GET /api/player";
