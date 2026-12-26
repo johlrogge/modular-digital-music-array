@@ -88,6 +88,7 @@ bump the version individually based on what changed in that package. Only packag
 
 Update `version=` in each template under `void-packages/srcpkgs/*/template`. The value
 must match the corresponding `Cargo.toml` version. Reset `revision=1` on every version bump.
+The beacon depends on `mdma-node-profile>=<version>_<revision>`: set that minimum in `void-packages/srcpkgs/beacon/template` to the new `mdma-node-profile` version with `_1` (and bump it again with any later profile revision). `just pkg-verify-static` fails when it is not the profile package's current version and revision.
 Run `just pkg-verify-static` to check all templates against `Cargo.toml`.
 
 Packages to check:

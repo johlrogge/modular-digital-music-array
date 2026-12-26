@@ -1,0 +1,19 @@
+{# The submitted form, re-posted by a confirmation on the layout-refused page (included by
+   index.html inside `err`). The secrets are never kept: the user types them again. #}
+<input type="hidden" name="unit_type" value="{{ err.unit_type }}">
+<input type="hidden" name="hostname" value="{{ err.hostname }}">
+<input type="hidden" name="ssh_keys" value="{{ err.ssh_keys }}">
+<input type="hidden" name="wifi_ssid" value="{{ err.wifi_ssid }}">
+<input type="hidden" name="wifi_country" value="{{ err.wifi_country }}">
+{% for package in err.optional_packages %}
+<input type="hidden" name="optional_package" value="{{ package }}">
+{% endfor %}
+<label for="{{ form_id }}_wifi_psk">Wifi password (re-enter; it is never kept on this page)</label>
+<input type="password" name="wifi_psk" id="{{ form_id }}_wifi_psk"
+       autocomplete="new-password"{% if !err.wifi_ssid.is_empty() %} required{% endif %}>
+<label for="{{ form_id }}_console_password">Local console password, optional (re-enter; it is never kept on this page)</label>
+<input type="password" name="console_password" id="{{ form_id }}_console_password"
+       autocomplete="new-password" minlength="8">
+<label for="{{ form_id }}_console_password_repeat">Repeat password</label>
+<input type="password" name="console_password_repeat" id="{{ form_id }}_console_password_repeat"
+       autocomplete="new-password" minlength="8">

@@ -296,33 +296,25 @@
         {% when Some with (err) %}
         <div class="error-panel">
             <h3>The NVMe drive cannot be provisioned as it is</h3>
-            <p>Nothing was changed: <strong>/music</strong> and <strong>/metadata</strong>
+            <p>Nothing was changed: the <strong>data partitions</strong>
                were left untouched.</p>
             <div class="error-detail">{{ err.message }}</div>
             {% if err.can_wipe %}
             <div id="wipe-override">
                 <p>If you really want to start over, you can <strong>wipe the drive</strong>.
-                   This destroys <strong>ALL data on it, music and metadata included</strong>,
+                   This destroys <strong>ALL data on it, data partitions included</strong>,
                    and cannot be undone.</p>
                 {% include "existing_drives.html" %}
                 <form action="/provision" method="post">
-                    <input type="hidden" name="unit_type" value="{{ err.unit_type }}">
-                    <input type="hidden" name="hostname" value="{{ err.hostname }}">
-                    <input type="hidden" name="ssh_keys" value="{{ err.ssh_keys }}">
-                    <input type="hidden" name="wifi_ssid" value="{{ err.wifi_ssid }}">
-                    <input type="hidden" name="wifi_country" value="{{ err.wifi_country }}">
-                    {% for package in err.optional_packages %}
-                    <input type="hidden" name="optional_package" value="{{ package }}">
-                    {% endfor %}
-                    <label for="override_wifi_psk">Wifi password (re-enter; it is never kept on this page)</label>
-                    <input type="password" name="wifi_psk" id="override_wifi_psk"
-                           autocomplete="new-password"{% if !err.wifi_ssid.is_empty() %} required{% endif %}>
-                    <label for="override_console_password">Local console password, optional (re-enter; it is never kept on this page)</label>
-                    <input type="password" name="console_password" id="override_console_password"
-                           autocomplete="new-password" minlength="8">
-                    <label for="override_console_password_repeat">Repeat password</label>
-                    <input type="password" name="console_password_repeat" id="override_console_password_repeat"
-                           autocomplete="new-password" minlength="8">
+                    {% let form_id = "override" %}
+                    {% include "repost_fields.html" %}
+                    {% match err.confirmed_other %}
+                    {% when Some with (other) %}
+                    <input type="hidden" name="wipe_other_device" value="{{ other.device }}">
+                    <input type="hidden" name="wipe_other_fingerprint" value="{{ other.fingerprint }}">
+                    <input type="hidden" name="wipe_other_confirmation" value="{{ wipe_word }}">
+                    {% when None %}
+                    {% endmatch %}
                     <input type="hidden" name="existing_data" value="wipe_all">
                     <input type="hidden" name="wipe_fingerprint" value="{{ wipe_fingerprint }}">
                     <label for="override_wipe_confirmation">
@@ -336,10 +328,53 @@
                     </button>
                 </form>
             </div>
-            {% else %}
+            {% endif %}
+            {% match err.other_drive %}
+            {% when Some with (offer) %}
+            <div id="wipe-other">
+                <p>The drive <strong>{{ offer.drive.device }}</strong> is not used by this
+                   provisioning, but it holds data. If it may go, you can <strong>wipe it as
+                   well</strong>, with its own confirmation: its partition table and every
+                   filesystem signature on it are erased (<code>wipefs -a</code>), so
+                   <strong>everything on it is destroyed</strong> and it is left blank. This
+                   cannot be undone. Without this confirmation it is never touched.</p>
+                {% if !offer.drive.data.is_empty() %}
+                <p>Data that will be lost on {{ offer.drive.device }}: <strong>{{ offer.drive.data.join(", ") }}</strong></p>
+                {% endif %}
+                <ul>
+                    {% for partition in offer.drive.partitions %}
+                    <li>{{ partition }}</li>
+                    {% endfor %}
+                </ul>
+                <form action="/provision" method="post">
+                    {% let form_id = "other" %}
+                    {% include "repost_fields.html" %}
+                    <input type="hidden" name="existing_data" value="{{ err.existing_data }}">
+                    {% if err.existing_data == "wipe_all" %}
+                    {# The user typed the confirmation for the planned drive in this request;
+                       it stays bound to the drives as they are now. #}
+                    <input type="hidden" name="wipe_confirmation" value="{{ wipe_word }}">
+                    <input type="hidden" name="wipe_fingerprint" value="{{ wipe_fingerprint }}">
+                    {% endif %}
+                    <input type="hidden" name="wipe_other_device" value="{{ offer.drive.device }}">
+                    <input type="hidden" name="wipe_other_fingerprint" value="{{ offer.fingerprint }}">
+                    <label for="other_wipe_confirmation">
+                        Type <strong>{{ wipe_word }}</strong> to wipe {{ offer.drive.device }}
+                    </label>
+                    <input type="text" name="wipe_other_confirmation" id="other_wipe_confirmation"
+                           autocomplete="off" data-wipe-word="{{ wipe_word }}"
+                           data-wipe-button="other_wipe_button">
+                    <button type="submit" id="other_wipe_button" class="wipe-button" disabled>
+                        Wipe {{ offer.drive.device }} too and continue
+                    </button>
+                </form>
+            </div>
+            {% when None %}
+            {% if !err.can_wipe %}
             <p class="help-text">A wipe would not resolve this, so it is not offered. Check the
                drives and the NVMe order, then try again.</p>
             {% endif %}
+            {% endmatch %}
         </div>
         {% when None %}
         {% endmatch %}
@@ -367,7 +402,6 @@
                 <select name="unit_type" id="unit_type" required>
                     <option value="mdma-909">MDMA-909 (Main Unit - Dual NVMe)</option>
                     <option value="mdma-101">MDMA-101 (Browser/Controller)</option>
-                    <option value="mdma-303">MDMA-303 (Satellite Node)</option>
                 </select>
             </div>
 
@@ -453,20 +487,20 @@
                     <input type="radio" name="existing_data" value="preserve" checked autocomplete="off">
                     Keep existing system and data
                 </label>
-                <div class="help-text">Keeps the existing OS partitions, music and metadata.</div>
+                <div class="help-text">Keeps the existing OS and data partitions.</div>
                 <label>
                     <input type="radio" name="existing_data" value="reinstall_os" autocomplete="off">
                     Reinstall OS (reformat boot, root and var)
                 </label>
-                <div class="help-text">Music and metadata are never touched.</div>
+                <div class="help-text">The data partitions are never touched.</div>
 
                 <div class="wipe-section">
                 <label>
                     <input type="radio" name="existing_data" value="wipe_all" id="wipe_all" autocomplete="off">
                     Wipe drive and provision fresh
                 </label>
-                <div class="help-text">Destroys <strong>ALL data on the target drive(s), music and
-                    metadata included</strong>.</div>
+                <div class="help-text">Destroys <strong>ALL data on the target drive(s), data
+                    partitions included</strong>.</div>
                 <div id="wipe-details" hidden>
                     {% include "existing_drives.html" %}
                     <input type="hidden" name="wipe_fingerprint" value="{{ wipe_fingerprint }}">

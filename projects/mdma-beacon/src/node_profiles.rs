@@ -2,9 +2,10 @@
 //! by xbps packages (MDMA's `mdma.toml` by mdma-node-profile). Read at runtime, every time the
 //! form is shown or posted, so a profile installed or updated while the beacon runs counts.
 
+use crate::types::OsMount;
 use node_profile::{
     merge, InvalidName, MergeError, NodeProfile, NotOffered, ParseError, Profile, ProfileName,
-    UserName,
+    Reserved, UserName,
 };
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -22,6 +23,29 @@ pub(crate) const MDMA_TOML: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../void-packages/srcpkgs/mdma-node-profile/files/rootfs/usr/share/beacon/profiles.d/mdma.toml"
 ));
+
+/// The shipped MDMA profile, merged as the beacon merges it.
+#[cfg(test)]
+pub(crate) fn mdma_node() -> NodeProfile {
+    let profile = Profile::parse(ProfileName::new("mdma").unwrap(), MDMA_TOML).expect("parse");
+    merge(vec![profile], &reserved()).expect("merge")
+}
+
+/// The shipped MDMA profile's data partitions.
+#[cfg(test)]
+pub(crate) fn mdma_partitions() -> Vec<node_profile::DataPartition> {
+    mdma_node().partitions().to_vec()
+}
+
+/// The mount point of the MDMA profile's data partition with this label.
+#[cfg(test)]
+pub(crate) fn mdma_data(label: &str) -> crate::types::MountPoint {
+    let partition = mdma_partitions()
+        .into_iter()
+        .find(|p| p.label.as_str() == label)
+        .unwrap_or_else(|| panic!("mdma.toml has no partition {label}"));
+    crate::types::MountPoint::Data(partition)
+}
 
 /// Why the beacon has no node profile to provision from. Nothing was changed.
 #[derive(Debug, Error)]
@@ -104,9 +128,16 @@ pub fn load(dir: &Path) -> Result<NodeProfile, ProfileError> {
     merge_installed(dir, profiles)
 }
 
+/// What the beacon sets up itself: its admin user and the OS partitions.
+fn reserved() -> Reserved {
+    Reserved {
+        users: vec![UserName::new(ADMIN_USER).expect("a valid user name")],
+        labels: OsMount::labels(),
+    }
+}
+
 fn merge_installed(dir: &Path, profiles: Vec<Profile>) -> Result<NodeProfile, ProfileError> {
-    let reserved = [UserName::new(ADMIN_USER).expect("a valid user name")];
-    merge(profiles, &reserved).map_err(|e| match e {
+    merge(profiles, &reserved()).map_err(|e| match e {
         MergeError::NoProfiles => ProfileError::None {
             dir: dir.to_path_buf(),
             source: e,
@@ -192,6 +223,40 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("declares the user admin"), "{err}");
+    }
+
+    /// The data partitions of before profiles (0.67.1's stage 2): metadata 12 GB, then music
+    /// with the rest and at least 200 GB.
+    #[test]
+    fn the_shipped_profile_declares_the_data_partitions_of_before() {
+        use node_profile::DataSize;
+        let partitions = mdma_partitions();
+        let found: Vec<(&str, &str, DataSize)> = partitions
+            .iter()
+            .map(|p| (p.label.as_str(), p.mount.as_str(), p.size))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("metadata", "/metadata", DataSize::Fixed { gb: 12 }),
+                ("music", "/music", DataSize::Rest { min_gb: 200 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profile_claiming_an_os_partition_is_refused_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("home.toml"),
+            "packages = []\n[[partition]]\nlabel = \"root\"\nmount = \"/data\"\nfixed_gb = 1\n",
+        )
+        .unwrap();
+        let err = load(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, ProfileError::Merge(MergeError::ReservedLabel { .. })),
+            "{err:?}"
+        );
     }
 
     #[test]

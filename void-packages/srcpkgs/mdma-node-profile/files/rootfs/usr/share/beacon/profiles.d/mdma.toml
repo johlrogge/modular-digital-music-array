@@ -54,3 +54,16 @@ services = ["mdma-capture"]
 name = "mdma"
 groups = ["wheel", "audio", "video"]
 shell = "/bin/bash"
+
+# Data partitions, after the beacon's own boot, root and var. The fixed ones come in this order,
+# the rest partition last: on the first drive, or alone on a second drive more than two thirds
+# the size of the first. A drive that already has them is never repartitioned or reformatted.
+[[partition]]
+label = "metadata"
+mount = "/metadata"
+fixed_gb = 12
+
+[[partition]]
+label = "music"
+mount = "/music"
+rest = { min_gb = 200 }

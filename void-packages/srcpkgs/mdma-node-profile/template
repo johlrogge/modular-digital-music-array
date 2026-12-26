@@ -3,12 +3,12 @@
 #
 # MDMA's node profile for the beacon (ADR-071): data only, it ships
 # /usr/share/beacon/profiles.d/mdma.toml, which tells the beacon what an MDMA node gets
-# (packages, optional packages, services, users, repository). `config_only=yes`: no binary, the
+# (packages, optional packages, services, users, repository, data partitions). `config_only=yes`: no binary, the
 # version is the workspace version in the root Cargo.toml. `no_service=yes`: no runit service.
 # beacon depends on this package until the beacon moves to its own repository (#276).
 pkgname=mdma-node-profile
 version=0.67.1
-revision=1
+revision=2
 archs="aarch64"
 config_only=yes
 no_service=yes
