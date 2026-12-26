@@ -275,3 +275,7 @@ The library's Tracks tab, Marked, and the album, artist and playlist pages draw 
   - The playlist page is read-only.
   - `errors.test.js` tests the advice by class. The library's tests (`libraryTracks.test.ts`) pass unchanged on the pane, but for the offline search's advice.
 - **Budget:** the JS budget goes from 185 to 187 KiB (measured 190970 B).
+
+## S3.4 on stage2 (2026-12-26, develop e7e02e2c, console asset 0a6f681d, cpu 1)
+
+The library harness after the Tracks tab moved onto the shared pane (`target/measure/library-utsikt-2026-12-26T20-07-14-100Z.json`): p95 within 3 ms of 804ed1d8 everywhere, first draw at 10,000 rows 83 → 49 ms. The deep no-change median at 10,000 rose 9 → 18 ms (p95 unchanged at 19). The four pages were not drawn by hand yet. The harness runs have written 552 mark facts on stage2 in all, each put back.
