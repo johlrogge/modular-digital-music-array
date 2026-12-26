@@ -12,9 +12,9 @@
 // one-row change writes real mark facts on the node (libraryRun.ts). Production is refused, by its
 // names in scripts/deploy/check-host.sh (read here, the one place they are defined), whatever the flags.
 import type { Page } from "./cdp.ts";
-import { args, cli, label, option, session, waitForApp } from "./cli.ts";
+import { args, cli, label, openConsole, option, session } from "./cli.ts";
 import { connect } from "./address.ts";
-import { type Drawn, installGate } from "./gate.ts";
+import type { Drawn } from "./gate.ts";
 import { installLibraryProbe, type MarkAnswer, type Settled, type Sort } from "./libraryProbe.ts";
 import { compare, type DrawnRow, type LibraryResult, MARK, PLACE, RUNS, syntheticCatalogue, table, WARMUPS } from "./libraryPlan.ts";
 import { type LibraryDriver, measureLibrary } from "./libraryRun.ts";
@@ -32,11 +32,7 @@ const CHECK_HOST = new URL("../../../scripts/deploy/check-host.sh", import.meta.
 /** The console's page at `origin` in `page`, driven through the library probe. The run bounds every call (CALL_TIMEOUT_MS). */
 async function pageDriver(page: Page, origin: string, cpuThrottle: number): Promise<LibraryDriver> {
   const call = <T>(expr: string) => page.evaluate<T>("window.__library." + expr);
-  if (cpuThrottle !== 1) await page.send("Emulation.setCPUThrottlingRate", { rate: cpuThrottle });
-  await page.send("Page.enable");
-  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: "(" + String(installGate) + ")()" });
-  await page.send("Page.navigate", { url: origin + "/" + PLACE.route });
-  await waitForApp(page);
+  await openConsole(page, origin + "/" + PLACE.route, cpuThrottle);
   await page.evaluate("(" + String(installLibraryProbe) + ")(" + args(PLACE) + ")");
   return {
     ready: (n) => call<{ asset: string }>("ready(" + args(n) + ")").then((r) => r.asset),
