@@ -3,8 +3,9 @@ use crate::network_fallback::NetworkFallback;
 use crate::node_profiles::{self, ProfileError};
 use crate::provisioning;
 use crate::provisioning::types::{ByteSize, ProvisionConfig, UnitType};
-use crate::provisioning::{ExistingDrive, LayoutError};
+use crate::provisioning::{drives_fingerprint, ExistingDrive, LayoutError};
 use crate::server::AppState;
+use crate::types::OtherDriveWipe;
 use crate::types::{ConsolePassword, ExistingDataPolicy, Hostname, SshPublicKeys, WifiSetup};
 use askama::Template;
 use axum::{
@@ -159,6 +160,47 @@ struct LayoutErrorContext {
     wifi_country: String,
     /// The chosen optional packages, re-posted by the override.
     optional_packages: Vec<String>,
+    /// The submitted policy (`preserve`, `reinstall_os` or `wipe_all`), re-posted by the
+    /// other-drive confirmation so that choice stays what the user made it.
+    existing_data: String,
+    /// A drive the plan does not use whose data stopped the run, offered to be wiped on its
+    /// own confirmation (Joakim, 1135), with its fingerprint.
+    other_drive: Option<OtherDriveOffer>,
+    /// An other-drive wipe the user already confirmed in this request: the Wipe all override
+    /// re-posts it, so the user is not asked twice for one drive.
+    confirmed_other: Option<OtherDriveWipe>,
+}
+
+/// What the page shows of a drive the plan does not use when offering to wipe it.
+#[derive(Debug, Clone)]
+struct OtherDriveOffer {
+    drive: ExistingDrive,
+    fingerprint: String,
+}
+
+/// The offer to wipe a drive the plan does not use: when its data stopped the run, or it
+/// changed since its wipe was confirmed. The drive is the one the scan just read.
+fn other_drive_offer(err: &LayoutError, drives: &[ExistingDrive]) -> Option<OtherDriveOffer> {
+    let device = match err {
+        LayoutError::DataOnOtherDrive { other, .. } => other,
+        LayoutError::WipeConfirmationStale { device } => device,
+        _ => return None,
+    };
+    let drive = drives.iter().find(|d| d.device == *device)?.clone();
+    Some(OtherDriveOffer {
+        fingerprint: drives_fingerprint(std::slice::from_ref(&drive)),
+        drive,
+    })
+}
+
+/// The form value of a policy, as the radio group posts it.
+fn policy_field(policy: ExistingDataPolicy) -> String {
+    match policy {
+        ExistingDataPolicy::Preserve => "preserve",
+        ExistingDataPolicy::ReinstallOs => "reinstall_os",
+        ExistingDataPolicy::WipeAll => "wipe_all",
+    }
+    .to_string()
 }
 
 /// The word that must be typed to authorise `WipeAll`.
@@ -173,6 +215,7 @@ fn wipe_can_resolve(err: &LayoutError) -> bool {
         LayoutError::NotGpt { .. }
             | LayoutError::Mismatch { .. }
             | LayoutError::Unrecognised { .. }
+            | LayoutError::UnexpectedData { .. }
     )
 }
 
@@ -191,6 +234,35 @@ fn resolve_existing_data(
         ));
     }
     Ok(chosen)
+}
+
+/// The wipe of a drive the plan does not use (Joakim, 1135): only with its own typed
+/// confirmation and the fingerprint of what the page showed of it. No device: no such wipe.
+/// A device without the confirmation is an error, never silently ignored.
+fn resolve_wipe_other(
+    device: &str,
+    confirmation: &str,
+    fingerprint: &str,
+) -> Result<Option<OtherDriveWipe>, String> {
+    let device = device.trim();
+    if device.is_empty() {
+        return Ok(None);
+    }
+    if confirmation.trim() != WIPE_CONFIRMATION {
+        return Err(format!(
+            "Wiping {device} requires typing {WIPE_CONFIRMATION} in its own confirmation. \
+             Nothing was changed."
+        ));
+    }
+    if fingerprint.is_empty() {
+        return Err(format!(
+            "The wipe of {device} was not bound to what the page showed of it. Nothing was changed."
+        ));
+    }
+    Ok(Some(OtherDriveWipe {
+        device: device.to_string(),
+        fingerprint: fingerprint.to_string(),
+    }))
 }
 
 /// Turn the submitted wifi fields into a network config. The SSID and country
@@ -289,29 +361,6 @@ fn limit_to_targets(drives: Vec<ExistingDrive>, targets: &[String]) -> Vec<Exist
         .collect()
 }
 
-/// A deterministic fingerprint of what the drives hold (device paths and
-/// partition descriptions, including whole-disk signatures), independent of
-/// the order they were listed in. Stable within a beacon run; it is posted
-/// back with the wipe confirmation so a swapped drive is detected.
-fn drives_fingerprint(drives: &[ExistingDrive]) -> String {
-    use std::hash::{Hash, Hasher};
-
-    let mut normalised: Vec<(&str, Vec<&str>)> = drives
-        .iter()
-        .map(|d| {
-            let mut partitions: Vec<&str> = d.partitions.iter().map(String::as_str).collect();
-            partitions.sort_unstable();
-            (d.device.as_str(), partitions)
-        })
-        .collect();
-    normalised.sort_unstable();
-
-    // `DefaultHasher::new()` uses fixed keys, so this is deterministic.
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    normalised.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
 /// Whether the posted fingerprint matches the drives as they are now. `None`
 /// (the scan failed) never matches, and neither does a missing fingerprint.
 fn wipe_fingerprint_confirmed(submitted: &str, current: Option<&[ExistingDrive]>) -> bool {
@@ -369,6 +418,14 @@ pub(crate) struct ProvisionForm {
     /// matches the drives as they are when the form is posted.
     #[serde(default)]
     wipe_fingerprint: String,
+    /// A drive the plan does not use that the user chose to wipe on its own (Joakim, 1135),
+    /// honoured only with its own `wipe_other_confirmation` and bound to its own fingerprint.
+    #[serde(default)]
+    wipe_other_device: String,
+    #[serde(default)]
+    wipe_other_confirmation: String,
+    #[serde(default)]
+    wipe_other_fingerprint: String,
     /// Optional wifi network name.
     #[serde(default)]
     wifi_ssid: String,
@@ -431,6 +488,9 @@ impl std::fmt::Debug for ProvisionForm {
             .field("existing_data", &self.existing_data)
             .field("wipe_confirmation", &self.wipe_confirmation)
             .field("wipe_fingerprint", &self.wipe_fingerprint)
+            .field("wipe_other_device", &self.wipe_other_device)
+            .field("wipe_other_confirmation", &self.wipe_other_confirmation)
+            .field("wipe_other_fingerprint", &self.wipe_other_fingerprint)
             .field("wifi_ssid", &self.wifi_ssid)
             .field("wifi_psk", &format_args!("{psk}"))
             .field("wifi_country", &self.wifi_country)
@@ -530,6 +590,12 @@ pub async fn provision(
         // Validated here, server-side: a wipe needs the typed confirmation.
         existing_data: resolve_existing_data(form.existing_data, &form.wipe_confirmation)
             .map_err(AppError::Validation)?,
+        wipe_other: resolve_wipe_other(
+            &form.wipe_other_device,
+            &form.wipe_other_confirmation,
+            &form.wipe_other_fingerprint,
+        )
+        .map_err(AppError::Validation)?,
     };
 
     let hardware = state.hardware.lock().await.clone();
@@ -584,6 +650,15 @@ pub async fn provision(
         );
     }
 
+    if let Some(wipe) = &config.wipe_other {
+        // Stage 2 re-reads it and refuses unless it still holds what the user confirmed.
+        tracing::warn!(
+            "User confirmed wiping {} on its own, a drive the plan does not use: all data on it \
+             will be destroyed",
+            wipe.device
+        );
+    }
+
     // Eagerly build the plan to catch layout-incompatibility before spawning the
     // background task. This lets us explain the problem to the user without
     // waiting for the SSE log stream.
@@ -598,6 +673,7 @@ pub async fn provision(
         if let crate::error::BeaconError::Layout(layout_err) = &plan_err {
             tracing::warn!("Stage 2 refused the disk layout during planning; nothing was changed");
             let drives = load_existing_drives(&targets).await;
+            let other_drive = other_drive_offer(layout_err, &drives.0);
             return IndexTemplate {
                 layout_error: Some(LayoutErrorContext {
                     message: layout_err.to_string(),
@@ -608,6 +684,9 @@ pub async fn provision(
                     wifi_ssid: form.wifi_ssid.trim().to_string(),
                     wifi_country: form.wifi_country.trim().to_string(),
                     optional_packages: chosen.iter().map(|p| p.to_string()).collect(),
+                    existing_data: policy_field(config.existing_data),
+                    other_drive,
+                    confirmed_other: config.wipe_other.clone(),
                 }),
                 ..IndexTemplate::new(&state, hardware, drives, &profile, Some(&chosen))
             }
@@ -861,6 +940,9 @@ mod tests {
             wifi_ssid: String::new(),
             wifi_country: String::new(),
             optional_packages: Vec::new(),
+            existing_data: "preserve".into(),
+            other_drive: None,
+            confirmed_other: None,
         };
         let html = render(Some(ctx), drives);
         let field = format!("name=\"wipe_fingerprint\" value=\"{fp}\"");
@@ -881,6 +963,9 @@ mod tests {
                 wifi_ssid: evil_ssid.into(),
                 wifi_country: evil.into(),
                 optional_packages: Vec::new(),
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             vec![ExistingDrive {
                 device: "/dev/nvme0n1".into(),
@@ -959,9 +1044,168 @@ mod tests {
             wifi_ssid: String::new(),
             wifi_country: String::new(),
             optional_packages: Vec::new(),
+            existing_data: "preserve".into(),
+            other_drive: None,
+            confirmed_other: None,
         };
         assert!(render(Some(ctx(true)), Vec::new()).contains("id=\"wipe-override\""));
         assert!(!render(Some(ctx(false)), Vec::new()).contains("id=\"wipe-override\""));
+    }
+
+    // ── Wiping a drive the plan does not use (Joakim, 1135) ──────────────────
+
+    fn context_for(
+        err: &LayoutError,
+        policy: &str,
+        drives: &[ExistingDrive],
+    ) -> LayoutErrorContext {
+        LayoutErrorContext {
+            message: err.to_string(),
+            can_wipe: wipe_can_resolve(err),
+            unit_type: "mdma-909".into(),
+            hostname: "h".into(),
+            ssh_keys: "k".into(),
+            wifi_ssid: String::new(),
+            wifi_country: String::new(),
+            optional_packages: Vec::new(),
+            existing_data: policy.into(),
+            other_drive: other_drive_offer(err, drives),
+            confirmed_other: None,
+        }
+    }
+
+    fn photos_drive() -> ExistingDrive {
+        ExistingDrive {
+            device: "/dev/nvme1n1".into(),
+            partitions: vec!["/dev/nvme1n1p1 (label: photos, size: 1 MB)".into()],
+            data: vec!["photos".into()],
+        }
+    }
+
+    fn data_on_other_drive() -> LayoutError {
+        LayoutError::DataOnOtherDrive {
+            device: "/dev/nvme0n1".into(),
+            other: "/dev/nvme1n1".into(),
+            labels: "photos".into(),
+        }
+    }
+
+    #[test]
+    fn data_on_another_drive_offers_its_own_wipe_bound_to_its_fingerprint() {
+        let drives = vec![drive("/dev/nvme0n1", &["p1"]), photos_drive()];
+        let ctx = context_for(&data_on_other_drive(), "preserve", &drives);
+        let offer = ctx.other_drive.as_ref().expect("an offer");
+        assert_eq!(offer.drive.device, "/dev/nvme1n1");
+        assert_eq!(
+            offer.fingerprint,
+            drives_fingerprint(std::slice::from_ref(&photos_drive()))
+        );
+        // The planned drive's wipe would not resolve it, so that form is not shown.
+        assert!(!ctx.can_wipe);
+
+        let html = render(Some(ctx), drives);
+        assert!(html.contains("id=\"wipe-other\""), "{html}");
+        assert!(!html.contains("id=\"wipe-override\""));
+        assert!(!html.contains("A wipe would not resolve this"));
+        assert!(html.contains("Data that will be lost on /dev/nvme1n1: <strong>photos</strong>"));
+        assert!(html.contains("/dev/nvme1n1p1 (label: photos, size: 1 MB)"));
+        assert!(html.contains("name=\"wipe_other_device\" value=\"/dev/nvme1n1\""));
+        let fp = drives_fingerprint(std::slice::from_ref(&photos_drive()));
+        assert!(html.contains(&format!("name=\"wipe_other_fingerprint\" value=\"{fp}\"")));
+        // Its own typed confirmation, never pre-filled.
+        assert!(html.contains("type=\"text\" name=\"wipe_other_confirmation\""));
+        assert!(!html.contains("name=\"wipe_other_confirmation\" value="));
+        // The user's own policy is re-posted, not turned into a wipe of the planned drive.
+        assert!(html.contains("type=\"hidden\" name=\"existing_data\" value=\"preserve\""));
+        assert!(!html.contains("type=\"hidden\" name=\"existing_data\" value=\"wipe_all\""));
+    }
+
+    #[test]
+    fn the_other_wipe_form_keeps_a_wipe_all_already_confirmed_in_the_request() {
+        let drives = vec![photos_drive()];
+        let html = render(
+            Some(context_for(&data_on_other_drive(), "wipe_all", &drives)),
+            drives,
+        );
+        assert!(html.contains("type=\"hidden\" name=\"existing_data\" value=\"wipe_all\""));
+        assert!(html.contains("type=\"hidden\" name=\"wipe_confirmation\" value=\"WIPE\""));
+    }
+
+    #[test]
+    fn a_stale_other_wipe_is_offered_again_and_other_refusals_offer_none() {
+        let drives = vec![photos_drive()];
+        let stale = LayoutError::WipeConfirmationStale {
+            device: "/dev/nvme1n1".into(),
+        };
+        assert!(other_drive_offer(&stale, &drives).is_some());
+        let mismatch = LayoutError::Mismatch {
+            device: "/dev/nvme1n1".into(),
+            expected: "a".into(),
+            found: "b".into(),
+            hint: String::new(),
+        };
+        assert!(other_drive_offer(&mismatch, &drives).is_none());
+        // A drive the scan no longer finds is not offered.
+        assert!(other_drive_offer(&data_on_other_drive(), &[]).is_none());
+        let html = render(
+            Some(context_for(&data_on_other_drive(), "preserve", &[])),
+            vec![],
+        );
+        assert!(html.contains("A wipe would not resolve this"));
+    }
+
+    #[test]
+    fn the_override_re_posts_an_other_wipe_confirmed_in_the_request() {
+        let mut ctx = context_for(
+            &LayoutError::UnexpectedData {
+                device: "/dev/nvme0n1".into(),
+                labels: "unnamed partition /dev/nvme0n1p1".into(),
+            },
+            "preserve",
+            &[],
+        );
+        assert!(
+            ctx.can_wipe,
+            "a wipe of the planned drive resolves unexpected data on it"
+        );
+        ctx.confirmed_other = Some(OtherDriveWipe {
+            device: "/dev/nvme1n1".into(),
+            fingerprint: "f".into(),
+        });
+        let html = render(Some(ctx), vec![]);
+        assert!(html.contains("name=\"wipe_other_device\" value=\"/dev/nvme1n1\""));
+        assert!(html.contains("name=\"wipe_other_fingerprint\" value=\"f\""));
+        assert!(html.contains("name=\"wipe_other_confirmation\" value=\"WIPE\""));
+    }
+
+    #[test]
+    fn an_other_drive_wipe_needs_its_own_typed_confirmation() {
+        assert_eq!(resolve_wipe_other("", "", ""), Ok(None));
+        assert_eq!(resolve_wipe_other("  ", "WIPE", "f"), Ok(None));
+        let err = resolve_wipe_other("/dev/nvme1n1", "", "f").unwrap_err();
+        assert!(
+            err.contains("Wiping /dev/nvme1n1 requires typing WIPE"),
+            "{err}"
+        );
+        assert!(resolve_wipe_other("/dev/nvme1n1", "wipe", "f").is_err());
+        assert!(resolve_wipe_other("/dev/nvme1n1", "WIPE", "").is_err());
+        assert_eq!(
+            resolve_wipe_other("/dev/nvme1n1", "WIPE", "f"),
+            Ok(Some(OtherDriveWipe {
+                device: "/dev/nvme1n1".into(),
+                fingerprint: "f".into(),
+            }))
+        );
+    }
+
+    #[test]
+    fn the_other_wipe_fields_are_read_from_the_form() {
+        let body = b"unit_type=mdma-909&hostname=h&ssh_keys=k&wipe_other_device=%2Fdev%2Fnvme1n1\
+&wipe_other_confirmation=WIPE&wipe_other_fingerprint=f";
+        let (form, _) = parse_provision_body(body).unwrap();
+        assert_eq!(form.wipe_other_device, "/dev/nvme1n1");
+        assert_eq!(form.wipe_other_confirmation, "WIPE");
+        assert_eq!(form.wipe_other_fingerprint, "f");
     }
 
     #[test]
@@ -976,6 +1220,9 @@ mod tests {
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
                 optional_packages: Vec::new(),
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             Vec::new(),
         );
@@ -1063,6 +1310,9 @@ mod tests {
             existing_data: ExistingDataPolicy::Preserve,
             wipe_confirmation: String::new(),
             wipe_fingerprint: String::new(),
+            wipe_other_device: String::new(),
+            wipe_other_confirmation: String::new(),
+            wipe_other_fingerprint: String::new(),
             wifi_ssid: "net".into(),
             wifi_psk: psk,
             wifi_country: "SE".into(),
@@ -1126,6 +1376,9 @@ mod tests {
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
                 optional_packages: Vec::new(),
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             Vec::new(),
         );
@@ -1172,6 +1425,9 @@ mod tests {
                 wifi_ssid: form.wifi_ssid.clone(),
                 wifi_country: form.wifi_country.clone(),
                 optional_packages: Vec::new(),
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             Vec::new(),
         );
@@ -1351,6 +1607,9 @@ mod tests {
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
                 optional_packages: Vec::new(),
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             Vec::new(),
         );
@@ -1402,6 +1661,9 @@ mod tests {
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
                 optional_packages: Vec::new(),
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             Vec::new(),
         );
@@ -1484,6 +1746,9 @@ mod tests {
                 wifi_ssid: String::new(),
                 wifi_country: String::new(),
                 optional_packages: vec!["mdma-usb".into()],
+                existing_data: "preserve".into(),
+                other_drive: None,
+                confirmed_other: None,
             }),
             Vec::new(),
         );

@@ -108,16 +108,23 @@ impl OnDiskTable {
         }
     }
 
-    /// Names of the partitions on this drive that are data to protect: every name that is not
-    /// an OS label (ADR-007 §8). Unnamed partitions carry no label and are not listed.
-    pub(crate) fn protected_labels(&self) -> Vec<String> {
+    /// What on this drive is data to protect (ADR-007 §8, Joakim, 1115 and 1135): every
+    /// partition not named with an OS label, by its name; an unnamed one (on GPT, or on an MBR
+    /// or other table, which has no names) as "unnamed partition <node>"; and a whole-disk
+    /// signature without a table. Only a drive with no table and no signature holds none.
+    pub(crate) fn protected(&self) -> Vec<String> {
         match self {
-            OnDiskTable::NoTable | OnDiskTable::Unrecognised { .. } => Vec::new(),
+            OnDiskTable::NoTable => Vec::new(),
+            OnDiskTable::Unrecognised { signature } => {
+                vec![format!("whole-disk signature: {signature}")]
+            }
             OnDiskTable::Table { partitions, .. } => partitions
                 .iter()
-                .filter_map(|p| p.name.as_deref())
-                .filter(|n| !OsMount::is_os_label(n))
-                .map(str::to_string)
+                .filter_map(|p| match p.name.as_deref() {
+                    Some(name) if OsMount::is_os_label(name) => None,
+                    Some(name) => Some(name.to_string()),
+                    None => Some(format!("unnamed partition {}", p.node)),
+                })
                 .collect(),
         }
     }

@@ -614,6 +614,19 @@ pub struct ProvisionConfig {
     pub existing_data: ExistingDataPolicy,
     /// What wifi the installed system gets.
     pub wifi: WifiSetup,
+    /// A drive the plan does not use, which the user confirmed to wipe on its own (typed
+    /// confirmation, bound to its fingerprint): its data would otherwise stop the run.
+    pub wipe_other: Option<OtherDriveWipe>,
+}
+
+/// The user's own confirmation to wipe a drive the plan does not use (Joakim, Ludwig question
+/// 1135). Built only by the route, after the typed confirmation; stage 2 re-reads the drive and
+/// refuses if its fingerprint changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherDriveWipe {
+    pub device: String,
+    /// The fingerprint of what the user saw on it.
+    pub fingerprint: String,
 }
 
 /// The wifi the installed system is given. Secrets stay out of `Debug`: the

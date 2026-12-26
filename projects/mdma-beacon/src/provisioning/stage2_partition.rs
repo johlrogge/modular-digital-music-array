@@ -26,7 +26,7 @@ use crate::provisioning::types::{
     MountPoint, OsMount, Partition, PartitionPlan, PartitionSize, PartitionState,
     PartitionedDrives, ValidatedHardware,
 };
-use crate::types::{ExistingDataPolicy, ValidationError};
+use crate::types::{ExistingDataPolicy, OtherDriveWipe, ValidationError};
 
 /// Data partitions found on a drive where the plan does not expect them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +74,25 @@ pub enum LayoutError {
         other: String,
         labels: String,
     },
+
+    #[error(
+        "Found partition(s) [{labels}] on {device} where the plan does not expect them. \
+         Refusing to continue: no data was changed, the data partitions were left untouched. \
+         Wiping the drive, which lists what it destroys, replaces them."
+    )]
+    UnexpectedData { device: String, labels: String },
+
+    #[error(
+        "{device} changed since its wipe was confirmed. Refusing to continue: no data was \
+         changed, the data partitions were left untouched."
+    )]
+    WipeConfirmationStale { device: String },
+
+    #[error(
+        "{device} was confirmed to be wiped as a drive the plan does not use, but the plan uses \
+         it. Refusing to continue: no data was changed, the data partitions were left untouched."
+    )]
+    WipeOfPlannedDrive { device: String },
 
     #[error(
         "Refusing to write the partition table of {device}: it now has partitions. \
@@ -137,7 +156,7 @@ pub(crate) fn unexpected_data(
                 .unwrap_or(&[]);
             let labels: Vec<String> = drive
                 .table
-                .protected_labels()
+                .protected()
                 .into_iter()
                 .filter(|l| !planned_here.contains(l))
                 .collect();
@@ -363,6 +382,35 @@ async fn wipe_signatures(device: &str, destroyed: &[OnDiskPartition]) -> Result<
     Ok(())
 }
 
+/// Wipe the drive the user confirmed on its own (Joakim, 1135), through the same path as a
+/// `WipeAll` drive: re-read its table right now (aborting if unreadable), refuse unless it
+/// still holds what the user confirmed, log everything destroyed, then `wipefs -a` each
+/// partition and the disk. That erases the filesystem signatures and the partition table
+/// (GPT, both copies, or MBR); no new table is written, so the drive is left blank.
+async fn wipe_other_drive(wipe: &OtherDriveWipe) -> Result<()> {
+    let drive = ScannedDrive {
+        device: wipe.device.clone(),
+        table: read_table(&wipe.device).map_err(LayoutError::from)?,
+    };
+    check_other_wipe(wipe, std::slice::from_ref(&drive), false)?;
+    let destroyed = drive.table.destroyed_by_wipe(&wipe.device);
+    tracing::warn!(
+        "WIPE of {} confirmed by the user (a drive the plan does not use): ALL {} existing \
+         partition(s) or signatures on it will be destroyed:",
+        wipe.device,
+        destroyed.len()
+    );
+    for partition in &destroyed {
+        tracing::warn!("  WILL DESTROY {}", partition.describe());
+    }
+    wipe_signatures(&wipe.device, &destroyed).await?;
+    tracing::warn!(
+        "{} wiped as confirmed by the user; it is left without a partition table",
+        wipe.device
+    );
+    Ok(())
+}
+
 /// What an NVMe drive currently holds, for the confirmation page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingDrive {
@@ -374,24 +422,58 @@ pub struct ExistingDrive {
     pub data: Vec<String>,
 }
 
+/// What one scanned drive holds, as the confirmation page shows it and as its fingerprint is
+/// computed: by the page, and again by stage 2 right before a wipe.
+pub(crate) fn describe_drive(drive: &ScannedDrive) -> ExistingDrive {
+    ExistingDrive {
+        device: drive.device.clone(),
+        partitions: drive
+            .table
+            .destroyed_by_wipe(&drive.device)
+            .iter()
+            .map(OnDiskPartition::describe)
+            .collect(),
+        data: drive.table.protected(),
+    }
+}
+
 /// Read every NVMe drive and list those that have partitions. These are what
 /// a `WipeAll` would destroy. Errors (unreadable table) are returned as text.
 pub fn describe_existing_drives() -> std::result::Result<Vec<ExistingDrive>, String> {
     let scanned = scan_nvme_drives(&[]).map_err(|e| LayoutError::from(e).to_string())?;
     Ok(scanned
-        .into_iter()
+        .iter()
         .filter(|drive| !drive.table.is_blank())
-        .map(|drive| ExistingDrive {
-            partitions: drive
-                .table
-                .destroyed_by_wipe(&drive.device)
-                .iter()
-                .map(OnDiskPartition::describe)
-                .collect(),
-            data: drive.table.protected_labels(),
-            device: drive.device,
-        })
+        .map(describe_drive)
         .collect())
+}
+
+/// The fingerprint of one drive's contents, as the page computed it for its own confirmation.
+pub(crate) fn drive_fingerprint(drive: &ScannedDrive) -> String {
+    drives_fingerprint(std::slice::from_ref(&describe_drive(drive)))
+}
+
+/// A deterministic fingerprint of what the drives hold (device paths and
+/// partition descriptions, including whole-disk signatures), independent of
+/// the order they were listed in. Stable within a beacon run; it is posted
+/// back with the wipe confirmation so a swapped drive is detected.
+pub fn drives_fingerprint(drives: &[ExistingDrive]) -> String {
+    use std::hash::{Hash, Hasher};
+
+    let mut normalised: Vec<(&str, Vec<&str>)> = drives
+        .iter()
+        .map(|d| {
+            let mut partitions: Vec<&str> = d.partitions.iter().map(String::as_str).collect();
+            partitions.sort_unstable();
+            (d.device.as_str(), partitions)
+        })
+        .collect();
+    normalised.sort_unstable();
+
+    // `DefaultHasher::new()` uses fixed keys, so this is deterministic.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    normalised.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// Devices and planned labels per drive of the plan.
@@ -424,26 +506,75 @@ fn expected_labels(plan: &PartitionPlan) -> Vec<(String, Vec<String>)> {
     }
 }
 
+/// A confirmed wipe of a drive the plan does not use is valid only for such a drive, found
+/// with exactly the contents the user confirmed.
+pub(crate) fn check_other_wipe(
+    wipe: &OtherDriveWipe,
+    scanned: &[ScannedDrive],
+    planned: bool,
+) -> std::result::Result<(), LayoutError> {
+    if planned {
+        return Err(LayoutError::WipeOfPlannedDrive {
+            device: wipe.device.clone(),
+        });
+    }
+    let drive = scanned
+        .iter()
+        .find(|d| d.device == wipe.device)
+        .ok_or_else(|| LayoutError::Unreadable {
+            device: wipe.device.clone(),
+            reason: "drive was not found when scanning".to_string(),
+        })?;
+    if drive_fingerprint(drive) != wipe.fingerprint {
+        return Err(LayoutError::WipeConfirmationStale {
+            device: wipe.device.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// Reconcile every drive of the plan against the scan. On success, drives that
 /// already have the layout are marked `Exists`; the rest stay `Planned`.
 ///
 /// Under `WipeAll`, data on a drive that the plan repartitions is the very data
 /// the user chose to destroy, so it is not "foreign". Data on any drive the plan
-/// does NOT repartition still aborts (enumeration-swap protection).
+/// does NOT repartition still aborts (enumeration-swap protection), unless the user confirmed
+/// wiping that very drive on its own (`wipe_other`, Joakim, 1135): it must not be a planned
+/// drive, and it must still hold what the user saw (its fingerprint).
+///
+/// Data on a planned drive where the plan does not expect it is `UnexpectedData` (a wipe of
+/// that drive resolves it); data on another drive is `DataOnOtherDrive`.
 pub(crate) fn reconcile_plan(
     plan: &mut PartitionPlan,
     scanned: &[ScannedDrive],
     policy: ExistingDataPolicy,
+    wipe_other: Option<&OtherDriveWipe>,
 ) -> std::result::Result<(), LayoutError> {
     let expected = expected_labels(plan);
+    let planned = |device: &str| {
+        expected
+            .iter()
+            .any(|(d, labels)| d == device && !labels.is_empty())
+    };
+    if let Some(wipe) = wipe_other {
+        check_other_wipe(wipe, scanned, planned(&wipe.device))?;
+    }
     let mut foreign = unexpected_data(scanned, &expected);
     if policy == ExistingDataPolicy::WipeAll {
-        foreign.retain(|f| {
-            !expected
-                .iter()
-                .any(|(device, labels)| *device == f.device && !labels.is_empty())
+        foreign.retain(|f| !planned(&f.device));
+    }
+    if let Some(wipe) = wipe_other {
+        foreign.retain(|f| f.device != wipe.device);
+    }
+    let (on_planned, elsewhere): (Vec<ForeignData>, Vec<ForeignData>) =
+        foreign.into_iter().partition(|f| planned(&f.device));
+    if let (true, Some(here)) = (elsewhere.is_empty(), on_planned.first()) {
+        return Err(LayoutError::UnexpectedData {
+            device: here.device.clone(),
+            labels: here.labels.join(", "),
         });
     }
+    let foreign = elsewhere;
     match plan {
         PartitionPlan::SingleDrive { device, partitions } => reconcile_drive(
             device.device.as_str(),
@@ -695,7 +826,12 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
         // is changed.
         // Under an explicit `WipeAll` the target drives are instead marked for
         // a fresh layout and what they hold is logged as about to be destroyed.
-        reconcile_plan(&mut plan, &scanned, input.config.existing_data)?;
+        reconcile_plan(
+            &mut plan,
+            &scanned,
+            input.config.existing_data,
+            input.config.wipe_other.as_ref(),
+        )?;
 
         // Build the planned work WITH workflow state (PartitionState)
         let planned_work = PartitionedDrives {
@@ -864,7 +1000,13 @@ impl Action<ValidatedHardware, PartitionedDrives, CompletedPartitionedDrives>
             Ok(())
         }
 
-        // Process the plan based on drive configurtion
+        // First the drive the user confirmed to wipe on its own (if any): refused, before any
+        // drive is written, unless it still holds exactly what the user saw.
+        if let Some(wipe) = &planned_output.validated.config.wipe_other {
+            wipe_other_drive(wipe).await?;
+        }
+
+        // Process the plan based on drive configuration
         let policy = planned_output.validated.config.existing_data;
         match &planned_output.plan {
             PartitionPlan::SingleDrive { device, partitions } => {
@@ -977,6 +1119,7 @@ mod tests {
                 console_password: None,
                 existing_data: ExistingDataPolicy::Preserve,
                 wifi: crate::types::WifiSetup::None,
+                wipe_other: None,
             },
             drives: secondary
                 .map(|s| ValidatedDrives::TwoDrives(primary.clone(), s))
@@ -1317,7 +1460,7 @@ mod tests {
         plan: &mut PartitionPlan,
         scanned: &[ScannedDrive],
     ) -> std::result::Result<(), LayoutError> {
-        super::reconcile_plan(plan, scanned, ExistingDataPolicy::Preserve)
+        super::reconcile_plan(plan, scanned, ExistingDataPolicy::Preserve, None)
     }
 
     fn gpt_on(device: &str, names: &[&str]) -> OnDiskTable {
@@ -1715,7 +1858,192 @@ mod tests {
                 })
                 .collect(),
         };
-        assert_eq!(t.protected_labels(), ["music", "photos", "esp"]);
+        // Unnamed partitions are data too (Joakim, 1135).
+        assert_eq!(
+            t.protected(),
+            ["music", "photos", "esp", "unnamed partition /dev/nvme1n1p7"]
+        );
+    }
+
+    /// An MBR (or any non-GPT) table has no names: every partition on it is data, and so is a
+    /// whole-disk signature. Only a drive with nothing on it holds no data.
+    #[test]
+    fn mbr_partitions_and_whole_disk_signatures_are_protected() {
+        let dos = OnDiskTable::Table {
+            label: "dos".to_string(),
+            partitions: vec![OnDiskPartition {
+                node: "/dev/nvme1n1p1".to_string(),
+                name: None,
+                size_bytes: None,
+            }],
+        };
+        assert_eq!(dos.protected(), ["unnamed partition /dev/nvme1n1p1"]);
+        assert_eq!(unrecognised().protected(), ["whole-disk signature: ext4"]);
+        assert!(OnDiskTable::NoTable.protected().is_empty());
+        assert!(gpt(&[]).protected().is_empty());
+    }
+
+    /// Joakim, 1135: unnamed partitions, MBR tables and whole-disk signatures on the other drive
+    /// stop the run, Wipe all included, like a named data partition.
+    #[rstest]
+    #[case(ExistingDataPolicy::Preserve)]
+    #[case(ExistingDataPolicy::WipeAll)]
+    fn unnamed_mbr_and_signatures_on_the_other_drive_abort(#[case] policy: ExistingDataPolicy) {
+        let unnamed = OnDiskTable::Table {
+            label: "gpt".to_string(),
+            partitions: vec![OnDiskPartition {
+                node: "/dev/nvme1n1p1".to_string(),
+                name: None,
+                size_bytes: None,
+            }],
+        };
+        let dos = OnDiskTable::Table {
+            label: "dos".to_string(),
+            partitions: vec![OnDiskPartition {
+                node: "/dev/nvme1n1p1".to_string(),
+                name: None,
+                size_bytes: None,
+            }],
+        };
+        for table in [unnamed, dos, unrecognised()] {
+            let mut plan = dual_plan(false);
+            let scan = vec![
+                scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+                scanned("/dev/nvme1n1", table.clone()),
+            ];
+            assert!(
+                matches!(
+                    super::reconcile_plan(&mut plan, &scan, policy, None),
+                    Err(LayoutError::DataOnOtherDrive { .. })
+                ),
+                "{table:?}"
+            );
+        }
+    }
+
+    /// Data on a planned drive where the plan does not expect it is refused as such: wiping
+    /// that drive resolves it, unlike data on another drive.
+    #[test]
+    fn unexpected_data_on_the_planned_drive_is_refused_as_wipeable() {
+        let mut plan = dual_plan(false);
+        let scan = vec![
+            scanned(
+                "/dev/nvme0n1",
+                OnDiskTable::Table {
+                    label: "gpt".to_string(),
+                    partitions: vec![OnDiskPartition {
+                        node: "/dev/nvme0n1p1".to_string(),
+                        name: None,
+                        size_bytes: None,
+                    }],
+                },
+            ),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        assert_eq!(
+            reconcile_plan(&mut plan, &scan),
+            Err(LayoutError::UnexpectedData {
+                device: "/dev/nvme0n1".into(),
+                labels: "unnamed partition /dev/nvme0n1p1".into(),
+            })
+        );
+        // Wipe all of the planned drive replaces it.
+        super::reconcile_plan(&mut plan, &scan, WIPE, None).unwrap();
+    }
+
+    // ── Wiping a drive the plan does not use (Joakim, 1135) ───────────────────
+
+    fn other_drive_with_photos() -> Vec<ScannedDrive> {
+        vec![
+            scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+            scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["photos"])),
+        ]
+    }
+
+    fn confirmed(scan: &[ScannedDrive], device: &str) -> OtherDriveWipe {
+        let drive = scan.iter().find(|d| d.device == device).unwrap();
+        OtherDriveWipe {
+            device: device.into(),
+            fingerprint: drive_fingerprint(drive),
+        }
+    }
+
+    #[rstest]
+    #[case(ExistingDataPolicy::Preserve)]
+    #[case(ExistingDataPolicy::WipeAll)]
+    fn a_confirmed_wipe_of_the_other_drive_lets_the_run_go_on(#[case] policy: ExistingDataPolicy) {
+        let scan = other_drive_with_photos();
+        let wipe = confirmed(&scan, "/dev/nvme1n1");
+        let mut plan = dual_plan(false);
+        super::reconcile_plan(&mut plan, &scan, policy, Some(&wipe)).unwrap();
+        // The plan itself is unchanged: the blank primary gets its five partitions, the other
+        // drive none.
+        assert_eq!(plan.planned_devices().len(), 5);
+        assert!(matches!(
+            &plan,
+            PartitionPlan::DualDrive { secondary_partitions, .. } if secondary_partitions.is_empty()
+        ));
+    }
+
+    #[test]
+    fn a_wipe_confirmed_for_other_contents_is_refused() {
+        let scan = other_drive_with_photos();
+        let mut wipe = confirmed(&scan, "/dev/nvme1n1");
+        wipe.fingerprint = drives_fingerprint(&[]);
+        assert_eq!(
+            super::reconcile_plan(
+                &mut dual_plan(false),
+                &scan,
+                ExistingDataPolicy::Preserve,
+                Some(&wipe)
+            ),
+            Err(LayoutError::WipeConfirmationStale {
+                device: "/dev/nvme1n1".into()
+            })
+        );
+        // The drive changed after the confirmation: refused too.
+        let wipe = confirmed(&scan, "/dev/nvme1n1");
+        let changed = vec![
+            scanned("/dev/nvme0n1", OnDiskTable::NoTable),
+            scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["photos", "films"])),
+        ];
+        assert_eq!(
+            check_other_wipe(&wipe, &changed, false),
+            Err(LayoutError::WipeConfirmationStale {
+                device: "/dev/nvme1n1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_other_drive_wipe_never_covers_a_planned_drive() {
+        let scan = vec![
+            scanned("/dev/nvme0n1", gpt(&["photos"])),
+            scanned("/dev/nvme1n1", OnDiskTable::NoTable),
+        ];
+        let wipe = confirmed(&scan, "/dev/nvme0n1");
+        assert_eq!(
+            super::reconcile_plan(
+                &mut dual_plan(false),
+                &scan,
+                ExistingDataPolicy::Preserve,
+                Some(&wipe)
+            ),
+            Err(LayoutError::WipeOfPlannedDrive {
+                device: "/dev/nvme0n1".into()
+            })
+        );
+    }
+
+    /// The planned drive's Wipe all never covers the other drive: without its own
+    /// confirmation its data still stops the run.
+    #[test]
+    fn wipe_all_alone_never_wipes_the_other_drive() {
+        let mut plan = dual_plan(false);
+        assert!(matches!(
+            super::reconcile_plan(&mut plan, &other_drive_with_photos(), WIPE, None),
+            Err(LayoutError::DataOnOtherDrive { .. })
+        ));
     }
 
     #[rstest]
@@ -1729,7 +2057,7 @@ mod tests {
             scanned("/dev/nvme0n1", OnDiskTable::NoTable),
             scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["photos"])),
         ];
-        let err = super::reconcile_plan(&mut plan, &scan, policy).expect_err("must abort");
+        let err = super::reconcile_plan(&mut plan, &scan, policy, None).expect_err("must abort");
         assert!(
             matches!(&err, LayoutError::DataOnOtherDrive { labels, .. } if labels == "photos"),
             "{err:?}"
@@ -2046,7 +2374,7 @@ mod tests {
         let mut plan = dual_plan(true);
         let scan = vec![scanned("/dev/nvme1n1", OnDiskTable::NoTable)];
         assert!(matches!(
-            super::reconcile_plan(&mut plan, &scan, WIPE),
+            super::reconcile_plan(&mut plan, &scan, WIPE, None),
             Err(LayoutError::Unreadable { .. })
         ));
     }
@@ -2063,7 +2391,7 @@ mod tests {
             ),
             scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["music"])),
         ];
-        super::reconcile_plan(&mut plan, &scan, WIPE).unwrap();
+        super::reconcile_plan(&mut plan, &scan, WIPE, None).unwrap();
         // Everything stays Planned: all of it will be created (and formatted).
         assert_eq!(plan.planned_devices().len(), 5);
     }
@@ -2079,7 +2407,7 @@ mod tests {
             scanned("/dev/nvme1n1", gpt_on("/dev/nvme1n1", &["music"])),
         ];
         assert!(matches!(
-            super::reconcile_plan(&mut plan, &scan, WIPE),
+            super::reconcile_plan(&mut plan, &scan, WIPE, None),
             Err(LayoutError::DataOnOtherDrive { .. })
         ));
     }
@@ -2096,7 +2424,9 @@ mod tests {
             ),
             scanned("/dev/nvme1n1", OnDiskTable::NoTable),
         ];
-        assert!(super::reconcile_plan(&mut plan, &scan, ExistingDataPolicy::ReinstallOs).is_err());
+        assert!(
+            super::reconcile_plan(&mut plan, &scan, ExistingDataPolicy::ReinstallOs, None).is_err()
+        );
     }
 
     #[rstest]

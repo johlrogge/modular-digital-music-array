@@ -21,7 +21,7 @@ mod stage6_finalize;
 pub use stage0_safety::CheckRaspberryPiAction;
 pub use stage1_validate::ValidateHardwareAction;
 pub use stage2_partition::{
-    describe_existing_drives, repartitioned_drives, ExistingDrive, LayoutError,
+    describe_existing_drives, drives_fingerprint, repartitioned_drives, ExistingDrive, LayoutError,
     PartitionDrivesAction,
 };
 pub use stage3_format::FormatPartitionsAction;
@@ -298,6 +298,7 @@ mod tests {
             console_password: None,
             existing_data: crate::types::ExistingDataPolicy::Preserve,
             wifi: crate::types::WifiSetup::None,
+            wipe_other: None,
         }
     }
 

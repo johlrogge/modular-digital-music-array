@@ -2031,6 +2031,7 @@ mod tests {
             console_password: None,
             existing_data,
             wifi,
+            wipe_other: None,
         };
         ConfiguredFstab {
             installed: InstalledPackages {
