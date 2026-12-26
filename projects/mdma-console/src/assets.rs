@@ -205,7 +205,8 @@ mod tests {
     // Raised 179 to 180 KiB with Up next's focus from the state (#274 S2.2: row-step, rowStepAction, the focus ask and the paging step); measured 183586 B
     // Raised 180 to 183 KiB with the one track list model (#274 S3.1, ADR-072: trackListView.ts out of upNext.ts, Recently played on utsikt in recentlyPlayed.ts, rowWorld.js, trackRow.ts's unavailable lines, end cell and place in the list); measured 186846 B
     // Raised 183 to 184 KiB with windowed track lists (#274 S3.2, ADR-072: windowOf, the keys worked out as far as drawn, page steps, the panel's list as its own scroller) and utsikt v0.25.0; measured 187577 B
-    const JS_BUDGET_GZ: usize = 184 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 184 to 185 KiB with the library's Tracks tab on utsikt (#274 S3.3: libraryTracks.ts, the sorted header in columnHead.ts, the narrowing's filters and reason in trackListView.ts, libraryNote, sorted again on a changed sort key); measured 189224 B
+    const JS_BUDGET_GZ: usize = 185 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

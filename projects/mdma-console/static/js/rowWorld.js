@@ -2,10 +2,11 @@
 // effects ask (core.js's actions, lists.js's menu and editor), the world around it (the root font size
 // its rows' height is made from among it), the store's snapshot
 // its rows are drawn from, and the widths the user left its columns at. One place for them, for queue.js
-// now and the other lists' pages next (#274 S3).
+// and views.js now and the other lists' pages next (#274 S3).
 import { trackTitle } from "./logic.js";
 import { actions, confirmDlg, getKeyNotation, reportFault, setOf, store } from "./core.js";
 import { editFrom, previewAction, trackMenu } from "./lists.js";
+import { setSort } from "./narrow.js";
 import { parseWidths, widthsKey } from "./trackListLogic.js";
 import { browserStorage } from "./storage.js";
 
@@ -37,15 +38,25 @@ export function remPx() {
 }
 
 /** What every root needs from the page. */
-export const world = () => ({ doc: document, schedule: (draw) => requestAnimationFrame(draw), report: reportFault, confirm: confirmDlg, node: rootNode, storage: browserStorage, remPx });
+export const world = () => ({
+  doc: document,
+  schedule: (draw) => requestAnimationFrame(draw),
+  report: reportFault,
+  confirm: confirmDlg,
+  node: rootNode,
+  storage: browserStorage,
+  remPx,
+  sort: (by) => setSort(by),
+});
 
 /**
  * What every root's rows read from the store, beside their items: the player, the catalogue, the macros,
- * the key notation, and when it was read (the played-at cells are told from it). Nothing in it is a pass
- * over a list: a root reads the catalogue for the rows it draws alone.
+ * the key notation, the sort (replaced on a change, never edited: narrow.js setSort), and when it was read
+ * (the played-at cells are told from it). Nothing in it is a pass over a list: a root reads the catalogue
+ * for the rows it draws alone.
  */
 export function rowSource() {
-  return { player: { ...store.player }, tracks: store.tracks, macros: store.macros.slice(), notation: getKeyNotation(), now: Date.now() };
+  return { player: { ...store.player }, tracks: store.tracks, macros: store.macros.slice(), notation: getKeyNotation(), sort: store.sort, now: Date.now() };
 }
 
 /** The widths the user left the columns of the list `listId` at. */

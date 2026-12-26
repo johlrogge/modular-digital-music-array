@@ -20,6 +20,7 @@ const fed = (plays: Play[], pages: Partial<Pages> = {}, now = NOW): Source => ({
   tracks: new Map([A, B].map((h) => [h, { ...placeholderTrack(h), title: "Song " + h.slice(-1) }])),
   macros: [],
   notation: "camelot",
+  sort: { by: "added", dir: "desc" } as const,
 });
 
 /** The root on a fake page, its frames run when a test says; what it asked of the loader is collected. */
@@ -38,6 +39,7 @@ function mounted(first: Source) {
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
+    sort: () => {},
     load: (op) => loads.push(op),
   });
   const frame = () => {

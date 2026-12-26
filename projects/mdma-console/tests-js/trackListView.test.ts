@@ -46,6 +46,7 @@ const source = (items: ListItem[], now = NOW) => ({
   tracks: new Map([[A, track(A)], [B, track(B)]]),
   macros: [],
   notation: "camelot",
+  sort: { by: "added", dir: "desc" } as const,
   now,
 });
 
@@ -119,7 +120,7 @@ Deno.test("a key's step goes past the unavailable lines, and End and Home go to 
 });
 
 Deno.test("a narrowing never matches an unavailable line", () => {
-  const s = after(listInitial(source(lines), {}, LINES, 16), { type: "narrowed", narrow: { kind: "matched", set: new Set([A, B]) } }).state;
+  const s = after(listInitial(source(lines), {}, LINES, 16), { type: "narrowed", narrow: { kind: "matched", set: new Set([A, B]), filters: 0 } }).state;
   assertEquals([s.rows.map((r) => r.key), s.matched], [[A + "#0", B + "#0"], 2]);
 });
 
@@ -133,6 +134,7 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
+    sort: () => {},
   };
   const at = { box: doc.el("div") as unknown as HTMLElement, drawn: null, world, listId: "history", act: () => {} };
   runListEffect({ type: "moved", expect: [A, B], from: 0, to: 1 }, at);

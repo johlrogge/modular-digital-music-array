@@ -35,6 +35,7 @@ function synced(queue: string[], tracks: ApiTrack[] = [track(A), track(B, { mark
     tracks: new Map(tracks.map((t) => [t.hash, t])),
     macros: [],
     notation: "camelot",
+    sort: { by: "added", dir: "desc" } as const,
     now: 0,
   };
 }
@@ -372,6 +373,7 @@ Deno.test("a menu that fails to open is reported, and its row is not left open",
     node: { edit: () => Promise.resolve(), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: fails },
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
+    sort: () => {},
   });
   flush();
   const row = box.querySelectorAll(".trow")[1]!;
@@ -410,6 +412,7 @@ function mounted(queue: string[], rem = REM) {
     },
     storage: { get: () => null, set: () => {} },
     remPx: () => rem,
+    sort: () => {},
   });
   /** Runs the frames asked for, the observers telling what they see after each, until none is asked for. */
   const frame = () => {
@@ -572,15 +575,20 @@ Deno.test("a drag across rows not drawn keeps its row drawn as the list scrolls 
 /* ------------------------------------------------------------ the view (#274, S2) */
 
 const viewStart = (queue: string[], s: Synced = synced(queue)): State => initial(s, {}, "view", REM).state;
-const matching =(...hashes: string[]): ViewAction => ({ type: "narrowed", narrow: { kind: "matched", set: new Set(hashes) } });
-const failed: ViewAction = { type: "narrowed", narrow: { kind: "failed" } };
+const matching =(...hashes: string[]): ViewAction => ({ type: "narrowed", narrow: { kind: "matched", set: new Set(hashes), filters: 0 } });
+const failed: ViewAction = { type: "narrowed", narrow: { kind: "failed", reason: "The node is not answering." } };
 
-Deno.test("narrow.js's states are the view's narrowing: all, the server's set, or none on a failure", () => {
+Deno.test("narrow.js's states are the view's narrowing: all, the server's set with the filters on, or none on a failure, saying why", () => {
   const set = new Set([A]);
+  const ctx = { nFilters: 2 };
+  const matched = narrowOf({ kind: "matched", data: set }, ctx) as { kind: string; set: unknown; filters: number };
   assertEquals(
-    [narrowOf({ kind: "all" }), narrowOf({ kind: "matched", data: set }).kind, (narrowOf({ kind: "matched", data: set }) as { set: unknown }).set === set, narrowOf({ kind: "failed" })],
-    [{ kind: "all" }, "matched", true, { kind: "failed" }],
+    [narrowOf({ kind: "all" }, ctx), [matched.kind, matched.set === set, matched.filters], narrowOf({ kind: "failed", error: { status: 0 } }, ctx)],
+    [{ kind: "all" }, ["matched", true, 2], { kind: "failed", reason: "The node did not answer." }],
   );
+  // A lookup that answers more than the set (the library's) says where the set is in its answer.
+  const library = narrowOf({ kind: "matched", data: { tracks: set, playlists: null } }, ctx, (data) => (data as { tracks: Set<string> }).tracks) as { set: unknown };
+  assertEquals(library.set === set, true);
 });
 
 Deno.test("a narrowed view draws only the rows its set holds, each keyed as in the whole Up next and at its queue index", () => {
@@ -597,9 +605,9 @@ Deno.test("a failed search draws no rows, never the unnarrowed ones; Show all as
 
 Deno.test("the same narrowing told again changes nothing: the view isn't drawn again", () => {
   const set = new Set([A]);
-  const s = after(viewStart([A, B]), { type: "narrowed", narrow: { kind: "matched", set } }).state;
+  const s = after(viewStart([A, B]), { type: "narrowed", narrow: { kind: "matched", set, filters: 0 } }).state;
   const all = viewStart([A]);
-  assertEquals([update(s, { type: "narrowed", narrow: { kind: "matched", set } }).state === s, update(all, { type: "narrowed", narrow: { kind: "all" } }).state === all], [true, true]);
+  assertEquals([update(s, { type: "narrowed", narrow: { kind: "matched", set, filters: 0 } }).state === s, update(all, { type: "narrowed", narrow: { kind: "all" } }).state === all], [true, true]);
 });
 
 Deno.test("while narrowed, reordering is off: no handle, no menu steps, no drag, no Alt-move; a drag under way ends", () => {
@@ -675,6 +683,7 @@ function viewMounted(queue: string[]) {
     },
     storage: { get: () => null, set: (k, v) => kept.push([k, v]) },
     remPx: () => 16,
+    sort: () => {},
     clearNarrowing: () => asked.push("clear narrowing"),
   });
   const frame = () => {

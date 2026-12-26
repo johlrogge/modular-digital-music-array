@@ -1,8 +1,13 @@
 // The one model of every utsikt track list (#274 S3, ADR-072): the rows' UI state, the pure update of
 // every row, list and column action, the view of the list (the header, the rows, the foot), and the
 // effects every list shares (the menu, the queue and mark requests, the preview, the editor, keeping
-// the widths) with their runner. Up next's panels and view (upNext.ts) and Recently played
-// (recentlyPlayed.ts) are roots of it; the other lists follow in S3.
+// the widths, the sort) with their runner. Up next's panels and view (upNext.ts), Recently played
+// (recentlyPlayed.ts) and the library's Tracks tab (libraryTracks.ts) are roots of it; the other lists
+// follow in S3.
+//
+// A sorted list (Order "sorted") is given its items in the store's sort by its owner, and draws a header
+// whose labels sort (columnHead.ts): a click gives the `sort` effect, which sorts the store (the world's
+// `sort`), and the owner feeds the items sorted anew.
 //
 // A list is data: its items (hashes, plays, or unavailable lines), its kind (ListKind: the preset, the
 // sub line, the number and end cells, the quick action, its order, where it scrolls) and its narrowing.
@@ -46,8 +51,9 @@ import { type Window, windowed } from "./ui/windowed.js";
 import { plural } from "./format.js";
 import { LIKED, placeholderTrack } from "./logic.js";
 import { playedText } from "./historyLogic.js";
+import { reason } from "./errors.js";
 import { actionsPxFor, columnsFor, gridTemplate, isCompact, reorderAllowed, rowPx, serializeWidths, stepTarget, visibleColumns, widthsKey } from "./trackListLogic.js";
-import { type ColAct, type Cols, colsUpdate, columnHead, emptyCols } from "./columnHead.js";
+import { type ColAct, type Cols, colsUpdate, columnHead, emptyCols, type Sort, type SortAct } from "./columnHead.js";
 import {
   type Drag,
   dragBegan,
@@ -138,28 +144,59 @@ export interface ListSource {
   readonly notation: string;
   /** When the source was read (ms since the epoch, rowWorld.js rowSource): the played-at cells are told from it. */
   readonly now: number;
+  /** The store's sort (core.js store.sort): a sorted list's header shows it; its owner sorted the items by it. */
+  readonly sort: Sort;
 }
 
 /**
  * What a list shows of its items: all of them, the rows whose track is in `set` (the server's answer to
- * the search and filters, narrow.js matchSet), or none, when the search failed.
+ * the search and filters, narrow.js matchSet) with how many filter groups were on (`filters`, for the
+ * note when none match), or none, when the search failed, and why (errors.js reason).
  */
 export type Narrow =
   | { readonly kind: "all" }
-  | { readonly kind: "matched"; readonly set: ReadonlySet<string> }
-  | { readonly kind: "failed" };
+  | { readonly kind: "matched"; readonly set: ReadonlySet<string>; readonly filters: number }
+  | { readonly kind: "failed"; readonly reason: string };
 
 const ALL: Narrow = Object.freeze({ kind: "all" });
 
-/** The Narrow of narrow.js's narrowedView state: on failure no rows, never the unnarrowed ones. */
-export function narrowOf(state: { readonly kind: string; readonly data?: unknown }): Narrow {
-  if (state.kind === "failed") return { kind: "failed" };
-  if (state.kind === "matched") return { kind: "matched", set: state.data as ReadonlySet<string> };
+/**
+ * The Narrow of narrow.js's narrowedView state and the context it was drawn with: on failure no rows,
+ * never the unnarrowed ones. `setOf`: the set of hashes in the server's answer (the answer itself, unless
+ * the lookup answers more, as the library's does).
+ */
+export function narrowOf(
+  state: { readonly kind: string; readonly data?: unknown; readonly error?: Parameters<typeof reason>[0] },
+  ctx: { readonly nFilters: number },
+  setOf: (data: unknown) => ReadonlySet<string> = (data) => data as ReadonlySet<string>,
+): Narrow {
+  if (state.kind === "failed") return { kind: "failed", reason: reason(state.error) };
+  if (state.kind === "matched") return { kind: "matched", set: setOf(state.data), filters: ctx.nFilters };
   return ALL;
 }
 
-/** Whether `a` and `b` show the same rows: the same kind, and for a match, the same answer. */
-const sameNarrow = (a: Narrow, b: Narrow) => a.kind === b.kind && (a.kind !== "matched" || a.set === (b as typeof a).set);
+/** Whether `a` and `b` show the same: the same kind, and the same answer, or the same failure. */
+function sameNarrow(a: Narrow, b: Narrow): boolean {
+  if (a.kind === "matched") return b.kind === "matched" && a.set === b.set && a.filters === b.filters;
+  if (a.kind === "failed") return b.kind === "failed" && a.reason === b.reason;
+  return a.kind === b.kind;
+}
+
+/**
+ * The indexes in `items` of those `narrow` shows, in order: null while it shows them all (no pass over
+ * them), none when the search failed. The one place a narrowing is applied: the model's rows and an
+ * owner's buttons beside them (the library's bulk bar) read it.
+ */
+export function shownItems(items: readonly ListItem[], narrow: Narrow): readonly number[] | null {
+  if (narrow.kind === "all") return null;
+  if (narrow.kind === "failed") return [];
+  const matches: number[] = [];
+  items.forEach((item, at) => {
+    const hash = hashOf(item);
+    if (hash !== null && narrow.set.has(hash)) matches.push(at);
+  });
+  return matches;
+}
 
 /** Whether `s` shows only some of its items: reordering is off then. */
 export const narrowed = (s: Pick<ListState, "narrow">) => s.narrow.kind !== "all";
@@ -247,8 +284,8 @@ export type ListBaseAction =
 /** A new narrowing of the list: the view's, never a panel's. */
 export type NarrowAction = { readonly type: "narrowed"; readonly narrow: Narrow };
 
-/** Everything the model takes: the base actions, the header's, and a narrowing. */
-export type ListAction = ListBaseAction | ColAct | NarrowAction;
+/** Everything the model takes: the base actions, the header's (a sorted list's sort among them), and a narrowing. */
+export type ListAction = ListBaseAction | ColAct | SortAct | NarrowAction;
 
 /** What a list asks of the world, and what it asks its owner to do (`moved`, `quick`). */
 export type ListEffect<A = ListBaseAction> =
@@ -260,6 +297,8 @@ export type ListEffect<A = ListBaseAction> =
   | { readonly type: "editor"; readonly key: RowKey; readonly track: ApiTrack }
   /** Keep the columns' widths (trackListLogic.js widthsKey). */
   | { readonly type: "save-widths"; readonly widths: Readonly<Record<string, number>> }
+  /** Sort by `by` (narrow.js setSort): a sorted list's header was clicked. */
+  | { readonly type: "sort"; readonly by: string }
   /** The owner's: the row at `from` of `expect` goes to `to` (a drop, an Alt-move, a menu's step). */
   | { readonly type: "moved"; readonly expect: readonly ListItem[]; readonly from: number; readonly to: number }
   /** The owner's: a swipe committed the quick action of the row `key`, at `at` (ListKind.quick.does "owner"). */
@@ -297,7 +336,7 @@ export function listInitial(source: ListSource, widths: Readonly<Record<string, 
 }
 
 /** The source's own fields of `s`, and nothing else an owner's action may carry. */
-const picked = (s: ListSource): ListSource => ({ items: s.items, player: s.player, tracks: s.tracks, macros: s.macros, notation: s.notation, now: s.now });
+const picked = (s: ListSource): ListSource => ({ items: s.items, player: s.player, tracks: s.tracks, macros: s.macros, notation: s.notation, now: s.now, sort: s.sort });
 
 const none = <S>(state: S): Step<S, ListEffect> => ({ state, effects: [] });
 const doing = <S>(state: S, ...effects: ListEffect[]): Step<S, ListEffect> => ({ state, effects });
@@ -588,16 +627,9 @@ type Narrowed = Pick<ListState, "items" | "narrow" | "matches" | "matched" | "se
  * is seen of it starts there.
  */
 function narrowedTo<S extends Narrowed>(s: S): S {
-  const shown = (matches: readonly number[] | null, matched: number): S => ({ ...s, matches, matched, seen: matched || !s.seen.top ? s.seen : { ...s.seen, top: 0 } });
-  if (s.narrow.kind === "all") return shown(null, s.items.length);
-  if (s.narrow.kind === "failed") return shown([], 0);
-  const set = s.narrow.set;
-  const matches: number[] = [];
-  s.items.forEach((item, at) => {
-    const hash = hashOf(item);
-    if (hash !== null && set.has(hash)) matches.push(at);
-  });
-  return shown(matches, matches.length);
+  const matches = shownItems(s.items, s.narrow);
+  const matched = matches ? matches.length : s.items.length;
+  return { ...s, matches, matched, seen: matched || !s.seen.top ? s.seen : { ...s.seen, top: 0 } };
 }
 
 /**
@@ -621,8 +653,13 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
   };
   const quick = state.kind.quick;
   switch (action.type) {
-    case "synced":
-      return rekeyed(state, narrowedTo({ ...state, ...picked(action) }));
+    case "synced": {
+      // The same items, narrowed the same: the rows shown are those already found (no pass over the items).
+      const next = { ...state, ...picked(action) };
+      return rekeyed(state, action.items === state.items ? next : narrowedTo(next));
+    }
+    case "col-sort":
+      return doing(state, { type: "sort", by: action.by });
     case "narrowed":
       return sameNarrow(state.narrow, action.narrow) ? none(state) : rekeyed(state, narrowedTo({ ...state, narrow: action.narrow }));
     case "seen": {
@@ -832,7 +869,7 @@ export function listView<A extends Tagged>(s: ListState): View<A | ListAction> {
       style: { "--tlist-cols": grid },
       watch: { resized: ({ width }) => (width === s.width ? null : { type: "resized", width }) },
     },
-    columnHead<ListAction>(shown, s.cols, { handle }),
+    columnHead<ListAction>(shown, s.cols, { handle, sort: s.kind.order.kind === "sorted" ? s.sort : null }),
     // The rows' list hears a swipe's press, moves and end (utsikt v0.18.1's recipe: a ul gives pointer
     // events), and tells what is seen of it. A drag near the edges of where it scrolls (its own, or the
     // window's) scrolls that (utsikt's autoscroll).
@@ -879,6 +916,8 @@ export interface ListWorld {
   readonly storage: { get(key: string): string | null; set(key: string, value: string): void };
   /** The root font size in px, which the rows' height is made from (trackListLogic.js rowPx). */
   readonly remPx: () => number;
+  /** Sorts by `by` (narrow.js setSort): the store's sort, which every sorted list follows. */
+  readonly sort: (by: string) => unknown;
 }
 
 /**
@@ -948,6 +987,9 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
       break;
     case "save-widths":
       world.storage.set(widthsKey(at.listId), serializeWidths(e.widths));
+      break;
+    case "sort":
+      world.sort(e.by);
       break;
     case "moved":
     case "quick":

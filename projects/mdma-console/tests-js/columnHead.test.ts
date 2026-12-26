@@ -3,7 +3,7 @@
 // The track list header on utsikt (columnHead.ts): its column resizers as a pure update, and the view
 // drawn on an in-memory page, its pointer and keys giving data (utsikt's "Column resizer").
 import { assertEquals } from "./fakeNode.ts";
-import { type ColAct, type Cols, colsUpdate, columnHead, emptyCols } from "../static/js/columnHead.ts";
+import { type ColAct, type Cols, colsUpdate, columnHead, emptyCols, type Sort, type SortAct } from "../static/js/columnHead.ts";
 import { columnsFor } from "../static/js/trackListLogic.js";
 import { renderer } from "../static/js/ui/reconcile.ts";
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
@@ -84,11 +84,11 @@ Deno.test("a measure that says the width already known changes nothing", () => {
 });
 
 /** The header for `c`, drawn on a fake page: its actions are collected. */
-function drawn(c: Cols, handle = true) {
+function drawn(c: Cols, handle = true, sort: Sort | null = null, shown = SHOWN) {
   const doc = new FakeDocument();
   const root = doc.createElement("div");
-  const acts: ColAct[] = [];
-  renderer<ColAct>(root, doc, (a) => acts.push(a))([columnHead<ColAct>(SHOWN, c, { handle })]);
+  const acts: (ColAct | SortAct)[] = [];
+  renderer<ColAct | SortAct>(root, doc, (a) => acts.push(a))([columnHead<ColAct>(shown, c, { handle, sort })]);
   const rz = (id: string) => root.all("div").find((e) => e.getAttribute("class") === "rz" && e.getAttribute("data-col") === id) as FakeElement;
   return { doc, root, acts, rz };
 }
@@ -137,4 +137,21 @@ Deno.test("each header cell tells its width as it is drawn, and a resize's moves
     { type: "col-resize-moved", pointerId: 4, x: 120 },
     { type: "col-resize-ended", pointerId: 4 },
   ], 7]); // a label per column, and no handle's cell
+});
+
+Deno.test("a sorted list's header sorts by its columns' labels: a button saying how it sorts now, as trackList.js's does; a click gives the sort", () => {
+  const library = columnsFor("library");
+  const { root, acts } = drawn(emptyCols({}), false, { by: "title", dir: "asc" }, library);
+  const buttons = root.all("button").map((b) => [b.parent!.getAttribute("data-col"), b.getAttribute("data-sort"), b.getAttribute("aria-label"), b.text]);
+  assertEquals(buttons, [
+    ["title", "ascending", "Title / Artist, sorted ascending", "Title / Artist"],
+    ["bpm", "none", "BPM", "BPM"],
+    ["energy", "none", "Energy", "Energy"],
+    ["added", "none", "Added", "Added"],
+  ]);
+  root.all("button")[1]!.click();
+  const down = drawn(emptyCols({}), false, { by: "added", dir: "desc" }, library).root.all("button").find((b) => b.getAttribute("data-sort") !== "none")!;
+  assertEquals([acts.filter((a) => a.type === "col-sort"), down.getAttribute("aria-label")], [[{ type: "col-sort", by: "bpm" }], "Added, sorted descending"]);
+  // A list in its own order has labels alone, even over the columns that sort.
+  assertEquals(drawn(emptyCols({}), false, null, library).root.all("button").length, 0);
 });

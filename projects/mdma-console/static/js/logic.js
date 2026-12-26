@@ -500,6 +500,13 @@ const KEYERS = {
 };
 
 /**
+ * What a sort by `by` reads of a track (an unknown `by` sorts as "added"): a list sorted by it is out of
+ * order when this changes for one of its tracks.
+ * @param {string} by
+ */
+export const sortKeyOf = (by) => KEYERS[by] || KEYERS.added;
+
+/**
  * @param {string | number | null} x
  * @param {string | number | null} y
  */
@@ -515,7 +522,7 @@ function compareValues(x, y) {
  * @returns {(a: Track, b: Track) => number}
  */
 export function trackComparator(by, dir) {
-  const key = KEYERS[by] || KEYERS.added;
+  const key = sortKeyOf(by);
   const sign = dir === "asc" ? 1 : -1;
   return (a, b) => {
     const x = key(a);
