@@ -11,13 +11,12 @@
 // panel closed, and the #/queue view (with the closed panel redrawing beside it, as a user gets it).
 // <node> is reached at <address>, the one its ssh config gives (scripts/deploy/node-address.sh, run by
 // the recipe; address.ts): Deno and Chromium speak only to that, over plain HTTP.
-import { altKey, launch, type Page } from "./cdp.ts";
+import { altKey, type Page } from "./cdp.ts";
+import { args, cli, label, option, session, waitForApp } from "./cli.ts";
 import { type Drawn, type EditAnswer, installGate, installProbe } from "./probe.ts";
 import { type Driver, measureNode, realClock } from "./run.ts";
 import { connect } from "./address.ts";
 import { compare, type DrawnRow, type Hash, places, type Result, RUNS, table, WARMUPS } from "./upnextPlan.ts";
-
-const say = (s: string) => console.error(s);
 
 /** The longest one page call (a fill of 10,000 rows included) or request to the node may take. */
 const CALL_TIMEOUT_MS = 120_000;
@@ -26,8 +25,6 @@ const CALL_TIMEOUT_MS = 120_000;
 // page fetch could still take. The run waits for no page call longer than CALL_TIMEOUT_MS, so a
 // cut-off edit was sent at most that long ago; the watch gives it that long again, and 30 s more.
 const LATE_EDIT_MS = CALL_TIMEOUT_MS + 30_000;
-
-const args = (...v: unknown[]) => v.map((x) => JSON.stringify(x)).join(",");
 
 /**
  * The console's page at `origin` in `page`, driven through the probe. No call has a deadline of its
@@ -59,30 +56,8 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
   };
 }
 
-async function waitForApp(page: Page): Promise<void> {
-  for (let i = 0; i < 100; i++) {
-    const has = await page.evaluate<boolean>('!!document.querySelector(\'script[type="module"][src*="/js/app.js"]\') && document.readyState === "complete"').catch(() => false);
-    if (has) return;
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error("the console's page did not load in 20 s");
-}
-
-async function measure(node: string, address: string, label: string, outDir: string, runs: number, cpuThrottle: number): Promise<void> {
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  await Deno.mkdir(outDir, { recursive: true });
-  // Ctrl-C (or a SIGTERM) cuts off the page call under way; the run then closes the browser and
-  // restores. The listeners stay until the queue is back: a second Ctrl-C must not end the process before that.
-  const stop = new AbortController();
-  const onSignal = () => {
-    if (!stop.signal.aborted) say("interrupted: cutting off the page and putting Up next back");
-    stop.abort();
-  };
-  const signals: Deno.Signal[] = ["SIGINT", "SIGTERM"];
-  for (const s of signals) Deno.addSignalListener(s, onSignal);
-  // Every browser started is closed on the way out, also one whose page never opened.
-  const browsers: (() => Promise<void>)[] = [];
-  try {
+function measure(node: string, address: string, label: string, outDir: string, runs: number, cpuThrottle: number): Promise<void> {
+  return session(outDir, "putting Up next back", async (s) => {
     const result = await measureNode({
       connect: () => connect(node, address),
       node,
@@ -90,43 +65,27 @@ async function measure(node: string, address: string, label: string, outDir: str
       cpuThrottle,
       runs,
       warmups: WARMUPS,
-      stamp,
-      signal: stop.signal,
+      stamp: s.stamp,
+      signal: s.signal,
       callTimeoutMs: CALL_TIMEOUT_MS,
       lateEditMs: LATE_EDIT_MS,
       clock: realClock,
-      log: say,
-      save: async (name, text) => {
-        const file = outDir + "/" + name;
-        await Deno.writeTextFile(file, text);
-        return file;
-      },
+      log: s.log,
+      save: s.save,
       open: async (origin) => {
-        const browser = await launch(Deno.env.get("MDMA_CHROMIUM") || "chromium", (close) => browsers.push(close));
+        const browser = await s.browser();
         return { driver: await pageDriver(browser.page, origin, cpuThrottle), close: browser.close };
       },
     });
     if (result) console.log(table(result));
-  } finally {
-    await Promise.all(browsers.map((close) => close()));
-    for (const s of signals) Deno.removeSignalListener(s, onSignal);
-  }
-}
-
-function option(argv: string[], name: string, fallback: number): number {
-  const i = argv.indexOf(name);
-  if (i < 0) return fallback;
-  const v = Number(argv[i + 1]);
-  if (!(v > 0)) throw new Error(name + " needs a positive number");
-  return v;
+  });
 }
 
 async function main(argv: string[]): Promise<void> {
   const [cmd, ...rest] = argv;
   if (cmd === "measure" && rest.length >= 4) {
-    const [node, address, label, outDir] = rest;
-    if (!/^[A-Za-z0-9._-]+$/.test(label)) throw new Error("the label is a file name part: letters, digits, '.', '_' and '-'");
-    return measure(node, address, label, outDir, option(rest, "--runs", RUNS), option(rest, "--cpu-throttle", 1));
+    const [node, address, name, outDir] = rest;
+    return measure(node, address, label(name), outDir, option(rest, "--runs", RUNS), option(rest, "--cpu-throttle", 1));
   }
   if (cmd === "compare" && rest.length === 2) {
     const [a, b] = await Promise.all(rest.map(async (f) => JSON.parse(await Deno.readTextFile(f)) as Result));
@@ -136,11 +95,4 @@ async function main(argv: string[]): Promise<void> {
   throw new Error("usage: upnext.ts measure <node> <address> <label> <outDir> [--runs N] [--cpu-throttle X] | compare <a.json> <b.json>");
 }
 
-if (import.meta.main) {
-  try {
-    await main(Deno.args);
-  } catch (e) {
-    say(e instanceof Error ? e.message : String(e));
-    Deno.exit(1);
-  }
-}
+if (import.meta.main) await cli(main);

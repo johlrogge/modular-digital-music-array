@@ -3,6 +3,7 @@
 // address from the ssh config, address.ts); the page through a `Driver` (upnext.ts drives the
 // console's page in headless Chromium; the tests drive a stub). Files, the log and Ctrl-C come in through `Env`, so the whole run is tested in memory.
 import type { Drawn, EditAnswer } from "./probe.ts";
+import { type Clock, getJson, judged, message, postJson, type Sampled, within } from "./runKit.ts";
 import {
   altMoves,
   fill,
@@ -83,49 +84,7 @@ export interface Env {
   stamp: string;
 }
 
-/** The run's time: what time it is, a wait, and a timer that can be cancelled. All in ms. */
-export interface Clock {
-  now(): number;
-  sleep(ms: number): Promise<void>;
-  /** Run `fn` after `ms`; the function returned cancels it. */
-  timer(ms: number, fn: () => void): () => void;
-}
-
-/** The real clock. */
-export const realClock: Clock = {
-  now: () => Date.now(),
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-  timer: (ms, fn) => {
-    const t = setTimeout(fn, ms);
-    return () => clearTimeout(t);
-  },
-};
-
-/**
- * `p`, unless `ms` pass first (a throw naming `what`) or `signal` aborts first ("interrupted"). What
- * `p` was doing is not stopped, only no longer waited for: the browser is closed after, and the
- * restore starts from what the node holds.
- */
-export function within<T>(p: Promise<T>, what: string, ms: number, clock: Clock, signal?: AbortSignal): Promise<T> {
-  if (signal?.aborted) return Promise.reject(new Error("interrupted"));
-  return new Promise<T>((resolve, reject) => {
-    let over = false;
-    const finish = (settle: () => void) => {
-      if (over) return;
-      over = true;
-      cancel();
-      signal?.removeEventListener("abort", onAbort);
-      settle();
-    };
-    const cancel = clock.timer(ms, () => finish(() => reject(new Error(what + " took over " + ms / 1000 + " s"))));
-    const onAbort = () => finish(() => reject(new Error("interrupted")));
-    signal?.addEventListener("abort", onAbort);
-    p.then(
-      (v) => finish(() => resolve(v)),
-      (e) => finish(() => reject(e)),
-    );
-  });
-}
+export { type Clock, realClock, within } from "./runKit.ts";
 
 /** The driver, each call bounded by the timeout and cut off by Ctrl-C. */
 function bounded(env: Env, d: Driver): Driver {
@@ -143,39 +102,16 @@ function bounded(env: Env, d: Driver): Driver {
   };
 }
 
-// Requests to the node are bounded by the timeout but not cut off by Ctrl-C: the restore makes them after it.
-function getJson<T>(env: Reached, path: string): Promise<T> {
-  const get = async () => {
-    const res = await fetch(env.origin + path);
-    const text = await res.text();
-    if (!res.ok) throw new Error("GET " + path + ": " + res.status + " " + text.slice(0, 300));
-    return JSON.parse(text) as T;
-  };
-  return within(get(), "GET " + path, env.callTimeoutMs, env.clock);
-}
-
 const player = (env: Reached) => getJson<PlayerAnswer>(env, "/api/player");
 
 /** POST an edit from here, not through the page (the restore must work without the browser). */
-function postEdit(env: Reached, expect: Hash[], next: Hash[]): Promise<void> {
-  const post = async () => {
-    const res = await fetch(env.origin + "/api/queue/edit", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ expect, queue: next }),
-    });
-    if (!res.ok) throw new Error("the node refused the edit: " + res.status + " " + (await res.text()).slice(0, 300));
-  };
-  return within(post(), "POST /api/queue/edit", env.callTimeoutMs, env.clock);
-}
+const postEdit = (env: Reached, expect: Hash[], next: Hash[]): Promise<unknown> => postJson(env, "/api/queue/edit", { expect, queue: next }, "the edit");
 
 /** The queue the node holds as the harness set it, and the edit under way (null: none). */
 interface Known {
   queue: Hash[];
   pending: Edit | null;
 }
-
-const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** The run's environment once the node is reached: `origin` is where it answers. */
 type Reached = Env & { origin: string };
@@ -246,29 +182,11 @@ async function through(known: Known, edit: Edit, what: string, go: () => Promise
 }
 
 /**
- * What one sample gave: how long, whether its call changed the target, whether a frame callback it
- * asked for ran, and for a draw whether Up next's first row was there.
+ * The sample's time, or a throw naming it (runKit.ts judged): a call that changed nothing in its
+ * target where the plan says it must (PLANS[target].mayStayUnchanged) holds no draw of it.
  */
-type Sampled = { ms: number | null; changed: boolean | null; framed: boolean | null; drew?: boolean };
-
-/**
- * The sample's time, or a throw naming the sample (`name`, sampleName): an edit that was not timed,
- * a draw that left no Up next row, or a call that changed nothing in its target where the plan says
- * it must (PLANS[target].mayStayUnchanged): such a sample holds no draw of the target, so it is never
- * kept, and never dropped either.
- */
-function sampled(s: Sampled, target: Target, scenario: Scenario, name: string): number {
-  if (s.ms === null) throw new Error(name + " landed but was not timed");
-  if (s.drew === false) throw new Error(name + " drew no Up next row");
-  if (!s.changed && !PLANS[target].mayStayUnchanged.includes(scenario)) {
-    throw new Error(name + " changed nothing in " + PLANS[target].name + ": its call gave no DOM mutation there, so the sample holds no draw of it");
-  }
-  // A sample that may change nothing must still show that its redraw ran: a frame callback (utsikt's draw).
-  if (!s.changed && !s.framed) {
-    throw new Error(name + " changed nothing in " + PLANS[target].name + " and ran no frame callback: nothing shows that its redraw ran, so the sample holds no draw of it");
-  }
-  return s.ms;
-}
+const sampled = (s: Sampled, target: Target, scenario: Scenario, name: string): number =>
+  judged(s, { name: PLANS[target].name, rows: "Up next", mayStayUnchanged: PLANS[target].mayStayUnchanged.includes(scenario), mayDrawNothing: false }, name);
 
 /** Say once, before the first length, which scenarios a target leaves out and why. */
 function sayNotApplicable(env: Env): void {
