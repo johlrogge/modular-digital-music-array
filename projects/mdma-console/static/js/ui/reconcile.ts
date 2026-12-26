@@ -1,4 +1,4 @@
-// Copied from utsikt v0.21.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.22.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -69,6 +69,8 @@ export interface HostDocument {
   ): void;
   createElementNS(namespace: string | null, tag: string): HostElement;
   createTextNode(data: string): HostText;
+  /** For `outside`: the elements a modal makes inert. */
+  getElementById(id: string): { inert: boolean } | null;
   /** Without them, the browser's ResizeObserver and IntersectionObserver. */
   readonly observers?: HostObservers;
   /** Runs the callback before the next repaint; without it, requestAnimationFrame. */
@@ -147,13 +149,30 @@ type Entry<K extends keyof HostObservers> = Parameters<
 
 type Open<A extends Tagged> = Opened<HostNode, MountedElement<A>>;
 
+export interface Options {
+  /** The ids of elements outside the root that are inert while a modal is open. */
+  readonly outside?: readonly string[];
+}
+
 /** Returns a function that makes the children of `root` match the views it is given. */
 export function renderer<A extends Tagged>(
   root: HostElement,
   doc: HostDocument,
   dispatch: (action: A) => void,
+  options: Options = {},
 ): (views: readonly View<A>[]) => void {
   const top = emptyElement("root", root);
+  // The elements made inert, found when a modal opens; a missing one throws then.
+  let shut: { inert: boolean }[] | null = null;
+  function inert(on: boolean): void {
+    if (on === (shut !== null)) return;
+    const found = shut ??
+      (options.outside ?? []).map((id) =>
+        doc.getElementById(id) ?? missing(id)
+      );
+    for (const el of found) el.inert = on;
+    shut = on ? found : null;
+  }
   // Where the draw is, and where the node with the focus was if the draw removed it.
   let trail: Place<A>[] = [];
   let lost: Place<A>[] | null = null;
@@ -297,8 +316,14 @@ export function renderer<A extends Tagged>(
     stack = kept;
     listen(stack.length > 0);
     scrolls();
-    // One move of the focus per draw, since each move gives the element it leaves a
-    // blur, and a blur may draw again: read all first, and then move it once.
+    moveFocus(draw, dropped);
+    // After the focus, so that a missing id leaves the modal with it.
+    inert(trapping() !== undefined);
+  };
+
+  // One move of the focus per draw, since each move gives the element it leaves a blur,
+  // and a blur may draw again: read all first, and then move it once.
+  function moveFocus(draw: number, dropped: readonly Open<A>[]): void {
     const asked = asking.findLast(({ node }) => !behind(node));
     const last = opened.at(-1);
     const restore = lost && !root.contains(doc.activeElement) ? lost : null;
@@ -308,7 +333,7 @@ export function renderer<A extends Tagged>(
     if (asked && (focusAsked(asked) || newer())) return;
     if (last && (focusFirst(last.mounted) || newer())) return;
     if (restore && !dropped.toReversed().some(focusOpener)) refocus(restore);
-  };
+  }
 
   function focusAsked(
     { node, select }: { node: HostElement; select: boolean },
@@ -598,6 +623,10 @@ function scrollBy(node: HostElement, edge: number, y: number): number {
   const from = node.scrollTop;
   node.scrollTop = from + step(bottom - y) - step(y - top);
   return node.scrollTop - from;
+}
+
+function missing(id: string): never {
+  throw new Error(`outside: no element with id "${id}"`);
 }
 
 type Listener = readonly [
