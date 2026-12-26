@@ -255,6 +255,32 @@ test("a play that starts reloads Recently played; a player event with the same p
   assertEquals(node.sent.filter((s) => s.path === "/api/history?limit=50").length, 1);
 });
 
+test("a drag held near the window's bottom scrolls the page, and the row lands under the pointer after the scroll", async () => {
+  const page = doc.viewport;
+  Object.assign(page, { innerHeight: 200, pageHeight: 1000 });
+  try {
+    queued([A, B, C, D]);
+    for (const li of qview().querySelectorAll("li")) li.rect = { x: 0, y: 0, width: 300, height: 60 };
+    node.answers[EDIT] = { status: 200, body: { queue: [B, C, D, A], previous: [A, B, C, D] } };
+    const handle = rowAt(0).closest("li")!.querySelector(".handle")!;
+    const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
+    handle.pointer("pointerdown", mouse(30));
+    doc.animate(); // the drag is drawn: the view autoscrolls the page, and hears where the pointer goes
+    handle.pointer("pointermove", mouse(199)); // to 199 alone, A lands after C (middle 150), not D (210)
+    doc.animate();
+    doc.tick();
+    doc.animate();
+    const scrolled = page.scrollY;
+    handle.pointer("pointerup", mouse(199));
+    await settle();
+    doc.animate();
+    assertEquals([scrolled > 11, edits()], [true, [{ expect: [A, B, C, D], queue: [B, C, D, A] }]]);
+  } finally {
+    page.scrollTo(0, 0);
+    Object.assign(page, { innerHeight: 0, pageHeight: Infinity });
+  }
+});
+
 test("leaving the page mid-drag leaves no gesture listening on the document, and the view is fed no more", () => {
   queued([A, B, C]);
   const handle = rowAt(0).closest("li")!.querySelector(".handle")!;

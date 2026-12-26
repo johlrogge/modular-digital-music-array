@@ -15,7 +15,8 @@
 // are read as the drag begins (and again when the drawn rows change under it), not watched: a watch on
 // every row made each new row's first size report a second draw of every edit. The drop place is worked
 // out from them and the pointer, never stored; the dragged row is a gesture (Esc cancels it), the panel's
-// scroller scrolls near its edges, and the row moves on letting go.
+// scroller scrolls near its edges (the view's page, near the window's: utsikt's `scrolls: "page"`), and the
+// row moves on letting go.
 //
 // The drawn rows are in the state, worked out by `update` (rowsOf): a row stays the same object until
 // something it shows changes, and the list it is drawn in too (listOf), so a one-row change draws that
@@ -631,6 +632,9 @@ function list(s: State): View<ViewAction> {
       "data-list": LIST_ID,
       style: { "--tlist-cols": grid },
       watch: { resized: ({ width }) => (width === s.width ? null : { type: "resized", width }) },
+      // The view is in a page that scrolls: a drag near the window's top or bottom scrolls the page
+      // (utsikt's `scrolls: "page"`). The panel's scroller scrolls itself (panelView).
+      autoscroll: s.place === "view" && s.drag ? { edge: AUTOSCROLL_EDGE, scrolled: (by) => ({ type: "drag-scrolled", by }), scrolls: "page" } : undefined,
     },
     columnHead<ViewAction>(shown, s.cols, { handle: true }),
     // The rows' list hears a swipe's press, moves and end (utsikt v0.18.1's recipe: a ul gives pointer events).

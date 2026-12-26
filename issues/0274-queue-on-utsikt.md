@@ -132,4 +132,3 @@ The `#/queue` view is a second root of `upNext.ts` (ADR-071, Proposed): `queueVi
 
 - the topbar, narrow.js's bar above the view, and Recently played below it (S3);
 - lists.js's `rowNav` moving the focus between utsikt rows (S2.2);
-- a drag near the page's top or bottom edge on `#/queue` no longer scrolls the page: utsikt's `autoscroll` scrolls an element, and the document scrolls there. It needs the same thing from utsikt as windowing's option (b), a window that follows the page's scroll.
