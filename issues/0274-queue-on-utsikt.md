@@ -146,3 +146,7 @@ The harness at 60, 967, 1,000 and 10,000 rows; p95 in ms, cpu 1 (before S2.1 →
 | panel no-change / one-row / Alt-move | 6–8 / 19–26 / 17–25 | 6.6–6.9 / 21.5–25.5 / 19.3–24.2 |
 
 The view's samples include the closed panel's redraw in the same frames (4.5–6.1 ms no-change), so the view's own no-change is about 13–15 ms, as planned. Its cost is flat in queue size. cpu 4 is noisy (view no-change 103–282 ms, one-row 157–370). Sample JSONs: `target/measure/` in the main checkout.
+
+## S2.2 built (2026-12-26, `feature/upnext-focus`, utsikt v0.24.0, not merged)
+
+Up next's rows, in the panel and the view, take their focus from the root's state (utsikt's `focus: { when }`). Up/Down, j/k, Home/End and g/G on a row give `row-step` (lists.js `rowStepAction`, which rowNav reads too); `update` moves the Tab stop among the rows the view shows and counts the ask; the row it went to carries the count (`RowIn.focusAsk`), and the draw focuses it and scrolls it into view. utsikt stops the key's default, so rowNav leaves these rows. Only a step's row carries the ask: a redraw from an event, a row removed above, or the head leaving Up next (a new first row as the Tab stop) moves no focus. A step past the drawn rows draws the next page of 60, End every row up to the last, and the ask comes in the frame after that draw, since utsikt focuses no row a draw creates. Left in the DOM world, for S4: rowNav's j/k/g/G from the bare page into a list, and Esc letting go of a row.
