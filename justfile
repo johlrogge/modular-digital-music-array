@@ -96,16 +96,40 @@ console-js-check:
 # Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
 # Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
 # Three targets, each sampled on its own: the full player's Up next panel open and closed (on #/settings), and #/queue.
+# How the node is reached and what Deno may do: _console-measure.
 # `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
-# The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
-# here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1.
 [group('test')]
-console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags)
+console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags) (_console-measure "upnext" host label cpu)
+
+# Compare two Up next measurements (console-measure-upnext's JSON files): per target, median and p95 of each, b's p95 over a's
+[group('test')]
+console-measure-upnext-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/upnext.ts compare {{quote(a)}} {{quote(b)}}
+
+# The library's own catalogue, then 1,000 and 10,000 made-up rows that the harness serves to this browser only (labelled
+# synthetic in the JSON). Scenarios: first draw, a player event, one row, a sort click, a viewport scroll, End; scroll and
+# End are judged against the frame budget alone. The one-row change marks one drawn track liked and unmarks it through the
+# console's API: real mark facts on <host> for good, counted in the output; every mark it set is taken off again on every
+# way out. Production is refused, with no override (here and in the harness). `cpu`, samples: as console-measure-upnext.
+# Measure the console's library Tracks tab (#274 S3) on <host> in headless Chromium; `label` names the build deployed there.
+[group('test')]
+console-measure-library host label cpu="1": (_check-deploy-host "console-measure-library" host) (_console-measure "library" host label cpu)
+
+# Compare two library measurements (console-measure-library's JSON files): per length and scenario, b's p95 over a's
+[group('test')]
+console-measure-library-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/library.ts compare {{quote(a)}} {{quote(b)}}
+
+# Internal: run the console measurement `harness` (projects/mdma-console/measure/<harness>.ts) on <host>, after its guard.
+# The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
+# here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1, and read
+# only its output, the temporary directory and scripts/deploy/check-host.sh (production's names, for the library's refusal).
+_console-measure harness host label cpu:
     #!/usr/bin/env bash
     set -euo pipefail
     # devenv.nix's chromium, not whatever the host has installed.
     chromium="${DEVENV_PROFILE:-}/bin/chromium"
-    if [ -z "${DEVENV_PROFILE:-}" ] || [ ! -x "$chromium" ]; then echo "error: no chromium from devenv.nix: run this in the devenv shell (devenv shell -- just console-measure-upnext …)" >&2; exit 1; fi
+    if [ -z "${DEVENV_PROFILE:-}" ] || [ ! -x "$chromium" ]; then echo "error: no chromium from devenv.nix: run this in the devenv shell (devenv shell -- just console-measure-{{harness}} …)" >&2; exit 1; fi
     out="$PWD/target/measure"
     tmp="${TMPDIR:-/tmp}"
     mkdir -p "$out"
@@ -114,13 +138,8 @@ console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-m
     case "$address" in *:*) net="[$address]" ;; esac
     MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
         --allow-net=127.0.0.1,"$net" --allow-run="$chromium" --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
-        --allow-read="$out","$tmp" --allow-write="$out","$tmp" \
-        projects/mdma-console/measure/upnext.ts measure {{quote(host)}} "$address" {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
-
-# Compare two Up next measurements (console-measure-upnext's JSON files): per target, median and p95 of each, b's p95 over a's
-[group('test')]
-console-measure-upnext-compare a b:
-    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/upnext.ts compare {{quote(a)}} {{quote(b)}}
+        --allow-read="$out","$tmp","$PWD/scripts/deploy/check-host.sh" --allow-write="$out","$tmp" \
+        projects/mdma-console/measure/{{harness}}.ts measure {{quote(host)}} "$address" {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
 # Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
 [group('test')]

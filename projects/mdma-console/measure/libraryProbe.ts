@@ -1,0 +1,189 @@
+// The page side of the library measurement (#274 S3): `installLibraryProbe`, sent to the console's
+// page as source text (`String(fn)`), so it may use nothing from this file's scope. It runs once the
+// page has loaded, as `window.__library`, over the gate (gate.ts: the hold, the frame watch, the
+// sample, the timed calls, `calm` and the served catalogue). It imports the console's modules from
+// the URL the page loaded them from (so it shares their store and event bus) and times what the
+// console does: it never draws a row itself.
+//
+// A sample watches the library's region (libraryPlan.ts PLACE, `#view`) from its start to the paint
+// after the last of what its call caused (gate.ts `sample`):
+// - first draw: the router mounting `#/library/tracks` anew;
+// - no-change: a `player` event, which every mute or state change sends;
+// - one-row: a real mark or unmark of one drawn track through the console's own actions.mark and
+//   actions.unmark (POST /api/marks), the path a row's heart takes; timed from its answer, as an
+//   edit is in Up next's probe (gate.ts `arm`);
+// - sort: a click on the title column's sort button;
+// - scroll: the page scrolled one viewport down (the library follows the page's scroll);
+// - End: an End keydown on the focused row, dispatched in the page so the sample starts with it
+//   (lists.js rowNav and trackRow.ts read only its key; no default action is wanted).
+import type { Drawn, Gate, Watch } from "./gate.ts";
+import type { DrawnRow, Place } from "./libraryPlan.ts";
+
+/** What the probe answers for a mark or unmark. */
+export interface MarkAnswer {
+  /** Whether the console took the call: the node answered 2xx and no error. */
+  ok: boolean;
+  /** The track's marks in the page afterwards (the node's answer applied). */
+  marks: string[];
+  ms: number | null;
+  changed: boolean | null;
+  framed: boolean | null;
+}
+
+/** The sort the page holds (store.sort). */
+export interface Sort {
+  by: string;
+  dir: string;
+}
+
+/** The probe's methods, as the harness calls them through `window.__library`. */
+export interface LibraryProbe {
+  ready(catalogueLength: number): Promise<{ asset: string }>;
+  /**
+   * Answer GET /api/tracks with `serve(the node's answer, rows)` from now on (null rows: the node's
+   * answer as it is), and load the catalogue again as the console does; the page's track count after.
+   */
+  catalogue(rows: number | null, serve: (real: unknown[], n: number) => unknown[]): Promise<number>;
+  /** Go to the library's Tracks tab, as a link does, and wait for its first row. */
+  show(): Promise<void>;
+  firstDraw(): Promise<Drawn>;
+  noChange(): Promise<Drawn>;
+  /** Mark (`on`) or unmark `hash` with the mark through the console's own action; timed from its answer when `timed`. */
+  mark(hash: string, mark: string, on: boolean, timed: boolean): Promise<MarkAnswer>;
+  /** After a mark: wait for the catalogue reload its Facts event brings (up to 5 s), then for the page to go quiet. Whether it came. */
+  settle(): Promise<boolean>;
+  sortNow(): Sort;
+  setSort(sort: Sort): Promise<void>;
+  sort(): Promise<Drawn>;
+  /** Not timed: the page at the top, the focus on the first drawn row, then quiet. */
+  top(): Promise<void>;
+  scroll(): Promise<Drawn>;
+  end(): Promise<Drawn>;
+  calm(): Promise<void>;
+  drawnRows(): DrawnRow[];
+}
+
+// deno-lint-ignore no-explicit-any
+type Any = any;
+
+export async function installLibraryProbe(place: Place): Promise<string> {
+  const w = globalThis as Any;
+  const gate: Gate = w.__gate;
+  if (!gate) throw new Error("no gate in the page: it must be installed before the page loads");
+  const app = document.querySelector('script[type="module"][src*="/js/app.js"]') as HTMLScriptElement | null;
+  if (!app) throw new Error("no app.js script: is this the console's page?");
+  const base = app.src.replace(/app\.js(\?.*)?$/, "");
+  const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
+  const core: Any = await import(base + "core.js");
+  const narrow: Any = await import(base + "narrow.js");
+  const store = core.store;
+  const MARKS_PATH = "/api/marks";
+  // Paints a `show` may take before the library is called not drawn.
+  const MAX_FRAMES = 1000;
+  // How long a mark's catalogue reload may take to come: core.js reloads 2 s after the last Facts event.
+  const SETTLE_MS = 5000;
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const nextPaint = () => new Promise<void>((r) => gate.afterPaint(r));
+  const rowsBox = () => document.querySelector(place.rows) as Element | null;
+  const firstRow = () => (rowsBox()?.querySelector(place.row) ?? null) as HTMLElement | null;
+  const watched = (): Watch => ({
+    box: document.querySelector(place.region),
+    region: place.region,
+    missing: "no library to watch: " + place.region + " is not on the page",
+    drew: () => !!firstRow(),
+  });
+  const sample = (start: () => void) => gate.sample(watched, start);
+  let reloads = 0;
+  core.on("tracks", () => reloads++);
+
+  const probe: LibraryProbe = {
+    async ready(catalogueLength) {
+      for (let i = 0; i < 300; i++) {
+        if (store.order.length === catalogueLength && document.querySelector(place.region)) return { asset };
+        await sleep(100);
+      }
+      throw new Error("the page did not load the catalogue (" + store.order.length + " of " + catalogueLength + ") in 30 s");
+    },
+    async catalogue(rows, serve) {
+      gate.serveTracks(rows === null ? null : (real) => serve(real, rows));
+      await core.loadCatalogue();
+      await gate.calm();
+      return store.order.length;
+    },
+    async show() {
+      if (location.hash !== place.route) {
+        const changed = new Promise<void>((r) => window.addEventListener("hashchange", () => r(), { once: true }));
+        location.hash = place.route;
+        await changed;
+      }
+      for (let i = 0; i < MAX_FRAMES && !firstRow(); i++) await nextPaint();
+      if (!firstRow()) throw new Error("the library drew no track row (" + place.rows + " " + place.row + ") at " + place.route);
+    },
+    firstDraw() {
+      history.replaceState(null, "", place.route);
+      return sample(() => core.renderRoute());
+    },
+    noChange: () => sample(() => core.emit("player")),
+    async mark(hash, mark, on, timed) {
+      const t = store.tracks.get(hash);
+      if (!t) throw new Error("the page's catalogue has no track " + hash + " to mark");
+      const call = () => (on ? core.actions.mark(hash, t.title || hash, mark) : core.actions.unmark(hash, t.title || hash, mark));
+      const marks = () => core.marksOf(hash).slice();
+      if (!timed) return { ok: await call(), marks: marks(), ms: null, changed: null, framed: null };
+      const before = gate.sent(MARKS_PATH);
+      const outcome = gate.arm(MARKS_PATH, watched, "the mark");
+      const ok = await call();
+      if (gate.sent(MARKS_PATH) === before) {
+        gate.disarm();
+        throw new Error("the mark sent no POST " + MARKS_PATH);
+      }
+      const o = await outcome;
+      gate.disarm();
+      if ("error" in o) throw new Error(o.error);
+      return { ok: ok && o.took, marks: marks(), ms: o.drawn.ms, changed: o.drawn.changed, framed: o.drawn.framed };
+    },
+    async settle() {
+      const from = reloads;
+      const t0 = performance.now();
+      while (reloads === from && performance.now() - t0 < SETTLE_MS) await sleep(100);
+      await gate.calm();
+      return reloads > from;
+    },
+    sortNow: () => ({ by: store.sort.by, dir: store.sort.dir }),
+    async setSort(s) {
+      narrow.setSort(s.by, s.dir);
+      await gate.calm();
+    },
+    sort: () =>
+      sample(() => {
+        const b = document.querySelector(place.sort) as HTMLElement | null;
+        if (!b) throw new Error("no " + place.sort + " on the page to click");
+        b.click();
+      }),
+    async top() {
+      window.scrollTo(0, 0);
+      await gate.calm();
+      const row = firstRow();
+      if (!row) throw new Error("the library draws no row to focus");
+      row.focus({ preventScroll: true });
+      await gate.calm();
+    },
+    scroll: () => sample(() => window.scrollBy(0, window.innerHeight)),
+    end() {
+      const a = document.activeElement as HTMLElement | null;
+      if (!a || !a.closest(".trow")) return Promise.reject(new Error("no focused row for End"));
+      return sample(() => a.dispatchEvent(new KeyboardEvent("keydown", { key: "End", code: "End", bubbles: true, cancelable: true })));
+    },
+    calm: () => gate.calm(),
+    drawnRows() {
+      const box = rowsBox();
+      if (!box) throw new Error("no library rows to read: " + place.rows + " is not on the page");
+      return [...box.querySelectorAll<HTMLElement>(place.row)].map((row) => ({
+        at: Number((row.closest("li[data-at]") as HTMLElement).dataset.at),
+        hash: row.dataset.mid as string,
+      }));
+    },
+  };
+  w.__library = probe;
+  return asset;
+}
