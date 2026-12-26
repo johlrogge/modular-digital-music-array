@@ -132,3 +132,17 @@ The `#/queue` view is a second root of `upNext.ts` (ADR-071, Proposed): `queueVi
 
 - the topbar, narrow.js's bar above the view, and Recently played below it (S3);
 - lists.js's `rowNav` moving the focus between utsikt rows (S2.2);
+
+## S2.1 measured (2026-12-26, develop d049156b, stage2 console asset 9e8181ea, utsikt v0.24.0)
+
+The harness at 60, 967, 1,000 and 10,000 rows; p95 in ms, cpu 1 (before S2.1 → after):
+
+| | before | after |
+|---|---|---|
+| view no-change | 75–78 | 18.0–20.8 |
+| view one-row | 82–117 | 29.5–35.4 (43.7 at 10,000) |
+| view Alt-move | 82–117 | 30.6–36.9 |
+| view first draw | not measured | 79–89 |
+| panel no-change / one-row / Alt-move | 6–8 / 19–26 / 17–25 | 6.6–6.9 / 21.5–25.5 / 19.3–24.2 |
+
+The view's samples include the closed panel's redraw in the same frames (4.5–6.1 ms no-change), so the view's own no-change is about 13–15 ms, as planned. Its cost is flat in queue size. cpu 4 is noisy (view no-change 103–282 ms, one-row 157–370). Sample JSONs: `target/measure/` in the main checkout.
