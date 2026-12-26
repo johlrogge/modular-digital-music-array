@@ -1,5 +1,5 @@
 // The track row as an utsikt view (#274, S1): what lists.js's trackRow draws as DOM nodes, drawn from
-// plain data. Up next's panel (upNext.ts) draws its rows with it; the other lists still draw lists.js's,
+// plain data. The utsikt lists (trackListView.ts: Up next, Recently played) draw their rows with it; the other lists still draw lists.js's,
 // and the tests draw a track both ways and compare (trackRow.test.ts).
 // What both ways read is in one place: the cell texts (CELL_FMT, COLUMNS, techLine), the preview rule
 // (previewAction), the keys (rowKeyAction, the key lists) and the menu (trackMenuItems, which the page
@@ -8,7 +8,8 @@
 // Deliberate differences from the DOM row (approved, Ludwig questions 789 and 794): a cell that does not
 // fit is left out, not `hidden`; a busy quick button is dimmed by the CSS (`.qa[aria-busy="true"]`), not
 // by an inline opacity. The li's position and the title cell's min-width are app.css rules too, since
-// utsikt takes no inline style.
+// utsikt takes no inline style. The li says its place in the whole list (aria-posinset, aria-setsize,
+// #274 S3.1), which the DOM row doesn't. An unavailable playlist line is a row of its own kind (UnavailableIn).
 import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
 import {
@@ -247,10 +248,12 @@ export interface RowPreview {
 }
 
 /**
- * One row, as plain frozen data: no function in it, so an unchanged row can be the same object from one
- * draw to the next (stableRow), and utsikt's memo skips drawing it (trackRow).
+ * What every row has, a track's or an unavailable line's: its place in the list, its number and end
+ * cells, and what the list's state marks on it. Plain frozen data: no function in it, so an unchanged
+ * row can be the same object from one draw to the next (stableRow), and utsikt's memo skips drawing it
+ * (trackRow).
  */
-export interface RowIn {
+interface RowAt {
   readonly key: RowKey;
   /**
    * The row's index in its list's rows (Up next: its queue index), `data-at`, and what Alt+Up and Alt+Down
@@ -259,28 +262,10 @@ export interface RowIn {
   readonly at: number;
   /** It is the list's last row: Alt+Down moves it nowhere. Only the old and the new last row change when the list grows. */
   readonly last: boolean;
-  readonly hash: string;
-  readonly title: string;
-  readonly artist: string;
-  /** The line under the title: the artist or the album. */
-  readonly sub: string;
-  /** BPM, key and energy under the title of a compact row. */
-  readonly tech: string;
-  /** The text of each text column (album, bpm, key, energy, added, duration), by column id. */
-  readonly cells: Readonly<Record<string, string>>;
   /** What the num column shows (a playlist's line number, an album's track number). */
   readonly number: string;
-  /** The name the placeholder sleeve is drawn from. */
-  readonly art: string;
-  /** The cover's URL; null for none, or once it failed to load. */
-  readonly cover: string | null;
-  /** The marks as the catalogue has them: the heart and the chips. */
-  readonly marks: readonly string[];
-  /** It is what plays (the ▶ and the accent). */
-  readonly current: boolean;
-  readonly preview: RowPreview;
-  /** The player plays (a preview row says it would pause). */
-  readonly playing: boolean;
+  /** The text first in the actions cell (Recently played: when it was played); "" for none. */
+  readonly end: string;
   /** The quick buttons whose request is out. */
   readonly busy: readonly QuickId[];
   /** The list's one row in the Tab order (the roving tabindex). */
@@ -299,6 +284,55 @@ export interface RowIn {
   readonly dragging: boolean;
   /** A drag would land it here (`.drop`: the line on its side the dragged row comes from). */
   readonly drop: boolean;
+}
+
+/** A track's row. */
+export interface TrackIn extends RowAt {
+  readonly kind: "track";
+  readonly hash: string;
+  readonly title: string;
+  readonly artist: string;
+  /** The line under the title: the artist or the album. */
+  readonly sub: string;
+  /** BPM, key and energy under the title of a compact row. */
+  readonly tech: string;
+  /** The text of each text column (album, bpm, key, energy, added, duration), by column id. */
+  readonly cells: Readonly<Record<string, string>>;
+  /** The name the placeholder sleeve is drawn from. */
+  readonly art: string;
+  /** The cover's URL; null for none, or once it failed to load. */
+  readonly cover: string | null;
+  /** The marks as the catalogue has them: the heart and the chips. */
+  readonly marks: readonly string[];
+  /** It is what plays (the ▶ and the accent). */
+  readonly current: boolean;
+  readonly preview: RowPreview;
+  /** The player plays (a preview row says it would pause). */
+  readonly playing: boolean;
+}
+
+/**
+ * A playlist line the library could not resolve, in its place (lists.js's unavailableRow): dimmed, the
+ * reason under the usual fallback title, no actions but its end cell. Only with an end cell can it take
+ * the focus; without one it has no tabindex, and a key's step goes past it (focusable).
+ */
+export interface UnavailableIn extends RowAt {
+  readonly kind: "unavailable";
+  readonly token: string;
+  readonly title: string;
+  readonly reason: string;
+}
+
+/** One row of a list: a track's, or an unavailable line's. */
+export type RowIn = TrackIn | UnavailableIn;
+
+/** Whether a key or a click can focus `r`: a track's row, or an unavailable line with an end cell. */
+export const focusable = (r: Pick<RowIn, "kind" | "end">): boolean => r.kind === "track" || r.end !== "";
+
+/** Where a row is in the whole list (`aria-posinset`, from 1, and `aria-setsize`), drawn on the li, outside the row's memo. */
+export interface RowPos {
+  readonly at: number;
+  readonly of: number;
 }
 
 /** How a list draws its rows, the same for each of them: plain data too. */
@@ -330,6 +364,8 @@ export interface RowHow {
   /** Whether the row of what plays is marked (Up next doesn't). */
   readonly markCurrent: boolean;
   readonly number: string;
+  /** The end cell's text (RowAt.end). */
+  readonly end: string;
   /** It is the list's last row (RowIn.last). */
   readonly last: boolean;
   readonly tabStop: boolean;
@@ -356,13 +392,14 @@ export function rowIn(
   how: RowHow,
   player: RowPlayer,
   catalogued: ApiTrack | undefined,
-): RowIn {
+): TrackIn {
   const title = trackTitle(t);
   const now = catalogued ?? t;
   const pa = previewAction(t, player);
   const cells: Record<string, string> = {};
   for (const c of TEXT_COLUMNS) cells[c.id] = c.text(c.id === "energy" ? now : t, CELL_FMT);
   return Object.freeze({
+    kind: "track",
     key,
     at,
     last: how.last,
@@ -373,19 +410,30 @@ export function rowIn(
     tech: techLine(t, CELL_FMT),
     cells: Object.freeze(cells),
     number: how.number,
+    end: how.end,
     art: t.album || title,
     cover: how.coverFailed ? null : t.cover_url,
     marks: Object.freeze([...(now.marks || [])]),
     current: how.markCurrent && player.now === t.hash && !isIdle(player),
     preview: Object.freeze({ previewing: pa.previewing, icon: pa.icon, verb: pa.verb, label: pa.label }),
     playing: player.state === "playing",
-    busy: Object.freeze([...how.busy]),
-    tabStop: how.tabStop,
-    focusAsk: how.focusAsk,
-    open: how.open,
-    swipe: how.swipe ? Object.freeze({ dx: how.swipe.dx, armed: how.swipe.armed }) : null,
-    dragging: how.dragging,
-    drop: how.drop,
+    ...marksOf(how),
+  });
+}
+
+/** The row of the unavailable line `line` at `at`, keyed `key`. */
+export function unavailableIn(line: { readonly token: string; readonly reason: string }, key: RowKey, at: number, how: RowHow): UnavailableIn {
+  return Object.freeze({
+    kind: "unavailable",
+    key,
+    at,
+    last: how.last,
+    number: how.number,
+    end: how.end,
+    token: line.token,
+    title: trackTitle(null),
+    reason: line.reason,
+    ...marksOf(how),
   });
 }
 
@@ -402,23 +450,28 @@ export function stable<T>(prev: T | undefined, next: T): T {
 }
 
 /** `next`, or `prev` when nothing in it changed: an unchanged row stays the same object from draw to draw. */
-export const stableRow = (prev: RowIn | undefined, next: RowIn): RowIn => stable(prev, next);
+export const stableRow = <R extends RowIn>(prev: RowIn | undefined, next: R): R => stable(prev as R | undefined, next);
 
 /** What a row shows of the list's state, as against its track's: what changes without a track or player change. */
 export type RowMarks = Pick<RowHow, "tabStop" | "focusAsk" | "open" | "busy" | "swipe" | "dragging" | "drop">;
 
 /** `r` with the list's marks of `marks`; `r` itself when they are the ones it has. */
-export function withMarks(r: RowIn, marks: RowMarks): RowIn {
-  return stableRow(r, Object.freeze({
-    ...r,
-    tabStop: marks.tabStop,
-    focusAsk: marks.focusAsk,
-    open: marks.open,
-    busy: Object.freeze([...marks.busy]),
-    swipe: marks.swipe ? Object.freeze({ dx: marks.swipe.dx, armed: marks.swipe.armed }) : null,
-    dragging: marks.dragging,
-    drop: marks.drop,
-  }));
+export function withMarks<R extends RowIn>(r: R, marks: RowMarks): R {
+  const next: R = { ...r, ...marksOf(marks) };
+  return stableRow(r, Object.freeze(next) as R);
+}
+
+/** What `how` marks on a row, as frozen data. */
+function marksOf(how: RowMarks) {
+  return {
+    busy: Object.freeze([...how.busy]),
+    tabStop: how.tabStop,
+    focusAsk: how.focusAsk,
+    open: how.open,
+    swipe: how.swipe ? Object.freeze({ dx: how.swipe.dx, armed: how.swipe.armed }) : null,
+    dragging: how.dragging,
+    drop: how.drop,
+  };
 }
 
 const v = viewsOf<RowAct>();
@@ -433,7 +486,7 @@ function fromControl(event: Event): boolean {
 const icon = (id: string, cls = "sm") => glyph<RowAct>(id, "i " + cls);
 
 /** A quick button: what it says, its hint and its icon; aria-busy and aria-disabled while its request is out. */
-function quickButton(r: RowIn, quick: QuickId, cls: string, iconId: string, iconCls: string, label: string, hint: string): View<RowAct> {
+function quickButton(r: TrackIn, quick: QuickId, cls: string, iconId: string, iconCls: string, label: string, hint: string): View<RowAct> {
   const busy = r.busy.includes(quick);
   return v("button", {
     type: "button",
@@ -446,7 +499,10 @@ function quickButton(r: RowIn, quick: QuickId, cls: string, iconId: string, icon
   }, icon(iconId, iconCls), v("span", { class: "lbl" }, label));
 }
 
-function cell(r: RowIn, id: string, compact: boolean): View<RowAct> {
+/** The end cell's text, first in the actions cell, as lists.js draws opts.end's. */
+const endText = (r: RowIn): View<RowAct> | null => (r.end ? v("span", { class: "sub played-at" }, r.end) : null);
+
+function cell(r: TrackIn, id: string, compact: boolean): View<RowAct> {
   const key = r.key;
   switch (id) {
     case "num":
@@ -483,6 +539,7 @@ function cell(r: RowIn, id: string, compact: boolean): View<RowAct> {
       return v(
         "div",
         { class: "end", "data-col": "actions" },
+        endText(r),
         v("button", {
           type: "button",
           class: "icon-btn more-btn heart-btn" + (like.pressed ? " on" : ""),
@@ -544,17 +601,17 @@ function handle(r: RowIn, c: ListCtx, reorder: { readonly enabled: boolean; read
 }
 
 /** What a row's content is drawn from: the row and its list, one object while both stay the same (drawnOf). */
-interface Drawn {
-  readonly r: RowIn;
+interface Drawn<R extends RowIn = TrackIn> {
+  readonly r: R;
   readonly c: ListCtx;
 }
 
 /** The last Drawn of each row object: the same row in the same list is the same Drawn, so its memo skips it. */
-const drawnRows = new WeakMap<RowIn, Drawn>();
+const drawnRows = new WeakMap<RowIn, Drawn<RowIn>>();
 
-function drawnOf(r: RowIn, c: ListCtx): Drawn {
+function drawnOf<R extends RowIn>(r: R, c: ListCtx): Drawn<R> {
   const was = drawnRows.get(r);
-  if (was?.c === c) return was;
+  if (was?.c === c) return was as Drawn<R>;
   const d = Object.freeze({ r, c });
   drawnRows.set(r, d);
   return d;
@@ -622,25 +679,68 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
 }
 
 /**
- * One track as an li of a ul.trows: lists.js's trackRow, for a track the catalogue can name. The li is
+ * An unavailable line's content (lists.js's unavailableRow): its cells, the reason under the title, and
+ * with an end cell the focus and the steps of a row; without one, nothing that takes the focus.
+ */
+function unavailableContent({ r, c }: Drawn<UnavailableIn>): ViewOf<RowAct, "div"> {
+  const key = r.key;
+  const cellOf = (id: string): View<RowAct> => {
+    switch (id) {
+      case "num":
+        return v("span", { class: "no", "data-col": "num" }, r.number);
+      case "title":
+        return v("div", { "data-col": "title" }, v("div", { class: "t", title: r.title }, r.title), v("div", { class: "m", title: r.reason }, r.reason));
+      case "actions":
+        return v("div", { class: "end", "data-col": "actions" }, endText(r));
+      default:
+        return v("span", { class: id === "art" ? "" : "c", "data-col": id });
+    }
+  };
+  const focus = focusable(r)
+    ? {
+      tabindex: r.tabStop ? "0" as const : "-1" as const,
+      focus: r.focusAsk === null ? undefined : { when: r.focusAsk },
+      keys: "own" as const,
+      on: {
+        keydown: (event: KeyboardEvent): RowAct | null => {
+          const by = ownsKey(keyPlace(event.target, event.currentTarget), event.key) ? rowStepAction(event) : null;
+          return by === null ? null : { type: "row-step", key, by };
+        },
+        focusin: { type: "row-focus", key } as const,
+      },
+    }
+    : {};
+  return v(
+    "div",
+    { key: "row", class: "trow unavailable", "data-token": r.token, "aria-label": r.title + ", unavailable. " + r.reason, ...focus },
+    c.reorder ? handle(r, c, c.reorder) : null,
+    c.columns.map(cellOf),
+  );
+}
+
+/**
+ * One row as an li of a ul.trows: lists.js's trackRow, a track's or an unavailable line's. The li is
  * drawn each time; its content is utsikt's memo of the row and the list (utsikt v0.20.0), so a row whose
  * object and list are the ones of the last draw is skipped, nothing under it read or written. The drag's
- * gesture is on the li, outside the memo, as utsikt asks of an overlay.
+ * gesture is on the li, outside the memo, as utsikt asks of an overlay, and so is `pos`, the row's place
+ * in the whole list: in the memo, a list growing by one would draw every row again.
  */
-export function trackRow(r: RowIn, c: ListCtx): ViewOf<RowAct, "li"> {
+export function trackRow(r: RowIn, c: ListCtx, pos: RowPos): ViewOf<RowAct, "li"> {
   const key = r.key;
-  const d = drawnOf(r, c);
   const cls = [r.dragging && "dragging", r.drop && "drop"].filter(Boolean).join(" ");
   return v(
     "li",
     {
       key,
       "data-at": String(r.at),
+      "aria-posinset": pos.at,
+      "aria-setsize": pos.of,
       ...(cls ? { class: cls } : {}),
       // Esc cancels the drag: the dragged row is a gesture on utsikt's overlay stack, which keeps its node.
       overlay: r.dragging ? { kind: "gesture", close: { type: "row-drag-cancelled", key } } : undefined,
     },
-    memo("div", "swipe", swipeHint, d),
-    memo("div", "row", rowContent, d),
+    ...(r.kind === "track"
+      ? [memo("div", "swipe", swipeHint, drawnOf(r, c)), memo("div", "row", rowContent, drawnOf(r, c))]
+      : [memo("div", "row", unavailableContent, drawnOf(r, c))]),
   );
 }

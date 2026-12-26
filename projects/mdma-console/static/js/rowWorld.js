@@ -1,0 +1,41 @@
+// What every utsikt track list's root (trackListView.ts, ADR-072) is given by the page: the node its rows'
+// effects ask (core.js's actions, lists.js's menu and editor), the world around it, the store's snapshot
+// its rows are drawn from, and the widths the user left its columns at. One place for them, for queue.js
+// now and the other lists' pages next (#274 S3).
+import { trackTitle } from "./logic.js";
+import { actions, confirmDlg, getKeyNotation, reportFault, setOf, store } from "./core.js";
+import { editFrom, previewAction, trackMenu } from "./lists.js";
+import { parseWidths, widthsKey } from "./trackListLogic.js";
+import { browserStorage } from "./storage.js";
+
+const QUICK_RUN = { now: actions.playNow, next: actions.queueNext, last: actions.queueLast };
+
+/** What a root's effects ask of the node, the menu and the editor. */
+export const rootNode = {
+  edit: (expect, next, label) => actions.editQueue(expect.slice(), next.slice(), label),
+  queue: (quick, t) => QUICK_RUN[quick](setOf([t]), trackTitle(t)),
+  mark: (t, mark, on) => (on ? actions.mark : actions.unmark)(t.hash, trackTitle(t), mark),
+  preview: (t) => previewAction(t).run(),
+  editor: (row, t) => editFrom(row, t),
+  // The row draws its own `opening` mark (trackRow.ts), for its menu and the submenus its items open at
+  // the same anchor: the overlay layer leaves its class alone, and the root's state is told of each.
+  menu: (anchor, t, extra, onOpen, onClose) => {
+    const marked = { onClose, drawsMark: true };
+    trackMenu(anchor, t, extra.map((e) => [...e]), { ...marked, submenu: { ...marked, onOpen } });
+  },
+};
+
+/** What every root needs from the page. */
+export const world = () => ({ doc: document, schedule: (draw) => requestAnimationFrame(draw), report: reportFault, confirm: confirmDlg, node: rootNode, storage: browserStorage });
+
+/**
+ * What every root's rows read from the store, beside their items: the player, the catalogue, the macros
+ * and the key notation. Nothing in it is a pass over a list: a root reads the catalogue for the rows it
+ * draws alone.
+ */
+export function rowSource() {
+  return { player: { ...store.player }, tracks: store.tracks, macros: store.macros.slice(), notation: getKeyNotation() };
+}
+
+/** The widths the user left the columns of the list `listId` at. */
+export const keptWidths = (listId) => parseWidths(browserStorage.get(widthsKey(listId)));

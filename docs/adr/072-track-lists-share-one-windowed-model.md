@@ -1,0 +1,35 @@
+# ADR-072: Track lists share one windowed model
+
+## Status
+
+Proposed, 2026-12-26. From the design of #274 S3 (the console's other track lists on utsikt), approved by Joakim with its plan (Ludwig 1265: S3.1 to S3.4 in that order). Built in part in S3.1 (`feature/list-model`): the model, Up next on it, and Recently played as a root of it; windowing follows in S3.2.
+
+- **Builds on:** ADR-071 (Up next's views share one model), which it widens from Up next to every list; ADR-068 (the console's UI in TypeScript, with utsikt as its view layer); ADR-056 (tests in memory).
+- **Relates to:** #274 (Up next on utsikt, and its S3), #262 (the console's web UI on utsikt).
+
+## Context
+
+- **The console draws many track lists:** Up next's panels and view, Recently played, the library's Tracks tab (and search), Marked, albums, artists, playlists, and the workbench's two panes.
+- **Up next was the first on utsikt** (`upNext.ts`, about 940 lines). Its rows' UI state, keys, menus, swipe, drag, focus and header were all in that one file, beside what is Up next's own (its edits, Clear, Now playing, the filter bar).
+- **The other lists still draw DOM rows** (`trackList.js`, `lists.js`), rebuilt on every `player` event: 80–103 ms per redraw on the library at stage2.
+- **Paging by 60 has costs:** End doesn't reach the end of a list, the scrollbar lies, and the DOM grows as the user scrolls.
+
+## Decision
+
+- **Track lists share one windowed model.** Every utsikt track list (Up next's panels and view, Recently played, the library, Marked, albums, artists, playlists; the workbench in S4) is a root of `trackListView.ts`: its UI state, pure update, view and generic effects.
+- **A list is data:** its items (hashes, plays, unavailable lines), a `ListKind` (preset, sub line, number, end cell, quick action, order `sorted | own{reorder}`, scroll source `self | page`) and a `Narrow`.
+- **Owners extend the state** (it is flat: an owner's state is a `ListState` with its own fields) **and turn the model's intent effects (`menu`, `moved`, `quick`) into their own edits; there are no callbacks.** An owner's effect that reaches the list's runner is reported as a fault.
+- **Lists are always windowed** (utsikt `windowed`, `watch.viewport` or the list's own scroll), with one row height per layout (wide, and compact at two lines), and with every row a key can reach kept drawn, so focus moves within one draw.
+- **Rows are found by their index** (`li[data-at]`). Each row's li says its place in the whole list (`aria-posinset`, `aria-setsize`), outside the row's memo.
+- **The page-side wiring is one module, `rowWorld.js`:** the node a row's effects ask, the world, the store's snapshot the rows are drawn from, and the kept column widths.
+
+## Alternatives
+
+- **A model per list:** the menus, keys, swipe and focus would be in N places. Rejected.
+- **Paging by 60:** End doesn't reach the end, the scrollbar lies, and the DOM grows as the user scrolls. Rejected.
+- **Measured row heights:** they need utsikt's `Heights` interface, and Joakim chose fixed two-line compact rows (utsikt question 1061). Rejected for now.
+
+## Open
+
+- **Windowing is S3.2.** Until then the model pages by 60, as Up next did.
+- **`watch.viewport` re-reads only on a window scroll or resize** (asked of utsikt): content above a list that changes height without a scroll leaves the window wrong until the next scroll. It gates S3.4.

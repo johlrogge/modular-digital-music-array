@@ -30,7 +30,7 @@ const track = (hash: string, more: Partial<ApiTrack> = {}): ApiTrack => ({
 
 function synced(queue: string[], tracks: ApiTrack[] = [track(A), track(B, { marks: ["liked"] }), track(C)]): Synced {
   return {
-    queue,
+    items: queue,
     player: { state: "playing", now: null, queue, output: null, muted: null, preview: null },
     tracks: new Map(tracks.map((t) => [t.hash, t])),
     macros: [],
