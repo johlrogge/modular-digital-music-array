@@ -1,7 +1,7 @@
 # ADR-007: Provisioning never destroys data partitions by accident
 
 ## Status
-Accepted — 2026-10-26. Amended 2026-12-26 (§5, §8: every partition but an OS-named one is data; Joakim decided, Ludwig question 1115, and 1135 for unnamed and non-GPT partitions) and 2026-12-26 (§11: a drive the plan does not use may be wiped on its own confirmation; Joakim decided, 1135). For #276.
+Accepted — 2026-10-26. Amended 2026-12-26 (§5, §8: every partition but an OS-named one is data; Joakim decided, Ludwig question 1115, and 1135 for unnamed and non-GPT partitions) and 2026-12-26 (§11: a drive the plan does not use may be wiped on its own confirmation; Joakim decided, 1135). Also 2026-12-26 (§8: on a drive the plan does not use every partition is data, OS-named ones too; Joakim decided, 1149). For #276.
 
 ## Context
 
@@ -48,7 +48,10 @@ be able to deliberately wipe a unit, music and metadata included.
    is not an OS label, not only the labels the plan declares (amended
    2026-12-26, Joakim, 1115). Unnamed partitions, every partition of an MBR or
    other non-GPT table (which has no names) and a whole-disk signature without
-   a table count too (Joakim, 1135); an unreadable table aborts (rule 4). Only
+   a table count too (Joakim, 1135). On a drive the plan does not use, every
+   partition is data, `boot`, `root` and `var` included: an old system drive
+   there needs its own wipe confirmation (Joakim, 1149). An unreadable table
+   aborts (rule 4). Only
    a drive with no table and no signature holds no data. Data on a planned
    drive where the plan does not expect it is refused as `UnexpectedData`,
    which a `WipeAll` of that drive resolves. The `WipeAll` confirmation names
@@ -81,12 +84,19 @@ be able to deliberately wipe a unit, music and metadata included.
     field. The confirmation is bound to that drive's fingerprint. Without it
     the run stays refused; the planned drive's `WipeAll` confirmation never
     covers it.
-    - The route accepts the wipe only with its own typed confirmation and a
-      fingerprint, and stage 2 refuses it for a drive the plan uses.
-    - Stage 2 compares the fingerprint when planning, and again right before
-      writing: it re-reads that drive's table (aborting if unreadable) and
-      refuses if the drive changed (`WipeConfirmationStale`). This happens
-      before any drive is written.
+    - The route parses the device as a whole NVMe disk and the fingerprint as
+      one, and accepts the wipe only with its own typed confirmation. Stage 2
+      refuses it for a drive the plan uses.
+    - A fingerprint covers each drive's path, its identity (sysfs WWID and
+      serial) and its partitions, so two identical drives that swapped paths
+      after a reboot are told apart. A drive with no identity is never
+      fingerprinted, so it cannot be wiped through a confirmation.
+    - Stage 2 compares the fingerprint when planning. In `apply` it first
+      re-reads and checks every drive it is about to change (the planned
+      drives must still be writable, the other drive must still match). A
+      refusal there leaves all of them untouched. Right before each change it
+      reads that drive once more (`WipeConfirmationStale`,
+      `ChangedSincePlanning`). The other drive is wiped first.
     - The wipe uses `WipeAll`'s path: every partition it destroys is logged,
       then `wipefs -a` runs on each partition and on the disk. That erases the
       filesystem signatures and the partition table (both GPT copies, or the

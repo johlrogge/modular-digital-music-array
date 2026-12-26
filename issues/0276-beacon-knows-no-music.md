@@ -101,3 +101,11 @@ Joakim, Ludwig question 1135 (same branch, 2026-12-26; ADR-007 §8 and the new �
   - The wipe is Wipe all's own `wipe_signatures`: `wipefs -a` on each partition, then on the disk. That erases the filesystem signatures and the partition table. No new table is written, so the drive is left blank.
   - The form fields re-posted by both blocks moved into `templates/repost_fields.html`.
   - The "Data that will be lost" line appears only for the drives that a wipe repartitions (`repartitioned_drives`, which shares stage 2's rest-on-secondary rule).
+
+After the 1135 review, and Joakim's 1149 (same branch, 2026-12-26):
+
+- "On a drive the plan doesn't use, every partition is data" (Joakim, 1149; ADR-007 §8). On an unused drive, `boot`, `root` and `var` count as data too, so an old MDMA system drive in the unused slot stops even a Wipe all. The page offers it for a wipe of its own, listing all of its partitions as lost. An empty drive in that slot still passes. On the planned drives the 1115/1135 rules are unchanged.
+- The fingerprint now holds each drive's identity: the sysfs `wwid` and `device/serial`, read every time the table is read. `NvmeDrive` has the field too. A drive with neither is refused (`NoIdentity`) and never fingerprinted. Two drives that are identical except for their identity get different fingerprints, and a confirmation for one is refused on its twin at the same path.
+- `apply` decides every change first (`decide_writes`): it re-reads the planned drives and the other drive and checks them all, then makes the changes, re-checking each drive right before its own change. A planned drive that is no longer writable refuses the run before the other drive is wiped.
+- `OtherDriveWipe` holds parsed types: `NvmeDisk` (a whole NVMe disk only) and `DrivesFingerprint` (16 hex digits).
+- `repartitioned_drives` builds the plan (`plan_layout`) and reads its drives, so the drive-choice rule lives only in stage 2. When no plan can be made, it reports none.
