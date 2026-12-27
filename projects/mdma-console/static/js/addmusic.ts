@@ -4,7 +4,8 @@
 // runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { losslessStoragePart } from "./losslessStorage.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api } from "./core.js";
 import { confirmDlg } from "./overlays.js";
@@ -387,7 +388,14 @@ export function addMusicPage(body: HostElement, world: World): () => void {
   }).stop;
 }
 
-/** The page at #/settings/add; the router calls what it returns when the page is left. */
+/**
+ * The page at #/settings/add: how lossless files are stored (losslessStorage.ts), then the uploads and the
+ * inbox, each a root of its own (ADR-073). The router calls what it returns when the page is left.
+ */
 export function viewAddMusic(root: HTMLElement): () => void {
-  return settingsPage(root, "Add music", (body, world) => addMusicPage(body, { ...world, say: toast, confirm: confirmDlg }));
+  return settingsPage(root, "Add music", (body, world) =>
+    mountPage(body, [
+      (host) => losslessStoragePart(host, { ...world, say: toast }),
+      (host) => addMusicPage(host, { ...world, say: toast, confirm: confirmDlg }),
+    ], world.doc));
 }

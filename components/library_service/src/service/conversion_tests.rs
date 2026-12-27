@@ -3,11 +3,11 @@
 //! server.
 
 use super::conversion::{EncodeOutcome, Job, JobEnd, WorkerNote};
-use super::tests::{new_acid, service_over, service_over_lane, AcidAddrs, AcidGuard};
+use super::tests::{new_acid, service_in, service_over, AcidAddrs, AcidGuard};
 use super::*;
 use audio_fixtures::testkit::id3::{self, Id3Version};
 use audio_fixtures::testkit::{list_info_payload, AiffBuilder, Codec, WavBuilder, WavFormat};
-use library_ipc_protocol::{ConversionState, IngestWarning};
+use library_ipc_protocol::{ConversionState, IngestSettings, IngestWarning, LosslessStorage};
 use lossless_encoder::{CpuBudget, Encoder};
 use music_facts::{FactSource, MusicFormat, OpenMusicValue};
 use playback_probe::Verdict;
@@ -37,26 +37,60 @@ fn client() -> FactSource {
 struct Rig {
     service: Arc<LibraryService>,
     music: tempfile::TempDir,
+    metadata: tempfile::TempDir,
     addrs: AcidAddrs,
     _acid: AcidGuard,
 }
 
 impl Rig {
+    /// A node whose settings say FLAC: every lossless file is encoded, as before ADR-074.
     fn new(config: ConversionConfig) -> Rig {
         Self::with_lane(config, IdentityLaneConfig::for_tests())
     }
 
-    /// A rig whose identity lane, and so the library's playback verdict, is `lane`.
+    /// [`Rig::new`] with the identity lane, and so the library's playback verdict, `lane`.
     fn with_lane(config: ConversionConfig, lane: IdentityLaneConfig) -> Rig {
+        let rig = Self::unset(config, lane);
+        rig.store_lossless(LosslessStorage::Flac);
+        rig
+    }
+
+    /// A node that never chose how to store lossless files: no settings file.
+    fn unset(config: ConversionConfig, lane: IdentityLaneConfig) -> Rig {
         let music = tempfile::tempdir().unwrap();
+        let metadata = tempfile::tempdir().unwrap();
         let (acid, addrs) = new_acid();
-        let service = service_over_lane(music.path(), &addrs, config, lane);
+        let service = service_in(music.path(), metadata.path(), &addrs, config, lane);
         Rig {
             service,
             music,
+            metadata,
             addrs,
             _acid: acid,
         }
+    }
+
+    /// Set how the node stores lossless files, as the console does (`SetIngestSettings`).
+    fn store_lossless(&self, lossless_storage: LosslessStorage) {
+        let settings = IngestSettings { lossless_storage };
+        match self
+            .service
+            .handle_request(LibraryRequest::SetIngestSettings { settings })
+        {
+            LibraryResponse::IngestSettings(kept) => assert_eq!(kept, settings),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A new service over this node's music, metadata and log: a restart.
+    fn restart(&self, config: ConversionConfig) -> Arc<LibraryService> {
+        service_in(
+            self.music.path(),
+            self.metadata.path(),
+            &self.addrs,
+            config,
+            IdentityLaneConfig::for_tests(),
+        )
     }
 
     fn inbox(&self) -> PathBuf {
@@ -430,7 +464,7 @@ fn the_alias_is_answered_through_a_restart_and_a_retract() {
     );
 
     // A restart reads the same from the log.
-    let restarted = service_over(rig.music.path(), &rig.addrs, config());
+    let restarted = rig.restart(config());
     assert_eq!(restarted.known_entity(&aiff_hash), Some(flac_hash.clone()));
     assert_eq!(by_function(&restarted), alias);
 
@@ -465,7 +499,7 @@ fn an_aiff_in_the_inbox_at_startup_is_deduped_before_any_encode() {
     std::fs::create_dir_all(&jobs).unwrap();
     let context = serde_json::json!({"path": again, "writer": null, "facts": []});
     std::fs::write(jobs.join("crashed.json"), context.to_string()).unwrap();
-    let restarted = service_over(rig.music.path(), &rig.addrs, broken_flac());
+    let restarted = rig.restart(broken_flac());
     wait_for("the duplicate to be removed", || !again.exists());
     // The file goes while its job is still the one in hand, a moment before the
     // worker records the outcome. Shutting down waits for the job in hand (it was
@@ -731,8 +765,9 @@ fn an_environment_error_leaves_the_file_retries_and_then_surfaces_the_error() {
 }
 
 #[test]
-fn aiff_is_ingested_by_the_default_policy_as_flac_with_either_extension() {
-    // The default config: no flag, the policy is `AudioFormat::is_ingestible`.
+fn aiff_is_ingested_as_flac_with_either_extension_when_the_node_says_flac() {
+    // The default config, on a node whose settings say FLAC (`Rig::new`); the default
+    // setting, as uploaded, is `a_node_without_a_settings_file_stores_an_aiff_as_uploaded`.
     let rig = Rig::new(ConversionConfig::default());
     let bytes = tagged_aiff();
     let source = rig.put("Artist - Title.AIF", &bytes);
@@ -1116,7 +1151,7 @@ fn the_writer_and_facts_of_a_queued_job_survive_a_restart() {
     assert_eq!(job_files(rig.music.path()).len(), 1);
 
     // The restarted service converts it, with the request's writer and ItemId.
-    let restarted = service_over(rig.music.path(), &rig.addrs, config());
+    let restarted = rig.restart(config());
     wait_for("the source to be removed", || !source.exists());
     let track = only_track(&restarted);
     let item = facts_of(&track, |v| matches!(v, MusicValue::ItemId(_)))
@@ -1159,7 +1194,7 @@ fn a_second_request_for_a_queued_file_keeps_the_first_requests_context() {
     ));
     rig.service.shutdown_conversions();
 
-    let restarted = service_over(rig.music.path(), &rig.addrs, config());
+    let restarted = rig.restart(config());
     wait_for("the source to be removed", || !source.exists());
     let track = only_track(&restarted);
     let item = facts_of(&track, |v| matches!(v, MusicValue::ItemId(_)))
@@ -1988,4 +2023,258 @@ fn the_encode_and_the_checks_take_the_budget_of_the_playback_verdict(
         encode_budget_took.is_some() && checks_budget_took.is_some(),
         "{notes:?}"
     );
+}
+
+// --- lossless storage is the node's choice (ADR-074) ------------------------------
+
+fn tagged_wav() -> Vec<u8> {
+    WavBuilder::new()
+        .frames(20_000)
+        .trailing_chunk(b"ID3 ", id3::full_tag(Id3Version::V24))
+        .build()
+}
+
+/// The node's ingest settings, as a client reads them (`GetIngestSettings`).
+fn ingest_settings(service: &LibraryService) -> IngestSettings {
+    match service.handle_request(LibraryRequest::GetIngestSettings) {
+        LibraryResponse::IngestSettings(settings) => settings,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn storing(lossless_storage: LosslessStorage) -> IngestSettings {
+    IngestSettings { lossless_storage }
+}
+
+fn track_of(service: &LibraryService, hash: &ContentHash) -> IndexedTrackInfo {
+    service
+        .tracks
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| &t.content_hash == hash)
+        .cloned()
+        .expect("the track of the job")
+}
+
+#[rstest::rstest]
+#[case::aiff("a.aiff", tagged_aiff(), MusicFormat::Aiff, "aiff")]
+#[case::wav("a.wav", tagged_wav(), MusicFormat::Wav, "wav")]
+fn as_uploaded_a_lossless_file_is_stored_as_it_is_with_its_identity_and_tags_and_no_encode(
+    #[case] name: &str,
+    #[case] bytes: Vec<u8>,
+    #[case] format: MusicFormat,
+    #[case] extension: &str,
+) {
+    let heard = Heard::new(Verdict::Idle);
+    heard.rig.store_lossless(LosslessStorage::AsUploaded);
+    let source = heard.rig.put(name, &bytes);
+
+    let notes = heard.run(heard.job(name));
+
+    // The new path ran: `flac` never started, and the worker says it stored the file as uploaded.
+    assert_eq!(heard.encodes(), Vec::<String>::new());
+    match notes.as_slice() {
+        [WorkerNote::JobStarted { .. }, WorkerNote::StoredAsUploaded {
+            file,
+            format: noted,
+            ..
+        }] => {
+            assert_eq!(file, &source);
+            assert_eq!(noted.extension(), extension);
+        }
+        other => panic!("a start, then stored as uploaded: {other:?}"),
+    }
+
+    // The blob is the upload, byte for byte, and the inbox copy is gone.
+    assert!(!source.exists());
+    let track = only_track(&heard.rig.service);
+    assert_eq!(track.blob_path.extension().unwrap(), extension);
+    assert_eq!(
+        std::fs::read(heard.rig.music.path().join(&track.blob_path)).unwrap(),
+        bytes
+    );
+    assert_eq!(track.content_hash, hash_of(&bytes));
+    assert_eq!(
+        done_hash(&heard.rig, name),
+        Some(track.content_hash.clone())
+    );
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::Format(_)))
+            .map(|(v, _)| v.clone())
+            .collect::<Vec<_>>(),
+        vec![MusicValue::Format(format)]
+    );
+    // Its tags and its AudioHash, and no EncodedFrom: nothing was encoded from it.
+    let (title, _) = facts_of(&track, |v| matches!(v, MusicValue::Title(_)))
+        .next()
+        .expect("a Title from the tags");
+    assert!(
+        matches!(title, MusicValue::Title(t) if t.as_str() == id3_title()),
+        "{title:?}"
+    );
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::AudioHash(_))).count(),
+        1
+    );
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::EncodedFrom(_))).count(),
+        0
+    );
+    assert_eq!(
+        facts_of(&track, |v| matches!(v, MusicValue::PcmHash(_))).count(),
+        0,
+        "no encode computed it"
+    );
+
+    // Its identity item is queued, and it computes the PcmHash the encode would have.
+    let mut items = 0;
+    let mut acid = None;
+    heard.rig.service.identity_lane.work_until_idle(
+        |item| {
+            items += 1;
+            heard.rig.service.work_item(item, &mut acid);
+        },
+        |_| {},
+    );
+    assert_eq!(items, 1);
+    let copy = heard.rig.music.path().join(format!("copy.{extension}"));
+    std::fs::write(&copy, &bytes).unwrap();
+    assert_eq!(
+        facts_of(&only_track(&heard.rig.service), |v| matches!(
+            v,
+            MusicValue::PcmHash(_)
+        ))
+        .map(|(v, _)| v.clone())
+        .collect::<Vec<_>>(),
+        vec![MusicValue::PcmHash(audio_hash::pcm_hash(&copy).unwrap())]
+    );
+}
+
+/// A node that never chose stores lossless files as uploaded (Joakim, Ludwig 1479).
+#[test]
+fn a_node_without_a_settings_file_stores_an_aiff_as_uploaded() {
+    let rig = Rig::unset(config(), IdentityLaneConfig::for_tests());
+    assert_eq!(
+        ingest_settings(&rig.service),
+        storing(LosslessStorage::AsUploaded)
+    );
+    let bytes = tagged_aiff();
+    rig.put("a.aiff", &bytes);
+
+    rig.ingest_stored("a.aiff");
+
+    let track = only_track(&rig.service);
+    assert_eq!(track.blob_path.extension().unwrap(), "aiff");
+    assert_eq!(track.content_hash, hash_of(&bytes));
+    assert!(
+        !rig.metadata.path().join("settings").exists(),
+        "reading the default writes nothing"
+    );
+}
+
+#[test]
+fn the_setting_round_trips_through_the_library_and_a_restart() {
+    let rig = Rig::unset(config(), IdentityLaneConfig::for_tests());
+    rig.store_lossless(LosslessStorage::Flac);
+    assert_eq!(
+        ingest_settings(&rig.service),
+        storing(LosslessStorage::Flac)
+    );
+    assert!(rig.metadata.path().join("settings/ingest.json").is_file());
+
+    let restarted = rig.restart(config());
+    assert_eq!(ingest_settings(&restarted), storing(LosslessStorage::Flac));
+
+    rig.store_lossless(LosslessStorage::AsUploaded);
+    assert_eq!(
+        ingest_settings(&restarted),
+        storing(LosslessStorage::AsUploaded)
+    );
+}
+
+/// The worker reads the setting when a job starts: a change while a job is in hand is the
+/// next job's.
+#[test]
+fn a_change_of_the_setting_reaches_only_the_jobs_not_yet_started() {
+    let (config, reached, go) = gated_store();
+    let rig = Rig::unset(config, IdentityLaneConfig::for_tests());
+    let first = AiffBuilder::new()
+        .frames(20_000)
+        .id3(id3::full_tag(Id3Version::V24))
+        .build();
+    let second = AiffBuilder::new()
+        .frames(20_001)
+        .id3(id3::full_tag(Id3Version::V24))
+        .build();
+    rig.put("first.aiff", &first);
+    rig.put("second.aiff", &second);
+    assert!(matches!(
+        rig.ingest("first.aiff"),
+        IngestResult::Pending { .. }
+    ));
+    assert!(matches!(
+        rig.ingest("second.aiff"),
+        IngestResult::Pending { .. }
+    ));
+
+    // The first job is in hand: it started while the node said "as uploaded".
+    reached.recv().unwrap();
+    rig.store_lossless(LosslessStorage::Flac);
+    go.send(()).unwrap();
+    reached.recv().unwrap();
+    go.send(()).unwrap();
+    wait_for("both outcomes", || {
+        done_hash(&rig, "first.aiff").is_some() && done_hash(&rig, "second.aiff").is_some()
+    });
+
+    let first_track = track_of(&rig.service, &done_hash(&rig, "first.aiff").unwrap());
+    assert_eq!(first_track.blob_path.extension().unwrap(), "aiff");
+    assert_eq!(first_track.content_hash, hash_of(&first));
+    let second_track = track_of(&rig.service, &done_hash(&rig, "second.aiff").unwrap());
+    assert_eq!(second_track.blob_path.extension().unwrap(), "flac");
+    assert_eq!(
+        facts_of(&second_track, |v| matches!(v, MusicValue::EncodedFrom(_)))
+            .map(|(v, _)| v.clone())
+            .collect::<Vec<_>>(),
+        vec![MusicValue::EncodedFrom(hash_of(&second))]
+    );
+}
+
+/// A settings file that does not parse is never taken as the default: the library says so, and
+/// a lossless job waits for it (the file stays in the inbox); a job that needs no setting runs.
+#[test]
+fn a_broken_settings_file_is_reported_and_holds_only_the_lossless_jobs() {
+    let rig = Rig::unset(config(), IdentityLaneConfig::for_tests());
+    let settings = rig.metadata.path().join("settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(settings.join("ingest.json"), "not json").unwrap();
+
+    match rig
+        .service
+        .handle_request(LibraryRequest::GetIngestSettings)
+    {
+        LibraryResponse::Error(ProtocolError::Internal { message }) => {
+            assert!(message.contains("ingest settings"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let source = rig.put("a.aiff", &tagged_aiff());
+    match rig
+        .service
+        .convert_job(&Job::new(source.clone(), Some(client()), Vec::new()))
+    {
+        JobEnd::Retry(error) => assert!(error.contains("ingest settings"), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(source.exists());
+    assert_eq!(rig.service.tracks_count(), 0);
+
+    let flac = rig.put_flac("b.flac", 4);
+    assert!(matches!(
+        rig.service
+            .convert_job(&Job::new(flac, Some(client()), Vec::new())),
+        JobEnd::Stored { .. }
+    ));
 }

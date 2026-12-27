@@ -895,6 +895,17 @@ pub fn interpret_identity_prioritised(
     }
 }
 
+/// Interpret the answer to `GetIngestSettings` and `SetIngestSettings`.
+pub fn interpret_ingest_settings(response: LibraryResponse) -> Result<IngestSettings, ClientError> {
+    match response {
+        LibraryResponse::IngestSettings(settings) => Ok(settings),
+        LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
+        _ => Err(ClientError::Protocol(ProtocolError::Internal {
+            message: "Unexpected response to the ingest settings".to_string(),
+        })),
+    }
+}
+
 /// Interpret the answer to `PlaylistEntries`.
 pub fn interpret_playlist_entries(
     response: LibraryResponse,
@@ -1171,6 +1182,26 @@ pub fn resolved_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpret_ingest_settings_gives_the_settings_or_the_refusal() {
+        let settings = IngestSettings {
+            lossless_storage: LosslessStorage::Flac,
+        };
+        assert_eq!(
+            interpret_ingest_settings(LibraryResponse::IngestSettings(settings)).unwrap(),
+            settings
+        );
+        // A node that predates the request refuses it: never read as some setting.
+        assert!(matches!(
+            interpret_ingest_settings(LibraryResponse::Error(ProtocolError::InvalidRequest {
+                message: "unknown variant `GetIngestSettings`".into(),
+            })),
+            Err(ClientError::Protocol(ProtocolError::InvalidRequest { .. }))
+        ));
+        let err = interpret_ingest_settings(LibraryResponse::Pong).unwrap_err();
+        assert!(err.to_string().contains("ingest settings"), "{err}");
+    }
 
     fn track_with(hash: &str) -> TrackInfo {
         TrackInfo::new(ContentHash::new(hash))

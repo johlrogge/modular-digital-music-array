@@ -29,6 +29,7 @@ pub mod player;
 pub mod playlists;
 pub mod recordings;
 pub mod refusal;
+pub mod settings;
 pub use refusal::refusal_status;
 pub mod source_request;
 pub mod sources;
@@ -164,6 +165,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/recordings/:id/listen", get(recordings::listen))
         .route("/api/recordings/:id/parts/:n", get(recordings::part))
         .route("/api/inbox", get(system::inbox))
+        // The node's ingest settings, which the library keeps (ADR-074).
+        .route(
+            "/api/settings/ingest",
+            get(settings::get_ingest).put(settings::put_ingest),
+        )
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))
         // One audio file into the inbox, streamed (ADR-046 §5). The body is never extracted, so
