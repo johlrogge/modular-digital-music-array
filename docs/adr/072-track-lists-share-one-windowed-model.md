@@ -36,3 +36,23 @@ Proposed, 2026-12-26. From the design of #274 S3 (the console's other track list
 
 - **The root font size is read as a list is mounted:** a text size changed while a list is mounted (the full player's panel lives as long as the page) takes effect on the next load.
 - **Find in page finds only the drawn rows.**
+
+## Amendment 2026-12-27: the workbench (S4), Proposed
+
+From the design of #274 S4, approved by Joakim with its plan (Ludwig 1312). Built in S4.1 (the preview deck), S4.2 (the library pane) and S4.3 (the playlist pane); S4.4 deletes the DOM rows.
+
+- **The workbench's panes are roots of the track list model,** under rowPane.ts `narrowedRows`, owned by `workbenchRows.ts`: the library pane (sorted, Add) and the playlist pane (own order, reorder, Remove).
+- **`ListKind` gains `previews` and `tool`.**
+  - `previews`: a click previews; Shift+Up/Down previews the next track row; preview rows take no PageUp/PageDown, which stay the timeline's.
+  - `tool`: one end-cell button and an owner `tool` effect, optionally on Delete, and on unavailable lines, which then take the focus.
+- **The playlist cursor (ADR-062 §2) stays the page's,** and its rules stay in cursorLogic.js. The owner turns row focus, a step past the first row and Esc into cursor intents, and the model draws the owner-fed insertion marker on the rows. `focus-at` puts the Tab stop on a row by index after an edit.
+- **Esc on a row lets go of it** (`let-go`, a `blur` effect), and j/k/g/G from the bare page enter the last-used list through a registry of mounted lists (`list-enter`), replacing lists.js's rowNav.
+- **The preview timeline leaves the row for one deck per workbench:** rows are one height, and utsikt keeps no DOM it didn't draw (utsikt#31, declined).
+- **lists.js's DOM rows, rowNav and trackList.js are deleted.**
+
+Alternatives:
+- The timeline under its row: it needs varying row heights and DOM inside an utsikt row, both refused.
+- The cursor in the playlist root's state: the page's edits and undo need it, so there would be a mirror either way, and the page already owns it.
+- The whole workbench as a pure model, its edits and undo moved out of workbench.js: larger, and left for #262 S5.
+
+ADR-062 needs no amendment: §2.7 still holds.

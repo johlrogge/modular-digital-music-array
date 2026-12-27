@@ -4,7 +4,9 @@
 // the page's own wiring: the router, player and position events, the bars' answers, clicks and keys. #274 S4.1:
 // the preview deck, one per workbench, holds the timeline (timeline.js) of whatever the node previews; no row
 // holds one. #274 S4.2: the library pane, a root of the track list model (workbenchRows.ts): preview rows,
-// Add at the insertion cursor, and the relative filters (ADR-062 §3).
+// Add at the insertion cursor, and the relative filters (ADR-062 §3). #274 S4.3: the playlist pane, a root
+// of it too: its order, reorder, Remove (Delete on every line), the insertion cursor's cases (ADR-062 §2),
+// the focus after each edit, Undo and Redo, and a 409.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import type { ApiTimeline, ApiTrack } from "../types/api.d.ts";
@@ -91,8 +93,11 @@ const SPECTRUM_B = "/api/tracks/" + encodeURIComponent(B) + "/spectrum";
 const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
 const profile = (id: string, name: string) => ({ id, name, builtin: true, normalise: "partition", silence_floor: 0, zoom_headroom: 1, bands: [], weights: [] });
 const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), profile("blue", "Blue")] };
+const PLAYLIST_GET = "GET /api/playlists/" + PLAYLIST;
+/** The playlist as each test opens it: A, then B. */
+const OPENED = { status: 200, body: { version: "v1", entries: [{ status: "Track", hash: A }, { status: "Track", hash: B }] } };
 const node = fakeNode({
-  ["GET /api/playlists/" + PLAYLIST]: { status: 200, body: { version: "v1", entries: [{ status: "Track", hash: A }, { status: "Track", hash: B }] } },
+  [PLAYLIST_GET]: OPENED,
   [timelinePath(A)]: { status: 200, body: TIMELINE },
   [timelinePath(B)]: { status: 200, body: { ...TIMELINE, cues: [] } },
   [timelinePath(C)]: { status: 200, body: TIMELINE },
@@ -112,7 +117,7 @@ const { emptyHint } = await import("../static/js/relativeLogic.js");
 core.init();
 // As app.js: narrow.js's filter sheet is given the fields it wires.
 for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
-doc.body.append(doc.el("button", { "data-close-filters": "" }));
+doc.body.append(doc.el("button", { "data-close-filters": "" }), doc.el("div", { id: "fsheet" }));
 narrow.init();
 lists.init();
 player.init();
@@ -190,6 +195,7 @@ function test(name: string, fn: () => void | Promise<void>): void {
     }
     store.sort = { by: "title", dir: "asc" };
     catalogue(TRACKS);
+    node.answers[PLAYLIST_GET] = OPENED;
     await playing(null);
     await go("#/settings");
     await openWorkbench();
@@ -652,4 +658,318 @@ test("a marks event repaints the marked library row in place, and no other node 
     [now === heart, now.getAttribute("aria-pressed"), changed.length > 0, changed.every((n) => li.contains(n)), libRow(A).querySelector(".heart-btn")!.getAttribute("aria-pressed")],
     [true, "true", true, true, "false"],
   );
+});
+
+/* ------------------------------------------------------------ the playlist pane (#274 S4.3) */
+
+/** The playlist pane's track rows, as the harness finds them: [index, track] of each. */
+const PL_ROWS = '[data-pane="pl"] ul.trows li[data-at] .trow[data-mid]';
+const plRows = () => viewRoot.querySelectorAll(PL_ROWS).map((r) => [r.closest("li")!.dataset.at, r.dataset.mid]);
+const plPane = () => viewRoot.querySelector('section[data-pane="pl"]')!;
+const plLine = () => plPane().querySelector(".trow.unavailable")!;
+/** The tool button of a row: Remove, in the playlist pane. */
+const toolOf = (row: El) => row.querySelector('[data-col="actions"] button')!;
+/** What the status line says, and whether it is read out. */
+const status = () => viewRoot.querySelector(".wb-cursor")!;
+const said = () => [status().textContent, status().getAttribute("aria-live")];
+/** The insertion marker, as [index, side] of the li that draws it. */
+const marker = () =>
+  plPane().querySelectorAll("li[data-at]").flatMap((li) => {
+    const side = (li.getAttribute("class") ?? "").split(" ").find((c) => c.startsWith("ins-"));
+    return side ? [[li.dataset.at, side]] : [];
+  });
+const historyButtons = () => viewRoot.querySelectorAll(".wb-bar .btn").map((b) => [b.textContent, b.disabled]);
+const historyButtonEl = (name: string) => viewRoot.querySelectorAll(".wb-bar .btn").find((b) => b.textContent!.startsWith(name))!;
+const menuItem = (label: string) => doc.body.querySelectorAll('#overlays [role="menuitem"]').find((b) => b.textContent === label) ?? null;
+const openMenu = async (row: El) => {
+  row.querySelector('button[aria-haspopup="menu"]')!.click();
+  await drawn();
+};
+const GONE = { status: "Unresolved", token: "gone.flac", reason: "Not in the library" };
+/** Open the workbench again on a playlist of `entries`. */
+async function reopen(entries: unknown[]): Promise<void> {
+  node.answers[PLAYLIST_GET] = { status: 200, body: { version: "v1", entries } };
+  await go("#/settings");
+  await openWorkbench();
+  node.sent.splice(0);
+}
+/** The node applies an edit to the playlist `from`: it is `entries` now. */
+function appliesTo(from: unknown[], entries: unknown[]): void {
+  node.answers[EDIT] = { status: 200, body: { snapshot: { version: "v2", entries }, previous: { version: "v1", entries: from }, skipped: [] } };
+}
+/** The changes under `el` from now. */
+function recordedUnder(el: El): El[] {
+  const changed: El[] = [];
+  doc.recorders.add({ target: el, changed: (n) => void changed.push(n as El) });
+  return changed;
+}
+
+test("the playlist pane draws its lines in order, numbered, an unavailable one in place with its Remove button, under its count", async () => {
+  await reopen([line(A), GONE, line(B)]);
+  const numbers = plPane().querySelectorAll("li[data-at] .no").map((n) => n.textContent);
+  assertEquals([plRows(), numbers, plLine().closest("li")!.dataset.at], [[["0", A], ["2", B]], ["1", "2", "3"], "1"]);
+  assertEquals([plLine().getAttribute("tabindex"), toolOf(plLine()).getAttribute("aria-label"), toolOf(plRow(A)).getAttribute("aria-label")], ["-1", "Remove “Unknown track” (Del)", "Remove “Alpha” (Del)"]);
+  // The count the harness reads, and the pane tab's.
+  assertEquals([viewRoot.querySelector('[data-pane="pl"] h2 .kicker')!.textContent, viewRoot.querySelector('.wb-bar button[data-pane="pl"] .n')!.textContent], ["3", "3"]);
+});
+
+test("an empty playlist says so", async () => {
+  await reopen([]);
+  assertEquals([plPane().querySelector(".empty")!.textContent, plRows()], ["Empty playlistAdd songs from the library.", []]);
+});
+
+test("a click on a playlist line previews its track", async () => {
+  plRow(B).click();
+  await drawn();
+  assertEquals(previews(), [B]);
+});
+
+test("a player event changes no node in either pane but the rows of the tracks whose preview it changes", async () => {
+  await playing(A);
+  const changed = recordedUnder(viewRoot.querySelector(".wb")!);
+  await playing(A);
+  const same = changed.splice(0);
+  await playing(B);
+  const rowsOf = (h: string) => viewRoot.querySelectorAll('.trow[data-mid="' + h + '"]').map((r) => r.closest("li")!);
+  const affected = [...rowsOf(A), ...rowsOf(B)];
+  assertEquals([same, changed.length > 0, changed.every((n) => affected.some((li) => li.contains(n)))], [[], true, true]);
+  assertEquals([plRow(A).classList.contains("previewing"), plRow(B).classList.contains("previewing")], [false, true]);
+});
+
+/* Reordering. */
+
+test("Alt+Down moves the focused line, and the focus and the cursor go with it to its new place", async () => {
+  appliesTo([line(A), line(B)], [line(B), line(A)]);
+  plRow(A).focus();
+  key("ArrowDown", { altKey: true });
+  await drawn();
+  assertEquals([edits(), toastText(), doc.activeElement === plRow(A), plRow(A).closest("li")!.dataset.at], [[{ version: "v1", ops: [{ op: "Move", from: 0, to: 1 }] }], "Moved to position 2", true, "1"]);
+  assertEquals([said()[0], marker()], ["Adding after “Alpha” (2 of 2)", [["1", "ins-after"]]]);
+});
+
+test("the menu's Move up moves its line", async () => {
+  appliesTo([line(A), line(B)], [line(B), line(A)]);
+  await openMenu(plRow(B));
+  menuItem("Move up (Alt+↑)")!.click();
+  await drawn();
+  assertEquals(edits(), [{ version: "v1", ops: [{ op: "Move", from: 1, to: 0 }] }]);
+});
+
+test("while the playlist pane is narrowed nothing reorders: the hint shows, Alt+Down sends nothing, the menu has no moves, the handles are off", async () => {
+  const hint = plPane().querySelector(".idle-note")!;
+  const before = hint.hidden;
+  await searched("workbench-pl", "both of them", [A, B]);
+  plRow(A).focus();
+  const e = key("ArrowDown", { altKey: true });
+  await openMenu(plRow(A));
+  const moves = [menuItem("Move down (Alt+↓)"), menuItem("Remove from playlist (Del)") !== null];
+  core.closeMenu();
+  assertEquals([before, hint.hidden, e.defaultPrevented, edits(), moves], [true, false, false, [], [null, true]]);
+  assertEquals(plPane().querySelectorAll(".handle").map((h) => [h.classList.contains("off"), h.getAttribute("title")]), [[true, "Reordering is off while filtered"], [true, "Reordering is off while filtered"]]);
+  await searched("workbench-pl", "", null);
+  assertEquals(hint.hidden, true);
+});
+
+/* Remove, and the focus after it. */
+
+test("a line's Remove button removes it, and the focus goes to the line after it", async () => {
+  appliesTo([line(A), line(B)], [line(B)]);
+  plRow(A).focus();
+  toolOf(plRow(A)).click();
+  await drawn();
+  assertEquals([edits(), toastText(), plRows(), doc.activeElement === plRow(B)], [[{ version: "v1", ops: [{ op: "Remove", at: 0 }] }], "Removed “Alpha”", [["0", B]], true]);
+});
+
+test("Delete removes the focused line; Backspace does too; with Shift nothing", async () => {
+  plRow(A).focus();
+  const shifted = key("Backspace", { shiftKey: true });
+  plRow(B).focus();
+  const shift = key("Delete", { shiftKey: true }).defaultPrevented;
+  appliesTo([line(A), line(B)], [line(A)]);
+  key("Delete");
+  await drawn();
+  // The last line went: the focus goes to the line before it.
+  const first = [edits(), doc.activeElement === plRow(A)];
+  node.sent.splice(0);
+  appliesTo([line(A)], []);
+  key("Backspace");
+  await drawn();
+  assertEquals([shifted.defaultPrevented, shift, first, edits()], [false, false, [[{ version: "v1", ops: [{ op: "Remove", at: 1 }] }], true], [{ version: "v2", ops: [{ op: "Remove", at: 0 }] }]]);
+});
+
+test("Delete on an unavailable line removes it", async () => {
+  await reopen([GONE, line(A), line(B)]);
+  appliesTo([GONE, line(A), line(B)], [line(A), line(B)]);
+  plLine().focus();
+  key("Delete");
+  await drawn();
+  assertEquals([edits(), toastText(), doc.activeElement === plRow(A)], [[{ version: "v1", ops: [{ op: "Remove", at: 0 }] }], "Removed “Unknown track”", true]);
+});
+
+test("the menu's Remove from playlist removes the line it was opened on", async () => {
+  appliesTo([line(A), line(B)], [line(A)]);
+  await openMenu(plRow(B));
+  const items = doc.body.querySelectorAll('#overlays [role="menuitem"]').map((b) => b.textContent);
+  menuItem("Remove from playlist (Del)")!.click();
+  await drawn();
+  assertEquals([items.indexOf("Remove from playlist (Del)") < items.indexOf("Move up (Alt+↑)"), edits()], [true, [{ version: "v1", ops: [{ op: "Remove", at: 1 }] }]]);
+});
+
+/* The insertion cursor (ADR-062 §2). */
+
+test("nothing selected, the cursor is at the end: adds append, and the marker is under the last line", () => {
+  assertEquals([said()[0], marker()], ["Adding at the end", [["1", "ins-after"]]]);
+});
+
+test("the cursor follows the focus: the status says where adds go without reading it out, and the marker is drawn after the line", async () => {
+  plRow(A).focus();
+  await drawn();
+  assertEquals([said(), marker()], [["Adding after “Alpha” (1 of 2)", "off"], [["1", "ins-before"]]]);
+});
+
+test("Up from the first line puts the cursor before it, read out, the focus staying; Down from there selects it again", async () => {
+  plRow(A).focus();
+  const up = key("ArrowUp");
+  await drawn();
+  const before = [up.defaultPrevented, said(), marker(), doc.activeElement === plRow(A)];
+  key("ArrowDown");
+  await drawn();
+  assertEquals(before, [true, ["Adding before the first track", "polite"], [["0", "ins-before"]], true]);
+  assertEquals([said(), marker(), doc.activeElement === plRow(A)], [["Adding after “Alpha” (1 of 2)", "off"], [["1", "ins-before"]], true]);
+});
+
+test("a catalogue loaded since names the line the cursor is after, without reading it out", async () => {
+  catalogue([TRACKS[0]!, placeholderTrack(B), TRACKS[2]!]);
+  core.emit("tracks");
+  await drawn();
+  plRow(B).focus();
+  await drawn();
+  const before = said()[0];
+  catalogue(TRACKS);
+  core.emit("tracks");
+  await drawn();
+  assertEquals([before, said()], ["Adding after “" + trackTitle(placeholderTrack(B)) + "” (2 of 2)", ["Adding after “Bravo” (2 of 2)", "off"]]);
+});
+
+test("while narrowed, Up from the first line shown puts the cursor before it in the full playlist", async () => {
+  await searched("workbench-pl", "bravo only", [B]);
+  plRow(B).focus();
+  key("ArrowUp");
+  await drawn();
+  assertEquals([said()[0], marker()], ["Adding after “Alpha” (1 of 2)", [["1", "ins-before"]]]);
+});
+
+test("Esc lets go of the line: the focus leaves it, the cursor goes back to the end, read out, and nothing else closes", async () => {
+  await playing(A);
+  await searched("workbench-lib", "alpha", [A]);
+  plRow(B).focus();
+  await drawn();
+  const e = key("Escape");
+  await drawn();
+  assertEquals([e.defaultPrevented, doc.activeElement, said(), marker()], [true, null, ["Adding at the end", "polite"], [["1", "ins-after"]]]);
+  // The preview and its deck, and the library's words, are as they were.
+  assertEquals([deck().hidden, store.nb["workbench-lib"], libRows(), posted()], [false, "alpha", [["0", A]], []]);
+});
+
+test("Esc on an unavailable line lets go of it too", async () => {
+  await reopen([line(A), GONE]);
+  plLine().focus();
+  await drawn();
+  const selected = said()[0];
+  key("Escape");
+  await drawn();
+  assertEquals([selected, doc.activeElement, said()], ["Adding after “an unavailable line” (2 of 2)", null, ["Adding at the end", "polite"]]);
+});
+
+test("a new snapshot keeps the selection by index, clamped to the playlist's length", async () => {
+  plRow(B).focus(); // after line 1
+  await drawn();
+  doc.activeElement = null; // the focus is elsewhere, the cursor stays
+  node.answers[EDIT] = { status: 409, body: { error: "changed", current: { version: "v3", entries: [line(C)] } } };
+  libRow(A).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  assertEquals([said(), marker()], [["Adding after “Charlie” (1 of 1)", "polite"], [["0", "ins-after"]]]);
+});
+
+/* After an add, and Undo and Redo. */
+
+test("after an add the inserted line is the playlist pane's Tab stop, and the focus stays in the library", async () => {
+  appliesTo([line(A), line(B)], [line(A), line(C), line(B)]);
+  plRow(A).focus();
+  await drawn();
+  libRow(C).focus();
+  libRow(C).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  const stops = plPane().querySelectorAll('.trow[tabindex="0"]').map((r) => r.dataset.mid);
+  assertEquals([edits(), stops, doc.activeElement === libRow(C), said(), marker()], [
+    [{ version: "v1", ops: [{ op: "Insert", at: 1, hashes: [C], duplicates: "Skip" }] }],
+    [C],
+    true,
+    ["Adding after “Charlie” (2 of 3)", "polite"],
+    [["2", "ins-before"]],
+  ]);
+});
+
+test("Undo and Redo put back the cursor saved with the edit, read out", async () => {
+  const two = [line(A), line(B)];
+  const three = [line(A), line(C), line(B)];
+  appliesTo(two, three);
+  plRow(A).focus(); // after line 0
+  await drawn();
+  libRow(C).querySelector('[data-col="actions"] button')!.click(); // inserted at 1: after line 1
+  await drawn();
+  const added = said()[0];
+  const REVERT = "POST /api/playlists/" + PLAYLIST + "/revert";
+  node.answers[REVERT] = { status: 200, body: { snapshot: { version: "v3", entries: two }, previous: { version: "v2", entries: three } } };
+  doc.activeElement = null;
+  historyButtonEl("Undo").click();
+  await drawn();
+  const undone = [said(), marker(), historyButtons()];
+  node.answers[REVERT] = { status: 200, body: { snapshot: { version: "v4", entries: three }, previous: { version: "v3", entries: two } } };
+  historyButtonEl("Redo").click();
+  await drawn();
+  assertEquals([added, undone], ["Adding after “Charlie” (2 of 3)", [["Adding after “Alpha” (1 of 2)", "polite"], [["1", "ins-before"]], [["Undo", true], ["Redo · 1", false]]]]);
+  assertEquals([said(), marker()], [["Adding after “Charlie” (2 of 3)", "polite"], [["2", "ins-before"]]]);
+});
+
+test("Undo with the focus on a playlist line keeps the focus at that place, and the cursor saved with the edit", async () => {
+  const abc = [line(A), line(B), line(C)];
+  const acb = [line(A), line(C), line(B)];
+  await reopen(abc);
+  appliesTo(abc, acb);
+  plRow(C).focus(); // after line 2
+  key("ArrowUp", { altKey: true }); // C to 1, the focus with it: after line 1
+  await drawn();
+  const moved = said()[0];
+  node.answers["POST /api/playlists/" + PLAYLIST + "/revert"] = { status: 200, body: { snapshot: { version: "v3", entries: abc }, previous: { version: "v2", entries: acb } } };
+  historyButtonEl("Undo").click(); // the focus stays at 1, on B now; the cursor is the one from before the move
+  await drawn();
+  assertEquals([moved, doc.activeElement === plRow(B), said(), marker()], ["Adding after “Charlie” (2 of 3)", true, ["Adding after “Charlie” (3 of 3)", "polite"], [["2", "ins-after"]]]);
+});
+
+/* A conflict. */
+
+test("a playlist changed elsewhere (a 409) is drawn as it is now, empties Undo and Redo, says where adds go aloud, and offers Try again at the new version", async () => {
+  appliesTo([line(A), line(B)], [line(A), line(B), line(C)]);
+  libRow(C).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  const undoable = historyButtons();
+  node.answers[EDIT] = { status: 409, body: { error: "changed", current: { version: "v3", entries: [line(B), line(A)] } } };
+  libRow(C).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  const act = doc.body.querySelector("#toast-act")!;
+  assertEquals([undoable, toastText(), act.textContent, plRows(), historyButtons(), said()], [
+    [["Undo · 1", false], ["Redo", true]],
+    "This playlist changed elsewhere",
+    "Try again",
+    [["0", B], ["1", A]],
+    [["Undo", true], ["Redo", true]],
+    ["Adding after “Alpha” (2 of 2)", "polite"],
+  ]);
+  node.sent.splice(0);
+  appliesTo([line(B), line(A)], [line(B), line(A), line(C)]);
+  // core.js toast takes its action as the `onclick` property, which the fake page doesn't dispatch to.
+  (act as unknown as { onclick: () => void }).onclick();
+  await drawn();
+  assertEquals(edits(), [{ version: "v3", ops: [{ op: "Insert", at: 2, hashes: [C], duplicates: "Skip" }] }]);
 });

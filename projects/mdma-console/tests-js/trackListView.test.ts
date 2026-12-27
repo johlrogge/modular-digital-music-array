@@ -8,7 +8,8 @@ import { assertEquals } from "./fakeNode.ts";
 import { Browser } from "./fakeBrowser.ts";
 import { handFrames } from "./handFrames.ts";
 import { frames } from "../static/js/ui/frame.ts";
-import { type ListAction, type ListEffect, listInitial, type ListItem, type ListKind, type ListState, listUpdate, listView, mountList, runListEffect } from "../static/js/trackListView.ts";
+import { renderer } from "../static/js/ui/reconcile.ts";
+import { firstStop, type ListAction, type ListEffect, listInitial, type ListItem, type ListKind, type ListState, listUpdate, listView, mountList, type OwnerAction, runListEffect } from "../static/js/trackListView.ts";
 import type { ApiTrack } from "../types/api.d.ts";
 
 const A = "sha256:a", B = "sha256:b";
@@ -54,7 +55,7 @@ const source = (items: ListItem[], now = NOW) => ({
   now,
 });
 
-function after(state: ListState, ...actions: ListAction[]): { state: ListState; effects: ListEffect[] } {
+function after(state: ListState, ...actions: (ListAction | OwnerAction)[]): { state: ListState; effects: ListEffect[] } {
   const effects: ListEffect[] = [];
   for (const action of actions) {
     const step = listUpdate(state, action);
@@ -131,7 +132,7 @@ Deno.test("a narrowing never matches an unavailable line", () => {
 /* ------------------------------------------------------------ preview lists and the tool (#274 S4.2) */
 
 /** The workbench's library pane as a list: preview rows, an Add tool, lines among the tracks to show the steps go past them. */
-const PREVIEWS: ListKind = { ...LINES, listId: "wb-lib", number: "none", order: { kind: "own", reorder: false }, previews: true, tool: { icon: "plus", label: "Add" } };
+const PREVIEWS: ListKind = { ...LINES, listId: "wb-lib", number: "none", order: { kind: "own", reorder: false }, previews: true, tool: { icon: "plus", label: "Add", key: null, lines: false } };
 const C = "sha256:c";
 const withC = (items: ListItem[]) => ({ ...source(items), tracks: new Map([[A, track(A)], [B, track(B)], [C, track(C)]]) });
 const previewItems: ListItem[] = [A, { token: "t1", reason: "Gone" }, { token: "t2", reason: "Gone" }, B, C];
@@ -169,7 +170,7 @@ Deno.test("a narrowed preview list steps among the rows it shows, drawn or not",
 Deno.test("the tool of a row is its owner's effect, with the row's index; a list with no tool gives none", () => {
   const s = listInitial(withC(previewItems), {}, PREVIEWS, 16);
   const plain = listInitial(withC(previewItems), {}, { ...PREVIEWS, tool: null }, 16);
-  assertEquals([s.ctx.tool, after(s, { type: "row-tool", key: B + "#0" }).effects], [{ icon: "plus", label: "Add" }, [{ type: "tool", key: B + "#0", at: 3 }]]);
+  assertEquals([s.ctx.tool, after(s, { type: "row-tool", key: B + "#0" }).effects], [{ icon: "plus", label: "Add", key: null, lines: false }, [{ type: "tool", key: B + "#0", at: 3 }]]);
   assertEquals(after(plain, { type: "row-tool", key: B + "#0" }).effects, []);
 });
 
@@ -221,6 +222,106 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
     "track list history: its owner took no 'quick' effect",
     "track list history: its owner took no 'tool' effect",
   ]);
+});
+
+/* ------------------------------------------------------------ the playlist pane's model (#274 S4.3) */
+
+/** The workbench's playlist pane as a list: its own order that reorders, line numbers, preview rows, and Remove on Delete on every line. */
+const EDITS: ListKind = { ...LINES, listId: "wb-pl", previews: true, tool: { icon: "trash", label: "Remove", key: "Delete", lines: true } };
+const DELETE = { type: "delete" } as const;
+
+Deno.test("a tool on lines makes every unavailable line take the focus, and a key's step stops on them", () => {
+  const s = listInitial(source(lines), {}, EDITS, 16);
+  const down = after(s, { type: "row-step", key: "~t1#0", by: 1 }).state;
+  const next = after(down, { type: "row-step", key: A + "#0", by: 1 }).state;
+  assertEquals([s.rows.map((r) => r.tabStop), down.tabStop, next.tabStop], [[true, false, false, false], A + "#0", "~t2#0"]);
+});
+
+Deno.test("the tool's click and its Delete are the owner's tool effect on any line; Delete with no tool on it is nothing", () => {
+  const s = listInitial(source(lines), {}, EDITS, 16);
+  const effects = after(s, { type: "row-tool", key: "~t2#0" }, { type: "row-key", key: "~t1#0", act: DELETE }, { type: "row-key", key: B + "#0", act: DELETE }).effects;
+  assertEquals(effects, [{ type: "tool", key: "~t2#0", at: 2 }, { type: "tool", key: "~t1#0", at: 0 }, { type: "tool", key: B + "#0", at: 3 }]);
+  const adds = listInitial(source(lines), {}, { ...EDITS, tool: { icon: "plus", label: "Add", key: null, lines: false } }, 16);
+  assertEquals([after(adds, { type: "row-key", key: B + "#0", act: DELETE }).effects, after(listInitial(source(lines), {}, LINES, 16), { type: "row-key", key: B + "#0", act: DELETE }).effects], [[], []]);
+});
+
+Deno.test("Esc on a row, a track's or a line's, lets go of it: the blur effect, and nothing else changes", () => {
+  const s = listInitial(source(lines), {}, EDITS, 16);
+  const track = after(s, { type: "row-key", key: A + "#0", act: { type: "let-go" } });
+  const line = after(s, { type: "row-key", key: "~t1#0", act: { type: "let-go" } });
+  assertEquals([track.effects, track.state === s, line.effects], [[{ type: "blur", key: A + "#0" }], true, [{ type: "blur", key: "~t1#0" }]]);
+});
+
+Deno.test("focus-at puts the Tab stop on the first row shown that takes the focus at the index or after it, else on the last; with ask, the focus too", () => {
+  // No tool on lines: the line at 1 takes no focus.
+  const s = listInitial(source([A, { token: "t1", reason: "Gone" }, B, A]), {}, LINES, 16);
+  const at1 = after(s, { type: "focus-at", at: 1, ask: true }).state;
+  const past = after(s, { type: "focus-at", at: 9, ask: true }).state;
+  const quiet = after(at1, { type: "focus-at", at: 0, ask: false }).state;
+  assertEquals([at1.tabStop, at1.stepped, at1.asked, at1.rows.find((r) => r.key === B + "#0")!.focusAsk], [B + "#0", B + "#0", 1, 1]);
+  assertEquals([past.tabStop, past.asked], [A + "#1", 1]);
+  assertEquals([quiet.tabStop, quiet.stepped, quiet.asked, quiet.rows.some((r) => r.focusAsk !== null)], [A + "#0", null, 1, false]);
+  // While narrowed, among the rows shown: none at 1 or after but A's second copy.
+  const narrowed = after(s, { type: "narrowed", narrow: { kind: "matched", set: new Set([A]), filters: 0 } }, { type: "focus-at", at: 1, ask: true }).state;
+  assertEquals(narrowed.tabStop, A + "#1");
+});
+
+Deno.test("firstStop: the index of the first row shown that takes the focus, drawn or not", () => {
+  const plain = listInitial(source(lines), {}, LINES, 16);
+  const tooled = listInitial(source(lines), {}, EDITS, 16);
+  const narrowed = after(plain, { type: "narrowed", narrow: { kind: "matched", set: new Set([B]), filters: 0 } }).state;
+  const empty = listInitial(source([]), {}, EDITS, 16);
+  assertEquals([firstStop(plain), firstStop(tooled), firstStop(narrowed), firstStop(empty)], [1, 0, 3, null]);
+});
+
+Deno.test("the owner's insertion is kept in the state, and the same one keeps the state", () => {
+  const s = listInitial(source(lines), {}, EDITS, 16);
+  const at2 = after(s, { type: "insertion", at: 2 }).state;
+  assertEquals([s.insertion, at2.insertion, after(at2, { type: "insertion", at: 2 }).state === at2, at2.rows === s.rows], [null, 2, true, true]);
+});
+
+/** The classes of the li's `s` draws, by index: the insertion marker's among them. */
+function marks(s: ListState): Record<string, string> {
+  const doc = new Browser();
+  const box = doc.el("div");
+  renderer<ListAction>(box, doc, () => {})([listView<ListAction>(s)]);
+  return Object.fromEntries(box.querySelectorAll("li[data-at]").filter((li) => li.hasAttribute("class")).map((li) => [li.dataset.at!, li.getAttribute("class")!]));
+}
+
+Deno.test("the insertion marker is drawn above the first row shown at the gap or after it, else below the last row shown; none without an insertion", () => {
+  const s = listInitial(source(lines), {}, EDITS, 16);
+  const at = (insertion: number | "end", state = s) => marks(after(state, { type: "insertion", at: insertion }).state);
+  assertEquals([marks(s), at(0), at(2), at(4), at("end")], [{}, { 0: "ins-before" }, { 2: "ins-before" }, { 3: "ins-after" }, { 3: "ins-after" }]);
+  // Narrowed to A's line: a gap before a hidden line marks the next row shown, and past the last row shown, below it.
+  const narrowed = after(s, { type: "narrowed", narrow: { kind: "matched", set: new Set([A]), filters: 0 } }).state;
+  assertEquals([at(0, narrowed), at(2, narrowed)], [{ 1: "ins-before" }, { 1: "ins-after" }]);
+});
+
+Deno.test("the blur effect takes the focus from what has it in the row, and leaves the focus elsewhere alone", () => {
+  const doc = new Browser();
+  const box = doc.el("div");
+  const button = doc.el("button");
+  box.append(doc.el("li", { "data-at": "1" }, doc.el("div", { class: "trow", tabindex: "0" }, button)), doc.el("li", { "data-at": "2" }));
+  const other = doc.el("input");
+  doc.body.append(box, other);
+  const world = {
+    doc,
+    frames: handFrames(doc, () => {}),
+    report: (e: unknown) => {
+      throw e;
+    },
+    node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+    storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
+    sort: () => {},
+  };
+  const at = { box: box as unknown as HTMLElement, drawn: { keys: ["~t0#0", A + "#0"], ats: [1, 2] }, world, listId: "wb-pl", act: () => {} };
+  button.focus();
+  runListEffect({ type: "blur", key: "~t0#0" }, at);
+  const left = doc.activeElement;
+  other.focus();
+  runListEffect({ type: "blur", key: "~t0#0" }, at);
+  assertEquals([left, doc.activeElement === other], [null, true]);
 });
 
 /** A list of `n` rows in the page, on a document whose frames run when the test says, with the page's one frame queue. */

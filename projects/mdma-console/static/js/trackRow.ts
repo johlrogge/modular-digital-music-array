@@ -12,7 +12,10 @@
 // #274 S3.1), which the DOM row doesn't. An unavailable playlist line is a row of its own kind (UnavailableIn).
 // A row moves the focus a page on PageUp and PageDown (#274 S3.2), which a DOM row leaves to the browser; a
 // preview row leaves them too, to the preview timeline (#274 S4.2). A row may draw a tool button first in its
-// actions cell (ListCtx.tool, the workbench's Add), as the DOM row draws its `end` buttons.
+// actions cell (ListCtx.tool, the workbench's Add or Remove), as the DOM row draws its `end` buttons; a tool on
+// Delete takes Delete and Backspace too, and a tool on lines is drawn on the unavailable lines, which then take
+// the focus (#274 S4.3). Esc on a row lets go of it (`let-go`), as the DOM rows' rowNav does. The insertion
+// marker is the li's class (`ins-before`, `ins-after`), outside the row's memo.
 import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
 import {
@@ -29,6 +32,8 @@ import {
   REORDER_KEYS,
   ROW_ACTION_KEYS,
   ROW_KEYS,
+  DELETE_KEYS,
+  lineKeyAction,
   rowKeyAction,
   rowLabel,
   rowStepAction,
@@ -306,8 +311,11 @@ export interface UnavailableIn extends RowAt {
 /** One row of a list: a track's, or an unavailable line's. */
 export type RowIn = TrackIn | UnavailableIn;
 
-/** Whether a key or a click can focus `r`: a track's row, or an unavailable line with an end cell. */
-export const focusable = (r: Pick<RowIn, "kind" | "end">): boolean => r.kind === "track" || r.end !== "";
+/**
+ * Whether a key or a click can focus `r` in a list drawn as `c`: a track's row, or an unavailable line with an end
+ * cell or with the list's tool (Tool.lines: the workbench's Remove).
+ */
+export const focusable = (r: Pick<RowIn, "kind" | "end">, c: Pick<ListCtx, "tool">): boolean => r.kind === "track" || r.end !== "" || !!c.tool?.lines;
 
 /**
  * Where a row is among the rows its list shows, drawn or not (while narrowed, those the narrowing shows):
@@ -316,6 +324,8 @@ export const focusable = (r: Pick<RowIn, "kind" | "end">): boolean => r.kind ===
 export interface RowPos {
   readonly at: number;
   readonly of: number;
+  /** The insertion marker on the row (the workbench's cursor, ADR-062 §2): a line above it or below it, or none. */
+  readonly insert?: "before" | "after" | null;
 }
 
 /** How a list draws its rows, the same for each of them: plain data too. */
@@ -343,10 +353,16 @@ export interface ListCtx {
   readonly swipe: Swipe | null;
 }
 
-/** A row's tool button: its icon, and what it does, which its label says with the track's title after it ("Add “title”"). */
+/**
+ * A row's tool button: its icon, and what it does, which its label says with the track's title after it ("Add
+ * “title”"); `key`, the key that does it too (Delete, which Backspace does as well: the workbench's Remove), or
+ * null; and `lines`, whether unavailable lines have it too, which then take the focus.
+ */
 export interface Tool {
   readonly icon: string;
   readonly label: string;
+  readonly key: "Delete" | null;
+  readonly lines: boolean;
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
@@ -496,9 +512,9 @@ function quickButton(r: TrackIn, quick: QuickId, cls: string, iconId: string, ic
 /** The end cell's text, first in the actions cell, as lists.js draws opts.end's. */
 const endText = (r: RowIn): View<RowAct> | null => (r.end ? v("span", { class: "sub played-at" }, r.end) : null);
 
-/** The row's tool button (ListCtx.tool): "Add “title”", in the place of the DOM row's first `end` button. */
-function toolButton(r: TrackIn, tool: Tool): View<RowAct> {
-  const label = tool.label + " “" + r.title + "”";
+/** The row's tool button (ListCtx.tool): "Add “title”", or "Remove “title” (Del)" with its key, in the place of the DOM row's first `end` button. */
+function toolButton(r: RowIn, tool: Tool): View<RowAct> {
+  const label = tool.label + " “" + r.title + "”" + (tool.key ? " (Del)" : "");
   return v("button", { type: "button", class: "icon-btn more-btn", title: label, "aria-label": label, tabindex: "-1", on: { click: { type: "row-tool", key: r.key } } }, icon(tool.icon));
 }
 
@@ -635,7 +651,8 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
   const reorders = !!c.reorder && c.reorder.enabled;
   // A preview row leaves PageUp and PageDown to the preview timeline (timeline.js), which takes them from
   // the document while a preview is on, and to the browser's scroll while none is.
-  const keys = ROW_KEYS + (c.previews ? "" : " " + PAGE_KEYS) + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
+  const deletes = c.tool?.key === "Delete";
+  const keys = ROW_KEYS + (c.previews ? "" : " " + PAGE_KEYS) + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "") + (deletes ? " " + DELETE_KEYS : "");
   return v(
     "div",
     {
@@ -668,7 +685,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
         // a key it gives null for, such as Alt+Up on the first row, stays the browser's.
         keydown: (event) => {
           const place = keyPlace(event.target, event.currentTarget);
-          const act = rowKeyAction(event, { place, previews: c.previews, reorder: reorders ? { at: r.at, last: r.last } : null, macros: c.macros });
+          const act = rowKeyAction(event, { place, previews: c.previews, reorder: reorders ? { at: r.at, last: r.last } : null, macros: c.macros, deletes });
           if (act) return { type: "row-key", key, act };
           const by = ownsKey(place, event.key) ? rowStepAction(event) : null;
           return by === null || (c.previews && (by === "page-up" || by === "page-down")) ? null : { type: "row-step", key, by };
@@ -683,10 +700,13 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
 
 /**
  * An unavailable line's content (lists.js's unavailableRow): its cells, the reason under the title, and
- * with an end cell the focus and the steps of a row; without one, nothing that takes the focus.
+ * with an end cell or the list's tool (Tool.lines) the focus, the steps and the line keys of a row (Esc, and
+ * the tool's Delete); without either, nothing that takes the focus.
  */
 function unavailableContent({ r, c }: Drawn<UnavailableIn>): ViewOf<RowAct, "div"> {
   const key = r.key;
+  const tool = c.tool?.lines ? c.tool : null;
+  const deletes = tool?.key === "Delete";
   const cellOf = (id: string): View<RowAct> => {
     switch (id) {
       case "num":
@@ -694,19 +714,23 @@ function unavailableContent({ r, c }: Drawn<UnavailableIn>): ViewOf<RowAct, "div
       case "title":
         return v("div", { "data-col": "title" }, v("div", { class: "t", title: r.title }, r.title), v("div", { class: "m", title: r.reason }, r.reason));
       case "actions":
-        return v("div", { class: "end", "data-col": "actions" }, endText(r));
+        return v("div", { class: "end", "data-col": "actions" }, tool ? toolButton(r, tool) : null, endText(r));
       default:
         return v("span", { class: id === "art" ? "" : "c", "data-col": id });
     }
   };
-  const focus = focusable(r)
+  const focus = focusable(r, c)
     ? {
       tabindex: r.tabStop ? "0" as const : "-1" as const,
       focus: r.focusAsk === null ? undefined : { when: r.focusAsk },
       keys: "own" as const,
+      ...(deletes ? { "aria-keyshortcuts": ROW_KEYS + " " + DELETE_KEYS } : {}),
       on: {
         keydown: (event: KeyboardEvent): RowAct | null => {
-          const by = ownsKey(keyPlace(event.target, event.currentTarget), event.key) ? rowStepAction(event) : null;
+          const place = keyPlace(event.target, event.currentTarget);
+          const act = lineKeyAction(event, { place, deletes });
+          if (act) return { type: "row-key", key, act };
+          const by = ownsKey(place, event.key) ? rowStepAction(event) : null;
           return by === null ? null : { type: "row-step", key, by };
         },
         focusin: { type: "row-focus", key } as const,
@@ -726,11 +750,12 @@ function unavailableContent({ r, c }: Drawn<UnavailableIn>): ViewOf<RowAct, "div
  * drawn each time; its content is utsikt's memo of the row and the list (utsikt v0.20.0), so a row whose
  * object and list are the ones of the last draw is skipped, nothing under it read or written. The drag's
  * gesture is on the li, outside the memo, as utsikt asks of an overlay, and so is `pos`, the row's place
- * among the rows its list shows: in the memo, a list growing by one would draw every row again.
+ * among the rows its list shows: in the memo, a list growing by one would draw every row again. So is the
+ * insertion marker (`pos.insert`, `ins-before` or `ins-after`): a cursor step draws two li classes, no row.
  */
 export function trackRow(r: RowIn, c: ListCtx, pos: RowPos): ViewOf<RowAct, "li"> {
   const key = r.key;
-  const cls = [r.dragging && "dragging", r.drop && "drop"].filter(Boolean).join(" ");
+  const cls = [r.dragging && "dragging", r.drop && "drop", pos.insert && "ins-" + pos.insert].filter(Boolean).join(" ");
   return v(
     "li",
     {

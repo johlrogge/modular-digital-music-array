@@ -1,10 +1,11 @@
 // A page's track list on utsikt (#274 S3, ADR-072): a root of the track list model (trackListView.ts)
 // under narrow.js's bar, for the library's Tracks tab (views.js), Marked, and the album, artist and
-// playlist pages (collections.js, playlist.js), and the workbench's library pane, whose owner
-// (workbenchRows.ts) mounts its root (`mount`) and asks the bar its own way (`fetch`, `relative`). It is what
-// trackList.js's narrowedTracks is for the workbench's playlist pane, less the DOM rows' hooks.
-// `narrowedRows(o)` is the bar and the pane; `rowPane(o, view)` is the pane under a bar the page draws
-// itself (the library's, which its grid tabs share).
+// playlist pages (collections.js, playlist.js), and the workbench's two panes, whose owner
+// (workbenchRows.ts) mounts their roots (`mount`, mountOwned: an owner's state, actions and effects beside the
+// pane's), and whose library pane asks the bar its own way (`fetch`, `relative`). The page reaches an owned
+// root through the pane (PaneHandle): `reread` after its own snapshot, `act` for the owner's actions, and
+// `told`, what the pane last told it. `narrowedRows(o)` is the bar and the pane; `rowPane(o, view)` is the
+// pane under a bar the page draws itself (the library's, which its grid tabs share).
 //
 // The items: a sorted list's are the catalogue's hashes in the store's sort that the page keeps
 // (`keep`), sorted only when the catalogue or the sort is new, or a track's sort key changed (sortedHashes,
@@ -24,11 +25,12 @@
 // utsikt reads the list's place again after each draw of the root (v0.25.0), so a grid above that changes
 // height with the narrowing moves the window with it.
 import { type Dispatch, type Step } from "./ui/app.js";
-import { type View } from "./ui/view.js";
+import { type Tagged, type View } from "./ui/view.js";
 import { FILTERS_EMPTY_NOTE, note, type NoteLink, searchFailedWords } from "./listViews.js";
 import {
   listInitial,
   type ListAction,
+  type OwnerAction,
   type ListEffect,
   type ListItem,
   type ListKind,
@@ -100,7 +102,7 @@ export type State = ListState & {
   readonly filters: Note | null;
 };
 
-export type Action = ListAction | ({ readonly type: "sourced" } & Source);
+export type Action = ListAction | OwnerAction | ({ readonly type: "sourced" } & Source);
 
 export type Effect = ListEffect;
 
@@ -114,7 +116,7 @@ export function initial(source: Source, none: Note, widths: Readonly<Record<stri
 
 const sameNotes = (a: Note | null, b: Note | null): boolean => (a === null || b === null ? a === b : sameNote(a, b));
 
-export function update(state: State, action: Action): Step<State, Effect> {
+export function update<S extends State>(state: S, action: Action): Step<S, Effect> {
   if (action.type !== "sourced") return listUpdate(state, action);
   const step = listUpdate(state, { ...action, type: "synced" });
   if (sameNote(step.state.missing, action.missing) && sameNotes(step.state.filters, action.filters)) return step;
@@ -132,36 +134,48 @@ const shownOf = (s: State): Shown => ({
 /** The note `s` draws in the place of its rows, or null while it shows some. */
 export const paneNote = (s: State): Note | null => listNote(shownOf(s), s);
 
-/** The pane's rows, or the note in their place. */
-export function paneView(s: State): View<Action>[] {
+/** The pane's rows, or the note in their place: a view whose actions are the pane's, for any root that takes them (an owner's, `X` beside). */
+export function paneView<X extends Tagged = never>(s: State): View<Action | X>[] {
   const empty = paneNote(s);
-  return [empty ? note<Action>(empty[0], empty[1], empty[2]) : listView<Action>(s)];
+  return [empty ? note<Action | X>(empty[0], empty[1], empty[2]) : listView<Action | X>(s)];
+}
+
+/** A pane's root as it runs: give it the pane's actions, or its owner's (`X`), and stop it as the page ends. */
+export interface PaneRoot<X = never> {
+  readonly dispatch: Dispatch<Action | X>;
+  readonly stop: () => void;
 }
 
 /** Runs a pane's root on `box` from `source`; feed it with the dispatch it returns, and stop it as the page ends. */
-export type PaneMount = (box: HTMLElement, source: Source, none: Note, kind: ListKind, world: ListWorld) => { dispatch: Dispatch<Action>; stop: () => void };
+export type PaneMount<X = never> = (box: HTMLElement, source: Source, none: Note, kind: ListKind, world: ListWorld) => PaneRoot<X>;
 
 /**
- * Runs a pane's root on `box`, with an owner's update (`ownUpdate`, which hands the pane's actions to
- * `update`) and its effect runner (`own`, which gives back the list's effects): the one place a pane's
- * root is made, for the pane's own (mountPane) and its owners' (workbenchRows.ts).
+ * An owner of a pane's root (workbenchRows.ts): its state, the pane's with its own fields (`init`), its update of
+ * its own actions (`X`), which hands the pane's to `update`, and its effect runner (`run`), which gives back the
+ * list's effects.
  */
-export function mountOwned<A extends { readonly type: string }, E>(
+export interface PaneOwner<S extends State, X, E> {
+  readonly init: (state: State) => S;
+  readonly update: (state: S, action: Action | X) => Step<S, E>;
+  readonly run: (effect: E, act: (action: Action | X) => void) => ListEffect<Action | X> | null;
+}
+
+/** Runs a pane's root on `box` for its owner: the one place a pane's root is made, for the pane's own (mountPane) and its owners'. */
+export function mountOwned<S extends State, X extends Tagged, E>(
   box: HTMLElement,
   source: Source,
   none: Note,
   kind: ListKind,
   world: ListWorld,
-  ownUpdate: (state: State, action: A) => Step<State, E>,
-  own: (effect: E, act: (action: A) => void) => ListEffect<A> | null,
-): { dispatch: Dispatch<A>; stop: () => void } {
-  const init: Step<State, E> = { state: initial(source, none, keptWidths(kind.listId), kind, world.remPx()).state, effects: [] };
-  // An owner's actions hold the pane's (Action), so the pane's view gives only actions its update takes.
-  return mountList<State, A, E>(box, { init, update: ownUpdate, view: paneView as (s: State) => View<A>[] }, world, own);
+  owner: PaneOwner<S, X, E>,
+): PaneRoot<X> {
+  const init: Step<S, E> = { state: owner.init(initial(source, none, keptWidths(kind.listId), kind, world.remPx()).state), effects: [] };
+  return mountList<S, Action | X, E>(box, { init, update: owner.update, view: paneView<X> }, world, owner.run);
 }
 
 /** The pane's own root, with no owner: every effect is the list's. */
-export const mountPane: PaneMount = (box, source, none, kind, world) => mountOwned<Action, Effect>(box, source, none, kind, world, update, (effect) => effect);
+export const mountPane: PaneMount = (box, source, none, kind, world) =>
+  mountOwned<State, never, Effect>(box, source, none, kind, world, { init: (s) => s, update, run: (effect) => effect });
 
 /* ------------------------------------------------------------ the catalogue sorted */
 
@@ -220,7 +234,7 @@ export type PaneRows<T> =
   | { readonly order: "own"; readonly tracks: () => readonly T[] };
 
 /** What a page asks of its pane. */
-export interface PaneOptions<T extends PaneTrack> {
+export interface PaneOptions<T extends PaneTrack, X = never> {
   /** The list's kind: its order must be the rows' (a sorted kind for sorted rows). */
   readonly kind: ListKind;
   readonly rows: PaneRows<T>;
@@ -237,7 +251,7 @@ export interface PaneOptions<T extends PaneTrack> {
    */
   readonly filtersNote?: (state: unknown, ctx: FiltersCtx) => string | null;
   /** How the pane's root is mounted: its owner's (workbenchRows.ts), or the pane's own (mountPane). */
-  readonly mount?: PaneMount;
+  readonly mount?: PaneMount<X>;
 }
 
 /** What the bar's answer was asked with: its words, its filters and how many filter groups are on (narrow.js narrowedView). */
@@ -269,18 +283,31 @@ const sameItems = (prev: readonly ListItem[], next: readonly ListItem[]) =>
 /** A new catalogue asks the bar `view` again: its answer may be another. The bar is left alone while it is typed in. */
 export const catalogueRefresh = (view: Bar) => () => view.refresh({ bar: !view.el.contains(document.activeElement), keep: true });
 
+/** What a pane gives its page beyond its node: its owner's ways in (the workbench's playlist pane's). */
+export interface PaneHandle<T, X> {
+  /** Reads the items again and feeds them, with no new ask of the bar: the page has a new snapshot. */
+  readonly reread: () => void;
+  /** Gives the root an owner's action (`X`) or the pane's; none before the bar's first answer mounts it. */
+  readonly act: (action: Action | X) => void;
+  /** What the page was last told (`onChange`): the rows shown and whether they are narrowed; null before the first answer. */
+  readonly told: () => Told<T> | null;
+}
+
 /**
  * The pane of `o` under the page's bar `view()`: the rows, and what the page draws above them. Give it
  * each answer of the bar (`answer`); it hears the catalogue, the player, the marks and the notation
  * itself. Call `dispose()` from the page's cleanup.
  */
-export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar): { el: HTMLElement; answer: (state: unknown, ctx: AnswerCtx) => void; dispose: () => void } {
+export function rowPane<T extends PaneTrack, X = never>(
+  o: PaneOptions<T, X>,
+  view: () => Bar,
+): PaneHandle<T, X> & { el: HTMLElement; answer: (state: unknown, ctx: AnswerCtx) => void; dispose: () => void } {
   if ((o.kind.order.kind === "sorted") !== (o.rows.order === "sorted")) throw new Error("track list " + o.kind.listId + ": its kind's order is not its rows'");
   const rows = o.rows;
   const above = h("div");
   const box = h("div");
   const el = h("div", {}, [above, box]);
-  let root: { dispatch: Dispatch<Action>; stop: () => void } | null = null;
+  let root: PaneRoot<X> | null = null;
   /** The page's tracks as last read, in the order drawn (own order), and the items. */
   let own: readonly T[] = [];
   let items: readonly ListItem[] = [];
@@ -288,7 +315,8 @@ export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar)
   let narrowedBy = false;
   /** What the filters say when they leave nothing, for the last answer (filtersNote); null for the filters' note. */
   let filters: Note | null = null;
-  let told: { items: readonly ListItem[]; narrow: Narrow; narrowed: boolean } | null = null;
+  let said: { items: readonly ListItem[]; narrow: Narrow; narrowed: boolean } | null = null;
+  let told: Told<T> | null = null;
 
   function read(): void {
     if (rows.order === "own") {
@@ -309,15 +337,16 @@ export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar)
   function tell(fresh: boolean): void {
     const failed = narrow.kind === "failed";
     const now = { items, narrow, narrowed: narrowedBy && !failed };
-    if (!fresh && told && told.items === items && told.narrow === narrow && told.narrowed === now.narrowed) return;
-    told = now;
+    if (!fresh && said && said.items === items && said.narrow === narrow && said.narrowed === now.narrowed) return;
+    said = now;
     if (!o.above && !o.onChange) return;
     const shown = shownItems(items, narrow);
     const all = items.map((_, at) => trackAt(at));
     const showing = shown ? shown.map((at) => all[at]!) : all;
     const node = o.above && showing.length ? o.above(showing, now.narrowed) : null;
     above.replaceChildren(...(node ? [node] : []));
-    o.onChange?.({ all, rows: showing, narrowed: now.narrowed, failed });
+    told = { all, rows: showing, narrowed: now.narrowed, failed };
+    o.onChange?.(told);
   }
 
   function answer(state: unknown, ctx: AnswerCtx): void {
@@ -327,7 +356,8 @@ export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar)
     const words = ctx.nFilters && o.filtersNote ? o.filtersNote(state, ctx) : null;
     filters = words ? [FILTERS_EMPTY_NOTE[0], words] : null;
     if (root) feed();
-    else root = (o.mount ?? mountPane)(box, source(), o.empty.none, o.kind, world() as ListWorld);
+    // A pane with no owner takes no owner's actions: its X is never.
+    else root = (o.mount ?? (mountPane as PaneMount<X>))(box, source(), o.empty.none, o.kind, world() as ListWorld);
     root.dispatch({ type: "narrowed", narrow });
     tell(true);
   }
@@ -359,6 +389,13 @@ export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar)
   return {
     el,
     answer,
+    reread() {
+      read();
+      feed();
+      tell(false);
+    },
+    act: (action) => root?.dispatch(action),
+    told: () => told,
     dispose() {
       for (const off of offs) off();
       root?.stop();
@@ -367,7 +404,7 @@ export function rowPane<T extends PaneTrack>(o: PaneOptions<T>, view: () => Bar)
 }
 
 /** What a page asks of its bar and pane: the pane's options, and the bar's view key, name and placeholder. */
-export interface NarrowedOptions<T extends PaneTrack> extends PaneOptions<T> {
+export interface NarrowedOptions<T extends PaneTrack, X = never> extends PaneOptions<T, X> {
   /** The view key its narrowing is kept under (narrow.js), and the name shown (a new one resets the narrowing). */
   readonly key: string;
   readonly instance?: string;
@@ -381,10 +418,12 @@ export interface NarrowedOptions<T extends PaneTrack> extends PaneOptions<T> {
 /**
  * narrow.js's bar over the pane of `o`, with no page chrome; hidden while the page has no tracks, as there
  * is nothing to narrow. `refreshSoon(opts)` asks the bar again, debounced (the workbench's cursor moved to
- * other neighbours). Call `dispose()` from the page's cleanup.
+ * other neighbours); `reread`, `act` and `told` are the pane's (PaneHandle). Call `dispose()` from the page's cleanup.
  */
-export function narrowedRows<T extends PaneTrack>(o: NarrowedOptions<T>): { el: HTMLElement; refreshSoon: (opts?: { keep?: boolean }) => void; dispose: () => void } {
-  const pane = rowPane<T>({
+export function narrowedRows<T extends PaneTrack, X = never>(
+  o: NarrowedOptions<T, X>,
+): PaneHandle<T, X> & { el: HTMLElement; refreshSoon: (opts?: { keep?: boolean }) => void; dispose: () => void } {
+  const pane = rowPane<T, X>({
     ...o,
     onChange: (told) => {
       view.el.hidden = told.all.length === 0;
@@ -405,6 +444,9 @@ export function narrowedRows<T extends PaneTrack>(o: NarrowedOptions<T>): { el: 
   return {
     el,
     refreshSoon: (opts) => void view.refreshSoon(opts),
+    reread: pane.reread,
+    act: pane.act,
+    told: pane.told,
     dispose() {
       view.dispose();
       pane.dispose();

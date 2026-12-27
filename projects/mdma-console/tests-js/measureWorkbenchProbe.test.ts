@@ -1,7 +1,6 @@
 /// <reference lib="deno.ns" />
 // The workbench measurement's probe (measure/workbenchProbe.ts) in the console's own page: today's
-// workbench (workbench.js: its library pane a root of rowPane.ts narrowedRows, #274 S4.2, its playlist pane
-// trackList.js's narrowedTracks of lists.js rows) on an in-memory
+// workbench (workbench.js: both panes roots of rowPane.ts narrowedRows, #274 S4.2 and S4.3) on an in-memory
 // page (fakeBrowser.ts, its MutationObserver told of every change as a browser's is) behind a faked
 // node, the gate and the probe installed as the harness installs them. Time moves only by frames
 // (measureFrames.ts).
@@ -143,10 +142,10 @@ Deno.test("a first draw mounts the workbench anew, the served playlist's load in
   });
 });
 
-Deno.test("a player event redraws today's panes", async () => {
+Deno.test("a player event that changes no row changes no node of either pane", async () => {
   await withProbe(6, async (probe) => {
     const d = await until(probe.noChange());
-    assertEquals([d.drew, d.changed], [true, true]);
+    assertEquals([d.drew, d.changed], [true, false]);
   });
 });
 
@@ -180,7 +179,7 @@ Deno.test("a cursor step is ArrowDown on the focused playlist line: the focus mo
     await until(probe.top("pl"));
     dispatching();
     const d = await until(probe.step());
-    // The cursor is the gap after the selected line: its marker sits before the line after it (cursorLogic.js markerFor).
+    // The cursor is the gap after the selected line: its marker sits before the line after it (trackListView.ts insertMark).
     const li = rowAt("pl", 2).parent as El;
     assertEquals([doc.activeElement === rowAt("pl", 1), li.classList.contains("ins-before"), d.drew, d.changed], [true, true, true, true]);
   });

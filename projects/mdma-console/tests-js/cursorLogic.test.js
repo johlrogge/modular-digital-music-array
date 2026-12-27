@@ -1,6 +1,6 @@
 // The playlist insertion cursor (ADR-062 section 2): selection to gap, the narrowed mapping, advance after an
 // insert, clamping after a new snapshot, undo and redo, and the neighbours. No page, no network, no timers.
-import { followFocus, markerFor, escapeCursor, endCursor, cursorAfter, cursorBefore, gapOf, clampCursor, stepCursor, advance, insertedVisible, travelHistory, neighbours, insertOps, cursorStatus } from "../static/js/cursorLogic.js";
+import { followFocus, escapeCursor, endCursor, cursorAfter, cursorBefore, gapOf, clampCursor, stepCursor, advance, insertedVisible, travelHistory, neighbours, insertOps, cursorStatus } from "../static/js/cursorLogic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -156,18 +156,6 @@ Deno.test("followFocus: focus returning to the row the cursor is before keeps it
   eq(followFocus(cursorBefore(3), 4), cursorAfter(4));
   eq(followFocus(cursorAfter(3), 3), cursorAfter(3));
   eq(followFocus(endCursor(), 2), cursorAfter(2));
-});
-
-Deno.test("markerFor: a line above the first drawn row at or after the gap, below the last only when it is the last visible row", () => {
-  eq(markerFor(0, [0, 1, 2], 2), { at: 0, side: "before" });
-  eq(markerFor(2, [0, 1, 2], 2), { at: 2, side: "before" });
-  eq(markerFor(3, [0, 1, 2], 2), { at: 2, side: "after" });
-  eq(markerFor(5, [3, 7, 9], 9), { at: 7, side: "before" });
-  // Paged: 60 drawn of 100, the gap at the end is not drawn yet: no marker.
-  const drawn = Array.from({ length: 60 }, (_, i) => i);
-  eq(markerFor(100, drawn, 99), null);
-  eq(markerFor(60, drawn, 99), null);
-  eq(markerFor(100, [], 99), null);
 });
 
 Deno.test("Escape leaves the selection: the cursor returns to the end", () => {

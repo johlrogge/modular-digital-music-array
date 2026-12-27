@@ -591,12 +591,12 @@ Deno.test("trackRow: the li says its place among the rows the list shows, from 1
 });
 
 /** An unavailable line drawn alone, with `end` as its end cell's text, and what it gives. */
-function line(end: string) {
+function line(end: string, tool: ListCtx["tool"] = null) {
   const ul = doc.el("ul", { class: "trows" });
   doc.body.append(ul);
   const acts: RowAct[] = [];
   const r = unavailableIn({ token: "t9", reason: "Not in the library" }, "~t9#0", 4, { ...how, end, number: "5" });
-  renderer<RowAct>(ul, doc, (a) => acts.push(a))([trackRow(r, ctxOf(CASES[4]!), { at: 5, of: 9 })]);
+  renderer<RowAct>(ul, doc, (a) => acts.push(a))([trackRow(r, ctxOf(CASES[4]!, tool), { at: 5, of: 9 })]);
   return { li: ul.querySelector("li")!, row: ul.querySelector(".trow")!, acts };
 }
 
@@ -637,7 +637,7 @@ Deno.test("trackRow: a preview row says so (data-previews) and leaves PageUp and
 });
 
 Deno.test("trackRow: a list's tool is the first button of the actions cell, says what it does to the track, and gives the row's tool action", () => {
-  const out = viewRows(LIB, { icon: "plus", label: "Add" });
+  const out = viewRows(LIB, { icon: "plus", label: "Add", key: null, lines: false });
   const end = out.lis[0]!.querySelector('[data-col="actions"]')!;
   const tool = end.querySelectorAll("button")[0]!;
   tool.click();
@@ -645,4 +645,72 @@ Deno.test("trackRow: a list's tool is the first button of the actions cell, says
   assertEquals(out.acts, [{ type: "row-tool", key: A + "#0" }]);
   // Without one, the heart is first.
   assertEquals(viewRows(LIB).lis[0]!.querySelector('[data-col="actions"] button')!.classList.contains("heart-btn"), true);
+});
+
+/* ------------------------------------------------------------ Remove with Delete, Esc, and the marker (#274 S4.3) */
+
+/** The workbench playlist pane's tool: Remove, on Delete, on every line. */
+const REMOVE = { icon: "trash", label: "Remove", key: "Delete", lines: true } as const;
+
+Deno.test("trackRow: a tool on Delete says so, in its label and the row's keys; Delete and Backspace give the row's delete, and Esc lets go", () => {
+  const out = viewRows(LIB, REMOVE);
+  const row = out.lis[0]!.querySelector(".trow")!;
+  const tool = row.querySelector('[data-col="actions"] button')!;
+  row.focus();
+  const pressed = [doc.press("Delete"), doc.press("Backspace"), doc.press("Escape"), doc.press("Delete", { shiftKey: true })];
+  assertEquals([tool.getAttribute("aria-label"), row.getAttribute("aria-keyshortcuts")!.endsWith(" Delete Backspace")], ["Remove “Alpha” (Del)", true]);
+  assertEquals(pressed.map((e) => e.defaultPrevented), [true, true, true, false]);
+  assertEquals(out.acts.filter((a) => a.type !== "row-focus"), [
+    { type: "row-key", key: A + "#0", act: { type: "delete" } },
+    { type: "row-key", key: A + "#0", act: { type: "delete" } },
+    { type: "row-key", key: A + "#0", act: { type: "let-go" } },
+  ]);
+});
+
+Deno.test("trackRow: without a tool on Delete, Delete is not the row's, and Esc still lets go", () => {
+  const { row, acts } = drawn();
+  row(0).focus();
+  const pressed = [doc.press("Delete"), doc.press("Escape")];
+  assertEquals([pressed.map((e) => e.defaultPrevented), row(0).getAttribute("aria-keyshortcuts")!.includes("Delete")], [[false, true], false]);
+  assertEquals(acts.filter((a) => a.type !== "row-focus"), [{ type: "row-key", key: A + "#0", act: { type: "let-go" } }]);
+});
+
+Deno.test("trackRow: an unavailable line with the list's tool on lines draws the tool, takes the focus, and gives the tool on a click, Delete or Backspace, and lets go on Esc", () => {
+  const { row, acts } = line("", REMOVE);
+  const tool = row.querySelector('[data-col="actions"] button')!;
+  row.focus();
+  const pressed = [doc.press("Delete"), doc.press("Backspace"), doc.press("Escape"), doc.press("ArrowDown"), doc.press("Enter")];
+  tool.click();
+  assertEquals([row.getAttribute("tabindex"), tool.getAttribute("aria-label"), row.getAttribute("aria-keyshortcuts")], ["0", "Remove “Unknown track” (Del)", ROW_KEYS + " Delete Backspace"]);
+  assertEquals(pressed.map((e) => e.defaultPrevented), [true, true, true, true, false]);
+  const key = "~t9#0";
+  assertEquals(acts, [
+    { type: "row-focus", key },
+    { type: "row-key", key, act: { type: "delete" } },
+    { type: "row-key", key, act: { type: "delete" } },
+    { type: "row-key", key, act: { type: "let-go" } },
+    { type: "row-step", key, by: 1 },
+    { type: "row-tool", key },
+  ]);
+});
+
+Deno.test("trackRow: a tool not on lines leaves an unavailable line as it was: no button, no focus", () => {
+  const { row } = line("", { icon: "plus", label: "Add", key: null, lines: false });
+  assertEquals([row.getAttribute("tabindex"), row.querySelectorAll("button").length], [null, 0]);
+});
+
+Deno.test("trackRow: the insertion marker is the li's class, above or below the row, outside the row's memo", () => {
+  const ul = doc.el("ul", { class: "trows" });
+  doc.body.append(ul);
+  const draw = renderer<RowAct>(ul, doc, () => {});
+  const r = inOf(A);
+  const c = ctxOf(LIB);
+  draw([trackRow(r, c, { at: 1, of: 3, insert: "before" })]);
+  const li = ul.querySelector("li")!;
+  const row = li.querySelector(".trow")!;
+  const before = li.getAttribute("class");
+  draw([trackRow(r, c, { at: 1, of: 3, insert: "after" })]);
+  const after = li.getAttribute("class");
+  draw([trackRow(r, c, { at: 1, of: 3, insert: null })]);
+  assertEquals([before, after, li.hasAttribute("class"), ul.querySelector(".trow") === row], ["ins-before", "ins-after", false, true]);
 });

@@ -116,3 +116,17 @@ Deno.test("rowStepAction: Shift (but on G), Ctrl, Alt and Meta, and any other ke
   }
   assertEquals([by("Enter"), by("l"), by("Escape")], [null, null, null]);
 });
+
+/* ------------------------------------------------------------ a line's keys (#274 S4.3) */
+
+Deno.test("rowKeyAction: Esc lets go of the row, on it or on a button in it; with a modifier, or outside it, it is not the row's", () => {
+  assertEquals([act("Escape"), act("Escape", {}, { place: "control" }), act("Escape", {}, { previews: true })], [{ type: "let-go" }, { type: "let-go" }, { type: "let-go" }]);
+  assertEquals([act("Escape", { shiftKey: true }), act("Escape", { ctrlKey: true }), act("Escape", {}, { place: "outside" })], [null, null, null]);
+});
+
+Deno.test("rowKeyAction: Delete and Backspace are the row's tool only where it deletes, with no modifier", () => {
+  assertEquals([act("Delete"), act("Backspace")], [null, null]);
+  const deletes = { deletes: true };
+  assertEquals([act("Delete", {}, deletes), act("Backspace", {}, deletes), act("Delete", {}, { ...deletes, place: "control" })], [{ type: "delete" }, { type: "delete" }, { type: "delete" }]);
+  assertEquals([act("Delete", { shiftKey: true }, deletes), act("Backspace", { altKey: true }, deletes), act("Delete", {}, { ...deletes, place: "outside" })], [null, null, null]);
+});
