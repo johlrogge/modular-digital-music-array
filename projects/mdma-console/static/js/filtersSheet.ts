@@ -12,7 +12,7 @@ import type { Action as LayerAction } from "./overlays.ts";
 import { BPM_DEFAULT_TOLERANCE, BPM_PRESETS, bpmFromCursor, emptyFilters, filterReach, FROM_CURSOR, keyFilter, keyFromCursor, markLabel, RANGES } from "./logic.js";
 import { chooseSteps, cursorSettings, fixedSettings, keyPreview, SIDES, sideOf } from "./relativeLogic.js";
 import { glyph, segmentedView } from "./listViews.js";
-import { ADDED, type Filters, type Sides } from "./narrowBar.ts";
+import { ADDED, type Filters, type Sides } from "./narrowBar.js";
 import type { ApiResolved } from "../../types/api.d.ts";
 
 /** A key of the wheel, as GET /api/keys gives it, with its name as the notation shows it. */
