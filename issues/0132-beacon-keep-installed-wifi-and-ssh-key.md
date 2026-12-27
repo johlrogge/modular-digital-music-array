@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Beacon form: offer to keep the installed Wi-Fi, SSH key and hostname

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: grid-editor
 ---
 
 # Beat grid editor: open points after slices 1-2

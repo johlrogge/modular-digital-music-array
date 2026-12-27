@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: recordings
 ---
 
 # Recordings: "Add to library" makes a recording an ordinary track

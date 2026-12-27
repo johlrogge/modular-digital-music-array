@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # avahi renames a node to <host>-2 after reboot when ethernet and wifi share a subnet

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: listening
 ---
 
 # Console: no Facts event reaches the page on a node

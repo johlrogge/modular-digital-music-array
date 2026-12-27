@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # USB copy: a non-NotFound error makes every inbox name count as taken

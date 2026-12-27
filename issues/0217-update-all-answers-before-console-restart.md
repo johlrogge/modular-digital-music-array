@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: updates
 ---
 
 # Console: POST /update-all doesn't answer before the console restarts itself

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Beacon: one main track, optional side quests, clear "done" and hand-off to the console

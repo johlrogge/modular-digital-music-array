@@ -1,5 +1,6 @@
 ---
 status: doing
+roadmap: onboarding
 ---
 
 # The beacon knows nothing about music: node profiles

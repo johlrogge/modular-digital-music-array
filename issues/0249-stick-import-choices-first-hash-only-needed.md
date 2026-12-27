@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # Stick import: make choices first, identify by metadata, hash only what's needed

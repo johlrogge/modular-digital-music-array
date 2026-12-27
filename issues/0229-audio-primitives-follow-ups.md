@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: grid-editor
 ---
 
 # Audio primitives follow-ups: envelope NaN, invented channel count, one SampleRate

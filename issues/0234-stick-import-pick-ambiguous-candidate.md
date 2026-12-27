@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # Stick import: let the user pick a candidate for ambiguous tracks

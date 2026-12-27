@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: cli
 ---
 
 # usb register help says to replug, but the card shows registered at once

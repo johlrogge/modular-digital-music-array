@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # Stick import: a stick that drops out reads as cancelled; console still shows running

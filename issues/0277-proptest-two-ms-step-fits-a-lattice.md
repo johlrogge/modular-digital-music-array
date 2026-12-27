@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # pioneer_import proptest: a 2 ms step after beat 2 fits a constant grid

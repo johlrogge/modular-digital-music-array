@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: cdj
 ---
 
 # Pro DJ Link screen: all CDJ waveforms stacked, drawn with a mixer profile

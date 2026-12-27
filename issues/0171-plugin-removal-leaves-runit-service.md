@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: updates
 ---
 
 # Packaging: removing a plugin leaves a dangling runit service

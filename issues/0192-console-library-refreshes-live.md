@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: listening
 ---
 
 # Console: library view refreshes by itself as tracks arrive

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # Nodes hang or halt after the ethernet cable is pulled

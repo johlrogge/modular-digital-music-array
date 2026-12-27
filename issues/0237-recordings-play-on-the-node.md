@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: recordings
 ---
 
 # Recordings play on the node as a held listen (ADR-065 B1-B3, ADR-064 S5)

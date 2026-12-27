@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: console-utsikt
 ---
 
 # Console plugin points: pages declare a menu item and shortcut; conflicts detected; keys customisable

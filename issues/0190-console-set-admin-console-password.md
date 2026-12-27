@@ -1,6 +1,7 @@
 ---
 status: open
 needs: [188]
+roadmap: security
 ---
 
 # Console: set or change the admin's local console password

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: library
 ---
 
 # library_ipc_client::playlist_remove expects PlaylistContent but gets Pong

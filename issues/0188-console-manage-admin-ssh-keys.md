@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: security
 ---
 
 # Console: manage admin SSH keys (add, revoke) with key-holder approval

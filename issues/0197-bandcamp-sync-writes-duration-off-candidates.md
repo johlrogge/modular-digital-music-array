@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: bandcamp
 ---
 
 # Bandcamp sync writes artist+title candidates whose duration differs

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # rekordbox import: substring artist/title lookup can match the wrong track

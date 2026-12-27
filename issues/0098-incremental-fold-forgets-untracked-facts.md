@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: library
 ---
 
 # Incremental fold forgets an entity's untracked facts if it isn't live yet

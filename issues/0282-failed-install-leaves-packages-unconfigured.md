@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: updates
 ---
 
 # A failed INSTALL leaves an update's packages unconfigured until the next release

@@ -1,6 +1,7 @@
 ---
 status: open
 needs: [173]
+roadmap: recordings
 ---
 
 # Record directly on the node from an audio interface
