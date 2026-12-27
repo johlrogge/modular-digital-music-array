@@ -1,6 +1,5 @@
 ---
-status: dropped
-why: polish or refactor, untouched since November.
+status: done
 ---
 
 # gateway: typed ServiceUnreachable error instead of a message string
@@ -13,3 +12,5 @@ When a service is down the gateway answers `GatewayResponse::Error { message: "<
 Done when `GatewayResponse::ServiceUnreachable { service, cause }` exists in gateway_protocol and both producers send it, gateway_client surfaces it as `NngClientError::Unreachable`, `map_gw_to_lib_error` maps it to `ClientError::Transport` (so `ResolveError::is_transport()` is true), and the console's classifier needs no special case. A wire change: gateway and clients deploy together.
 
 Closed without doing: polish or refactor, untouched since November.
+
+Done: 38f51fe3 (merged as 60c82930): `NngClientError::ServiceUnreachable`, made in `gateway_client::gateway_error` from the gateway's one `service_unreachable()` constructor.
