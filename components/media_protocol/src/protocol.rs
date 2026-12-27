@@ -1,6 +1,6 @@
 use playback_primitives::{
     AudioOutputConfig, AudioSinkInfo, CanonicalHash, Click, ContentHash, Deck, OutputHealth,
-    PositionMs, SourceName, Volume,
+    PlayRef, PositionMs, RecordingId, SourceName, Volume,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -131,6 +131,14 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         click: Option<Click>,
     },
+    /// Play `recording` at once as a held listen (ADR-065): exactly like
+    /// `Preview`, it holds what is audible and goes back to it when the
+    /// recording ends or on `EndPreview`; never queued, never a play. It starts
+    /// at its start, with no click (a recording has no grid).
+    PreviewRecording {
+        deck: Deck,
+        recording: RecordingId,
+    },
     /// End the preview and restore what was held. A no-op when nothing is
     /// previewing. Answers `ResponseData::NowPlaying` with the track that is
     /// audible afterwards (`None`: nothing).
@@ -187,7 +195,8 @@ pub enum Command {
     /// paused track instead; refused while previewing, whatever the queue
     /// holds ("Previewing: go back first").
     PlayQueue,
-    /// Return the hash of the track currently loaded on deck A (None if nothing playing).
+    /// What is audible on deck A: a track, or a recording played as a held
+    /// listen (None if nothing is playing).
     NowPlaying,
     /// Stop the current track and advance to the next track in the queue atomically.
     Skip,
@@ -259,7 +268,8 @@ pub enum ResponseData {
     Position(usize),
     Length(usize),
     Queue(Vec<ContentHash>),
-    NowPlaying(Option<ContentHash>),
+    /// What is audible (ADR-065 §4): a track is its bare hash, as before.
+    NowPlaying(Option<PlayRef>),
     Count(usize),
     Session(Option<String>),
     AudioOutputs(Vec<AudioSinkInfo>),
@@ -271,7 +281,7 @@ pub enum ResponseData {
     Transport(TransportStatus),
 }
 
-/// Whether a loaded track is playing or paused.
+/// Whether what is loaded is playing or paused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
@@ -303,8 +313,8 @@ pub enum TransportStatus {
     Idle,
     Loaded {
         transport: Transport,
-        /// The audible track.
-        now: ContentHash,
+        /// What is audible: a track, or a recording held as a listen.
+        now: PlayRef,
         /// `None` when the source cannot say (an old source, or a failed poll).
         position_ms: Option<PositionMs>,
         duration_ms: Option<PositionMs>,
@@ -576,11 +586,22 @@ mod tests {
             .is_empty());
     }
 
+    const FULL: &str = "sha256:9fb4105e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5";
+    const RECORDING: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+
+    fn track() -> PlayRef {
+        PlayRef::Track(CanonicalHash::try_from(ContentHash::new(FULL)).unwrap())
+    }
+
+    fn recording() -> PlayRef {
+        PlayRef::Recording(RECORDING.parse().unwrap())
+    }
+
     #[test]
     fn a_previewing_transport_names_what_it_goes_back_to() {
         let status = TransportStatus::Loaded {
             transport: Transport::Playing,
-            now: ContentHash::new("preview"),
+            now: track(),
             position_ms: Some(PositionMs::new(1_000)),
             duration_ms: None,
             preview: Some(PreviewStatus {
@@ -604,11 +625,13 @@ mod tests {
         );
     }
 
+    /// Golden: the transport of a track is byte for byte what it was before
+    /// recordings could play (ADR-065 §4).
     #[test]
     fn transport_response_roundtrips_and_tolerates_a_missing_preview() {
         let status = TransportStatus::Loaded {
             transport: Transport::Paused,
-            now: ContentHash::new("abc"),
+            now: track(),
             position_ms: Some(PositionMs::new(1_500)),
             duration_ms: Some(PositionMs::new(240_000)),
             preview: None,
@@ -616,15 +639,19 @@ mod tests {
         let json = serde_json::to_string(&ResponseData::Transport(status.clone())).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"transport","value":{"state":"loaded","transport":"paused","now":"abc","position_ms":1500,"duration_ms":240000,"preview":null}}"#
+            format!(
+                r#"{{"type":"transport","value":{{"state":"loaded","transport":"paused","now":"{FULL}","position_ms":1500,"duration_ms":240000,"preview":null}}}}"#
+            )
         );
         let ResponseData::Transport(back) = serde_json::from_str(&json).unwrap() else {
             panic!("expected Transport");
         };
         assert_eq!(back, status);
 
-        let no_preview = r#"{"type":"transport","value":{"state":"loaded","transport":"playing","now":"abc","position_ms":null,"duration_ms":null}}"#;
-        let ResponseData::Transport(loaded) = serde_json::from_str(no_preview).unwrap() else {
+        let no_preview = format!(
+            r#"{{"type":"transport","value":{{"state":"loaded","transport":"playing","now":"{FULL}","position_ms":null,"duration_ms":null}}}}"#
+        );
+        let ResponseData::Transport(loaded) = serde_json::from_str(&no_preview).unwrap() else {
             panic!("expected Transport");
         };
         assert!(matches!(
@@ -635,6 +662,74 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Golden: a recording held as a listen is `now` as an object naming it.
+    #[test]
+    fn the_transport_of_a_recording_names_it_and_what_it_goes_back_to() {
+        let status = TransportStatus::Loaded {
+            transport: Transport::Playing,
+            now: recording(),
+            position_ms: Some(PositionMs::new(61_000)),
+            duration_ms: Some(PositionMs::new(3_600_000)),
+            preview: Some(PreviewStatus { back_to: None }),
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            json,
+            format!(
+                r#"{{"state":"loaded","transport":"playing","now":{{"recording":"{RECORDING}"}},"position_ms":61000,"duration_ms":3600000,"preview":{{"back_to":null}}}}"#
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<TransportStatus>(&json).unwrap(),
+            status
+        );
+    }
+
+    /// Golden: `NowPlaying` of a track is the bare hash, as before; of a
+    /// recording, the object naming it.
+    #[test]
+    fn now_playing_is_a_bare_hash_for_a_track_and_names_a_recording() {
+        let json = serde_json::to_string(&ResponseData::NowPlaying(Some(track()))).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"type":"now_playing","value":"{FULL}"}}"#)
+        );
+        let json = serde_json::to_string(&ResponseData::NowPlaying(Some(recording()))).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"type":"now_playing","value":{{"recording":"{RECORDING}"}}}}"#)
+        );
+        assert!(matches!(
+            serde_json::from_str::<ResponseData>(&json).unwrap(),
+            ResponseData::NowPlaying(Some(r)) if r == recording()
+        ));
+        let json = serde_json::to_string(&ResponseData::NowPlaying(None)).unwrap();
+        assert_eq!(json, r#"{"type":"now_playing","value":null}"#);
+    }
+
+    #[test]
+    fn preview_recording_carries_a_deck_and_a_recording_id_and_no_hash() {
+        let command = Command::PreviewRecording {
+            deck: Deck::A,
+            recording: RECORDING.parse().unwrap(),
+        };
+        let json = serde_json::to_string(&command).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"preview_recording":{{"deck":"A","recording":"{RECORDING}"}}}}"#)
+        );
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::PreviewRecording { deck: Deck::A, recording } if recording.to_string() == RECORDING
+        ));
+        assert!(command.hashes_held().is_empty());
+        assert!(command.check_canonical().is_ok());
+        assert!(serde_json::from_str::<Command>(
+            r#"{"preview_recording":{"deck":"A","recording":"nope"}}"#
+        )
+        .is_err());
     }
 
     #[test]

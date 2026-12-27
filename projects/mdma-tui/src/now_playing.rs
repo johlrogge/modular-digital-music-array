@@ -1,5 +1,5 @@
 use event_protocol::PlaybackEvent;
-use mdma_client::{ContentHash, Deck, PositionMs, Transport, TransportStatus};
+use mdma_client::{ContentHash, Deck, PlayRef, PositionMs, Transport, TransportStatus};
 
 /// Represents the current playback state as a proper enum,
 /// eliminating the illegal state of (None, is_paused=true).
@@ -7,20 +7,20 @@ use mdma_client::{ContentHash, Deck, PositionMs, Transport, TransportStatus};
 pub enum PlaybackStatus {
     Stopped,
     Playing {
-        track: ContentHash,
+        track: PlayRef,
         position_ms: u64,
         duration_ms: u64,
     },
     Paused {
-        track: ContentHash,
+        track: PlayRef,
         position_ms: u64,
         duration_ms: u64,
     },
 }
 
 impl PlaybackStatus {
-    /// The track shown, if any.
-    fn track(&self) -> Option<&ContentHash> {
+    /// What is shown, if anything: a track, or a recording held as a listen.
+    pub fn track(&self) -> Option<&PlayRef> {
         match self {
             PlaybackStatus::Stopped => None,
             PlaybackStatus::Playing { track, .. } | PlaybackStatus::Paused { track, .. } => {
@@ -106,8 +106,17 @@ impl NowPlaying {
     /// Whether an event names a track other than the one shown. Such an
     /// event is about something that is not audible (the held track while a
     /// preview plays), so it must not change what is shown.
-    fn names_other_track(&self, hash: &ContentHash) -> bool {
-        self.status.track().is_some_and(|shown| shown != hash)
+    fn names_other_track(&self, item: &PlayRef) -> bool {
+        self.status.track().is_some_and(|shown| shown != item)
+    }
+
+    /// [`Self::names_other_track`] for an event that names a track by its
+    /// hash: a hash that is not a full one is no track playback plays.
+    fn names_other_hash(&self, hash: &ContentHash) -> bool {
+        match played(hash) {
+            Some(item) => self.names_other_track(&item),
+            None => self.status.track().is_some(),
+        }
     }
 
     /// Whether the event is about the deck shown: deckless (node-scoped) events
@@ -122,9 +131,12 @@ impl NowPlaying {
             return false;
         }
         match event {
-            PlaybackEvent::TrackEnded { hash, .. }
-            | PlaybackEvent::TrackStopped { hash, .. }
-            | PlaybackEvent::TrackPaused { hash, .. }
+            PlaybackEvent::TrackEnded { hash, .. } | PlaybackEvent::TrackStopped { hash, .. }
+                if self.names_other_hash(hash) =>
+            {
+                false
+            }
+            PlaybackEvent::TrackPaused { hash, .. }
             | PlaybackEvent::TrackResumed { hash, .. }
             | PlaybackEvent::PositionUpdate { hash, .. }
                 if self.names_other_track(hash) =>
@@ -132,8 +144,11 @@ impl NowPlaying {
                 false
             }
             PlaybackEvent::TrackStarted { hash, .. } => {
+                let Some(track) = played(hash) else {
+                    return false;
+                };
                 self.status = PlaybackStatus::Playing {
-                    track: hash.clone(),
+                    track,
                     position_ms: 0,
                     duration_ms: 0,
                 };
@@ -238,12 +253,33 @@ impl NowPlaying {
     }
 }
 
+/// The track a play event's hash names: playback plays full hashes only.
+fn played(hash: &ContentHash) -> Option<PlayRef> {
+    mdma_client::CanonicalHash::try_from(hash.clone())
+        .ok()
+        .map(PlayRef::Track)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A full hash made of `s`, so that it is a track playback can play.
     fn make_hash(s: &str) -> ContentHash {
-        ContentHash::new(s)
+        let hex: String = s
+            .bytes()
+            .map(|b| format!("{:02x}", b))
+            .collect::<String>()
+            .chars()
+            .cycle()
+            .take(64)
+            .collect();
+        ContentHash::new(format!("sha256:{hex}"))
+    }
+
+    /// [`make_hash`] as what is audible.
+    fn make_item(s: &str) -> PlayRef {
+        played(&make_hash(s)).unwrap()
     }
 
     #[test]
@@ -257,7 +293,7 @@ mod tests {
         assert_eq!(
             np.status,
             PlaybackStatus::Playing {
-                track: hash,
+                track: played(&hash).unwrap(),
                 position_ms: 0,
                 duration_ms: 0,
             }
@@ -306,10 +342,12 @@ mod tests {
             deck: Deck::A,
         });
         let redraw = np.apply(&PlaybackEvent::TrackPaused {
-            hash: hash.clone(),
+            hash: played(&hash).unwrap(),
             deck: Deck::A,
         });
-        assert!(matches!(&np.status, PlaybackStatus::Paused { track, .. } if track == &hash));
+        assert!(
+            matches!(&np.status, PlaybackStatus::Paused { track, .. } if *track == played(&hash).unwrap())
+        );
         assert!(redraw);
     }
 
@@ -322,14 +360,16 @@ mod tests {
             deck: Deck::A,
         });
         np.apply(&PlaybackEvent::TrackPaused {
-            hash: hash.clone(),
+            hash: played(&hash).unwrap(),
             deck: Deck::A,
         });
         let redraw = np.apply(&PlaybackEvent::TrackResumed {
-            hash: hash.clone(),
+            hash: played(&hash).unwrap(),
             deck: Deck::A,
         });
-        assert!(matches!(&np.status, PlaybackStatus::Playing { track, .. } if track == &hash));
+        assert!(
+            matches!(&np.status, PlaybackStatus::Playing { track, .. } if *track == played(&hash).unwrap())
+        );
         assert!(redraw);
     }
 
@@ -342,7 +382,7 @@ mod tests {
             deck: Deck::A,
         });
         let redraw = np.apply(&PlaybackEvent::PositionUpdate {
-            hash,
+            hash: played(&hash).unwrap(),
             position_ms: 5000,
             duration_ms: 200_000,
             deck: Deck::A,
@@ -371,11 +411,11 @@ mod tests {
 
         for event in [
             PlaybackEvent::TrackPaused {
-                hash: held.clone(),
+                hash: played(&held).unwrap(),
                 deck,
             },
             PlaybackEvent::TrackResumed {
-                hash: held.clone(),
+                hash: played(&held).unwrap(),
                 deck,
             },
             PlaybackEvent::TrackStopped {
@@ -390,7 +430,7 @@ mod tests {
             assert!(!np.apply(&event));
         }
         np.apply(&PlaybackEvent::PositionUpdate {
-            hash: held,
+            hash: played(&held).unwrap(),
             position_ms: 9,
             duration_ms: 99,
             deck,
@@ -399,7 +439,7 @@ mod tests {
         assert_eq!(
             np.status,
             PlaybackStatus::Playing {
-                track: shown,
+                track: played(&shown).unwrap(),
                 position_ms: 0,
                 duration_ms: 0
             }
@@ -410,7 +450,7 @@ mod tests {
     fn the_shown_deck_is_what_events_are_matched_against() {
         let np = NowPlaying::new();
         let event = |deck| PlaybackEvent::TrackPaused {
-            hash: make_hash("sha256:abc"),
+            hash: make_item("sha256:abc"),
             deck,
         };
         assert!(np.shows(&event(np.deck())));
@@ -438,7 +478,7 @@ mod tests {
                 deck: Deck::B,
             },
             PlaybackEvent::TrackPaused {
-                hash: other.clone(),
+                hash: played(&other).unwrap(),
                 deck: Deck::B,
             },
             PlaybackEvent::TrackStopped {
@@ -450,7 +490,7 @@ mod tests {
                 deck: Deck::B,
             },
             PlaybackEvent::PositionUpdate {
-                hash: mine.clone(),
+                hash: played(&mine).unwrap(),
                 position_ms: 9,
                 duration_ms: 99,
                 deck: Deck::B,
@@ -469,7 +509,7 @@ mod tests {
         let mut np = NowPlaying::new();
         let loaded = |transport| TransportStatus::Loaded {
             transport,
-            now: make_hash("sha256:abc"),
+            now: make_item("sha256:abc"),
             position_ms: Some(PositionMs::new(1_500)),
             duration_ms: None,
             preview: None,
@@ -479,7 +519,7 @@ mod tests {
         assert_eq!(
             np.status,
             PlaybackStatus::Paused {
-                track: make_hash("sha256:abc"),
+                track: make_item("sha256:abc"),
                 position_ms: 1_500,
                 duration_ms: 0
             }
@@ -550,11 +590,44 @@ mod tests {
             deck: Deck::A,
         });
         np.apply(&PlaybackEvent::PositionUpdate {
-            hash,
+            hash: played(&hash).unwrap(),
             position_ms: 100,
             duration_ms: 200,
             deck: Deck::A,
         });
         assert!((np.progress_ratio() - 0.5).abs() < f64::EPSILON);
+    }
+
+    /// A recording held as a listen is shown from the transport, and its
+    /// position updates move it; events about the held track do not.
+    #[test]
+    fn a_recording_the_node_reports_is_shown_and_follows_its_own_events() {
+        let mut np = NowPlaying::new();
+        let recording = PlayRef::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        np.apply_transport(&TransportStatus::Loaded {
+            transport: Transport::Playing,
+            now: recording.clone(),
+            position_ms: Some(PositionMs::new(61_000)),
+            duration_ms: Some(PositionMs::new(3_600_000)),
+            preview: None,
+        });
+        assert!(!np.apply(&PlaybackEvent::TrackPaused {
+            hash: make_item("sha256:held"),
+            deck: Deck::A,
+        }));
+        np.apply(&PlaybackEvent::PositionUpdate {
+            hash: recording.clone(),
+            position_ms: 62_000,
+            duration_ms: 3_600_000,
+            deck: Deck::A,
+        });
+        assert_eq!(
+            np.status,
+            PlaybackStatus::Playing {
+                track: recording,
+                position_ms: 62_000,
+                duration_ms: 3_600_000,
+            }
+        );
     }
 }

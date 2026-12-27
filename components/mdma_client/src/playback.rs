@@ -2,8 +2,8 @@
 
 use media_client::{
     into_now_playing, into_transport, muted_of, AudioOutputConfig, AudioSinkInfo, ClientError,
-    Command, ContentHash, Deck, MediaClient, PositionMs, QueuePlace, Response, ResponseData,
-    SourceName, TransportStatus, UpNext,
+    Command, ContentHash, Deck, MediaClient, PlayRef, PositionMs, QueuePlace, RecordingId,
+    Response, ResponseData, SourceName, TransportStatus, UpNext,
 };
 
 /// Abstraction for playback commands, works in both gateway and direct mode.
@@ -113,10 +113,22 @@ impl PlaybackBackend {
         }
     }
 
+    /// Play `recording` at once as a held listen (ADR-065): what is audible is
+    /// held, and playback goes back to it when the recording ends. Never
+    /// queued, never a play. A recording the node cannot play is refused.
+    pub fn preview_recording(&self, deck: Deck, recording: RecordingId) -> Result<(), ClientError> {
+        match self {
+            PlaybackBackend::Direct(c) => c.preview_recording(deck, recording),
+            PlaybackBackend::Gateway(gw) => {
+                gw_command(gw, Command::PreviewRecording { deck, recording })
+            }
+        }
+    }
+
     /// End the preview and go back to what it held; nothing happens when no
-    /// preview runs. Answers the track that is audible afterwards (`None`:
-    /// nothing was held, so playback is idle).
-    pub fn end_preview(&self, deck: Deck) -> Result<Option<ContentHash>, ClientError> {
+    /// preview runs. Answers what is audible afterwards (`None`: nothing was
+    /// held, so playback is idle).
+    pub fn end_preview(&self, deck: Deck) -> Result<Option<PlayRef>, ClientError> {
         match self {
             PlaybackBackend::Direct(c) => c.end_preview(deck),
             PlaybackBackend::Gateway(gw) => {
@@ -135,16 +147,11 @@ impl PlaybackBackend {
         }
     }
 
-    pub fn now_playing(&self) -> Result<Option<ContentHash>, ClientError> {
+    /// What is audible: a track, or a recording held as a listen.
+    pub fn now_playing(&self) -> Result<Option<PlayRef>, ClientError> {
         match self {
             PlaybackBackend::Direct(c) => c.now_playing(),
-            PlaybackBackend::Gateway(gw) => gw_extract(gw, Command::NowPlaying, |data| {
-                if let ResponseData::NowPlaying(hash) = data {
-                    Some(hash)
-                } else {
-                    None
-                }
-            }),
+            PlaybackBackend::Gateway(gw) => gw_extract(gw, Command::NowPlaying, into_now_playing),
         }
     }
 

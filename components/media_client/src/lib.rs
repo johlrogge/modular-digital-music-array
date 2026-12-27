@@ -4,8 +4,9 @@
 //! Used by mdma-cli.
 
 pub use media_protocol::{
-    AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PreviewStatus, QueuePlace,
-    RateConversion, Response, ResponseData, SourceName, Transport, TransportStatus, UpNext,
+    AudioOutputConfig, AudioSinkInfo, Command, ContentHash, Deck, Held, PlayRef, PreviewStatus,
+    QueuePlace, RateConversion, RecordingId, Response, ResponseData, SourceName, Transport,
+    TransportStatus, UpNext,
 };
 pub use playback_primitives::{PositionMs, Volume};
 
@@ -20,9 +21,9 @@ pub fn into_transport(data: ResponseData) -> Option<TransportStatus> {
     }
 }
 
-/// The audible track in a response's data, for the commands that answer one
+/// What is audible in a response's data, for the commands that answer it
 /// (`NowPlaying` and `EndPreview`).
-pub fn into_now_playing(data: ResponseData) -> Option<Option<ContentHash>> {
+pub fn into_now_playing(data: ResponseData) -> Option<Option<PlayRef>> {
     match data {
         ResponseData::NowPlaying(hash) => Some(hash),
         _ => None,
@@ -136,7 +137,12 @@ impl MediaClient {
     /// End the preview and go back to what it held; nothing happens when no
     /// preview runs. Answers the track that is audible afterwards (`None`:
     /// nothing was held, so playback is idle).
-    pub fn end_preview(&self, deck: Deck) -> Result<Option<ContentHash>, ClientError> {
+    /// Play `recording` at once as a held listen (ADR-065), like a preview.
+    pub fn preview_recording(&self, deck: Deck, recording: RecordingId) -> Result<(), ClientError> {
+        self.send_command(Command::PreviewRecording { deck, recording })
+    }
+
+    pub fn end_preview(&self, deck: Deck) -> Result<Option<PlayRef>, ClientError> {
         self.send_command_with_response(Command::EndPreview { deck }, into_now_playing)
     }
 
@@ -212,7 +218,7 @@ impl MediaClient {
         })
     }
 
-    pub fn now_playing(&self) -> Result<Option<ContentHash>, ClientError> {
+    pub fn now_playing(&self) -> Result<Option<PlayRef>, ClientError> {
         self.send_command_with_response(Command::NowPlaying, into_now_playing)
     }
 

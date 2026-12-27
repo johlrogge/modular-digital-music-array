@@ -1,6 +1,8 @@
 mod click;
+mod play_ref;
 
 pub use click::{Click, ClickError};
+pub use play_ref::PlayRef;
 
 use std::fmt::Display;
 
@@ -95,7 +97,7 @@ impl Display for SessionId {
 }
 
 // Full and short forms of a content hash live in music_primitives.
-pub use music_primitives::{BeatGrid, CanonicalHash, ContentHash, NotCanonical};
+pub use music_primitives::{BeatGrid, CanonicalHash, ContentHash, NotCanonical, RecordingId};
 
 #[derive(Debug, Error)]
 pub enum PlaybackError {

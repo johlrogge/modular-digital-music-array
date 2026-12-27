@@ -9,7 +9,7 @@ use crate::queue_pane::QueuePane;
 use crate::search_pane::SearchPane;
 use crate::theme::ColorMode;
 use event_protocol::PlaybackEvent;
-use mdma_client::{ContentHash, PlaylistName, TransportStatus};
+use mdma_client::{ContentHash, PlayRef, PlaylistName, TransportStatus};
 use std::process::Child;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -379,10 +379,18 @@ impl App {
             return;
         };
         let (title, artist) = match &status {
-            TransportStatus::Loaded { now, .. } => match self.link.node_track(now) {
+            TransportStatus::Loaded {
+                now: PlayRef::Track(hash),
+                ..
+            } => match self.link.node_track(hash.as_content_hash()) {
                 Ok(t) => (t.title, t.artist),
                 Err(_) => (None, None),
             },
+            // Its title comes later (#237 slice 4): the id says which it is.
+            TransportStatus::Loaded {
+                now: PlayRef::Recording(id),
+                ..
+            } => (Some(format!("Recording {id}")), None),
             TransportStatus::Idle => (None, None),
         };
         self.now_playing.set_track_metadata(title, artist);

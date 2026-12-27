@@ -25,6 +25,9 @@ pub use recordings_facts::{
 pub use library_search::{
     DurationQuery, DurationUnit, KeyQuery, NumericQuery, StringQuery, TrackQuery,
 };
+mod playable;
+
+pub use playable::{NotPlayable, PlayablePart, PlayablePlan};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroUsize;

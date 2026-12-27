@@ -1274,8 +1274,12 @@ mod tests {
         }
     }
 
+    /// The recording the fake playback says is audible.
+    const RECORDING: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+
     /// A playback service that records the commands it parses and answers
-    /// `GetTransport` with a fixed status and everything else with `Ok`.
+    /// `GetTransport` with a fixed status, `NowPlaying` with a recording held as
+    /// a listen, and everything else with `Ok`.
     fn spawn_fake_playback(address: &str) -> FakePlayback {
         use media_protocol::{
             Command, PositionMs, Response, ResponseData, Transport, TransportStatus,
@@ -1292,11 +1296,23 @@ mod tests {
                     Command::GetTransport { .. } | Command::Seek { .. } => Response::Ok {
                         data: Some(ResponseData::Transport(TransportStatus::Loaded {
                             transport: Transport::Playing,
-                            now: media_protocol::ContentHash::new("abc"),
+                            now: media_protocol::PlayRef::Track(
+                                media_protocol::ContentHash::new(format!(
+                                    "sha256:{}",
+                                    "ab".repeat(32)
+                                ))
+                                .try_into()
+                                .unwrap(),
+                            ),
                             position_ms: Some(PositionMs::new(90_000)),
                             duration_ms: Some(PositionMs::new(240_000)),
                             preview: None,
                         })),
+                    },
+                    Command::NowPlaying => Response::Ok {
+                        data: Some(ResponseData::NowPlaying(Some(
+                            media_protocol::PlayRef::Recording(RECORDING.parse().unwrap()),
+                        ))),
                     },
                     _ => Response::Ok { data: None },
                 };
@@ -2172,6 +2188,62 @@ mod tests {
             commands.recv().unwrap(),
             Command::EndPreview { deck: Deck::A }
         ));
+    }
+
+    /// ADR-065: `PreviewRecording` is a new variant, and a recording's `now` a
+    /// new shape, so an old gateway would drop the one and fail on the other.
+    #[test]
+    fn preview_recording_and_a_recordings_now_pass_through_the_gateway() {
+        use media_protocol::{Command, Deck, PlayRef, RecordingId, Response, ResponseData};
+        let _deadline = Deadline::start();
+        let FakePlayback {
+            address: playback,
+            commands,
+            ..
+        } = spawn_fake_playback(&nng_transport::unique_inproc("gw-playback"));
+        let address = start_gateway_with_playback(&playback);
+        let recording: RecordingId = RECORDING.parse().unwrap();
+
+        let preview = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::PreviewRecording {
+                    deck: Deck::A,
+                    recording,
+                },
+            },
+        );
+        assert!(
+            matches!(
+                preview,
+                GatewayResponse::Playback {
+                    response: Response::Ok { .. }
+                }
+            ),
+            "{preview:?}"
+        );
+        assert!(matches!(
+            commands.recv().unwrap(),
+            Command::PreviewRecording { deck: Deck::A, recording: r } if r == recording
+        ));
+
+        let now = ask(
+            &address,
+            &GatewayRequest::Playback {
+                request: Command::NowPlaying,
+            },
+        );
+        assert!(
+            matches!(
+                &now,
+                GatewayResponse::Playback {
+                    response: Response::Ok {
+                        data: Some(ResponseData::NowPlaying(Some(PlayRef::Recording(r))))
+                    }
+                } if *r == recording
+            ),
+            "{now:?}"
+        );
     }
 
     /// A preview's start position crosses the gateway to playback unchanged.

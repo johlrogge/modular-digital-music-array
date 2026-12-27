@@ -1,14 +1,14 @@
 use crate::error::ServerError;
 use crate::playback_state::{
-    BackTo, Observed, PlaybackEffect, PlaybackState, PlaybackStateMachine, Refusal,
+    BackTo, LoadItem, Observed, PlaybackEffect, PlaybackState, PlaybackStateMachine, Refusal,
 };
 use acid_client::AcidClient;
 use color_eyre::Result;
 use event_protocol::{to_topic_message, PlaybackEvent};
 use library_ipc_client::{resolve_full_hash, ClientError, LibraryClient, ResolveError, TrackInfo};
 use media_protocol::{
-    require_canonical, CanonicalHash, Click, Command, ContentHash, Held, PreviewStatus, QueuePlace,
-    Response, ResponseData, SourceName, Transport, TransportStatus, UpNext,
+    require_canonical, CanonicalHash, Command, ContentHash, Held, PlayRef, PreviewStatus,
+    QueuePlace, Response, ResponseData, SourceName, Transport, TransportStatus, UpNext,
 };
 use music_facts::{FactSource, MusicValue};
 use nng::Socket;
@@ -482,7 +482,11 @@ impl Server {
                     from_ms,
                     if click.is_some() { " with a click" } else { "" }
                 );
-                self.preview(hash, from_ms, click).await
+                self.preview(LoadItem::Track { hash, click }, from_ms).await
+            }
+            Command::PreviewRecording { deck: _, recording } => {
+                info!("Preview recording {}", recording);
+                self.preview(LoadItem::Recording(recording), None).await
             }
             Command::EndPreview { deck: _ } => {
                 info!("Ending preview");
@@ -492,8 +496,7 @@ impl Server {
                 // nothing.
                 match response {
                     Response::Ok { .. } => {
-                        let now: Option<ContentHash> =
-                            self.state.lock().await.current_hash().map(Into::into);
+                        let now = self.state.lock().await.audible();
                         Response::Ok {
                             data: Some(ResponseData::NowPlaying(now)),
                         }
@@ -626,11 +629,10 @@ impl Server {
                 self.advance_queue(|sm, next| sm.play_queue(next)).await
             }
             Command::NowPlaying => {
-                let hash: Option<ContentHash> =
-                    self.state.lock().await.current_hash().map(Into::into);
-                debug!("Now playing: {:?}", hash);
+                let now = self.state.lock().await.audible();
+                debug!("Now playing: {:?}", now);
                 Response::Ok {
-                    data: Some(ResponseData::NowPlaying(hash)),
+                    data: Some(ResponseData::NowPlaying(now)),
                 }
             }
             Command::Skip => {
@@ -803,7 +805,7 @@ impl Server {
             let sm = self.state.lock().await;
             (sm.state().clone(), sm.deck())
         };
-        let Some(hash) = state_hash(&state) else {
+        let Some(item) = state_item(&state) else {
             return Response::Err {
                 message: "nothing loaded".to_string(),
             };
@@ -821,7 +823,7 @@ impl Server {
         self.seek_epoch.bump();
         // Let UIs rebase their clocks now rather than at the next tick.
         let info = self.ask_source(&state).await;
-        if let Some(event) = info.as_ref().and_then(|i| position_update(deck, hash, i)) {
+        if let Some(event) = info.as_ref().and_then(|i| position_update(deck, &item, i)) {
             publish_event_on_socket(&self.event_pub, &event);
         }
         Response::Ok {
@@ -832,29 +834,20 @@ impl Server {
         }
     }
 
-    /// Preview `hash` over what is audible. The track and position to come
-    /// back to are asked of the source now: the state machine does not track
-    /// them, and refuses the preview when they are missing or are not the
-    /// track it has as audible (a gapless switch in between, an unreadable
-    /// position, a source that could not be asked).
-    async fn preview(
-        &self,
-        hash: CanonicalHash,
-        from: Option<PositionMs>,
-        click: Option<Click>,
-    ) -> Response {
+    /// Preview `item` (a track, or a recording as a held listen) over what is
+    /// audible. The track and position to come back to are asked of the
+    /// source now: the state machine does not track them, and refuses the
+    /// preview when they are missing or are not the track it has as audible
+    /// (a gapless switch in between, an unreadable position, a source that
+    /// could not be asked).
+    async fn preview(&self, item: LoadItem, from: Option<PositionMs>) -> Response {
         let state = self.state.lock().await.state().clone();
         let observed = self
             .ask_source(&state)
             .await
             .as_ref()
             .and_then(observed_position);
-        match self
-            .state
-            .lock()
-            .await
-            .preview_at(hash, observed, from, click)
-        {
+        match self.state.lock().await.preview_at(item, observed, from) {
             Err(refusal) => refusal_response(refusal),
             Ok(effects) => self.run_preview_effects(effects).await,
         }
@@ -875,7 +868,7 @@ impl Server {
     /// What the source says about its track; nothing while `state` is idle
     /// (there is nobody to ask) or when it cannot be asked.
     async fn ask_source(&self, state: &PlaybackState) -> Option<StreamTrackInfo> {
-        state_hash(state)?;
+        state_item(state)?;
         self.audio.lock().await.loaded().unwrap_or_else(|e| {
             warn!("Could not ask the source where it is: {e}");
             None
@@ -953,22 +946,20 @@ async fn execute_effects(
                     warn!("Failed to play after load: {}", e);
                 })?;
             }
-            PlaybackEffect::LoadAt {
-                hash,
-                at,
-                then,
-                click,
-            } => {
+            PlaybackEffect::LoadAt { item, at, then } => {
                 // Load, seek, then play if it was playing: the same seek as
                 // `Command::Seek`, which leaves the play state as it was.
                 let client = audio.lock().await;
-                client
-                    .load_with_click(hash.clone().into(), click)
-                    .inspect_err(|e| {
-                        warn!("Failed to load {}: {}", hash, e);
-                    })?;
+                let audible = item.play_ref();
+                match item {
+                    LoadItem::Track { hash, click } => client.load_with_click(hash.into(), click),
+                    LoadItem::Recording(id) => client.load_recording(id),
+                }
+                .inspect_err(|e| {
+                    warn!("Failed to load {}: {}", audible, e);
+                })?;
                 client.seek(at).inspect_err(|e| {
-                    warn!("Failed to seek {} to {}: {}", hash, at, e);
+                    warn!("Failed to seek {} to {}: {}", audible, at, e);
                 })?;
                 if then == Transport::Playing {
                     client.play().inspect_err(|e| {
@@ -1301,8 +1292,8 @@ impl SeekEpoch {
 /// What the poll loop believes about the source's preload.
 #[derive(Default)]
 struct PreloadBook {
-    /// The track the beliefs below were made for.
-    last_current: Option<CanonicalHash>,
+    /// What was audible when the beliefs below were made.
+    last_current: Option<PlayRef>,
     /// Last preload value the source accepted.
     last_sent: Option<CanonicalHash>,
     /// Hashes the source may switch to while `last_current` plays (see `classify_poll`).
@@ -1331,7 +1322,7 @@ impl PreloadBook {
     /// state machine while the source seeks whatever is audible. If a gapless
     /// switch lands between the two, the position update names the old track.
     /// The next poll sees the switch and corrects the state.
-    fn observe(&mut self, current: &CanonicalHash, epoch: u64) {
+    fn observe(&mut self, current: &PlayRef, epoch: u64) {
         if self.last_current.as_ref() != Some(current) {
             self.last_current = Some(current.clone());
             self.last_sent = None;
@@ -1344,28 +1335,42 @@ impl PreloadBook {
     }
 }
 
-/// The track a state is about; none while idle.
-fn state_hash(state: &PlaybackState) -> Option<&CanonicalHash> {
+/// What a state has as audible; nothing while idle.
+fn state_item(state: &PlaybackState) -> Option<PlayRef> {
     match state {
         PlaybackState::Idle => None,
-        PlaybackState::Playing { hash }
-        | PlaybackState::Paused { hash }
-        | PlaybackState::Previewing { hash, .. } => Some(hash),
+        PlaybackState::Playing { hash } | PlaybackState::Paused { hash } => {
+            Some(PlayRef::Track(hash.clone()))
+        }
+        PlaybackState::Previewing { item, .. } => Some(item.clone()),
     }
 }
 
-/// The audible track while it plays, a preview too; none when paused or idle.
-fn playing_hash(state: &PlaybackState) -> Option<&CanonicalHash> {
+/// What is audible while it plays, a preview too; nothing when paused or idle.
+fn playing_item(state: &PlaybackState) -> Option<PlayRef> {
     match state {
-        PlaybackState::Playing { hash }
-        | PlaybackState::Previewing {
-            hash,
+        PlaybackState::Playing { hash } => Some(PlayRef::Track(hash.clone())),
+        PlaybackState::Previewing {
+            item,
             transport: Transport::Playing,
             ..
-        } => Some(hash),
+        } => Some(item.clone()),
         PlaybackState::Idle | PlaybackState::Paused { .. } | PlaybackState::Previewing { .. } => {
             None
         }
+    }
+}
+
+/// What the source says is audible: a track by a full hash, or a recording. A
+/// hash that is not a full one is not one playback sent, so it is as good as
+/// not reported.
+fn heard_of(info: &StreamTrackInfo) -> Option<PlayRef> {
+    match (&info.content_hash, info.recording) {
+        (Some(hash), _) => CanonicalHash::try_from(hash.clone())
+            .ok()
+            .map(PlayRef::Track),
+        (None, Some(recording)) => Some(PlayRef::Recording(recording)),
+        (None, None) => None,
     }
 }
 
@@ -1377,41 +1382,33 @@ fn observed_position(info: &StreamTrackInfo) -> Option<Observed> {
     })
 }
 
-/// Whether a poll's `Finished` is about `current`: only the track the state
-/// machine has as audible can have finished. A late `Finished` for the track
-/// that was audible before (a preview that just ended) is not this one's.
-fn finished_current(
-    finished: bool,
-    heard: Option<&CanonicalHash>,
-    current: &CanonicalHash,
-) -> bool {
+/// Whether a poll's `Finished` is about `current`: only what the state
+/// machine has as audible can have finished. A late `Finished` for what was
+/// audible before (a preview that just ended) is not this one's.
+fn finished_current(finished: bool, heard: Option<&PlayRef>, current: &PlayRef) -> bool {
     finished && heard == Some(current)
 }
 
-/// The `PositionUpdate` for `hash` from what the source reported, if it
+/// The `PositionUpdate` for `item` from what the source reported, if it
 /// reported both position and duration.
-fn position_update(
-    deck: Deck,
-    hash: &CanonicalHash,
-    info: &StreamTrackInfo,
-) -> Option<PlaybackEvent> {
+fn position_update(deck: Deck, item: &PlayRef, info: &StreamTrackInfo) -> Option<PlaybackEvent> {
     Some(PlaybackEvent::PositionUpdate {
-        hash: hash.clone().into(),
+        hash: item.clone(),
         position_ms: info.position_ms?,
         duration_ms: info.duration_ms?,
         deck,
     })
 }
 
-/// Ask the source where it is and publish one `PositionUpdate` for `hash` on `deck`.
+/// Ask the source where it is and publish one `PositionUpdate` for `item` on `deck`.
 async fn publish_position(
     audio: &Mutex<StreamClient>,
     event_pub: &nng::Socket,
     deck: Deck,
-    hash: &CanonicalHash,
+    item: &PlayRef,
 ) {
     if let Ok(Some(info)) = audio.lock().await.loaded() {
-        if let Some(event) = position_update(deck, hash, &info) {
+        if let Some(event) = position_update(deck, item, &info) {
             publish_event_on_socket(event_pub, &event);
         }
     }
@@ -1421,17 +1418,17 @@ async fn publish_position(
 /// what the source reported (`None` when idle, or when the source could not be
 /// asked).
 fn transport_status(state: &PlaybackState, info: Option<&StreamTrackInfo>) -> TransportStatus {
-    let (transport, hash, preview) = match state {
+    let (transport, now, preview) = match state {
         PlaybackState::Idle => return TransportStatus::Idle,
-        PlaybackState::Playing { hash } => (Transport::Playing, hash, None),
-        PlaybackState::Paused { hash } => (Transport::Paused, hash, None),
+        PlaybackState::Playing { hash } => (Transport::Playing, PlayRef::Track(hash.clone()), None),
+        PlaybackState::Paused { hash } => (Transport::Paused, PlayRef::Track(hash.clone()), None),
         PlaybackState::Previewing {
-            hash,
+            item,
             transport,
             back_to,
         } => (
             *transport,
-            hash,
+            item.clone(),
             Some(PreviewStatus {
                 back_to: match back_to {
                     BackTo::Nothing => None,
@@ -1450,7 +1447,7 @@ fn transport_status(state: &PlaybackState, info: Option<&StreamTrackInfo>) -> Tr
     };
     TransportStatus::Loaded {
         transport,
-        now: hash.clone().into(),
+        now,
         position_ms: info.and_then(|i| i.position_ms).map(PositionMs::new),
         duration_ms: info.and_then(|i| i.duration_ms).map(PositionMs::new),
         preview,
@@ -1532,7 +1529,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
     // preview too.
     if tick.is_multiple_of(5) {
         let current_state = state.lock().await;
-        if let Some(h) = playing_hash(current_state.state()).cloned() {
+        if let Some(h) = playing_item(current_state.state()) {
             let deck = current_state.deck();
             drop(current_state);
             publish_position(audio, event_pub, deck, &h).await;
@@ -1540,7 +1537,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
     }
 
     let snapshot = state.lock().await.state().clone();
-    let Some(current_hash) = state_hash(&snapshot).cloned() else {
+    let Some(current) = state_item(&snapshot) else {
         // Stopped: the source dropped its preload; make sure we re-send later.
         book.idle();
         // The output keeps running while Idle, so its health stays
@@ -1550,21 +1547,19 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         }
         return;
     };
-    let is_playing = playing_hash(&snapshot).is_some();
+    let is_playing = playing_item(&snapshot).is_some();
     // A new track (manual load, skip, advance) or a seek: the source's
     // preload is gone, so re-send it.
-    book.observe(&current_hash, seek_epoch.current());
+    book.observe(&current, seek_epoch.current());
 
     let polled = refresh_output(audio, event_pub, output_cache, mute_cache).await;
     let (finished, heard, reported_next, position_ms, duration_ms) =
         match polled.map(|(info, _)| info) {
             Ok(Some(ref info)) => (
                 matches!(info.state, StreamPlaybackState::Finished),
+                heard_of(info),
                 // A hash the source reports that is not canonical is not one
                 // we queued, so it is as good as not reported.
-                info.content_hash
-                    .clone()
-                    .and_then(|h| CanonicalHash::try_from(h).ok()),
                 info.preloaded
                     .clone()
                     .and_then(|h| CanonicalHash::try_from(h).ok()),
@@ -1579,7 +1574,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         };
     remember_next(&mut book.known, reported_next.as_ref());
     // Both branches below act on `finished` for the audible track only.
-    let finished = finished_current(finished, heard.as_ref(), &current_hash);
+    let finished = finished_current(finished, heard.as_ref(), &current);
 
     if !is_playing {
         // Paused: no advancing, but keep the preload in sync.
@@ -1589,7 +1584,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
 
     // The snapshot predates the poll; a command (e.g. Skip) may have moved
     // the state since. Drop this observation rather than act on it.
-    if state.lock().await.current_hash() != Some(&current_hash) {
+    if state.lock().await.audible().as_ref() != Some(&current) {
         return;
     }
 
@@ -1598,11 +1593,11 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         // ended by itself: go back, whatever the queue holds.
         reconcile_preload(audio, queue, &snapshot, book).await;
         if finished {
-            let effects = state.lock().await.preview_finished(&current_hash);
+            let effects = state.lock().await.preview_finished(&current);
             if effects.is_empty() {
                 return;
             }
-            info!("Preview finished: {:?}", current_hash);
+            info!("Preview finished: {}", current);
             if let Err(e) = execute_effects(effects, audio, event_pub, acid_client).await {
                 warn!("Going back after a preview failed: {}", e);
             }
@@ -1612,7 +1607,12 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         return;
     }
 
-    match classify_poll(finished, heard.as_ref(), &book.known, &current_hash) {
+    // Playing holds a track: only a preview holds a recording.
+    let PlayRef::Track(current_hash) = current else {
+        return;
+    };
+    let heard = heard.as_ref().and_then(PlayRef::track);
+    match classify_poll(finished, heard, &book.known, &current_hash) {
         PollAction::Nothing => {
             reconcile_preload(audio, queue, &snapshot, book).await;
             return;
@@ -1676,6 +1676,7 @@ mod tests {
     use super::*;
     use acid_client::AcidClient;
     use library_ipc_client::ProtocolError;
+    use media_protocol::Click;
     use stream_source_protocol::{StreamCommand, StreamResponse};
 
     fn make_server() -> TestServer {
@@ -1911,6 +1912,11 @@ mod tests {
     }
 
     /// A prefix, as the CLI used to send (12 hex).
+    /// The track `label` as what is audible.
+    fn item(label: &str) -> PlayRef {
+        PlayRef::Track(h(label))
+    }
+
     fn short() -> ContentHash {
         ContentHash::new("9fb4105e0a1b")
     }
@@ -2581,7 +2587,7 @@ mod tests {
         let (effects, removed) = advance_and_dequeue(&mut sm, &mut q, &h("a"), heard);
         assert!(!effects.is_empty());
         assert!(removed);
-        assert_eq!(sm.current_hash(), Some(&h("b")));
+        assert_eq!(sm.audible(), Some(item("b")));
         let hashes: Vec<_> = q.iter().map(|e| e.hash.clone()).collect();
         assert_eq!(hashes, vec![h("x"), h("c")]);
     }
@@ -2624,7 +2630,7 @@ mod tests {
         assert!(!effects.is_empty());
         assert_eq!(popped.map(|e| e.hash), Some(h("b")));
         assert_eq!(q.len(), 1);
-        assert_eq!(sm.current_hash(), Some(&h("b")));
+        assert_eq!(sm.audible(), Some(item("b")));
     }
 
     #[test]
@@ -2654,7 +2660,7 @@ mod tests {
         assert!(effects
             .iter()
             .any(|e| matches!(e, PlaybackEffect::LoadAndPlay { hash, .. } if *hash == h("b"))));
-        assert_eq!(sm.current_hash(), Some(&h("b")));
+        assert_eq!(sm.audible(), Some(item("b")));
     }
 
     #[test]
@@ -2711,6 +2717,7 @@ mod tests {
                 position_ms: Some(90_000),
                 duration_ms: Some(240_000),
                 preloaded: None,
+                recording: None,
             }),
             output: None,
             muted: None,
@@ -2762,7 +2769,7 @@ mod tests {
             status,
             TransportStatus::Loaded {
                 transport: Transport::Playing,
-                now: full("a"),
+                now: item("a"),
                 position_ms: Some(PositionMs::new(90_000)),
                 duration_ms: Some(PositionMs::new(240_000)),
                 preview: None,
@@ -3074,7 +3081,7 @@ mod tests {
         assert_eq!(
             event,
             PlaybackEvent::PositionUpdate {
-                hash: full("a"),
+                hash: item("a"),
                 position_ms: 90_000,
                 duration_ms: 240_000,
                 deck: Deck::A,
@@ -3114,7 +3121,7 @@ mod tests {
             transport_of(response),
             TransportStatus::Loaded {
                 transport: Transport::Paused,
-                now: full("a"),
+                now: item("a"),
                 position_ms: Some(PositionMs::new(90_000)),
                 duration_ms: Some(PositionMs::new(240_000)),
                 preview: None,
@@ -3190,7 +3197,7 @@ mod tests {
         assert_eq!(
             harness.server.state.lock().await.state(),
             &PlaybackState::Previewing {
-                hash: h("b"),
+                item: item("b"),
                 transport: Transport::Playing,
                 back_to: held_a_at_1_30(Transport::Playing),
             }
@@ -3217,7 +3224,7 @@ mod tests {
         assert_eq!(
             harness.server.state.lock().await.state(),
             &PlaybackState::Previewing {
-                hash: h("b"),
+                item: item("b"),
                 transport: Transport::Playing,
                 back_to: crate::playback_state::BackTo::Nothing,
             }
@@ -3354,6 +3361,7 @@ mod tests {
                 position_ms: None,
                 duration_ms: None,
                 preloaded: None,
+                recording: None,
             }),
             output: None,
             muted: None,
@@ -3441,7 +3449,7 @@ mod tests {
 
         assert!(matches!(
             response,
-            Response::Ok { data: Some(ResponseData::NowPlaying(Some(now))) } if now == full("a")
+            Response::Ok { data: Some(ResponseData::NowPlaying(Some(now))) } if now == item("a")
         ));
     }
 
@@ -3541,7 +3549,7 @@ mod tests {
         assert_eq!(harness.sent().len(), before, "the source is not touched");
         assert!(matches!(
             harness.server.state.lock().await.state(),
-            PlaybackState::Previewing { hash, .. } if *hash == h("b")
+            PlaybackState::Previewing { item: i, .. } if *i == item("b")
         ));
     }
 
@@ -3798,7 +3806,7 @@ mod tests {
         assert_eq!(queued(&harness.server).await, vec![full("z")]);
         assert!(matches!(
             harness.server.state.lock().await.state(),
-            PlaybackState::Previewing { hash, .. } if *hash == h("b")
+            PlaybackState::Previewing { item: i, .. } if *i == item("b")
         ));
     }
 
@@ -4044,7 +4052,7 @@ mod tests {
         // The seek answers about the preview, not the held track.
         assert!(matches!(
             seeked,
-            TransportStatus::Loaded { transport: Transport::Paused, now, .. } if now == full("b")
+            TransportStatus::Loaded { transport: Transport::Paused, now, .. } if now == item("b")
         ));
         assert!(matches!(
             harness.server.state.lock().await.state(),
@@ -4064,7 +4072,7 @@ mod tests {
             status,
             TransportStatus::Loaded {
                 transport: Transport::Playing,
-                now: full("b"),
+                now: item("b"),
                 position_ms: Some(PositionMs::new(90_000)),
                 duration_ms: Some(PositionMs::new(240_000)),
                 preview: Some(media_protocol::PreviewStatus {
@@ -4103,7 +4111,7 @@ mod tests {
 
         assert!(matches!(
             response,
-            Response::Ok { data: Some(ResponseData::NowPlaying(Some(now))) } if now == full("b")
+            Response::Ok { data: Some(ResponseData::NowPlaying(Some(now))) } if now == item("b")
         ));
     }
 
@@ -4150,7 +4158,7 @@ mod tests {
         while let Ok(msg) = events.recv() {
             let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
             if let PlaybackEvent::PositionUpdate { hash, .. } = event {
-                assert_eq!(hash, full("b"));
+                assert_eq!(hash, item("b"));
                 return;
             }
             seen.push(event);
@@ -4247,7 +4255,7 @@ mod tests {
         while let Ok(msg) = events.recv() {
             let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
             if let PlaybackEvent::PreviewEnded { hash, resumed, .. } = event {
-                assert_eq!((hash, resumed), (full("b"), Some(full("a"))));
+                assert_eq!((hash, resumed), (item("b"), Some(full("a"))));
                 return;
             }
             seen.push(event);
@@ -4301,14 +4309,14 @@ mod tests {
     #[test]
     fn a_seek_makes_the_book_send_the_preload_again_but_keeps_what_is_known() {
         let mut book = PreloadBook::default();
-        book.observe(&h("a"), 0);
+        book.observe(&item("a"), 0);
         book.last_sent = Some(h("b"));
         book.known.push(h("b"));
 
-        book.observe(&h("a"), 0);
+        book.observe(&item("a"), 0);
         assert_eq!(book.last_sent, Some(h("b")));
 
-        book.observe(&h("a"), 1);
+        book.observe(&item("a"), 1);
         assert_eq!(book.last_sent, None);
         assert_eq!(book.known, vec![h("b")]);
     }
@@ -4316,11 +4324,11 @@ mod tests {
     #[test]
     fn a_new_track_makes_the_book_forget_everything() {
         let mut book = PreloadBook::default();
-        book.observe(&h("a"), 0);
+        book.observe(&item("a"), 0);
         book.last_sent = Some(h("b"));
         book.known.push(h("b"));
 
-        book.observe(&h("b"), 0);
+        book.observe(&item("b"), 0);
         assert_eq!(book.last_sent, None);
         assert!(book.known.is_empty());
     }
@@ -4332,7 +4340,7 @@ mod tests {
             status,
             TransportStatus::Loaded {
                 transport: Transport::Playing,
-                now: full("a"),
+                now: item("a"),
                 position_ms: None,
                 duration_ms: None,
                 preview: None,
@@ -4390,5 +4398,307 @@ mod tests {
         let valid = serde_json::to_vec(&Command::QueueList).unwrap();
         let response = server.handle_message(&valid).await;
         assert!(matches!(response, Response::Ok { .. }));
+    }
+
+    // -------------------------------------------------------------------------
+    // A recording as a held listen (ADR-065)
+    // -------------------------------------------------------------------------
+
+    fn rec_id() -> media_protocol::RecordingId {
+        "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+    }
+
+    fn preview_recording_command() -> Command {
+        Command::PreviewRecording {
+            deck: media_protocol::Deck::A,
+            recording: rec_id(),
+        }
+    }
+
+    /// What a source says of the recording: audible at 1:01 of an hour.
+    fn loaded_recording(state: StreamPlaybackState) -> StreamResponse {
+        StreamResponse::Loaded {
+            info: Some(StreamTrackInfo {
+                state,
+                content_hash: None,
+                title: None,
+                artist: None,
+                album: None,
+                position_ms: Some(61_000),
+                duration_ms: Some(3_600_000),
+                preloaded: None,
+                recording: Some(rec_id()),
+            }),
+            output: None,
+            muted: None,
+        }
+    }
+
+    /// A source that reports `a` playing until it loads the recording, and
+    /// from then on the recording in `state` (until a track is loaded).
+    fn source_playing_the_recording(
+        state: StreamPlaybackState,
+    ) -> impl Fn(&StreamCommand) -> StreamResponse + Send + 'static {
+        let loaded_it = std::sync::atomic::AtomicBool::new(false);
+        move |command| match command {
+            StreamCommand::LoadRecording { .. } => {
+                loaded_it.store(true, Ordering::SeqCst);
+                StreamResponse::Ok
+            }
+            StreamCommand::Load { .. } => {
+                loaded_it.store(false, Ordering::SeqCst);
+                StreamResponse::Ok
+            }
+            StreamCommand::Loaded if loaded_it.load(Ordering::SeqCst) => {
+                loaded_recording(state.clone())
+            }
+            other => source_playing_a(other),
+        }
+    }
+
+    #[tokio::test]
+    async fn previewing_a_recording_loads_it_from_its_start_and_holds_the_track() {
+        let harness = make_harness(source_playing_a);
+        start(&harness.server, "a").await;
+
+        assert_ok(
+            harness
+                .server
+                .handle_command(preview_recording_command())
+                .await,
+        );
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Previewing {
+                item: PlayRef::Recording(rec_id()),
+                transport: Transport::Playing,
+                back_to: held_a_at_1_30(Transport::Playing),
+            }
+        );
+        assert_eq!(
+            harness.sent(),
+            vec![
+                StreamCommand::Loaded,
+                StreamCommand::LoadRecording {
+                    recording: rec_id()
+                },
+                StreamCommand::Seek {
+                    position_ms: PositionMs::START
+                },
+                StreamCommand::Play,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recording_the_source_refuses_is_an_error_in_its_words() {
+        let harness = make_harness(|command| match command {
+            StreamCommand::LoadRecording { .. } => StreamResponse::Error {
+                message: "the audio of that recording is not on the node".to_string(),
+            },
+            other => source_playing_a(other),
+        });
+
+        let response = harness
+            .server
+            .handle_command(preview_recording_command())
+            .await;
+
+        let Response::Err { message } = response else {
+            panic!("expected a refusal, got {response:?}");
+        };
+        assert!(
+            message.contains("the audio of that recording is not on the node"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn now_playing_and_the_transport_name_the_recording_and_what_it_goes_back_to() {
+        let harness = make_harness(source_playing_the_recording(StreamPlaybackState::Playing));
+        start(&harness.server, "a").await;
+        assert_ok(
+            harness
+                .server
+                .handle_command(preview_recording_command())
+                .await,
+        );
+
+        let now = harness.server.handle_command(Command::NowPlaying).await;
+        assert!(matches!(
+            now,
+            Response::Ok { data: Some(ResponseData::NowPlaying(Some(PlayRef::Recording(id)))) } if id == rec_id()
+        ));
+        assert_eq!(
+            transport_of(harness.server.handle_command(get_transport_command()).await),
+            TransportStatus::Loaded {
+                transport: Transport::Playing,
+                now: PlayRef::Recording(rec_id()),
+                position_ms: Some(PositionMs::new(61_000)),
+                duration_ms: Some(PositionMs::new(3_600_000)),
+                preview: Some(PreviewStatus {
+                    back_to: Some(Held {
+                        hash: full("a"),
+                        at: PositionMs::new(90_000),
+                        transport: Transport::Playing,
+                    }),
+                }),
+            }
+        );
+    }
+
+    /// While the recording plays: no preload, the queue stays as it is, and
+    /// the position updates name the recording.
+    #[tokio::test]
+    async fn a_playing_recording_preloads_nothing_keeps_the_queue_and_names_itself() {
+        let harness = make_harness(source_playing_the_recording(StreamPlaybackState::Playing));
+        let events = harness.subscribe();
+        start(&harness.server, "a").await;
+        harness.server.queue.lock().await.push_back(entry("c"));
+        assert_ok(
+            harness
+                .server
+                .handle_command(preview_recording_command())
+                .await,
+        );
+        let task = harness.server.poll_task();
+        let mut poll = PollState::default();
+
+        for _ in 0..5 {
+            poll_once(&task, &mut poll).await;
+        }
+
+        assert_eq!(harness.sent_preloads(), Vec::<ContentHash>::new());
+        assert_eq!(queued(&harness.server).await, vec![full("c")]);
+        assert!(matches!(
+            harness.server.state.lock().await.state(),
+            PlaybackState::Previewing { .. }
+        ));
+        let mut seen = Vec::new();
+        while let Ok(msg) = events.recv() {
+            let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
+            if let PlaybackEvent::PositionUpdate {
+                hash, position_ms, ..
+            } = event
+            {
+                assert_eq!((hash, position_ms), (PlayRef::Recording(rec_id()), 61_000));
+                return;
+            }
+            seen.push(event);
+        }
+        panic!("no PositionUpdate, saw {seen:?}");
+    }
+
+    /// The recording played to its end: playback goes back to the held track
+    /// by itself, writes nothing and leaves the queue alone.
+    #[tokio::test]
+    async fn a_recording_that_finishes_goes_back_and_does_not_pop_the_queue() {
+        let harness = make_harness(source_playing_the_recording(StreamPlaybackState::Finished));
+        let events = harness.subscribe();
+        start(&harness.server, "a").await;
+        harness.server.queue.lock().await.push_back(entry("c"));
+        assert_ok(
+            harness
+                .server
+                .handle_command(preview_recording_command())
+                .await,
+        );
+        let before = harness.sent().len();
+        let task = harness.server.poll_task();
+        let mut poll = PollState::default();
+
+        poll_once(&task, &mut poll).await;
+
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("a") }
+        );
+        assert_eq!(
+            harness.sent()[before..]
+                .iter()
+                .filter(|c| !matches!(c, StreamCommand::Loaded))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                load_of("a"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::new(90_000)
+                },
+                StreamCommand::Play
+            ]
+        );
+        assert_eq!(queued(&harness.server).await, vec![full("c")]);
+        let mut seen = Vec::new();
+        while let Ok(msg) = events.recv() {
+            let (_, event) = event_protocol::from_topic_message(msg.as_slice()).unwrap();
+            if let PlaybackEvent::PreviewEnded { hash, resumed, .. } = event {
+                assert_eq!(
+                    (hash, resumed),
+                    (PlayRef::Recording(rec_id()), Some(full("a")))
+                );
+                return;
+            }
+            seen.push(event);
+        }
+        panic!("no PreviewEnded, saw {seen:?}");
+    }
+
+    /// A late `Finished` that names the track the recording replaced is not
+    /// the end of the recording.
+    #[tokio::test]
+    async fn a_finished_track_is_not_the_end_of_the_recording() {
+        let loaded_it = std::sync::atomic::AtomicBool::new(false);
+        let harness = make_harness(move |command| match command {
+            StreamCommand::LoadRecording { .. } => {
+                loaded_it.store(true, Ordering::SeqCst);
+                StreamResponse::Ok
+            }
+            StreamCommand::Loaded if loaded_it.load(Ordering::SeqCst) => {
+                loaded("a", StreamPlaybackState::Finished)
+            }
+            other => source_playing_a(other),
+        });
+        start(&harness.server, "a").await;
+        assert_ok(
+            harness
+                .server
+                .handle_command(preview_recording_command())
+                .await,
+        );
+        let task = harness.server.poll_task();
+        let mut poll = PollState::default();
+
+        poll_once(&task, &mut poll).await;
+
+        assert!(matches!(
+            harness.server.state.lock().await.state(),
+            PlaybackState::Previewing {
+                item: PlayRef::Recording(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn the_source_hears_a_track_by_a_full_hash_or_a_recording() {
+        let info = |content_hash: Option<ContentHash>, recording| StreamTrackInfo {
+            state: StreamPlaybackState::Playing,
+            content_hash,
+            title: None,
+            artist: None,
+            album: None,
+            position_ms: None,
+            duration_ms: None,
+            preloaded: None,
+            recording,
+        };
+        assert_eq!(heard_of(&info(Some(full("a")), None)), Some(item("a")));
+        assert_eq!(
+            heard_of(&info(None, Some(rec_id()))),
+            Some(PlayRef::Recording(rec_id()))
+        );
+        assert_eq!(heard_of(&info(Some(short()), None)), None);
+        assert_eq!(heard_of(&info(None, None)), None);
     }
 }

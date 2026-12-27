@@ -61,7 +61,7 @@ pub(crate) fn name_of(recording: &RecordingInfo) -> String {
 /// Every recording the library holds, the binned and purged ones and the active ones. The binned
 /// list is asked first: a library from before the bin cannot parse it, and then nothing is
 /// resolved against a list that would show a binned recording as active.
-fn everything(library: &LibraryBackend) -> Result<Vec<RecordingInfo>> {
+pub(crate) fn everything(library: &LibraryBackend) -> Result<Vec<RecordingInfo>> {
     let mut all = library.list_binned_recordings().map_err(library_error)?;
     all.extend(library.list_recordings().map_err(library_error)?);
     Ok(all)

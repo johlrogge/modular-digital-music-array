@@ -16,6 +16,7 @@ playback-engine = { path = "../../components/playback_engine" }
 library-ipc-client = { path = "../../components/library_ipc_client" }
 music-primitives = { path = "../../components/music_primitives" }
 playback-primitives = { path = "../../components/playback_primitives" }
+recordings-facts = { workspace = true }
 service = { workspace = true }
 nng = "1.0"
 serde_json = "1.0"
