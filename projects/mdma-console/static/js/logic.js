@@ -582,6 +582,15 @@ export function groupAlbums(tracks) {
 }
 
 /**
+ * Albums grouped from tracks, most recently added first (by newest track).
+ * @param {Track[]} tracks
+ */
+export function recentAlbums(tracks) {
+  const newest = (/** @type {{ tracks: Track[] }} */ a) => a.tracks.reduce((m, t) => (t.added && t.added > m ? t.added : m), "");
+  return groupAlbums(tracks).sort((a, b) => (newest(a) < newest(b) ? 1 : newest(a) > newest(b) ? -1 : 0));
+}
+
+/**
  * Group tracks into artists: { name, tracks, albums (distinct names, sorted) }.
  * @param {Track[]} tracks
  */
@@ -650,6 +659,40 @@ export function placeholderTrack(hash) {
     spectrum_url: null,
     marks: [],
   };
+}
+
+/**
+ * A playlist's tracks ({ hashes: [full hash, file order] }), joined with the catalogue `byHash`: a hash
+ * it lacks is a placeholder track.
+ * @param {{ hashes: string[] }} pl
+ * @param {ReadonlyMap<string, Track>} byHash
+ * @returns {Track[]}
+ */
+export const playlistTracksIn = (pl, byHash) => pl.hashes.map((hash) => byHash.get(hash) || placeholderTrack(hash));
+
+/**
+ * The tracks a card stands for (`of`: { kind: "album" | "artist" | "playlist", name }), read from `library`
+ * when it plays, not when it was drawn: an album's in album order, an artist's, a playlist's lines. None when
+ * the library no longer has it.
+ * @param {{ kind: "album" | "artist" | "playlist", name: string }} of
+ * @param {{ tracks: readonly Track[], byHash: ReadonlyMap<string, Track>, playlists: readonly { name: string, hashes: string[] }[] }} library
+ * @returns {Track[]}
+ */
+export function cardTracks(of, library) {
+  switch (of.kind) {
+    case "album": {
+      const album = groupAlbums(library.tracks.filter((t) => t.album === of.name))[0];
+      return album ? album.tracks : [];
+    }
+    case "artist": {
+      const artist = groupArtists(library.tracks.filter((t) => t.artist === of.name))[0];
+      return artist ? artist.tracks : [];
+    }
+    case "playlist": {
+      const pl = library.playlists.find((p) => p.name === of.name);
+      return pl ? playlistTracksIn(pl, library.byHash) : [];
+    }
+  }
 }
 
 /**

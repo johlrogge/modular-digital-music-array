@@ -1,9 +1,12 @@
-// The settings pages' building blocks as utsikt views: the same markup as lists.js's builders, which make
-// DOM nodes. One place for each, for every page on utsikt (ADR-068).
+// The pages' building blocks as utsikt views: the same markup as lists.js's builders, which make DOM
+// nodes: notes, heads, buttons, sleeves, and the collection cards and tiles. One place for each, for every
+// page on utsikt (ADR-068, ADR-073).
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
-import { paddedCount } from "./format.js";
+import { paddedCount, plural, songCounts } from "./format.js";
 import { artBg } from "./art.js";
-import { initials } from "./logic.js";
+import { albumCovers, coverOf, initials, MOSAIC, playlistTracksIn } from "./logic.js";
+import { albumHref, artistHref, playlistHref } from "./core.js";
+import type { ApiPlaylist, ApiTrack } from "../../types/api.d.ts";
 
 /** `disabled` as utsikt takes it, a word: "disabled" when `off`, else "enabled". */
 export function disabledWhen(off: boolean): "disabled" | "enabled" {
@@ -45,11 +48,23 @@ export function failedNote<A extends Tagged>(title: string, why: string, retry: 
   ];
 }
 
-/** A section's head, with its `count` as a kicker ("07") when there is one; `spaced` sets space above it (a section below others). */
-export function sectionHead<A extends Tagged>(title: string, count: number | null = null, { spaced = false } = {}): View<A> {
+/**
+ * A section's head, with its `count` as a kicker ("07") when there is one, and a `link` at the far end
+ * ("Show all") when there is one; `spaced` sets space above it (a section below others).
+ */
+export function sectionHead<A extends Tagged>(
+  title: string,
+  count: number | null = null,
+  { spaced = false, link }: { spaced?: boolean; link?: NoteLink } = {},
+): View<A> {
   const v = viewsOf<A>();
   const kicker = count === null ? [] : [" ", v("span", { class: "kicker" }, paddedCount(count))];
-  return v("div", { class: "section-head" + (spaced ? " spaced" : "") }, v("h2", {}, title, ...kicker));
+  return v(
+    "div",
+    { class: "section-head" + (spaced ? " spaced" : "") },
+    v("h2", {}, title, ...kicker),
+    link ? v("a", { class: "link", href: link.href }, link.text) : null,
+  );
 }
 
 /**
@@ -119,22 +134,167 @@ export function titleCell<A extends Tagged>(title: string, sub: View<A> | null, 
 }
 
 /**
- * art.js's sleeve as a view: the placeholder for `name` (its colours as `--art-bg`, which the CSS
- * paints), with the real cover on top when there is one. A cover that fails to load gives `failed`,
- * and the placeholder shows once the state drops it. `data` are its data-* attributes (a row's `data-col`).
+ * art.js's sleeve as a view, with one cover or none: `sleeveOf`. A cover that fails to load gives
+ * `failed`, and the placeholder shows once the state drops it. `data` are its data-* attributes (a row's `data-col`).
  */
 export function sleeve<A extends Tagged>(
   name: string,
   cover: { readonly src: string; readonly failed: A } | null,
   data: { readonly [name: `data-${string}`]: string } = {},
 ): View<A> {
+  return sleeveOf(name, cover ? { srcs: [cover.src], broken: [], failed: () => cover.failed } : null, { data });
+}
+
+/** A sleeve's covers: their URLs, those that failed to load (drawn as none), and what a failure gives. */
+export interface Covers<A> {
+  readonly srcs: readonly string[];
+  readonly broken: readonly string[];
+  readonly failed: (src: string) => A;
+}
+
+/**
+ * art.js's `art` as a view: the placeholder for `name` (its colours as `--art-bg`, which the CSS paints),
+ * with the real covers on top. MOSAIC covers or more make a 2x2 mosaic, else the first shows alone. A
+ * broken cover is left out; a mosaic cell keeps its place (q1..q4) when another is. `round` for an artist.
+ */
+export function sleeveOf<A extends Tagged>(
+  name: string,
+  covers: Covers<A> | null,
+  { round = false, data = {} }: { round?: boolean; data?: { readonly [name: `data-${string}`]: string } } = {},
+): View<A> {
   const v = viewsOf<A>();
+  const srcs = covers?.srcs ?? [];
+  const mosaic = srcs.length >= MOSAIC;
+  const shown = mosaic ? srcs.slice(0, MOSAIC) : srcs.slice(0, 1);
   return v(
     "div",
-    { ...data, class: "art", "aria-hidden": "true", style: { "--art-bg": artBg(name) } },
+    { ...data, class: "art" + (round ? " round" : "") + (mosaic ? " mosaic" : ""), "aria-hidden": "true", style: { "--art-bg": artBg(name) } },
     initials(name),
-    cover ? v("img", { src: cover.src, alt: "", loading: "lazy", on: { error: cover.failed } }) : null,
+    ...shown.map((src, i) =>
+      !covers || covers.broken.includes(src) ? null : v("img", {
+        key: src,
+        ...(mosaic ? { class: "q" + (i + 1) } : {}),
+        src,
+        alt: "",
+        loading: "lazy",
+        on: { error: covers.failed(src) },
+      })
+    ),
   );
+}
+
+/** The Settings gear a page's head shows on a phone. */
+function settingsGear<A extends Tagged>(): View<A> {
+  return viewsOf<A>()("a", { class: "icon-btn status-dot mobile-only", href: "#/settings", "aria-label": "Settings" }, glyph<A>("gear", "i"));
+}
+
+/**
+ * A page's heading row, lists.js's `topbar` with no link: the title, a line under it when there is one,
+ * and the Settings gear on phones. Its h1 is out of the focus order (utsikt's h1 takes no tabindex).
+ */
+export function topbar<A extends Tagged>(title: string, sub: string): View<A> {
+  const v = viewsOf<A>();
+  return v("div", { class: "topbar" }, v("div", {}, v("h1", {}, title), sub ? v("div", { class: "sub" }, sub) : null), settingsGear<A>());
+}
+
+/* ------------------------------------------------------------ cards and tiles */
+
+/** What a card stands for: its play button's action carries it, and the effect reads the tracks when it plays (logic.js cardTracks). */
+export interface CardRef {
+  readonly kind: "album" | "artist" | "playlist";
+  readonly name: string;
+}
+
+/** What the cards read the library from (core.js's store): the catalogue, by hash too, and the playlists. */
+export interface Library {
+  readonly tracks: readonly ApiTrack[];
+  readonly byHash: ReadonlyMap<string, ApiTrack>;
+  readonly playlists: readonly ApiPlaylist[];
+}
+
+/** What the cards of a root give and know: a play pressed, a cover that failed to load, and the covers that did. */
+export interface CardActs<A> {
+  readonly play: (of: CardRef) => A;
+  readonly coverFailed: (src: string) => A;
+  readonly broken: readonly string[];
+}
+
+/** An album as logic.js groupAlbums groups it; an artist as groupArtists does. */
+export interface Album {
+  readonly name: string;
+  readonly artist: string | null;
+  readonly cover: string | null;
+}
+export interface Artist {
+  readonly name: string;
+  readonly albums: readonly string[];
+}
+
+const coversOf = <A>(srcs: readonly (string | null)[], acts: CardActs<A>): Covers<A> => ({
+  srcs: srcs.filter((s): s is string => !!s),
+  broken: acts.broken,
+  failed: acts.coverFailed,
+});
+
+/**
+ * A collection card in a `.grid` or a `.row-scroll` (the grids harness reads `a.card`, its `.t` and its `.m`;
+ * measure/gridsPlan.ts PLACE). Tapping it follows `href` and never plays. The corner button is always a
+ * play button (D7): it gives `acts.play(of)`, and stops the link.
+ */
+function card<A extends Tagged>(of: CardRef, meta: string, art: View<A>, href: string, acts: CardActs<A>): View<A> {
+  const v = viewsOf<A>();
+  const play = acts.play(of);
+  return v(
+    "a",
+    { key: of.kind + ":" + of.name, class: "card", href },
+    v(
+      "div",
+      { class: "art-wrap" },
+      art,
+      v("button", {
+        type: "button",
+        class: "play-fab",
+        "aria-label": "Play " + of.name,
+        // The card is a link: the press plays, and is no click on the link.
+        on: { click: (event) => (event.preventDefault(), play) },
+      }, glyph<A>("play", "i fill sm")),
+    ),
+    v("div", { class: "t" }, of.name),
+    v("div", { class: "m" }, meta),
+  );
+}
+
+/** An album's card: its cover, its artist under its name. */
+export function albumCard<A extends Tagged>(a: Album, acts: CardActs<A>): View<A> {
+  return card({ kind: "album", name: a.name }, a.artist ?? "", sleeveOf(a.name, coversOf([a.cover], acts)), albumHref(a.name), acts);
+}
+
+/** An artist's card: a round sleeve, how many albums under the name. */
+export function artistCard<A extends Tagged>(a: Artist, acts: CardActs<A>): View<A> {
+  return card({ kind: "artist", name: a.name }, plural(a.albums.length, "album"), sleeveOf(a.name, null, { round: true }), artistHref(a.name), acts);
+}
+
+/** A playlist's card: its albums' covers (a mosaic of four), how many songs and unavailable lines under its name. */
+export function playlistCard<A extends Tagged>(pl: ApiPlaylist, library: Library, acts: CardActs<A>): View<A> {
+  const covers = albumCovers(playlistTracksIn(pl, library.byHash));
+  return card({ kind: "playlist", name: pl.name }, songCounts(pl.hashes.length, pl.unavailable ?? 0), sleeveOf(pl.name, coversOf(covers, acts)), playlistHref(pl.name), acts);
+}
+
+/**
+ * A link to a playlist's page: its art and its name (the Home quick tiles, the rail). `mosaic: false` is for
+ * tiles too small for four covers (the rail): one cover.
+ */
+export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library, acts: CardActs<A>, { mosaic = true } = {}): View<A> {
+  const v = viewsOf<A>();
+  const tracks = playlistTracksIn(pl, library.byHash);
+  const covers = mosaic ? albumCovers(tracks) : [coverOf(tracks)];
+  return v("a", { key: "playlist:" + pl.name, href: playlistHref(pl.name) }, sleeveOf(pl.name, coversOf(covers, acts)), v("span", { class: "pl-name" }, pl.name));
+}
+
+/** A link to an album's page: its cover and its name (the Home quick tiles). */
+export function albumTile<A extends Tagged>(a: Album, acts: CardActs<A>): View<A> {
+  const v = viewsOf<A>();
+  return v("a", { key: "album:" + a.name, href: albumHref(a.name) }, sleeveOf(a.name, coversOf([a.cover], acts)), v("span", {}, a.name));
 }
 
 /**

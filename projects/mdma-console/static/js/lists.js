@@ -16,7 +16,7 @@ import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSA
 import { art } from "./art.js";
 import { openEditor } from "./editor.js";
 import { bpmText, fmt, songCounts } from "./format.js";
-import { isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, LIKED, markLabel, markKeyAction, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { isPreviewOf, trackTitle, playlistTracksIn, albumCovers, coverOf, LIKED, markLabel, markKeyAction, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { stepTarget } from "./trackListLogic.js";
 
 /** How far a swipe goes before letting go runs the row's quick action, in px (trackRow.ts). */
@@ -629,7 +629,7 @@ export function card(name, meta, artOpts, tracksFn, href, subject = name) {
 
 /** Tracks of a playlist ({ name, hashes: [full], unavailable }), joined with the catalogue (a hash it lacks is a placeholder track). */
 export function playlistTracks(pl) {
-  return pl.hashes.map((hash) => store.tracks.get(hash) || placeholderTrack(hash));
+  return playlistTracksIn(pl, store.tracks);
 }
 
 /** Card for an album as grouped by logic.groupAlbums. */
@@ -644,7 +644,7 @@ export function playlistCard(pl) {
 }
 
 /**
- * A link to a playlist's page: its art and its name (the Home quick tiles, the rail). `attrs` are
+ * A link to a playlist's page: its art and its name (the rail; Home's are listViews.ts views). `attrs` are
  * added to the <a>. `mosaic: false` is for tiles too small for four covers (the rail): one cover.
  */
 export function playlistTile(pl, attrs, { mosaic = true } = {}) {
@@ -656,10 +656,4 @@ export function playlistTile(pl, attrs, { mosaic = true } = {}) {
 /** Card for an artist as grouped by logic.groupArtists. */
 export function artistCard(a) {
   return card(a.name, plural(a.albums.length, "album"), { round: true }, () => a.tracks, artistHref(a.name));
-}
-
-/** Albums grouped from tracks, most recently added first (by newest track). */
-export function recentAlbums(tracks) {
-  const newest = (a) => a.tracks.reduce((m, t) => (t.added && t.added > m ? t.added : m), "");
-  return groupAlbums(tracks).sort((a, b) => (newest(a) < newest(b) ? 1 : newest(a) > newest(b) ? -1 : 0));
 }
