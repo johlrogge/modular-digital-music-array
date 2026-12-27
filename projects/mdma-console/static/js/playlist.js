@@ -9,13 +9,13 @@
 // (workbench.js), which uses the server's edit routes (ADR-027 §9). A playlist linked to Bandcamp
 // shows a badge and a Sync button (ADR-032): the sync is a job the page starts and polls, and its
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
-import { h, icon, route, setText, store, api, call, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
+import { h, route, store, api, call, enc, plural, playlistHref, toast, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
 import { playlistRows, albumCovers } from "./logic.js";
 import { phaseText, reportText, songCounts } from "./format.js";
 import { callOr } from "./calls.js";
 import { latest } from "./flow.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
-import { btn } from "./lists.js";
+import { bandcampBadge, playlistActions } from "./collectionHead.js";
 import { followJob, lifetime } from "./poll.js";
 import { binWithUndo } from "./destructive.js";
 import { restoreRequest, PLAYLIST_RESTORE_OWN } from "./bin.js";
@@ -206,43 +206,6 @@ async function resume(name) {
   }
 }
 
-/** The "Bandcamp" badge of a linked playlist. With items not in the library yet it is a button that discloses them, dimmed, under it: a tooltip would not reach keyboard or touch. */
-function linkBadge(link, page) {
-  const n = link.pending.length;
-  const label = ["Bandcamp", n ? " · " + n + " pending" : null];
-  if (!n) return h("span", { class: "bc-badge", title: "Linked to " + link.source }, [icon("cloud", "sm"), ...label]);
-  const list = h(
-    "ul",
-    { class: "bc-pending", id: "bc-pending", hidden: page.pendingOpen ? null : "", "aria-label": "Not in your library yet" },
-    link.pending.map((p) => h("li", { text: p.artist + " – " + p.title })),
-  );
-  const button = h(
-    "button",
-    {
-      class: "bc-badge",
-      "aria-expanded": String(!!page.pendingOpen),
-      "aria-controls": "bc-pending",
-      title: "Linked to " + link.source,
-      onclick: () => {
-        page.pendingOpen = !page.pendingOpen;
-        button.setAttribute("aria-expanded", String(page.pendingOpen));
-        list.hidden = !page.pendingOpen;
-      },
-    },
-    [icon("cloud", "sm"), ...label],
-  );
-  return h("span", { class: "bc-wrap" }, [button, list]);
-}
-
-/** The text of the Sync button: `text` while a sync runs (the button then says so and does nothing, but keeps the focus), else "Sync". Draws and updates alike. */
-function paintSync(button, text) {
-  const label = button.querySelector(".sync-label");
-  const next = text || "Sync";
-  setText(label, next);
-  if (text) button.setAttribute("aria-disabled", "true");
-  else button.removeAttribute("aria-disabled");
-}
-
 /** Link `name` to the Bandcamp playlist at `source`: its link, or null once `fail(text)` has been told why not. */
 async function makeLink(name, source, fail = toast) {
   const made = await callOr(fail, "link this playlist", () => api(playlistPath(name, "link"), { body: { source } }), { own: bandcampSay(LINK_SAY) });
@@ -323,75 +286,41 @@ async function linkAndSync(name, source) {
 }
 
 /**
- * The page for `state` ({ status, entries }), drawn into `root`. `page` holds the Bandcamp side:
- * `link` (an object; null when not linked; undefined when not known, and then there is neither
- * Sync nor Link), `busy` (the sync's progress text while one runs) and `pendingOpen`.
- * `act`: { sync, linked, unlinked }. Returns the router's cleanup.
+ * The page's head's effects (collectionHead.ts PageEffect): Sync, the Bandcamp options menu, the link menu
+ * (its "Paste a URL…" asks in `slot`, a DOM part after the head, as core.js askText is DOM until #262
+ * S5.8), and Delete. `act`: { linked(link), unlinked() }, which the page gives its head.
  */
-function drawPlaylist(root, name, state, page, act) {
-  const syncButton = () => {
-    const button = h("button", { class: "btn sync-btn", onclick: () => !page.busy && act.sync() }, [icon("refresh", "sm"), h("span", { class: "sync-label", "aria-live": "polite" })]);
-    paintSync(button, page.busy);
-    return button;
+const runPage = (name, slot, act) => (effect, back, host) => {
+  /** The head's button a menu opens at, found by its `data-act`. */
+  const opener = () => {
+    const at = host.querySelector('[data-act="' + effect.type + '"]');
+    if (!at) throw new Error("the playlist's head has no " + effect.type + " button to open its menu at");
+    return at;
   };
-  // The Bandcamp menu of a linked playlist. Unlinking asks for no confirmation: linking again is a
-  // first sync, which only adds what is missing.
-  const linkMenu = () => {
-    const open = () => openMenu(opener, [["close", "Unlink from Bandcamp", () => unlinkNow(name, act.unlinked)]], ["Bandcamp"]);
-    const opener = h("button", { class: "btn", "aria-label": "Bandcamp options", "aria-haspopup": "menu", onclick: open }, [icon("more", "sm")]);
-    return opener;
-  };
-  const bandcampButtons = () => (page.link ? [syncButton(), linkMenu()] : page.link === null ? linkButton() : []);
-  const linkButton = () => {
-    const slot = h("span");
-    const paste = [null, "Paste a URL…", () => askLink(slot, opener, name, act.linked)];
-    const choose = () => pickBandcamp(opener, { head: "Link to Bandcamp", extra: paste }, (playlist) => linkNow(name, playlist.source, act.linked));
-    const opener = btn("cloud", "Link to Bandcamp…", { "aria-expanded": "false", onclick: choose });
-    return [opener, slot];
-  };
-  return collectionPage(root, {
-    back: { href: "#/library/playlists", text: "Library" },
-    headerWhenEmpty: () => state.status === "ready" && store.order.length > 0,
-    header: {
-      // Built afresh for every header the pane draws, so no node moves from one header to the next.
-      actions: () =>
-        state.status === "ready"
-          ? [
-              // A link that looks like a button (listViews.ts linkButton draws it once this header is a view, #262 S5.4).
-              h("a", { class: "btn", href: playlistHref(name, "edit") }, [icon("wrench", "sm"), "Edit"]),
-              ...bandcampButtons(),
-              btn("trash", "Delete", {
-                class: "danger",
-                onclick: async (e) => {
-                  const button = e.currentTarget;
-                  button.disabled = true;
-                  if (!(await binPlaylist(name, state.version))) button.disabled = false;
-                },
-              }),
-            ]
-          : [],
-      label: "Playlist",
-      name,
-      byline: () => (page.link ? linkBadge(page.link, page) : null),
-      art: { round: false, covers: albumCovers },
-      stats: (all) => {
-        const unavailable = all.filter((r) => r.kind === "unresolved").length;
-        return songCounts(all.length - unavailable, unavailable);
-      },
-      // Narrowed rows always carry a hash (setOf checks): an unavailable line has none, so no
-      // search matches it. The playlist route cannot queue a subset, so the shown rows go as hashes.
-      queueSet: (rows, narrowed) => (narrowed ? setOf(rows) : ofPlaylist(name)),
-    },
-    pane: {
-      key: "playlist",
-      kind: PLAYLIST_KIND,
-      instance: name,
-      placeholder: "Filter this playlist",
-      rows: { order: "own", tracks: () => rowsOf(state.entries) },
-      empty: { missing: notes(name, state)[state.status], none: NONE },
-    },
-  });
-}
+  switch (effect.type) {
+    case "sync":
+      startSync(name);
+      return;
+    case "link-options":
+      openMenu(opener(), [["close", "Unlink from Bandcamp", () => unlinkNow(name, act.unlinked)]], ["Bandcamp"]);
+      return;
+    case "link-to": {
+      const at = opener();
+      const paste = [null, "Paste a URL…", () => askLink(slot, at, name, act.linked)];
+      pickBandcamp(at, { head: "Link to Bandcamp", extra: paste }, (playlist) => linkNow(name, playlist.source, act.linked));
+      return;
+    }
+    case "delete":
+      binPlaylist(name, effect.version).then((binned) => back({ type: "delete-done", binned }));
+      return;
+  }
+};
+
+/** A playlist line's stats: its songs, and the lines that can't play. */
+const playlistStats = (all) => {
+  const unavailable = all.filter((r) => r.kind === "unresolved").length;
+  return songCounts(all.length - unavailable, unavailable);
+};
 
 /**
  * Offer the two ways to a new playlist in a menu at `opener`, the button that asked: an empty one,
@@ -446,49 +375,69 @@ function askBandcampName(slot, opener, playlist) {
   });
 }
 
+/**
+ * The playlist page: its head (a root, given the page's side as it changes: the load state, the Bandcamp
+ * link, the sync's progress), the slot of the link's "Paste a URL…", and the pane, which reads the lines
+ * again when the playlist is read again. Returns the router's cleanup.
+ */
 function viewPlaylist(root, params) {
   const name = params.name;
-  let stop = () => {};
   const life = lifetime();
   let state = settled("loading");
   // The sync is the follower's (above): this page shows what it hears, and touches nothing once gone.
-  const page = { link: undefined, busy: follower && follower.name === name ? follower.text : null, pendingOpen: false };
-  const draw = () => {
-    stop();
-    root.innerHTML = "";
-    stop = drawPlaylist(root, name, state, page, { sync: () => startSync(name), linked, unlinked });
+  let side = { status: state.status, link: undefined, busy: follower && follower.name === name ? follower.text : null };
+  /** The page's side changed: the head hears it. */
+  const tellHead = (patch) => {
+    side = { ...side, ...patch };
+    if (!life.gone) page.head()?.dispatch({ type: "side", side });
   };
+  const slot = h("div");
+  const page = collectionPage(root, {
+    side,
+    slot,
+    head: {
+      back: { href: "#/library/playlists", text: "Library" },
+      label: "Playlist",
+      name,
+      binnable: false,
+      covers: albumCovers,
+      byline: (_all, s) => bandcampBadge(s),
+      stats: playlistStats,
+      whenEmpty: (s) => s.side?.status === "ready" && store.order.length > 0,
+      actions: playlistActions(name),
+      // Narrowed rows always carry a hash (setOf checks): an unavailable line has none, so no
+      // search matches it. The playlist route cannot queue a subset, so the shown rows go as hashes.
+      queueSet: (rows, narrowed) => (narrowed ? setOf(rows) : ofPlaylist(name)),
+      run: runPage(name, slot, { linked: (link) => tellHead({ link }), unlinked: () => tellHead({ link: null }) }),
+    },
+    pane: {
+      key: "playlist",
+      kind: PLAYLIST_KIND,
+      instance: name,
+      placeholder: "Filter this playlist",
+      rows: { order: "own", tracks: () => rowsOf(state.entries) },
+      empty: { missing: () => notes(name, state)[state.status](), none: NONE },
+    },
+  });
   const next = latest();
   const reload = async () => {
     const fresh = next();
     const [read, link] = await Promise.all([load(name), loadLink(name)]);
     if (life.gone || !fresh()) return; // a newer reload has asked since
     state = read;
-    page.link = link;
-    draw();
+    page.reread();
+    tellHead({ status: read.status, version: read.version, link });
   };
-  // The progress shows on the button in place: a redraw every poll would cost the focus.
+  // The progress shows on the head's Sync button, in place: the button keeps the focus.
   const unwatch = watch(name, (ev) => {
     if (life.gone) return;
     if (ev.reload) reload();
-    else {
-      page.busy = ev.busy;
-      root.querySelectorAll(".sync-btn").forEach((button) => paintSync(button, page.busy));
-    }
+    else tellHead({ busy: ev.busy });
   });
-  function linked(link) {
-    page.link = link;
-    if (!life.gone) draw();
-  }
-  function unlinked() {
-    page.link = null;
-    if (!life.gone) draw();
-  }
-  draw();
   reload();
   resume(name);
   life.onEnd(unwatch);
-  life.onEnd(() => stop());
+  life.onEnd(page.stop);
   return life.end;
 }
 

@@ -19,6 +19,7 @@ Proposed, 2026-12-27. From the architect's design for the rest of #262 (`docs/de
 - **A page is an ordered stack of parts,** each a root in an empty host made by `pageRoots.mountPage`, which stops every part when the route leaves.
 - **`pageRoots.mountRoot` is a root's one lifecycle.** It draws through the page's frame queue and reports what an update, view or draw threw. Its `stop` is utsikt's (v0.27.0, #58, which was utsikt ask 2): it draws nothing in the host at once, which releases the renderer's observers, the window's listeners and any open gesture, and drops every action and draw after it. mountRoot adds only what its effects started outside utsikt (a poll, a job followed), handed over with `onStop` and released by the stop, also when the empty draw throws.
 - **What depends on a list's shown rows, or changes height directly above a windowed list, is drawn in that list's root** (rowPane `above` returns a view). Independent parts are sibling roots.
+  - **Amended 2026-12-27 (#262 S5.4):** a part that depends on a list's shown rows but sits above the page's narrowing bar is a sibling root fed from the pane's answer, never a closure. The collection head (album, artist, playlist) is one: it is dispatched what the pane shows (rowPane's `onChange`) with each answer and each change of the items, and stays above the bar as before.
 - **The shell (player bar, full player, rail links) stays template-painted** until a decision of its own (#287). Host v1's DOM `h` lives only in host.js.
 
 ## Alternatives
