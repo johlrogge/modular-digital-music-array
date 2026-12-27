@@ -114,3 +114,14 @@ Contracts:
 No new ADR. An amendment to ADR-065 §4:
 
 > Amended (build plan #237): `ResponseData::NowPlaying` carries `Option<PlayRef>`. The console's `ApiPlayer.now` passes the PlayRef through unchanged, and its `recording` field carries the recordings row while one is audible. A recording is playable only when it is Active or Binned and every part is stored with a known duration: `RecordingInfo::playable()`, the one rule for the node and the browser. mdma-audio clears its part preload on any track `Load`.
+
+## Slice 1 on stage2 (2026-12-28, develop 2e0ce303)
+
+Deployed playback, audio, gateway, console and the CLI. 15 recordings, 29 parts, none of unknown length.
+- `mdma playback preview --recording 3447b40a` (2 parts, 3726396 + 515088 ms) over a held track: `now` printed the recording; PipeWire ERR 0 into the iFi DAC.
+- The join: "Loading recording … part 0/2", "Preloading part 1", "part 1 audible at 3726485 ms" (89 ms after part 0's nominal end, as seen by the 200 ms poll), no late-load warning.
+- Seeking to the end: "Preview finished: recording:3447b40a…", and the held track resumed at 164783 ms.
+- Back from a second recording returned to the track.
+- `/api/player` answers `"now":{"recording":"…"}` (no `recording` row until slice 2).
+
+Notes for later: "Preloading part 1" is logged three times for one recording (after the load, after it completes, and after a seek); harmless, maybe a repeat open. A playback restart drops the current track (the queue survives), and an audio restart loses the speaker (#291).
