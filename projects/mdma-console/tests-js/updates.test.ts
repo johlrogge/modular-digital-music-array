@@ -3,7 +3,7 @@
 // Settings > Updates on utsikt: the page's loop, run against an in-memory DOM, a stubbed fetch, timers
 // that run when the test says so and a schedule that draws when the test says so.
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
-import { type Answer, assertEquals, clock, fakeNode, settle } from "./fakeNode.ts";
+import { type Answer, assertEquals, clock, fakeNode, markup, settle } from "./fakeNode.ts";
 import { type Action, init, type State, update, updatesPage } from "../static/js/updates.ts";
 import { handFrames } from "./handFrames.ts";
 
@@ -449,7 +449,8 @@ Deno.test("updates: a click after leaving sends nothing", async () => {
     check.fire("click");
     await p.after();
     assertEquals(node.posts(), []);
-    assertEquals(p.held(), [false, false, false]);
+    // Leaving drew the page empty (pageRoots.ts), and the click draws nothing.
+    assertEquals(markup(p.body), "div");
     assertEquals(p.reports(), []);
   } finally {
     node.restore();

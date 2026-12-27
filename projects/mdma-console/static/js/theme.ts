@@ -4,10 +4,10 @@
 // Dark is the default whatever the OS prefers; light is an opt-in kept per device. app.html applies it
 // before the first paint (same key), this keeps the two in step when it is changed. Only the stylesheet
 // follows the theme (`:root[data-theme]`): nothing is drawn again, so the pressed button keeps the focus.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import type { View } from "./ui/view.js";
 import { h, reportFault } from "./core.js";
 import { SETTINGS_LINK } from "./links.js";
@@ -61,12 +61,7 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the page runs against; tests supply their own. */
-export interface World {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
+export interface World extends RootWorld {
   /** The theme shown when the page opens. */
   readonly current: Theme;
   /** Shows a new choice now. */
@@ -75,31 +70,26 @@ export interface World {
   readonly store: (theme: Theme) => void;
 }
 
-/** Runs the page on `body`. */
-export function themePage(body: HostElement, world: World): void {
-  start({ init: { state: { current: world.current }, effects: [] }, update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect) {
-      switch (effect.type) {
-        case "apply":
-          world.apply(effect.theme);
-          break;
-        case "store":
-          world.store(effect.theme);
-          break;
-      }
-    },
-  });
+/** Runs the page on `body`, until the returned function is called. */
+export function themePage(body: HostElement, world: World): () => void {
+  return mountRoot(body, { init: { state: { current: world.current }, effects: [] }, update, view }, world, (effect) => {
+    switch (effect.type) {
+      case "apply":
+        world.apply(effect.theme);
+        break;
+      case "store":
+        world.store(effect.theme);
+        break;
+    }
+  }).stop;
 }
 
-/** The page at #/settings/theme. */
-export function viewTheme(root: HTMLElement): void {
+/** The page at #/settings/theme; the router calls what it returns when the page is left. */
+export function viewTheme(root: HTMLElement): () => void {
   pageHead(root, SETTINGS_LINK, "Theme");
   const body = h("div", { class: "section" });
   root.appendChild(body);
-  themePage(body, {
+  return themePage(body, {
     doc: document,
     frames: pageFrames,
     report: reportFault,

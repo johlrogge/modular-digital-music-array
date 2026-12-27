@@ -58,9 +58,8 @@
 // PageUp and PageDown reach the list's real ends and pages. Kept drawn wherever the window is (windowOf):
 // the Tab stop, so the focus never leaves the page with a row scrolled away; the dragged row, whose handle
 // holds the pointer; the row whose menu is open, the menu's anchor; and the swiped row, which holds the finger.
-import { type Dispatch, start, type Step } from "./ui/app.js";
-import { type HostDocument, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type App, type Dispatch, type Step } from "./ui/app.js";
+import { mountRoot, type Root, type RootWorld } from "./pageRoots.js";
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 import { type Window, windowed } from "./ui/windowed.js";
 import { plural } from "./format.js";
@@ -1077,11 +1076,7 @@ export interface RowNode {
 }
 
 /** What a list's root needs from around it, so that tests can supply it. */
-export interface ListWorld {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
-  readonly report: (error: unknown) => void;
+export interface ListWorld extends RootWorld {
   readonly node: RowNode;
   /** Where the columns' widths are kept (storage.js's browserStorage). */
   readonly storage: { get(key: string): string | null; set(key: string, value: string): void };
@@ -1189,59 +1184,37 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
   }
 }
 
-/** A root's app: its first state, its update and its view. */
-export interface ListApp<S extends ListState, A extends Tagged, E> {
-  readonly init: Step<S, E>;
-  readonly update: (state: S, action: A) => Step<S, E>;
-  readonly view: (state: S) => View<A>[];
-}
-
 /**
- * Runs a list's root on `box`. `own` runs the owner's effects and gives back the list's, which run here.
- * The list is in the world's registry (ListWorld.lists) while it runs, for the bare page's keys.
- * `stop()` draws nothing in `box` at once (utsikt asks for that when a gesture may be open, before the page
- * empties the box), drops the list from the registry, and every action and draw after it.
+ * Runs a list's root on `box` (pageRoots.ts mountRoot). `own` runs the owner's effects and gives back the
+ * list's, which run here, against the rows the root last drew. The list is in the world's registry
+ * (ListWorld.lists) while it runs, for the bare page's keys. `stop()` drops it from the registry and stops
+ * the root: it draws nothing in `box` at once (utsikt asks for that when a gesture may be open, before the
+ * page empties the box), and drops every action and draw after it.
  */
 export function mountList<S extends ListState, A extends Tagged, E>(
   box: HTMLElement,
-  app: ListApp<S, A, E>,
+  app: App<S, A, E, View<A>[]>,
   world: ListWorld,
   own: (effect: E, act: (action: A) => void) => ListEffect<A> | null,
-): { dispatch: Dispatch<A>; stop: () => void } {
-  let gone = false;
-  let drawn: Drawn | null = null;
-  let draw: ((views: View<A>[]) => void) | null = null;
-  // An action whose update keeps the state, such as a place told that draws the same rows, gives the
-  // same screen, which utsikt draws as nothing and measures nothing after (v0.26.0): else a list that
-  // moves under the window (the view's entrance fade) would be drawn and measured each frame.
-  const view = (s: S) => ({ state: s, views: app.view(s) });
-  const dispatch = start<S, A, E, ReturnType<typeof view>>({ init: app.init, update: app.update, view }, {
-    mount: (dispatch) => {
-      const d = renderer(box, world.doc, (action: A) => gone || dispatch(action), { frames: world.frames });
-      draw = d;
-      return (screen) => {
-        if (gone) return;
-        d(screen.views);
-        // Drawn only once the draw ended: one that threw is drawn again by the next action (ui/app.ts).
-        drawn = screen.state;
-      };
-    },
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect, dispatch) {
-      const act = (action: A) => gone || dispatch(action);
-      const e = own(effect, act);
-      // A root's actions hold the list's own (ListBaseAction): its update hands them to listUpdate.
-      if (e) runListEffect(e, { box, drawn, world, listId: app.init.state.kind.listId, act: act as (action: A | ListBaseAction) => void });
-    },
+): Root<A> {
+  // An action whose update keeps the state, such as a place told that draws the same rows, draws
+  // nothing and measures nothing after (mountRoot): else a list that moves under the window (the view's
+  // entrance fade) would be drawn and measured each frame.
+  const root = mountRoot<S, A, E>(box, app, world, (effect, act, at) => {
+    const e = own(effect, act);
+    // A root's actions hold the list's own (ListBaseAction): its update hands them to listUpdate.
+    if (e) runListEffect(e, { box, drawn: at.drawn(), world, listId: app.init.state.kind.listId, act: act as (action: A | ListBaseAction) => void });
   });
   // The bare page's keys enter the list while it runs; a root's actions hold the list's own, as above.
-  const drop = world.lists.add(box, (by) => gone || (dispatch as Dispatch<A | ListBaseAction>)({ type: "list-enter", by }));
-  const stop = () => {
-    if (gone) return;
-    drop();
-    draw?.([]);
-    gone = true;
+  const drop = world.lists.add(box, (by) => (root.dispatch as Dispatch<A | ListBaseAction>)({ type: "list-enter", by }));
+  let gone = false;
+  return {
+    dispatch: root.dispatch,
+    stop: () => {
+      if (gone) return;
+      gone = true;
+      drop();
+      root.stop();
+    },
   };
-  return { dispatch, stop };
 }

@@ -157,8 +157,8 @@ Deno.test("about: answers after leaving change nothing", async () => {
     node.release(STATUS);
     give(["mdma-usb: its console part failed to load"]);
     await p.after();
-    assertEquals(p.bandcamp(), "Loading…");
-    assertEquals(p.broken(), []);
+    // Leaving drew the page empty (pageRoots.ts), and the late answers draw nothing.
+    assertEquals(markup(p.body), "div");
     assertEquals(p.reports(), []);
   } finally {
     node.restore();
@@ -175,8 +175,8 @@ Deno.test("about: a failed read of the extensions after leaving is still reporte
     node.release(STATUS);
     fail(new Error("no registry"));
     await p.after();
-    assertEquals(p.bandcamp(), "Loading…");
-    assertEquals(p.broken(), []);
+    // Leaving drew the page empty (pageRoots.ts), and the late answers draw nothing.
+    assertEquals(markup(p.body), "div");
     assertEquals(p.reports(), ["Error: no registry"]);
   } finally {
     node.restore();

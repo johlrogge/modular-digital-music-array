@@ -1,12 +1,12 @@
 // Settings > Updates, on utsikt (ADR-068): the packages on this node, a check for newer versions, one
 // Update all, and the optional plugins to install. A state, a pure update, a pure view. Requests, the
 // job's polling, the confirm, the toast and the reload are effects, as data; `updatesPage` runs them.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, appInfo, confirmDlg, h, reportFault, toast } from "./core.js";
+import { api, appInfo, confirmDlg, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { type Env, followJob } from "./poll.js";
@@ -316,14 +316,9 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
+export interface World extends RootWorld {
   /** A toast. */
   readonly say: (text: string) => void;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
   /** Asks "Update all?", and calls `yes` on OK. */
   readonly confirm: (yes: () => void) => void;
   readonly reloadPage: () => void;
@@ -345,52 +340,45 @@ const LOADS: Record<Lists, (gen: number) => Promise<Action>> = {
  * answer that comes later does nothing.
  */
 export function updatesPage(body: HostElement, world: World): () => void {
-  let gone = false;
   const stops: (() => void)[] = [];
-  start({ init: init(world.version), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action), { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect, dispatch) {
-      const act = (action: Action) => gone || dispatch(action);
-      switch (effect.type) {
-        case "load": {
-          const { list, gen } = effect;
-          LOADS[list](gen).then(
-            act,
-            (e) => act({ type: "loadFailed", list, gen, why: reason(e) }),
-          );
-          break;
-        }
-        case "askStatus":
-          api("/api/update-status").then(
-            (last: LastUpdate | null) => last && act({ type: "status", last }), // null: no job has run
-            (e) => act({ type: "statusFailed", why: reason(e) }),
-          );
-          break;
-        case "post":
-          api(effect.path, { method: "POST" }).then(() => act({ type: "sent" }), (error) => act({ type: "refused", error }));
-          break;
-        case "confirm":
-          world.confirm(() => act({ type: "confirmed" }));
-          break;
-        case "follow":
-          stops.push(follow(effect.job, effect.pending, act, world).stop);
-          break;
-        case "say":
-          world.say(effect.text);
-          break;
-        case "reloadPage":
-          world.reloadPage();
-          break;
-        case "refreshExtensions":
-          world.refreshExtensions();
-          break;
+  const root = mountRoot(body, { init: init(world.version), update, view }, world, (effect, act) => {
+    switch (effect.type) {
+      case "load": {
+        const { list, gen } = effect;
+        LOADS[list](gen).then(
+          act,
+          (e) => act({ type: "loadFailed", list, gen, why: reason(e) }),
+        );
+        break;
       }
-    },
+      case "askStatus":
+        api("/api/update-status").then(
+          (last: LastUpdate | null) => last && act({ type: "status", last }), // null: no job has run
+          (e) => act({ type: "statusFailed", why: reason(e) }),
+        );
+        break;
+      case "post":
+        api(effect.path, { method: "POST" }).then(() => act({ type: "sent" }), (error) => act({ type: "refused", error }));
+        break;
+      case "confirm":
+        world.confirm(() => act({ type: "confirmed" }));
+        break;
+      case "follow":
+        stops.push(follow(effect.job, effect.pending, act, world).stop);
+        break;
+      case "say":
+        world.say(effect.text);
+        break;
+      case "reloadPage":
+        world.reloadPage();
+        break;
+      case "refreshExtensions":
+        world.refreshExtensions();
+        break;
+    }
   });
   return () => {
-    gone = true;
+    root.stop();
     stops.splice(0).forEach((stop) => stop());
   };
 }
@@ -419,9 +407,7 @@ function follow(job: Job, pending: Pending[], act: (action: Action) => void, wor
 
 /** The page at #/settings/updates; the router calls what it returns when the page is left. */
 export function viewUpdates(root: HTMLElement): () => void {
-  const body = h("div");
-  settingsPage(root, "Updates", [body]);
-  return updatesPage(body, {
+  return mountPage(settingsPage(root, "Updates", []), [(body) => updatesPage(body, {
     doc: document,
     frames: pageFrames,
     say: toast,
@@ -436,5 +422,5 @@ export function viewUpdates(root: HTMLElement): () => void {
     reloadPage: () => location.reload(),
     refreshExtensions,
     version: appInfo().version,
-  });
+  })], document);
 }

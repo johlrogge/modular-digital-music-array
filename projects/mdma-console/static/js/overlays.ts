@@ -11,9 +11,9 @@
 // When a redraw of the page replaces the opener, the class moves to its replacement, or the menu
 // closes when there is none. A confirm asked while a menu is open takes its place.
 
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 
 /** What a closing overlay can give the focus to. */
@@ -277,14 +277,9 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the layer needs from around it, so that tests can supply it. */
-export interface World {
-  readonly doc: HostDocument;
+export interface World extends RootWorld {
   /** The page's body: the focus on it is lost. */
   readonly body: unknown;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
   /** Calls `changed` after each change of the page's elements, until the function it returns is called. */
   readonly watch: (changed: () => void) => () => void;
 }
@@ -299,11 +294,11 @@ export interface Overlays {
   readonly closeMenu: () => void;
 }
 
-/** Runs the overlay layer on `root`. */
+/** Runs the overlay layer on `root`, for the page's whole life: it is never stopped. */
 export function overlaysLayer(root: HostElement, world: World): Overlays {
   let current = INIT;
   let unwatch: (() => void) | null = null; // see watchFor
-  const dispatch = start({
+  const { dispatch } = mountRoot(root, {
     init: { state: INIT, effects: [] },
     update: (state: State, action: Action) => {
       const step = update(state, action);
@@ -312,25 +307,20 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
       return step;
     },
     view,
-  }, {
-    mount: (dispatch) => renderer(root, world.doc, dispatch, { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect) {
-      switch (effect.type) {
-        case "call":
-          effect.fn();
-          break;
-        case "focus": {
-          const active = world.doc.activeElement as Parameters<typeof focusIsLost>[0];
-          closeFocus(effect.back, active, world.body)?.focus({ preventScroll: true });
-          break;
-        }
-        case "anchor":
-          effect.anchor.classList.toggle("opening", effect.on);
-          break;
+  }, world, (effect) => {
+    switch (effect.type) {
+      case "call":
+        effect.fn();
+        break;
+      case "focus": {
+        const active = world.doc.activeElement as Parameters<typeof focusIsLost>[0];
+        closeFocus(effect.back, active, world.body)?.focus({ preventScroll: true });
+        break;
       }
-    },
+      case "anchor":
+        effect.anchor.classList.toggle("opening", effect.on);
+        break;
+    }
   });
   // Capture phase, registered at core.js's init before every feature module's: it runs before every
   // other Esc handler. An Esc nothing here took goes on to the page.

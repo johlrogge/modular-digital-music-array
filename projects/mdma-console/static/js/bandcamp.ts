@@ -2,10 +2,10 @@
 // form. A state, a pure update, a pure view. The poll, the requests and the toasts are effects, as data;
 // `bandcampPage` runs them. What is typed lives in the state, so a poll redraw keeps it whatever the
 // status says, Bandcamp being down included.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, reportFault, toast } from "./core.js";
 import { type Failure, failure } from "./errors.js";
@@ -221,14 +221,9 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
+export interface World extends RootWorld {
   /** A toast. */
   readonly say: (text: string) => void;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
   /** Timers for the polling; the browser's when not given. */
   readonly env?: Env;
 }
@@ -246,46 +241,39 @@ function form(username: string, cookies: File | null): FormData {
  * that comes later does nothing.
  */
 export function bandcampPage(body: HostElement, world: World): () => void {
-  let gone = false;
   let poller: ReturnType<typeof createPoller> | null = null;
-  start({ init: init(), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action), { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect, dispatch) {
-      const act = (action: Action) => gone || dispatch(action);
-      const send = (request: Promise<unknown>) =>
-        request.then((answer) => act({ type: "sent", answer }), (error: Failure) => act({ type: "refused", error }));
-      switch (effect.type) {
-        case "watch":
-          // A failure is only shown: the poller tries again at the same pace.
-          poller = createPoller({
-            fetch: () => api("/bandcamp/status"),
-            onResult: (status: BandcampStatus) => act({ type: "read", status }),
-            onError: (error: Failure) => act({ type: "readFailed", error }),
-            intervalMs: POLL_MS,
-            env: world.env ?? null,
-          });
-          poller.start();
-          poller.poke(); // the first look is now, not an interval away
-          break;
-        case "look":
-          poller?.poke();
-          break;
-        case "post":
-          send(api(effect.path, { body: {} }));
-          break;
-        case "configure":
-          send(api("/bandcamp/configure", { body: form(effect.username, effect.cookies) }));
-          break;
-        case "say":
-          world.say(effect.text);
-          break;
-      }
-    },
+  const root = mountRoot(body, { init: init(), update, view }, world, (effect, act) => {
+    const send = (request: Promise<unknown>) =>
+      request.then((answer) => act({ type: "sent", answer }), (error: Failure) => act({ type: "refused", error }));
+    switch (effect.type) {
+      case "watch":
+        // A failure is only shown: the poller tries again at the same pace.
+        poller = createPoller({
+          fetch: () => api("/bandcamp/status"),
+          onResult: (status: BandcampStatus) => act({ type: "read", status }),
+          onError: (error: Failure) => act({ type: "readFailed", error }),
+          intervalMs: POLL_MS,
+          env: world.env ?? null,
+        });
+        poller.start();
+        poller.poke(); // the first look is now, not an interval away
+        break;
+      case "look":
+        poller?.poke();
+        break;
+      case "post":
+        send(api(effect.path, { body: {} }));
+        break;
+      case "configure":
+        send(api("/bandcamp/configure", { body: form(effect.username, effect.cookies) }));
+        break;
+      case "say":
+        world.say(effect.text);
+        break;
+    }
   });
   return () => {
-    gone = true;
+    root.stop();
     poller?.stop();
   };
 }

@@ -2,10 +2,10 @@
 // Static guidance, no node calls: the work happens with the `mdma` CLI on the user's Mac. The words and
 // commands come from rekordboxLogic.js. A state, a pure update, a pure view; the copy and its toast
 // are effects, as data (copying.ts), and `rekordboxPage` runs them.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { reportFault, toast } from "./core.js";
 import { copyText } from "./clipboard.js";
@@ -105,30 +105,20 @@ export function view({ node }: State): View<Action>[] {
 }
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World extends Copier {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
+export interface World extends Copier, RootWorld {
   /** The host name the page was opened by. */
   readonly hostname: string;
 }
 
-/**
- * Runs the page on `body`. Nothing is returned to clean up: after leaving, a copy still toasts how it
- * went.
- */
-export function rekordboxPage(body: HostElement, world: World): void {
-  start({ init: init(world.hostname), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run: (effect, dispatch) => runCopy(effect, dispatch, world),
-  });
+/** Runs the page on `body`, until the returned function is called. */
+export function rekordboxPage(body: HostElement, world: World): () => void {
+  return mountRoot(body, { init: init(world.hostname), update, view }, world, (effect, act) => runCopy(effect, act, world)).stop;
 }
 
-/** The page at #/settings/rekordbox. The host name is read from the browser once, as the page's input. */
+/**
+ * The page at #/settings/rekordbox. The host name is read from the browser once, as the page's input. Its
+ * root is not stopped when the page is left: a copy still toasts how it went.
+ */
 export function viewRekordbox(root: HTMLElement): void {
   rekordboxPage(settingsPage(root, "Rekordbox", []), {
     doc: document,
