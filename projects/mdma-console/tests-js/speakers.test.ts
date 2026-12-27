@@ -110,7 +110,8 @@ Deno.test("speakers: a switch sends one POST however often it is pressed", async
 });
 
 Deno.test("speakers: a refusal leaves the old speaker pressed, the focus on the pressed button and a toast", async () => {
-  const node = fakeNode({ ...LISTING, "POST /player/audio-output": { status: 500, body: { error: "no such device" } } });
+  // Playback's refusal, as the console sends it: 409 with playback's words.
+  const node = fakeNode({ ...LISTING, "POST /player/audio-output": { status: 409, body: { error: "no such device" } } });
   try {
     const p = page();
     await settle();
@@ -126,7 +127,7 @@ Deno.test("speakers: a refusal leaves the old speaker pressed, the focus on the 
     assertEquals(p.busy(), null);
     assertEquals(p.doc.activeElement === other, true);
     assertEquals(p.buttons()[1] === other, true);
-    assertEquals(p.said, ["Couldn't switch to alsa_b: no such device. Try again in a moment."]);
+    assertEquals(p.said, ["Couldn't switch to alsa_b: no such device"]);
     assertEquals(p.reports(), []);
   } finally {
     node.restore();
@@ -203,7 +204,7 @@ function assertStays(state: State, action: Action): void {
 
 Deno.test("update: switched or refused with nothing switching changes nothing", () => {
   assertStays(ready(), { type: "switched" });
-  assertStays(ready(), { type: "refused", error: { status: 500 } });
+  assertStays(ready(), { type: "refused", error: { status: 409 } });
   assertStays({ kind: "loading" }, { type: "switched" });
 });
 
@@ -220,8 +221,10 @@ Deno.test("update: chosen on the current speaker, during a switch or before load
 Deno.test("update: chosen starts one switch, and only switched changes the current speaker", () => {
   const chosen = update(ready(), { type: "chosen", speaker: B });
   assertEquals(chosen, { state: ready(B), effects: [{ type: "switch", speaker: B }] });
-  const refused = update(chosen.state, { type: "refused", error: { status: 500, body: { error: "no such device" } } });
-  assertEquals(refused, { state: ready(), effects: [{ type: "say", text: "Couldn't switch to alsa_b: no such device. Try again in a moment." }] });
+  const refused = update(chosen.state, { type: "refused", error: { status: 409, body: { error: "no such device" } } });
+  assertEquals(refused, { state: ready(), effects: [{ type: "say", text: "Couldn't switch to alsa_b: no such device" }] });
+  const down = update(chosen.state, { type: "refused", error: { status: 503, body: { error: "playback service unreachable: send failed: Closed" } } });
+  assertEquals(down.effects, [{ type: "say", text: "Couldn't switch to alsa_b: The node can't do that right now. Try again in a moment." }]);
   const switched = update(chosen.state, { type: "switched" });
   assertEquals(switched.state, { ...ready(), current: "alsa_b" });
 });

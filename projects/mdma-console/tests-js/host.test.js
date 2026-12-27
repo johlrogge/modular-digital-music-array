@@ -189,7 +189,8 @@ Deno.test("HostRequestError: seconds in the body beat the header; a negative num
 });
 
 Deno.test("host.failure: a node that said no sentence gets errors.js wording, never HTTP <status>", () => {
-  same(hostFailure("eject", requestErrorFrom(502, "")), "Couldn't eject: The node hit a problem. Try again in a moment.");
+  same(hostFailure("eject", requestErrorFrom(502, "")), "Couldn't eject: The node hit a problem.");
+  same(hostFailure("eject", requestErrorFrom(504, {})), "Couldn't eject: The node can't do that right now. Try again in a moment.");
   same(hostFailure("eject", requestErrorFrom(503, {})), "Couldn't eject: The node can't do that right now. Try again in a moment.");
   same(hostFailure("eject", requestErrorFrom(404, { kind: "not_found" })), "Couldn't eject: That is no longer there.");
 });

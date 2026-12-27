@@ -549,6 +549,12 @@ pub enum NngClientError {
     #[error("service error: {0}")]
     Service(String),
 
+    /// The gateway is reachable but could not reach the service behind it, for now (it is down,
+    /// restarting or did not reply in time): the gateway's own words. A transport failure of the
+    /// service, not a fault in it; nothing about the node itself, so not [`Self::is_unreachable`].
+    #[error("{0}")]
+    ServiceUnreachable(String),
+
     /// The service understood the command and said no (a playback `Response::Err`), as opposed
     /// to `Service`: a gateway that did not understand it, or an answer of the wrong kind.
     #[error("service error: {0}")]
@@ -577,6 +583,7 @@ impl NngClientError {
             NngClientError::Connection(_)
             | NngClientError::Serialization(_)
             | NngClientError::Service(_)
+            | NngClientError::ServiceUnreachable(_)
             | NngClientError::Refused(_) => false,
         }
     }
@@ -817,6 +824,9 @@ mod tests {
         let not_json = serde_json::from_str::<u8>("x").unwrap_err();
         assert!(!NngClientError::Serialization(not_json).is_unreachable());
         assert!(!NngClientError::Service("no".to_string()).is_unreachable());
+        // The gateway answered: the node is there, only a service behind it is not.
+        let behind = "library service unreachable: recv failed: Timed out".to_string();
+        assert!(!NngClientError::ServiceUnreachable(behind).is_unreachable());
         assert!(!NngClientError::Nng(nng::Error::Canceled).is_unreachable());
     }
 

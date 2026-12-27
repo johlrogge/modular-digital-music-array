@@ -1057,7 +1057,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_tracks_library_error_is_502() {
-        // The gateway's "library unreachable" arrives as `Internal` (#100): a 502.
+        // A gateway error other than its "library service unreachable" is a lasting fault: 502.
         let gw = FakeGateway::start(|_| GatewayResponse::Error {
             message: "down".into(),
         });
@@ -1070,10 +1070,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_tracks_with_an_unreadable_library_answer_is_503() {
+    async fn api_tracks_with_an_unreadable_library_answer_is_502() {
         let gw = FakeGateway::start_unreadable_when(|_| true, |_| playback_ok(None));
         let res = send_get(test_app_with(gw.addr()), "/api/tracks", None).await;
-        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     /// A full canonical hash made of `c`.
