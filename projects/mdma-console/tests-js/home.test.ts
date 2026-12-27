@@ -31,7 +31,7 @@ const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { groupAlbums, groupArtists } = await import("../static/js/logic.js");
-const { albumCard, artistCard, cardActs, playlistCard, playlistTile } = await import("../static/js/listViews.ts");
+const { albumCard, artistCard, cardActs, libraryNow, playlistCard, playlistTile } = await import("../static/js/listViews.ts");
 const { homePage } = await import("../static/js/home.ts");
 core.init();
 lists.init();
@@ -269,18 +269,47 @@ Deno.test("home: a cover that fails to load leaves its placeholder; a mosaic's o
   show("#/elsewhere");
 });
 
-Deno.test("home: the plugins' group is navUi's, between the head and the home root, and stays across a redraw", () => {
+Deno.test("home: the plugins' group is a part between the head and the home root; a redraw leaves it, leaving Home stops it", () => {
   setLibrary(TRACKS, PLAYLISTS);
+  // Through the router, before navUi.ts's init (no plugins): the group's host is there, and empty.
   show();
-  const [head, nav, home] = hosts();
-  const group = nav!.children.filter(isEl);
-  assertEquals(group.map((e) => [e.tag, e.getAttribute("class"), e.querySelector("h2")!.textContent]), [["section", "nav-group phone-only", "On this node"]]);
-  assertEquals([head!.querySelector(".topbar h1")!.textContent, home!.children.filter(isEl)[0]!.getAttribute("class")], ["Good morning", "home-search"]);
+  assertEquals([hosts().length, hosts()[1]!.children.length], [3, 0]);
+  show("#/elsewhere");
+  const host = doc.el("div");
+  doc.body.append(host);
+  const draws: (() => void)[] = [];
+  const draw = () => {
+    while (draws.length) draws.splice(0).forEach((d) => d());
+    doc.animate();
+  };
+  const group = doc.el("section", { class: "nav-group phone-only" });
+  let stopped = 0;
+  const stop = homePage(host as unknown as HostElement, {
+    doc,
+    frames: handFrames(doc, (d) => draws.push(d)),
+    report: (e) => {
+      throw e;
+    },
+    now: () => new Date(2026, 11, 27, 9, 0, 0, 0),
+    later: () => () => {},
+    node: "mdma-stage2",
+    library: libraryNow,
+    listen: core.on,
+    nav: (h) => {
+      h.insertBefore(group as unknown as HostElement, null);
+      return () => void stopped++;
+    },
+  });
+  draw();
+  const [head, nav, home] = host.children.filter(isEl);
+  assertEquals([nav!.children.filter(isEl)[0] === group, head!.querySelector(".topbar h1")!.textContent, home!.children.filter(isEl)[0]!.getAttribute("class")], [true, "Good morning", "home-search"]);
   core.emit("tracks");
   core.emit("playlists");
-  doc.animate();
-  assertEquals(nav!.children.filter(isEl)[0] === group[0], true);
-  show("#/elsewhere");
+  draw();
+  assertEquals([nav!.children.filter(isEl)[0] === group, stopped], [true, 0]);
+  stop();
+  assertEquals(stopped, 1);
+  host.remove();
 });
 
 Deno.test("home: leaving lets go of what it heard, and draws nothing after", () => {
@@ -320,7 +349,7 @@ Deno.test("home: the greeting follows the clock: read again at each hour's turn,
     node: "mdma-stage2",
     library: () => ({ tracks: [], byHash: new Map(), playlists: [] }),
     listen: () => () => {},
-    nav: () => ({ el: doc.el("div"), unmount: () => {} }),
+    nav: () => {},
   });
   draw();
   const h1 = () => host.querySelector(".topbar h1")!;
