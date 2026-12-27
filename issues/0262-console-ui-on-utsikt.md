@@ -20,9 +20,12 @@ Done when no page builds its DOM with `core.js` `h()`, and `core.js` has no view
 
 A console page is a stack of utsikt roots (ADR-073, Proposed). Slices S5.0 (root lifecycle, `pageRoots.ts`), S5.1 (home), S5.2 (library grids, bulk bar, artist's album grid, rail playlists), S5.3a/b (narrowing bar, filters sheet), S5.4 (collection headers), S5.5 (Find duplicates), S5.6 (Recordings, after #237 if that is soon), S5.7 (plugin nav), S5.8 (heads, toast, text asks, router, core.js trim), S5.9 (workbench frame, then the deck and overview strip on utsikt canvas hooks), S2 (the editor as an App, after #250's must-haves and the canvas hooks), S5.10 (h only in host.js). Decided: S4 (plugin pages, keymap, `host.ui`) leaves this issue for #243; host v1's `h` stays in host.js for plugins; the template-painted shell is #287. The design: `docs/design/262-rest-of-console.md`.
 
-## Grids harness for S5.2's baseline (2026-12-27, `feature/measure-grids`, not merged)
+## Grids harness for S5.2's baseline (2026-12-27, `feature/measure-grids`)
 
 `just console-measure-grids <host> <label>` measures the library's Albums tab (`measure/grids*.ts`), at the node's catalogue and at 1,000 and 10,000 tracks (the library harness's made-up catalogues; their copies keep the node's albums, so the grid has the same cards at every length). Read-only: production is refused, and nothing is written on the node.
+
+- **Why a recipe of its own:** the design asked for an `albums` target in `console-measure-library`. But that harness's one-row change marks a track liked and unmarks it, real mark facts on the node for good, on every run. Put there, the grids' baseline would write facts too. Its own read-only harness (on runKit.ts `readOnlyRun`, as the workbench's) writes nothing.
+- **What S5.2 must keep** for the harness to read it is listed above gridsPlan.ts `PLACE`.
 
 - **Cards:** `#view .grid a.card`, with the name in `.t` and the artist in `.m`. That is lists.js `card()` in views.js's `div.grid` today; S5.2's cards are listViews.ts views with the same markup. A page test runs the probe on today's real `viewLibrary`.
 - **Scenarios**, each sample starting from the tab mounted anew with an empty bar:

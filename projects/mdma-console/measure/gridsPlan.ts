@@ -25,19 +25,6 @@ export const TARGETS = ["albums"] as const;
 export type Target = (typeof TARGETS)[number];
 
 /**
- * The cards, as each build draws them; one selector reads both:
- * - `dom`, today's: views.js viewLibrary puts the grid, `div.grid`, in its region, one lists.js
- *   `card()` (albumCard) per album, an `a.card` holding the art, its name in `.t` and its artist in `.m`,
- *   at most GRID_LIMIT (120) of them;
- * - `utsikt`, S5.2's (the design, section 2): the cards become views in listViews.ts drawn by the
- *   library's region root, with no visible change, so the same `div.grid` of `a.card`s with `.t` and `.m`.
- */
-export const CARDS = {
-  dom: "#view .grid a.card",
-  utsikt: "#view .grid a.card",
-} as const;
-
-/**
  * Where the grid is measured, as the probe (gridsProbe.ts) takes it: the route, the tab a first draw
  * switches from, the element whose DOM its samples watch, a card and its name and artist, the
  * narrowing bar's text field, and the API paths of the catalogue and of the narrowing's answer.
@@ -54,14 +41,28 @@ export interface Place {
   match: string;
 }
 
+/**
+ * Today's grid: views.js viewLibrary puts a `div.grid` in its region, with one lists.js `card()`
+ * (albumCard) per album: an `a.card` holding the art, the name in `.t` and the artist in `.m`, at most
+ * GRID_LIMIT (120) of them. S5.2 makes the cards listViews.ts views with no visible change (the
+ * design, section 2). To be measured by this harness, the S5.2 build must keep:
+ * - each card an `a.card` under a `.grid` in `#view`;
+ * - `.t` holding exactly the album's name (a catalogue event finds its album by it, and the
+ *   narrowing types it);
+ * - `.m` ending with the album's artist (a catalogue event checks the changed artist there);
+ * - the cards sorted, so the first two are the same albums from sample to sample;
+ * - the narrowing field at `#view input[type="search"]`, its `input` event narrowing (S5.3a draws the
+ *   bar as a root with the same field);
+ * - the exports the probe uses: core.js `store` (`order`, `nb`), `loadCatalogue`, `renderRoute` and
+ *   `emit`; narrow.js `LIBRARY_KEY` and `clearNarrowing`.
+ */
 export const PLACE: Place = {
   route: "#/library/albums",
   from: "#/library/tracks",
   region: "#view",
-  card: CARDS.dom,
+  card: "#view .grid a.card",
   name: ".t",
   meta: ".m",
-  // narrow.js narrowBar's field; S5.3a draws the bar as a root with the same field.
   input: '#view input[type="search"]',
   tracks: "/api/tracks",
   match: "/api/library/match",

@@ -1,10 +1,9 @@
 /// <reference lib="deno.ns" />
 // The library grids' measurement plan (measure/gridsPlan.ts, #262 S5.2's baseline): where the Albums
-// tab is measured, the one selector for today's DOM cards and the coming utsikt ones, its scenarios
+// tab is measured, the card selector S5.2 must keep, its scenarios
 // and the one that may draw nothing, the catalogue change it serves, and how its results compare.
 import { assertEquals } from "./fakeNode.ts";
 import {
-  CARDS,
   CHANGED_ARTIST,
   changedCatalogue,
   compare,
@@ -32,10 +31,9 @@ const throws = (fn: () => unknown, part: string) => {
   throw new Error("expected a throw: " + part);
 };
 
-Deno.test("the Albums tab is measured on its route, switched to from Tracks, the whole view watched, its cards read with one selector for today's DOM and the utsikt cards", () => {
+Deno.test("the Albums tab is measured on its route, switched to from Tracks, the whole view watched, its cards read by the selector S5.2 must keep", () => {
   assertEquals([PLACE.route, PLACE.from, PLACE.region], ["#/library/albums", "#/library/tracks", "#view"]);
-  assertEquals(CARDS, { dom: "#view .grid a.card", utsikt: "#view .grid a.card" });
-  assertEquals([PLACE.card, PLACE.name, PLACE.meta], [CARDS.dom, ".t", ".m"]);
+  assertEquals([PLACE.card, PLACE.name, PLACE.meta], ["#view .grid a.card", ".t", ".m"]);
   assertEquals(PLACE.input, '#view input[type="search"]');
   assertEquals([PLACE.tracks, PLACE.match], ["/api/tracks", "/api/library/match"]);
 });

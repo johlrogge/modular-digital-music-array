@@ -11,7 +11,7 @@ import { FRAME_MS, pageTime } from "./measureFrames.ts";
 import { FakeElement } from "./ui/dom.ts";
 import { installGate } from "../measure/gate.ts";
 import { type GridsProbe, installGridsProbe } from "../measure/gridsProbe.ts";
-import { CARDS, CHANGED_ARTIST, changedCatalogue, PLACE } from "../measure/gridsPlan.ts";
+import { CHANGED_ARTIST, changedCatalogue, PLACE } from "../measure/gridsPlan.ts";
 import { syntheticCatalogue } from "../measure/libraryPlan.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -108,7 +108,7 @@ const matchesSent = (node: ReturnType<typeof fakeNode>) => node.sent.filter((s) 
 Deno.test("the plan's one selector finds today's DOM cards: one a.card per album in the grid, its name and artist read", async () => {
   await withProbe(async (probe) => {
     assertEquals(probe.drawnCards(), [{ name: "Blue", meta: "Ann" }, { name: "Green", meta: "Cy" }, { name: "Red", meta: "Bo" }]);
-    const found = view.querySelectorAll(CARDS.dom);
+    const found = view.querySelectorAll(PLACE.card);
     // lists.js card(): a link to the album's page, in views.js's div.grid, and nothing else is.
     assertEquals(found.map((c) => [c.tag, c.getAttribute("class"), c.parent!.getAttribute("class"), (c.getAttribute("href") ?? "").startsWith("#/album/")]), [
       ["a", "card", "grid", true],
@@ -183,8 +183,8 @@ Deno.test("a narrowing refuses a bar that already holds text, and one whose requ
 Deno.test("today's grid draws itself anew on a player event: the DOM baseline's no-change holds real work", async () => {
   await withProbe(async (probe) => {
     await until(probe.top());
-    const first = view.querySelector(CARDS.dom);
+    const first = view.querySelector(PLACE.card);
     const d = await until(probe.noChange());
-    assertEquals([d.drew, d.changed, view.querySelector(CARDS.dom) !== first], [true, true, true]);
+    assertEquals([d.drew, d.changed, view.querySelector(PLACE.card) !== first], [true, true, true]);
   });
 });
