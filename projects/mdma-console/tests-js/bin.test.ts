@@ -495,6 +495,31 @@ Deno.test("bin: leaving the page stops following a restore", async () => {
   }
 });
 
+Deno.test("bin: a restore answered after the page was left never starts following the copy", async () => {
+  const RESTORE = "POST /api/recordings/r1/restore";
+  const IMPORT = "GET /api/recordings/import";
+  const running = { state: "running", restoring: true, text: "Copying" };
+  const node = fakeNode({
+    ...FULL,
+    [RESTORE]: { status: 202, body: { ...recording, restoring: true, import_url: "/api/recordings/import", import: running } },
+    [IMPORT]: ok(running),
+  }, [RESTORE]);
+  try {
+    const p = page();
+    await p.after();
+    p.press("Restore “Live”");
+    await p.after();
+    p.leave();
+    node.release(RESTORE);
+    await p.after();
+    await p.time.pass(5000);
+    assertEquals([p.time.waiting(), node.sent.filter((s) => s.path === "/api/recordings/import").length], [0, 0]);
+    assertEquals(p.reports(), []);
+  } finally {
+    node.restore();
+  }
+});
+
 Deno.test("bin: Restore pressed while Restore as… is open puts the focus back in the field, with its text", async () => {
   const RESTORE = "POST /api/bin/p1/restore";
   const node = fakeNode({ ...FULL, [RESTORE]: refused(409) });

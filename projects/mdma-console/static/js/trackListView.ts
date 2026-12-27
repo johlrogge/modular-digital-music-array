@@ -1187,9 +1187,8 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
 /**
  * Runs a list's root on `box` (pageRoots.ts mountRoot). `own` runs the owner's effects and gives back the
  * list's, which run here, against the rows the root last drew. The list is in the world's registry
- * (ListWorld.lists) while it runs, for the bare page's keys. `stop()` drops it from the registry and stops
- * the root: it draws nothing in `box` at once (utsikt asks for that when a gesture may be open, before the
- * page empties the box), and drops every action and draw after it.
+ * (ListWorld.lists) while it runs, for the bare page's keys. `stop()` stops the root (it draws nothing in
+ * `box` at once, and drops every action and draw after it) and drops the list from the registry.
  */
 export function mountList<S extends ListState, A extends Tagged, E>(
   box: HTMLElement,
@@ -1206,15 +1205,6 @@ export function mountList<S extends ListState, A extends Tagged, E>(
     if (e) runListEffect(e, { box, drawn: at.drawn(), world, listId: app.init.state.kind.listId, act: act as (action: A | ListBaseAction) => void });
   });
   // The bare page's keys enter the list while it runs; a root's actions hold the list's own, as above.
-  const drop = world.lists.add(box, (by) => (root.dispatch as Dispatch<A | ListBaseAction>)({ type: "list-enter", by }));
-  let gone = false;
-  return {
-    dispatch: root.dispatch,
-    stop: () => {
-      if (gone) return;
-      gone = true;
-      drop();
-      root.stop();
-    },
-  };
+  root.onStop(world.lists.add(box, (by) => (root.dispatch as Dispatch<A | ListBaseAction>)({ type: "list-enter", by })));
+  return root;
 }

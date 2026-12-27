@@ -115,6 +115,65 @@ Deno.test("stop twice is stop once", () => {
   assertEquals([markup(p.host), p.reported], ["div", []]);
 });
 
+Deno.test("a stop whose empty draw throws still stops the root and releases what its effects handed over, then throws", () => {
+  const doc = new Browser();
+  const host = doc.el("div");
+  doc.body.append(host);
+  const draws: (() => void)[] = [];
+  const updates: Action[] = [];
+  const released: string[] = [];
+  const told: { gone: () => boolean; onStop: (release: () => void) => void }[] = [];
+  const r = mountRoot(host as unknown as HostElement, { init: INIT, update: (s: State, a: Action) => (updates.push(a), update(s, a)), view: listView }, {
+    doc,
+    frames: handFrames(doc, (d) => draws.push(d)),
+    report: (e) => {
+      throw e;
+    },
+  }, (_effect, _act, at) => {
+    told.push(at);
+    at.onStop(() => released.push("poll " + told.length));
+  });
+  draws.splice(0).forEach((d) => d());
+  r.onStop(() => released.push("registry"));
+  host.removeChild = () => {
+    throw new Error("the page refused");
+  };
+  let thrown = "";
+  try {
+    r.stop();
+  } catch (e) {
+    thrown = String(e);
+  }
+  r.dispatch({ type: "add" });
+  told[0]!.onStop(() => released.push("late"));
+  assertEquals([thrown, released, updates, told[0]!.gone()], ["Error: the page refused", ["poll 1", "registry", "late"], [], true]);
+});
+
+Deno.test("after stop, run is told no state drawn, also when the empty draw throws", () => {
+  const drawnAfter = (refuse: boolean) => {
+    const doc = new Browser();
+    const host = doc.el("div");
+    doc.body.append(host);
+    const draws: (() => void)[] = [];
+    let at: { drawn: () => State | null } | null = null;
+    const r = mountRoot(host as unknown as HostElement, { init: INIT, update, view: listView }, {
+      doc,
+      frames: handFrames(doc, (d) => draws.push(d)),
+      report: () => {},
+    }, (_effect, _act, told) => void (at = told));
+    draws.splice(0).forEach((d) => d());
+    const before = at!.drawn()?.n ?? null;
+    if (refuse) {
+      host.removeChild = () => {
+        throw new Error("the page refused");
+      };
+    }
+    r.stop();
+    return [before, at!.drawn()];
+  };
+  assertEquals([drawnAfter(false), drawnAfter(true)], [[1, null], [1, null]]);
+});
+
 Deno.test("run is told the state last drawn, and none before the first draw", () => {
   const doc = new Browser();
   const host = doc.el("div");

@@ -478,6 +478,30 @@ Deno.test("updates: leaving the page stops the polling", async () => {
   }
 });
 
+Deno.test("updates: leaving stops the polling even when drawing the page empty throws, and says what threw", async () => {
+  const node = fakeNode({ ...LISTING, "POST /update-all": ok({}) });
+  try {
+    const p = page();
+    await p.after();
+    p.press("Update all");
+    p.asked[0]!();
+    await p.after();
+    node.answers["GET /api/update-status"] = RUNNING;
+    await p.time.pass(1500);
+    assertEquals(p.time.waiting(), 1);
+    p.body.removeChild = () => {
+      throw new Error("the page refused");
+    };
+    p.leave();
+    const sent = node.sent.length;
+    await p.time.pass(60000);
+    assertEquals([p.time.waiting(), node.sent.length, p.reloads()], [0, sent, 0]);
+    assertEquals(p.reports(), ["Error: the page refused"]);
+  } finally {
+    node.restore();
+  }
+});
+
 Deno.test("updates: an answer after leaving does nothing", async () => {
   const node = fakeNode({ ...LISTING, "POST /update-all": ok({}) }, ["POST /update-all"]);
   try {

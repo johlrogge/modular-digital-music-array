@@ -242,7 +242,7 @@ function form(username: string, cookies: File | null): FormData {
  */
 export function bandcampPage(body: HostElement, world: World): () => void {
   let poller: ReturnType<typeof createPoller> | null = null;
-  const root = mountRoot(body, { init: init(), update, view }, world, (effect, act) => {
+  return mountRoot(body, { init: init(), update, view }, world, (effect, act, at) => {
     const send = (request: Promise<unknown>) =>
       request.then((answer) => act({ type: "sent", answer }), (error: Failure) => act({ type: "refused", error }));
     switch (effect.type) {
@@ -255,6 +255,7 @@ export function bandcampPage(body: HostElement, world: World): () => void {
           intervalMs: POLL_MS,
           env: world.env ?? null,
         });
+        at.onStop(poller.stop);
         poller.start();
         poller.poke(); // the first look is now, not an interval away
         break;
@@ -271,11 +272,7 @@ export function bandcampPage(body: HostElement, world: World): () => void {
         world.say(effect.text);
         break;
     }
-  });
-  return () => {
-    root.stop();
-    poller?.stop();
-  };
+  }).stop;
 }
 
 /** The page at #/settings/bandcamp; the router calls what it returns when the page is left. */

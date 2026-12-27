@@ -26,7 +26,7 @@ function page() {
   const draws: (() => void)[] = [];
   const said: string[] = [];
   const reported: unknown[] = [];
-  speakersPage(body, doc, handFrames(doc, (draw) => draws.push(draw)), (text) => said.push(text), (error) => reported.push(error));
+  speakersPage(body, { doc, frames: handFrames(doc, (draw) => draws.push(draw)), say: (text) => said.push(text), report: (error) => reported.push(error) });
   const draw = () => draws.splice(0).forEach((d) => d());
   /** What the loop caught being thrown, as text. A page that works reports nothing. */
   const reports = () => reported.map(String);

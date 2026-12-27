@@ -17,7 +17,7 @@ Proposed, 2026-12-27. From the architect's design for the rest of #262 (`docs/de
 ## Decision
 
 - **A page is an ordered stack of parts,** each a root in an empty host made by `pageRoots.mountPage`, which stops every part when the route leaves.
-- **`pageRoots.mountRoot` is a root's one lifecycle.** It draws through the page's frame queue, reports what an update, view or draw threw, and guards every way an action comes in. Its `stop` draws nothing in the host at once, which releases the renderer's observers, the window's listeners and any open gesture, and drops every action and draw after it. When utsikt's `start` gets a stop of its own (utsikt ask 2), it goes there.
+- **`pageRoots.mountRoot` is a root's one lifecycle.** It draws through the page's frame queue and reports what an update, view or draw threw. Its `stop` is utsikt's (v0.27.0, #58, which was utsikt ask 2): it draws nothing in the host at once, which releases the renderer's observers, the window's listeners and any open gesture, and drops every action and draw after it. mountRoot adds only what its effects started outside utsikt (a poll, a job followed), handed over with `onStop` and released by the stop, also when the empty draw throws.
 - **What depends on a list's shown rows, or changes height directly above a windowed list, is drawn in that list's root** (rowPane `above` returns a view). Independent parts are sibling roots.
 - **The shell (player bar, full player, rail links) stays template-painted** until a decision of its own (#287). Host v1's DOM `h` lives only in host.js.
 
@@ -29,5 +29,5 @@ Proposed, 2026-12-27. From the architect's design for the rest of #262 (`docs/de
 
 - **Every page is written as parts.**
 - **Cross-root data flows through existing interfaces** (`answer`, `dispatch`), never through closures.
-- **A windowed list's window depends on utsikt re-measuring after a sibling root draws.** utsikt measures a `watch.viewport` only after its own root's draw, a scroll or a resize. On `#/queue`, a Clear that shrinks Up next leaves Recently played's window on the rows it showed until the next scroll: `queueView.test.ts` pins it as a known fault, to be checked on stage2. That is utsikt ask 1.
+- **A windowed list's window depends on utsikt re-measuring after a sibling root draws.** Settled by utsikt v0.27.0 (#57, which was utsikt ask 1): every root on the page's frame queue that watches the viewport measures again after any root's draw that changed something. On `#/queue`, a Clear that shrinks Up next moves Recently played's window with no scroll; `queueView.test.ts` pins it. Not yet checked on stage2.
 - **A page whose effects must outlive it** (a copy or a speaker switch that still toasts after the page is left: Command line, Rekordbox, Speakers) keeps its root running and hands no stop to the router, as before.

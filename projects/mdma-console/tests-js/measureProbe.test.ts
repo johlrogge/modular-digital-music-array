@@ -403,6 +403,18 @@ Deno.test("the closed panel alone: a one-row change redraws it though it is hidd
   });
 });
 
+Deno.test("a frame the page asked for before a sample, not yet run at its start, is the sample's: utsikt's queue puts a draw in it", async () => {
+  await withProbe("view", {}, async () => {
+    const gate = g.__gate;
+    for (let i = 0; i < 5; i++) await frame(); // the page has drawn what showing it asked for: no frame is left
+    let ran = false;
+    // A sibling root's viewport measure (utsikt #57), asked for just before the call; the call's draw joins its frame.
+    g.requestAnimationFrame(() => (ran = true));
+    const d: Drawn = await until(gate.sample(() => ({ box: view, region: "view", missing: "", drew: () => true }), () => {}));
+    assertEquals([ran, d.changed, d.framed], [true, false, true]);
+  });
+});
+
 /* ------------------------------------------------------------ when a sample ends */
 
 Deno.test("an edit's sample ends at the paint after its target's last change, not at the first frame after its answer", async () => {

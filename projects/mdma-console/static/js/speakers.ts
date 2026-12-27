@@ -1,10 +1,9 @@
 // Settings > Speakers, on utsikt (ADR-068): a state, a pure update, a pure view. Fetching and the toast
 // are effects, as data; `speakersPage` runs them.
 import { type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
-import { mountRoot } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
@@ -122,19 +121,15 @@ async function load(): Promise<Action> {
   };
 }
 
-/**
- * Runs the page on `body`, until the returned function is called. `frames` is the page's frame queue
- * (pageFrames.ts), `say` shows a toast, `report` gets what an update, view or draw threw. It exists so tests
- * can supply the document, frames, toast and report.
- */
-export function speakersPage(
-  body: HostElement,
-  doc: HostDocument,
-  frames: Frames,
-  say: (text: string) => void,
-  report: (error: unknown) => void,
-): () => void {
-  return mountRoot(body, { init: LOAD, update, view }, { doc, frames, report }, (effect, act) => {
+/** What the page needs from around it, so that tests can supply it. */
+export interface World extends RootWorld {
+  /** A toast. */
+  readonly say: (text: string) => void;
+}
+
+/** Runs the page on `body`, until the returned function is called. */
+export function speakersPage(body: HostElement, world: World): () => void {
+  return mountRoot(body, { init: LOAD, update, view }, world, (effect, act) => {
     switch (effect.type) {
       case "load":
         load().then(act, (e) => act({ type: "loadFailed", why: reason(e) }));
@@ -147,7 +142,7 @@ export function speakersPage(
         break;
       }
       case "say":
-        say(effect.text);
+        world.say(effect.text);
         break;
     }
   }).stop;
@@ -160,5 +155,5 @@ export function speakersPage(
 export function viewSpeakers(root: HTMLElement): void {
   const body = h("div", { class: "section" });
   settingsPage(root, "Speakers", [body]);
-  speakersPage(body, document, pageFrames, toast, reportFault);
+  speakersPage(body, { doc: document, frames: pageFrames, say: toast, report: reportFault });
 }

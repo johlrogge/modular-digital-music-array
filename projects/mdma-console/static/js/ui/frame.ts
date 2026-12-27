@@ -1,4 +1,4 @@
-// Copied from utsikt v0.26.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.27.0. Change it there, not here. To update, read UPDATING.md there.
 // One queue for a page's frames, for its renderers and its app: measuring and autoscroll
 // go in the next frame, and a draw at the end of the frame that runs, if one does, so
 // that what a measure dispatches is drawn before the browser paints.
@@ -8,6 +8,10 @@ export interface Frames {
   next(callback: () => void): void;
   /** Runs the callback after the callbacks of the frame that queues it, or else next. */
   draw(callback: () => void): void;
+  /** Tells every listener that a draw changed the page, so its layout may have moved. */
+  changed(): void;
+  /** Hears `changed` until the function it returns is called. */
+  onChanged(listener: () => void): () => void;
 }
 
 /** A queue whose frames `request` runs; without it, requestAnimationFrame. */
@@ -55,8 +59,16 @@ export function frames(
       ending = ends;
     }
   };
+  const listeners = new Set<() => void>();
   return {
     next,
+    changed: () => listeners.forEach((listener) => listener()),
+    // Each subscription is its own, even of the same function.
+    onChanged: (listener) => {
+      const own = () => listener();
+      listeners.add(own);
+      return () => void listeners.delete(own);
+    },
     draw: (callback) =>
       void (ending ? ending.push(callback) : next(drawing(callback))),
   };

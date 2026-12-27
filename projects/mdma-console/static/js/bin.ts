@@ -576,9 +576,8 @@ function purging(kind: Kind, row: BinnedTrack | BinnedPlaylist | ApiRecording) {
  * and an answer or a confirm that comes later does nothing.
  */
 export function binPage(body: HostElement, world: World): () => void {
-  const stops: (() => void)[] = [];
   const now = world.now ?? Date.now;
-  const root = mountRoot(body, { init: initial(), update, view }, world, (effect, act, life) => {
+  return mountRoot(body, { init: initial(), update, view }, world, (effect, act, life) => {
     const fail = (error: unknown) => world.report(error);
     switch (effect.type) {
       case "load": {
@@ -691,7 +690,7 @@ export function binPage(body: HostElement, world: World): () => void {
             onDone: restored,
             env: world.env ?? null,
           });
-          stops.push(follower.stop);
+          life.onStop(follower.stop);
         })().catch(fail);
         break;
       }
@@ -740,11 +739,7 @@ export function binPage(body: HostElement, world: World): () => void {
         });
         break;
     }
-  });
-  return () => {
-    root.stop();
-    stops.splice(0).forEach((stop) => stop());
-  };
+  }).stop;
 }
 
 /** The Bin page; the router calls what it returns when the page is left. */
