@@ -130,6 +130,25 @@ Deno.test("init moves the v2 filters to v3 once, their tempo range a centre and 
 
 /* ------------------------------------------------------------ the page's paths */
 
+test("a first draw reads what the bar is told once: the library's placeholder groups the whole catalogue", async () => {
+  let placeholders = 0;
+  let hints = 0;
+  const { view } = mounted({
+    placeholder: () => (placeholders++, "Filter 3 albums"),
+    hint: () => (hints++, "Showing albums"),
+  });
+  view.refresh({ bar: true });
+  await drawn();
+  assertEquals([placeholders, hints, field().getAttribute("placeholder"), viewRoot.querySelector(".nb .hint")!.textContent], [1, 1, "Filter 3 albums", "Showing albums"]);
+});
+
+test("the bar is drawn on its first ask, also one that is not told to draw the bar anew", async () => {
+  const { view } = mounted();
+  view.refresh();
+  await drawn();
+  assertEquals(field().getAttribute("placeholder"), "Filter these");
+});
+
 test("the bar draws the field, Filters with no badge, no chips and no Sort for a view in its own order", async () => {
   const { view } = mounted();
   view.refresh({ bar: true });
@@ -410,10 +429,18 @@ test("after its stop the bar draws nothing, drops an answer still out, asks noth
 /* ------------------------------------------------------------ as data */
 
 const TOLD = { placeholder: "p", hint: null, sort: null, keyName: "", sides: bar.NO_SIDES };
+/** The bar of "t" after its first ask, told `TOLD`, with `text` in its field. */
+const told = (text: string) => bar.update(bar.initial("t"), { type: "refresh", keep: false, text, f: {}, qs: "", bar: TOLD }).state;
+
+Deno.test("update: a bar not yet asked draws nothing; its first ask tells it what to show", () => {
+  const s = bar.initial("t");
+  const asked = told("a");
+  assertEquals([bar.view(s), asked.shown, asked.asked], [[], { ...TOLD, key: "t", text: "a", f: {}, resolved: null }, 1]);
+});
 
 Deno.test("update: an answer to an older ask changes nothing and draws nothing; the newest's is drawn", () => {
-  let s = bar.initial("t", TOLD, "", {});
-  for (const text of ["a", "ab"]) s = bar.update(s, { type: "refresh", keep: false, text, f: {}, qs: "q=" + text, bar: null }).state;
+  let s = bar.initial("t");
+  for (const [text, t] of [["a", TOLD], ["ab", null]] as const) s = bar.update(s, { type: "refresh", keep: false, text, f: {}, qs: "q=" + text, bar: t }).state;
   const ctx = { keep: false, text: "a", f: {}, narrowed: true, nFilters: 0 };
   const stale = bar.update(s, { type: "answered", n: 1, answer: { kind: "matched", data: new Set() }, ctx, qs: "q=a", sides: bar.NO_SIDES });
   const fresh = bar.update(s, { type: "answered", n: 2, answer: { kind: "matched", data: new Set() }, ctx, qs: "q=ab", sides: bar.NO_SIDES });
@@ -421,13 +448,13 @@ Deno.test("update: an answer to an older ask changes nothing and draws nothing; 
 });
 
 Deno.test("update: words typed are kept and asked for once they pause; the same words again do nothing", () => {
-  const s = bar.initial("t", TOLD, "a", {});
+  const s = told("a");
   const typed = bar.update(s, { type: "typed", text: "ab" });
-  assertEquals([typed.state.shown.text, typed.effects, bar.update(s, { type: "typed", text: "a" }).effects], ["ab", [{ type: "keep-text", text: "ab" }, { type: "soon" }], []]);
+  assertEquals([typed.state.shown?.text, typed.effects, bar.update(s, { type: "typed", text: "a" }).effects], ["ab", [{ type: "keep-text", text: "ab" }, { type: "soon" }], []]);
 });
 
 Deno.test("update: the buttons and keys give their effects: Sort's menu, the sheet, a chip's removal, Esc's blur", () => {
-  const s = bar.initial("t", TOLD, "", {});
+  const s = told("");
   const effects = (["sort-menu", "filters", "escape"] as const).map((type) => bar.update(s, { type }).effects);
   assertEquals([...effects, bar.update(s, { type: "unchip", id: "mark" }).effects], [[{ type: "sort-menu" }], [{ type: "filters" }], [{ type: "blur" }], [{ type: "clear", id: "mark" }]]);
 });

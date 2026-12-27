@@ -404,7 +404,8 @@ function sortMenu(anchor) {
  *
  * Returns { el, refresh({ bar, keep }), refreshSoon, focus(), dispose() }. `el` holds the bar: put it in
  * the view. refresh({ bar: true }) draws the bar anew too (badge, chips, text, placeholder); without it
- * the bar is left alone (a field being typed in). { keep: true } tells render this is the same query with
+ * the bar is left alone (a field being typed in). The first refresh draws the bar either way: nothing is
+ * drawn before it, and o.placeholder and o.hint are first read then. { keep: true } tells render this is the same query with
  * new data, so keep rows and scroll. refresh returns a promise that resolves once the newest refresh has
  * drawn (or the view is gone); a render that throws is reported (core.js reportFault), and the refreshes
  * wait for the next draw that succeeds. focus() puts the focus in the field once the bar is drawn: in the
@@ -429,13 +430,18 @@ export function narrowedView(o) {
     for (const resolve of waiting.splice(0)) resolve();
   };
   let gone = false;
+  // The bar is told what to show on its first ask, and on each that draws it anew: never before, so a
+  // first draw reads the placeholder once (the library's counts the whole catalogue's albums).
+  let toldOnce = false;
 
   function refresh({ bar = false, keep = false } = {}) {
     if (gone) return Promise.resolve();
     const text = store.nb[o.key] || "";
     const f = filtersOf(o.key);
     const done = new Promise((resolve) => waiting.push(resolve));
-    root.dispatch({ type: "refresh", keep, text, f, qs: matchQuery(f, text), bar: bar ? told(f) : null });
+    const shown = bar || !toldOnce ? told(f) : null;
+    toldOnce = true; // only once told(f) returned: a page whose placeholder throws is told again next time
+    root.dispatch({ type: "refresh", keep, text, f, qs: matchQuery(f, text), bar: shown });
     return done;
   }
   // The same quiet spell for typing and for the cursor, each its own: a burst asks once.
@@ -483,9 +489,7 @@ export function narrowedView(o) {
     }
   }
 
-  const text = store.nb[o.key] || "";
-  const f = filtersOf(o.key);
-  const root = mountRoot(el, { init: { state: initial(o.key, told(f), text, f), effects: [] }, update, view }, { doc: document, frames: pageFrames, report: reportFault }, run);
+  const root = mountRoot(el, { init: { state: initial(o.key), effects: [] }, update, view }, { doc: document, frames: pageFrames, report: reportFault }, run);
   root.onStop(() => {
     gone = true;
     typed.cancel();
