@@ -1,5 +1,7 @@
 # ADR-037: AIFF ingest stored as FLAC, verified lossless, original chunks kept in the blob
 
+> Amended by ADR-074 (2026-12-27): whether a lossless upload is stored as FLAC is the node's choice, as uploaded by default; decision 1 and the 2026-12-07 amendment apply only when the node says FLAC.
+
 ## Status
 
 Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21, 3e260579); validated on hardware, see Phase 9 results.
