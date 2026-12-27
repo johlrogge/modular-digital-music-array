@@ -558,7 +558,7 @@ export function albumOrder(a, b) {
 /**
  * Group tracks into albums by album name (same-named albums by different artists merge, like
  * the old server route). Tracks are in album order; the cover is the album's ([`albumCoverOf`]).
- * @param {Track[]} tracks
+ * @param {readonly Track[]} tracks
  */
 export function groupAlbums(tracks) {
   /** @type {Map<string, { name: string, artist: string | null, tracks: Track[], cover: string | null }>} */
@@ -592,7 +592,7 @@ export function recentAlbums(tracks) {
 
 /**
  * Group tracks into artists: { name, tracks, albums (distinct names, sorted) }.
- * @param {Track[]} tracks
+ * @param {readonly Track[]} tracks
  */
 export function groupArtists(tracks) {
   /** @type {Map<string, { name: string, tracks: Track[], albums: Set<string> }>} */
@@ -613,6 +613,16 @@ export function groupArtists(tracks) {
 }
 
 /**
+ * Playlists by name, as people read them (collate): the library's Playlists tab and the rail. A new array.
+ * @template {{ name: string }} P
+ * @param {readonly P[]} playlists
+ * @returns {P[]}
+ */
+export function playlistsByName(playlists) {
+  return playlists.slice().sort((a, b) => collate(a.name, b.name));
+}
+
+/**
  * The playlists to show for one narrowing state. Set algebra on the server's answers; no text is
  * matched here. `playlists` is [{ name, hashes: [full hash], unavailable }]. `narrowed`: text or a filter is on.
  * `matched`: Set of hashes of the tracks matching text and filters together. `names`: Set of
@@ -624,8 +634,8 @@ export function groupArtists(tracks) {
  *   3. its name matched and no filters are on (`filterOnly` null): the name alone is enough;
  *   4. its name matched, filters are on, and it holds a track in `filterOnly`.
  * Otherwise it is hidden.
- * @param {Playlist[]} playlists
- * @param {{ narrowed: boolean, matched: Set<string>, names: Set<string> | null, filterOnly: Set<string> | null }} state
+ * @param {readonly Playlist[]} playlists
+ * @param {{ narrowed: boolean, matched: ReadonlySet<string>, names: ReadonlySet<string> | null, filterOnly: ReadonlySet<string> | null }} state
  */
 export function visiblePlaylists(playlists, { narrowed, matched, names, filterOnly }) {
   if (!narrowed) return playlists;

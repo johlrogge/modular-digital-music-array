@@ -277,6 +277,33 @@ test("an artist's tracks are sorted, the albums of the rows shown above them", a
   assertEquals([all, rows().map((r) => r[1]), albums()], [[[C, B, A, E], 2], [E], 1]);
 });
 
+test("an artist's albums are drawn in the rows' root, with the Tracks heading; a player event leaves them alone", async () => {
+  const E = "sha256:e";
+  catalogue([...FOUR, track(E, "Echo", 1, "Other")]);
+  await go("#/artist/Artist");
+  const grid = viewRoot.querySelector(".artist-above .grid")!;
+  const list = viewRoot.querySelector("ul.trows")!;
+  const heads = viewRoot.querySelectorAll(".artist-above .section-head h2").map((h2) => h2.textContent);
+  const changed = recorded();
+  Object.assign(store.player, { state: "playing", now: A });
+  core.emit("player");
+  await drawn();
+  assertEquals(
+    [heads, grid.closest(".artist-above")!.parent!.contains(list), changed.some((n) => grid.contains(n))],
+    [["Albums 02", "Tracks 05"], true, false],
+  );
+});
+
+test("an artist's album card plays the album's tracks as the store has them when it is pressed, not as drawn", async () => {
+  await go("#/artist/Artist");
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [], previous: [] } };
+  // The album gains a track after the draw, with no event: the press reads the store as it is.
+  catalogue([...FOUR, track("sha256:e", "Echo", 5)]);
+  const click = viewRoot.querySelector('.grid a.card[href="#/album/Album"] .play-fab')!.click();
+  await drawn();
+  assertEquals([click.defaultPrevented, node.posts().map((s) => s.body)], [true, [{ action: "now", hashes: [A, B, C, D, "sha256:e"] }]]);
+});
+
 test("when the albums above an artist's tracks shrink with a narrowing, the window follows the list up", async () => {
   // 40 albums of 10 tracks: every other album is narrowed away, and the grid above is half as high.
   const many = Array.from({ length: 400 }, (_, i) => track("sha256:" + i.toString(16).padStart(4, "0"), "Song " + String(i).padStart(3, "0"), i % 10 + 1, "Album " + Math.floor(i / 10)));

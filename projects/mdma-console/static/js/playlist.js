@@ -15,7 +15,7 @@ import { phaseText, reportText, songCounts } from "./format.js";
 import { callOr } from "./calls.js";
 import { latest } from "./flow.js";
 import { failure, isConflict, isGone, nodeWords, reason } from "./errors.js";
-import { btn, linkBtn } from "./lists.js";
+import { btn } from "./lists.js";
 import { followJob, lifetime } from "./poll.js";
 import { binWithUndo } from "./destructive.js";
 import { restoreRequest, PLAYLIST_RESTORE_OWN } from "./bin.js";
@@ -357,7 +357,8 @@ function drawPlaylist(root, name, state, page, act) {
       actions: () =>
         state.status === "ready"
           ? [
-              linkBtn(playlistHref(name, "edit"), "wrench", "Edit", ""),
+              // A link that looks like a button (listViews.ts linkButton draws it once this header is a view, #262 S5.4).
+              h("a", { class: "btn", href: playlistHref(name, "edit") }, [icon("wrench", "sm"), "Edit"]),
               ...bandcampButtons(),
               btn("trash", "Delete", {
                 class: "danger",

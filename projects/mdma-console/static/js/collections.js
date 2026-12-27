@@ -9,8 +9,9 @@ import { exclusive } from "./flow.js";
 import { fmtTotal } from "./format.js";
 import { art } from "./art.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { queueButtons, btn, sectionHead, albumCard, backLink, pageHead, moveSetToBin } from "./lists.js";
+import { queueButtons, btn, backLink, pageHead, moveSetToBin } from "./lists.js";
 import { narrowedRows } from "./rowPane.js";
+import { aboveMount, artistAbove } from "./rowsAbove.js";
 import { pageKind } from "./trackListView.js";
 import { NO_MUSIC_NOTE } from "./libraryTracks.js";
 import { SETTINGS_LINK } from "./links.js";
@@ -121,20 +122,6 @@ function viewAlbum(root, params) {
 /** An artist's list: in the store's sort, the album under each title. */
 const ARTIST_KIND = pageKind("artist", "album", "none", { kind: "sorted" });
 
-/** The artist's albums as cards, then the "Tracks N" heading. An album shows when any of its tracks is among `rows`. */
-function artistAbove(rows) {
-  const albums = groupAlbums(rows);
-  const box = h("div", { class: "section", style: "margin-top:var(--s-3)" });
-  if (albums.length) {
-    const grid = h("div", { class: "grid" });
-    for (const a of albums) grid.appendChild(albumCard(a));
-    box.appendChild(sectionHead("Albums", { count: albums.length }));
-    box.appendChild(grid);
-  }
-  box.appendChild(sectionHead("Tracks", { count: rows.length, style: "margin-top:var(--s-4)" }));
-  return box;
-}
-
 function viewArtist(root, params) {
   const name = params.name;
   return collectionPage(root, {
@@ -152,7 +139,8 @@ function viewArtist(root, params) {
       instance: name,
       placeholder: "Filter this artist",
       rows: { order: "sorted", keep: (t) => t.artist === name },
-      above: artistAbove,
+      // The albums of the rows shown, as cards, and the "Tracks N" heading, drawn in the rows' root.
+      mount: aboveMount(artistAbove),
       empty: { missing: missing("Artist", name), none: NONE },
     },
   });

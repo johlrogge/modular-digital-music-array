@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
-// The library grids' probe (measure/gridsProbe.ts) on today's Albums tab: views.js's route drawn by
-// core.js's router, with narrow.js's bar and lists.js's DOM cards, on an in-memory page
+// The library grids' probe (measure/gridsProbe.ts) on today's Albums tab: library.ts's route drawn by
+// core.js's router, with narrow.js's bar and the grid's root of listViews.ts cards, on an in-memory page
 // (fakeBrowser.ts, its MutationObserver told of every change as a browser's is) behind a faked node,
 // the gate and the probe installed as the harness installs them. Time moves only by frames
 // (measureFrames.ts), with timeouts that run once their time has come, so the bar's 120 ms debounce
@@ -105,11 +105,11 @@ async function rejects(p: Promise<unknown>): Promise<string> {
 
 const matchesSent = (node: ReturnType<typeof fakeNode>) => node.sent.filter((s) => s.path.startsWith(PLACE.match)).map((s) => s.path);
 
-Deno.test("the plan's one selector finds today's DOM cards: one a.card per album in the grid, its name and artist read", async () => {
+Deno.test("the plan's one selector finds the grid's cards: one a.card per album in the grid, its name and artist read", async () => {
   await withProbe(async (probe) => {
     assertEquals(probe.drawnCards(), [{ name: "Blue", meta: "Ann" }, { name: "Green", meta: "Cy" }, { name: "Red", meta: "Bo" }]);
     const found = view.querySelectorAll(PLACE.card);
-    // lists.js card(): a link to the album's page, in views.js's div.grid, and nothing else is.
+    // listViews.ts albumCard: a link to the album's page, in the grid root's div.grid, and nothing else is.
     assertEquals(found.map((c) => [c.tag, c.getAttribute("class"), c.parent!.getAttribute("class"), (c.getAttribute("href") ?? "").startsWith("#/album/")]), [
       ["a", "card", "grid", true],
       ["a", "card", "grid", true],
@@ -180,11 +180,11 @@ Deno.test("a narrowing refuses a bar that already holds text, and one whose requ
   });
 });
 
-Deno.test("today's grid draws itself anew on a player event: the DOM baseline's no-change holds real work", async () => {
+Deno.test("the grid on utsikt draws nothing for a player event: no change, no frame of its own, the same cards (the DOM grid rebuilt in 20 of 20)", async () => {
   await withProbe(async (probe) => {
     await until(probe.top());
     const first = view.querySelector(PLACE.card);
     const d = await until(probe.noChange());
-    assertEquals([d.drew, d.changed, view.querySelector(PLACE.card) !== first], [true, true, true]);
+    assertEquals([d.drew, d.changed, d.framed, view.querySelector(PLACE.card) === first], [true, false, false, true]);
   });
 });

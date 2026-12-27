@@ -1,11 +1,11 @@
 // Building blocks for lists of music: the action menu, the rules of a track row's keys (trackRow.ts draws
-// the rows, on utsikt), the bulk bar, the page builders and the cards.
+// the rows, on utsikt), the DOM queue buttons and the page builders (cards and the bulk bar are listViews.ts views).
 // Every click that can change what is heard goes through core's `actions`; nothing here calls a
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
 // exception is a preview row (the playlist workbench's), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { setFocusHome, $$, albumHref, artistHref, goToItems, fill, kicker, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { setFocusHome, $$, goToItems, fill, kicker, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { restoreTarget } from "./overlays.js";
 import { conflictCurrent, reason } from "./errors.js";
 import { exclusive, loader } from "./flow.js";
@@ -13,10 +13,10 @@ import { chord, noModifiers } from "./keys.js";
 import { SETTINGS_LINK } from "./links.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
-import { art } from "./art.js";
+import { QUEUE_BUTTONS, queueRun } from "./listViews.js";
 import { openEditor } from "./editor.js";
-import { bpmText, fmt, songCounts } from "./format.js";
-import { isPreviewOf, trackTitle, playlistTracksIn, albumCovers, coverOf, LIKED, markLabel, markKeyAction, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { bpmText, fmt } from "./format.js";
+import { isPreviewOf, trackTitle, LIKED, markLabel, markKeyAction, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { stepTarget } from "./trackListLogic.js";
 
 /** How far a swipe goes before letting go runs the row's quick action, in px (trackRow.ts). */
@@ -93,10 +93,11 @@ export function trackMenuItems(anchor, track, extra, submenu = {}) {
   const set = setOf([track]);
   // An item whose request is still pending is disabled and aria-busy: a second choice would queue the track again.
   const busy = (action) => queueBusy(set, action);
-  items.push(["play", "Play now", () => actions.playNow(set, label), "primary", busy("now"), busy("now")]);
-  items.push(["next-up", QUEUE_NEXT_QUICK.title, () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
-  items.push(["plus", QUEUE_LAST_QUICK.title, () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
-  items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
+  // The queue buttons' actions (listViews.ts QUEUE_BUTTONS), Queue next and last named with their keys.
+  const named = { next: QUEUE_NEXT_QUICK.title, last: QUEUE_LAST_QUICK.title };
+  for (const [which, , ic, text] of QUEUE_BUTTONS) {
+    items.push([ic, named[which] ?? text, () => queueRun(which, set, label), which === "now" ? "primary" : null, busy(which), busy(which)]);
+  }
   items.push(previewItem(track)); // in every track menu: it never touches Up next (ADR-031 A6)
   items.push(["sliders", "Open in editor (" + EDIT_KEY + ")", () => editFrom(anchor, track)]);
   if (extra) items.push(...extra);
@@ -366,33 +367,28 @@ export function rowLabel({ title, artist, previews, previewing, playing }) {
 /** What the cells of a row show: the console's own formatting, handed to the column registry's text() (trackRow.ts). */
 export const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
 
-/* ============================================================ bulk bar */
+/* ============================================================ queue buttons */
 
 /**
- * The one set of buttons that act on a set of tracks (setOf, or core's ofPlaylist): Play now
- * (primary, always offered: a deliberate click plays), Queue next, Queue last and Replace queue
- * (Up next only; what plays keeps playing). `subject` names the set in the toasts; opts.suffix is
- * appended to the labels (e.g. " · 5"). Which entries can play, and how many were skipped, is the
- * server's answer.
+ * listViews.ts queueButtons as DOM, for a collection's header until #262 S5.4 draws it in the pane's root:
+ * the same buttons (QUEUE_BUTTONS) on a set of tracks (setOf, or core's ofPlaylist). `subject` names the set
+ * in the toasts; opts.suffix is appended to the labels (e.g. " · 5"). Which entries can play, and how many
+ * were skipped, is the server's answer.
  */
 export function queueButtons(set, subject, { suffix = "" } = {}) {
   const row = h("div", { class: "btn-row" });
-  const button = (cls, ic, label, run) => {
+  for (const [which, cls, ic, label] of QUEUE_BUTTONS) {
     const b = h("button", { class: cls }, [icon(ic, ic === "play" ? "fill sm" : "sm"), label + suffix]);
-    b.onclick = gated(b, run);
-    return b;
-  };
-  row.appendChild(button("btn primary", "play", "Play now", () => actions.playNow(set, subject)));
-  row.appendChild(button("btn", "next-up", "Queue next", () => actions.queueNext(set, subject)));
-  row.appendChild(button("btn", "plus", "Queue last", () => actions.queueLast(set, subject)));
-  row.appendChild(button("btn", "queue", "Replace queue", () => actions.replaceQueue(set, subject)));
+    b.onclick = gated(b, () => queueRun(which, set, subject));
+    row.appendChild(b);
+  }
   return row;
 }
 
 /**
- * The click handler that runs `run` with `button` aria-busy, aria-disabled and dimmed until it settles;
- * a click while it runs does nothing. Not `disabled`: a disabled button drops the keyboard focus, and
- * the person who pressed it would lose their place in the list.
+ * The click handler that runs `run` with `button` aria-busy and aria-disabled (dimmed by the CSS) until it
+ * settles; a click while it runs does nothing. Not `disabled`: a disabled button drops the keyboard focus,
+ * and the person who pressed it would lose their place in the list.
  */
 function gated(button, run) {
   const gate = exclusive((on) => {
@@ -400,18 +396,8 @@ function gated(button, run) {
       if (on) button.setAttribute(attr, "true");
       else button.removeAttribute(attr);
     }
-    button.style.opacity = on ? ".55" : "";
   });
   return () => gate.run(run);
-}
-
-/** Bar offered when a list is narrowed: acts on exactly the tracks passed in (the visible ones). Null for an empty list. */
-export function bulkBar(tracks) {
-  if (!tracks.length) return null;
-  const what = plural(tracks.length, "track");
-  const energy = btn("sliders", "Set energy ›", { "aria-haspopup": "menu", onclick: (e) => energyMenu(e.currentTarget, tracks, what) });
-  const add = btn("plus", "Add to playlist ›", { "aria-haspopup": "menu", onclick: (e) => playlistMenu(e.currentTarget, tracks, what) });
-  return h("div", { class: "bulk" }, [h("span", { class: "kicker", text: what + " match" }), queueButtons(setOf(tracks), what), energy, add]);
 }
 
 /** A page's heading row: title, an optional line under it, an optional `link` node, and the Settings gear on phones. */
@@ -454,14 +440,12 @@ export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("
 /** A note in place of rows while they load. */
 export const loadingNote = (text = "Loading…") => h("div", { class: "empty", text });
 
-/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given; `spaced` sets space above it (a section below others), `style` is any other inline style. */
-export const sectionHead = (title, { count, link, spaced = false, style } = {}) => h("div", { class: "section-head" + (spaced ? " spaced" : ""), style }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
+/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given; `spaced` sets space above it (a section below others). */
+export const sectionHead = (title, { count, link, spaced = false } = {}) => h("div", { class: "section-head" + (spaced ? " spaced" : "") }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
 
 /** A button with an icon before its label. `attrs.class` is added to "btn". */
 export const btn = (iconId, label, attrs = {}) => h("button", { ...attrs, class: ["btn", attrs.class].filter(Boolean).join(" ") }, [icon(iconId, "sm"), label]);
 
-/** A link that looks like a button, with an icon before its label. `cls` is added to "btn"; `attrs` go on the <a>. */
-export const linkBtn = (href, iconId, label, cls = "ghost", attrs = {}) => h("a", { ...attrs, class: ["btn", cls].filter(Boolean).join(" "), href, style: "text-decoration:none" }, [icon(iconId, "sm"), label]);
 
 /** Set aria-pressed on each of `buttons` to what `isOn(button, index)` says. */
 export const pressOnly = (buttons, isOn) => buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(isOn(b, i))));
@@ -604,56 +588,3 @@ export function anchorIn(opener, home) {
 
 /** anchorIn for an opener in a row: core.js openMenu asks it. */
 export const rowAnchor = (opener) => anchorIn(opener, rowHome(opener));
-
-/* ============================================================ cards */
-
-/**
- * A collection card. Tapping the card follows `href` (the collection's page) and never plays.
- * The corner button is always a play button: a deliberate click plays the collection now.
- * artOpts goes to art() (round, cover); tracksFn returns the collection's tracks lazily.
- * `subject` names the collection in toasts and the menu (default: its name).
- */
-export function card(name, meta, artOpts, tracksFn, href, subject = name) {
-  const fab = h("button", { class: "play-fab", "aria-label": "Play " + name }, [icon("play", "fill sm")]);
-  fab.addEventListener("click", (e) => {
-    e.stopPropagation();
-    e.preventDefault(); // the card is a link
-    actions.playNow(setOf(tracksFn()), subject);
-  });
-  return h("a", { class: "card", href, style: "text-decoration:none;color:inherit" }, [
-    h("div", { class: "art-wrap" }, [art(name, artOpts || {}), fab]),
-    h("div", { class: "t", text: name }),
-    h("div", { class: "m", text: meta }),
-  ]);
-}
-
-/** Tracks of a playlist ({ name, hashes: [full], unavailable }), joined with the catalogue (a hash it lacks is a placeholder track). */
-export function playlistTracks(pl) {
-  return playlistTracksIn(pl, store.tracks);
-}
-
-/** Card for an album as grouped by logic.groupAlbums. */
-export function albumCard(a) {
-  return card(a.name, a.artist || "", { cover: a.cover }, () => a.tracks, albumHref(a.name));
-}
-
-/** Card for a playlist ({ name, hashes, unavailable }). */
-export function playlistCard(pl) {
-  const tracks = playlistTracks(pl);
-  return card(pl.name, songCounts(pl.hashes.length, pl.unavailable), { covers: albumCovers(tracks) }, () => playlistTracks(pl), playlistHref(pl.name));
-}
-
-/**
- * A link to a playlist's page: its art and its name (the rail; Home's are listViews.ts views). `attrs` are
- * added to the <a>. `mosaic: false` is for tiles too small for four covers (the rail): one cover.
- */
-export function playlistTile(pl, attrs, { mosaic = true } = {}) {
-  const tracks = playlistTracks(pl);
-  const cover = mosaic ? { covers: albumCovers(tracks) } : { cover: coverOf(tracks) };
-  return h("a", { href: playlistHref(pl.name), ...attrs }, [art(pl.name, cover), h("span", { class: "pl-name", text: pl.name })]);
-}
-
-/** Card for an artist as grouped by logic.groupArtists. */
-export function artistCard(a) {
-  return card(a.name, plural(a.albums.length, "album"), { round: true }, () => a.tracks, artistHref(a.name));
-}

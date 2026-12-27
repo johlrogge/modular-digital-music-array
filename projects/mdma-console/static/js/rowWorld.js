@@ -10,13 +10,12 @@ import { setSort } from "./narrow.js";
 import { parseWidths, widthsKey } from "./trackListLogic.js";
 import { browserStorage } from "./storage.js";
 import { pageFrames } from "./pageFrames.js";
-
-const QUICK_RUN = { now: actions.playNow, next: actions.queueNext, last: actions.queueLast };
+import { queueRun } from "./listViews.js";
 
 /** What a root's effects ask of the node, the menu and the editor. */
 export const rootNode = {
   edit: (expect, next, label) => actions.editQueue(expect.slice(), next.slice(), label),
-  queue: (quick, t) => QUICK_RUN[quick](setOf([t]), trackTitle(t)),
+  queue: (quick, t) => queueRun(quick, setOf([t]), trackTitle(t)),
   mark: (t, mark, on) => (on ? actions.mark : actions.unmark)(t.hash, trackTitle(t), mark),
   preview: (t) => previewAction(t).run(),
   editor: (row, t) => editFrom(row, t),
