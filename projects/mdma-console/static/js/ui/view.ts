@@ -1,4 +1,4 @@
-// Copied from utsikt v0.27.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.30.0. Change it there, not here. To update, read UPDATING.md there.
 // Views as data. A view is a tree of plain objects and strings; reconcile.ts turns it
 // into nodes. An event names an action, or a pure function from the event to an action.
 
@@ -37,9 +37,10 @@ export interface Element<A extends Tagged, T extends Tag = Tag> {
   readonly overlay: Overlay<A> | undefined;
   readonly focus: Focus | undefined;
   readonly capture: Capture | undefined;
-  readonly keys: Keys | undefined;
+  readonly owns: readonly Owned[] | undefined;
   readonly watch: Watch<A> | undefined;
   readonly autoscroll: Autoscroll<A> | undefined;
+  readonly paint: Paint | undefined;
   readonly style: Style;
   readonly children: readonly View<A>[];
   /** Drawn by `template(data)`, and skipped while both are the same as last time. */
@@ -109,6 +110,7 @@ interface Tags extends SvgTags {
       target?: "_blank";
       rel?: "noopener noreferrer";
       referrerpolicy?: "no-referrer";
+      "aria-current"?: AriaCurrent;
     };
     events: never;
   };
@@ -136,6 +138,8 @@ interface Tags extends SvgTags {
     };
     events: "input" | "keydown" | "blur";
   };
+  /** The page draws it, with `paint`; the renderer owns its `width` and `height`. */
+  canvas: { attrs: { paint: Paint }; events: Pointer | "click" };
   button: {
     attrs: {
       type: "button" | "submit";
@@ -144,6 +148,7 @@ interface Tags extends SvgTags {
       /** Whether the field or panel that the button opens is open. */
       "aria-expanded"?: AriaState;
       "aria-disabled"?: AriaState;
+      "aria-current"?: AriaCurrent;
       /** Out of the Tab order, as a button inside a row that is a focus unit. */
       tabindex?: "-1";
     };
@@ -170,7 +175,7 @@ export interface SvgTags {
 }
 
 interface TextInput {
-  type?: "text" | "password";
+  type?: "text" | "password" | "search";
   name: string;
   value: string;
   /** The id of a datalist with suggestions. */
@@ -181,6 +186,8 @@ interface TextInput {
   required?: Toggle<"required">;
   pattern?: string;
   placeholder?: string;
+  inputmode?: "decimal" | "numeric";
+  maxlength?: number;
   /** HTML's own words, since a missing `spellcheck` means on. */
   spellcheck?: `${boolean}`;
 }
@@ -226,6 +233,9 @@ interface Plain {
 /** HTML's own words for an aria state, which must be written out when false. */
 type AriaState = `${boolean}`;
 
+/** Left out, it is absent, which is what `false` means in ARIA. */
+type AriaCurrent = "page" | "location" | "true";
+
 interface CommonAttrs {
   /** Identity among siblings: the node follows its key when the order changes. */
   key?: Key;
@@ -242,7 +252,8 @@ interface CommonAttrs {
     | "menu"
     | "menuitem"
     | "button"
-    | "separator";
+    | "separator"
+    | "img";
   "aria-modal"?: "true";
   /** What a press opens. */
   "aria-haspopup"?: "menu" | "dialog";
@@ -284,6 +295,37 @@ export interface FocusWhen {
 export interface Size {
   readonly width: number;
   readonly height: number;
+}
+
+/**
+ * How a canvas is drawn: `draw(g, data, size, last)`, in CSS pixels on a cleared canvas,
+ * when the canvas gets a size, when it changes size, and in a draw whose `draw` or
+ * `data` is not the same reference as in the last one, as with `memo`.
+ */
+export interface Paint {
+  readonly draw: (
+    g: CanvasRenderingContext2D,
+    data: never,
+    size: Size,
+    last: never,
+  ) => unknown;
+  readonly data: unknown;
+}
+
+/**
+ * A canvas's `paint`. `last` is what `draw` returned the last time for this node, such
+ * as a cache, and `undefined` the first time and for a new node.
+ */
+export function paint<D, M = undefined>(
+  draw: (
+    g: CanvasRenderingContext2D,
+    data: D,
+    size: Size,
+    last: M | undefined,
+  ) => M | void,
+  data: D,
+): Paint {
+  return { draw, data };
 }
 
 /** What the renderer tells, as actions, of an element's size and whether it is seen. */
@@ -344,13 +386,11 @@ type Giving<E extends string> = {
 type Capturing = Giving<"pointerdown">;
 
 /**
- * A `keydown` that gives an action stops the key's default, such as Space scrolling the
- * page. One that gives `null` leaves it.
+ * The events an element can own. An owned one whose handler gives an action stops its
+ * default, such as Space scrolling the page or a link following; one that gives `null`
+ * leaves it. The event still bubbles.
  */
-export type Keys = "own";
-
-/** The tags that give `keydown`. */
-type Keyed = Giving<"keydown">;
+export type Owned = "keydown" | "click";
 
 /** The tags that can be an overlay, a row such as the one being dragged among them. */
 type Overlaid = "div" | "section" | "li";
@@ -379,9 +419,14 @@ export type Attrs<T extends Tag, A extends Tagged> =
       | (T extends Focusable ? Focus : T extends Rows ? FocusWhen : never)
       | undefined;
     capture?: (T extends Capturing ? Capture : never) | undefined;
-    keys?: (T extends Keyed ? Keys : never) | undefined;
+    /** Of the events the tag gives, the ones it owns. */
+    owns?:
+      | ([Owned & Tags[T]["events"]] extends [never] ? never
+        : readonly (Owned & Tags[T]["events"])[])
+      | undefined;
     watch?: Watch<A> | undefined;
     autoscroll?: Autoscroll<A> | undefined;
+    paint?: (T extends "canvas" ? Paint : never) | undefined;
   };
 
 type Child<A extends Tagged> = View<A> | readonly View<A>[] | null;
@@ -402,9 +447,10 @@ export function viewsOf<A extends Tagged>(): H<A> {
       overlay,
       focus,
       capture,
-      keys,
+      owns,
       watch,
       autoscroll,
+      paint,
       style,
       ...attrs
     },
@@ -417,9 +463,10 @@ export function viewsOf<A extends Tagged>(): H<A> {
     overlay: overlay as Overlay<A> | undefined,
     focus: focus as Focus | undefined,
     capture: capture as Capture | undefined,
-    keys: keys as Keys | undefined,
+    owns: owns as readonly Owned[] | undefined,
     watch,
     autoscroll,
+    paint,
     style: style ?? {},
     children: children.flat().filter((child) => child !== null),
   });

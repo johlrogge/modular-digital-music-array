@@ -251,13 +251,6 @@ export function update(s: State, a: Action): Step<State, Effect> {
 
 const v = viewsOf<Action>();
 
-/**
- * utsikt's text field takes "text" or "password"; the bar's is a search field, as it always was (the
- * browser's search field, and the measuring harnesses find it by it). The renderer writes it as any
- * attribute. A possible utsikt ask.
- */
-const SEARCH = "search" as "text";
-
 /** The bar as `shown` says. */
 function bar(s: Shown): Element<Action, "div"> {
   const n = filterGroups(s.f);
@@ -274,7 +267,7 @@ function bar(s: Shown): Element<Action, "div"> {
         glyph<Action>("search", "i sm"),
         v("input", {
           id,
-          type: SEARCH,
+          type: "search",
           name: "q",
           placeholder: s.placeholder,
           autocomplete: "off",
@@ -282,7 +275,7 @@ function bar(s: Shown): Element<Action, "div"> {
           "aria-label": s.placeholder,
           // Esc lets go of the field so row keys like j/k work next. Its default is stopped: Chromium would
           // clear a search field's text, un-narrowing the list.
-          keys: "own",
+          owns: ["keydown"],
           on: {
             input: (e) => ({ type: "typed", text: e.currentTarget.value }),
             keydown: (e) => (e.key === "Escape" ? { type: "escape" } : null),

@@ -125,12 +125,13 @@ const cards = () => viewRoot.querySelectorAll("#view .grid a.card");
 const names = () => cards().map((c) => c.querySelector(".t")!.textContent);
 const metas = () => cards().map((c) => c.querySelector(".m")!.textContent);
 const tabCounts = () =>
-  viewRoot.querySelectorAll(".seg button").map((b) => {
+  viewRoot.querySelectorAll(".seg a").map((b) => {
     const n = b.querySelector(".n")?.textContent ?? null;
     return [
       b.textContent.slice(0, b.textContent.length - (n ?? "").length),
       n,
-      b.getAttribute("aria-pressed"),
+      b.getAttribute("href"),
+      b.getAttribute("aria-current"),
     ];
   });
 const input = () => viewRoot.querySelector('#view input[type="search"]')!;
@@ -176,10 +177,10 @@ test("the Albums tab draws a card per album, sorted, the artist under the name, 
     "Ann",
   ]]);
   assertEquals(tabCounts(), [
-    ["Tracks", null, "false"],
-    ["Albums", null, "true"],
-    ["Artists", null, "false"],
-    ["Playlists", null, "false"],
+    ["Tracks", null, "#/library/tracks", null],
+    ["Albums", null, "#/library/albums", "page"],
+    ["Artists", null, "#/library/artists", null],
+    ["Playlists", null, "#/library/playlists", null],
   ]);
   assertEquals(cards().map((c) => c.parent!.getAttribute("class")), [
     "grid",
@@ -363,20 +364,21 @@ test("a player event draws nothing in the page and asks for no frame: the cards 
   assertEquals([cards()[0] === blue, doc.activeElement === blue], [true, true]);
 });
 
-test("a tab's button takes the page to its tab, and keeps the focus across an answer", async () => {
-  const artists = viewRoot.querySelectorAll(".seg button")[2]!;
+test("a tab is a link to its tab, left to the browser to follow, and keeps the focus across an answer", async () => {
+  const artists = viewRoot.querySelectorAll(".seg a")[2]!;
   artists.focus();
   await searched("tabfocus", {
     status: 200,
     body: { tracks: [A], playlists: [] },
   });
   assertEquals([
-    viewRoot.querySelectorAll(".seg button")[2] === artists,
+    viewRoot.querySelectorAll(".seg a")[2] === artists,
     doc.activeElement === artists,
   ], [true, true]);
-  artists.click();
+  const click = artists.click();
   await drawn();
-  assertEquals(hash, "#/library/artists");
+  // The browser follows the link: the page neither stops the click nor moves the address itself.
+  assertEquals([artists.getAttribute("href"), click.defaultPrevented, hash], ["#/library/artists", false, "#/library/albums"]);
 });
 
 test("the Artists tab draws an artist's card with how many albums, round; its play plays the artist's tracks as they are when pressed", async () => {
@@ -385,7 +387,8 @@ test("the Artists tab draws an artist's card with how many albums, round; its pl
     names(),
     metas(),
     cards()[0]!.querySelector(".art")!.getAttribute("class"),
-  ], [["Ann", "Bo"], ["2 albums", "1 album"], "art round"]);
+    tabCounts().map((t) => t[3]),
+  ], [["Ann", "Bo"], ["2 albums", "1 album"], "art round", [null, null, "page", null]]);
   // A track the store gained after the draw, with no event: the press reads the store as it is.
   store.tracks.set("sha256:e", track("sha256:e", "Gold", "Ann"));
   store.order = [...store.order, "sha256:e"];

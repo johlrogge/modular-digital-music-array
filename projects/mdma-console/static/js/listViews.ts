@@ -381,8 +381,9 @@ function card<A extends Tagged>(of: CardRef, meta: string, art: View<A>, href: s
         type: "button",
         class: "play-fab",
         "aria-label": "Play " + of.name,
-        // The card is a link: the press plays, and is no click on the link.
-        on: { click: (event) => (event.preventDefault(), play) },
+        // The card is a link: the press plays, and is no click on the link (owning the click stops its default).
+        owns: ["click"],
+        on: { click: play },
       }, glyph<A>("play", "i fill sm")),
     ),
     v("div", { class: "t" }, of.name),
@@ -408,8 +409,8 @@ export function playlistCard<A extends Tagged>(pl: ApiPlaylist, library: Library
 
 /**
  * A link to a playlist's page: its art and its name (the Home quick tiles, the rail). `mosaic: false` is for
- * tiles too small for four covers (the rail): one cover. `current`: the address shows this playlist; the
- * rail marks it with `data-current`, as utsikt's `a` takes no aria-current.
+ * tiles too small for four covers (the rail): one cover. `current`: the address shows this playlist, and the
+ * tile is its `aria-current` page.
  */
 export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library, acts: CoverActs<A>, { mosaic = true, current = false } = {}): View<A> {
   const v = viewsOf<A>();
@@ -417,7 +418,7 @@ export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library
   const covers = mosaic ? albumCovers(tracks) : [coverOf(tracks)];
   return v(
     "a",
-    { key: "playlist:" + pl.name, href: playlistHref(pl.name), ...(current ? { "data-current": "true" } : {}) },
+    { key: "playlist:" + pl.name, href: playlistHref(pl.name), ...(current ? { "aria-current": "page" as const } : {}) },
     sleeveOf(pl.name, coversOf(covers, acts)),
     v("span", { class: "pl-name" }, pl.name),
   );
@@ -430,9 +431,7 @@ export function albumTile<A extends Tagged>(a: Album, acts: CoverActs<A>): View<
 }
 
 /** What a segmented control may have beside its items. */
-export interface SegmentedOptions<Id extends string> {
-  /** Each item's count after its text (`.n`: the library's tabs while narrowed). */
-  readonly counts?: Readonly<Record<Id, number>> | null;
+export interface SegmentedOptions {
   /** The group's id (the filters sheet's groups). */
   readonly id?: string;
   /** Every button disabled (the sheet's shapes below 2 steps). */
@@ -448,7 +447,7 @@ export function segmentedView<A extends Tagged, Id extends string>(
   items: readonly (readonly [Id, string])[],
   current: Id,
   pick: (id: Id) => A,
-  { counts = null, id: groupId, disabled = false }: SegmentedOptions<Id> = {},
+  { id: groupId, disabled = false }: SegmentedOptions = {},
 ): View<A> {
   const v = viewsOf<A>();
   return v(
@@ -461,7 +460,30 @@ export function segmentedView<A extends Tagged, Id extends string>(
         "aria-pressed": id === current ? "true" : "false",
         ...(disabled ? { disabled: "disabled" as const } : {}),
         on: { click: pick(id) },
-      }, text, counts ? v("span", { class: "n" }, String(counts[id])) : null)
+      }, text)
+    ),
+  );
+}
+
+/**
+ * A segmented control whose items go to a page: a group of links labelled `label`, one per item ([id, text])
+ * to `href(id)`, the one whose id is `current` the `aria-current` page, each with its count after its text
+ * (`.n`: the library's tabs while narrowed) while there are `counts`. The browser follows them, so a link
+ * opens in a new tab as any other.
+ */
+export function segmentedLinks<A extends Tagged, Id extends string>(
+  label: string,
+  items: readonly (readonly [Id, string])[],
+  current: Id,
+  href: (id: Id) => string,
+  counts: Readonly<Record<Id, number>> | null = null,
+): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "div",
+    { class: "seg", role: "group", "aria-label": label },
+    items.map(([id, text]) =>
+      v("a", { key: id, href: href(id), ...(id === current ? { "aria-current": "page" as const } : {}) }, text, counts ? v("span", { class: "n" }, String(counts[id])) : null)
     ),
   );
 }
