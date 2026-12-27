@@ -66,13 +66,13 @@ const quoted = (t) => "“" + trackTitle(t) + "”";
  * being previewed and holds its timeline (timeline.js). It shows whatever the node previews, also a track
  * whose rows narrowing hides, and is hidden while nothing is. It is painted on every player and tracks
  * event, but the timeline is drawn again only when it is out of date (timeline.js timeline). While the deck shows, the
- * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). `stop()` when the
- * page goes.
+ * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). A part of the page
+ * (the section is its host, so it sticks within the frame); its stop is the page's.
  */
-function previewDeck() {
+const previewDeck = classed("wb-deck", (el) => {
   const head = h("div", { class: "kicker wb-deck-head" });
   const slot = h("div");
-  const el = h("section", { class: "wb-deck", "aria-label": "Preview", hidden: true }, [head, slot]);
+  el.append(head, slot);
   const html = document.documentElement;
   const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => html.style.setProperty("--wb-deck-h", el.offsetHeight + "px"));
   if (ro) ro.observe(el);
@@ -99,15 +99,14 @@ function previewDeck() {
   };
   const offs = [on("player", paint), on("tracks", paint)];
   paint();
-  const stop = () => {
+  return () => {
     offs.forEach((off) => off());
     stopTimeline(slot); // its clock and its strip, at once
     if (ro) ro.disconnect();
     html.classList.remove("wb-decked");
     html.style.removeProperty("--wb-deck-h");
   };
-  return { el, stop };
-}
+}, { tag: "section", attrs: { "aria-label": "Preview", hidden: "" } });
 
 function viewWorkbench(root, params) {
   const name = params.name;
@@ -336,8 +335,6 @@ function viewWorkbench(root, params) {
       },
       mount: playlistMount(playlist, () => cursor),
     });
-    // Made with the parts it is mounted with: its timeline is drawn a promise later, on the page.
-    const deck = previewDeck();
     const pane = (id, head, list) => classed("wb-pane", (host) => mountPage(host, [head, domPart(list.el, list.dispose)], world.doc), { tag: "section", attrs: { "data-pane": id } });
     return [
       framePart(barView, (e) => runs[e.type](e)),
@@ -349,7 +346,7 @@ function viewWorkbench(root, params) {
         },
         { attrs: { "data-show": "lib", "aria-busy": "false" } },
       ),
-      classed("wb-deck-at", domPart(deck.el, deck.stop)), // its own box is none: the deck sticks within the frame
+      previewDeck,
     ];
   }
 

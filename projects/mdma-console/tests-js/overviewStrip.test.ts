@@ -65,7 +65,7 @@ Deno.test("the strip: the bar with its canvas, phrase lines and cue markers plac
     ["tl-phrase", "50%", null],
     ["tl-cue tl-cue-top", "12.5%", "A"],
     ["tl-cue tl-cue-bottom", "25%", ""],
-    ["tl-head", "", null],
+    ["tl-head", "0%", null],
   ]);
 });
 
@@ -101,7 +101,7 @@ Deno.test("a tick that moves only the head moves the head line and paints nothin
   drawnSince(canvas());
   ov.paint({ head: 0.5, played: 0 });
   doc.tick();
-  const headOnly = [bar().style.getPropertyValue("--head"), drawnSince(canvas()).length];
+  const headOnly = [bar().querySelector(".tl-head")!.style.getPropertyValue("--at"), drawnSince(canvas()).length];
   ov.paint({ head: 0.5, played: 0.5 });
   doc.tick();
   assertEquals([headOnly, drawnSince(canvas()).filter((c) => c[0] === "fillRect")], [["50%", 0], [["fillRect", 0, 0, 100, 100]]]);
@@ -143,7 +143,7 @@ Deno.test("a track without a spectrum is a plain bar whose fill is the played pa
   const { ov, bar, asked } = strip({ meta: null });
   ov.paint({ head: 0.4, played: 0.4 });
   doc.tick();
-  assertEquals([bar().getAttribute("class"), bar().querySelector("canvas"), bar().querySelectorAll(".tl-fill").length, bar().style.getPropertyValue("--played"), asked.length], ["tl-bar", null, 1, "40%", 0]);
+  assertEquals([bar().getAttribute("class"), bar().querySelector("canvas"), bar().querySelector(".tl-fill")!.style.getPropertyValue("--w"), bar().querySelector(".tl-head")!.style.getPropertyValue("--at"), asked.length], ["tl-bar", null, "40%", "40%", 0]);
 });
 
 Deno.test("a visible window is drawn while one is given", () => {
@@ -151,7 +151,7 @@ Deno.test("a visible window is drawn while one is given", () => {
   ov.paint({ head: 0, played: 0 }, { from_ms: 60_000, to_ms: 120_000 });
   doc.tick();
   const win = bar().querySelector(".tl-win")!;
-  const shown = [win.style.getPropertyValue("--from"), win.style.getPropertyValue("--width")];
+  const shown = [win.style.getPropertyValue("--at"), win.style.getPropertyValue("--w")];
   ov.paint({ head: 0, played: 0 });
   doc.tick();
   assertEquals([shown, bar().querySelector(".tl-win")], [["25%", "25%"], null]);

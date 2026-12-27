@@ -388,10 +388,11 @@ test("the deck's strip follows the playhead: each position moves its head and it
     await playing(B);
     at(B, 60_000);
     await drawn();
-    const quarter = [strip().style.getPropertyValue("--head"), strip().style.getPropertyValue("--played")];
+    const placed = () => [strip().querySelector(".tl-head")!.style.getPropertyValue("--at"), strip().querySelector(".tl-fill")!.style.getPropertyValue("--w")];
+    const quarter = placed();
     at(B, 120_000);
     await drawn();
-    assertEquals([quarter, strip().style.getPropertyValue("--head"), strip().querySelectorAll(".tl-fill").length], [["25%", "25%"], "50%", 1]);
+    assertEquals([quarter, placed()], [["25%", "25%"], ["50%", "50%"]]);
   } finally {
     performance.now = now;
   }

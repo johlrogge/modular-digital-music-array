@@ -120,7 +120,6 @@ export const stripView = (marks: StripMarks) => (s: StripState): View<StripActio
     {
       class: marks.waveform ? "tl-bar wf" : "tl-bar",
       title: marks.title,
-      style: { "--head": pct(s.head), "--played": pct(s.played) },
       on: {
         click: (e) => {
           const r = e.currentTarget.getBoundingClientRect();
@@ -130,14 +129,14 @@ export const stripView = (marks: StripMarks) => (s: StripState): View<StripActio
     },
     marks.waveform
       ? v("canvas", { class: "tl-canvas", paint: paint(drawPicture, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
-      : v("div", { class: "tl-fill" }),
+      : v("div", { class: "tl-fill", style: { "--w": pct(s.played) } }),
     marks.phrases.map((at) => v("i", { class: "tl-phrase", "aria-hidden": "true", style: { "--at": pct(at) } })),
     // A hot cue's marker sits at the top, the others' at the bottom.
     marks.cues.map((c) =>
       v("i", { class: "tl-cue tl-cue-" + (c.kind === "hot" ? "top" : "bottom"), "aria-hidden": "true", "data-text": c.text, style: { "--at": pct(c.at), "--cue": CUE_COLOUR[c.kind as keyof typeof CUE_COLOUR] ?? "" } })
     ),
-    s.window ? v("i", { class: "tl-win", "aria-hidden": "true", style: { "--from": pct(s.window.from), "--width": pct(s.window.to - s.window.from) } }) : null,
-    v("i", { class: "tl-head", "aria-hidden": "true" }),
+    s.window ? v("i", { class: "tl-win", "aria-hidden": "true", style: { "--at": pct(s.window.from), "--w": pct(s.window.to - s.window.from) } }) : null,
+    v("i", { class: "tl-head", "aria-hidden": "true", style: { "--at": pct(s.head) } }),
   ),
 ];
 
