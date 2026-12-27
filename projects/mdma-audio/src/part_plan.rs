@@ -3,16 +3,21 @@
 //! Pure: the lengths are the library's (`RecordingInfo::playable`), so the browser's twin
 //! (`partLengths`/`globalPosition`) and this agree on every join.
 
-/// The lengths of a recording's parts, in chain order. Never empty, and no part is 0 ms long.
+use library_ipc_client::PlayablePlan;
+
+/// The lengths of a recording's parts, in chain order. Never empty, and no part is 0 ms long:
+/// `RecordingInfo::playable` is the one place that rule is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartPlan {
     durations: Vec<u64>,
 }
 
 impl PartPlan {
-    /// `None` for no parts, or a part of no length: such a plan has no clock.
-    pub fn new(durations: Vec<u64>) -> Option<Self> {
-        (!durations.is_empty() && durations.iter().all(|d| *d > 0)).then_some(Self { durations })
+    /// The clock of a recording that can be heard.
+    pub fn new(playable: &PlayablePlan) -> Self {
+        Self {
+            durations: playable.parts.iter().map(|p| p.duration_ms).collect(),
+        }
     }
 
     /// How many parts there are.
@@ -62,15 +67,32 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
+    use library_ipc_client::{CanonicalHash, ContentHash, PlayablePart, StoredAs};
+
+    /// The clock of parts of these lengths.
+    fn plan(durations: &[u64]) -> PartPlan {
+        let take = CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", "ab".repeat(32))))
+            .unwrap();
+        PartPlan::new(&PlayablePlan {
+            id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap(),
+            parts: durations
+                .iter()
+                .map(|&duration_ms| PlayablePart {
+                    take: take.clone(),
+                    stored: StoredAs::Flac,
+                    duration_ms,
+                })
+                .collect(),
+        })
+    }
+
     /// 1 s, 2.5 s and 0.5 s: joins at 1000 and 3500, the end at 4000.
     fn three() -> PartPlan {
-        PartPlan::new(vec![1_000, 2_500, 500]).unwrap()
+        plan(&[1_000, 2_500, 500])
     }
 
     #[test]
-    fn a_plan_needs_parts_that_all_have_a_length() {
-        assert_eq!(PartPlan::new(vec![]), None);
-        assert_eq!(PartPlan::new(vec![1_000, 0]), None);
+    fn the_plan_has_the_parts_of_the_recording_and_their_sum() {
         assert_eq!(three().parts(), 3);
         assert_eq!(three().total(), 4_000);
     }
@@ -133,7 +155,7 @@ mod tests {
         assert_eq!(plan.next(0), Some(1));
         assert_eq!(plan.next(1), Some(2));
         assert_eq!(plan.next(2), None);
-        let one = PartPlan::new(vec![1_000]).unwrap();
+        let one = self::plan(&[1_000]);
         assert_eq!(one.next(0), None);
         assert_eq!(one.locate(1_000), (0, 1_000));
     }

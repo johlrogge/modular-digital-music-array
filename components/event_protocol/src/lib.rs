@@ -469,8 +469,52 @@ mod tests {
         );
     }
 
-    /// Golden: the audible item of a track is its bare hash, byte for byte as
-    /// before recordings could play; of a recording, the object naming it.
+    /// Golden: every event that now carries a `PlayRef` is, for a track, byte
+    /// for byte what it was before recordings could play.
+    #[test]
+    fn every_event_of_a_track_is_byte_for_byte_what_it_was() {
+        let a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let json = |event: PlaybackEvent| serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json(PlaybackEvent::TrackResumed {
+                hash: p("a"),
+                deck: Deck::A,
+            }),
+            format!(r#"{{"type":"TrackResumed","hash":"{a}","deck":"A"}}"#)
+        );
+        assert_eq!(
+            json(PlaybackEvent::PositionUpdate {
+                hash: p("a"),
+                position_ms: 12_345,
+                duration_ms: 240_000,
+                deck: Deck::B,
+            }),
+            format!(
+                r#"{{"type":"PositionUpdate","hash":"{a}","position_ms":12345,"duration_ms":240000,"deck":"B"}}"#
+            )
+        );
+        assert_eq!(
+            json(PlaybackEvent::PreviewStarted {
+                hash: p("a"),
+                back_to: Some(h("sha256:held")),
+                deck: Deck::A,
+            }),
+            format!(
+                r#"{{"type":"PreviewStarted","hash":"{a}","back_to":"sha256:held","deck":"A"}}"#
+            )
+        );
+        assert_eq!(
+            json(PlaybackEvent::PreviewEnded {
+                hash: p("a"),
+                resumed: None,
+                deck: Deck::A,
+            }),
+            format!(r#"{{"type":"PreviewEnded","hash":"{a}","resumed":null,"deck":"A"}}"#)
+        );
+    }
+
+    /// Golden: the audible item of a track is its bare hash; of a recording,
+    /// the object naming it.
     #[test]
     fn the_audible_item_is_a_bare_hash_for_a_track_and_names_a_recording() {
         let paused = |hash| {

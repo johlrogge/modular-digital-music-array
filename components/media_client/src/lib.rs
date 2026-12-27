@@ -134,14 +134,14 @@ impl MediaClient {
         })
     }
 
-    /// End the preview and go back to what it held; nothing happens when no
-    /// preview runs. Answers the track that is audible afterwards (`None`:
-    /// nothing was held, so playback is idle).
     /// Play `recording` at once as a held listen (ADR-065), like a preview.
     pub fn preview_recording(&self, deck: Deck, recording: RecordingId) -> Result<(), ClientError> {
         self.send_command(Command::PreviewRecording { deck, recording })
     }
 
+    /// End the preview and go back to what it held; nothing happens when no
+    /// preview runs. Answers what is audible afterwards (`None`: nothing was
+    /// held, so playback is idle).
     pub fn end_preview(&self, deck: Deck) -> Result<Option<PlayRef>, ClientError> {
         self.send_command_with_response(Command::EndPreview { deck }, into_now_playing)
     }

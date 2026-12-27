@@ -308,15 +308,15 @@ mod tests {
         assert_eq!(fake.sent(), Vec::<serde_json::Value>::new());
     }
 
+    /// Going back names what is audible afterwards in the words for it, a recording too (a
+    /// node that answered one: going back today always lands on a track or on nothing).
     #[test]
-    fn back_from_a_recording_names_the_track_it_went_back_to() {
+    fn back_names_a_recording_it_landed_on_by_its_id() {
         let fake = FakeServices::start(Setup {
-            resumed: Some(PlayRef::Track(
-                CanonicalHash::try_from(ContentHash::new(A)).unwrap(),
-            )),
+            resumed: Some(PlayRef::Recording(REC.parse().unwrap())),
             ..Setup::default()
         });
         let said = run(&fake.playback, || panic!("no library"), PreviewTarget::Back).unwrap();
-        assert!(said.starts_with("Back to "), "{said}");
+        assert_eq!(said, format!("Back to recording {REC}"));
     }
 }

@@ -94,9 +94,13 @@ struct LoadedRecording {
     part_of: HashMap<TrackId, usize>,
     /// The part last seen audible, so that a change is logged once.
     audible_part: usize,
-    /// A part could not be loaded once the one before it ended: the recording reports
-    /// `Finished`, so playback goes back instead of waiting for ever.
-    broken: bool,
+    /// A part that could not be preloaded: it is not tried again until the part before it
+    /// ends, when it is loaded at once (or the recording ends there).
+    unpreloadable: Option<usize>,
+    /// Where on the global clock the recording ended because a part could not be loaded once
+    /// the one before it ended. The engine holds nothing then, so `Loaded` reports the
+    /// recording `Finished` there, and playback goes back instead of waiting for ever.
+    ended_at: Option<u64>,
 }
 
 impl LoadedRecording {
@@ -110,8 +114,7 @@ impl LoadedRecording {
             .iter()
             .map(|part| layout.take(&part.take, part.stored))
             .collect();
-        let plan = PartPlan::new(playable.parts.iter().map(|p| p.duration_ms).collect())
-            .ok_or_else(|| "the recording has no part to play".to_string())?;
+        let plan = PartPlan::new(&playable);
         Ok(Self {
             id: playable.id,
             title: info.metadata.title.as_ref().map(ToString::to_string),
@@ -120,7 +123,8 @@ impl LoadedRecording {
             paths,
             part_of: HashMap::new(),
             audible_part: 0,
-            broken: false,
+            unpreloadable: None,
+            ended_at: None,
         })
     }
 
@@ -132,18 +136,27 @@ impl LoadedRecording {
     }
 
     /// What `Loaded` says of the recording: the global clock, and `Finished` only after the
-    /// last part (or once a part could not be loaded).
+    /// last part, or where it ended because a part could not be loaded.
     fn info(&self, status: &EngineStatus, play_state: LoadedState) -> Option<StreamTrackInfo> {
-        status.audible?;
-        let part = self.part(status.audible);
-        let ended = self.plan.next(part).is_none() || self.broken;
+        let (state, position_ms) = match self.ended_at {
+            Some(at) => (StreamPlaybackState::Finished, Some(at)),
+            None => {
+                status.audible?;
+                let part = self.part(status.audible);
+                let last = self.plan.next(part).is_none();
+                (
+                    stream_state(status.finished && last, play_state),
+                    status.position_ms.map(|p| self.plan.global(part, p)),
+                )
+            }
+        };
         Some(StreamTrackInfo {
-            state: stream_state(status.finished && ended, play_state),
+            state,
             content_hash: None,
             title: self.title.clone(),
             artist: self.artist.clone(),
             album: None,
-            position_ms: status.position_ms.map(|p| self.plan.global(part, p)),
+            position_ms,
             duration_ms: Some(self.plan.total()),
             preloaded: None,
             recording: Some(self.id),
@@ -502,25 +515,30 @@ impl Server {
                     );
                 }
                 (result, _) => {
+                    let at = recording.plan.global(next, 0);
                     tracing::error!(
-                        "Recording {}: part {} could not be loaded ({:?}); it ends here",
+                        "Recording {}: part {} could not be loaded ({:?}); it ends here, at {} ms",
                         recording.id,
                         next,
-                        result.err()
+                        result.err(),
+                        at
                     );
-                    recording.broken = true;
+                    recording.ended_at = Some(at);
                 }
             }
-        } else if status.next.is_none() {
+        } else if status.next.is_none() && recording.unpreloadable != Some(next) {
             info!("Preloading part {} of recording {}", next, recording.id);
             match engine.preload_track(&recording.paths[next]) {
                 Ok(id) => {
                     recording.part_of.insert(id, next);
                 }
-                Err(e) => warn!(
-                    "Failed to preload part {} of recording {}: {}",
-                    next, recording.id, e
-                ),
+                Err(e) => {
+                    warn!(
+                        "Failed to preload part {} of recording {}: {}",
+                        next, recording.id, e
+                    );
+                    recording.unpreloadable = Some(next);
+                }
             }
         }
     }
@@ -1584,10 +1602,15 @@ mod tests {
     }
 
     fn node_with_a_two_part_recording() -> RecordingNode {
+        node_with_takes(&["ab", "cd"])
+    }
+
+    /// [`node_with_a_two_part_recording`] whose music dir holds only the takes `copied`.
+    fn node_with_takes(copied: &[&str]) -> RecordingNode {
         let music = tempfile::tempdir().unwrap();
         let layout = TakeLayout::under_music(music.path());
         std::fs::create_dir_all(layout.takes()).unwrap();
-        for byte in ["ab", "cd"] {
+        for byte in copied {
             std::fs::copy(
                 fixture("short.flac"),
                 layout.take(&take(byte), StoredAs::Flac),
@@ -2010,5 +2033,81 @@ mod tests {
 
         assert!(matches!(server.loaded, Loaded::Track));
         assert_eq!(server.engine.next_track_id(), None);
+    }
+
+    /// What a tracing subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The second take is gone from the store: once part 0 ends, the
+    /// recording ends there, says so once, and `Loaded` reports it finished
+    /// (playback then goes back) although the engine holds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_whose_take_is_gone_ends_the_recording_where_it_begins() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_takes(&["ab"]);
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+        ok(&mut server, seek(part_ms - 300)).await;
+        assert_eq!(
+            server.engine.next_track_id(),
+            None,
+            "part 1 cannot be preloaded"
+        );
+        server
+            .engine
+            .pull_until_for_test("part 0 to end", |status| status.finished);
+
+        let mut seen = vec![loaded_info(&mut server).await];
+        for _ in 0..3 {
+            seen.push(loaded_info(&mut server).await);
+        }
+
+        assert_eq!(server.engine.audible_track_id(), None);
+        for info in &seen {
+            assert_eq!(info.state, StreamPlaybackState::Finished);
+            assert_eq!(info.recording, Some(rec_id()));
+            assert_eq!(info.position_ms, Some(part_ms));
+            assert_eq!(info.duration_ms, Some(2 * part_ms));
+        }
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logs.matches("part 1 could not be loaded").count(),
+            1,
+            "{logs}"
+        );
+        assert_eq!(
+            logs.matches("Failed to preload part 1").count(),
+            1,
+            "a part that cannot be preloaded is not tried at every poll: {logs}"
+        );
     }
 }
