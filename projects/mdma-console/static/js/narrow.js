@@ -439,9 +439,9 @@ export function narrowedView(o) {
     const text = store.nb[o.key] || "";
     const f = filtersOf(o.key);
     const done = new Promise((resolve) => waiting.push(resolve));
-    const tell = bar || !toldOnce;
-    toldOnce = true;
-    root.dispatch({ type: "refresh", keep, text, f, qs: matchQuery(f, text), bar: tell ? told(f) : null });
+    const shown = bar || !toldOnce ? told(f) : null;
+    toldOnce = true; // only once told(f) returned: a page whose placeholder throws is told again next time
+    root.dispatch({ type: "refresh", keep, text, f, qs: matchQuery(f, text), bar: shown });
     return done;
   }
   // The same quiet spell for typing and for the cursor, each its own: a burst asks once.
