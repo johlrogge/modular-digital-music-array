@@ -435,7 +435,53 @@ impl PlaybackStateMachine {
         let PlaybackState::Previewing { item, back_to, .. } = self.state.clone() else {
             return vec![];
         };
-        let (resumed, mut effects) = match back_to {
+        let (resumed, mut effects) = self.go_back(back_to);
+        effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
+            hash: item,
+            resumed,
+            deck: self.deck,
+        }));
+        effects
+    }
+
+    /// The source refused the preview of `item` (its load, seek or play
+    /// failed). Playback goes back to what the preview held, as at its end,
+    /// and reloads it: a source may cut what was audible before it finds that
+    /// it cannot load, so only a reload makes what is heard what the state
+    /// says. The refused preview was never announced, so its end is not
+    /// either; `replaced`, the preview it was to replace, was, so its end is.
+    /// Nothing happens if playback has moved on from `item` in the meantime.
+    pub fn preview_refused(
+        &mut self,
+        item: &PlayRef,
+        replaced: Option<PlayRef>,
+    ) -> Vec<PlaybackEffect> {
+        let back_to = match &self.state {
+            PlaybackState::Previewing {
+                item: audible,
+                back_to,
+                ..
+            } if audible == item => back_to.clone(),
+            _ => return vec![],
+        };
+        let (resumed, mut effects) = self.go_back(back_to);
+        if let Some(hash) = replaced {
+            effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
+                hash,
+                resumed,
+                deck: self.deck,
+            }));
+        }
+        effects
+    }
+
+    /// Restore what a preview held: the track at its position and transport,
+    /// or a stop. Returns what is audible afterwards with the effects.
+    fn go_back(
+        &mut self,
+        back_to: BackTo,
+    ) -> (Option<media_protocol::ContentHash>, Vec<PlaybackEffect>) {
+        match back_to {
             BackTo::Nothing => {
                 self.state = PlaybackState::Idle;
                 (None, vec![PlaybackEffect::StopEngine])
@@ -455,13 +501,7 @@ impl PlaybackStateMachine {
                     }],
                 )
             }
-        };
-        effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
-            hash: item,
-            resumed,
-            deck: self.deck,
-        }));
-        effects
+        }
     }
 
     /// Called when the engine reports the preview played to its end: playback
@@ -2658,5 +2698,100 @@ mod tests {
         );
         assert!(effects.contains(&stopped_by_request(hash_a())[0]));
         assert_eq!(sm.state(), &PlaybackState::Idle);
+    }
+
+    // -------------------------------------------------------------------------
+    // A preview the source refuses (#293)
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn a_refused_preview_goes_back_to_the_held_track_and_announces_nothing() {
+        for transport in [Transport::Playing, Transport::Paused] {
+            let mut sm = previewing_over_a(transport);
+
+            let effects = sm.preview_refused(&PlayRef::Track(hash_b()), None);
+
+            assert_eq!(sm.state(), &PlaybackState::track(hash_a(), transport));
+            assert_eq!(
+                effects,
+                vec![PlaybackEffect::LoadAt {
+                    item: LoadItem::track(hash_a()),
+                    at: at(90_000),
+                    then: transport,
+                }],
+                "{transport:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_recording_goes_back_to_the_held_track_and_announces_nothing() {
+        let mut sm = recording_over_a(Transport::Playing);
+
+        let effects = sm.preview_refused(&rec(), None);
+
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
+        assert_eq!(
+            effects,
+            vec![PlaybackEffect::LoadAt {
+                item: LoadItem::track(hash_a()),
+                at: at(90_000),
+                then: Transport::Playing,
+            }]
+        );
+        assert!(!writes_a_fact(&effects));
+    }
+
+    #[test]
+    fn a_refused_preview_over_nothing_stops_and_is_idle() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.preview_at(LoadItem::track(hash_b()), None, None)
+            .unwrap();
+
+        let effects = sm.preview_refused(&PlayRef::Track(hash_b()), None);
+
+        assert_eq!(sm.state(), &PlaybackState::Idle);
+        assert_eq!(effects, vec![PlaybackEffect::StopEngine]);
+        assert_eq!(sm.session_id(), None);
+    }
+
+    /// The first preview was announced, and the source may have cut it: it
+    /// ends, and what it held comes back.
+    #[test]
+    fn a_refused_preview_that_replaced_one_ends_that_one_and_goes_back() {
+        let mut sm = previewing_over_a(Transport::Playing);
+        sm.preview_at(LoadItem::Recording(rec_id()), seen(hash_b(), 5_000), None)
+            .unwrap();
+
+        let effects = sm.preview_refused(&rec(), Some(PlayRef::Track(hash_b())));
+
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
+        assert_eq!(
+            effects,
+            vec![
+                PlaybackEffect::LoadAt {
+                    item: LoadItem::track(hash_a()),
+                    at: at(90_000),
+                    then: Transport::Playing,
+                },
+                ended(hash_b(), Some(hash_a())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_a_preview_playback_moved_on_from_does_nothing() {
+        let mut sm = previewing_over_a(Transport::Playing);
+        sm.preview_at(LoadItem::track(hash_c()), seen(hash_b(), 5_000), None)
+            .unwrap();
+        let before = sm.state().clone();
+
+        assert_eq!(sm.preview_refused(&PlayRef::Track(hash_b()), None), vec![]);
+        assert_eq!(sm.state(), &before);
+
+        let mut playing = PlaybackStateMachine::new();
+        playing.play_queue(queued(hash_a())).unwrap();
+        assert_eq!(playing.preview_refused(&rec(), None), vec![]);
+        assert_eq!(playing.state(), &PlaybackState::Playing { hash: hash_a() });
     }
 }
