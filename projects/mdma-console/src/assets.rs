@@ -209,7 +209,8 @@ mod tests {
     // Raised 185 to 187 KiB with Marked, the album, artist and playlist pages on utsikt (#274 S3.4: rowPane.ts narrowedRows, pageKind, notes with a link; the library's Tracks tab on the same pane, one sort, retry advice in errors.js); measured 190970 B
     // Raised 187 to 188 KiB with utsikt v0.26.0 (#274: the page's one frame queue, ui/frame.ts and pageFrames.ts, the renderer's write-back of acted elements and its draw-change tracking); measured 191911 B
     // The workbench's preview deck (#274 S4.1: the timeline out of the rows, one deck per workbench): measured 192347 B, so 188 KiB holds
-    const JS_BUDGET_GZ: usize = 188 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 188 to 190 KiB with the workbench's library pane on utsikt (#274 S4.2: workbenchRows.ts, preview rows and the row tool in the list model, rowPane.ts's fetch, relative and filters note), while trackList.js stays for the playlist pane until S4.4; measured 193605 B
+    const JS_BUDGET_GZ: usize = 190 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

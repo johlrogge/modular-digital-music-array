@@ -378,10 +378,11 @@ test("an empty playlist says so with a link back, and a playlist that fails to l
   ]);
 });
 
-Deno.test("a pane's note, as the library's: a failed search first, then the page's own with no tracks, then the filters' or the page's words", () => {
+Deno.test("a pane's note, as the library's: a failed search first, then the page's own with no tracks, then the filters' (in their own words when it has them) or the page's words", () => {
   const none: readonly [string, string] = ["Nothing here matches", "Clear the text or the filters."];
   const missing = ["Album not found", "There is none.", { href: "#/library", text: "Back" }] as const;
-  const s = (items: string[], narrow: unknown, matched: number) => ({ items, narrow, matched, missing, none }) as unknown as Parameters<typeof paneNote>[0];
+  const own: readonly [string, string] = ["Nothing matches these filters", "No tracks mix with 8A at ±1; widen the key reach."];
+  const s = (items: string[], narrow: unknown, matched: number, filters: unknown = null) => ({ items, narrow, matched, missing, none, filters }) as unknown as Parameters<typeof paneNote>[0];
   assertEquals(
     [
       paneNote(s([], { kind: "failed", reason: "The node did not answer." }, 0)),
@@ -390,6 +391,8 @@ Deno.test("a pane's note, as the library's: a failed search first, then the page
       paneNote(s([A], { kind: "matched", set: new Set(), filters: 0 }, 0)),
       paneNote(s([A], { kind: "matched", set: new Set(), filters: 1 }, 0)),
       paneNote(s([A], { kind: "failed", reason: "The node did not answer." }, 0)),
+      paneNote(s([A], { kind: "matched", set: new Set(), filters: 1 }, 0, own)),
+      paneNote(s([A], { kind: "matched", set: new Set(), filters: 0 }, 0, own)),
     ],
     [
       ["Search unavailable", "The node did not answer."],
@@ -398,6 +401,8 @@ Deno.test("a pane's note, as the library's: a failed search first, then the page
       none,
       ["Nothing matches these filters", "Try a wider tempo range or turn on keys that mix well."],
       ["Search unavailable", "The node did not answer."],
+      own,
+      none,
     ],
   );
 });

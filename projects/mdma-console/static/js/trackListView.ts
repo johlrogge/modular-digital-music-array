@@ -3,7 +3,14 @@
 // effects every list shares (the menu, the queue and mark requests, the preview, the editor, keeping
 // the widths, the sort) with their runner. Up next's panels and view (upNext.ts), Recently played
 // (recentlyPlayed.ts) and the pages' lists (rowPane.ts: the library's Tracks tab, Marked, an album, an artist,
-// a playlist) are roots of it; the workbench follows in S4.
+// a playlist) are roots of it, and so is the workbench's library pane (workbenchRows.ts, #274 S4.2).
+//
+// A preview list (ListKind.previews, the workbench's panes) previews where another list opens: a click on
+// a row, P, and Shift+Up/Down, which previews the next track row and takes the focus there (`preview-step`).
+// Space on one of its rows is the page's play/pause (player.js reads `data-previews`), and PageUp and
+// PageDown are the preview timeline's (timeline.js), never a page of rows. A list may draw one tool button
+// first in each row's actions cell (ListKind.tool: the library pane's Add); a click on it is the owner's
+// `tool` effect.
 //
 // A sorted list (Order "sorted") is given its items in the store's sort by its owner, and draws a header
 // whose labels sort (columnHead.ts): a click gives the `sort` effect, which sorts the store (the world's
@@ -81,6 +88,7 @@ import {
   swipeRow,
   swipeScrolls,
   swipeShown,
+  type Tool,
   trackRow,
   unavailableIn,
   withMarks,
@@ -127,6 +135,10 @@ export interface ListKind {
    * the page, whose window a drag scrolls near the viewport's edges.
    */
   readonly scrolls: "self" | "page";
+  /** A preview list: a click, P and Shift+Up/Down preview, and PageUp/PageDown stay the preview timeline's. */
+  readonly previews: boolean;
+  /** The button first in each track row's actions cell, whose click is the owner's `tool` effect; null for none. */
+  readonly tool: Tool | null;
 }
 
 /**
@@ -144,6 +156,8 @@ export function pageKind(listId: string, sub: ListKind["sub"], number: ListKind[
     quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
     order,
     scrolls: "page",
+    previews: false,
+    tool: null,
   });
 }
 
@@ -281,6 +295,8 @@ export interface MenuEntry<A> {
   readonly icon: string;
   readonly label: string;
   readonly act: A;
+  /** Drawn as the menu's primary item (openMenu's "primary"). */
+  readonly primary?: true;
 }
 
 /** What every list is given beyond what its rows and header give, but a narrowing. */
@@ -306,7 +322,7 @@ export type NarrowAction = { readonly type: "narrowed"; readonly narrow: Narrow 
 /** Everything the model takes: the base actions, the header's (a sorted list's sort among them), and a narrowing. */
 export type ListAction = ListBaseAction | ColAct | SortAct | NarrowAction;
 
-/** What a list asks of the world, and what it asks its owner to do (`moved`, `quick`). */
+/** What a list asks of the world, and what it asks its owner to do (`moved`, `quick`, `tool`). */
 export type ListEffect<A = ListBaseAction> =
   | { readonly type: "menu"; readonly key: RowKey; readonly at: number; readonly compact: boolean; readonly track: ApiTrack; readonly extra: readonly MenuEntry<A>[] }
   /** A quick button's or a key's Play now, Queue next or Queue last; `busy` when its button shows it waits. */
@@ -321,7 +337,9 @@ export type ListEffect<A = ListBaseAction> =
   /** The owner's: the row at `from` of `expect` goes to `to` (a drop, an Alt-move, a menu's step). */
   | { readonly type: "moved"; readonly expect: readonly ListItem[]; readonly from: number; readonly to: number }
   /** The owner's: a swipe committed the quick action of the row `key`, at `at` (ListKind.quick.does "owner"). */
-  | { readonly type: "quick"; readonly key: RowKey; readonly at: number };
+  | { readonly type: "quick"; readonly key: RowKey; readonly at: number }
+  /** The owner's: the tool button (ListKind.tool) of the row `key`, at `at`, was pressed. */
+  | { readonly type: "tool"; readonly key: RowKey; readonly at: number };
 
 /**
  * The list of `source`, drawn as `kind`, with the widths the user left its columns at, its rows as high
@@ -498,7 +516,8 @@ function listOf(s: Omit<ListState, "rows" | "ctx">, was: ListCtx | null): ListCt
     columns: columnsOf(s).shown.map((c: { id: string }) => c.id),
     compact: isCompact(s.width),
     reorder: own ? { enabled: reorders(s), hint: REORDER_HINT } : null,
-    previews: false,
+    previews: s.kind.previews,
+    tool: s.kind.tool,
     quick: { label: s.kind.quick.label, icon: s.kind.quick.icon, dir: s.kind.quick.dir },
     macros: s.macros,
     dragging: s.drag !== null,
@@ -636,6 +655,23 @@ function stepTo<S extends ListState>(state: S, from: RowKey, by: RowStep): Step<
   if (to < 0) return none(state);
   const key = keyAt(state.items, atOfPlace(state, to));
   return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
+}
+
+/**
+ * Shift+Up/Down on the row at `at` of a preview list: the next track row `step` away among the rows the
+ * narrowing shows, past the unavailable lines, drawn or not, takes the Tab stop and the focus, and is
+ * previewed. None there, nothing.
+ */
+function previewStep<S extends ListState>(state: S, at: number, step: number): Step<S, ListEffect> {
+  if (!state.kind.previews) return none(state);
+  for (let p = placeOfAt(state, at) + step; p >= 0 && p < state.matched; p += step) {
+    const to = atOfPlace(state, p);
+    const track = trackAt(state, state.items, to);
+    if (track === null) continue;
+    const key = keyAt(state.items, to);
+    return doing({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 }, { type: "preview", track });
+  }
+  return none(state);
 }
 
 type Narrowed = Pick<ListState, "items" | "narrow" | "matches" | "matched" | "seen">;
@@ -802,6 +838,8 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
       return state.settling ? none({ ...state, settling: false }) : open();
     case "row-preview":
       return doing(state, { type: "preview", track });
+    case "row-tool":
+      return state.kind.tool ? doing(state, { type: "tool", key: action.key, at }) : none(state);
     case "row-quick":
       return queue(action.quick, true);
     case "row-like":
@@ -823,7 +861,8 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
           return flip(act.mark);
         case "move": // the row gives none while reordering is off; one given before a narrowing was drawn moves nothing
           return reorders(state) ? doing(state, { type: "moved", expect: state.items, from: at, to: act.to }) : none(state);
-        case "preview-step": // a preview row's; none of these lists has one
+        case "preview-step":
+          return previewStep(state, at, act.step);
         case "repeat": // a held key that plays, previews, edits or marks does nothing again
           return none(state);
       }
@@ -839,7 +878,7 @@ const v = viewsOf<ListAction>();
 /** The columns that fit the list, as trackList.js picks them: every one while unmeasured or compact. */
 function columnsOf(s: Pick<ListState, "width" | "cols" | "kind">) {
   const all = columnsFor(s.kind.listId);
-  const opts = { handle: s.kind.order.kind === "own" && s.kind.order.reorder, actionsPx: actionsPxFor(s.kind.end !== "none") };
+  const opts = { handle: s.kind.order.kind === "own" && s.kind.order.reorder, actionsPx: actionsPxFor(s.kind.end !== "none" || s.kind.tool !== null) };
   const widths = s.cols.widths;
   const shown = !s.width || isCompact(s.width) ? all : visibleColumns(all, s.width, widths, opts);
   return { shown, grid: gridTemplate(shown, widths, opts) as string, handle: opts.handle };
@@ -919,7 +958,7 @@ export interface RowNode {
   readonly menu: (
     anchor: HTMLElement,
     track: ApiTrack,
-    extra: readonly (readonly [string, string, () => unknown])[],
+    extra: readonly (readonly [string, string, () => unknown, "primary"?])[],
     onOpen: () => unknown,
     onClose: () => unknown,
   ) => unknown;
@@ -966,7 +1005,7 @@ interface At<A> {
   readonly act: (action: A | ListBaseAction) => void;
 }
 
-/** Runs the list's effect `e`; an owner's (`moved`, `quick`) that reaches it is a fault, said. */
+/** Runs the list's effect `e`; an owner's (`moved`, `quick`, `tool`) that reaches it is a fault, said. */
 export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
   const { box, drawn, world, act } = at;
   const { node } = world;
@@ -976,7 +1015,7 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
       const closed = () => act({ type: "menu-closed", key: e.key });
       try {
         const { row, more } = drawnRow(box, drawn, e.key);
-        const extra = e.extra.map((m) => [m.icon, m.label, () => act(m.act)] as const);
+        const extra = e.extra.map((m) => (m.primary ? [m.icon, m.label, () => act(m.act), "primary"] as const : [m.icon, m.label, () => act(m.act)] as const));
         const reopened = () => act({ type: "menu-reopened", key: e.key });
         node.menu(e.compact ? row : more, e.track, extra, reopened, closed);
       } catch (error) {
@@ -1013,6 +1052,7 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
       break;
     case "moved":
     case "quick":
+    case "tool":
       fail(new Error("track list " + at.listId + ": its owner took no '" + e.type + "' effect"));
       break;
   }

@@ -30,13 +30,18 @@
 // the toast's Back action ends it. What a preview holds and goes back to is the node's (ADR-031),
 // and so is which track is the preview: every row of it shows as previewing. The preview deck under
 // the panes holds its timeline (timeline.js): seek, cues, bar lines and beat steps.
-import { $, $$, h, icon, on, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+//
+// The library pane is a root of the track list model (#274 S4.2): rowPane.ts narrowedRows, owned by
+// workbenchRows.ts, whose adds reach `add` here. The playlist pane is still trackList.js's (S4.3).
+import { $, $$, h, icon, on, route, store, playlistHref, plural, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
 import { addKeys, emptyNote, focusedRow, markBusy, pressOnly, rowAt, rowOwnsKey, rowStep, setRove } from "./lists.js";
 import { exclusive } from "./flow.js";
 import { noModifiers } from "./keys.js";
 import { narrowedTracks } from "./trackList.js";
+import { narrowedRows } from "./rowPane.js";
+import { LIB_KIND, libraryMount } from "./workbenchRows.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
 import { nearHashes, nearKey, shouldRequery, sidesOf, sideOf, emptyHint } from "./relativeLogic.js";
 import { reorderAllowed } from "./trackListLogic.js";
@@ -50,7 +55,7 @@ const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
 const quoted = (t) => "“" + trackTitle(t) + "”";
 
-/** A small button inside a row. It never opens the row's menu. */
+/** A small button inside a playlist row. It never opens the row's menu. */
 const tool = (id, label, run) =>
   h(
     "button",
@@ -383,24 +388,17 @@ function viewWorkbench(root, params) {
   }
 
   function build() {
-    libPane = narrowedTracks({
+    libPane = narrowedRows({
       key: LIB_KEY,
-      listId: "wb-lib",
       placeholder: "Search the library",
-      tracks: catalogue,
-      order: "global",
+      kind: LIB_KIND,
+      rows: { order: "sorted" },
       fetch: lookup,
       setOf: (data) => (data instanceof Set ? data : data.tracks),
       relative: { sides: () => sidesOf(snap.entries, gap(), sideOf(filtersOf(LIB_KEY))) },
-      filtersHint: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
-      row: {
-        ...previewRow,
-        sub: "artist",
-        quick: { label: "Add", run: addTrack }, // swipe right
-        end: (t) => [tool("plus", "Add " + quoted(t), () => addTrack(t))],
-        extra: (t) => [["plus", "Add to playlist", () => addTrack(t), "primary"]],
-      },
+      filtersNote: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
       empty: { missing: () => NO_MUSIC, none: NONE },
+      mount: libraryMount({ add: addTrack }),
     });
     plPane = narrowedTracks({
       key: PL_KEY,

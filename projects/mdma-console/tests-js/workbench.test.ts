@@ -3,7 +3,8 @@
 // The playlist workbench (workbench.js) on an in-memory page (fakeBrowser.ts) behind a faked node, through
 // the page's own wiring: the router, player and position events, the bars' answers, clicks and keys. #274 S4.1:
 // the preview deck, one per workbench, holds the timeline (timeline.js) of whatever the node previews; no row
-// holds one.
+// holds one. #274 S4.2: the library pane, a root of the track list model (workbenchRows.ts): preview rows,
+// Add at the insertion cursor, and the relative filters (ADR-062 §3).
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import type { ApiTimeline, ApiTrack } from "../types/api.d.ts";
@@ -107,6 +108,7 @@ const player = await import("../static/js/player.js");
 const timeline = await import("../static/js/timeline.js");
 const workbench = await import("../static/js/workbench.js");
 const { placeholderTrack, trackTitle } = await import("../static/js/logic.js");
+const { emptyHint } = await import("../static/js/relativeLogic.js");
 core.init();
 // As app.js: narrow.js's filter sheet is given the fields it wires.
 for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
@@ -120,6 +122,7 @@ core.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
+  sort: { by: string; dir: string };
   order: string[];
   tracks: Map<string, ApiTrack>;
   player: Record<string, unknown>;
@@ -176,14 +179,16 @@ const toastText = () => doc.body.querySelector("#toast-msg")!.textContent;
 const computeButton = () => tl().querySelectorAll(".tl-wf-row button").find((b) => b.textContent === "Compute waveform") ?? null;
 const picker = () => tl().querySelector("select.tl-profile");
 
-/** Each test opens the workbench of PLAYLIST with nothing narrowed and nothing playing. */
+/** Each test opens the workbench of PLAYLIST with nothing narrowed and nothing playing, the catalogue sorted by title. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
     core.closeMenu();
+    doc.recorders.clear();
     for (const k of ["workbench-lib", "workbench-pl"]) {
       store.nb[k] = "";
       store.f[k] = {};
     }
+    store.sort = { by: "title", dir: "asc" };
     catalogue(TRACKS);
     await playing(null);
     await go("#/settings");
@@ -415,4 +420,236 @@ test("E on a row opens the beat grid editor; a hot cue set there is in the deck 
   key("8");
   await drawn();
   assertEquals(seeks(), [{ to_ms: 0, placement: "free", hash: A }]);
+});
+
+/* ------------------------------------------------------------ the library pane (#274 S4.2) */
+
+const LIB_ROWS = '[data-pane="lib"] ul.trows li[data-at] .trow[data-mid]';
+/** The library pane's rows, as the harness finds them: [index, track] of each. */
+const libRows = () => viewRoot.querySelectorAll(LIB_ROWS).map((r) => [r.closest("li")!.dataset.at, r.dataset.mid]);
+const libRow = (h: string) => viewRoot.querySelector('[data-pane="lib"] .trow[data-mid="' + h + '"]')!;
+const plRow = (h: string) => viewRoot.querySelector('[data-pane="pl"] .trow[data-mid="' + h + '"]')!;
+const libPane = () => viewRoot.querySelector('section[data-pane="lib"]')!; // the bar's pane tab carries data-pane too
+const libNote = () => libPane().querySelector(".empty")?.textContent ?? null;
+const previews = () => node.posts().filter((s) => s.path === "/api/preview").map((s) => (s.body as { hash: string }).hash);
+const posted = () => node.posts().map((s) => s.path);
+const EDIT = "POST /api/playlists/" + PLAYLIST + "/edit";
+const edits = () => node.posts().filter((s) => s.path === "/api/playlists/" + PLAYLIST + "/edit").map((s) => s.body);
+const line = (h: string) => ({ status: "Track", hash: h });
+/** The node applies an edit: the playlist is `entries` now, and the edit wrote. */
+function applies(entries: string[]): void {
+  const before = { version: "v1", entries: [line(A), line(B)] };
+  node.answers[EDIT] = { status: 200, body: { snapshot: { version: "v2", entries: entries.map(line) }, previous: before, skipped: [] } };
+}
+
+/** The bar of the pane `key` searching for `text`, the server answering `answer`: each test searches for words of its own, as narrow.js keeps each answer. */
+async function searched(k: string, text: string, answer: unknown): Promise<void> {
+  node.answers["GET /api/tracks/match?" + new URLSearchParams({ q: text })] = answer === "offline" ? "offline" : { status: 200, body: answer };
+  store.nb[k] = text;
+  core.emit("filters", k);
+  await drawn();
+}
+
+/** The changes under the library pane from now. */
+function recorded(): El[] {
+  const changed: El[] = [];
+  doc.recorders.add({ target: libPane(), changed: (n) => void changed.push(n as El) });
+  return changed;
+}
+
+test("the library pane draws the catalogue in the store's sort, under a header whose labels sort and whose columns resize", async () => {
+  const head = libPane().querySelector(".thead")!;
+  const titled = head.querySelectorAll("button[data-sort]").find((b) => b.textContent!.startsWith("Title"))!;
+  const before = [libRows(), head.querySelectorAll(".rz").length > 0, titled.getAttribute("data-sort")];
+  titled.click();
+  await drawn();
+  assertEquals(before, [[["0", A], ["1", B], ["2", C]], true, "ascending"]);
+  assertEquals([store.sort, libRows()], [{ by: "title", dir: "desc" }, [["0", C], ["1", B], ["2", A]]]);
+});
+
+test("a click on a library row previews its track, a click on the previewing row pauses it, and P previews the focused row's", async () => {
+  libRow(B).click();
+  await drawn();
+  await playing(B);
+  libRow(B).click();
+  await drawn();
+  libRow(C).focus();
+  key("p");
+  await drawn();
+  assertEquals([previews(), posted().filter((p) => p === "/api/pause")], [[B, C], ["/api/pause"]]);
+});
+
+test("every row of the previewed track shows as previewing, in both panes, with its pause button", async () => {
+  await playing(A);
+  const marked = viewRoot.querySelectorAll(".trow.previewing").map((r) => [r.closest("[data-pane]")!.getAttribute("data-pane"), r.dataset.mid]);
+  assertEquals([marked, libRow(A).querySelector(".pv-btn")!.getAttribute("aria-label"), libRow(B).querySelector(".pv-btn")], [[["lib", A], ["pl", A]], "Pause preview", null]);
+});
+
+test("a player event changes no node in the library pane but the rows of the tracks whose preview it changes", async () => {
+  await playing(A);
+  const changed = recorded();
+  await playing(A);
+  const same = changed.splice(0);
+  await playing(B);
+  const [liA, liB] = [libRow(A).closest("li")!, libRow(B).closest("li")!];
+  assertEquals([same, changed.length > 0, changed.every((n) => liA.contains(n) || liB.contains(n))], [[], true, true]);
+  assertEquals([libRow(A).classList.contains("previewing"), libRow(B).classList.contains("previewing")], [false, true]);
+});
+
+test("Shift+Down on a library row previews the next track and takes the focus there, and Shift+Up the one before", async () => {
+  libRow(A).focus();
+  key("ArrowDown", { shiftKey: true });
+  await drawn();
+  const down = doc.activeElement === libRow(B);
+  key("ArrowUp", { shiftKey: true });
+  await drawn();
+  assertEquals([previews(), down, doc.activeElement === libRow(A)], [[B, A], true, true]);
+});
+
+test("Space on a focused library row pauses or resumes what plays, as from the page", async () => {
+  await playing(A);
+  libRow(B).focus();
+  const e = key(" ");
+  await drawn();
+  assertEquals([e.defaultPrevented, posted(), previews()], [true, ["/api/pause"], []]);
+});
+
+test("PageUp and PageDown on a library row page no rows: the browser scrolls, or, while previewing, the timeline seeks", async () => {
+  libRow(A).focus();
+  const idle = [key("PageDown").defaultPrevented, key("PageUp").defaultPrevented, doc.activeElement === libRow(A)];
+  await playing(B);
+  libRow(A).focus();
+  at(B, 21_000);
+  const seeking = key("PageDown").defaultPrevented;
+  await drawn();
+  assertEquals([idle, seeking, doc.activeElement === libRow(A), seeks()], [[false, false, true], true, true, [{ to_ms: 32_000, placement: "free", hash: B }]]);
+});
+
+test("Add on a library row adds its track at the end while no playlist line is selected", async () => {
+  applies([A, B, C]);
+  const add = libRow(C).querySelector('[data-col="actions"] button')!;
+  add.click();
+  await drawn();
+  assertEquals([add.getAttribute("aria-label"), edits(), toastText()], ["Add “Charlie”", [{ version: "v1", ops: [{ op: "Insert", at: 2, hashes: [C], duplicates: "Skip" }] }], "Added “Charlie”"]);
+});
+
+test("Add inserts at the cursor's gap: after the playlist line that has the focus", async () => {
+  applies([A, C, B]);
+  plRow(A).focus();
+  libRow(C).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  assertEquals((edits()[0] as { ops: { at: number }[] }).ops[0]!.at, 1);
+});
+
+test("an add the playlist pane's filter hides says so", async () => {
+  await searched("workbench-pl", "bravo alone", [B]);
+  applies([A, B, C]);
+  libRow(C).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  assertEquals(toastText(), "Added “Charlie” (hidden by the filter)");
+});
+
+test("a library row's menu offers Add to playlist, its primary item after the track's own, and it adds at the cursor", async () => {
+  applies([A, B, C]);
+  libRow(C).querySelector('button[aria-haspopup="menu"]')!.click();
+  await drawn();
+  const items = doc.body.querySelectorAll('#overlays [role="menuitem"]');
+  const add = items.find((b) => b.textContent === "Add to playlist")!;
+  const primaries = items.filter((b) => b.classList.contains("primary")).map((b) => b.textContent);
+  add.click();
+  await drawn();
+  assertEquals([primaries, edits()], [["Play now", "Add to playlist"], [{ version: "v1", ops: [{ op: "Insert", at: 2, hashes: [C], duplicates: "Skip" }] }]]);
+});
+
+test("a library with no music says so, with no bar to narrow nothing", async () => {
+  catalogue([]);
+  await go("#/settings");
+  await openWorkbench();
+  assertEquals([libNote(), libPane().querySelector("input")!.closest("[hidden]") !== null], ["No music yetYour library is empty or still loading. Back to Library", true]);
+});
+
+test("words that match no library track say so, and a search that fails says why, showing no rows", async () => {
+  await searched("workbench-lib", "nothing like it", []);
+  const none = [libNote(), libRows()];
+  await searched("workbench-lib", "fails here", "offline");
+  assertEquals([none, libNote(), libRows()], [["Nothing here matchesClear the text or the filters to see everything again.", []], "Search unavailableThe node did not answer. Try again in a moment.", []]);
+});
+
+/* ------------------------------------------------------------ relative filters (ADR-062 §3) */
+
+/** A key filter that takes its centre from the cursor, one step around it. */
+const KEY_FROM_CURSOR = { kmode: "cursor", steps: 1 };
+/** The library's lookup for the key filter with the cursor's neighbours `near`. */
+const relativePath = (near: string[]) => "/api/library/match?" + narrow.matchQuery(narrow.filtersOf("workbench-lib"), "", near);
+
+test("a relative filter asks with the cursor's neighbours, and asks again, debounced, when the cursor moves to others", async () => {
+  // The debounce's timer runs when the test says.
+  const timers: (() => void)[] = [];
+  const kept = g.setTimeout;
+  g.setTimeout = (fn: () => void) => timers.push(fn);
+  try {
+    store.f["workbench-lib"] = KEY_FROM_CURSOR;
+    const end = relativePath([B]); // the cursor at the end: the line before it is B's
+    const around = relativePath([A, B]); // after A's line: A before, B after
+    node.answers["GET " + end] = { status: 200, body: { tracks: [C], resolved: { bpm: null, key: "8A+-1", dropped: [] } } };
+    node.answers["GET " + around] = { status: 200, body: { tracks: [A, C], resolved: { bpm: null, key: "8A+-1&9A+-1", dropped: [] } } };
+    core.emit("filters", "workbench-lib");
+    await drawn();
+    const first = libRows();
+    plRow(A).focus(); // the cursor follows the focus: after line 0
+    const asked = node.sent.filter((s) => s.path === around).length;
+    timers.splice(0).forEach((fn) => fn());
+    await drawn();
+    assertEquals([first, asked, node.sent.filter((s) => s.path === around).length, libRows()], [[["2", C]], 0, 1, [["0", A], ["2", C]]]);
+  } finally {
+    g.setTimeout = kept;
+  }
+});
+
+test("a relative key filter that leaves nothing says so in its own words", async () => {
+  store.f["workbench-lib"] = { ...KEY_FROM_CURSOR, steps: 2 };
+  const resolved = { bpm: null, key: "11B+-2", dropped: [] };
+  node.answers["GET " + relativePath([B])] = { status: 200, body: { tracks: [], resolved } };
+  core.emit("filters", "workbench-lib");
+  await drawn();
+  assertEquals([libNote(), libRows()], ["Nothing matches these filters" + emptyHint(narrow.filtersOf("workbench-lib"), resolved, ""), []]);
+});
+
+test("a playlist changed elsewhere (a 409) that brings the cursor new neighbours makes the library ask its relative bar again", async () => {
+  const timers: (() => void)[] = [];
+  const kept = g.setTimeout;
+  g.setTimeout = (fn: () => void) => timers.push(fn);
+  try {
+    store.f["workbench-lib"] = { ...KEY_FROM_CURSOR, steps: 3 };
+    const before = relativePath([B]);
+    const after = relativePath([C]); // the playlist is A, C now: the cursor at the end, C's line before it
+    node.answers["GET " + before] = { status: 200, body: { tracks: [B], resolved: { bpm: null, key: "8A+-3", dropped: [] } } };
+    node.answers["GET " + after] = { status: 200, body: { tracks: [A, B], resolved: { bpm: null, key: "9A+-3", dropped: [] } } };
+    core.emit("filters", "workbench-lib");
+    await drawn();
+    const first = libRows();
+    node.answers[EDIT] = { status: 409, body: { error: "changed", current: { version: "v3", entries: [line(A), line(C)] } } };
+    libRow(B).querySelector('[data-col="actions"] button')!.click();
+    await drawn();
+    const asked = node.sent.filter((s) => s.path === after).length;
+    timers.splice(0).forEach((fn) => fn());
+    await drawn();
+    assertEquals([first, toastText(), asked, node.sent.filter((s) => s.path === after).length, libRows()], [[["1", B]], "This playlist changed elsewhere", 0, 1, [["0", A], ["1", B]]]);
+  } finally {
+    g.setTimeout = kept;
+  }
+});
+
+test("a marks event repaints the marked library row in place, and no other node of the pane", async () => {
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...TRACKS[1]!, marks: ["liked"] }] } };
+  const heart = libRow(B).querySelector(".heart-btn")!;
+  const changed = recorded();
+  heart.click();
+  await drawn();
+  const li = libRow(B).closest("li")!;
+  const now = libRow(B).querySelector(".heart-btn")!;
+  assertEquals(
+    [now === heart, now.getAttribute("aria-pressed"), changed.length > 0, changed.every((n) => li.contains(n)), libRow(A).querySelector(".heart-btn")!.getAttribute("aria-pressed")],
+    [true, "true", true, true, "false"],
+  );
 });

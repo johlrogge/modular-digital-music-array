@@ -38,6 +38,8 @@ const PLAYED: ListKind = {
   quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
   order: { kind: "own", reorder: false },
   scrolls: "page",
+  previews: false,
+  tool: null,
 };
 const LINES: ListKind = { ...PLAYED, listId: "playlist", number: "line", end: "none", order: { kind: "own", reorder: true } };
 
@@ -126,6 +128,78 @@ Deno.test("a narrowing never matches an unavailable line", () => {
   assertEquals([s.rows.map((r) => r.key), s.matched], [[A + "#0", B + "#0"], 2]);
 });
 
+/* ------------------------------------------------------------ preview lists and the tool (#274 S4.2) */
+
+/** The workbench's library pane as a list: preview rows, an Add tool, lines among the tracks to show the steps go past them. */
+const PREVIEWS: ListKind = { ...LINES, listId: "wb-lib", number: "none", order: { kind: "own", reorder: false }, previews: true, tool: { icon: "plus", label: "Add" } };
+const C = "sha256:c";
+const withC = (items: ListItem[]) => ({ ...source(items), tracks: new Map([[A, track(A)], [B, track(B)], [C, track(C)]]) });
+const previewItems: ListItem[] = [A, { token: "t1", reason: "Gone" }, { token: "t2", reason: "Gone" }, B, C];
+
+Deno.test("a preview list previews on a click and on P, where another list opens its menu", () => {
+  const s = listInitial(withC(previewItems), {}, PREVIEWS, 16);
+  const clicked = after(s, { type: "row-preview", key: B + "#0" }, { type: "row-key", key: C + "#0", act: { type: "preview" } }).effects;
+  assertEquals([s.ctx.previews, clicked], [true, [{ type: "preview", track: track(B) }, { type: "preview", track: track(C) }]]);
+});
+
+Deno.test("Shift+Down on a preview row previews the next track row past the unavailable lines, and takes the Tab stop and the focus there", () => {
+  const s = listInitial(withC(previewItems), {}, PREVIEWS, 16);
+  const down = after(s, { type: "row-key", key: A + "#0", act: { type: "preview-step", step: 1 } });
+  const up = after(down.state, { type: "row-key", key: B + "#0", act: { type: "preview-step", step: -1 } });
+  assertEquals([down.effects, down.state.tabStop, down.state.stepped, down.state.asked], [[{ type: "preview", track: track(B) }], B + "#0", B + "#0", 1]);
+  assertEquals([up.effects, up.state.tabStop, up.state.asked], [[{ type: "preview", track: track(A) }], A + "#0", 2]);
+  // The stepped row carries the ask, so the draw focuses it.
+  assertEquals(down.state.rows.find((r) => r.key === B + "#0")!.focusAsk, 1);
+});
+
+Deno.test("a preview step past the last track row, or in a list that doesn't preview, does nothing", () => {
+  const s = listInitial(withC(previewItems), {}, PREVIEWS, 16);
+  const last = after(s, { type: "row-key", key: C + "#0", act: { type: "preview-step", step: 1 } });
+  const plain = listInitial(withC(previewItems), {}, { ...PREVIEWS, previews: false }, 16);
+  assertEquals([last.state === s, last.effects, after(plain, { type: "row-key", key: A + "#0", act: { type: "preview-step", step: 1 } }).effects], [true, [], []]);
+});
+
+Deno.test("a narrowed preview list steps among the rows it shows, drawn or not", () => {
+  const many: ListItem[] = [A, ...Array.from({ length: 500 }, () => B), C];
+  const s = after(listInitial(withC(many), {}, PREVIEWS, 16), { type: "seen", top: 0, height: 600 }, { type: "narrowed", narrow: { kind: "matched", set: new Set([A, C]), filters: 0 } }).state;
+  const down = after(s, { type: "row-key", key: A + "#0", act: { type: "preview-step", step: 1 } });
+  assertEquals([down.effects, down.state.tabStop, down.state.rows.map((r) => r.key)], [[{ type: "preview", track: track(C) }], C + "#0", [A + "#0", C + "#0"]]);
+});
+
+Deno.test("the tool of a row is its owner's effect, with the row's index; a list with no tool gives none", () => {
+  const s = listInitial(withC(previewItems), {}, PREVIEWS, 16);
+  const plain = listInitial(withC(previewItems), {}, { ...PREVIEWS, tool: null }, 16);
+  assertEquals([s.ctx.tool, after(s, { type: "row-tool", key: B + "#0" }).effects], [{ icon: "plus", label: "Add" }, [{ type: "tool", key: B + "#0", at: 3 }]]);
+  assertEquals(after(plain, { type: "row-tool", key: B + "#0" }).effects, []);
+});
+
+Deno.test("a primary menu entry reaches the menu as its primary item; the others as before", () => {
+  const doc = new Browser();
+  const menus: unknown[][] = [];
+  const acts: unknown[] = [];
+  const world = {
+    doc,
+    frames: handFrames(doc, () => {}),
+    report: (e: unknown) => {
+      throw e;
+    },
+    node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: (_a: unknown, _t: unknown, extra: readonly unknown[]) => void menus.push([...extra]) },
+    storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
+    sort: () => {},
+  };
+  const box = doc.el("div");
+  box.append(doc.el("li", { "data-at": "0" }, doc.el("div", { class: "trow", "data-mid": A }, doc.el("button", { "aria-haspopup": "menu" }))));
+  const add = { type: "menu-closed", key: A + "#0" } as const;
+  const extra = [{ icon: "plus", label: "Add to playlist", act: add, primary: true as const }, { icon: "up", label: "Move up", act: add }];
+  const at = { box: box as unknown as HTMLElement, drawn: { keys: [A + "#0"], ats: [0] }, world, listId: "wb-lib", act: (a: unknown) => void acts.push(a) };
+  runListEffect({ type: "menu", key: A + "#0", at: 0, compact: false, track: track(A), extra }, at);
+  const items = menus[0] as unknown[][];
+  assertEquals(items.map((m) => [m[0], m[1], m[3]]), [["plus", "Add to playlist", "primary"], ["up", "Move up", undefined]]);
+  (items[0]![2] as () => void)();
+  assertEquals(acts, [add]);
+});
+
 Deno.test("an owner's effect that reaches the list's runner is a fault, said, never dropped", () => {
   const doc = new Browser();
   const reports: string[] = [];
@@ -141,7 +215,12 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
   const at = { box: doc.el("div") as unknown as HTMLElement, drawn: null, world, listId: "history", act: () => {} };
   runListEffect({ type: "moved", expect: [A, B], from: 0, to: 1 }, at);
   runListEffect({ type: "quick", key: A + "#0", at: 0 }, at);
-  assertEquals(reports, ["track list history: its owner took no 'moved' effect", "track list history: its owner took no 'quick' effect"]);
+  runListEffect({ type: "tool", key: A + "#0", at: 0 }, at);
+  assertEquals(reports, [
+    "track list history: its owner took no 'moved' effect",
+    "track list history: its owner took no 'quick' effect",
+    "track list history: its owner took no 'tool' effect",
+  ]);
 });
 
 /** A list of `n` rows in the page, on a document whose frames run when the test says, with the page's one frame queue. */

@@ -1,6 +1,7 @@
 /// <reference lib="deno.ns" />
 // The workbench measurement's probe (measure/workbenchProbe.ts) in the console's own page: today's
-// workbench (workbench.js, its two trackList.js narrowedTracks panes of lists.js rows) on an in-memory
+// workbench (workbench.js: its library pane a root of rowPane.ts narrowedRows, #274 S4.2, its playlist pane
+// trackList.js's narrowedTracks of lists.js rows) on an in-memory
 // page (fakeBrowser.ts, its MutationObserver told of every change as a browser's is) behind a faked
 // node, the gate and the probe installed as the harness installs them. Time moves only by frames
 // (measureFrames.ts).
@@ -23,6 +24,8 @@ const g = globalThis as Any;
 const doc = new Browser();
 install(doc, { mutations: "recorded" });
 const time = pageTime(doc, { timers: true });
+// The window shows 800 px of the page: the library pane, windowed (#274 S4.2), draws the rows it shows.
+doc.viewport.resize(800);
 const { until } = time;
 g.ResizeObserver = class {
   observe() {}
