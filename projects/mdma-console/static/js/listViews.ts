@@ -1,6 +1,7 @@
 // The pages' building blocks as utsikt views: the same markup as lists.js's builders, which make DOM
 // nodes: notes, heads, buttons, sleeves, and the collection cards and tiles. One place for each, for every
 // page on utsikt (ADR-068, ADR-073).
+import type { Step } from "./ui/app.js";
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 import { paddedCount, plural, songCounts } from "./format.js";
 import { artBg } from "./art.js";
@@ -322,6 +323,28 @@ export interface CardActs<A> extends CoverActs<A> {
   readonly play: (of: CardRef) => A;
 }
 
+/** What a root's cards and tiles give: a play pressed (by reference), and a cover that failed to load. */
+export type CardAction = { readonly type: "card-play"; readonly of: CardRef } | { readonly type: "cover-failed"; readonly src: string };
+
+/** What a card's play asks: the root's runner plays it with `playCard`, reading the store then. */
+export type CardEffect = { readonly type: "card-play"; readonly of: CardRef };
+
+/** The acts of the cards of a root whose actions take CardAction, with the covers that failed (`broken`). */
+export const cardActs = (broken: readonly string[]): CardActs<CardAction> => ({
+  play: (of) => ({ type: "card-play", of }),
+  coverFailed: (src) => ({ type: "cover-failed", src }),
+  broken,
+});
+
+/**
+ * The one update of CardAction for every root with cards: a play passes on as its effect, a failed cover joins
+ * `broken` (read from `s` by the root, and put back with `withBroken`); a cover already known changes nothing.
+ */
+export function cardUpdate<S>(s: S, a: CardAction, broken: readonly string[], withBroken: (s: S, broken: readonly string[]) => S): Step<S, CardEffect> {
+  if (a.type === "card-play") return { state: s, effects: [{ type: "card-play", of: a.of }] };
+  return broken.includes(a.src) ? { state: s, effects: [] } : { state: withBroken(s, [...broken, a.src]), effects: [] };
+}
+
 /** An album as logic.js groupAlbums groups it; an artist as groupArtists does. */
 export interface Album {
   readonly name: string;
@@ -409,12 +432,14 @@ export function albumTile<A extends Tagged>(a: Album, acts: CoverActs<A>): View<
 /**
  * A segmented control: a group of buttons labelled `label`, one per item
  * ([id, text]), with the one whose id is `current` pressed. A press gives `pick(id)`.
+ * `counts`, when given, puts each item's count after its text (`.n`: the library's tabs while narrowed).
  */
 export function segmentedView<A extends Tagged, Id extends string>(
   label: string,
   items: readonly (readonly [Id, string])[],
   current: Id,
   pick: (id: Id) => A,
+  counts: Readonly<Record<Id, number>> | null = null,
 ): View<A> {
   const v = viewsOf<A>();
   return v(
@@ -426,7 +451,7 @@ export function segmentedView<A extends Tagged, Id extends string>(
         type: "button", // utsikt's types require it
         "aria-pressed": id === current ? "true" : "false",
         on: { click: pick(id) },
-      }, text)
+      }, text, counts ? v("span", { class: "n" }, String(counts[id])) : null)
     ),
   );
 }

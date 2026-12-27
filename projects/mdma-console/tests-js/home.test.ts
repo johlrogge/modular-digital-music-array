@@ -15,8 +15,6 @@ import { handFrames } from "./handFrames.ts";
 import type { HostElement } from "../static/js/ui/reconcile.ts";
 import frozen from "./fixtures/dom_cards.json" with { type: "json" };
 import type { ApiPlaylist, ApiTrack } from "../types/api.d.ts";
-import type { CardActs } from "../static/js/listViews.ts";
-import type { Action } from "../static/js/home.ts";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
@@ -33,7 +31,7 @@ const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { groupAlbums, groupArtists } = await import("../static/js/logic.js");
-const { albumCard, artistCard, playlistCard, playlistTile } = await import("../static/js/listViews.ts");
+const { albumCard, artistCard, cardActs, playlistCard, playlistTile } = await import("../static/js/listViews.ts");
 const { homePage } = await import("../static/js/home.ts");
 core.init();
 lists.init();
@@ -117,7 +115,7 @@ const frozenPages = frozen.pages as unknown as Record<string, FrozenPage>;
 
 Deno.test("home parity: the cards and tiles are lists.js's, but the approved differences", () => {
   const library = { tracks: TRACKS, byHash: new Map(TRACKS.map((t) => [t.hash, t])), playlists: PLAYLISTS };
-  const acts: CardActs<Action> = { play: (of) => ({ type: "play", of }), coverFailed: (src) => ({ type: "coverFailed", src }), broken: [] };
+  const acts = cardActs([]);
   const album = (name: string) => groupAlbums(TRACKS).find((a: { name: string }) => a.name === name)!;
   const pl = (name: string) => PLAYLISTS.find((p) => p.name === name)!;
   const ann = groupArtists(TRACKS).find((a: { name: string }) => a.name === "Ann")!;
@@ -322,7 +320,6 @@ Deno.test("home: the greeting follows the clock: read again at each hour's turn,
     node: "mdma-stage2",
     library: () => ({ tracks: [], byHash: new Map(), playlists: [] }),
     listen: () => () => {},
-    playNow: () => {},
     nav: () => ({ el: doc.el("div"), unmount: () => {} }),
   });
   draw();

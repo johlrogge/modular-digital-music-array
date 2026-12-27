@@ -4,29 +4,31 @@
 // catalogue and the playlists, never the player: a card's play button is always one (D7), so a track
 // change draws nothing, and the rows keep their scroll and the focus. A card's play gives a reference;
 // the effect reads its tracks from the library when it runs, not from the draw.
-import { type Step } from "./ui/app.js";
-import { type HostElement } from "./ui/reconcile.js";
+import type { Step } from "./ui/app.js";
+import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
-import { actions, appInfo, on, reportFault, setOf } from "./core.js";
+import { appInfo, on, reportFault } from "./core.js";
 import { greeting, untilNextHour } from "./format.js";
-import { cardTracks, recentAlbums } from "./logic.js";
+import { recentAlbums } from "./logic.js";
 import { mountHomeNav } from "./navUi.js";
 import {
   albumCard,
   albumTile,
-  type CardActs,
-  type CardRef,
+  type CardAction,
+  cardActs,
+  type CardEffect,
+  cardUpdate,
   glyph,
   type Library,
   libraryNow,
+  playCard,
   playlistCard,
   playlistTile,
   sectionHead,
   topbar,
 } from "./listViews.js";
-import type { ApiTrack } from "../../types/api.d.ts";
 
 /** How many albums "Recently added" shows, and how many of each kind the quick tiles. */
 const RECENT = 10;
@@ -38,24 +40,15 @@ export interface State {
   readonly broken: readonly string[];
 }
 
-export type Action =
-  | { readonly type: "library"; readonly library: Library }
-  | { readonly type: "play"; readonly of: CardRef }
-  | { readonly type: "coverFailed"; readonly src: string };
+export type Action = { readonly type: "library"; readonly library: Library } | CardAction;
 
-export type Effect = { readonly type: "play"; readonly of: CardRef };
+export type Effect = CardEffect;
 
 export const init = (library: Library): Step<State, Effect> => ({ state: { library, broken: [] }, effects: [] });
 
 export function update(state: State, action: Action): Step<State, Effect> {
-  switch (action.type) {
-    case "library":
-      return { state: { ...state, library: action.library }, effects: [] };
-    case "play":
-      return { state, effects: [{ type: "play", of: action.of }] };
-    case "coverFailed":
-      return state.broken.includes(action.src) ? { state, effects: [] } : { state: { ...state, broken: [...state.broken, action.src] }, effects: [] };
-  }
+  if (action.type === "library") return { state: { ...state, library: action.library }, effects: [] };
+  return cardUpdate(state, action, state.broken, (s, broken) => ({ ...s, broken }));
 }
 
 const v = viewsOf<Action>();
@@ -77,7 +70,7 @@ export function view({ library, broken }: State): View<Action>[] {
       ),
     ];
   }
-  const acts: CardActs<Action> = { play: (of) => ({ type: "play", of }), coverFailed: (src) => ({ type: "coverFailed", src }), broken };
+  const acts = cardActs(broken);
   // The albums are counted here, not in library_projection: a separate issue (the design's D7).
   const albums = recentAlbums([...library.tracks]);
   const { playlists } = library;
@@ -106,8 +99,6 @@ export interface World extends RootWorld {
   readonly library: () => Library;
   /** Hears "tracks" or "playlists" (core.js `on`) until the function it returns is called. */
   readonly listen: (event: "tracks" | "playlists", heard: () => void) => () => void;
-  /** Plays `tracks` now (core.js actions.playNow), named `subject` in the toast. */
-  readonly playNow: (tracks: readonly ApiTrack[], subject: string) => void;
   /** The plugins' "On this node" group (navUi.js mountHomeNav): its element, and how to let it go. */
   readonly nav: () => { readonly el: HostElement; readonly unmount: () => void };
 }
@@ -149,13 +140,7 @@ function navPart(world: World) {
 /** The home root: it follows the catalogue and the playlists; a play reads the tracks when it runs. */
 function homePart(world: World) {
   return (host: HostElement) => {
-    const root = mountRoot(host, { init: init(world.library()), update, view }, world, (effect) => {
-      switch (effect.type) {
-        case "play":
-          world.playNow(cardTracks(effect.of, world.library()), effect.of.name);
-          break;
-      }
-    });
+    const root = mountRoot(host, { init: init(world.library()), update, view }, world, (effect) => playCard(effect.of));
     const heard = () => root.dispatch({ type: "library", library: world.library() });
     root.onStop(world.listen("tracks", heard));
     root.onStop(world.listen("playlists", heard));
@@ -182,7 +167,6 @@ export function viewHome(root: HTMLElement): () => void {
     node: appInfo().node || "",
     library: libraryNow,
     listen: on,
-    playNow: (tracks, subject) => void actions.playNow(setOf(tracks), subject),
     nav: mountHomeNav,
   });
 }

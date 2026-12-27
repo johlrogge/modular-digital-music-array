@@ -12,7 +12,7 @@ import type { ListEffect } from "./trackListView.js";
 import { plural, setOf } from "./core.js";
 import { energyMenu, playlistMenu } from "./lists.js";
 import { groupAlbums } from "./logic.js";
-import { albumCard, bulkBar, type BulkMenu, type CardActs, type CardRef, playCard, queueRun, type QueueWhich, sectionHead } from "./listViews.js";
+import { albumCard, bulkBar, type BulkMenu, type CardAction, cardActs, type CardEffect, cardUpdate, playCard, queueRun, type QueueWhich, sectionHead } from "./listViews.js";
 import type { ApiTrack } from "../../types/api.d.ts";
 
 /** The owner's own: the covers that failed to load, and the queue buttons whose request is out. Replaced on a change only. */
@@ -24,15 +24,14 @@ export interface Own {
 export type AboveState = State & { readonly own: Own };
 
 export type AboveAction =
-  | { readonly type: "card-play"; readonly of: CardRef }
-  | { readonly type: "cover-failed"; readonly src: string }
+  | CardAction
   | { readonly type: "bulk-queue"; readonly which: QueueWhich }
   | { readonly type: "bulk-done"; readonly which: QueueWhich }
   | { readonly type: "bulk-menu"; readonly menu: BulkMenu };
 
 export type AboveEffect =
   | Effect
-  | { readonly type: "card-play"; readonly of: CardRef }
+  | CardEffect
   | {
     readonly type: "bulk-queue";
     readonly which: QueueWhich;
@@ -64,9 +63,8 @@ export function update(
 ): Step<AboveState, AboveEffect> {
   switch (action.type) {
     case "card-play":
-      return { state: s, effects: [{ type: "card-play", of: action.of }] };
     case "cover-failed":
-      return s.own.broken.includes(action.src) ? { state: s, effects: [] } : withOwn(s, { ...s.own, broken: [...s.own.broken, action.src] });
+      return cardUpdate(s, action, s.own.broken, (st, broken) => ({ ...st, own: { ...st.own, broken } }));
     case "bulk-queue": {
       // A press while its request is out does nothing: a queue request is not idempotent.
       if (s.own.busy.includes(action.which)) return { state: s, effects: [] };
@@ -206,17 +204,11 @@ export const bulkAbove: Above = (rows, narrowed, own) =>
     })
     : null;
 
-const cardActs = (own: Own): CardActs<Action | AboveAction> => ({
-  play: (of) => ({ type: "card-play", of }),
-  coverFailed: (src) => ({ type: "cover-failed", src }),
-  broken: own.broken,
-});
-
 /** An artist's page: the albums of the rows shown as cards, when there are any, then the "Tracks N" heading. */
 export const artistAbove: Above = (rows, _narrowed, own) => {
   // The albums are counted here, not in library_projection: a separate issue (the design's D7).
   const albums = groupAlbums(rows);
-  const acts = cardActs(own);
+  const acts = cardActs(own.broken);
   return v(
     "div",
     { class: "section artist-above" },
@@ -226,7 +218,7 @@ export const artistAbove: Above = (rows, _narrowed, own) => {
         v(
           "div",
           { class: "grid" },
-          albums.map((a: Parameters<typeof albumCard>[0]) => albumCard(a, acts)),
+          albums.map((a: Parameters<typeof albumCard>[0]) => albumCard<Action | AboveAction>(a, acts)),
         ),
       ]
       : null,

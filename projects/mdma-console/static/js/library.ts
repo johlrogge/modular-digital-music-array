@@ -14,7 +14,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
 import { h, icon, onView, plural, reportFault } from "./core.js";
-import { collate, groupAlbums, groupArtists, visiblePlaylists } from "./logic.js";
+import { groupAlbums, groupArtists, playlistsByName, visiblePlaylists } from "./logic.js";
 import { btn } from "./lists.js";
 import { type AnswerCtx, catalogueRefresh, type Note, rowPane } from "./rowPane.js";
 import { filterCount, LIBRARY_KEY, matchLibrary, narrowedView } from "./narrow.js";
@@ -27,14 +27,17 @@ import {
   albumCard,
   type Artist,
   artistCard,
-  type CardActs,
-  type CardRef,
+  type CardAction,
+  cardActs,
+  type CardEffect,
+  cardUpdate,
   type Library,
   libraryNow,
   linkButton,
   note,
   playCard,
   playlistCard,
+  segmentedView,
   topbar,
 } from "./listViews.js";
 import type { ApiPlaylist } from "../../types/api.d.ts";
@@ -136,7 +139,7 @@ export function libraryShown(
     : {
       ...top,
       tab,
-      items: playlists.slice().sort((a, b) => collate(a.name, b.name)).slice(
+      items: playlistsByName(playlists).slice(
         0,
         GRID_LIMIT,
       ),
@@ -171,33 +174,10 @@ export function tabsUpdate(
 
 const sameCounts = (a: Counts | null, b: Counts | null) => a === b || (!!a && !!b && TABS.every(([id]) => a[id] === b[id]));
 
-const tv = viewsOf<TabsAction>();
-
-/** The tabs: a group of buttons, the current one pressed, each with its count while narrowed. */
+/** The tabs: a segmented control, the current tab pressed, each with its count while narrowed. */
 export function tabsView(s: TabsState): View<TabsAction>[] {
-  return [
-    tv(
-      "div",
-      { class: "seg-scroll" },
-      tv(
-        "div",
-        { class: "seg", role: "group", "aria-label": "Library" },
-        TABS.map(([id, label]) =>
-          tv(
-            "button",
-            {
-              key: id,
-              type: "button",
-              "aria-pressed": id === s.tab ? "true" : "false",
-              on: { click: { type: "tab", tab: id } },
-            },
-            label,
-            s.counts ? tv("span", { class: "n" }, String(s.counts[id])) : null,
-          )
-        ),
-      ),
-    ),
-  ];
+  const tabs = segmentedView<TabsAction, Tab>("Library", TABS, s.tab, (tab) => ({ type: "tab", tab }), s.counts);
+  return [viewsOf<TabsAction>()("div", { class: "seg-scroll" }, tabs)];
 }
 
 /* ------------------------------------------------------------ the grid */
@@ -215,23 +195,11 @@ export type GridAction =
     readonly grid: Grid | null;
     readonly library: Library;
   }
-  | { readonly type: "card-play"; readonly of: CardRef }
-  | { readonly type: "cover-failed"; readonly src: string };
+  | CardAction;
 
-type GridEffect = { readonly type: "card-play"; readonly of: CardRef };
-
-export function gridUpdate(
-  s: GridState,
-  a: GridAction,
-): Step<GridState, GridEffect> {
-  switch (a.type) {
-    case "shown":
-      return { state: { ...s, grid: a.grid, library: a.library }, effects: [] };
-    case "card-play":
-      return { state: s, effects: [{ type: "card-play", of: a.of }] };
-    case "cover-failed":
-      return s.broken.includes(a.src) ? { state: s, effects: [] } : { state: { ...s, broken: [...s.broken, a.src] }, effects: [] };
-  }
+export function gridUpdate(s: GridState, a: GridAction): Step<GridState, CardEffect> {
+  if (a.type === "shown") return { state: { ...s, grid: a.grid, library: a.library }, effects: [] };
+  return cardUpdate(s, a, s.broken, (st, broken) => ({ ...st, broken }));
 }
 
 const gv = viewsOf<GridAction>();
@@ -241,16 +209,12 @@ export function gridView(
   { grid, library, broken }: GridState,
 ): View<GridAction>[] {
   if (!grid) return [];
-  const acts: CardActs<GridAction> = {
-    play: (of) => ({ type: "card-play", of }),
-    coverFailed: (src) => ({ type: "cover-failed", src }),
-    broken,
-  };
+  const acts = cardActs(broken);
   const cards = grid.tab === "albums"
-    ? grid.items.map((a) => albumCard(a, acts))
+    ? grid.items.map((a) => albumCard<GridAction>(a, acts))
     : grid.tab === "artists"
-    ? grid.items.map((a) => artistCard(a, acts))
-    : grid.items.map((pl) => playlistCard(pl, library, acts));
+    ? grid.items.map((a) => artistCard<GridAction>(a, acts))
+    : grid.items.map((pl) => playlistCard<GridAction>(pl, library, acts));
   return [
     gv(
       "div",
@@ -387,7 +351,7 @@ export function viewLibrary(
     return r.stop;
   };
   const gridPart: Part = (host) => {
-    const r = mountRoot<GridState, GridAction, GridEffect>(
+    const r = mountRoot<GridState, GridAction, CardEffect>(
       host,
       {
         init: {

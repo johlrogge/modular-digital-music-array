@@ -10,8 +10,8 @@ import { pageFrames } from "./pageFrames.js";
 import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { $, on, reportFault } from "./core.js";
 import { parseHash } from "./routeMatch.js";
-import { collate } from "./logic.js";
-import { type CoverActs, type Library, libraryNow, playlistTile } from "./listViews.js";
+import { playlistsByName } from "./logic.js";
+import { type CardAction, cardActs, type CardEffect, cardUpdate, type Library, libraryNow, playCard, playlistTile } from "./listViews.js";
 import { askNewPlaylist } from "./playlist.js";
 
 export interface State {
@@ -22,36 +22,27 @@ export interface State {
   readonly broken: readonly string[];
 }
 
+/** What the list hears: the library, the address, and its tiles' CardAction (a cover that failed; tiles have no play). */
 export type Action =
   | { readonly type: "library"; readonly library: Library }
   | { readonly type: "at"; readonly current: string | null }
-  | { readonly type: "cover-failed"; readonly src: string };
+  | CardAction;
 
-export function update(s: State, a: Action): Step<State, never> {
+export function update(s: State, a: Action): Step<State, CardEffect> {
   switch (a.type) {
     case "library":
       return { state: { ...s, library: a.library }, effects: [] };
     case "at":
       return a.current === s.current ? { state: s, effects: [] } : { state: { ...s, current: a.current }, effects: [] };
-    case "cover-failed":
-      return s.broken.includes(a.src) ? { state: s, effects: [] } : { state: { ...s, broken: [...s.broken, a.src] }, effects: [] };
+    default:
+      return cardUpdate(s, a, s.broken, (st, broken) => ({ ...st, broken }));
   }
 }
 
 /** The tiles, by name, the one the address shows marked. */
 export function view({ library, current, broken }: State): View<Action>[] {
-  const acts: CoverActs<Action> = {
-    coverFailed: (src) => ({ type: "cover-failed", src }),
-    broken,
-  };
-  return library.playlists.slice().sort((a, b) => collate(a.name, b.name)).map((
-    pl,
-  ) =>
-    playlistTile(pl, library, acts, {
-      mosaic: false,
-      current: pl.name === current,
-    })
-  );
+  const acts = cardActs(broken);
+  return playlistsByName(library.playlists).map((pl) => playlistTile<Action>(pl, library, acts, { mosaic: false, current: pl.name === current }));
 }
 
 /** The name of the playlist `hash` shows (its page or its workbench), or null. */
@@ -92,7 +83,7 @@ export function railPlaylists(host: HostElement, world: World): () => void {
       view,
     },
     world,
-    () => {},
+    (effect) => playCard(effect.of),
   );
   const heard = () => root.dispatch({ type: "library", library: world.library() });
   root.onStop(world.listen("playlists", heard));

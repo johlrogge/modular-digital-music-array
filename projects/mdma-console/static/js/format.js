@@ -98,14 +98,20 @@ export function greeting(hour) {
   return "Good evening";
 }
 
+const HOUR_MS = 3600000;
+
 /**
- * How many ms from `now` to the next hour's turn on the local clock (the greeting's next chance to change).
+ * How many ms from `now` to the next hour's turn on the local clock (the greeting's next chance to change),
+ * the clock `offset` minutes ahead of UTC at `now` (Date's own zone by default). When the clocks change, they
+ * change at such a turn, so the wait ends at the change: the clock then reads another hour (forward) or the
+ * same hour again (back), and the next wait is reckoned from there. A zone a half or quarter hour off UTC
+ * turns its hours there too.
  * @param {Date} now
+ * @param {(at: Date) => number} [offset]
  */
-export function untilNextHour(now) {
-  const next = new Date(now.getTime());
-  next.setHours(now.getHours() + 1, 0, 0, 0);
-  return next.getTime() - now.getTime();
+export function untilNextHour(now, offset = (at) => -at.getTimezoneOffset()) {
+  const local = now.getTime() + offset(now) * 60000;
+  return HOUR_MS - (((local % HOUR_MS) + HOUR_MS) % HOUR_MS);
 }
 
 /** @type {Record<string, string>} */

@@ -93,10 +93,11 @@ export function trackMenuItems(anchor, track, extra, submenu = {}) {
   const set = setOf([track]);
   // An item whose request is still pending is disabled and aria-busy: a second choice would queue the track again.
   const busy = (action) => queueBusy(set, action);
-  items.push(["play", "Play now", () => actions.playNow(set, label), "primary", busy("now"), busy("now")]);
-  items.push(["next-up", QUEUE_NEXT_QUICK.title, () => actions.queueNext(set, label), null, busy("next"), busy("next")]);
-  items.push(["plus", QUEUE_LAST_QUICK.title, () => actions.queueLast(set, label), null, busy("last"), busy("last")]);
-  items.push(["queue", "Replace queue", () => actions.replaceQueue(set, label), null, busy("replace"), busy("replace")]);
+  // The queue buttons' actions (listViews.ts QUEUE_BUTTONS), Queue next and last named with their keys.
+  const named = { next: QUEUE_NEXT_QUICK.title, last: QUEUE_LAST_QUICK.title };
+  for (const [which, , ic, text] of QUEUE_BUTTONS) {
+    items.push([ic, named[which] ?? text, () => queueRun(which, set, label), which === "now" ? "primary" : null, busy(which), busy(which)]);
+  }
   items.push(previewItem(track)); // in every track menu: it never touches Up next (ADR-031 A6)
   items.push(["sliders", "Open in editor (" + EDIT_KEY + ")", () => editFrom(anchor, track)]);
   if (extra) items.push(...extra);

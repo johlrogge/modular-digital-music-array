@@ -613,6 +613,16 @@ export function groupArtists(tracks) {
 }
 
 /**
+ * Playlists by name, as people read them (collate): the library's Playlists tab and the rail. A new array.
+ * @template {{ name: string }} P
+ * @param {readonly P[]} playlists
+ * @returns {P[]}
+ */
+export function playlistsByName(playlists) {
+  return playlists.slice().sort((a, b) => collate(a.name, b.name));
+}
+
+/**
  * The playlists to show for one narrowing state. Set algebra on the server's answers; no text is
  * matched here. `playlists` is [{ name, hashes: [full hash], unavailable }]. `narrowed`: text or a filter is on.
  * `matched`: Set of hashes of the tracks matching text and filters together. `names`: Set of

@@ -123,11 +123,10 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .card:hover .art{transform:translateY(-2px)}
 .card .t{margin-top:var(--s-2);font-weight:600;font-size:var(--fs-md);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .card .m{font-size:var(--fs-sm);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.card .play-fab{position:absolute;right:10px;top:calc(100% - 0px);transform:translateY(8px);opacity:0}
+.card .play-fab{position:absolute;right:10px;bottom:10px;transform:translateY(6px);opacity:0}
 .card .art-wrap{position:relative}
-.card .art-wrap .play-fab{top:auto;bottom:10px;transform:translateY(6px)}
 .card:hover .play-fab,.card:focus-within .play-fab{opacity:1;transform:none}
-@media (hover:none){.card .art-wrap .play-fab{opacity:1;transform:none;width:40px;height:40px}}
+@media (hover:none){.card .play-fab{opacity:1;transform:none;width:40px;height:40px}}
 .play-fab{width:48px;height:48px;border-radius:var(--r-sm);background:var(--accent);color:var(--accent-ink);display:grid;place-items:center;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:transform .16s var(--ease),opacity .16s}
 .play-fab:hover{transform:scale(1.06)!important}
 .play-fab:active{transform:scale(.96)!important}
@@ -514,7 +513,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .qas .pv-btn{width:36px;height:36px}
 .qa{min-height:36px;padding:0 10px;border-radius:var(--r-sm);font-size:var(--fs-xs);font-weight:600;align-items:center;gap:6px;color:var(--text);box-shadow:inset 0 0 0 1px var(--line);background:var(--surface)}
 .qa:hover{box-shadow:inset 0 0 0 1px var(--text-2)}
-button[aria-busy="true"]{opacity:.55}
+.qa[aria-busy="true"],.btn[aria-busy="true"]{opacity:.55}
 .more-btn{width:40px;height:40px}
 .loadmore{padding:var(--s-5) 0;text-align:center;font-family:var(--font-mono);font-size:var(--fs-xs);letter-spacing:.06em;text-transform:uppercase;color:var(--text-3)}
 
@@ -570,7 +569,6 @@ button[aria-busy="true"]{opacity:.55}
 .qhistory .played-at{color:var(--text-3);white-space:nowrap;align-self:center}
 .tabbar a .cnt{position:absolute;top:6px;left:calc(50% + 10px);min-width:18px;height:18px;padding:0 4px;border-radius:var(--r-xs);background:var(--surface-2);box-shadow:inset 0 0 0 1px var(--line);font:600 var(--fs-xs)/18px var(--font-mono);color:var(--text-2)}
 .rail a .cnt{margin-left:auto;font-family:var(--font-mono);font-size:var(--fs-xs);color:var(--text-3)}
-.play-fab.queue{background:var(--surface);color:var(--text);box-shadow:inset 0 0 0 1px var(--line),0 6px 18px rgba(0,0,0,.35)}
 
 /* Per-feature sections. Each phase adds its rules to its own marker only. */
 /* == player == */

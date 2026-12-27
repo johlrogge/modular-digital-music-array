@@ -386,6 +386,21 @@ test("a bulk queue button shows it waits while its request is out, and a second 
   assertEquals([waiting, replace().getAttribute("aria-busy"), node.posts().map((s) => s.body)], [["true", "true"], null, [{ action: "replace", hashes: [C, A] }]]);
 });
 
+test("the bulk bar's Add to playlist opens its menu at its button, the playlists by name, and adds the rows shown in their order", async () => {
+  (core.store as unknown as { playlists: unknown[] }).playlists = [{ name: "Mix", hashes: [C], unavailable: 0 }, { name: "Calm", hashes: [], unavailable: 0 }];
+  await searched("bulkadd", { status: 200, body: { tracks: [D, B], playlists: [] } });
+  const button = bulk()!.querySelector('[data-menu="playlist"]')!;
+  button.click();
+  doc.animate();
+  const items = doc.body.querySelectorAll('#overlays [role="menuitem"]');
+  node.answers["GET /api/playlists/Mix"] = { status: 200, body: { version: 3, entries: [{ status: "Track", hash: C }] } };
+  node.answers["POST /api/playlists/Mix/edit"] = { status: 200, body: { snapshot: { version: 4 }, previous: "C\n", skipped: [] } };
+  items.find((b) => b.textContent === "Mix")!.click();
+  await drawn();
+  const edit = node.posts().find((s) => s.path === "/api/playlists/Mix/edit")!.body as { version: number; ops: { hashes?: string[] }[] };
+  assertEquals([button.getAttribute("aria-haspopup"), items.map((b) => b.textContent), edit.version, edit.ops.flatMap((o) => o.hashes ?? [])], ["menu", ["Calm", "Mix"], 3, [D, B]]);
+});
+
 test("the bulk bar's Set energy opens its menu at its button, for the rows shown in their order, and sets their energy", async () => {
   await searched("bulkenergy", { status: 200, body: { tracks: [D, B], playlists: [] } });
   const button = bulk()!.querySelector('[data-menu="energy"]')!;
