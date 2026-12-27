@@ -1,5 +1,5 @@
 ---
-status: doing
+status: done
 needs: [279, utsikt#34]
 roadmap: console-utsikt
 
@@ -52,3 +52,5 @@ Before Up next switches onto `trackRow.ts` (from the review of `feature/track-ro
 - Left: S4.3 (the workbench's playlist pane), S4.4 (keys off rowNav, then lists.js's DOM rows, trackList.js and pointer.js deleted). Plan approved in Ludwig 1312.
 - Harnesses: `just console-measure-upnext`, `console-measure-library`, `console-measure-workbench` (and their `-compare`); their browser runs on the dev machine, so measure only when it is idle.
 - The full build and measurement log, slice by slice: `docs/design/274-track-lists-log.md`. Add new notes there; keep this file short.
+
+Done (2026-12-27): every slice merged and on stage2 (develop ac4c65de, asset 5d390b33); the old DOM list code is deleted. Joakim found the console fast on stage2 (1353); the remaining hand checks of the workbench are listed in `docs/design/274-track-lists-log.md`. The rest of the console continues in #262.
