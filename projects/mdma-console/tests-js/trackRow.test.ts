@@ -35,7 +35,7 @@ const { listInitial, listUpdate } = await import("../static/js/trackListView.ts"
 
 /** The keys a list of `items` gives its rows, read from the rows of a list model (trackListView.ts) that draws them all. */
 function rowKeys(items: readonly (string | { token: string; reason: string })[]): string[] {
-  const kind = { listId: "playlist", sub: "artist", number: "line", end: "none", markCurrent: false, quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" }, order: { kind: "own", reorder: false }, scrolls: "page" } as const;
+  const kind = { listId: "playlist", sub: "artist", number: "line", end: "none", markCurrent: false, quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" }, order: { kind: "own", reorder: false }, scrolls: "page", previews: false, tool: null } as const;
   const source = { items, player: IDLE, tracks: core.store.tracks, macros: [], notation: "camelot", sort: { by: "added", dir: "desc" } as const, now: 0 };
   const all = listUpdate(listInitial(source, {}, kind, 16), { type: "seen", top: 0, height: 60 * items.length }).state;
   return all.rows.map((r) => r.key);
@@ -156,7 +156,7 @@ async function domRows(c: Case): Promise<El[]> {
 }
 
 /** The context trackRow.ts gets for `c`: the columns that fit, as trackList.js measures them. */
-function ctxOf(c: Case): ListCtx {
+function ctxOf(c: Case, tool: ListCtx["tool"] = null): ListCtx {
   const all = columnsFor(c.listId);
   const opts = { handle: !!c.reorder, actionsPx: actionsPxFor(c.end !== undefined) };
   const shown = !c.px || isCompact(c.px) ? all : visibleColumns(all, c.px, {}, opts);
@@ -165,6 +165,7 @@ function ctxOf(c: Case): ListCtx {
     compact: isCompact(c.px),
     reorder: c.reorder ?? null,
     previews: !!c.previews,
+    tool,
     quick: c.quick ?? DEFAULT_QUICK,
     macros: core.store.macros,
     dragging: false,
@@ -173,7 +174,7 @@ function ctxOf(c: Case): ListCtx {
 }
 
 /** trackRow.ts's rows for `c`, drawn by utsikt into a ul.trows. */
-function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
+function viewRows(c: Case, tool: ListCtx["tool"] = null): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
   const player = c.player;
   const keys = rowKeys(c.hashes.map((h) => (typeof h === "string" ? h : "~" + h.token)));
   const rows = c.hashes.map((h, at): RowIn => {
@@ -198,7 +199,7 @@ function viewRows(c: Case): { lis: El[]; rows: RowIn[]; acts: RowAct[] } {
   const ul = doc.el("ul", { class: "trows" });
   doc.body.append(ul);
   const acts: RowAct[] = [];
-  const ctx = ctxOf(c);
+  const ctx = ctxOf(c, tool);
   renderer<RowAct>(ul, doc, (a) => acts.push(a))(rows.map((r, i) => trackRow(r, ctx, { at: i + 1, of: rows.length })));
   return { lis: ul.querySelectorAll("li"), rows, acts };
 }
@@ -227,14 +228,15 @@ function shape(e: FakeElement): Shape {
 /**
  * The DOM row's shape with what the differences change: hidden cells left out, a button's type said
  * (utsikt requires it), and the page keys among the row's keys, since an utsikt row moves the focus a
- * page on PageUp and PageDown where a DOM row leaves them to the browser (#274 S3.2). The busy button's
+ * page on PageUp and PageDown where a DOM row leaves them to the browser (#274 S3.2); a preview row leaves
+ * them too (`data-previews`, #274 S4.2), to the preview timeline. The busy button's
  * inline opacity is not in a shape: inlineStyles checks it.
  */
 function approved(e: FakeElement): Shape | null {
   if (e.getAttribute("hidden") !== null && e.getAttribute("data-col") !== null) return null;
   const s = shape(e);
   const keys = s.attrs["aria-keyshortcuts"];
-  const paged = keys === undefined ? s.attrs : { ...s.attrs, "aria-keyshortcuts": keys.replace(ROW_KEYS, ROW_KEYS + " " + PAGE_KEYS) };
+  const paged = keys === undefined || s.attrs["data-previews"] !== undefined ? s.attrs : { ...s.attrs, "aria-keyshortcuts": keys.replace(ROW_KEYS, ROW_KEYS + " " + PAGE_KEYS) };
   const attrs = e.tag === "button" ? Object.fromEntries(Object.entries({ ...paged, type: "button" }).sort(([a], [b]) => a.localeCompare(b))) : paged;
   return { ...s, attrs, kids: e.children.filter((n): n is FakeElement => n instanceof FakeElement).map(approved).filter((k): k is Shape => k !== null) };
 }
@@ -613,4 +615,34 @@ Deno.test("trackRow: an unavailable line with an end cell takes the focus, says 
   const open = doc.press("Enter");
   assertEquals([row.getAttribute("tabindex"), row.querySelector(".played-at")!.textContent, down.defaultPrevented, open.defaultPrevented], ["0", "just now", true, false]);
   assertEquals(acts, [{ type: "row-focus", key: "~t9#0" }, { type: "row-step", key: "~t9#0", by: 1 }]);
+});
+
+/* ------------------------------------------------------------ preview rows and the tool (#274 S4.2) */
+
+Deno.test("trackRow: a preview row says so (data-previews) and leaves PageUp and PageDown to the page; Shift+Up/Down previews a step, and Space is not the row's", () => {
+  const c = CASES.find((x) => x.previews)!;
+  const { row, acts } = drawn(c);
+  row(1).focus();
+  const pressed = [doc.press("PageDown"), doc.press("PageUp"), doc.press(" "), doc.press("ArrowDown", { shiftKey: true }), doc.press("ArrowDown")];
+  assertEquals([row(1).getAttribute("data-previews"), row(1).getAttribute("aria-keyshortcuts")!.includes("Page"), row(1).getAttribute("aria-haspopup")], ["", false, null]);
+  assertEquals(pressed.map((e) => e.defaultPrevented), [false, false, false, true, true]);
+  assertEquals(acts.filter((a) => a.type !== "row-focus"), [
+    { type: "row-key", key: B + "#0", act: { type: "preview-step", step: 1 } },
+    { type: "row-step", key: B + "#0", by: 1 },
+  ]);
+  // A row that doesn't preview takes the page keys, and isn't a preview row.
+  const plain = drawn();
+  plain.row(1).focus();
+  assertEquals([plain.row(1).getAttribute("data-previews"), doc.press("PageDown").defaultPrevented], [null, true]);
+});
+
+Deno.test("trackRow: a list's tool is the first button of the actions cell, says what it does to the track, and gives the row's tool action", () => {
+  const out = viewRows(LIB, { icon: "plus", label: "Add" });
+  const end = out.lis[0]!.querySelector('[data-col="actions"]')!;
+  const tool = end.querySelectorAll("button")[0]!;
+  tool.click();
+  assertEquals([tool.getAttribute("aria-label"), tool.getAttribute("title"), tool.getAttribute("tabindex"), end.querySelectorAll("button").length], ["Add “Alpha”", "Add “Alpha”", "-1", 3]);
+  assertEquals(out.acts, [{ type: "row-tool", key: A + "#0" }]);
+  // Without one, the heart is first.
+  assertEquals(viewRows(LIB).lis[0]!.querySelector('[data-col="actions"] button')!.classList.contains("heart-btn"), true);
 });

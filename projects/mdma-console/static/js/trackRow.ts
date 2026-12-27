@@ -10,7 +10,9 @@
 // by an inline opacity. The li's position and the title cell's min-width are app.css rules too, since
 // utsikt takes no inline style. The li says its place among the rows the list shows (aria-posinset, aria-setsize,
 // #274 S3.1), which the DOM row doesn't. An unavailable playlist line is a row of its own kind (UnavailableIn).
-// A row moves the focus a page on PageUp and PageDown (#274 S3.2), which a DOM row leaves to the browser.
+// A row moves the focus a page on PageUp and PageDown (#274 S3.2), which a DOM row leaves to the browser; a
+// preview row leaves them too, to the preview timeline (#274 S4.2). A row may draw a tool button first in its
+// actions cell (ListCtx.tool, the workbench's Add), as the DOM row draws its `end` buttons.
 import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
 import {
@@ -55,6 +57,8 @@ export type RowAct =
   | { readonly type: "row-preview"; readonly key: RowKey }
   | { readonly type: "row-quick"; readonly key: RowKey; readonly quick: QuickId }
   | { readonly type: "row-like"; readonly key: RowKey }
+  /** The row's tool button (ListCtx.tool) was pressed. */
+  | { readonly type: "row-tool"; readonly key: RowKey }
   | { readonly type: "row-key"; readonly key: RowKey; readonly act: RowKeyAct }
   | { readonly type: "row-focus"; readonly key: RowKey }
   /** A key moves the focus from the row `key` (Up/Down, j/k, PageUp/PageDown, Home/End, g/G): the page's state names the row it goes to. */
@@ -322,8 +326,13 @@ export interface ListCtx {
   readonly compact: boolean;
   /** A drag handle first, dimmed with `hint` while the list can't be reordered. */
   readonly reorder: { readonly enabled: boolean; readonly hint: string } | null;
-  /** The workbench's preview rows: a click previews. */
+  /**
+   * The workbench's preview rows: a click previews, Shift+Up/Down previews the next track row, Space is the
+   * page's play/pause (`data-previews`, which player.js reads), and PageUp/PageDown are the timeline's.
+   */
   readonly previews: boolean;
+  /** The button first in the actions cell (the workbench's Add). */
+  readonly tool: Tool | null;
   /** The swipe's action (Up next: Remove, to the left). */
   readonly quick: { readonly label: string; readonly icon: string; readonly dir: "left" | "right" };
   /** The node's macro marks, in key order (Shift+1, ...). */
@@ -332,6 +341,12 @@ export interface ListCtx {
   readonly dragging: boolean;
   /** The list's swipe under way, from the page's state: a row's moves say whether it takes it (takesSwipe). */
   readonly swipe: Swipe | null;
+}
+
+/** A row's tool button: its icon, and what it does, which its label says with the track's title after it ("Add “title”"). */
+export interface Tool {
+  readonly icon: string;
+  readonly label: string;
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
@@ -481,7 +496,13 @@ function quickButton(r: TrackIn, quick: QuickId, cls: string, iconId: string, ic
 /** The end cell's text, first in the actions cell, as lists.js draws opts.end's. */
 const endText = (r: RowIn): View<RowAct> | null => (r.end ? v("span", { class: "sub played-at" }, r.end) : null);
 
-function cell(r: TrackIn, id: string, compact: boolean): View<RowAct> {
+/** The row's tool button (ListCtx.tool): "Add “title”", in the place of the DOM row's first `end` button. */
+function toolButton(r: TrackIn, tool: Tool): View<RowAct> {
+  const label = tool.label + " “" + r.title + "”";
+  return v("button", { type: "button", class: "icon-btn more-btn", title: label, "aria-label": label, tabindex: "-1", on: { click: { type: "row-tool", key: r.key } } }, icon(tool.icon));
+}
+
+function cell(r: TrackIn, id: string, compact: boolean, tool: ListCtx["tool"]): View<RowAct> {
   const key = r.key;
   switch (id) {
     case "num":
@@ -518,6 +539,7 @@ function cell(r: TrackIn, id: string, compact: boolean): View<RowAct> {
       return v(
         "div",
         { class: "end", "data-col": "actions" },
+        tool ? toolButton(r, tool) : null,
         endText(r),
         v("button", {
           type: "button",
@@ -611,7 +633,9 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
   const open: RowAct = { type: "row-open", key, anchor: c.compact ? "row" : "more" };
   const press: RowAct = c.previews ? { type: "row-preview", key } : open;
   const reorders = !!c.reorder && c.reorder.enabled;
-  const keys = ROW_KEYS + " " + PAGE_KEYS + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
+  // A preview row leaves PageUp and PageDown to the preview timeline (timeline.js), which takes them from
+  // the document while a preview is on, and to the browser's scroll while none is.
+  const keys = ROW_KEYS + (c.previews ? "" : " " + PAGE_KEYS) + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "");
   return v(
     "div",
     {
@@ -625,7 +649,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
       role: "button",
       keys: "own",
       "aria-keyshortcuts": keys,
-      ...(c.previews ? {} : { "aria-haspopup": "menu" as const }),
+      ...(c.previews ? { "data-previews": "" } : { "aria-haspopup": "menu" as const }),
       "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
       // Where a swipe has the row, signed, for the CSS to translate it by (the gesture slice adds that rule).
       ...(r.swipe ? { style: { "--swipe-dx": (c.quick.dir === "left" ? -r.swipe.dx : r.swipe.dx) + "px" } } : {}),
@@ -647,13 +671,13 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
           const act = rowKeyAction(event, { place, previews: c.previews, reorder: reorders ? { at: r.at, last: r.last } : null, macros: c.macros });
           if (act) return { type: "row-key", key, act };
           const by = ownsKey(place, event.key) ? rowStepAction(event) : null;
-          return by === null ? null : { type: "row-step", key, by };
+          return by === null || (c.previews && (by === "page-up" || by === "page-down")) ? null : { type: "row-step", key, by };
         },
         focusin: { type: "row-focus", key },
       },
     },
     c.reorder ? handle(r, c, c.reorder) : null,
-    c.columns.map((id) => cell(r, id, c.compact)),
+    c.columns.map((id) => cell(r, id, c.compact, c.tool)),
   );
 }
 

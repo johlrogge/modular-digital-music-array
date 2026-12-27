@@ -356,9 +356,9 @@ export function init() {
     const a = document.activeElement;
     if (e.key === " " && noModifiers(e)) {
       // Space toggles playback only from the page itself or the player overlay, never from inside
-      // a menu, sheet, dialog, narrowing bar or any control. A preview row (lists.js) may have the
-      // focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
-      if (a && a !== document.body && a !== playerEl() && !a._preview) return;
+      // a menu, sheet, dialog, narrowing bar or any control. A preview row (`data-previews`: the workbench's)
+      // may have the focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
+      if (a && a !== document.body && a !== playerEl() && !a.hasAttribute("data-previews")) return;
       e.preventDefault();
       togglePlay();
       return;

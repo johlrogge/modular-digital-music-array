@@ -58,6 +58,8 @@ const kind = (scrolls: ListKind["scrolls"]): ListKind =>
     quick: { label: "Remove", icon: "trash", dir: "left", does: "owner" },
     order: { kind: "own", reorder: true },
     scrolls,
+    previews: false,
+    tool: null,
   });
 /** The panel's list scrolls itself, in the height the panel leaves it (panelView); the view's with the page. */
 const KINDS: Readonly<Record<Place, ListKind>> = { panel: kind("self"), view: kind("page") };

@@ -35,6 +35,8 @@ const KIND: ListKind = Object.freeze<ListKind>({
   quick: { label: "Queue last", icon: "plus", dir: "right", does: "queue-last" },
   order: { kind: "own", reorder: false },
   scrolls: "page",
+  previews: false,
+  tool: null,
 });
 
 /** A play, as GET /api/history lists it. */

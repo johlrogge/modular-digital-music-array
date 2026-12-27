@@ -533,6 +533,8 @@ function resolvedRow(t, opts, index) {
       role: "button",
       "aria-keyshortcuts": ROW_KEYS + " " + ROW_ACTION_KEYS,
       "aria-haspopup": activate ? null : "menu",
+      // A preview row: Space on it is the page's play/pause (player.js), as on trackRow.ts's.
+      "data-previews": activate ? "" : null,
       "aria-label": rowLabel({ title, artist: t.artist, previews: !!activate, previewing, playing }),
     },
     [...(opts.reorder ? [handleCell(opts.reorder)] : []), ...columnsOf(opts).map((c) => shown(cell(c), c.id, opts))],
