@@ -15,7 +15,7 @@ Decision 7 keeps nice 19 and the idle IO class. As in ADR-039 §5.7 and ADR-051 
 - a deck plays, a preview included, or a capture records: Full with at most 2 threads (`flac -j2`, the checks in parallel up to 2). Playback and the requests need at most two cores (Joakim, Ludwig 1472), and nice 19 still gives them the CPU first;
 - no answer from playback: Quiet, `flac -j1`, hashes and checks in turn, since we cannot tell whether music plays.
 
-It asks before `flac` starts and before the checks start, never during a run. One job at a time stays. The worker logs one line when a job starts (its queue wait and attempt) and one per encode (each phase, and the budget at both points).
+It asks before `flac` starts and before the checks start, never during a run. One job at a time stays. An unreachable playback service costs about 2 s per ask (the probe's 500 ms timeout, and one retry on a fresh socket), about 4 s per file, and the ingest is then Quiet anyway. The worker logs one line when a job starts (its queue wait and attempt) and one per encode (each phase, and the budget at both points with what asking for it took, `encode_budget_ms` and `checks_budget_ms`).
 
 Measured on stage2: <before/after from the phase log, idle and while playing, with xruns while playing at -j2>.
 

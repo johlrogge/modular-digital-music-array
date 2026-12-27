@@ -1,5 +1,6 @@
 //! The one recorder of an encode's phases: what each took, on a clock the caller gives, and the
-//! budget the encoder was given at each of its two points. The take store and the library's
+//! budget the encoder was given at each of its two points, with what asking for it took (a probe
+//! of a playback service that is down waits about 2 s for its answer). The take store and the library's
 //! ingest worker both time their encodes with it (#289).
 
 use std::collections::HashMap;
@@ -18,10 +19,17 @@ pub struct PhaseRecorder<'a> {
     clock: &'a (dyn Clock + Send + Sync),
     started: Mutex<HashMap<Phase, Duration>>,
     done: Mutex<Vec<(Phase, Duration)>>,
-    /// The budget the encode ran with ([`BudgetPoint::Encode`]).
-    encode_budget: Mutex<Option<CpuBudget>>,
-    /// The budget the checks ran with ([`BudgetPoint::Checks`]).
-    checks_budget: Mutex<Option<CpuBudget>>,
+    /// The ask for the budget of the encode ([`BudgetPoint::Encode`]).
+    encode_budget: Mutex<Ask>,
+    /// The ask for the budget of the checks ([`BudgetPoint::Checks`]).
+    checks_budget: Mutex<Ask>,
+}
+
+/// One ask for a budget: when it began, and its answer with what it took.
+#[derive(Default)]
+struct Ask {
+    began: Option<Duration>,
+    answer: Option<(CpuBudget, Duration)>,
 }
 
 impl<'a> PhaseRecorder<'a> {
@@ -30,15 +38,22 @@ impl<'a> PhaseRecorder<'a> {
             clock,
             started: Mutex::new(HashMap::new()),
             done: Mutex::new(Vec::new()),
-            encode_budget: Mutex::new(None),
-            checks_budget: Mutex::new(None),
+            encode_budget: Mutex::default(),
+            checks_budget: Mutex::default(),
         }
     }
 
     /// The budget the encoder was given at `at`; `None` when it never asked there (a file
     /// refused before, or an environment error).
     pub fn budget_at(&self, at: BudgetPoint) -> Option<CpuBudget> {
-        *locked(self.budget_slot(at))
+        locked(self.budget_slot(at))
+            .answer
+            .map(|(budget, _)| budget)
+    }
+
+    /// What asking for the budget at `at` took; `None` when it was never asked there.
+    pub fn budget_took(&self, at: BudgetPoint) -> Option<Duration> {
+        locked(self.budget_slot(at)).answer.map(|(_, took)| took)
     }
 
     /// The phases that finished, with what each took, in the order of [`Phase`] (that of the
@@ -49,7 +64,7 @@ impl<'a> PhaseRecorder<'a> {
         done
     }
 
-    fn budget_slot(&self, at: BudgetPoint) -> &Mutex<Option<CpuBudget>> {
+    fn budget_slot(&self, at: BudgetPoint) -> &Mutex<Ask> {
         match at {
             BudgetPoint::Encode => &self.encode_budget,
             BudgetPoint::Checks => &self.checks_budget,
@@ -76,8 +91,16 @@ impl EncodeObserver for PhaseRecorder<'_> {
         locked(&self.done).push((phase, now.saturating_sub(started)));
     }
 
+    fn asking(&self, at: BudgetPoint) {
+        let now = self.clock.elapsed();
+        locked(self.budget_slot(at)).began = Some(now);
+    }
+
     fn budget(&self, at: BudgetPoint, budget: CpuBudget) {
-        *locked(self.budget_slot(at)) = Some(budget);
+        let now = self.clock.elapsed();
+        let mut ask = locked(self.budget_slot(at));
+        let took = now.saturating_sub(ask.began.take().unwrap_or(now));
+        ask.answer = Some((budget, took));
     }
 }
 
@@ -150,5 +173,27 @@ mod tests {
             Some(CpuBudget::Quiet)
         );
         assert_eq!(recorder.budget_at(BudgetPoint::Encode), Some(full));
+    }
+
+    #[test]
+    fn a_slow_ask_for_the_budget_is_timed_at_its_point() {
+        let clock = FakeClock::default();
+        let recorder = PhaseRecorder::new(&clock);
+        recorder.asking(BudgetPoint::Encode);
+        // Playback is down: the probe waits for its timeouts.
+        clock.advance(Duration::from_secs(2));
+        recorder.budget(BudgetPoint::Encode, CpuBudget::Quiet);
+        recorder.asking(BudgetPoint::Checks);
+        recorder.budget(BudgetPoint::Checks, CpuBudget::Quiet);
+        assert_eq!(
+            recorder.budget_took(BudgetPoint::Encode),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            recorder.budget_took(BudgetPoint::Checks),
+            Some(Duration::ZERO)
+        );
+        // No phase holds the ask.
+        assert_eq!(recorder.phases(), []);
     }
 }

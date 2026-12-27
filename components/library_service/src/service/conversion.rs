@@ -647,12 +647,16 @@ pub(super) enum WorkerNote {
         attempt: u32,
     },
     /// An encode ended, also in a refusal or an environment error (the time was spent): what
-    /// each phase took, and the budget at both points (`None` where it was not asked).
+    /// each phase took, and the budget at both points with what asking for it took (`None`
+    /// where it was not asked). The asks are in no phase: with playback down each waits about
+    /// 2 s for its timeouts, and the budget is then quiet anyway.
     Encoded {
         file: PathBuf,
         outcome: EncodeOutcome,
         encode_budget: Option<CpuBudget>,
+        encode_budget_took: Option<Duration>,
         checks_budget: Option<CpuBudget>,
+        checks_budget_took: Option<Duration>,
         phases: Vec<(Phase, Duration)>,
     },
 }
@@ -667,7 +671,9 @@ impl WorkerNote {
             file: file.to_path_buf(),
             outcome: EncodeOutcome::of(encoded),
             encode_budget: phases.budget_at(BudgetPoint::Encode),
+            encode_budget_took: phases.budget_took(BudgetPoint::Encode),
             checks_budget: phases.budget_at(BudgetPoint::Checks),
+            checks_budget_took: phases.budget_took(BudgetPoint::Checks),
             phases: phases.phases(),
         }
     }
@@ -689,17 +695,24 @@ impl WorkerNote {
                 file,
                 outcome,
                 encode_budget,
+                encode_budget_took,
                 checks_budget,
+                checks_budget_took,
                 phases,
             } => {
                 let budget = |b: &Option<CpuBudget>| {
                     b.map_or_else(|| "not asked".to_string(), |b| b.to_string())
                 };
+                let took = |t: &Option<Duration>| {
+                    t.map_or_else(|| "not asked".to_string(), |t| t.as_millis().to_string())
+                };
                 tracing::info!(
                     file = %file.display(),
                     outcome = outcome.name(),
                     encode_budget = %budget(encode_budget),
+                    encode_budget_ms = %took(encode_budget_took),
                     checks_budget = %budget(checks_budget),
+                    checks_budget_ms = %took(checks_budget_took),
                     phases = %phase_summary(phases),
                     "Ingest encode"
                 );

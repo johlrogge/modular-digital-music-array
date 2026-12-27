@@ -1919,7 +1919,9 @@ fn a_refused_encode_notes_the_phases_it_got_to_and_no_budget() {
     let Some(WorkerNote::Encoded {
         outcome,
         encode_budget,
+        encode_budget_took,
         checks_budget,
+        checks_budget_took,
         phases,
         ..
     }) = notes.last()
@@ -1929,6 +1931,7 @@ fn a_refused_encode_notes_the_phases_it_got_to_and_no_budget() {
     assert_eq!(*outcome, EncodeOutcome::Refused);
     assert_eq!(phase_names(phases), ["read_source"]);
     assert_eq!((*encode_budget, *checks_budget), (None, None));
+    assert_eq!((*encode_budget_took, *checks_budget_took), (None, None));
     assert_eq!(heard.encodes(), Vec::<String>::new());
 }
 
@@ -1967,7 +1970,9 @@ fn the_encode_and_the_checks_take_the_budget_of_the_playback_verdict(
     let Some(WorkerNote::Encoded {
         outcome,
         encode_budget,
+        encode_budget_took,
         checks_budget,
+        checks_budget_took,
         ..
     }) = notes.last()
     else {
@@ -1977,5 +1982,10 @@ fn the_encode_and_the_checks_take_the_budget_of_the_playback_verdict(
     assert_eq!(
         (*encode_budget, *checks_budget),
         (Some(budget), Some(budget))
+    );
+    // Both asks were timed (a fixed verdict answers at once; the encoder's tests time a slow one).
+    assert!(
+        encode_budget_took.is_some() && checks_budget_took.is_some(),
+        "{notes:?}"
     );
 }
