@@ -2,19 +2,19 @@
 // list drawn with trackRow.ts (Up next's panel and view now, the other lists in S3). It follows utsikt's
 // "Column resizer": a pure state, a pure update and a pure view. The pointer and the keys give data; the
 // update trades width with the next column (trackListLogic.js tradeWidths, as trackList.js's DOM resizer
-// does) and clamps it there, in one place.
+// did before #274 S4.4 deleted it) and clamps it there, in one place.
 //
-// Deliberate differences from trackList.js's resizer (Joakim, #274 S2): the divider is utsikt's `div`,
+// Deliberate differences from that resizer (Joakim, #274 S2): the divider is utsikt's `div`,
 // not a `span`; there is no double-click reset (Enter resets); no `aria-valuetext`. A column with no
 // partner to trade with draws no divider (left out, not hidden).
 //
 // A sorted list's header (#274 S3.3) draws a button in the place of the label of each column that sorts
-// (`sortKey`), with trackList.js's `data-sort` and label: a click gives `col-sort`, which the list's owner
+// (`sortKey`), with the DOM header's `data-sort` and label: a click gives `col-sort`, which the list's owner
 // turns into the store's sort (narrow.js setSort). The sort is the store's, drawn as it is told.
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 import { ariaSort, MAX_PX, resetWidth, tradePartner, tradeWidths } from "./trackListLogic.js";
 
-/** How far Left and Right move a divider, in px (trackList.js's KEY_STEP). */
+/** How far Left and Right move a divider, in px (as the DOM resizer's did). */
 export const KEY_STEP = 8;
 
 /** A column as trackListLogic.js's COLUMNS describes it: what the header reads of it. */
@@ -146,7 +146,7 @@ function divider(col: Column, c: Cols): View<ColAct | SortAct> {
 
 /**
  * The label of `col`: while `sort` is the list's and the column sorts, a button that sorts by it, saying
- * how it sorts now (trackList.js's `data-sort` and label); otherwise its text.
+ * how it sorts now (`data-sort`, and the label says it); otherwise its text.
  */
 function label(col: Column, sort: Sort | null): View<SortAct | ColAct> {
   const by = col.sortKey;

@@ -397,7 +397,7 @@ Deno.test("a view sample holds the closed panel's redraw: it ran, in a frame cal
 Deno.test("the closed panel alone: a one-row change redraws it though it is hidden, and a no-change redraw runs its draw and changes nothing", async () => {
   await withProbe("closed-panel", { [EDIT]: swapped }, async (probe) => {
     const a = await until(probe.timedEdit([A, B, C], [B, A, C]));
-    assertEquals([a.ok, a.changed, a.framed, lists.rowAt(panel, 0)!.dataset.mid], [true, true, true, B]);
+    assertEquals([a.ok, a.changed, a.framed, panel.querySelector('li[data-at="0"] .trow')!.dataset.mid], [true, true, true, B]);
     const d = await until(probe.noChange());
     assertEquals([d.changed, d.framed], [false, true]);
   });
@@ -420,7 +420,7 @@ Deno.test("an edit's sample of the view ends once the view drew it, and says the
   await withProbe("view", { [EDIT]: swapped }, async (probe) => {
     const a = await until(probe.timedEdit([A, B, C], [B, A, C]));
     assertEquals([a.ok, a.ms, a.changed], [true, FRAME_MS, true]);
-    assertEquals(lists.rowAt(view, 0)!.dataset.mid, B);
+    assertEquals(view.querySelector('li[data-at="0"] .trow')!.dataset.mid, B);
   });
 });
 

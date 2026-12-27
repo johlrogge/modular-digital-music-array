@@ -1,6 +1,6 @@
-// lists.js helpers (and core.js goToItems) on stand-in elements: pressOnly, addKeys, goToItems, holding, markBusy, regionShows.
+// lists.js helpers (and core.js goToItems) on stand-in elements: pressOnly, goToItems, holding, markBusy, regionShows.
 import { goToItems } from "../static/js/core.js";
-import { addKeys, holding, markBusy, pressOnly, regionShows } from "../static/js/lists.js";
+import { holding, markBusy, pressOnly, regionShows } from "../static/js/lists.js";
 import { exclusive } from "../static/js/flow.js";
 
 function same(actual, expected) {
@@ -47,8 +47,8 @@ Deno.test("markBusy: says busy and leaves the buttons to their owner", async () 
 });
 
 /** A button stand-in that keeps what is set on it. */
-const pressable = (aria = null) => {
-  const attrs = new Map(aria ? [["aria-keyshortcuts", aria]] : []);
+const pressable = () => {
+  const attrs = new Map();
   return { attrs, setAttribute: (n, v) => attrs.set(n, v), getAttribute: (n) => attrs.get(n) ?? null };
 };
 
@@ -56,18 +56,6 @@ Deno.test("pressOnly: each button is pressed as isOn says, given the button and 
   const buttons = [pressable(), pressable(), pressable()];
   pressOnly(buttons, (_, i) => i === 1);
   same(buttons.map((b) => b.attrs.get("aria-pressed")), ["false", "true", "false"]);
-});
-
-Deno.test("addKeys: the element keeps its keys and answers to the new ones too", () => {
-  const row = pressable("ArrowUp ArrowDown");
-  addKeys(row, "Delete");
-  same(row.attrs.get("aria-keyshortcuts"), "ArrowUp ArrowDown Delete");
-  for (const none of [pressable(), pressable("")]) {
-    addKeys(none, "Delete"); // nothing before: no stray space
-    same(none.attrs.get("aria-keyshortcuts"), "Delete");
-  }
-  addKeys(row, "");
-  same(row.attrs.get("aria-keyshortcuts"), "ArrowUp ArrowDown Delete");
 });
 
 Deno.test("goToItems: only what the track has, album first", () => {

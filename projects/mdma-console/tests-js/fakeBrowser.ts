@@ -1,5 +1,5 @@
-// utsikt's in-memory DOM (ui/dom.ts) grown to what the DOM-world rows need: trackList.js, lists.js's
-// rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
+// utsikt's in-memory DOM (ui/dom.ts) grown to what the console's pages need: the track lists, the menus,
+// core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
 // [attr], [attr="value"] and :focus-within, joined by spaces or `>` or listed with commas. Nothing is laid out
 // (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
 // (MutationObserver) are told by `mutated()`, as a browser would after a change. Installed with

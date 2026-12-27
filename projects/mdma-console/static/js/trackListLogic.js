@@ -1,8 +1,8 @@
-// The pure side of the unified track list (trackList.js): which columns each list has, how wide
-// they are, which of them fit, where a drag drops. No DOM and no storage here (storage is injected
-// by the caller as { get, set }); trackList.js is the thin UI over it.
+// The pure side of the track lists (trackListView.ts, trackRow.ts, columnHead.ts): which columns each
+// list has, how wide they are, which of them fit, how high a row is, where a step moves a row. No DOM and
+// no storage here (storage is injected by the caller as { get, set }).
 
-/** Below this container width (px) a list is compact: lead, title and actions only. The single source: trackList.js toggles .compact from it. */
+/** Below this container width (px) a list is compact: lead, title and actions only. The single source: trackListView.ts draws .compact from it. */
 export const COMPACT_PX = 640;
 /** Column gap and row padding (px), as app.css draws them: what visibleColumns counts. */
 const GAP_PX = 12;
@@ -49,7 +49,7 @@ const dateOf = (added) => (added ? String(added).slice(0, 10) : "");
  * The columns. id; label (header text); sortKey (store.sort.by it sorts by, where sortable);
  * align; minPx; defaultPx (fixed) or flex (fr share); priority (lower goes first when narrowing,
  * 99 never goes); text(t, fmt) the cell's text, where fmt = { title(t), bpm(t), key(t.key), dur(secs) }.
- * art, num and title are drawn by trackList.js, whose cells hold more than text.
+ * art, num and title are drawn by trackRow.ts, whose cells hold more than text.
  */
 export const COLUMNS = {
   art: { id: "art", label: "", align: "left", minPx: 44, defaultPx: 44, priority: 99, fixed: true, text: () => "" },
@@ -188,28 +188,8 @@ export function ariaSort(sortKey, sort) {
   return sort.dir === "asc" ? "ascending" : "descending";
 }
 
-/**
- * Where a row dragged from index `from` lands when dropped at `pointerY`: the index in the result
- * (logic.reorder's splice semantics). `midpoints` are the vertical centres of all rows, the dragged one too.
- */
-export function dropIndex(pointerY, midpoints, from) {
-  if (!midpoints.length) return from;
-  const slot = midpoints.filter((m) => m < pointerY).length; // the drop goes before row `slot`
-  return slot > from ? slot - 1 : slot;
-}
-
 /** Whether a list can be reordered now: not while filtered, and not with fewer than two rows. */
 export const reorderAllowed = ({ count, filtered }) => count > 1 && !filtered;
-
-/**
- * What a drag or step from row place `from` to row place `to` asks the list's owner for: the rows'
- * own indexes (`at`, their place in the whole list), never the place on screen or the hash (a
- * track may be in a list twice). A row without `at` is at its place.
- */
-export const moveTargets = (rows, from, to) => [rows[from]?.at ?? from, rows[to]?.at ?? to];
-
-/** Which edge of row `to` the drop line sits on for a row dragged from `from`: below it going down, above it going up, none for no move. */
-export const dropEdge = (from, to) => (to === from ? null : to > from ? "bottom" : "top");
 
 /**
  * The row place Alt+Up (-1) / Alt+Down (1) moves the row at `at` to: null above the first row, and below

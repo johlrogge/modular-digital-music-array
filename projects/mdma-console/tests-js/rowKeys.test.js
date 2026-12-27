@@ -1,7 +1,7 @@
-// Which keydowns a track row takes as its own (E, P, M, Shift+N ...). rowNav (j/k) already counts focus on
-// any control inside a row as "on the row"; the row's action keys must agree, or E does nothing after a click
+// Which keydowns a track row takes as its own (E, P, M, Shift+N ...): ownsKey where keyPlace says it was pressed,
+// as trackRow.ts asks them. Focus on any control inside a row counts as on the row, or E does nothing after a click
 // on the heart, a quick button or the more button. Fake elements: nothing here needs a DOM.
-import { rowOwnsKey } from "../static/js/lists.js";
+import { keyPlace, ownsKey } from "../static/js/lists.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -12,6 +12,8 @@ const row = { contains: (n) => n === button || n === row };
 const button = { closest: (sel) => (sel === "button" ? button : null) };
 const cell = { closest: () => null };
 const key = (target, k) => ({ target, key: k });
+/** Whether the keydown `e` is the row's, as trackRow.ts asks it. */
+const rowOwnsKey = (e, r) => ownsKey(keyPlace(e.target, r), e.key);
 
 Deno.test("a key pressed on the row itself is the row's", () => {
   same(rowOwnsKey(key(row, "E"), row), true);

@@ -175,6 +175,12 @@ function viewWorkbench(root, params) {
     return li ? Number(li.dataset.at) : null;
   };
 
+  /** Whether the focus is on a playlist line's row itself, not on a button in it. */
+  const focusOnRow = () => {
+    const a = document.activeElement;
+    return !!a && plPane.el.contains(a) && a.classList.contains("trow");
+  };
+
   /**
    * Feed the playlist pane `next`, the snapshot of an answer (the list is never patched), and put the
    * focus back: on the first line the pane shows at position `at` or after it, else on its last, by
@@ -188,7 +194,7 @@ function viewWorkbench(root, params) {
     if (life.gone) return; // an answer that arrives after leaving the page draws nothing
     plPane.reread();
     plPane.act({ type: "cursor", cursor });
-    if (at !== null) plPane.act({ type: "refocus", at, follow });
+    if (at !== null) plPane.act({ type: "refocus", at, follow, onRow: focusOnRow() });
     sayCursor();
     syncLibrary(); // the neighbours may be other tracks now
   }

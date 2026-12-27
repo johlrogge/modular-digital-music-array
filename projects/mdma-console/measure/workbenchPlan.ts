@@ -29,9 +29,9 @@ export type Pane = "lib" | "pl";
  * each pane's list box, a drawn row in such a box, and the playlist pane's line count.
  *
  * A pane's rows are `rows[pane] + " " + row`, one selector for both builds:
- * - `dom`, today's (develop): workbench.js puts each pane in a `section.wb-pane[data-pane=lib|pl]`
+ * - `dom`, before #274 S4.2: workbench.js puts each pane in a `section.wb-pane[data-pane=lib|pl]`
  *   (the pane tabs in `.wb-bar` carry `data-pane` too, but on a button, which holds no list), and
- *   trackList.js narrowedTracks → lists.js pagedList draws its `ul.trows`, one `<li data-at>` per
+ *   trackList.js narrowedTracks → lists.js pagedList (both deleted in S4.4) drew its `ul.trows`, one `<li data-at>` per
  *   row with a `.trow[data-mid]` (lists.js trackRow), 60 at a time. An unavailable line's `.trow`
  *   has no `data-mid`: the served playlist has none;
  * - `utsikt`, S4.2/S4.3's (the design, #274 S4 section 5): the same sections, each pane a rowPane.ts

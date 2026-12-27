@@ -64,7 +64,6 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   const base = app.src.replace(/app\.js(\?.*)?$/, "");
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
-  const lists: Any = await import(base + "lists.js");
   const store = core.store;
   const EDIT_PATH = "/api/queue/edit";
   // The queue view's rows box (queue.js): drawn on #/queue, and on no route the panel is measured on.
@@ -84,8 +83,10 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   };
   // Up next's own rows in the target (Place.rows): never Recently played's, below the view's.
   const rowsBox = () => document.querySelector(place().rows) as Element | null;
-  const drew = () => !!rowsBox() && !!lists.rowAt(rowsBox(), 0);
-  // The rows' markup, as lists.js rowAt finds one: an <li data-at> holding a `.trow[data-mid]`.
+  // The row of `box` at index `at` in the list (`li[data-at]`, never its order among the drawn rows), or null.
+  const rowAt = (box: Element, at: number) => box.querySelector<HTMLElement>('li[data-at="' + at + '"] .trow');
+  const drew = () => !!rowsBox() && !!rowAt(rowsBox()!, 0);
+  // The rows' markup: an <li data-at> holding a `.trow[data-mid]`.
   const DRAWN_ROW = "li[data-at] .trow[data-mid]";
   // What a sample of the shown target watches: its region, and whether Up next's first row is there.
   const watched = (): Watch => ({
@@ -220,7 +221,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     noChange: () => sample(() => core.emit("player")),
     focusRow(at) {
       const box = rowsBox();
-      const row = box && lists.rowAt(box, at);
+      const row = box && rowAt(box, at);
       if (!row) return false;
       row.focus({ preventScroll: true });
       return row.contains(document.activeElement);

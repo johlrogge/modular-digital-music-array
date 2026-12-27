@@ -1,4 +1,4 @@
-// The pure side of the unified track list: columns, presets, widths, drop position.
+// The pure side of the track lists: columns, presets, widths, row heights and steps.
 import {
   COLUMNS,
   PRESETS,
@@ -13,18 +13,14 @@ import {
   serializeWidths,
   widthsKey,
   ariaSort,
-  dropIndex,
   reorderAllowed,
   COMPACT_PX,
   MAX_PX,
   isCompact,
-  moveTargets,
-  dropEdge,
   stepTarget,
   techLine,
   rowPx,
 } from "../static/js/trackListLogic.js";
-import { reorder } from "../static/js/logic.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -185,19 +181,6 @@ Deno.test("isCompact: narrower than COMPACT_PX, but unknown (0) is not", () => {
   eq(isCompact(0), false);
 });
 
-Deno.test("moveTargets: a reorder goes by the rows' own index, so a track queued twice moves the right one", () => {
-  const rows = [{ hash: "a", at: 0 }, { hash: "b", at: 1 }, { hash: "a", at: 2 }];
-  eq(moveTargets(rows, 2, 0), [2, 0]);
-  eq(moveTargets(rows, 0, 2), [0, 2]);
-  eq(moveTargets([{ hash: "x" }, { hash: "y" }], 1, 0), [1, 0]); // no `at`: the place itself
-});
-
-Deno.test("dropEdge: which edge of the target row the drop line sits on", () => {
-  eq(dropEdge(1, 3), "bottom");
-  eq(dropEdge(3, 1), "top");
-  eq(dropEdge(2, 2), null);
-});
-
 Deno.test("stepTarget: Alt+Up/Down by one, never above the first row nor below the last", () => {
   const mid = { at: 2, last: false };
   eq(stepTarget(mid, -1), 1);
@@ -260,26 +243,6 @@ Deno.test("ariaSort", () => {
   eq(ariaSort("bpm", { by: "bpm", dir: "asc" }), "ascending");
   eq(ariaSort("bpm", { by: "bpm", dir: "desc" }), "descending");
   eq(ariaSort("bpm", { by: "title", dir: "asc" }), "none");
-});
-
-Deno.test("dropIndex agrees with logic.reorder's splice semantics", () => {
-  const mids = [10, 30, 50, 70]; // four rows 20px high
-  const items = ["a", "b", "c", "d"];
-  eq(dropIndex(0, mids, 2), 0);
-  eq(dropIndex(5, mids, 0), 0); // above itself: no change
-  eq(dropIndex(15, mids, 0), 0); // just under itself: no change
-  eq(dropIndex(35, mids, 0), 1);
-  eq(dropIndex(55, mids, 0), 2);
-  eq(dropIndex(100, mids, 0), 3);
-  eq(dropIndex(100, mids, 3), 3);
-  eq(dropIndex(20, mids, 3), 1);
-  eq(reorder(items, 0, dropIndex(100, mids, 0)), ["b", "c", "d", "a"]);
-  eq(reorder(items, 3, dropIndex(0, mids, 3)), ["d", "a", "b", "c"]);
-  eq(reorder(items, 1, dropIndex(60, mids, 1)), ["a", "c", "b", "d"]);
-});
-
-Deno.test("dropIndex: no rows, no change", () => {
-  eq(dropIndex(10, [], 0), 0);
 });
 
 Deno.test("reorderAllowed: only for 2+ rows, never while filtered", () => {

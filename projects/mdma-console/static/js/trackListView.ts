@@ -13,7 +13,8 @@
 // click on it is the owner's `tool` effect, and so is Delete or Backspace when the tool takes it (Tool.key).
 // A tool on lines (Tool.lines) is drawn on the unavailable lines too, which then take the focus.
 //
-// Esc on any row lets go of it (`blur`: the focus leaves the row). An owner may feed its list an insertion
+// Esc on any row lets go of it (`blur`: the focus leaves the row), and from the bare page j, k, g and G enter
+// the list last used (`list-enter`, through the world's registry of mounted lists). An owner may feed its list an insertion
 // cursor (`insertion`, the workbench's, ADR-062 §2), drawn as a marker on the li of the first row shown at
 // its gap or after it, else below the last row shown; and put the Tab stop on a row by its index after an
 // edit (`focus-at`), with the focus or without it (OwnerAction: no view gives them).
@@ -107,7 +108,7 @@ const OVERSCAN_ROWS = 4;
 export const REORDER_HINT = "Reordering is off while filtered";
 /** How near the scroller's top or bottom (the window's, for a list in the page) a drag scrolls it, in px. */
 export const AUTOSCROLL_EDGE = 56;
-/** The menu's two moves, [step, icon, label] (the keys are lists.js's REORDER_KEYS): trackList.js's rows and this model's. */
+/** The menu's two moves, [step, icon, label] (the keys are lists.js's REORDER_KEYS). */
 export const MOVE_ITEMS: readonly (readonly [number, string, string])[] = [
   [-1, "up", "Move up (Alt+↑)"],
   [1, "down", "Move down (Alt+↓)"],
@@ -325,7 +326,12 @@ export type ListBaseAction =
   /** The scroller scrolled by `by` px under a drag (utsikt's autoscroll). */
   | { readonly type: "drag-scrolled"; readonly by: number }
   /** A menu's step up or down, on the items (`expect`) it was opened on: the owner's `moved`. */
-  | { readonly type: "move"; readonly expect: readonly ListItem[]; readonly from: number; readonly to: number };
+  | { readonly type: "move"; readonly expect: readonly ListItem[]; readonly from: number; readonly to: number }
+  /** A key on the bare page enters the list (ListWorld.lists): at its Tab stop, its first row or its last. */
+  | { readonly type: "list-enter"; readonly by: ListEnter };
+
+/** Where a key on the bare page enters a list: j and k at its Tab stop, g at its first row, G at its last (rowWorld.js). */
+export type ListEnter = "stop" | "first" | "last";
 
 /** A new narrowing of the list: the view's, never a panel's. */
 export type NarrowAction = { readonly type: "narrowed"; readonly narrow: Narrow };
@@ -738,6 +744,19 @@ function focusAt<S extends ListState>(state: S, at: number, ask: boolean): Step<
 }
 
 /**
+ * A key on the bare page enters the list: its Tab stop while the narrowing shows it, else its first row that takes
+ * the focus ("stop"), or its first or last such row, drawn or not. The row it goes to is the Tab stop, and takes the
+ * focus as a step's does; with none that takes it, nothing.
+ */
+function enter<S extends ListState>(state: S, by: ListEnter): Step<S, ListEffect> {
+  const stop = by === "stop" && state.tabStop !== null ? placeOfKey(state, state.tabStop) : -1;
+  const to = stop >= 0 ? stop : by === "last" ? stopNear(state, state.matched - 1, -1) : stopNear(state, 0, 1);
+  if (to < 0) return none(state);
+  const key = keyAt(state.items, atOfPlace(state, to));
+  return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
+}
+
+/**
  * Where the insertion marker is drawn (ListState.insertion): a line above the first row the narrowing shows at the
  * gap or after it, else below the last row it shows; none without a cursor or rows.
  */
@@ -857,6 +876,8 @@ function act<S extends ListState>(state: S, action: ListAction | OwnerAction): S
       return focusAt(state, action.at, action.ask);
     case "row-step":
       return stepTo(state, action.key, action.by);
+    case "list-enter":
+      return enter(state, action.by);
     case "row-cover-failed":
       return none(state.coverFailed.includes(action.key) ? state : { ...state, coverFailed: [...state.coverFailed, action.key] });
     case "list-touched":
@@ -958,7 +979,7 @@ function act<S extends ListState>(state: S, action: ListAction | OwnerAction): S
 
 const v = viewsOf<ListAction>();
 
-/** The columns that fit the list, as trackList.js picks them: every one while unmeasured or compact. */
+/** The columns that fit the list: every one while unmeasured or compact. */
 function columnsOf(s: Pick<ListState, "width" | "cols" | "kind">) {
   const all = columnsFor(s.kind.listId);
   const opts = { handle: s.kind.order.kind === "own" && s.kind.order.reorder, actionsPx: actionsPxFor(s.kind.end !== "none" || s.kind.tool !== null) };
@@ -1066,6 +1087,13 @@ export interface ListWorld {
   readonly remPx: () => number;
   /** Sorts by `by` (narrow.js setSort): the store's sort, which every sorted list follows. */
   readonly sort: (by: string) => unknown;
+  /** The lists mounted on the page, which the bare page's keys enter (rowWorld.js): mountList adds each, and its stop drops it. */
+  readonly lists: ListRegistry;
+}
+
+/** Where a mounted list says the bare page's keys may enter it: `add` gives how (`enter`), and returns how to drop it. */
+export interface ListRegistry {
+  readonly add: (box: HTMLElement, enter: (by: ListEnter) => void) => () => void;
 }
 
 /**
@@ -1168,8 +1196,9 @@ export interface ListApp<S extends ListState, A extends Tagged, E> {
 
 /**
  * Runs a list's root on `box`. `own` runs the owner's effects and gives back the list's, which run here.
+ * The list is in the world's registry (ListWorld.lists) while it runs, for the bare page's keys.
  * `stop()` draws nothing in `box` at once (utsikt asks for that when a gesture may be open, before the page
- * empties the box) and drops every action and draw after it.
+ * empties the box), drops the list from the registry, and every action and draw after it.
  */
 export function mountList<S extends ListState, A extends Tagged, E>(
   box: HTMLElement,
@@ -1204,8 +1233,11 @@ export function mountList<S extends ListState, A extends Tagged, E>(
       if (e) runListEffect(e, { box, drawn, world, listId: app.init.state.kind.listId, act: act as (action: A | ListBaseAction) => void });
     },
   });
+  // The bare page's keys enter the list while it runs; a root's actions hold the list's own, as above.
+  const drop = world.lists.add(box, (by) => gone || (dispatch as Dispatch<A | ListBaseAction>)({ type: "list-enter", by }));
   const stop = () => {
     if (gone) return;
+    drop();
     draw?.([]);
     gone = true;
   };

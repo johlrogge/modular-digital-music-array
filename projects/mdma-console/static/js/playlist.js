@@ -37,9 +37,7 @@ export async function load(name) {
 /** The rows of a playlist's `entries`, in file order. Rows need the catalogue to show their tracks: without it there are none. */
 export const rowsOf = (entries) => (store.order.length ? playlistRows(entries, (hash) => store.tracks.get(hash)) : []);
 
-/** The row shape of the workbench's playlist pane (lists.js trackRow): line numbers from 1, the artist under the title. */
-export const PLAYLIST_ROW = { number: (t) => t.at + 1, sub: "artist" };
-/** The playlist page's list (rowPane.ts), the same shape: in file order, read-only. */
+/** The playlist page's list (rowPane.ts): line numbers from 1, the artist under the title, in file order, read-only. */
 const PLAYLIST_KIND = pageKind("playlist", "artist", "line", { kind: "own", reorder: false });
 
 // The note for a page without rows, by state. With the catalogue not loaded there are no rows to

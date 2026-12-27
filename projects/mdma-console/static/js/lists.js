@@ -1,10 +1,11 @@
-// Building blocks for lists of music: action menu, track rows, paged list, bulk bar and cards.
+// Building blocks for lists of music: the action menu, the rules of a track row's keys (trackRow.ts draws
+// the rows, on utsikt), the bulk bar, the page builders and the cards.
 // Every click that can change what is heard goes through core's `actions`; nothing here calls a
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
-// exception is a preview row (opts.previews, the playlist workbench), which can always go Back.
+// exception is a preview row (the playlist workbench's), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { setFocusHome, $$, albumHref, artistHref, goToItems, paintToggle, fill, kicker, typing, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, on, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { setFocusHome, $$, albumHref, artistHref, goToItems, fill, kicker, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { restoreTarget } from "./overlays.js";
 import { conflictCurrent, reason } from "./errors.js";
 import { exclusive, loader } from "./flow.js";
@@ -15,74 +16,11 @@ import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSA
 import { art } from "./art.js";
 import { openEditor } from "./editor.js";
 import { bpmText, fmt, songCounts } from "./format.js";
-import { isIdle, isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, coverUrlOf, LIKED, markLabel, markKeyAction, likeView, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
-import { COLUMNS, columnsFor, stepTarget, techLine } from "./trackListLogic.js";
-import { lockAxis, shouldCommit } from "./swipeLogic.js";
+import { isPreviewOf, groupAlbums, trackTitle, placeholderTrack, albumCovers, coverOf, LIKED, markLabel, markKeyAction, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
+import { stepTarget } from "./trackListLogic.js";
 
-const PAGE = 60;
-/** How far a swipe goes before letting go runs the row's quick action, in px: lists.js's rows and trackRow.ts's. */
+/** How far a swipe goes before letting go runs the row's quick action, in px (trackRow.ts). */
 export const SWIPE_THRESHOLD = 96;
-
-/* ============================================================ swipe */
-
-/**
- * Horizontal swipe gesture on `el` (touch). The element follows the finger up to `max` px in
- * direction `dir` ("right" or "left"); letting go past `threshold` px calls onCommit(), a shorter
- * swipe snaps back, and a mostly vertical gesture is a scroll that cancels the swipe.
- * Hooks: onMove(dx, armed) while dragging (dx is the distance in px, always >= 0), and
- * onEnd(moved) after every gesture (moved: dragged more than 8 px).
- */
-export function swipe(el, { dir = "right", threshold, max = 160, onMove, onEnd, onCommit }) {
-  const sign = dir === "left" ? -1 : 1;
-  let x0 = null;
-  let y0 = 0;
-  let dx = 0;
-  let mx = 0;
-  let my = 0;
-  let axis = null;
-  el.addEventListener(
-    "touchstart",
-    (e) => {
-      x0 = e.touches[0].clientX;
-      y0 = e.touches[0].clientY;
-      dx = 0;
-      mx = 0;
-      my = 0;
-      axis = null;
-    },
-    { passive: true },
-  );
-  el.addEventListener(
-    "touchmove",
-    (e) => {
-      if (x0 === null) return;
-      mx = (e.touches[0].clientX - x0) * sign;
-      my = e.touches[0].clientY - y0;
-      axis = lockAxis(axis, mx, my);
-      if (axis === "y") {
-        x0 = null; // a vertical scroll, not a swipe: locked out for the rest of the gesture
-        return;
-      }
-      if (axis === null) return; // too short to tell yet
-      dx = Math.max(0, Math.min(max, mx));
-      el.style.transform = "translateX(" + sign * dx + "px)";
-      if (onMove) onMove(dx, dx >= threshold);
-    },
-    { passive: true },
-  );
-  const end = (commit) => {
-    if (x0 === null) return;
-    x0 = null;
-    el.style.transition = "transform .2s";
-    el.style.transform = "";
-    setTimeout(() => (el.style.transition = ""), 200);
-    const moved = dx > 8;
-    if (onEnd) onEnd(moved);
-    if (commit && shouldCommit(axis, mx, my, threshold) && onCommit) onCommit();
-  };
-  el.addEventListener("touchend", () => end(true));
-  el.addEventListener("touchcancel", () => end(false));
-}
 
 /* ============================================================ track menu */
 
@@ -117,7 +55,7 @@ export const EDIT_KEY = "E";
  * Open the editor (ADR-067) on `track` from `anchor`: the row the key was pressed on, or what a menu was
  * opened at (a row's more button, a row, or something that is not a row). When the editor closes the focus
  * goes back to the same row, or, if `follow` (Esc, Close: a redraw may have replaced it), to its place
- * (as narrowedTracks does). Without a row it goes back to the anchor, if that is still on the page.
+ * (rowHome). Without a row it goes back to the anchor, if that is still on the page.
  */
 export function editFrom(anchor, track) {
   const row = anchor && anchor.closest(".trow");
@@ -318,14 +256,11 @@ export function keyPlace(target, row) {
 }
 
 /**
- * Whether a key pressed at `place` (keyPlace) is the row's: on the row, or on a button inside it (rowNav already
- * counts that as being on the row). Enter and Space on a button press that button, so they stay its own.
+ * Whether a key pressed at `place` (keyPlace) is the row's: on the row, or on a button inside it. Enter and
+ * Space on a button press that button, so they stay its own.
  * @param {"row" | "control" | "outside"} place @param {string} key
  */
 export const ownsKey = (place, key) => place === "row" || (place === "control" && key !== "Enter" && key !== " ");
-
-/** Whether a keydown is the row's (ownsKey, where keyPlace says it was pressed). */
-export const rowOwnsKey = (e, row) => ownsKey(keyPlace(e.target, row), e.key);
 
 /** What a reorderable row answers to besides the row keys (aria-keyshortcuts): Alt+Up / Alt+Down move it a step. */
 export const REORDER_KEYS = "Alt+ArrowUp Alt+ArrowDown";
@@ -333,7 +268,7 @@ const MOVE_STEP = { "Alt+ArrowUp": -1, "Alt+ArrowDown": 1 };
 const REPEAT = { type: "repeat" };
 
 /**
- * What a key does to a track row, from the key's fields alone: one rule for lists.js's DOM rows and trackRow.ts's.
+ * What a key does to a track row (trackRow.ts), from the key's fields alone.
  * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now: its index `at`, and whether it is the
  * list's `last` row; null while it can't), macros (the node's macro marks), deletes (Delete and Backspace are the
  * row's tool: the workbench's Remove).
@@ -428,308 +363,8 @@ export function rowLabel({ title, artist, previews, previewing, playing }) {
 
 /* ============================================================ track row */
 
-/** What the cells of a row show: the console's own formatting, handed to the column registry's text(). trackRow.ts reads it too. */
+/** What the cells of a row show: the console's own formatting, handed to the column registry's text() (trackRow.ts). */
 export const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
-
-/** The cells every row of a list has, as the list's columns (trackListLogic.columnsFor) say. */
-const columnsOf = (opts) => opts.columns || columnsFor("library");
-
-/** `cell` hidden when the list says the column of `id` does not fit (opts.hidden(id), trackList.js). */
-function shown(cell, id, opts) {
-  if (opts.hidden && opts.hidden(id)) cell.hidden = true;
-  return cell;
-}
-
-/** The drag handle cell, first in the row of a list that can be reordered; dimmed while it cannot. */
-function handleCell(reorder) {
-  const on = reorder.enabled();
-  return h("span", { class: "handle" + (on ? "" : " off"), "data-col": "handle", "aria-hidden": "true", title: handleTitle(on, reorder.disabledHint) }, [icon("drag", "sm")]);
-}
-
-/**
- * A playlist line the library could not resolve ({ kind: "unresolved", at, token, reason }), in
- * its place: dimmed, the reason under the usual fallback title, and no actions but opts.end's.
- * With those it can take the focus, so the keyboard reaches them. The cells match a track row's
- * so the desktop columns line up.
- */
-function unavailableRow(t, opts, index) {
-  const title = trackTitle(t);
-  const cells = opts.reorder ? [handleCell(opts.reorder)] : [];
-  for (const c of columnsOf(opts)) {
-    let cell;
-    if (c.id === "num") cell = h("span", { class: "no", "data-col": "num", text: String(opts.number(t)) });
-    else if (c.id === "title") cell = h("div", { style: "min-width:0", "data-col": "title" }, [h("div", { class: "t", title, text: title }), h("div", { class: "m", title: t.reason, text: t.reason })]);
-    else if (c.id === "actions") cell = h("div", { class: "end", "data-col": "actions" }, opts.end ? opts.end(t, index) : []);
-    else cell = h("span", { class: c.id === "art" ? "" : "c", "data-col": c.id });
-    cells.push(shown(cell, c.id, opts));
-  }
-  return h("li", { style: "position:relative" }, [
-    h("div", { class: "trow unavailable", "data-token": t.token, tabindex: opts.end ? "-1" : null, "aria-label": title + ", unavailable. " + t.reason }, cells),
-  ]);
-}
-
-/**
- * One track as <li> (put it in a ul.trows). opts (the "row" shape): columns (trackListLogic: which
- * cells, in order; a first column "num" shows number(t), a playlist's line number or an album's
- * track number, "art" the cover); reorder ({ enabled(), disabledHint }: the first cell is a drag
- * handle, drawn dimmed while it is not enabled; trackList.js makes it work); sub "artist"
- * (default) or "album" under the title; extra(t, i): menu items
- * spliced in after the play, queue and preview items, where `i` is the row's index (a list may hold a track twice).
- * Tap/click or Enter opens the action menu and never plays; Shift+Enter (and the Play now quick button)
- * plays the track now, over whatever plays; Shift+N / Shift+L queue next / last from the keyboard, M likes and
- * Shift+1..9 sets the node's macro marks (a heart and mark chips show what it carries); on phones swipe
- * right past ~96px runs opts.quick ({ label, run(t, i) }), by default Queue last.
- * More opts: end(t, i) -> nodes shown first in the row's button area (an unavailable line gets
- * them too), hidden(id) -> whether the column `id` is hidden for lack of room, and decorate(li, row,
- * t, i), called with every finished row: its <li> and its .trow element (the workbench adds its
- * Delete key and timeline here).
- * opts.previews makes the row a preview row (the workbench's, the one place a click may
- * interrupt playback, and only because it can always go Back): a click or Shift+Up / Shift+Down
- * (which moves to the row above / below) runs previewAction instead of opening the menu (the menu
- * stays on the more button and Enter; Space is the page's play/pause). P runs previewAction on
- * every row. The row of the track being previewed gets an accent bar and a play/pause button, and
- * a click on it pauses or resumes, from the state it was drawn with.
- */
-export function trackRow(t, opts = {}, index = 0) {
-  const li = t.kind === "unresolved" ? unavailableRow(t, opts, index) : resolvedRow(t, opts, index);
-  if (opts.decorate) opts.decorate(li, li.querySelector(".trow"), t, index);
-  return li;
-}
-
-function resolvedRow(t, opts, index) {
-  const now = store.player.now;
-  const current = opts.markCurrent !== false && now === t.hash && !isIdle(store.player);
-  const title = trackTitle(t);
-  const tech = techLine(t, CELL_FMT); // under the title of a compact row
-  const more = h("button", { class: "icon-btn more-btn", "aria-label": actionsLabel(title), "aria-haspopup": "menu", tabindex: "-1" }, [icon("more", "sm")]);
-  // The words of the quick buttons are in .lbl: a narrow list shows only their icons (the title says what they do).
-  const pn = h("button", { class: "qa play-now", title: PLAY_NOW_QUICK.title, "aria-label": PLAY_NOW_QUICK.label, tabindex: "-1" }, [icon("play", "fill sm"), h("span", { class: "lbl", text: PLAY_NOW_QUICK.label })]);
-  const qn = h("button", { class: "qa", title: QUEUE_NEXT_QUICK.title, "aria-label": QUEUE_NEXT_QUICK.label, tabindex: "-1" }, [icon("next-up", "sm"), h("span", { class: "lbl", text: QUEUE_NEXT_QUICK.label })]);
-  const ql = h("button", { class: "qa", title: QUEUE_LAST_QUICK.title, "aria-label": QUEUE_LAST_QUICK.label, tabindex: "-1" }, [icon("plus", "sm"), h("span", { class: "lbl", text: QUEUE_LAST_QUICK.label })]);
-  const heart = h("button", { class: "icon-btn more-btn heart-btn", tabindex: "-1" }, [icon("heart", "sm")]);
-  const mks = h("span", { class: "mks" });
-  const energyCell = h("span", { class: "c num", "data-col": "energy", text: COLUMNS.energy.text(t, CELL_FMT) });
-  const sub = opts.sub === "album" ? t.album || "" : t.artist || "";
-  const cell = (c) => {
-    switch (c.id) {
-      case "num":
-        return h("span", { class: "no", "data-col": "num", text: current ? "▶" : String(opts.number(t)) });
-      case "art": {
-        const a = art(t.album || title, { cover: coverUrlOf(t) });
-        a.setAttribute("data-col", "art");
-        return a;
-      }
-      case "title":
-        return h("div", { style: "min-width:0", "data-col": "title" }, [
-          h("div", { class: "t", title, text: title }),
-          h("div", { class: "m", title: sub }, [sub, tech ? h("span", { class: "tech", text: tech }) : null, mks]),
-          // The quick buttons take no column: they overlay the right end of this cell on hover (app.css .qas).
-          // The preview button leads them and keeps the overlay up while its row previews.
-          h("span", { class: "qas" }, [pv, pn, qn, ql]),
-        ]);
-      case "energy":
-        return energyCell;
-      case "actions":
-        return h("div", { class: "end", "data-col": "actions" }, [...(opts.end ? opts.end(t, index) : []), heart, more]);
-      default: {
-        const text = c.text(t, CELL_FMT);
-        return h("span", { class: "c" + (c.id === "album" ? "" : " num"), "data-col": c.id, title: c.id === "album" ? text : null, text });
-      }
-    }
-  };
-  // What P does on every row, from the state this row is drawn with (previewAction: preview this
-  // track, or pause or resume it when it is the preview). A preview row (opts.previews) also does it
-  // on a click and on Shift+Up/Down; null on any other row, where a click opens the menu.
-  const pa = previewAction(t);
-  const previewing = pa.previewing;
-  const activate = opts.previews ? pa.run : null;
-  const playing = store.player.state === "playing";
-  const pv = previewing ? h("button", { class: "icon-btn more-btn pv-btn on", "aria-label": pa.verb, title: pa.label, tabindex: "-1" }, [icon(pa.icon, "fill sm")]) : null;
-  const row = h(
-    "div",
-    {
-      class: "trow" + (current ? " current" : "") + (previewing ? " previewing" : ""),
-      "data-mid": t.hash,
-      tabindex: "-1", // pagedList makes one row per list the Tab stop (setRove)
-      role: "button",
-      "aria-keyshortcuts": ROW_KEYS + " " + ROW_ACTION_KEYS,
-      "aria-haspopup": activate ? null : "menu",
-      // A preview row: Space on it is the page's play/pause (player.js), as on trackRow.ts's.
-      "data-previews": activate ? "" : null,
-      "aria-label": rowLabel({ title, artist: t.artist, previews: !!activate, previewing, playing }),
-    },
-    [...(opts.reorder ? [handleCell(opts.reorder)] : []), ...columnsOf(opts).map((c) => shown(cell(c), c.id, opts))],
-  );
-  row._preview = activate;
-  if (pv) {
-    pv.addEventListener("click", (e) => {
-      e.stopPropagation();
-      activate();
-    });
-  }
-  // The heart and the chips show what the catalogue says; a "marks" event repaints them in place.
-  // `painted` is what is on screen: the heart and the keys mark or unmark from it, so they do what
-  // the user saw, not what the store holds by the time of the click.
-  let painted = [];
-  const flip = (m) => (painted.includes(m) ? actions.unmark : actions.mark)(t.hash, title, m);
-  row._msync = () => {
-    painted = marksOf(t.hash);
-    const view = likeView(painted.includes(LIKED), title);
-    heart.classList.toggle("on", view.pressed);
-    paintToggle(heart, view);
-    mks.replaceChildren(...painted.filter((m) => m !== LIKED).map((m) => h("span", { class: "mk", text: markLabel(m) })));
-    energyCell.textContent = COLUMNS.energy.text(store.tracks.get(t.hash) || t, CELL_FMT);
-  };
-  row._msync();
-  heart.addEventListener("click", (e) => {
-    e.stopPropagation();
-    flip(LIKED);
-  });
-  const playNow = () => actions.playNow(setOf([t]), title);
-  const queueNext = () => actions.queueNext(setOf([t]), title);
-  const queueLast = () => actions.queueLast(setOf([t]), title);
-  for (const [button, run] of [[pn, playNow], [qn, queueNext], [ql, queueLast]]) {
-    const go = gated(button, run);
-    button.addEventListener("click", (e) => {
-      e.stopPropagation();
-      go();
-    });
-  }
-
-  // A plain tap or click opens the menu, or previews in a preview row. It never plays otherwise.
-  let swiped = false;
-  const open = (e) => {
-    if (e) e.stopPropagation();
-    row.classList.add("sel");
-    // A wide list anchors the menu at the more button; a compact one (a phone, a narrow pane) at the row.
-    trackMenu(row.closest(".tlist.compact") ? row : more, t, opts.extra ? opts.extra(t, index) : null, { onClose: () => row.classList.remove("sel") });
-  };
-  more.addEventListener("click", open);
-  row.addEventListener("click", (e) => {
-    if (swiped) {
-      swiped = false;
-      return;
-    }
-    if (activate) activate();
-    else open(e);
-  });
-  row.addEventListener("keydown", (e) => {
-    // rowKeyAction decides (trackRow.ts asks it too); a move is trackList.js's (its reorder), not this handler's.
-    const key = rowKeyAction(e, { place: keyPlace(e.target, row), previews: !!activate, reorder: null, macros: store.macros });
-    // Esc on a DOM row is rowNav's: it lets go of whatever in the row has the focus.
-    if (!key || key.type === "let-go") return;
-    e.preventDefault();
-    switch (key.type) {
-      case "play-now":
-        playNow();
-        break;
-      case "open":
-        open(e);
-        break;
-      case "preview":
-        pa.run();
-        break;
-      case "edit":
-        editFrom(row, t);
-        break;
-      case "preview-step": {
-        // The next row that is a track: an unavailable line has none to preview.
-        const side = key.step < 0 ? "previousElementSibling" : "nextElementSibling";
-        for (let item = li[side]; item; item = item[side]) {
-          const r = item.querySelector(".trow[data-mid]");
-          if (r) {
-            r.focus();
-            r._preview();
-            break;
-          }
-        }
-        break;
-      }
-      case "queue":
-        if (key.which === "next") queueNext();
-        else queueLast();
-        break;
-      case "mark":
-        flip(key.mark);
-        break;
-      // "repeat": a held key that plays, previews, edits or marks is taken, and does nothing again.
-    }
-  });
-
-  // Phones: swipe right past the threshold runs the quick action. A short swipe snaps back and a
-  // mostly vertical gesture is a scroll, which cancels the swipe.
-  // quick.dir "left" swipes the other way (Up next removes that way); quick.icon names the hint's icon.
-  const quick = opts.quick || { label: "Queue last", run: queueLast };
-  const dir = quick.dir || "right";
-  const li = h("li", { style: "position:relative" }, [h("div", { class: "swipe" + (dir === "left" ? " left" : ""), "aria-hidden": "true" }, [icon(quick.icon || "plus", "sm"), quick.label]), row]);
-  const hint = li.firstChild;
-  swipe(row, {
-    dir,
-    threshold: SWIPE_THRESHOLD,
-    onMove: (dx, armed) => {
-      hint.style.opacity = dx > 8 ? "1" : "0";
-      hint.classList.toggle("armed", armed);
-    },
-    onEnd: (moved) => {
-      setTimeout(() => (hint.style.opacity = "0"), 200);
-      if (moved) {
-        swiped = true; // swallow the click some browsers fire after a swipe
-        setTimeout(() => (swiped = false), 400);
-      }
-    },
-    onCommit: () => quick.run(t, index),
-  });
-  return li;
-}
-
-/* ============================================================ paged list */
-
-/**
- * Render `tracks` into `container` as a ul.trows, 60 rows at a time; the next page loads when the
- * "load more" sentinel comes near the viewport. opts go to trackRow, plus opts.initial (rows to
- * render first, to keep a scroll position across a re-render). Returns { count(), destroy() }.
- */
-export function pagedList(container, tracks, opts = {}) {
-  const ul = h("ul", { class: "trows" });
-  ownLists.add(ul); // its Tab stop is setRove's to keep; an utsikt list draws its own (trackRow.ts)
-  const more = h("div", { class: "loadmore" });
-  container.appendChild(ul);
-  container.appendChild(more);
-  let shown = 0;
-  let io = null;
-  const page = (n) => {
-    const end = Math.min(tracks.length, shown + n);
-    for (let i = shown; i < end; i++) ul.appendChild(trackRow(tracks[i], opts, i));
-    shown = end;
-    if (!ul._rove) {
-      const r = ul.querySelector(NAV);
-      if (r) setRove(r); // a list starts with its first row as the Tab stop
-    }
-    more.textContent = shown < tracks.length ? "Showing " + shown + " of " + tracks.length + " · loading more…" : plural(tracks.length, "track");
-  };
-  page(Math.max(PAGE, opts.initial || 0));
-  if (shown < tracks.length && "IntersectionObserver" in window) {
-    io = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((en) => en.isIntersecting)) return;
-        page(PAGE);
-        if (shown >= tracks.length) {
-          io.disconnect();
-        } else {
-          // Still near the viewport after adding rows? Observing again reports it afresh.
-          io.unobserve(more);
-          io.observe(more);
-        }
-      },
-      { rootMargin: "600px" },
-    );
-    io.observe(more);
-  }
-  return {
-    count: () => shown,
-    destroy: () => io && io.disconnect(),
-  };
-}
 
 /* ============================================================ bulk bar */
 
@@ -831,9 +466,6 @@ export const linkBtn = (href, iconId, label, cls = "ghost", attrs = {}) => h("a"
 /** Set aria-pressed on each of `buttons` to what `isOn(button, index)` says. */
 export const pressOnly = (buttons, isOn) => buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(isOn(b, i))));
 
-/** Add `keys` to the aria-keyshortcuts of `el` (the row navigation keys lists.js gave it stay). */
-export const addKeys = (el, keys) => el.setAttribute("aria-keyshortcuts", [el.getAttribute("aria-keyshortcuts"), keys].filter(Boolean).join(" "));
-
 /** A row's title cell: the title and, under it, a small `sub` (text or a node). `keepSmall` keeps the sub line small on narrow screens too. */
 export const titleCell = (title, sub, { keepSmall = false } = {}) => h("span", { class: "ttl" + (keepSmall ? " keep-small" : "") }, [title, sub ? h("small", {}, [sub]) : null]);
 
@@ -878,7 +510,7 @@ export const holding = (el) => {
   };
 };
 
-/* ============================================================ keyboard row navigation */
+/* ============================================================ row keys */
 
 /** What every track row answers to for moving between rows (aria-keyshortcuts). */
 export const ROW_KEYS = "ArrowUp ArrowDown j k Home End g Shift+G";
@@ -900,7 +532,7 @@ export const PAGE_KEYS = "PageUp PageDown";
  * Where a row key moves the focus along its list, from the key's fields alone: a step (-1 up, 1 down:
  * the arrows, j / k ignoring case), one of its ends ("first": Home, g; "last": End, G, vim's end), or a
  * page ("page-up", "page-down": PageUp, PageDown). Null for any other key, and for one with Ctrl, Alt,
- * Meta or AltGr, or with Shift but on G. One rule for rowNav's DOM rows and trackRow.ts's.
+ * Meta or AltGr, or with Shift but on G.
  * @param {import("./keys.js").KeyLike} e @returns {1 | -1 | "first" | "last" | "page-up" | "page-down" | null}
  */
 export function rowStepAction(e) {
@@ -914,94 +546,19 @@ export function rowStepAction(e) {
 
 /** Rows that can take the focus: track rows, and unavailable lines that have buttons. A row with no actions has no tabindex. */
 const NAV = ".trow[tabindex]";
-const shownRows = (scope) => $$(NAV, scope).filter((r) => r.offsetParent !== null);
-const isShown = (el) => !!el && el.isConnected && el.offsetParent !== null;
 
-/**
- * Roving tabindex: a ul.trows has exactly one row in the Tab order (tabindex 0), the rest are -1,
- * so Tab passes through a list in one stop and comes back to the row it left. `row` becomes it.
- */
-export function setRove(row) {
-  const ul = row.closest("ul.trows");
-  if (!ul) return;
-  if (ul._rove && ul._rove !== row) ul._rove.setAttribute("tabindex", "-1");
-  row.setAttribute("tabindex", "0");
-  ul._rove = row;
-}
-
-/** The ul.trows that pagedList made: the lists whose rows setRove may write on. An utsikt list draws its own tabindex. */
-const ownLists = new WeakSet();
-
-/** The list the focus was last in: where j/k/g/G begin from the bare page. */
-let lastList = null;
-
-const focusRowEl = (r) => {
-  r.focus({ preventScroll: true });
-  r.scrollIntoView({ block: "nearest" });
-};
-
-/**
- * Row keys for the DOM rows (rowStepAction says what a key does). From a row, Up/Down and j/k step along
- * its list, Home/End and g/G go to its ends, and Esc lets go of it. An utsikt row (trackRow.ts) steps by
- * its own action and its draw's focus, and utsikt stops the key's default, so only its Esc and the bare
- * page's keys come here. From the bare page (nothing has the focus) only j, k, g and G
- * enter a list (the arrows and Home/End stay the browser's, to scroll): the one last used, else the
- * first shown, j/k at its roving row. j and k ignore case; g and G do not (vim: G is the end).
- * Tab, h and l are not taken: Tab moves between lists natively (Left/Right beat
- * steps). A key a row or the page already handled (defaultPrevented), one with Ctrl, Alt, Meta or AltGr
- * (keys.js noModifiers: row keys are shortcuts, not typed characters), and any key while typing, are left alone. The row's own keys (M, N, L, P, Delete ...) are theirs.
- */
-function rowNav(e) {
-  if (e.defaultPrevented || typing()) return;
-  const a = document.activeElement;
-  const cur = a && a.closest(NAV);
-  if (a && a !== document.body && !cur) return; // a button, link or other control has the keys
-  if (e.key === "Escape") {
-    if (cur && noModifiers(e) && !e.shiftKey) a.blur(); // whatever in the row has the focus (a button too), not only the row
-    return;
-  }
-  const by = rowStepAction(e); // the one guard for steps: no modifier but Shift on G
-  // A page is the utsikt rows' alone: a DOM list leaves PageUp and PageDown to the browser, to scroll.
-  if (by === null || by === "page-up" || by === "page-down") return;
-  if (!cur && !(e.key.toLowerCase() in VI_STEP || e.key === "g" || e.key === "G")) return;
-  const step = typeof by === "number" ? by : 0;
-  const list = cur ? cur.closest("ul.trows") : isShown(lastList) && shownRows(lastList).length ? lastList : $$("ul.trows").find((u) => isShown(u) && shownRows(u).length);
-  if (!list) return;
-  const rows = shownRows(list);
-  const last = rows.length - 1;
-  let to;
-  // From the bare page, the list's Tab stop as drawn (rowRove reads it the same way), whoever drew it.
-  const stop = rows.find((r) => r.getAttribute("tabindex") === "0");
-  if (step) to = cur ? rows[Math.max(0, Math.min(last, rows.indexOf(cur) + step))] : stop || rows[0];
-  else to = by === "first" ? rows[0] : rows[last];
-  if (!to) return;
-  e.preventDefault();
-  focusRowEl(to);
-}
-
-/** Repaint hearts and chips on every mark change, and wire row keyboard navigation. app.js calls it. */
+/** Where a closing menu or the editor gives the focus back to (rowHome, rowAnchor). app.js calls it. */
 export function init() {
-  on("marks", () => $$("[data-mid]").forEach((e) => e._msync && e._msync()));
   setFocusHome(rowHome, rowAnchor);
-  document.addEventListener("keydown", rowNav);
-  document.addEventListener("focusin", (e) => {
-    const r = e.target.closest && e.target.closest(NAV);
-    if (!r) return;
-    lastList = r.closest("ul.trows");
-    if (ownLists.has(lastList)) setRove(r); // an utsikt list's rows say it themselves (row-focus)
-  });
 }
 
-/* ============================================================ row places (for trackList.js narrowedTracks, which keeps focus across redraws) */
+/* ============================================================ row places (where the focus goes back to after a redraw) */
 
 /** What a row is: its track's hash, or for an unavailable line its token (the two cannot collide). */
 const rowKey = (r) => (r.dataset.mid !== undefined ? "track:" + r.dataset.mid : "token:" + r.dataset.token);
 
 /** The focusable rows of `key` drawn in `region`, in order (a list may hold a track twice). */
-export const rowsOfKey = (region, key) => $$(NAV, region).filter((r) => rowKey(r) === key);
-
-/** The row of `region` whose list index is `at` (the data-at trackList.js puts on every <li>), or null. */
-export const rowAt = (region, at) => region.querySelector('li[data-at="' + at + '"] .trow');
+const rowsOfKey = (region, key) => $$(NAV, region).filter((r) => rowKey(r) === key);
 
 /** Which row of `region` is `row`: { key, nth } (the nth row of that key), or null if it is not in it. */
 function rowPlace(region, row) {
@@ -1012,7 +569,7 @@ function rowPlace(region, row) {
 
 /**
  * The home of `row` in `region`: a function giving the row itself while it is on the page, else the row now in
- * its place (same key, same nth, as narrowedTracks follows it), else null. A null row has no home.
+ * its place (same key, same nth), else null. A null row has no home.
  */
 export function rowHomeIn(row, region) {
   const place = row && region ? rowPlace(region, row) : null;
@@ -1047,15 +604,6 @@ export function anchorIn(opener, home) {
 
 /** anchorIn for an opener in a row: core.js openMenu asks it. */
 export const rowAnchor = (opener) => anchorIn(opener, rowHome(opener));
-
-/** The row of `region` that has the focus or a control in it (the heart, the more button), or null: what a redraw gives the focus back to. */
-export const focusedRow = (region) => region.querySelector(".trow:focus-within");
-
-/** Which row of `region` has the focus, or null. */
-export const rowFocus = (region) => rowPlace(region, document.activeElement && document.activeElement.closest(NAV));
-
-/** Which row of `region` is in the Tab order (the roving one), or null. */
-export const rowRove = (region) => rowPlace(region, region.querySelector(NAV + '[tabindex="0"]'));
 
 /* ============================================================ cards */
 

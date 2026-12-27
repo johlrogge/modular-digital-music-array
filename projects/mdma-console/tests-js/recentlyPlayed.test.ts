@@ -41,6 +41,7 @@ function mounted(first: Source) {
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
     load: (op) => loads.push(op),
   });
   const frame = () => {

@@ -212,6 +212,26 @@ test("a grid tab draws its notes by the same rule as the Tracks tab: a failed se
   ]);
 });
 
+test("a grid tab drawn anew for a new catalogue keeps the page's scroll; a new search starts from where the page is", async () => {
+  await go("#/library/artists");
+  const w = (globalThis as unknown as { window: { scrollY: number; scrollTo: (x: number, y: number) => void } }).window;
+  const kept = w.scrollTo;
+  const scrolls: number[] = [];
+  w.scrollTo = (_x, y) => void scrolls.push(y);
+  try {
+    w.scrollY = 900;
+    const grid = viewRoot.querySelector(".grid");
+    await catalogued([...FOUR, track("sha256:e", "Echo", 5)]);
+    const redrawn = [viewRoot.querySelector(".grid") !== grid, viewRoot.querySelectorAll(".grid .card").length, [...scrolls]];
+    scrolls.splice(0);
+    await searched("gridscroll", { status: 200, body: { tracks: [A], playlists: [] } });
+    assertEquals([redrawn, scrolls], [[true, 1, [900]], []]);
+  } finally {
+    w.scrollTo = kept;
+    w.scrollY = 0;
+  }
+});
+
 Deno.test("the library's note: a failed search first, then no catalogue, then nothing shown, the filters' when any are on", () => {
   const shown = { failed: null, catalogue: true, shown: 3, filters: 0 };
   assertEquals(

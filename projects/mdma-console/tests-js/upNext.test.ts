@@ -375,6 +375,7 @@ Deno.test("a menu that fails to open is reported, and its row is not left open",
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
   });
   flush();
   const row = box.querySelectorAll(".trow")[1]!;
@@ -414,6 +415,7 @@ function mounted(queue: string[], rem = REM) {
     storage: { get: () => null, set: () => {} },
     remPx: () => rem,
     sort: () => {},
+    lists: { add: () => () => {} },
   });
   /** Runs the frames asked for, the observers telling what they see after each, until none is asked for. */
   const frame = () => {
@@ -685,6 +687,7 @@ function viewMounted(queue: string[]) {
     storage: { get: () => null, set: (k, v) => kept.push([k, v]) },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
     clearNarrowing: () => asked.push("clear narrowing"),
   });
   const frame = () => {

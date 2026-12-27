@@ -76,7 +76,7 @@ export function libUpdate(state: State, action: LibAction): Step<State, LibEffec
       case "menu":
         return [{ ...e, extra: [addEntry(e.track), ...e.extra] }];
     }
-    return [e as LibEffect];
+    return [e];
   });
   return { state: step.state, effects };
 }
@@ -106,13 +106,13 @@ export type PlState = State & { readonly cursor: Cursor; readonly kept: number |
 
 /**
  * The playlist pane's own actions: the page's cursor, fed on each change of it; the focus put back after an edit
- * on the first line shown at `at` or after it, which selects that line (`follow`) or keeps the cursor; and its
- * menu's Remove of the line at `at` of the items it was opened on (`expect`), which a new snapshot under the open
- * menu makes stale.
+ * on the first line shown at `at` or after it, which selects that line (`follow`) or keeps the cursor, with whether
+ * the focus is on a line's row itself as it is asked (`onRow`, not on a button in it); and its menu's Remove of the
+ * line at `at` of the items it was opened on (`expect`), which a new snapshot under the open menu makes stale.
  */
 export type PlOwn =
   | { readonly type: "cursor"; readonly cursor: Cursor }
-  | { readonly type: "refocus"; readonly at: number; readonly follow: boolean }
+  | { readonly type: "refocus"; readonly at: number; readonly follow: boolean; readonly onRow: boolean }
   | { readonly type: "remove-line"; readonly expect: readonly ListItem[]; readonly at: number };
 
 export type PlAction = Action | PlOwn;
@@ -146,7 +146,7 @@ function plOwned(s: PlState, e: ListEffect): PlEffect[] {
     case "menu":
       return [{ ...e, extra: [removeEntry(s.items, e.at), ...e.extra] }];
   }
-  return [e as PlEffect];
+  return [e];
 }
 
 /** The cursor at `next` in `state`, and the page told (ADR-062 §2's rules are cursorLogic.js's). */
@@ -172,7 +172,10 @@ export function plUpdate(state: PlState, action: PlAction): Step<PlState, PlEffe
       const step = update(state, { type: "focus-at", at: action.at, ask: true });
       const landed = step.state.asked === state.asked || step.state.stepped === null ? -1 : atOfKey(step.state, step.state.stepped);
       if (action.follow && landed >= 0) return moved({ ...step.state, kept: null }, followFocus(state.cursor, landed), false);
-      return { state: { ...step.state, kept: action.follow ? null : step.state.asked }, effects: [] };
+      // The hold waits for the asked line's focus event; a row that has the focus already and stays the Tab stop
+      // keeps its node, so its focus() gives none, and a hold would swallow the next Tab onto it instead.
+      const stays = action.onRow && step.state.stepped !== null && step.state.stepped === state.tabStop;
+      return { state: { ...step.state, kept: action.follow || stays ? null : step.state.asked }, effects: [] };
     }
     case "remove-line":
       return { state, effects: action.expect === state.items ? [{ type: "remove", at: action.at }] : [] };
