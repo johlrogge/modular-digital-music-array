@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 needs: [260, 261, utsikt#12]
 roadmap: console-utsikt
 ---
