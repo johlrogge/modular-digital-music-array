@@ -160,3 +160,17 @@ Every step today runs on one thread. Parallel paths exist for steps 4 and 9–11
 - **Paused counts as idle.** A DJ paused between tracks gets full-speed ingest. This is already decided in `playback_probe`; confirm it suits ingest too.
 - **What to ask the beta tester.** It is the deciding evidence for the other ~50 s.
 - **`-8` versus a lower level** (ADR-037 decision 2), if the encode still dominates after B.
+
+---
+
+### As built (briefs A and B, feature/ingest-speed)
+
+- **One phase recorder.** `lossless_encoder::PhaseRecorder` (`components/lossless_encoder/src/phase_recorder.rs`) is take_store's `PhaseClock`, moved: it times each phase on a `retry::Clock`, overlapping phases each from their own start, and keeps the budget at both points (`budget_at(BudgetPoint)`). take_store maps its phases to `PhaseTiming` with the bytes as before (`timings_of`); its tests are unchanged in what they check. `CpuBudget` displays as `quiet -j1` or `full -j<n>`.
+- **The worker's notes.** `convert_job` calls `encode_observed` with a recorder on the wall clock. The worker notes a `WorkerNote` (`conversion.rs`), logged as one INFO line each:
+  - `Ingest job started file=… queued_ms=… attempt=…`: the wait since the job was queued (`Job.queued_at`, set by `Job::new`; retry waits included), and which try;
+  - `Ingest encode file=… outcome=verified|refused|environment error encode_budget=… checks_budget=… phases=read_source=…ms hash_source=…ms …`, also for a refusal (the phases it got to, `not asked` for a budget never asked);
+  - `encode_budget_ms=… checks_budget_ms=…` on the encode line: what each ask for the budget took. The asks are in no phase (the observer's `asking` comes just before each, `PhaseRecorder::budget_took` times it). An unreachable playback service costs about 2 s per ask, about 4 s per file, and the ingest is then Quiet anyway; these fields show it (reviewer's finding);
+  - the existing end lines gained `took_ms`, the job's time from start to end.
+  Tests see the notes through a test hook rather than a captured subscriber: tracing's per-callsite interest cache made a captured `with_default` subscriber miss lines when other tests' worker threads hit the same callsites (it failed 2 runs in 7).
+- **The budget.** `LibraryService` gives the conversion encoder the identity lane's `Arc<dyn PlaybackVerdicts>` (`ConversionConfig::paced_by`, from `IdentityLaneConfig::verdicts`). The mapping is the library's own, `ingest_budget` in `conversion.rs` (Joakim, Ludwig 1472): Idle is `CpuBudget::full()` (cores−1), Playing is Full with at most 2 threads, Unreachable is Quiet. `Verdict::budget` is unchanged (mdma-usb keeps quiet while playing). Asked by the encoder at its two points only; one job at a time.
+- **Departures from the design.** Playing gets `-j2`, not Quiet (Ludwig 1472). The worker's tests run with the lane's `FixedVerdict::Idle`, so every conversion test now encodes with a full budget.

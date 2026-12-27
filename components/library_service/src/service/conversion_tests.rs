@@ -2,14 +2,15 @@
 //! generated AIFF files (`audio-fixtures`), through a service on an in-process ACID
 //! server.
 
-use super::conversion::{Job, JobEnd};
-use super::tests::{new_acid, service_over, AcidAddrs, AcidGuard};
+use super::conversion::{EncodeOutcome, Job, JobEnd, WorkerNote};
+use super::tests::{new_acid, service_over, service_over_lane, AcidAddrs, AcidGuard};
 use super::*;
 use audio_fixtures::testkit::id3::{self, Id3Version};
 use audio_fixtures::testkit::{list_info_payload, AiffBuilder, Codec, WavBuilder, WavFormat};
 use library_ipc_protocol::{ConversionState, IngestWarning};
-use lossless_encoder::Encoder;
+use lossless_encoder::{CpuBudget, Encoder};
 use music_facts::{FactSource, MusicFormat, OpenMusicValue};
+use playback_probe::Verdict;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
 
@@ -42,9 +43,14 @@ struct Rig {
 
 impl Rig {
     fn new(config: ConversionConfig) -> Rig {
+        Self::with_lane(config, IdentityLaneConfig::for_tests())
+    }
+
+    /// A rig whose identity lane, and so the library's playback verdict, is `lane`.
+    fn with_lane(config: ConversionConfig, lane: IdentityLaneConfig) -> Rig {
         let music = tempfile::tempdir().unwrap();
         let (acid, addrs) = new_acid();
-        let service = service_over(music.path(), &addrs, config);
+        let service = service_over_lane(music.path(), &addrs, config, lane);
         Rig {
             service,
             music,
@@ -1789,4 +1795,197 @@ fn files_asked_to_ingest_resume_after_a_restart_and_the_rest_are_left_alone() {
     wait_for("both to be tracks", || service.tracks_count() == 2);
     assert!(idle_aiff.exists(), "an AIFF nobody asked for is left");
     assert!(inbox.join("song.mp3").exists());
+}
+
+// --- the phase log and the budget of an ingest (#289) ----------------------------
+
+/// A `flac` that writes down its arguments, one line per run, then is the real `flac`.
+fn recording_flac(dir: &Path) -> (PathBuf, PathBuf) {
+    let log = dir.join("argv.log");
+    let script = lossless_encoder::testing::script(
+        dir,
+        &format!("echo \"$*\" >> '{}'\nexec flac \"$@\"", log.display()),
+    );
+    (script, log)
+}
+
+/// A rig whose library hears `verdict` from playback and whose `flac` writes down its arguments
+/// (the path), with what the worker noted (the notes, in order).
+struct Heard {
+    rig: Rig,
+    argv: PathBuf,
+    notes: Arc<Mutex<Vec<WorkerNote>>>,
+    _tools: tempfile::TempDir,
+}
+
+impl Heard {
+    fn new(verdict: Verdict) -> Heard {
+        use super::identity_lane::test_support::{FixedVerdict, VirtualClock};
+        let tools = tempfile::tempdir().unwrap();
+        let (flac, argv) = recording_flac(tools.path());
+        let lane = IdentityLaneConfig::fake(
+            Arc::new(FixedVerdict::new(verdict)),
+            Arc::new(VirtualClock::default()),
+        );
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let mut config = config().with_encoder(Encoder::with_flac_binary(flac));
+        let heard = Arc::clone(&notes);
+        config.notes = Some(Box::new(move |note: &WorkerNote| {
+            heard.lock().unwrap().push(note.clone())
+        }));
+        Heard {
+            rig: Rig::with_lane(config, lane),
+            argv,
+            notes,
+            _tools: tools,
+        }
+    }
+
+    /// Run `job` on this thread, as the worker does, and answer what it noted.
+    fn run(&self, job: Job) -> Vec<WorkerNote> {
+        self.rig.service.run_conversion_job(job);
+        self.notes.lock().unwrap().clone()
+    }
+
+    fn job(&self, name: &str) -> Job {
+        Job::new(self.rig.inbox().join(name), Some(client()), Vec::new())
+    }
+
+    /// The arguments of each `flac` encode (not the rebuilds); none when `flac` never ran.
+    fn encodes(&self) -> Vec<String> {
+        let runs = match std::fs::read_to_string(&self.argv) {
+            Ok(runs) => runs,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => panic!("{e}"),
+        };
+        runs.lines()
+            .filter(|l| l.starts_with("-8"))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// The phases of an `Encoded` note, by name.
+fn phase_names(phases: &[(lossless_encoder::Phase, Duration)]) -> Vec<&'static str> {
+    phases.iter().map(|(p, _)| p.name()).collect()
+}
+
+#[test]
+fn the_worker_notes_when_a_job_starts_with_its_queue_wait_then_each_phase_of_its_encode() {
+    let heard = Heard::new(Verdict::Idle);
+    let source = heard.rig.put("a.aiff", &tagged_aiff());
+    let queued_at = Instant::now() - Duration::from_secs(5);
+
+    let notes = heard.run(heard.job("a.aiff").queued_at(queued_at));
+
+    let [WorkerNote::JobStarted {
+        file,
+        queued,
+        attempt,
+    }, WorkerNote::Encoded {
+        file: encoded_file,
+        outcome,
+        phases,
+        ..
+    }] = notes.as_slice()
+    else {
+        panic!("a start, then an encode: {notes:?}");
+    };
+    assert_eq!(file, &source);
+    assert!(*queued >= Duration::from_secs(5), "{queued:?}");
+    assert_eq!(*attempt, 1);
+    assert_eq!(encoded_file, &source);
+    assert_eq!(*outcome, EncodeOutcome::Verified);
+    assert_eq!(
+        phase_names(phases),
+        lossless_encoder::Phase::ALL
+            .iter()
+            .map(|p| p.name())
+            .collect::<Vec<_>>()
+    );
+    // It ran to the end: the job is stored.
+    assert!(done_hash(&heard.rig, "a.aiff").is_some());
+}
+
+#[test]
+fn a_refused_encode_notes_the_phases_it_got_to_and_no_budget() {
+    let heard = Heard::new(Verdict::Idle);
+    // Float audio: refused when its header is read, before the encoder asks for a budget.
+    heard.rig.put(
+        "f.aiff",
+        &AiffBuilder::new().frames(2_000).aifc(Codec::Fl32).build(),
+    );
+    let notes = heard.run(heard.job("f.aiff"));
+    let Some(WorkerNote::Encoded {
+        outcome,
+        encode_budget,
+        encode_budget_took,
+        checks_budget,
+        checks_budget_took,
+        phases,
+        ..
+    }) = notes.last()
+    else {
+        panic!("{notes:?}");
+    };
+    assert_eq!(*outcome, EncodeOutcome::Refused);
+    assert_eq!(phase_names(phases), ["read_source"]);
+    assert_eq!((*encode_budget, *checks_budget), (None, None));
+    assert_eq!((*encode_budget_took, *checks_budget_took), (None, None));
+    assert_eq!(heard.encodes(), Vec::<String>::new());
+}
+
+fn full(threads: usize) -> CpuBudget {
+    CpuBudget::Full {
+        threads: std::num::NonZeroUsize::new(threads).unwrap(),
+    }
+}
+
+/// Every core but one, at least one: what an idle node gives an encode.
+fn all_but_one_core() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .saturating_sub(1)
+        .max(1)
+}
+
+#[rstest::rstest]
+#[case::idle(Verdict::Idle, full(all_but_one_core()))]
+#[case::playing(Verdict::Playing, full(all_but_one_core().min(2)))]
+#[case::unreachable(Verdict::Unreachable, CpuBudget::Quiet)]
+fn the_encode_and_the_checks_take_the_budget_of_the_playback_verdict(
+    #[case] verdict: Verdict,
+    #[case] budget: CpuBudget,
+) {
+    let heard = Heard::new(verdict);
+    heard.rig.put("a.aiff", &tagged_aiff());
+    let notes = heard.run(heard.job("a.aiff"));
+
+    // What `flac` was run with.
+    let encodes = heard.encodes();
+    assert_eq!(encodes.len(), 1, "one encode: {encodes:?}");
+    let threads = format!("-8 -j{} ", budget.threads());
+    assert!(encodes[0].starts_with(&threads), "{threads}: {encodes:?}");
+    // What the encoder was told at both points: the checks run in parallel when full.
+    let Some(WorkerNote::Encoded {
+        outcome,
+        encode_budget,
+        encode_budget_took,
+        checks_budget,
+        checks_budget_took,
+        ..
+    }) = notes.last()
+    else {
+        panic!("{notes:?}");
+    };
+    assert_eq!(*outcome, EncodeOutcome::Verified);
+    assert_eq!(
+        (*encode_budget, *checks_budget),
+        (Some(budget), Some(budget))
+    );
+    // Both asks were timed (a fixed verdict answers at once; the encoder's tests time a slow one).
+    assert!(
+        encode_budget_took.is_some() && checks_budget_took.is_some(),
+        "{notes:?}"
+    );
 }
