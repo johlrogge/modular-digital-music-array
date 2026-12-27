@@ -5,7 +5,8 @@
 // mark is made, so nothing is written on the node. The catalogues are the library measurement's
 // (libraryPlan.ts lengths, syntheticCatalogue); the stats, table and comparison every harness's (results.ts).
 import { type Catalogue, type Hash, type Length, lengths } from "./libraryPlan.ts";
-import { compare as compareOf, type Judge, type Result, sampleName as sampleNameOf, type Series, table as tableOf } from "./results.ts";
+import type { ReadOnlyResult } from "./runKit.ts";
+import { compare as compareOf, type Judge, sampleName as sampleNameOf, type Series, table as tableOf } from "./results.ts";
 
 export { BUDGET_MS, RUNS, summarize, WARMUPS } from "./results.ts";
 
@@ -135,10 +136,7 @@ export interface WorkbenchSeries extends Series<Target, Scenario> {
 }
 
 /** One run, as saved: the samples, the node's own track count, and what the served data is. */
-export interface WorkbenchResult extends Result<WorkbenchSeries> {
-  realTracks: number;
-  synthetic: string;
-}
+export type WorkbenchResult = ReadOnlyResult<WorkbenchSeries>;
 
 /** How its results read: the workbench's own, every scenario but the first draw held to the frame budget, scroll and End to it alone, paired by catalogue and playlist. */
 const JUDGE: Judge<WorkbenchSeries> = {
