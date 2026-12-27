@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: low priority by its own text, untouched.
 ---
 
 # playlist rm fails on a playlist file that isn't valid UTF-8

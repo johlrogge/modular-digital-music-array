@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: superseded by the laptop serial console on ttyAMA10 (#186, runbook).
 ---
 
 # Always-on serial console: stage2's GPIO UART logged by prod over USB

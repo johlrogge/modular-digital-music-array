@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: an idea waiting for a design; not scheduled.
 ---
 
 # Recordings: merge Tascam dual-level takes to recover clipped peaks

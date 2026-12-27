@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the content-addressed blob store means paths aren't replaced; same-audio duplicates are merged by dedup.
 ---
 
 # Library keeps stale fact records when a file at a known FilePath is replaced

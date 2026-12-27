@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: covered by #274 and #262 (keyed utsikt rows keep focus).
 ---
 
 # Console panes redraw on every track change and lose focus

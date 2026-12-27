@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish or refactor, untouched since November.
 ---
 
 # dedup: show every ItemId of a group member in the confirmation listing

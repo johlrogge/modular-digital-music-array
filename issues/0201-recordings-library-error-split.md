@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: untouched; comes back with recordings feedback.
 ---
 
 # Recordings Library error: split "refused" from "unreachable"

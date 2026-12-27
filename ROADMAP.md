@@ -4,7 +4,7 @@
 
 > **Current focus (2026-12-10):** Priority 20, MDMA is the master (the rekordbox exit), with the Virtual CDJ (Priority 13) as the end goal. Sections dated before December are partly stale; the statuses of Priorities 15–19 are not re-verified in this update.
 
-## Where We Are
+## Where We Are {#where-we-are}
 
 **Milestone 1 Part 1 (Pi Provisioning): COMPLETE**
 
@@ -26,7 +26,7 @@ All services behind the gateway. Only port 5555 exposed. void-packages as single
 
 ---
 
-## The Vision
+## The Vision {#the-vision}
 
 **A continuous hi-fi stream that brings people together through music.**
 
@@ -49,7 +49,7 @@ Always output at the iFi DAC's maximum supported rate (probe at startup — like
 
 ---
 
-## Before Beta
+## Before Beta {#before-beta}
 
 The following must work reliably before inviting beta testers onto the system.
 
@@ -117,7 +117,7 @@ This should happen before inviting other users onto the system.
 
 ---
 
-## Active Priorities
+## Active Priorities {#active-priorities}
 
 ### 20. MDMA Is the Master: the Rekordbox Exit (current focus, 2026-12-10)
 
@@ -424,7 +424,7 @@ User-authored metadata written as facts through ACID:
 
 ---
 
-## Post-Beta: Party Modes (placeholder — needs design discussion)
+## Post-Beta: Party Modes (placeholder — needs design discussion) {#post-beta-party-modes}
 
 See `documents/vision/The_Art_of_Shared_Listening_-_Party_Modes_Marketing_Copy.md` for initial thinking.
 
@@ -444,7 +444,7 @@ scoping work.
 
 ---
 
-## Future Clients
+## Future Clients {#future-clients}
 
 Ordered by complexity — simplest ships first.
 
@@ -480,7 +480,7 @@ The web library should display cover art for tracks. This is a good case for fac
 
 ---
 
-## What to Defer
+## What to Defer {#what-to-defer}
 
 - Manual DJ mixing (MIDI, crossfader) — after queue + virtual decks proven
 - MDMA-101 hardware — long-term; design data model to accommodate it
@@ -502,7 +502,7 @@ The web library should display cover art for tracks. This is a good case for fac
 
 ---
 
-## Active Service Architecture
+## Active Service Architecture {#active-service-architecture}
 
 ```
 stainless_facts    = Generic fact stream operations (crate, mandatory access layer)
@@ -543,7 +543,7 @@ event_protocol     = Pub/sub event types + topic-prefixed wire format
 
 ---
 
-## Development Workflow
+## Development Workflow {#development-workflow}
 
 ```bash
 # Cross-compile and deploy playback to Pi
@@ -568,7 +568,7 @@ Two external ports: 5555 (gateway) and 5556 (events). No per-service TCP ports e
 
 ---
 
-## Strategic Principles
+## Strategic Principles {#strategic-principles}
 
 - **Deploy First:** Code runs on live hardware within minutes of being written
 - **stainless_facts is the access layer:** Never parse or write JSONL directly
@@ -579,7 +579,7 @@ Two external ports: 5555 (gateway) and 5556 (events). No per-service TCP ports e
 
 ---
 
-## Completed Priorities
+## Completed Priorities {#completed-priorities}
 
 ### ~~1. Hi-Res Resampler~~ — COMPLETE
 
@@ -821,7 +821,7 @@ Unix pipes.
 
 ---
 
-## Update History
+## Update History {#update-history}
 
 - **2026-12-10:** Re-prioritised around Joakim's flow (import → rekordbox analysis → USB → CDJ): MDMA becomes the master and the Virtual CDJ the end goal. New Priority 20: M1 stick into MDMA collecting everything (every pdb field, My Tags, every key notation, metadata first, audio only for tracks the library lacks, `--unanalysed` export); M2 musical time (micro-BPM fixed point, beat-anchored cues, ADR-059); M3 metadata editing, single and bulk, CLI items from args or stdin (ADR-058); M4 overview waveform with skip points and a full-width zoomable beatgrid editor; M5 stick audio for new nodes; M6 final USB from the node with history kept and rekordbox-stick conversion; M7 beat grids without rekordbox (aubio, measured first); M8 Virtual CDJ, gated on a solid roundtrip (ADR-060); M9 track structure and set roles generating hot cues (ADR-061). MDMA user edits now win over rekordbox imports. The XML import goes to maintenance; the CLI audio upload, key detection and the tempo-map half of #205 are deferred.
 - **2026-12-10 (later):** Virtual CDJ moved ahead of track structure (M8 ↔ M9).

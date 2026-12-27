@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: untouched since Nov 2; the radio and case suspicion lives in #255.
 ---
 
 # Wifi fails after a power-button restart (BCM43455 in a bad state, ASSOC-REJECT status 16)

@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: sshd was shown to survive the downgrade.
 ---
 
 # Full xbps update would downgrade OpenSSL under sshd on the Pis

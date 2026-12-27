@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish of the CLI view; the console is the listening app.
 ---
 
 # Narrow-terminal and empty-value tests for the view subset path

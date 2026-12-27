@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: #194 makes Wi-Fi a side quest; it comes back from beta feedback.
 ---
 
 # Beacon wifi: pick the SSID from a scan list instead of free text

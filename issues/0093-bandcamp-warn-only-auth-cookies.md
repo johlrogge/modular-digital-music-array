@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish or refactor, untouched since November.
 ---
 
 # bandcamp: warn only about expired cookies that authentication needs

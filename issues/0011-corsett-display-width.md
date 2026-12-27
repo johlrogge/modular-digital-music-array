@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: no CJK titles reported; the fix would be upstream in corsett.
 ---
 
 # corsett counts chars, not display width: CJK and emoji titles misalign

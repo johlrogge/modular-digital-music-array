@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: hypothetical; there is no Void mdma-* package.
 ---
 
 # xbps repo order: a Void mdma-* package would shadow ours

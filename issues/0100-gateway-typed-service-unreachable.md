@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish or refactor, untouched since November.
 ---
 
 # gateway: typed ServiceUnreachable error instead of a message string

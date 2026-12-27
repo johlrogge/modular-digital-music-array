@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: duplicate of #169; laptops are covered by self-update and the installer.
 ---
 
 # Package mdma-cli as a Void package

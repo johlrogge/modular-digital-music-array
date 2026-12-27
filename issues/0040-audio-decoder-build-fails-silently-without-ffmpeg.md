@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: every environment declares ffmpeg.
 ---
 
 # audio_decoder build.rs leaves WAV bytes in .flac fixtures when ffmpeg is missing

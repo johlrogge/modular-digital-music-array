@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: harmless by its own text or has a workaround; untouched.
 ---
 
 # service-mode status says "not armed" right after enable

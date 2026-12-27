@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish or refactor, untouched since November.
 ---
 
 # Queue a narrowed playlist subset through the playlist route

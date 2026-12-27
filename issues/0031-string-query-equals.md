@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: it is the means to fix #51; tracked there.
 ---
 
 # StringQuery::Equals for programmatic identity probes

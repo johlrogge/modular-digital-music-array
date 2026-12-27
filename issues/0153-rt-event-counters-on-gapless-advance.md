@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: diagnostics for a click hunt that isn't open; they come back with the next audible fault.
 ---
 
 # RT event counters are only reported on flush, not on gapless advance

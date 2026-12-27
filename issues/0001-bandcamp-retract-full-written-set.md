@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: untouched; changed Bandcamp labels or genres are rare, and Bandcamp is becoming optional.
 ---
 
 # bandcamp: retract scope covers only 5 attributes; expand to the full bandcamp-written set

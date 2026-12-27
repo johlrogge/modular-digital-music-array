@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: harmless by its own text or has a workaround; untouched.
 ---
 
 # Restart sshd after an openssh upgrade in the update path

@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: not seen again in later flashes; feature/beacon-profiles makes each INSTALL create its log dir.
 ---
 
 # /var/log/<svc> missing on a fresh image: INSTALL post hook may not run in the chroot

@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the client APIs already guard it (0.18.1); no regression in months.
 ---
 
 # ADR: canonical playlist line format, with track_formatter as its only producer

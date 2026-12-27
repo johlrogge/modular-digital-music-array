@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: speculative mdma view options with no request.
 ---
 
 # track_formatter: RemovableHash for an opt-in column drop in mdma view

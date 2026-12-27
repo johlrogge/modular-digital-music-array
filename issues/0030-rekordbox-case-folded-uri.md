@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the rekordbox XML path gets maintenance only (ROADMAP).
 ---
 
 # rekordbox export: CaseFoldedUri newtype with ASCII case folding

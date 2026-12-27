@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: an idea waiting for a design; not scheduled.
 ---
 
 # Opt-in fact layer stored on the USB device itself

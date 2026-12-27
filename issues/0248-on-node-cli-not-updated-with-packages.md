@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: duplicate of #169.
 ---
 
 # The on-node mdma CLI isn't updated with the node packages

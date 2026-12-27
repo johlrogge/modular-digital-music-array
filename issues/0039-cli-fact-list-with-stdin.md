@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the stdin half exists (mdma facts -); the rename belongs to #207.
 ---
 
 # CLI: rename `mdma facts <hash>` to `mdma fact list`, and read stdin

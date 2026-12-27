@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polylith_check is in no recipe or CI.
 ---
 
 # polylith_check: pre-existing violations

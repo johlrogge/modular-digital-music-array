@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: seen once on 0.30, not reported again.
 ---
 
 # mdma-playback logs a bare "Error:" right after boot

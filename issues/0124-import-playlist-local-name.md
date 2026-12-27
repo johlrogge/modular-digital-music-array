@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: harmless by its own text or has a workaround; untouched.
 ---
 
 # import-playlist takes the Bandcamp slug; the local name gives a 404

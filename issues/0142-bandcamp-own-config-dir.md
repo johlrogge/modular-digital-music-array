@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: moot while mdma has NOPASSWD sudo (#157); revisit with #157.
 ---
 
 # Give mdma-bandcamp its own config dir; return /etc/mdma to root 0755

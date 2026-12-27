@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: superseded by the utsikt migration, #262.
 ---
 
 # Console JS: make modules testable (import-time DOM wiring)

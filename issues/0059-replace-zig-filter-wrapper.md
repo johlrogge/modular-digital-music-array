@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the wrapper works.
 ---
 
 # Replace the zig-filter.sh wrapper with a cargo-zigbuild that handles --fix-cortex-a53-843419

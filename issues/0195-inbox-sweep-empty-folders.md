@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: not blocking, by its own text.
 ---
 
 # Inbox: sweep folders left empty by non-audio deletes

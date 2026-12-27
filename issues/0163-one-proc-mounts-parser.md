@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: a small refactor, untouched.
 ---
 
 # Three /proc/mounts parsers: extract one shared component

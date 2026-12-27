@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: production updates only through the Updates page, the console reboots through boot-health, and nodes from 0.26.1 on have p1 at /boot.
 ---
 
 # Deploys must gate on boot-health and reboot through the guard

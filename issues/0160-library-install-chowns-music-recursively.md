@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: duplicate of #281, which covers both packages.
 ---
 
 # mdma-library INSTALL runs chown -R on /music every upgrade

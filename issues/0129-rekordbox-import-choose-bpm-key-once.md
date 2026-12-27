@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the XML enrich path gets maintenance only (ROADMAP).
 ---
 
 # rekordbox import: choose BPM and key once per library track

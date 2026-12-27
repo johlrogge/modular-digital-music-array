@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: duplicate of #255, which includes CM5 carriers.
 ---
 
 # Hardware: evaluate CM5 with a carrier board as the reference platform

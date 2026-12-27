@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: harmless by its own text or has a workaround; untouched.
 ---
 
 # Bandcamp sync: collection fetch returns each item three times

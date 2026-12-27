@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: VISION says there is no DJ console; Joakim chose to remove dj-workspace instead (#284).
 ---
 
 # dj-workspace: no reconnect after ConnectionFailed

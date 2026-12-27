@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: duplicate of #249 (its S1 and S4).
 ---
 
 # Stick import dry run hashes the whole stick even with --only-playlist

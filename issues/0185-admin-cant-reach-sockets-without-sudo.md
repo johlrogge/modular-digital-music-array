@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: sudo works.
 ---
 
 # Admin user can't reach MDMA sockets on the node without sudo

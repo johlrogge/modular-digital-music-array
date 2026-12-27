@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: cosmetic, and needs a cdj-media API.
 ---
 
 # Stick import: show the rekordbox export date in the plan

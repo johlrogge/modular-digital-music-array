@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: no client sends deck B, and multi-deck is deferred; it comes back with a second deck.
 ---
 
 # Playback ignores the deck field; deck B is never refused

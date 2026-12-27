@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: join doesn't exist; the rules are in the ADR-039 amendment, item 9.
 ---
 
 # Recordings join must enforce the bin rules (ADR-039 amendment item 9)

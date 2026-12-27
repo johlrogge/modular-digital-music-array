@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: speculative mdma view options with no request.
 ---
 
 # track_formatter: MinWidthHash<const N> for a --hash=N width hint

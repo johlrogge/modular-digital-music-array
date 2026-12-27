@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: harmless by its own text or has a workaround; untouched.
 ---
 
 # Converted tracks keep a stale staging FilePath fact

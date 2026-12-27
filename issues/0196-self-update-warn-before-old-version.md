@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: nodes are at 0.67, so a target below 0.55 no longer comes up.
 ---
 
 # self-update: warn before installing a version without self-update

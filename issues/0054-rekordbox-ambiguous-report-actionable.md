@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: superseded by #234 for the stick import; the XML import gets maintenance only.
 ---
 
 # rekordbox import: the ambiguous-track report is not actionable

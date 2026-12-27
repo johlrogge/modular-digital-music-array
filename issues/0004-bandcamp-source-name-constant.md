@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: d5bd9ac3 made the library source-agnostic, so the spelling coupling is gone.
 ---
 
 # bandcamp: introduce a canonical source-name constant

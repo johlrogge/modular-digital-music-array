@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: diagnostics for a click hunt that isn't open; they come back with the next audible fault.
 ---
 
 # Gapless track advance isn't logged in mdma-audio

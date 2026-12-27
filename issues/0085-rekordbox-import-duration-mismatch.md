@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the XML enrich path gets maintenance only (ROADMAP).
 ---
 
 # rekordbox import accepts artist+title matches with mismatched duration

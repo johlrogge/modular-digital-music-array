@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: untouched since 0.19; the TUI is not the direction (console plus remote).
 ---
 
 # TUI usability brainstorm: keybindings, focus, contextual help, command palette

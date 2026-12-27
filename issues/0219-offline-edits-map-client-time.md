@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: not planned or not urgent by its own text; the decided text stays in this file.
 ---
 
 # Offline edits: map client time to node time when an outbox is pushed

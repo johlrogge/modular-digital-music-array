@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish or refactor, untouched since November.
 ---
 
 # Share one hex encoder across crates

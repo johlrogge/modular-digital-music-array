@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the private short_hash is gone; the one format! left is the polybar contract.
 ---
 
 # CLI: remove the duplicate short_hash and the hand-rolled format in handle_playback_now

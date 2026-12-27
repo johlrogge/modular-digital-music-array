@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: one transient failure in 0.20.2, no recurrence logged.
 ---
 
 # CI: weekly automated devenv update to prevent stale-lock flakes

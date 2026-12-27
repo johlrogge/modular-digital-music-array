@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: tolerant facts (c329ba7d) count unparseable_lines and newer_kinds; the rest can come back.
 ---
 
 # Library skips 370 fact lines on every load

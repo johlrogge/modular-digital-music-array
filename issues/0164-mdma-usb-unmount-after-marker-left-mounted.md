@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: a small refactor, untouched.
 ---
 
 # mdma-usb: unmount once after a marker write left the card mounted

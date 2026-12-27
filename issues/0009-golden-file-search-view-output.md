@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: polish of the CLI view; the console is the listening app.
 ---
 
 # Golden-file byte lock for search and view output

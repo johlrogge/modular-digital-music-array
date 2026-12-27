@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: folded into #207.
 ---
 
 # mdma-cli: hicli follow-ups and error wording

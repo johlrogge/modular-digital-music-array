@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: parked by Joakim.
 ---
 
 # Xone:23C on Linux: 4-channel/96 kHz mode needs USB config 2 (parked)

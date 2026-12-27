@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: the rekordbox XML path gets maintenance only (ROADMAP).
 ---
 
 # Test mdma rekordbox export end to end

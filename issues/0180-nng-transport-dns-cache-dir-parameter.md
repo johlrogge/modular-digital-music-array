@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: a small refactor, untouched.
 ---
 
 # nng_transport: take the DNS cache directory as a parameter

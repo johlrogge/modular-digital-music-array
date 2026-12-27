@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: every node in the field boots from NVMe, which needs the right GUID.
 ---
 
 # Stage 2 should detect GPT type GUID drift and correct it without wiping

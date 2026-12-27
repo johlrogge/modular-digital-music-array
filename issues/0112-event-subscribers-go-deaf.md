@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: duplicate of #165, which lists the Sub0 subscribers and gateway bridges.
 ---
 
 # Event subscribers silently go deaf when nng's dialer dies

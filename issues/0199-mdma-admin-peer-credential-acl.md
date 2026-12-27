@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: defence in depth behind #157.
 ---
 
 # mdma-admin: per-service ACL on the admin socket (SO_PEERCRED)

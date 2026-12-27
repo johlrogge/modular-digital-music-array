@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: not planned or not urgent by its own text; the decided text stays in this file.
 ---
 
 # Search: measure scaling at 10k and 100k tracks; consider automata for fuzzy matching

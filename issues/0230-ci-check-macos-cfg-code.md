@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: not planned or not urgent by its own text; the decided text stays in this file.
 ---
 
 # CI: macOS-only cfg code is not compiled before a release

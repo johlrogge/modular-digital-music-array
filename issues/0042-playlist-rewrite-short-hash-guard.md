@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: a 12-hex prefix collision among about 1k tracks is negligible.
 ---
 
 # Playlist rewrite should check that short-hash tokens resolve uniquely

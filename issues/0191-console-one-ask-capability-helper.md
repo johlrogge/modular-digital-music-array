@@ -1,5 +1,6 @@
 ---
-status: done
+status: dropped
+why: a small refactor; ask_capture is already gone.
 ---
 
 # Console: one ask_capability helper for every source capability
