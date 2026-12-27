@@ -31,6 +31,8 @@ import {
   foldRun,
   runText,
   leftText,
+  leftTone,
+  LEFT_BEFORE_OK,
   runTone,
   PAGE_SIZE,
   mergedText,
@@ -329,6 +331,9 @@ Deno.test("a run left during a merge says what was merged and how many groups we
   same(leftText({ ...base, groups: 2, copies: 3 }), "Merged 3 copies in 2 groups.");
   // a run that stopped by itself says why, once
   same(leftText({ ...base, stopped: "silent", notTried: 1 }), "Nothing was merged. The node did not answer (that group may still be merging), so the run stopped; 1 group not tried.");
+  // a warning when anything was left undone, groups not tried included
+  same([leftTone({ ...base, groups: 2, copies: 3 }), leftTone({ ...base, groups: 1, copies: 1, notTried: 2 }), leftTone({ ...base, refused: 1 })], ["ok", "warn", "warn"]);
+  same(LEFT_BEFORE_OK, "Nothing was merged: you left the page.");
 });
 
 Deno.test("finishing waits while the toggles of a safe group differ from the preselection", () => {

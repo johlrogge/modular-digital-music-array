@@ -362,6 +362,17 @@ export function leftText(f) {
 }
 
 /**
+ * How the summary of a run left during a merge is shown: a warning when anything was left undone,
+ * groups not tried included.
+ * @param {ReturnType<typeof foldRun>} f
+ * @returns {"warn" | "ok"}
+ */
+export const leftTone = (f) => (runTone(f) === "warn" || f.notTried ? "warn" : "ok");
+
+/** What a merge or Finish confirmed after the person left the page says: it was not sent. */
+export const LEFT_BEFORE_OK = "Nothing was merged: you left the page.";
+
+/**
  * How the summary is shown: a warning when anything was left undone.
  * @param {ReturnType<typeof foldRun>} f
  * @returns {"warn" | "ok"}

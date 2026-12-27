@@ -29,7 +29,9 @@ import {
   groupTitle,
   groupWhy,
   keptCopies,
+  LEFT_BEFORE_OK,
   leftText,
+  leftTone,
   mergedOutcome,
   mergedText,
   mergedTone,
@@ -355,7 +357,7 @@ const FINISH = "/api/library/duplicates/merge-automatic";
 /**
  * Runs the page on `body`, until the returned function is called. A group's merge answered after that
  * starts no other and scans nothing; the toast tells what the run came to (`leftText`), as does a
- * Finish answered then. A confirm answered after it does nothing.
+ * Finish answered then. An OK answered after it sends nothing, and the toast says so.
  */
 export function managePage(body: HostElement, world: World): () => void {
   return mountRoot(body, { init: initial(), update, view }, world, (effect, act, at) => {
@@ -369,7 +371,8 @@ export function managePage(body: HostElement, world: World): () => void {
         break;
       case "confirm": {
         const { yes, no } = effect;
-        world.confirm(effect.title, effect.text, effect.ok, () => act(yes), () => act(no));
+        // an OK after leaving sends nothing, and says so
+        world.confirm(effect.title, effect.text, effect.ok, () => (at.gone() ? world.say(LEFT_BEFORE_OK, false) : act(yes)), () => act(no));
         break;
       }
       case "merge": {
@@ -381,7 +384,7 @@ export function managePage(body: HostElement, world: World): () => void {
           .then((outcome) => {
             if (!at.gone()) return act({ type: "stepAnswered", outcome });
             const folded = foldRun([...done, outcome], total);
-            world.say(leftText(folded), runTone(folded) === "warn" || folded.notTried > 0);
+            world.say(leftText(folded), leftTone(folded) === "warn");
           })
           .catch(fail);
         break;
@@ -389,7 +392,8 @@ export function managePage(body: HostElement, world: World): () => void {
       case "finish":
         api(FINISH, { method: "POST" })
           .then((answer) => ({ text: mergedText(answer), warn: mergedTone(answer) === "warn" }))
-          .catch((error) => ({ text: mergeFailText(error as Failure), warn: true }))
+          // after leaving nothing is scanned again, so the refusal does not say the list is refreshed
+          .catch((error) => ({ text: mergeFailText(error as Failure, at.gone() ? "" : undefined), warn: true }))
           .then((told) => (at.gone() ? world.say(told.text, told.warn) : act({ type: "finished", ...told })))
           .catch(fail);
         break;

@@ -497,18 +497,52 @@ Deno.test("manage: leaving during a merge sends no further group, tells what was
   }
 });
 
-Deno.test("manage: an OK given after leaving the page merges nothing", async () => {
-  const node = fakeNode(NODE);
+Deno.test("manage: an OK given after leaving the page merges nothing, and says so; a Cancel says nothing", async () => {
+  for (const label of ["Merge this page", "Finish earlier merges"]) {
+    const node = fakeNode(NODE);
+    try {
+      const p = await found();
+      p.press(label);
+      p.leave();
+      p.asked[0].yes();
+      await settle();
+      assertEquals([label, posts(node), p.said], [label, [], [["Nothing was merged: you left the page.", false]]]);
+      p.asked[0].no();
+      await settle();
+      assertEquals(p.said.length, 1);
+    } finally {
+      node.restore();
+    }
+  }
+});
+
+Deno.test("manage: a Finish answered after leaving is told, and scans nothing", async () => {
+  const done = fakeNode(NODE, [FINISH]);
   try {
     const p = await found();
-    p.press("Merge this page");
     p.press("Finish earlier merges");
+    p.asked[0].yes();
     p.leave();
-    p.asked.forEach((a) => a.yes());
+    done.release(FINISH);
     await settle();
-    assertEquals([posts(node), p.said], [[], []]);
+    assertEquals([p.said, scans(done)], [[["Merged 2 copies and finished 1 earlier merge. 2 files moved to the archive.", false]], 1]);
   } finally {
-    node.restore();
+    done.restore();
+  }
+  // a refusal after leaving does not say the list is refreshed: it is not
+  const refusal = merge.refused[2];
+  const refused = fakeNode({ ...NODE, [FINISH]: refusal }, [FINISH]);
+  try {
+    const p = await found();
+    p.press("Finish earlier merges");
+    p.asked[0].yes();
+    p.leave();
+    refused.release(FINISH);
+    await settle();
+    assertEquals([p.said, scans(refused)], [[[refusal.body.error + ".", true]], 1]);
+    assertEquals(p.reports(), []);
+  } finally {
+    refused.restore();
   }
 });
 

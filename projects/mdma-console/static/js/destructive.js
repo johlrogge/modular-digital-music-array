@@ -1,7 +1,8 @@
 // @ts-check
-// Destructive flows, said once: a delete into the bin with Undo, and an irreversible one behind a
-// confirm. Pure: the toast, the confirm and the requests come in as arguments (core.js's toast and
-// confirmDlg in the page), so nothing here touches the page. What a refusal says is the caller's:
+// Destructive flows, said once: a delete into the bin with Undo, a restore, and the request of an
+// irreversible one with its report (`attempt`; the page asks the confirm first, as an effect: bin.ts,
+// addmusic.ts). Pure: the toast and the requests come in as arguments (core.js's toast in the page),
+// so nothing here touches the page. What a refusal says is the caller's:
 // `reasons(e)` returns the text for a failure it knows (see `refusalsFrom`) or null, so playlists
 // and recordings each bring their own words.
 import { failure, isConflict } from "./errors.js";
@@ -9,7 +10,6 @@ import { callOr } from "./calls.js";
 
 /**
  * @typedef {(msg: string, act?: (() => unknown) | null, label?: string) => unknown} Toast core.js toast
- * @typedef {(title: string, text: string, ok: string, fn: () => unknown) => unknown} Confirm core.js confirmDlg
  * @typedef {(e: any) => string | null} Reasons
  * @typedef {import("./errors.js").Failure} Failure what a request throws (core.js's ApiError)
  */
@@ -89,16 +89,6 @@ export async function attempt({ toast, perform, failWhat, done, reasons = () => 
   if (before) before();
   await callOr(toast, failWhat, perform, { done, reasons, own, ignore });
   if (after) await after();
-}
-
-/**
- * Ask before an irreversible action (`confirmText(what)` is the dialog's text, unless `text` gives
- * the whole of it); only an accepted confirm performs it, with `attempt`'s reporting. `title` and
- * `okLabel` are the dialog's.
- * @param {{ confirm: Confirm, title: string, what?: string, text?: string, okLabel: string } & Parameters<typeof attempt>[0]} opts
- */
-export function confirmIrreversible({ confirm, title, what = "", text, okLabel, ...rest }) {
-  confirm(title, text ?? confirmText(what), okLabel, () => attempt(rest));
 }
 
 /**
