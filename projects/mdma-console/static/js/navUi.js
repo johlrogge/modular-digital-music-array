@@ -187,7 +187,7 @@ function addMount(kind, el, list, anchor) {
 
 /**
  * The "On this node" group for Home (phone width): the same entries as the rail. It is hidden while there
- * are none. Home mounts it once per view, puts `el` in the page each time it draws, and calls `unmount` when it is left.
+ * are none. Home (home.ts) mounts it once per view in a host of its own, and calls `unmount` when it is left.
  */
 export function mountHomeNav() {
   const list = h("div", { class: "nav-list" });

@@ -1,77 +1,19 @@
-// Home and Library views. Library has the tabs Tracks / Albums / Artists / Playlists; only Tracks
-// is fully built here, the other tabs show a plain card grid that the browsing phase replaces.
-// lists.js and narrow.js supply the cards and the narrowing bar; the Tracks tab's rows are a pane of
-// rowPane.ts under this page's bar (libraryTracks.ts, #274 S3.3), and so is Marked's list.
-import { h, icon, route, routeFallback, appInfo, store, catalogue, onView, albumHref, enc, plural } from "./core.js";
-import { greeting } from "./format.js";
-import { art } from "./art.js";
+// The Library and Marked views, and the routes of Home (home.ts). Library has the tabs Tracks / Albums /
+// Artists / Playlists; only Tracks is fully built here, the other tabs show a plain card grid that the
+// browsing phase replaces. lists.js and narrow.js supply the cards and the narrowing bar; the Tracks tab's
+// rows are a pane of rowPane.ts under this page's bar (libraryTracks.ts, #274 S3.3), and so is Marked's list.
+import { h, route, routeFallback, store, catalogue, onView, enc, plural } from "./core.js";
 import { groupAlbums, groupArtists, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
-import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
+import { topbar, bulkBar, emptyNote, btn, linkBtn, albumCard, artistCard, playlistCard } from "./lists.js";
 import { catalogueRefresh, narrowedRows, rowPane } from "./rowPane.js";
 import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY } from "./narrow.js";
 import { narrowOf, pageKind } from "./trackListView.js";
 import { LIBRARY_KIND, libraryNote, NO_MATCHES_NOTE, NO_MUSIC_NOTE } from "./libraryTracks.js";
 import { backLink, NONE } from "./collections.js";
 import { askNewPlaylist } from "./playlist.js";
-import { mountHomeNav } from "./navUi.js";
+import { viewHome } from "./home.js";
 
 const GRID_LIMIT = 120;
-
-function section(title, count, href, row) {
-  return h("div", { class: "section" }, [sectionHead(title, { count, link: h("a", { class: "link", href, text: "Show all" }) }), row]);
-}
-
-/* ============================================================ home */
-
-function viewHome(root) {
-  /** The plugins' "On this node" group (phone width): made once per view, put in the page by each draw. */
-  const nav = mountHomeNav();
-  function draw() {
-    root.innerHTML = "";
-    const info = appInfo();
-    root.appendChild(topbar(greeting(new Date().getHours()), info.node || ""));
-    root.appendChild(nav.el);
-    root.appendChild(h("a", { class: "home-search", href: "#/library/tracks?focus" }, [icon("search", "sm"), "Search tracks, albums, artists"]));
-
-    const tracks = catalogue();
-    if (!tracks.length) {
-      root.appendChild(
-        h("div", { class: "hero-empty" }, [
-          h("h2", { text: "Nothing here yet" }),
-          h("p", { class: "empty", text: "Your library is empty or still loading. Add music from Settings." }),
-        ]),
-      );
-      return;
-    }
-
-    const albums = recentAlbums(tracks);
-    const playlists = store.playlists;
-    const quick = h("div", { class: "quick hello", style: "margin-top:var(--s-4)" });
-    for (const p of playlists.slice(0, 4)) {
-      quick.appendChild(playlistTile(p, { style: "text-decoration:none;color:inherit" }));
-    }
-    for (const a of albums.slice(0, 4)) {
-      quick.appendChild(h("a", { href: albumHref(a.name), style: "text-decoration:none;color:inherit" }, [art(a.name, { cover: a.cover }), h("span", { text: a.name })]));
-    }
-    root.appendChild(quick);
-
-    if (playlists.length) {
-      const row = h("div", { class: "row-scroll" });
-      for (const p of playlists) row.appendChild(playlistCard(p));
-      root.appendChild(section("Your playlists", playlists.length, "#/library/playlists", row));
-    }
-    const recent = albums.slice(0, 10);
-    const row = h("div", { class: "row-scroll" });
-    for (const a of recent) row.appendChild(albumCard(a));
-    root.appendChild(section("Recently added", recent.length, "#/library/tracks", row));
-  }
-  draw();
-  // Cards show a play button only while idle, so they follow the player too.
-  onView("tracks", draw);
-  onView("playlists", draw);
-  onView("player", draw);
-  return nav.unmount;
-}
 
 /* ============================================================ library */
 

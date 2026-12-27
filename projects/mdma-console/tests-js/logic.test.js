@@ -1,6 +1,6 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
 import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey, recentAlbums, cardTracks, playlistTracksIn } from "../static/js/logic.js";
 
 import { fill } from "../static/js/core.js";
 
@@ -557,6 +557,22 @@ Deno.test("group albums: the cover is that of the smallest content hash that has
   ]);
   eq(albums[0].cover, "/cover/h1");
   eq(albums[1].cover, null);
+});
+
+Deno.test("recent albums: the album with the newest track first", () => {
+  const albums = recentAlbums([tr("h1", { album: "Old", added: "2026-01-01" }), tr("h2", { album: "New", added: "2026-03-01" }), tr("h3", { album: "Old", added: "2026-02-01" })]);
+  eq(albums.map((a) => a.name).join(","), "New,Old");
+});
+
+Deno.test("card tracks: an album's in album order, an artist's, a playlist's lines with placeholders; none once gone", () => {
+  const tracks = [tr("h1", { album: "A", artist: "X", track_number: 2 }), tr("h2", { album: "B", artist: "Y" }), tr("h3", { album: "A", artist: "X", track_number: 1 })];
+  const library = { tracks, byHash: new Map(tracks.map((t) => [t.hash, t])), playlists: [{ name: "P", hashes: ["h2", "gone", "h2"] }] };
+  eq(order(cardTracks({ kind: "album", name: "A" }, library)), "h3,h1");
+  eq(order(cardTracks({ kind: "artist", name: "X" }, library)), "h1,h3");
+  eq(order(cardTracks({ kind: "playlist", name: "P" }, library)), "h2,gone,h2");
+  eq(cardTracks({ kind: "playlist", name: "P" }, library)[1].title, null);
+  eq(order(playlistTracksIn(library.playlists[0], library.byHash)), "h2,gone,h2");
+  for (const kind of ["album", "artist", "playlist"]) eq(cardTracks({ kind, name: "Nope" }, library).length, 0);
 });
 
 Deno.test("group albums: names group by exact string, though they sort accent- and case-insensitively", () => {

@@ -9,7 +9,8 @@
 // (aria-busy), not by an inline opacity. And one utsikt asks for: its buttons say type="button", which a
 // button outside a form (every row's) already is.
 import { Browser, type El, install } from "./fakeBrowser.ts";
-import { FakeElement, FakeText } from "./ui/dom.ts";
+import type { FakeElement } from "./ui/dom.ts";
+import { differences, type Shape, shape } from "./shape.ts";
 import { assertEquals } from "./fakeNode.ts";
 import { renderer } from "../static/js/ui/reconcile.ts";
 import frozen from "./fixtures/dom_rows.json" with { type: "json" };
@@ -169,27 +170,6 @@ function viewRows(c: Case, tool: ListCtx["tool"] = null): { lis: El[]; rows: Row
   return { lis: ul.querySelectorAll("li"), rows, acts };
 }
 
-/** An element as the tests compare it: tag, attributes but the inline style (classes as a set), custom properties, own text, children. */
-interface Shape {
-  tag: string;
-  attrs: Record<string, string>;
-  props: Record<string, string>;
-  text: string;
-  kids: Shape[];
-}
-
-function shape(e: FakeElement): Shape {
-  const attrs: Record<string, string> = {};
-  for (const [k, v] of [...e.attributes].sort(([a], [b]) => a.localeCompare(b))) {
-    if (k === "style") continue;
-    attrs[k] = k === "class" ? v.split(" ").filter(Boolean).sort().join(" ") : v;
-  }
-  const props = Object.fromEntries([...e.style.properties].sort(([a], [b]) => a.localeCompare(b)));
-  const text = e.children.filter((n): n is FakeText => n instanceof FakeText).map((t) => t.data).join("");
-  const kids = e.children.filter((n): n is FakeElement => n instanceof FakeElement).map(shape);
-  return { tag: e.tag, attrs, props, text, kids };
-}
-
 /**
  * The DOM row's shape with what the differences change: hidden cells left out, a button's type said
  * (utsikt requires it), and the page keys among the row's keys, since an utsikt row moves the focus a
@@ -212,26 +192,6 @@ function approved(s: Shape): Shape | null {
 function unplaced(s: Shape): Shape {
   const { "aria-posinset": _at, "aria-setsize": _of, ...attrs } = s.attrs;
   return { ...s, attrs };
-}
-
-/** Where two lists of shapes differ, as "path: utsikt | dom" lines; none when they are the same. */
-function differences(view: (Shape | null)[], dom: (Shape | null)[], at = ""): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < Math.max(view.length, dom.length); i++) {
-    const [a, b] = [view[i], dom[i]];
-    const here = at + "/" + (a?.tag ?? b?.tag) + "[" + i + "]";
-    if (!a || !b || a.tag !== b.tag) {
-      out.push(here + ": " + (a ? a.tag : "none") + " | " + (b ? b.tag : "none"));
-      continue;
-    }
-    for (const k of new Set([...Object.keys(a.attrs), ...Object.keys(b.attrs)])) {
-      if (a.attrs[k] !== b.attrs[k]) out.push(here + " " + k + ": " + a.attrs[k] + " | " + b.attrs[k]);
-    }
-    if (JSON.stringify(a.props) !== JSON.stringify(b.props)) out.push(here + " style: " + JSON.stringify(a.props) + " | " + JSON.stringify(b.props));
-    if (a.text !== b.text) out.push(here + " text: " + a.text + " | " + b.text);
-    out.push(...differences(a.kids, b.kids, here));
-  }
-  return out;
 }
 
 for (const c of CASES) {

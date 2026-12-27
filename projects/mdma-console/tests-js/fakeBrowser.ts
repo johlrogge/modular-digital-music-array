@@ -114,6 +114,15 @@ export class El extends FakeElement {
   get tagName(): string {
     return this.tag.toUpperCase();
   }
+  /** As in a browser, the class attribute (art.js sets a mosaic cell's this way). */
+  get className(): string {
+    return this.getAttribute("class") ?? "";
+  }
+  set className(text: string) {
+    this.setAttribute("class", text);
+  }
+  /** How far the box is scrolled sideways, which a test sets: 0 for a new box, as in a browser. */
+  scrollLeft = 0;
   get hidden(): boolean {
     return this.getAttribute("hidden") !== null;
   }
