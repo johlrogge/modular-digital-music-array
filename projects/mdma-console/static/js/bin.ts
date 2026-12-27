@@ -22,7 +22,8 @@ import { attempt, confirmText, restoreRefused, runRestore } from "./destructive.
 import type { Env } from "./poll.js";
 import { ago, formatBytes, plural } from "./format.js";
 import { reloadAfterBin } from "./lists.js";
-import { headPart, pageWorld } from "./pageHead.js";
+import { headPart } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { failedNote, iconButton, loadingNote, note, sectionHead, sleeve, titleCell } from "./listViews.js";
 import {
   type BinnedTrack,

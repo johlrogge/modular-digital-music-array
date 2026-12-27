@@ -16,7 +16,8 @@ import { confirmDlg } from "./overlays.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { type Failure, reason } from "./errors.js";
-import { headPart, pageWorld } from "./pageHead.js";
+import { headPart } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { failedNote, iconButton, loadingNote, note, sectionHead } from "./listViews.js";
 import {
   CONFIRM_NOTE,

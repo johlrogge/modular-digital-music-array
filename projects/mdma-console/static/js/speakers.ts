@@ -2,12 +2,12 @@
 // are effects, as data; `speakersPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api } from "./core.js";
 import { toast } from "./toast.js";
 import { type Failure, failure, reason } from "./errors.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import { failedNote, glyph, loadingNote, note } from "./listViews.js";
 import { speakerRows } from "./logic.js";
 
@@ -153,6 +153,5 @@ export function speakersPage(body: HostElement, world: World): () => void {
  * changes nodes that are no longer shown, and a switch still toasts its outcome. The router stops the head.
  */
 export function viewSpeakers(root: HTMLElement): () => void {
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Speakers", (body) => void speakersPage(body, { ...world, say: toast }), world, "settings-wrap section"), world.doc);
+  return settingsPage(root, "Speakers", (body, world) => void speakersPage(body, { ...world, say: toast }), "settings-wrap section");
 }

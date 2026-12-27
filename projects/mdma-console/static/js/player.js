@@ -7,10 +7,10 @@
 import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmtMs, remainingText } from "./format.js";
-import { actions, artistHref, goToItems, keyText, marksOf, on, refreshPlayer, reportFault, store } from "./core.js";
+import { actions, artistHref, goToItems, keyText, marksOf, on, refreshPlayer, store } from "./core.js";
 import { $, $$, paintToggle, setText, typing } from "./dom.js";
 import { openMenu } from "./overlays.js";
-import { pageFrames } from "./pageFrames.js";
+import { pageWorld } from "./pageFrames.js";
 import { startMarks } from "./playerMarks.js";
 import { noModifiers } from "./keys.js";
 
@@ -290,7 +290,7 @@ function closePlayer() {
 
 /** Subscribe to the store, start the progress clock, wire the bar, overlay, keys and seek bars, and draw once. app.js calls it. */
 export function init() {
-  tellMarks = startMarks($("#p-marks"), { doc: document, frames: pageFrames, report: reportFault });
+  tellMarks = startMarks($("#p-marks"), pageWorld());
   on("tracks", render);
   on("queue", render);
   on("marks", render);

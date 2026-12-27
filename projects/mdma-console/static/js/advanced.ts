@@ -3,9 +3,9 @@
 // one view; the loop is there for the draw and for `report`, like every page on utsikt.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import { glyph } from "./listViews.js";
 
 export type State = null;
@@ -45,6 +45,5 @@ export function advancedPage(body: HostElement, world: World): () => void {
 
 /** The page at #/settings/advanced; the router calls what it returns when the page is left. */
 export function viewAdvanced(root: HTMLElement): () => void {
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Advanced", (body) => advancedPage(body, world), world), world.doc);
+  return settingsPage(root, "Advanced", (body, world) => advancedPage(body, world));
 }

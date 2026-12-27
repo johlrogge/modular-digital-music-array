@@ -3,7 +3,7 @@ import { route } from "./router.js";
 import { viewsOf } from "./ui/view.js";
 import { glyph, sectionHead, titleCell, topbar } from "./listViews.js";
 import { mountRoot } from "./pageRoots.js";
-import { pageWorld } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { viewSpeakers } from "./speakers.js";
 import { viewKeyNotation } from "./keyNotation.js";
 import { viewTheme } from "./theme.js";

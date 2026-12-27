@@ -162,6 +162,7 @@ Sizes assume a JS-only branch, `console-js-check`/`console-js-test` while iterat
 - List, pending watch, edit, export with progress, and the local player (two `<audio>` elements owned by the effect runner).
 - `recordings.top` stays a DOM part.
 - Deletes about 300 lines. Depends on D5.
+- *Since S5.8:* deletes domPage.js's `topbar`, `failedNote`, `loadInto`, `regionShows`, `sectionHead`, `btn` and `titleCell` (Recordings is their last user); whichever of S5.6 and S5.9 comes last deletes `emptyNote` and the file.
 - Refresh paths to test:
   - a pending save turns into a list row, and the list is read again without closing an open edit;
   - export progress;
@@ -186,6 +187,7 @@ Sizes assume a JS-only branch, `console-js-check`/`console-js-test` while iterat
 **S5.9: workbench frame (half a day), then the deck and overview strip on canvas hooks (a day).**
 - Waits for utsikt ask 3 (canvas hooks).
 - This is ADR-072's "whole workbench as a pure model" only as far as the frame goes.
+- *Since S5.8:* deletes domPage.js's `backLink`, `markBusy` and `pressOnly` (the workbench is their last user); whichever of S5.6 and S5.9 comes last deletes `emptyNote` and the file.
 
 **S2: the editor as an App (two to three days).**
 - Waits for D4 and for canvas hooks. It gets its own design and harness then.

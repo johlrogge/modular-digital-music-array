@@ -9,8 +9,7 @@ import type { Step } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { mountRoot, type Part, type RootWorld } from "./pageRoots.js";
-import { pageFrames } from "./pageFrames.js";
-import { reportFault } from "./core.js";
+import { pageWorld } from "./pageFrames.js";
 
 /** The pattern a playlist name has, and the field's hint for it. */
 export const NAME_PATTERN = "[A-Za-z0-9_\\-]+";
@@ -171,14 +170,11 @@ export const askSlot = (got: (slot: HostElement) => void): Part => (host) => {
   return () => open.get(host)?.stop();
 };
 
-/** The page's world for an ask. */
-const PAGE: () => World = () => ({ doc: document, frames: pageFrames, report: reportFault });
-
 /**
  * Ask for a text with a field in `slot` (no browser prompt); `opener` is the button that asked (it shows
  * aria-expanded and gets the focus back on Esc). See `Ask` for the rest. Returns how to close it unanswered.
  */
-export const askText = (slot: HostElement, opener: Parameters<typeof askTextIn>[1], ask: Ask): () => void => askTextIn(slot, opener, ask, PAGE());
+export const askText = (slot: HostElement, opener: Parameters<typeof askTextIn>[1], ask: Ask): () => void => askTextIn(slot, opener, ask, pageWorld());
 
 /** Ask for a playlist name: askText with a name's pattern. */
 export const askName = (slot: HostElement, opener: Parameters<typeof askTextIn>[1], ask: Omit<Ask, "pattern" | "hint">): () => void =>

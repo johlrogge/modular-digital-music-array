@@ -6,9 +6,9 @@
 import type { Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
 import type { HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
+import { pageWorld } from "./pageFrames.js";
 import { domPart, mountPage, mountRoot, type Part, type RootWorld } from "./pageRoots.js";
-import { catalogue, enc, reportFault, store } from "./core.js";
+import { catalogue, enc, store } from "./core.js";
 import { onView } from "./router.js";
 import { LIKED, markLabel } from "./logic.js";
 import { narrowedRows } from "./rowPane.js";
@@ -96,7 +96,7 @@ function headPart(mark: string, world: RootWorld): Part {
  */
 export function viewMarked(root: HTMLElement, params: { mark?: string }): () => void {
   const mark = params.mark || "";
-  const world: RootWorld = { doc: document, frames: pageFrames, report: reportFault };
+  const world: RootWorld = pageWorld();
   const pane = narrowedRows({
     key: "marked",
     kind: MARKED_KIND,

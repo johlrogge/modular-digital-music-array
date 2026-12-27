@@ -4,7 +4,7 @@
 // runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api } from "./core.js";
 import { confirmDlg } from "./overlays.js";
@@ -24,7 +24,7 @@ import {
   sectionHead,
   titleCell,
 } from "./listViews.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import {
   canActOn,
   doneRows,
@@ -389,6 +389,5 @@ export function addMusicPage(body: HostElement, world: World): () => void {
 
 /** The page at #/settings/add; the router calls what it returns when the page is left. */
 export function viewAddMusic(root: HTMLElement): () => void {
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Add music", (body) => addMusicPage(body, { ...world, say: toast, confirm: confirmDlg }), world), world.doc);
+  return settingsPage(root, "Add music", (body, world) => addMusicPage(body, { ...world, say: toast, confirm: confirmDlg }));
 }

@@ -3,7 +3,7 @@
 // job's polling, the confirm, the toast and the reload are effects, as data; `updatesPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, appInfo } from "./core.js";
 import { confirmDlg } from "./overlays.js";
@@ -12,7 +12,7 @@ import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { type Env, followJob } from "./poll.js";
 import { disabledWhen, failedNote, labelledList, listRow, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import {
   consoleChanged,
   installJob,
@@ -403,8 +403,7 @@ function follow(job: Job, pending: Pending[], act: (action: Action) => void, wor
 
 /** The page at #/settings/updates; the router calls what it returns when the page is left. */
 export function viewUpdates(root: HTMLElement): () => void {
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Updates", (body) => updatesPage(body, {
+  return settingsPage(root, "Updates", (body, world) => updatesPage(body, {
     ...world,
     say: toast,
     confirm: (yes) =>
@@ -417,5 +416,5 @@ export function viewUpdates(root: HTMLElement): () => void {
     reloadPage: () => location.reload(),
     refreshExtensions,
     version: appInfo().version,
-  }), world), world.doc);
+  }));
 }

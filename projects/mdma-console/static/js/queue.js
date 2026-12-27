@@ -12,7 +12,7 @@ import { reason } from "./errors.js";
 import { viewsOf } from "./ui/view.js";
 import { iconButton } from "./listViews.js";
 import { classed, domPart, mountPage, mountRoot } from "./pageRoots.js";
-import { pageWorld } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { historyLoader, startedAPlay } from "./historyLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 import { keptWidths, rowSource, world } from "./rowWorld.js";

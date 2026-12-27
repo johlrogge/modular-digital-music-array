@@ -3,12 +3,12 @@
 // reads are effects, as data, and `aboutPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, appInfo } from "./core.js";
 import type { Failure } from "./errors.js";
 import { brokenExtensionLines } from "./extensionsUi.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import { bandcampLine, bandcampSummary } from "./logic.js";
 import type { BandcampStatus } from "../../types/api.d.ts";
 
@@ -102,6 +102,5 @@ export function aboutPage(body: HostElement, world: World): () => void {
 /** The page at #/settings/about; the router calls what it returns when the page is left. */
 export function viewAbout(root: HTMLElement): () => void {
   const { node, version } = appInfo();
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("About", (body) => aboutPage(body, { ...world, node, version, brokenLines: brokenExtensionLines }), world), world.doc);
+  return settingsPage(root, "About", (body, world) => aboutPage(body, { ...world, node, version, brokenLines: brokenExtensionLines }));
 }

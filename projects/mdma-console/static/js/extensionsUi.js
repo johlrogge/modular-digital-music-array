@@ -12,7 +12,8 @@ import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { loadingNote, note } from "./listViews.js";
 import { mountPage, mountRoot } from "./pageRoots.js";
-import { headViews, pageWorld } from "./pageHead.js";
+import { headViews } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { formatBytes, formatDuration } from "./format.js";
 import { createPoller, followJob, lifetime } from "./poll.js";
 import { createHost } from "./host.js";
@@ -123,9 +124,10 @@ const frameView = (frame) => [
 
 /**
  * The route `#/ext/<pkg>/<id>[/rest]`: waits for the registry, then draws the plugin's page. A page of two
- * parts: the frame (a root: frameView) and the plugin's own DOM, in a host of its own (host v1).
+ * parts: the frame (a root: frameView) and the plugin's own DOM, in a host of its own (host v1). `reg` is the
+ * page's registry (tests give their own).
  */
-function viewExtPage(/** @type {HTMLElement} */ root, /** @type {Record<string, string>} */ params, /** @type {Record<string, string | true>} */ query) {
+export function viewExtPage(/** @type {HTMLElement} */ root, /** @type {Record<string, string>} */ params, /** @type {Record<string, string | true>} */ query, reg = /** @type {NonNullable<typeof registry>} */ (registry)) {
   const life = lifetime(); // the page's, ended by the router when it is left
   /** The life of what is drawn now: ended when the page is drawn again, and when it is left. */
   let drawn = lifetime();
@@ -148,7 +150,6 @@ function viewExtPage(/** @type {HTMLElement} */ root, /** @type {Record<string, 
       (host) => void (body = /** @type {any} */ (host)),
     ], world.doc),
   );
-  const reg = /** @type {NonNullable<typeof registry>} */ (registry);
 
   const draw = () => {
     drawn.end();

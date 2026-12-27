@@ -76,12 +76,3 @@ export function loadInto(region, { life, load, render, failTitle, failed = (e, r
 
 /** The onChange for flow.js exclusive that only says so: while a run is out `el` is aria-busy. */
 export const markBusy = (el) => (on) => el.setAttribute("aria-busy", String(on));
-
-/** The onChange for flow.js exclusive: while a run is out `el` is aria-busy and its buttons are disabled. */
-export const holding = (el) => {
-  const mark = markBusy(el);
-  return (on) => {
-    mark(on);
-    for (const b of el.querySelectorAll("button")) b.disabled = on;
-  };
-};

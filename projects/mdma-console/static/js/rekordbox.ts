@@ -4,12 +4,12 @@
 // are effects, as data (copying.ts), and `rekordboxPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { toast } from "./toast.js";
 import { copyText } from "./clipboard.js";
 import { type Copier, type CopyAction, copyEffects, type CopyEffect, runCopy } from "./copying.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import { copyButton, sectionHead } from "./listViews.js";
 import {
   CLI_PAGE,
@@ -119,11 +119,10 @@ export function rekordboxPage(body: HostElement, world: World): () => void {
  * root is not stopped when the page is left: a copy still toasts how it went. The router stops the head.
  */
 export function viewRekordbox(root: HTMLElement): () => void {
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Rekordbox", (body) => void rekordboxPage(body, {
+  return settingsPage(root, "Rekordbox", (body, world) => void rekordboxPage(body, {
     ...world,
     say: toast,
     copy: copyText,
     hostname: location.hostname,
-  }), world), world.doc);
+  }));
 }

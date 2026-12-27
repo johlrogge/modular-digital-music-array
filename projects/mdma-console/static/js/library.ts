@@ -13,7 +13,8 @@ import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { classed, domPart, mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
 import { askSlot } from "./askText.js";
-import { fixedPart, pageWorld } from "./pageHead.js";
+import { fixedPart } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { plural } from "./core.js";
 import { onView } from "./router.js";
 import { groupAlbums, groupArtists, playlistsByName, visiblePlaylists } from "./logic.js";
@@ -267,7 +268,7 @@ function newPlaylistBar(world: RootWorld): Part {
         askNewPlaylist(slot, opener, (open: boolean) => act({ type: "asking", open }));
       },
     ).stop;
-  return classed("newpl-bar", (bar) => mountPage(bar, [buttons, askSlot((s) => (slot = s))], world.doc));
+  return classed("newpl-bar", (bar) => mountPage(bar, [classed("newpl-buttons", buttons), askSlot((s) => (slot = s))], world.doc));
 }
 
 /** The library at `#/library/:tab`; the router calls what it returns when the page is left. */

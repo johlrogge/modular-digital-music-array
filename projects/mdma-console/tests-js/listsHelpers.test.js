@@ -1,6 +1,6 @@
-// domPage.js helpers (and core.js goToItems) on stand-in elements: pressOnly, goToItems, holding, markBusy, regionShows.
+// domPage.js helpers (and core.js goToItems) on stand-in elements: pressOnly, goToItems, markBusy, regionShows.
 import { goToItems } from "../static/js/core.js";
-import { holding, markBusy, pressOnly, regionShows } from "../static/js/domPage.js";
+import { markBusy, pressOnly, regionShows } from "../static/js/domPage.js";
 import { exclusive } from "../static/js/flow.js";
 
 function same(actual, expected) {
@@ -8,7 +8,7 @@ function same(actual, expected) {
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
 
-/** An element with the two things holding touches: setAttribute and the buttons inside. */
+/** An element with setAttribute and buttons inside (markBusy must leave those alone). */
 function fakeEl() {
   const attrs = new Map();
   const buttons = [{ disabled: false }, { disabled: false }];
@@ -21,19 +21,6 @@ function fakeEl() {
 }
 
 const seen = (el) => [el.attrs.get("aria-busy"), el.buttons.map((b) => b.disabled)];
-
-Deno.test("holding: busy and disabled while a run is out, released after it, also when it throws", async () => {
-  const el = fakeEl();
-  const one = exclusive(holding(el));
-  let during = null;
-  await one.run(() => {
-    during = seen(el);
-  });
-  same(during, ["true", [true, true]]);
-  same(seen(el), ["false", [false, false]]);
-  await one.run(() => Promise.reject(new Error("no"))).catch(() => {});
-  same(seen(el), ["false", [false, false]]);
-});
 
 Deno.test("markBusy: says busy and leaves the buttons to their owner", async () => {
   const el = fakeEl();

@@ -5,7 +5,7 @@
 // page's first host, the body in its own, and nothing left drawn after the page is left. The node never
 // answers: only the heads are looked at.
 import { Browser, type El, install } from "./fakeBrowser.ts";
-import { assertEquals } from "./fakeNode.ts";
+import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import { type HostElement, renderer } from "../static/js/ui/reconcile.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -26,7 +26,7 @@ const settings = await import("../static/js/settings.js");
 const bin = await import("../static/js/bin.ts");
 const manage = await import("../static/js/manage.ts");
 const queue = await import("../static/js/queue.js");
-const { headPart, settingsParts, fixedPart } = await import("../static/js/pageHead.ts");
+const { headPart, settingsPage, fixedPart } = await import("../static/js/pageHead.ts");
 const { mountPage } = await import("../static/js/pageRoots.ts");
 core.init();
 settings.init();
@@ -116,6 +116,39 @@ Deno.test("the Bin and Manage: back to the Library, their title; the Bin's title
   assertEquals([binSeen, head(hosts()[0]!)], [[{ back: ["#/library", "Library"], title: "Bin" }, "-1"], { back: ["#/library", "Library"], title: "Manage" }]);
 });
 
+Deno.test("the Bin gives the focus to its head's title box when a row that had it went and nothing else has it", async () => {
+  const PURGE = "DELETE /api/bin/p1";
+  const node = fakeNode({
+    "GET /api/bin/tracks": { status: 200, body: [] },
+    "GET /api/bin": { status: 200, body: [{ id: "p1", name: "set", binned_at_ms: Date.now() - 60_000, entry_count: 4 }] },
+    "GET /api/sources?fresh=1": { status: 200, body: [] },
+    [PURGE]: { status: 200, body: { deleted: true } },
+  }, [PURGE]);
+  try {
+    show("#/bin");
+    await settle();
+    doc.animate();
+    const purge = () => view.querySelectorAll("button").find((b) => (b.getAttribute("aria-label") ?? b.textContent).includes("Purge “set”"))!;
+    purge().focus();
+    purge().click();
+    doc.animate();
+    doc.querySelectorAll("#overlays .confirm button").at(-1)!.click();
+    await settle();
+    doc.animate();
+    purge().blur(); // a browser drops the focus of a button it disables
+    node.answers["GET /api/bin"] = { status: 200, body: [] };
+    node.release(PURGE);
+    for (let i = 0; i < 3; i++) {
+      await settle();
+      doc.animate();
+    }
+    const box = hosts()[0]!.querySelector("[data-heading]");
+    assertEquals([box !== null, doc.activeElement === box], [true, true]);
+  } finally {
+    node.restore();
+  }
+});
+
 Deno.test("Up next's head is a root: the title and Clear, then the bar, Up next's box and Recently played's", () => {
   show("#/queue");
   const [top, , box, played] = hosts();
@@ -127,12 +160,27 @@ Deno.test("Up next's head is a root: the title and Clear, then the bar, Up next'
   ]);
 });
 
-Deno.test("headPart and settingsParts: the head's markup, as lists.js's pageHead drew it but the h1's tabindex", () => {
+Deno.test("headPart and settingsPage: the head's markup, as lists.js's pageHead drew it but the h1's tabindex; the body on its box, given the page's world", () => {
   const page = doc.el("div");
   doc.body.append(page);
   const world = { doc, frames: { next: (f: () => void) => f(), draw: (f: () => void) => f(), changed: () => {}, onChanged: () => () => {} } as Any, report: (e: unknown) => { throw e; } };
-  const stop = mountPage(page as unknown as HostElement, [headPart({ href: "#/x", text: "X" }, "Title", world), ...settingsParts("Sub", () => {}, world), fixedPart([], world)], doc);
-  const markup = page.children.filter(isEl).map((h) => h.children.filter(isEl).map((e) => e.tag + "." + e.getAttribute("class")));
+  const stopHead = mountPage(page as unknown as HostElement, [headPart({ href: "#/x", text: "X" }, "Title", world), fixedPart([], world)], doc);
+  const settings = doc.el("div");
+  doc.body.append(settings);
+  const given: unknown[] = [];
+  let stopped = 0;
+  const stop = settingsPage(settings as unknown as HTMLElement, "Sub", (_host, w) => {
+    given.push(Object.keys(w).sort());
+    return () => stopped++;
+  }, "section");
+  doc.animate();
+  const markup = [...page.children, ...settings.children].filter(isEl).map((h) => [h.getAttribute("class"), h.children.filter(isEl).map((e) => e.tag + "." + e.getAttribute("class"))]);
+  stopHead();
   stop();
-  assertEquals(markup, [["div.coll-bar", "div.topbar"], ["div.coll-bar", "div.topbar"], [], []]);
+  assertEquals([markup, given, stopped, settings.querySelector(".topbar")], [
+    [[null, ["div.coll-bar", "div.topbar"]], [null, []], [null, ["div.coll-bar", "div.topbar"]], ["section", []]],
+    [["doc", "frames", "report"]],
+    1,
+    null,
+  ]);
 });

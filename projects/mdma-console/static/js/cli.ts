@@ -3,13 +3,13 @@
 // (copying.ts); `cliPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { appInfo } from "./core.js";
 import { toast } from "./toast.js";
 import { copyText } from "./clipboard.js";
 import { type Copier, type CopyAction, copyEffects, type CopyEffect, runCopy } from "./copying.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import { copyButton, sectionHead } from "./listViews.js";
 import { pageModel, platform, SCOPES, scopeNote } from "./cliLogic.js";
 
@@ -116,13 +116,12 @@ export function cliPage(body: HostElement, world: World): () => void {
 export function viewCli(root: HTMLElement): () => void {
   const { node, version } = appInfo();
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Command line", (body) => void cliPage(body, {
+  return settingsPage(root, "Command line", (body, world) => void cliPage(body, {
     ...world,
     say: toast,
     copy: copyText,
     version,
     node,
     ua: nav.userAgentData?.platform || navigator.userAgent,
-  }), world), world.doc);
+  }));
 }

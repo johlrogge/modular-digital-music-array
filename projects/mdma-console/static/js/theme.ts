@@ -6,9 +6,9 @@
 // follows the theme (`:root[data-theme]`): nothing is drawn again, so the pressed button keeps the focus.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import type { View } from "./ui/view.js";
-import { pageWorld, settingsParts } from "./pageHead.js";
+import { settingsPage } from "./pageHead.js";
 import { segmentedView } from "./listViews.js";
 import { browserStorage, pref } from "./storage.js";
 
@@ -83,11 +83,10 @@ export function themePage(body: HostElement, world: World): () => void {
 
 /** The page at #/settings/theme; the router calls what it returns when the page is left. */
 export function viewTheme(root: HTMLElement): () => void {
-  const world = pageWorld();
-  return mountPage(root as unknown as HostElement, settingsParts("Theme", (body) => themePage(body, {
+  return settingsPage(root, "Theme", (body, world) => themePage(body, {
     ...world,
     current: themePref.read() as Theme, // read() gives only one of THEMES' ids
     apply: (theme) => applyTheme(document.documentElement, theme),
     store: (theme) => themePref.write(theme),
-  }), world, "section"), world.doc);
+  }), "section");
 }

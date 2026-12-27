@@ -21,7 +21,7 @@ import { debounce } from "./flow.js";
 import { safeStorage } from "./storage.js";
 import { FILTERS_EMPTY_NOTE, searchFailedWords } from "./listViews.js";
 import { mountRoot } from "./pageRoots.js";
-import { pageFrames } from "./pageFrames.js";
+import { pageFrames, pageWorld } from "./pageFrames.js";
 import { answerOf, clearChip, initial, NO_SIDES, update, view } from "./narrowBar.js";
 import { init as sheetInit, update as sheetUpdate, view as sheetView } from "./filtersSheet.js";
 
@@ -492,7 +492,7 @@ export function narrowedView(o) {
     }
   }
 
-  const root = mountRoot(el, { init: { state: initial(o.key), effects: [] }, update, view }, { doc: document, frames: pageFrames, report: reportFault }, run);
+  const root = mountRoot(el, { init: { state: initial(o.key), effects: [] }, update, view }, pageWorld(), run);
   root.onStop(() => {
     gone = true;
     typed.cancel();

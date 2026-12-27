@@ -3,14 +3,11 @@
 // settings' width.
 import type { View } from "./ui/view.js";
 import { viewsOf } from "./ui/view.js";
-import { classed, mountRoot, type Part, type RootWorld } from "./pageRoots.js";
-import { pageFrames } from "./pageFrames.js";
-import { reportFault } from "./core.js";
+import { classed, mountPage, mountRoot, type Part, type RootWorld } from "./pageRoots.js";
+import type { HostElement } from "./ui/reconcile.js";
+import { pageWorld } from "./pageFrames.js";
 import { backLink, type NoteLink, topbar } from "./listViews.js";
 import { SETTINGS_LINK } from "./links.js";
-
-/** The page's world for its roots: the document, the page's frame queue and the fault report. */
-export const pageWorld = (): RootWorld => ({ doc: document, frames: pageFrames, report: reportFault });
 
 /** A part drawing `views`, which never change: a page's head. */
 export const fixedPart = (views: View<never>[], world: RootWorld): Part => (host) =>
@@ -25,8 +22,17 @@ export function headViews(back: NoteLink, title: string, { focusable = false } =
 export const headPart = (back: NoteLink, title: string, world: RootWorld, opts: { focusable?: boolean } = {}): Part =>
   fixedPart(headViews(back, title, opts), world);
 
-/** A settings page's parts: its head (back to Settings, `title`), then `body` in a host of the class `cls`, the settings' width by default. */
-export const settingsParts = (title: string, body: Part, world: RootWorld, cls = "settings-wrap"): Part[] => [
-  headPart(SETTINGS_LINK, title, world),
-  classed(cls, body),
-];
+/**
+ * A settings page in `root`: its head (back to Settings, `title`), then `body(host, world)` on a host of the
+ * class `cls`, the settings' width by default. Returns how to stop them: the router calls it when the page is
+ * left (a body that returns no stop runs on).
+ */
+export function settingsPage(
+  root: HTMLElement,
+  title: string,
+  body: (host: HostElement, world: RootWorld) => (() => void) | void,
+  cls = "settings-wrap",
+): () => void {
+  const world = pageWorld();
+  return mountPage(root as unknown as HostElement, [headPart(SETTINGS_LINK, title, world), classed(cls, (host) => body(host, world))], world.doc);
+}
