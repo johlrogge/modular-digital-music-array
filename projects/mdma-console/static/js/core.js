@@ -472,7 +472,7 @@ function setOffline(off) {
 const reported = new Set();
 
 function loadFailed(kind, label, e) {
-  // No answer or a broken server means offline; a 4xx (e.g. route not there yet) is not.
+  // A node that can't answer for now means offline; a 4xx (e.g. route not there yet) or a lasting fault is not.
   if (isDown(e)) setOffline(true);
   if (!reported.has(kind)) {
     reported.add(kind);
@@ -710,14 +710,18 @@ export const setOf = (tracks) => {
   return ofHashes(tracks.map((t) => t.hash));
 };
 
-/** Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the toast for a 409. */
+/**
+ * Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the
+ * toast for the console's own 409s (an Up next that changed, which carries the queue as it is now, and a
+ * start while something plays, reason "busy"). A 409 in playback's words is its refusal, told in them.
+ */
 async function queueCall(path, body, stale = "Up next changed, try again") {
   try {
     return await api(path, { body });
   } catch (e) {
     const b = e instanceof ApiError ? e.body : null;
     if (b && Array.isArray(b.queue)) applyQueue(b.queue);
-    if (isConflict(e)) {
+    if (isConflict(e) && b && (Array.isArray(b.queue) || b.reason === "busy")) {
       toast(stale);
     } else {
       toast(failure("change Up next", e));

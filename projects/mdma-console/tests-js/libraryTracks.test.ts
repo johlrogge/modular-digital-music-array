@@ -185,26 +185,29 @@ test("a search that matches nothing says so in the rows' place, and with filters
   ]);
 });
 
-test("a search that fails shows no rows, never the unnarrowed ones, and says why once: offline, 503 and 500", async () => {
+test("a search that fails shows no rows, never the unnarrowed ones, and says why once: offline, 503, 504 and 502", async () => {
   await searched("failsoffline", "offline");
   const offline = [note(), rows().length, bulk()];
   await searched("fails503", { status: 503, body: {} });
   const busy = note();
-  await searched("fails500", { status: 500, body: {} });
-  assertEquals([offline, busy, note()], [
+  await searched("fails504", { status: 504, body: {} });
+  const slow = note();
+  await searched("fails502", { status: 502, body: {} });
+  assertEquals([offline, busy, slow, note()], [
     ["Search unavailableThe node did not answer. Try again in a moment.", 0, null],
     "Search unavailableThe node can't do that right now. Try again in a moment.",
-    "Search unavailableThe node hit a problem. Try again in a moment.",
+    "Search unavailableThe node can't do that right now. Try again in a moment.",
+    "Search unavailableThe node hit a problem.",
   ]);
 });
 
 test("a grid tab draws its notes by the same rule as the Tracks tab: a failed search, then nothing matching", async () => {
   await go("#/library/albums");
-  await searched("gridfails", { status: 500, body: {} });
+  await searched("gridfails", { status: 502, body: {} });
   const failed = note();
   await searched("gridnone", { status: 200, body: { tracks: [], playlists: [] } });
   assertEquals([failed, note()], [
-    "Search unavailableThe node hit a problem. Try again in a moment.",
+    "Search unavailableThe node hit a problem.",
     "No matchesCheck the spelling, or try another tab: the counts show where your words were found.",
   ]);
 });

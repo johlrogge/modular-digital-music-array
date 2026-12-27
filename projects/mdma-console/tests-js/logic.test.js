@@ -205,13 +205,14 @@ Deno.test("bandcamp line: the status's own words when the status came", () => {
   eq(bandcampLine({ connected: false }, null), "Bandcamp is not running");
 });
 
-Deno.test("bandcamp line: an unavailable source is not running", () => {
+Deno.test("bandcamp line: an unavailable source is not running, nor one the console gave up waiting for", () => {
   eq(bandcampLine(null, { status: 503, body: null, message: "HTTP 503" }), "Bandcamp is not running");
+  eq(bandcampLine(null, { status: 504, body: null, message: "HTTP 504" }), "Bandcamp is not running");
 });
 
 Deno.test("bandcamp line: any other failure says why, as every view does", () => {
   eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer. Try again in a moment.");
-  eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem. Try again in a moment.");
+  eq(bandcampLine(null, { status: 502, body: null, message: "HTTP 502" }), "The node hit a problem.");
   eq(bandcampLine(null, { status: 404, body: null, message: "HTTP 404" }), "That is no longer there.");
 });
 

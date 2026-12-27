@@ -276,7 +276,7 @@ Deno.test("updates: a refused Update all toasts why and releases the buttons", a
     p.press("Update all");
     p.asked[0]!();
     await p.after();
-    assertEquals(p.said, ["Couldn't update: That changed elsewhere. Try again."]);
+    assertEquals(p.said, ["Couldn't update: a job is running"]);
     assertEquals(p.held(), [false, false, false]);
     assertEquals(p.time.waiting(), 0);
     assertEquals(p.reports(), []);
@@ -417,7 +417,7 @@ Deno.test("updates: a failed ask for the last job on load is said, not dropped",
   try {
     const p = page();
     await p.after();
-    assertEquals(p.problem(), "Couldn't read how the last job went: no status file. Try again in a moment.");
+    assertEquals(p.problem(), "Couldn't read how the last job went: no status file");
     assertEquals(p.held(), [false, false, false]);
     assertEquals(p.reports(), []);
   } finally {

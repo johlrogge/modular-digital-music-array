@@ -189,11 +189,11 @@ test("a search on Marked narrows to the server's answer; words that match nothin
   const one = rows();
   await searched("marked", "markednone", { status: 200, body: [] });
   const none = [note(), rows().length];
-  await searched("marked", "markedfails", { status: 500, body: {} });
+  await searched("marked", "markedfails", { status: 502, body: {} });
   assertEquals([one, none, note(), rows().length], [
     [["1", A]],
     ["Nothing here matchesClear the text or the filters to see everything again.", 0],
-    "Search unavailableThe node hit a problem. Try again in a moment.",
+    "Search unavailableThe node hit a problem.",
     0,
   ]);
 });
@@ -370,11 +370,11 @@ test("an empty playlist says so with a link back, and a playlist that fails to l
   node.answers["GET /api/playlists/Empty"] = { status: 200, body: { version: 1, entries: [] } };
   await go("#/playlist/Empty");
   const empty = note();
-  node.answers["GET /api/playlists/Broken"] = { status: 500, body: {} };
+  node.answers["GET /api/playlists/Broken"] = { status: 502, body: {} };
   await go("#/playlist/Broken");
   assertEquals([empty, note()], [
     "Empty playlistThis playlist has no songs. Back to Library",
-    "Couldn't load this playlistThe node hit a problem. Try again in a moment. Back to Library",
+    "Couldn't load this playlistThe node hit a problem. Back to Library",
   ]);
 });
 
@@ -406,13 +406,14 @@ Deno.test("a pane's note, as the library's: a failed search first, then the page
 
 const AGAIN = " Try again in a moment.";
 
-test("a playlist that fails to load advises trying again only when it can help: no answer, 503, 5xx in the node's words or not", async () => {
+test("a playlist that fails to load advises trying again only when it can help: no answer, 503 and 504, never a lasting fault", async () => {
   const said: Record<string, string | null> = {};
   const answers: Record<string, Answer> = {
     offline: "offline",
-    busy: { status: 503, body: { error: "library restarting" } },
-    broke: { status: 500, body: {} },
-    words: { status: 502, body: { error: "library unreachable" } },
+    busy: { status: 503, body: { error: "library service unreachable: send failed: Closed" } },
+    slow: { status: 504, body: { error: "nng error: Timed out" } },
+    broke: { status: 502, body: {} },
+    words: { status: 502, body: { error: "Protocol error: disk full" } },
     refused: { status: 400, body: { error: "bad playlist name" } },
     forbidden: { status: 403, body: {} },
   };
@@ -425,8 +426,9 @@ test("a playlist that fails to load advises trying again only when it can help: 
   assertEquals(said, {
     offline: failed("The node did not answer." + AGAIN),
     busy: failed("The node can't do that right now." + AGAIN),
-    broke: failed("The node hit a problem." + AGAIN),
-    words: failed("library unreachable." + AGAIN),
+    slow: failed("The node can't do that right now." + AGAIN),
+    broke: failed("The node hit a problem."),
+    words: failed("Protocol error: disk full"),
     refused: failed("bad playlist name"),
     forbidden: failed("The node refused that."),
   });
@@ -438,8 +440,9 @@ test("a search that fails advises trying again only when it can help, once", asy
   const answers: [string, Answer][] = [
     ["retryoffline", "offline"],
     ["retry503", { status: 503, body: {} }],
-    ["retry500", { status: 500, body: {} }],
-    ["retrywords", { status: 500, body: { error: "index locked" } }],
+    ["retry504", { status: 504, body: {} }],
+    ["retry502", { status: 502, body: {} }],
+    ["retrywords", { status: 502, body: { error: "index locked" } }],
     ["retry400", { status: 400, body: { error: "bad query" } }],
   ];
   for (const [text, answer] of answers) {
@@ -449,8 +452,9 @@ test("a search that fails advises trying again only when it can help, once", asy
   assertEquals(said, [
     "Search unavailableThe node did not answer." + AGAIN,
     "Search unavailableThe node can't do that right now." + AGAIN,
-    "Search unavailableThe node hit a problem." + AGAIN,
-    "Search unavailableindex locked." + AGAIN,
+    "Search unavailableThe node can't do that right now." + AGAIN,
+    "Search unavailableThe node hit a problem.",
+    "Search unavailableindex locked",
     "Search unavailablebad query",
   ]);
 });

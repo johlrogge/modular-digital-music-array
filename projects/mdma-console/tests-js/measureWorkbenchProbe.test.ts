@@ -38,14 +38,6 @@ g.KeyboardEvent = class {
     Object.assign(this, init);
   }
 };
-// workbench.js finds its playlist rows as `ul.trows > li[data-at]`; the fake page knows no child
-// combinator, and there every such <li> is a child of its list, so a descendant one finds the same.
-for (const proto of [Object.getPrototypeOf(doc), Object.getPrototypeOf(doc.body)]) {
-  const all = proto.querySelectorAll;
-  proto.querySelectorAll = function (this: unknown, selector: string) {
-    return all.call(this, selector.replace(/\s*>\s*/g, " "));
-  };
-}
 
 const view = doc.el("section", { id: "view" });
 doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
@@ -120,8 +112,9 @@ Deno.test("the plan's row selectors find today's workbench rows: the library in 
     assertEquals(probe.drawnRows("pl"), servedPlaylist(HASHES, 6).entries.map((e, at) => ({ at, hash: e.hash })));
     // Each pane's whole selector, its box and its row, reads the same rows from the page.
     assertEquals([view.querySelectorAll(PLACE.rows.lib + " " + PLACE.row).length, view.querySelectorAll(PLACE.rows.pl + " " + PLACE.row).length], [4, 6]);
-    // The playlist pane's heading says the playlist's length.
-    assertEquals(probe.lines(), 6);
+    // The playlist pane's heading says the playlist's length, and is the one count found (the preview
+    // deck's `.kicker` head, below the panes, is no pane's).
+    assertEquals([probe.lines(), view.querySelectorAll(PLACE.count).length, view.querySelectorAll(".wb-deck").length], [6, 1, 1]);
     // The bar's pane tabs carry data-pane too: buttons, holding no list.
     assertEquals(view.querySelectorAll('[data-pane="pl"]').map((e: El) => e.tagName.toLowerCase()).sort(), ["button", "section"]);
   });

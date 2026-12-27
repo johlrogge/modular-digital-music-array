@@ -14,12 +14,13 @@
 //!    [`MAX_WAIT_MS`]; the transport's default when absent, and when 0);
 //! 5. the source's success is a 200 with its `SourceResponse`; its refusal
 //!    (`SourceResponse::refusal`) is answered by [`refusal_response`]; a failed transport is
-//!    answered by [`transport_kind`], whose status is `source_request_failure_status`'s, except
+//!    answered by [`transport_failure`] with `source_request_failure_status`'s status, except
 //!    that a source that vanished since step 3 is the no-source answer (503).
 //!
 //! Only `GatewayRequest::Source` is ever built here, never an admin request.
 
 use super::refusal::{error_response, error_response_with_status, refusal_response};
+use super::source_request_failure_status;
 use super::sources::{capability_for, source_with};
 use crate::extensions::allowed_capabilities;
 use crate::AppState;
@@ -102,29 +103,35 @@ fn not_allowed(request: &SourceRequest, capability: Option<Capability>) -> Respo
     )
 }
 
-/// The kind of a source request that failed in transit. Its status is then `refusal_status`'s,
-/// which is `source_request_failure_status` for everything but `NotInstalled`: a source that was
-/// there when it was looked up and has gone since is the no-source answer (503), not a 404.
+/// The kind of a source request that failed in transit: the gateway's
+/// ([`super::transport_kind`]), except that a source that was there when it was looked up and has
+/// gone since is the no-source answer (503 `unavailable`), not a 404.
 fn transport_kind(error: &SourceRequestError) -> RefusalKind {
-    use gateway_client::ClientError as E;
     match error {
         SourceRequestError::NotInstalled(_) => RefusalKind::Unavailable,
-        SourceRequestError::Client(E::Service(_) | E::Refused(_)) => RefusalKind::Failed,
-        SourceRequestError::Client(E::Connection(_) | E::Nng(_) | E::Serialization(_)) => {
-            RefusalKind::Unavailable
-        }
+        SourceRequestError::Client(e) => super::transport_kind(e),
     }
 }
 
-/// The refusal for a source request that failed in transit.
+/// The refusal for a source request that failed in transit: its kind, with the status of
+/// `source_request_failure_status` (504 for a console that gave up waiting, which no kind says).
 fn transport_failure(error: &SourceRequestError, capability: Capability) -> Response {
-    let detail = match error {
-        SourceRequestError::NotInstalled(_) => {
-            json!({"reason": "no_source", "capability": capability})
-        }
-        SourceRequestError::Client(_) => json!({"reason": "gateway"}),
-    };
-    error_response(transport_kind(error), error.to_string(), detail, None)
+    let kind = transport_kind(error);
+    match error {
+        SourceRequestError::NotInstalled(_) => error_response(
+            kind,
+            error.to_string(),
+            json!({"reason": "no_source", "capability": capability}),
+            None,
+        ),
+        SourceRequestError::Client(_) => error_response_with_status(
+            source_request_failure_status(error),
+            kind,
+            error.to_string(),
+            json!({"reason": "gateway"}),
+            None,
+        ),
+    }
 }
 
 /// Whether the request comes from another site's page: the browser says so (`Sec-Fetch-Site`), or
@@ -740,13 +747,26 @@ mod tests {
                 "unavailable",
                 Some("5"),
             ),
-            // An answer that cannot be read: 503, which says when to ask again.
+            // An answer that cannot be read: a lasting fault, 502.
             (
                 failing(
                     GatewayResponse::Error {
                         message: String::new(),
                     },
                     true,
+                ),
+                502,
+                "failed",
+                None,
+            ),
+            // A source the gateway cannot reach for now: 503, which says when to ask again.
+            (
+                failing(
+                    GatewayResponse::service_unreachable(
+                        "source 'devices'",
+                        "recv failed: Timed out",
+                    ),
+                    false,
                 ),
                 503,
                 "unavailable",
@@ -792,31 +812,73 @@ mod tests {
         );
     }
 
-    /// Every way the gateway can fail in transit has the status `source_request_failure_status`
-    /// gives it, from the kind; only a vanished source differs (404 there, 503 here).
-    #[test]
-    fn a_transport_failure_has_the_status_of_its_kind() {
-        use crate::api::refusal_status;
-        use crate::api::source_request_failure_status;
+    /// Every way the gateway can fail in transit has the kind of its cause and the status
+    /// `source_request_failure_status` gives it; can't answer for now says when to ask again
+    /// (`Retry-After: 5`). Only a vanished source differs (404 there, 503 here).
+    #[tokio::test]
+    async fn a_transport_failure_has_the_kind_and_the_status_of_its_cause() {
         use gateway_client::ClientError as E;
-        let errors = [
-            E::Service("gateway said no".into()),
-            E::Refused("service said no".into()),
-            E::Connection(nng_transport::ConnectionError::Nng(nng::Error::TimedOut)),
-            E::Nng(nng::Error::TimedOut),
-            E::Serialization(serde_json::from_str::<u8>("x").unwrap_err()),
+        let timed_out = |cause| nng_transport::ConnectionError::Dial {
+            address: "tcp://node:5555".into(),
+            cause,
+        };
+        let cases = [
+            (
+                E::Service("gateway said no".into()),
+                502,
+                RefusalKind::Failed,
+            ),
+            (
+                gateway_client::gateway_error(
+                    "source 'devices' service unreachable: recv failed: Timed out".into(),
+                ),
+                503,
+                RefusalKind::Unavailable,
+            ),
+            (
+                E::Refused("service said no".into()),
+                409,
+                RefusalKind::Conflict,
+            ),
+            (
+                E::Connection(nng_transport::ConnectionError::Nng(nng::Error::TimedOut)),
+                504,
+                RefusalKind::Unavailable,
+            ),
+            (
+                E::Connection(timed_out(nng::Error::TimedOut)),
+                504,
+                RefusalKind::Unavailable,
+            ),
+            (E::Nng(nng::Error::TimedOut), 504, RefusalKind::Unavailable),
+            (E::Nng(nng::Error::Closed), 503, RefusalKind::Unavailable),
+            (
+                E::Serialization(serde_json::from_str::<u8>("x").unwrap_err()),
+                502,
+                RefusalKind::Failed,
+            ),
         ];
-        for error in errors {
+        for (error, status, kind) in cases {
             let error = SourceRequestError::Client(error);
             assert_eq!(
-                refusal_status(transport_kind(&error)),
-                source_request_failure_status(&error),
+                source_request_failure_status(&error).as_u16(),
+                status,
                 "{error}"
             );
+            assert_eq!(transport_kind(&error), kind, "{error}");
+            let response = transport_failure(&error, Capability::Devices);
+            assert_eq!(response.status().as_u16(), status, "{error}");
+            let retry_after = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap().to_string());
+            let expected = (kind == RefusalKind::Unavailable).then(|| "5".to_string());
+            assert_eq!(retry_after, expected, "{error}");
+            assert_eq!(body_json(response).await["kind"], json!(kind), "{error}");
         }
         let vanished = SourceRequestError::NotInstalled(crate::test_support::source_name("usb"));
         assert_eq!(
-            refusal_status(transport_kind(&vanished)),
+            transport_failure(&vanished, Capability::Devices).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

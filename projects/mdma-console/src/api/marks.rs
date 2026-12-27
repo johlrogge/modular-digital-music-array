@@ -417,10 +417,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_library_is_503() {
-        let gw = FakeGateway::start_unreadable_when(
-            |_| true,
-            |_| unreachable!("every request is unreadable"),
-        );
+        let gw = FakeGateway::start(|_| {
+            gateway_client::GatewayResponse::service_unreachable("library", "send failed: Closed")
+        });
         let res = post(&gw, json!({"action": "mark", "hashes": [full('a')]})).await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }

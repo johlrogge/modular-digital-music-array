@@ -378,13 +378,15 @@ Deno.test("add music: ingest one holds its row's buttons, sends once, says so an
 });
 
 Deno.test("add music: a failed ingest says why and lets go of the row", async () => {
-  const node = fakeNode({ [INBOX]: TWO, [INGEST]: { status: 500, body: { error: "library is down" } } });
+  // What the console sends when the gateway can't reach the library: 503, the gateway's words.
+  const down = { status: 503, body: { error: "library service unreachable: send failed: Closed" } };
+  const node = fakeNode({ [INBOX]: TWO, [INGEST]: down });
   try {
     const p = page();
     await p.after();
     p.press("Ingest b.flac");
     await p.after();
-    assertEquals(p.said, ["Couldn't ingest b.flac: library is down. Try again in a moment."]);
+    assertEquals(p.said, ["Couldn't ingest b.flac: The node can't do that right now. Try again in a moment."]);
     assertEquals(p.actions("Inbox")[1], ["Ingest b.flac", "Remove b.flac"]);
     assertEquals(p.reports(), []);
   } finally {
@@ -532,14 +534,15 @@ Deno.test("add music: a remove confirmed while the file is being ingested is ref
 });
 
 Deno.test("add music: a removed file that the node still lists is read again, not left held", async () => {
-  const node = fakeNode({ [INBOX]: TWO, [DELETE]: { status: 500, body: { error: "disk full" } } });
+  // A full disk is the library's lasting fault: the console sends 502 with its words.
+  const node = fakeNode({ [INBOX]: TWO, [DELETE]: { status: 502, body: { error: "disk full" } } });
   try {
     const p = page();
     await p.after();
     p.press("Remove a.flac");
     p.asked[0]!.yes();
     await p.after();
-    assertEquals(p.said, ["Couldn't remove a.flac: disk full. Try again in a moment."]);
+    assertEquals(p.said, ["Couldn't remove a.flac: disk full"]);
     assertEquals(reads(node), 2);
     assertEquals(p.actions("Inbox")[0], ["Ingest a.flac", "Remove a.flac"]);
   } finally {

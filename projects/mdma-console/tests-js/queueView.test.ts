@@ -167,6 +167,44 @@ test("the menu's Remove edits Up next by index, and a refusal is said with the r
   assertEquals([toastText(), rows()], ["Up next changed, try again", [["0", A], ["1", B]]]);
 });
 
+test("a start while something plays is the console's own refusal; one playback refuses is said in its words", async () => {
+  // The body the console's /api/start sends when something is loaded (player.rs busy_reply).
+  node.answers["POST /api/start"] = { status: 409, body: { error: "busy", reason: "busy" } };
+  node.answers["GET /api/player"] = { status: 200, body: { state: core.store.player.state, now: core.store.player.now, queue: [], preview: null } };
+  try {
+    await core.actions.start();
+    await settle();
+    const busy = toastText();
+    node.answers["POST /api/start"] = { status: 409, body: { error: "Previewing: go back first" } };
+    await core.actions.start();
+    await settle();
+    const refused = toastText();
+    // Playback's own words, even "busy", are its refusal: only the console's reason is its own.
+    node.answers["POST /api/start"] = { status: 409, body: { error: "busy" } };
+    await core.actions.start();
+    await settle();
+    assertEquals([busy, refused, toastText()], ["Already playing", "Couldn't change Up next: Previewing: go back first", "Couldn't change Up next: busy"]);
+  } finally {
+    delete node.answers["POST /api/start"];
+    delete node.answers["GET /api/player"];
+  }
+});
+
+test("a Remove that playback refuses is said in playback's words, not as a change elsewhere", async () => {
+  queued([A, B]);
+  node.answers[EDIT] = { status: 409, body: { error: "Previewing: go back first" } };
+  // A refusal reads the player again (core.js queueCall): it answers as it was.
+  node.answers["GET /api/player"] = { status: 200, body: { state: core.store.player.state, now: core.store.player.now, queue: [A, B], preview: null } };
+  try {
+    choose(0, "Remove from Up next");
+    await settle();
+    doc.animate();
+    assertEquals([toastText(), rows()], ["Couldn't change Up next: Previewing: go back first", [["0", A], ["1", B]]]);
+  } finally {
+    delete node.answers["GET /api/player"];
+  }
+});
+
 test("Alt+Down moves a row, and the focus follows it", async () => {
   queued([A, B, C]);
   node.answers[EDIT] = { status: 200, body: { queue: [B, A, C], previous: [A, B, C] } };

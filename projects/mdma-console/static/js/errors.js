@@ -5,7 +5,9 @@
 /** @typedef {{ status: number, body?: any, message?: string }} Failure core.js's ApiError, or anything shaped like it. */
 
 /**
- * The class of a failure: network, gone, conflict, refused, unavailable, server, or other.
+ * The class of a failure, by the cause the console's status names: network (no answer), gone, conflict,
+ * refused, unavailable (can't answer for now: 503 a service it can't reach, 504 it gave up waiting), server
+ * (a fault that lasts until someone acts: 500, 502 such as a full disk or an old node), or other.
  * @param {Failure | null | undefined} e
  */
 export function classify(e) {
@@ -14,12 +16,15 @@ export function classify(e) {
   if (s === 404 || s === 410) return "gone";
   if (s === 409) return "conflict";
   if (s === 400 || s === 403) return "refused";
-  if (s === 503) return "unavailable";
+  if (s === 503 || s === 504) return "unavailable";
   return s >= 500 ? "server" : "other";
 }
 
-/** The classes of a node that didn't answer, or couldn't: trying again later can help with these alone. */
-const DOWN = ["network", "unavailable", "server"];
+/**
+ * The classes of a node that can't answer for now: it didn't answer, or can't reach what it needs. The player
+ * shows as offline after these, and they alone are worth trying again in a moment.
+ */
+const DOWN = ["network", "unavailable"];
 
 /** @param {Failure | null | undefined} e */
 export const isNetwork = (e) => classify(e) === "network";
@@ -28,7 +33,7 @@ export const isGone = (e) => classify(e) === "gone";
 /** @param {Failure | null | undefined} e */
 export const isConflict = (e) => classify(e) === "conflict";
 /**
- * The node did not answer, or could not: a reason to show the player as offline.
+ * The node can't answer for now (DOWN): a reason to show the player as offline, and to try again in a moment.
  * @param {Failure | null | undefined} e
  */
 export const isDown = (e) => DOWN.includes(classify(e));
@@ -49,21 +54,21 @@ export const conflictCurrent = (e) => (e && isConflict(e) && e.body && e.body.cu
 const WORDING = {
   network: "The node did not answer.",
   gone: "That is no longer there.",
-  conflict: "That changed elsewhere. Try again.",
   unavailable: "The node can't do that right now.",
 };
-// These say what the node said when it said anything.
+// These say what the node said when it said anything: a 409 is a refusal in the node's own words (the
+// speakers' "no such device", a player that is previewing), or a change elsewhere when it said none.
 /** @type {Record<string, string>} */
-const FALLBACK = { refused: "The node refused that.", server: "The node hit a problem." };
+const FALLBACK = { conflict: "That changed elsewhere. Try again.", refused: "The node refused that.", server: "The node hit a problem." };
 
 /**
- * What follows why a request failed when trying again can help (a node down, DOWN): said here alone, so
- * no caller says it a second time.
+ * What follows why a request failed when waiting can help (a node that can't answer for now, DOWN): said
+ * here alone, so no caller says it a second time.
  */
 const AGAIN = " Try again in a moment.";
 
 /**
- * `words`, and when the failure `e` is of a class that trying again can help, the advice to.
+ * `words`, and when waiting can help with the failure `e` (isDown), the advice to try again.
  * @param {string} words
  * @param {Failure | null | undefined} e
  */
@@ -71,7 +76,7 @@ const advised = (words, e) => (!isDown(e) ? words : (/[.!?]$/.test(words) ? word
 
 /**
  * Why a request failed, in words for the user, and whether to try again in a moment: after a node that
- * didn't answer, couldn't (503) or hit a problem (5xx, in its own words or ours), never after a refusal.
+ * didn't answer or can't for now (503, 504), never after a refusal or a fault that lasts (500, 502).
  * @param {Failure | null | undefined} e
  */
 export function reason(e) {

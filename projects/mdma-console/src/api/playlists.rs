@@ -621,14 +621,13 @@ mod tests {
         let refusing = FakeGateway::start(|_| GatewayResponse::Error {
             message: "library unavailable".into(),
         });
-        let unreadable = FakeGateway::start_unreadable_when(
-            |req| matches!(req, GatewayRequest::Library { .. }),
-            |_| unreachable!(),
-        );
+        let down = FakeGateway::start(|_| {
+            GatewayResponse::service_unreachable("library", "recv failed: Timed out")
+        });
         for call in &calls() {
             let res = send_call(test_app_with(refusing.addr()), call).await;
             assert_eq!(res.status(), StatusCode::BAD_GATEWAY, "{}", call.1);
-            let res = send_call(test_app_with(unreadable.addr()), call).await;
+            let res = send_call(test_app_with(down.addr()), call).await;
             assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{}", call.1);
             let res = send_call(test_app(), call).await;
             assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{}", call.1);
@@ -893,19 +892,22 @@ mod tests {
 
     #[test]
     fn every_gateway_failure_has_a_status() {
-        use super::super::gateway_failure_status as status;
+        use super::super::transport_status as status;
         use gateway_client::ClientError as E;
         assert_eq!(status(&E::Service("x".into())), StatusCode::BAD_GATEWAY);
-        assert_eq!(status(&E::Refused("x".into())), StatusCode::BAD_GATEWAY);
+        assert_eq!(status(&E::Refused("x".into())), StatusCode::CONFLICT);
+        assert_eq!(
+            status(&gateway_client::gateway_error(
+                "source 'bandcamp' service unreachable: send failed: Closed".into()
+            )),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(
             status(&E::Nng(nng::Error::TimedOut)),
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::GATEWAY_TIMEOUT
         );
         let bad = serde_json::from_str::<u8>("x").unwrap_err();
-        assert_eq!(
-            status(&E::Serialization(bad)),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        assert_eq!(status(&E::Serialization(bad)), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
