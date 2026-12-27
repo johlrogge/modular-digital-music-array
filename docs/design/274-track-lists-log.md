@@ -303,3 +303,15 @@ The workbench's library pane (`wb-lib`) is a root of the track list model: rowPa
 - **Lines:** code +281 −54 (workbenchRows.ts +89, rowPane.ts +91 −21, trackListView.ts +49 −9, trackRow.ts +31 −7, workbench.js +12 −14), tests +461 −12.
 - **Budget:** JS measured 193605 B: raised 188 to 190 KiB. CSS unchanged (15309 B).
 - **For devops on stage2, by hand:** at 390, 800 and 1280 px: the library pane's rows, header sort and column resizers; a click previews, a second click pauses and resumes; P; Shift+Up/Down previews and moves the focus; Space on a focused library row plays and pauses; PageUp/PageDown on a library row scroll the page with nothing previewing, and seek a phrase while previewing with the focus staying; Add (the plus), a swipe to the right on a phone, and the menu's "Add to playlist" all add at the cursor (focus a playlist line first), and with the playlist filtered past the insert the toast says "(hidden by the filter)"; a key or tempo filter from the cursor: moving the cursor in the playlist asks the library again, the chips say what it resolved to, and a key that leaves nothing says "No tracks mix with …". Then `just console-measure-workbench mdma-stage2.local utsikt` against the `dom` baseline above.
+
+## S4.2 measured on stage2 (2026-12-27, develop a13bb3ce, console asset 20b25e54, cpu 1)
+
+`target/measure/workbench-utsikt-2026-12-27T12-07-28-491Z.json` against the DOM baseline; the library pane is on utsikt, the playlist pane still DOM. p95 in ms:
+
+| catalogue | first draw | no-change | library scroll | library End | cursor step |
+|---|---|---|---|---|---|
+| 967 | 114 → 117–145 | 110–113 → 61–93 | 1 → 16–25 | 50–78 → 34–39 | 7–9 → 7–10 |
+| 1,000 | 107–110 → 111–170 | 116 → 62–77 | 1 → 16–19 | 51–79 → 39–44 | 7 → 7 |
+| 10,000 | 190–195 → 121–219 | 144–145 → 72–87 | 3 → 19–25 | 49–80 → 37–38 | 7 → 8–13 |
+
+A player event is about half the DOM cost; what remains is mostly the playlist pane's DOM rebuild, which S4.3 removes. First draw is not better yet at 967–1,000 rows (two list systems mount); check again after S4.3. The run started at a load of 1.94 on the dev machine.
