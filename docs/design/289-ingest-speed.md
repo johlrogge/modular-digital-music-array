@@ -174,3 +174,17 @@ Every step today runs on one thread. Parallel paths exist for steps 4 and 9–11
   Tests see the notes through a test hook rather than a captured subscriber: tracing's per-callsite interest cache made a captured `with_default` subscriber miss lines when other tests' worker threads hit the same callsites (it failed 2 runs in 7).
 - **The budget.** `LibraryService` gives the conversion encoder the identity lane's `Arc<dyn PlaybackVerdicts>` (`ConversionConfig::paced_by`, from `IdentityLaneConfig::verdicts`). The mapping is the library's own, `ingest_budget` in `conversion.rs` (Joakim, Ludwig 1472): Idle is `CpuBudget::full()` (cores−1), Playing is Full with at most 2 threads, Unreachable is Quiet. `Verdict::budget` is unchanged (mdma-usb keeps quiet while playing). Asked by the encoder at its two points only; one job at a time.
 - **Departures from the design.** Playing gets `-j2`, not Quiet (Ludwig 1472). The worker's tests run with the lane's `FixedVerdict::Idle`, so every conversion test now encodes with a full budget.
+
+## Measured on stage2 (2026-12-27, develop b026bad8, idle)
+
+Five altered copies of stage2's own AIFF-sourced tracks (16/44.1, 382–415 s, 70–75 MB), ingested through the node's own `mdma upload` on the Pi (loopback; this machine's `mdma` can't resolve `.local`). Every job: budget `full -j3` at both points, the asks 0 ms, verified on the first attempt. Phases in ms:
+
+| file | queue wait | hash_source | encode | pcm_hash_flac | rebuild | hash_rebuilt | hash_flac | took |
+|---|---|---|---|---|---|---|---|---|
+| single | 2 | 820 | 1304 | 2080 | 796 | 311 | 226 | 5256 |
+| batch 1 | 2 | 857 | 1544 | 2118 | 855 | 322 | 212 | 5561 |
+| batch 2 | 4894 | 827 | 1318 | 2089 | 788 | 309 | 192 | 5188 |
+| batch 3 | 9423 | 804 | 1329 | 2030 | 844 | 301 | 190 | 5100 |
+| batch 4 | 13820 | 818 | 1342 | 2065 | 883 | 308 | 205 | 5201 |
+
+About 5.1–5.6 s per track, as expected (the design's 8–11 s before was an estimate, not a measurement on this branch). The largest part is the claxon check's PcmHash of the FLAC (about 2.1 s). 48.8–56 °C, `get_throttled=0x0`, schedutil at 2.4 GHz. Not measured: the run while playing (`-j2`, xruns), which needs Joakim to start playback, and an upload over wifi. The test tracks were moved to the bin and purged; the library is back to 969 tracks.
