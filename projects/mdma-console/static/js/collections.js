@@ -5,26 +5,26 @@
 // collectionPage() composes them; the album and artist pages are configurations of it, and so is the
 // playlist page (playlist.js). Browsing never changes playback; only Play now does. NO_MUSIC and missing()
 // are the notes shared by every page that needs the catalogue (playlist.js too).
-import { route, store, catalogue, plural, setOf, reportFault } from "./core.js";
+import { store, catalogue, plural, setOf } from "./core.js";
+import { route } from "./router.js";
 import { fmtTotal } from "./format.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { backLink, pageHead } from "./lists.js";
 import { narrowedRows } from "./rowPane.js";
 import { aboveMount, artistAbove } from "./rowsAbove.js";
 import { pageKind } from "./trackListView.js";
 import { NO_MUSIC_NOTE } from "./libraryTracks.js";
 import { SETTINGS_LINK } from "./links.js";
-import { pageFrames } from "./pageFrames.js";
+import { pageWorld } from "./pageFrames.js";
 import { domPart, mountPage } from "./pageRoots.js";
 import { albumByline, headPart } from "./collectionHead.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
 
-export { SETTINGS_LINK, backLink, pageHead }; // defined in links.js and lists.js; the pages keep importing them from here
+export { SETTINGS_LINK }; // defined in links.js; the pages keep importing it from here
 
 /**
- * A collection page drawn into `root`: its head (collectionHead.ts HeadSpec `o.head`), then `o.slot` when
- * the page has one (a DOM element for core.js askText, which can't sit inside a root until #262 S5.8), then
+ * A collection page drawn into `root`: its head (collectionHead.ts HeadSpec `o.head`), then `o.ask` when
+ * the page has one (the slot of its asks, askText.ts askSlot), then
  * the pane (narrowedRows options `o.pane`). `o.side` is the page's side when the head starts (a playlist's;
  * null for an album or an artist). Returns the router's cleanup (`stop`), the head's root (`head()`, which
  * the page gives its side as it changes), and the pane's `reread` (the page has new rows).
@@ -40,13 +40,13 @@ export function collectionPage(root, o) {
     // What the pane shows, handed to the head as an action: never a closure the head reads.
     onChange: (told) => head?.dispatch({ type: "shown", ...shownOf(told) }),
   });
-  const world = { doc: document, frames: pageFrames, report: reportFault };
+  const world = pageWorld();
   return {
     head: () => head,
     reread: pane.reread,
     stop: mountPage(root, [
       headPart(o.head, world, () => ({ shown: pane.told() && shownOf(pane.told()), side: o.side ?? null }), (r) => (head = r)),
-      ...(o.slot ? [domPart(o.slot)] : []),
+      ...(o.ask ? [o.ask] : []),
       domPart(pane.el, () => pane.dispose()),
     ], world.doc),
   };

@@ -3,13 +3,13 @@
 // (copying.ts); `cliPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { appInfo, reportFault, toast } from "./core.js";
+import { appInfo } from "./core.js";
+import { toast } from "./toast.js";
 import { copyText } from "./clipboard.js";
 import { type Copier, type CopyAction, copyEffects, type CopyEffect, runCopy } from "./copying.js";
-import { settingsPage } from "./lists.js";
+import { settingsPage } from "./pageHead.js";
 import { copyButton, sectionHead } from "./listViews.js";
 import { pageModel, platform, SCOPES, scopeNote } from "./cliLogic.js";
 
@@ -111,19 +111,17 @@ export function cliPage(body: HostElement, world: World): () => void {
 
 /**
  * The page at #/settings/cli. The platform is read from the browser once, as the page's input. Its root
- * is not stopped when the page is left: a copy still toasts how it went.
+ * is not stopped when the page is left: a copy still toasts how it went. The router stops the head.
  */
-export function viewCli(root: HTMLElement): void {
+export function viewCli(root: HTMLElement): () => void {
   const { node, version } = appInfo();
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  mountPage(settingsPage(root, "Command line", []), [(body) => void cliPage(body, {
-    doc: document,
-    frames: pageFrames,
+  return settingsPage(root, "Command line", (body, world) => void cliPage(body, {
+    ...world,
     say: toast,
-    report: reportFault,
     copy: copyText,
     version,
     node,
     ua: nav.userAgentData?.platform || navigator.userAgent,
-  })], document);
+  }));
 }

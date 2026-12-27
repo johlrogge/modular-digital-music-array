@@ -195,11 +195,12 @@ function settingsGear<A extends Tagged>(): View<A> {
 /**
  * A page's heading row, lists.js's `topbar`: the title, a line under it when there is one, the `links` at
  * its far end when there are some (the library's), and the Settings gear on phones. Its h1 is out of the
- * focus order (utsikt's h1 takes no tabindex).
+ * focus order (utsikt's h1 takes no tabindex); with `focusable`, the box around the title can be focused by
+ * script (`data-heading`), for a page that gives the focus to its heading when what had it went (the Bin).
  */
-export function topbar<A extends Tagged>(title: string, sub: string, links: readonly View<A>[] = []): View<A> {
+export function topbar<A extends Tagged>(title: string, sub: string, links: readonly View<A>[] = [], { focusable = false } = {}): View<A> {
   const v = viewsOf<A>();
-  const head = v("div", {}, v("h1", {}, title), sub ? v("div", { class: "sub" }, sub) : null);
+  const head = v("div", focusable ? { tabindex: "-1", "data-heading": "" } : {}, v("h1", {}, title), sub ? v("div", { class: "sub" }, sub) : null);
   return v("div", { class: "topbar" }, head, links.length ? v("div", { class: "top-end" }, ...links, settingsGear<A>()) : settingsGear<A>());
 }
 

@@ -35,16 +35,19 @@
 //
 // Both panes are roots of the track list model (#274 S4.2, S4.3): rowPane.ts narrowedRows, owned by
 // workbenchRows.ts, whose adds, removes, moves and cursor moves reach `playlist` here (WorkbenchWorld).
-import { h, icon, on, route, store, playlistHref, plural, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { h, on, store, playlistHref, plural, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { icon } from "./dom.js";
+import { toast } from "./toast.js";
+import { route } from "./router.js";
 import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, gapOf, clampCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
-import { emptyNote, markBusy, pressOnly } from "./lists.js";
+import { backLink, emptyNote, markBusy, pressOnly } from "./domPage.js";
 import { exclusive } from "./flow.js";
 import { narrowedRows } from "./rowPane.js";
 import { LIB_KIND, PL_KIND, libraryMount, playlistMount } from "./workbenchRows.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
 import { nearHashes, nearKey, shouldRequery, sidesOf, sideOf, emptyHint } from "./relativeLogic.js";
-import { NO_MUSIC, NONE, backLink } from "./collections.js";
+import { NO_MUSIC, NONE } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
 import { lifetime } from "./poll.js";
 import { load, notes, rowsOf } from "./playlist.js";

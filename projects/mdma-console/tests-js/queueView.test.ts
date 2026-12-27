@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The `#/queue` view (#274, S2) on an in-memory page (fakeBrowser.ts) behind a faked node: queue.js's
-// route, drawn by core.js's router, with upNext.ts's utsikt root for Up next, narrow.js's bar above it
+// route, drawn by router.js, with upNext.ts's utsikt root for Up next, narrow.js's bar above it
 // and Recently played below it. Everything happens through the page's own wiring: the router, the
 // player, queue and tracks events, clicks, keys and pointers.
 import { Browser, type El, install } from "./fakeBrowser.ts";
@@ -13,7 +13,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 // The address bar: the router reads it; a test moves it and draws the route, as a hashchange does.
 let hash = "#/queue";
@@ -32,6 +32,8 @@ const node = fakeNode({ [HISTORY]: plays, [EDIT]: { status: 200, body: { queue: 
 
 // Imported once the page is there, and wired as app.js wires it.
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -40,7 +42,7 @@ const { widthsKey } = await import("../static/js/trackListLogic.js");
 core.init();
 lists.init();
 queue.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 /** The views' narrowing texts (core.js store.nb), by view key. */
 const narrowing = core.store.nb as Record<string, string>;
 for (const h of [A, B, C, D]) core.store.tracks.set(h, { ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist" });
@@ -48,7 +50,7 @@ for (const h of [A, B, C, D]) core.store.tracks.set(h, { ...placeholderTrack(h),
 /** The route at `to` drawn, as the router draws it on a hashchange. */
 function go(to: string): void {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   doc.animate();
 }
 
@@ -67,7 +69,11 @@ const rowAt = (at: number) => qview().querySelector('li[data-at="' + at + '"] .t
 const menuButton = (at: number) => rowAt(at).querySelector('button[aria-haspopup="menu"]')!;
 const clearButton = () => viewRoot.querySelector(".topbar button")!;
 const edits = () => node.posts().filter((s) => s.path === "/api/queue/edit").map((s) => s.body);
-const toastText = () => doc.querySelector("#toast-msg")!.textContent;
+/** What the toast says, drawn in its frame (toast.ts). */
+const toastText = () => {
+  doc.animate();
+  return doc.querySelector("#toast-msg")!.textContent;
+};
 
 /**
  * The view's search: `text` typed into its bar, the server answering with `matched`. narrow.js keeps an
@@ -90,7 +96,7 @@ async function narrowedTo(text: string, matched: string[]): Promise<void> {
 /** Each test starts on a fresh `#/queue`: nothing narrowed, no menu, the player idle, nothing sent. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     narrowing.queue = "";
     (core.store.player as { state: string; now: string | null }).state = "idle";
     (core.store.player as { now: string | null }).now = null;
@@ -225,7 +231,7 @@ test("narrowed, the view draws only the matching rows with the filter bar, offer
   const menu = doc.querySelector("#menu")!;
   const opened = [menu.querySelector(".t")?.textContent, rowAt(2).querySelector('button[aria-haspopup="menu"]')!.classList.contains("opening")];
   const labels = menu.querySelectorAll("button").map((b) => b.textContent).filter((t) => /Up next|Move to next|Move (up|down)/.test(t!)); // the Up next moves, not the track's own items
-  core.closeMenu();
+  layer.closeMenu();
   doc.animate();
   assertEquals(
     [rows(), bar.querySelector(".msg")!.textContent, rowAt(0).closest("li")!.querySelector(".handle")!.classList.contains("off"), opened, labels],

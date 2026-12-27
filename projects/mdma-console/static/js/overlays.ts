@@ -2,7 +2,7 @@
 // inert. It draws the confirm dialogs, a stack: a confirm asked over another opens on top of it,
 // and each is answered on its own (#271); the action menu, one at a time: a menu opened over a
 // menu replaces it (#272); and under them both a sheet, a modal with a state of its own (the filters
-// sheet, narrow.js and filtersSheet.ts), one at a time. core.js's confirmDlg, openMenu and openSheet
+// sheet, narrow.js and filtersSheet.ts), one at a time. Its confirmDlg, openMenu and openSheet (below)
 // ask it. Esc is the layer's one capture-phase listener: it closes the menu first, else the top
 // confirm, else the sheet, and stops there, so nothing behind sees it (utsikt hears Esc last, at the
 // document): one stack, so one Esc, one Tab trap and one focus return for every overlay. utsikt keeps Tab inside the top
@@ -372,6 +372,99 @@ export interface OpenSheet<M> {
   /** Gives the sheet a message; nothing once it closed. */
   readonly tell: (msg: M) => void;
   readonly isOpen: () => boolean;
+}
+
+/* ------------------------------------------------------------ the page's layer */
+
+// The confirms, the menu and the sheet as the pages ask for them (out of core.js in #262 S5.8): one layer
+// on #overlays, started by init().
+
+let layer: Overlays | null = null;
+
+const started = (): Overlays => {
+  if (!layer) throw new Error("overlays.ts: an overlay asked for before init()");
+  return layer;
+};
+
+/** An opener: what had the focus when an overlay opened, and gets it back. */
+type Opener = Focusable & { closest?: (selector: string) => unknown };
+
+// lists.js says what an opener's home is (the row it is in, the keyboard focus unit) and what follows an
+// anchor a redraw replaced (setFocusHome).
+let homeOf: (opener: Opener) => () => Focusable | null = () => () => null;
+let anchorOf: (anchor: Anchor) => () => Anchor | null = (anchor) => () => (anchor.isConnected ? anchor : null);
+
+/**
+ * lists.js says what an opener's home is: `home(opener)` returns a function giving the row the opener is in (or
+ * the one that replaced it), or null; and `follow(anchor)` one giving the anchor, or what replaced it, or null.
+ */
+export function setFocusHome(home: typeof homeOf, follow: typeof anchorOf): void {
+  homeOf = home;
+  anchorOf = follow;
+}
+
+const backOf = (opener: Opener | null): Back | null => (opener ? { opener, home: homeOf(opener) } : null);
+
+const activeOpener = (): Opener | null => (document.activeElement as unknown as Opener | null) ?? null;
+
+/**
+ * Modal confirm, on top of any open one (each is answered on its own). Runs `fn` only on the OK
+ * button. opts.onCancel runs when it closes any other way; opts.destructive: false drops the OK
+ * button's warning colour (default: it keeps it). The focus goes back to the opener on close.
+ */
+export function confirmDlg(title: string, text: string, ok: string, fn: () => unknown, opts: { onCancel?: (() => unknown) | null; destructive?: boolean } = {}): void {
+  started().ask({ title, text, ok, destructive: opts.destructive !== false, yes: fn, no: opts.onCancel || null, back: backOf(activeOpener()) });
+}
+
+/** A menu item as the pages give it: [icon, label, fn, cls?, disabled?, busy?] (icon may be null), or "-" for a separator. */
+export type MenuItem = readonly [string | null, string, () => unknown, (string | null)?, boolean?, boolean?] | "-";
+
+/**
+ * Open the action menu (#menu) in place of any open one: a bottom sheet on phones, from 600px up placed by
+ * the CSS next to `anchor`, which has the class `opening` while it is open (anchor may be null: then it
+ * stays where the CSS puts it). A disabled item is shown dimmed and does nothing; a busy one is waiting for
+ * its request, aria-busy. head: [title, subtitle?]. The first enabled item gets the focus (the menu itself
+ * when none is enabled). opts.onClose runs once when the menu closes, however it closes; on a choice the
+ * focus goes back to the opener's home first, then onClose runs, then the item's fn. When a redraw replaces
+ * `anchor`, the menu moves to what is in its place, and closes when nothing is. opts.drawsMark: the anchor
+ * draws `opening` itself (an utsikt view, from its state), and the layer leaves its class alone.
+ */
+export function openMenu(anchor: (Anchor & Opener) | null, items: readonly MenuItem[], head?: readonly string[] | null, opts: { onClose?: (() => unknown) | null; drawsMark?: boolean } = {}): void {
+  const opener = anchor || activeOpener();
+  started().menu({
+    head: head || null,
+    entries: items.map((it) => it === "-" ? it : { icon: it[0] || null, label: it[1], fn: it[2], cls: it[3] || null, disabled: !!it[4], busy: !!it[5] }),
+    onClose: opts.onClose || null,
+    back: backOf(opener),
+    anchor: anchor || null,
+    follow: anchor ? anchorOf(anchor) : null,
+    drawsMark: !!opts.drawsMark,
+  });
+}
+
+/** Close the open menu, if any. */
+export const closeMenu = (): void => started().closeMenu();
+
+/** Open a sheet (a modal with a state of its own, as narrow.js's filters sheet) in place of any open one, under every confirm and menu. */
+export const openSheet = <S, M, E>(sheet: SheetAsk<S, M, E>): OpenSheet<M> => started().sheet(sheet);
+
+/**
+ * Start the layer on #overlays. core.js init() calls it first, before every feature module's init(): its
+ * capture-phase Esc handler must be the first one registered, so that Esc closes the topmost overlay
+ * (the menu, then the top confirm, then the sheet) and the player behind it stays.
+ */
+export function init(frames: RootWorld["frames"], report: RootWorld["report"]): void {
+  layer = overlaysLayer(document.querySelector("#overlays") as unknown as HostElement, {
+    doc: document as unknown as RootWorld["doc"],
+    body: document.body,
+    frames,
+    report,
+    watch: (changed) => {
+      const seen = new MutationObserver(changed);
+      seen.observe(document.body, { childList: true, subtree: true });
+      return () => seen.disconnect();
+    },
+  });
 }
 
 /** Runs the overlay layer on `root`, for the page's whole life: it is never stopped. */

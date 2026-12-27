@@ -64,6 +64,7 @@ export async function installWorkbenchProbe(place: Place): Promise<string> {
   const base = app.src.replace(/app\.js(\?.*)?$/, "");
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
+  const router: Any = await import(base + "router.js");
   const store = core.store;
   // Paints a `show` or `top` may take before the workbench is called not drawn.
   const MAX_FRAMES = 1000;
@@ -121,13 +122,13 @@ export async function installWorkbenchProbe(place: Place): Promise<string> {
     },
     firstDraw() {
       history.replaceState(null, "", place.route);
-      return sample(() => core.renderRoute());
+      return sample(() => router.renderRoute());
     },
     noChange: () => sample(() => core.emit("player")),
     async top(pane) {
       window.scrollTo(0, 0);
       history.replaceState(null, "", place.route);
-      core.renderRoute();
+      router.renderRoute();
       await gate.calm();
       await rowsDrawn();
       (firstRow(pane) as HTMLElement).focus({ preventScroll: true });

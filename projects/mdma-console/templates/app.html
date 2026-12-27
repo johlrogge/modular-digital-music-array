@@ -44,7 +44,7 @@
   <div class="npbar" id="npbar" role="region" aria-label="Now playing" hidden>
     <div class="now" data-open-player>
       <div class="art" id="bar-art"></div>
-      <div class="info"><div class="k" id="bar-kick" hidden>Previewing</div><div class="t" id="bar-title"></div><div class="m" id="bar-artist"></div><div class="m listen-note" id="listen-note-bar" data-listen-note role="status" hidden></div></div>
+      <div class="info"><div class="k" id="bar-kick" hidden>Previewing</div><div class="t" id="bar-title"></div><div class="m" id="bar-artist"><span id="bar-sub"></span><a id="bar-warn" hidden></a></div><div class="m listen-note" id="listen-note-bar" data-listen-note role="status" hidden></div></div>
     </div>
     <div class="mob ctl">
       <button class="icon-btn" data-like-now aria-label="Like" hidden><svg class="i"><use href="#i-heart"/></svg></button>
@@ -124,7 +124,7 @@
 </div>
 
 <div class="vh" id="nav-live" role="status" aria-live="polite"></div>
-<div class="toast" id="toast" role="status" aria-live="polite"><span id="toast-msg"></span><button id="toast-act" hidden>Undo</button></div>
+<div id="toast"></div>
 <div id="overlays"></div>
 
 </body>

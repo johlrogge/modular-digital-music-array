@@ -17,7 +17,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 (globalThis as Record<string, unknown>).location = { hash: "#/settings" };
 sessionStorage.clear();
@@ -35,6 +35,7 @@ const node = fakeNode({
   [reachOf("8A+-1")]: reachAnswer(["8A", "9A"]),
 });
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const narrow = await import("../static/js/narrow.js");
 const sheetModule = await import("../static/js/filtersSheet.ts");
 const { emptyFilters } = await import("../static/js/logic.js");
@@ -304,7 +305,7 @@ test("a confirm over the sheet: Esc answers the confirm only, the next Esc close
   await drawn();
   const badge = await openFrom();
   const said: string[] = [];
-  core.confirmDlg("Sure", "Really?", "OK", () => said.push("yes"), { onCancel: () => said.push("no") });
+  layer.confirmDlg("Sure", "Really?", "OK", () => said.push("yes"), { onCancel: () => said.push("no") });
   await drawn();
   assertEquals([doc.querySelectorAll("#overlays #confirm").length, sheet() !== null], [1, true]);
   doc.press("Escape");
@@ -319,7 +320,7 @@ test("a menu over the sheet: Esc closes the menu only, the next Esc closes the s
   mounted();
   await drawn();
   await openFrom();
-  core.openMenu(sheet()!.querySelector("#f-apply"), [["play", "Something", () => {}]]);
+  layer.openMenu(sheet()!.querySelector("#f-apply"), [["play", "Something", () => {}]]);
   await drawn();
   assertEquals([doc.querySelectorAll("#overlays #menu").length, sheet() !== null], [1, true]);
   doc.press("Escape");

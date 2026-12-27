@@ -90,7 +90,7 @@ doc.body.append(
   scrim,
   player,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 // The probe finds the console's modules where the page's app.js came from: here, the same files the test imports.
 const app = doc.el("script", { type: "module" });
@@ -99,6 +99,7 @@ const pageQuery = doc.querySelector.bind(doc);
 doc.querySelector = (selector: string) => (selector.startsWith("script") ? app : pageQuery(selector));
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -118,7 +119,7 @@ g.location = {
   set hash(h: string) {
     hash = h;
     later(1, () => {
-      core.renderRoute();
+      router.renderRoute();
       player.classList.remove("open");
       for (const l of hashListeners.splice(0)) l.fn(); // every one the probe adds is `once`
     });
@@ -129,10 +130,10 @@ g.history = { replaceState: (_s: unknown, _t: string, h: string) => void (hash =
 core.init();
 lists.init();
 queue.init();
-core.route("settings/:page?", (root: El) => root.append(doc.el("h1", {}, doc.el("span")))); // settings.js's place: no queue drawn
+router.route("settings/:page?", (root: El) => root.append(doc.el("h1", {}, doc.el("span")))); // settings.js's place: no queue drawn
 // The page's first route, drawn at its start as app.js's startRouter draws it. Without it the address bar says
 // #/queue and nothing drew the view: a test that came first and showed the view found no route change to draw it.
-core.renderRoute();
+router.renderRoute();
 
 const EDIT = "POST /api/queue/edit";
 const PLAYER = "GET /api/player";

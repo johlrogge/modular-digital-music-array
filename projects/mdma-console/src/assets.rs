@@ -219,7 +219,8 @@ mod tests {
     // Raised 191 to 192 KiB with utsikt v0.28.0-v0.30.0 (canvas paint, owns, aria-current, search and number fields; #262); measured 195956 B
     // Raised 192 to 194 KiB with the collection heads and Marked as utsikt roots (#262 S5.4: collectionHead.ts, marked.ts; collectionHeader and playlist.js's header DOM out); measured 197866 B
     // Raised 194 to 195 KiB with Find duplicates as an utsikt root (#262 S5.5: manage.ts; confirmIrreversible out) on top of the plugin nav (S5.7); measured 198968 B
-    const JS_BUDGET_GZ: usize = 195 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 195 to 198 KiB with the router, toast, askText and page heads as roots (#262 S5.8: core.js 1054 to 754 lines); measured 202457 B
+    const JS_BUDGET_GZ: usize = 198 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

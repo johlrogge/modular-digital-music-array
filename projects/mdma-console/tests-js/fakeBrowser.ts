@@ -1,5 +1,5 @@
 // utsikt's in-memory DOM (ui/dom.ts) grown to what the console's pages need: the track lists, the menus,
-// core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
+// the toast. Selectors are the simple ones the console uses: tags, #id, .class,
 // [attr], [attr="value"] and :focus-within, joined by spaces or `>` or listed with commas. Nothing is laid out
 // (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
 // (MutationObserver) are told by `mutated()`, as a browser would after a change. Installed with
@@ -123,6 +123,14 @@ export class El extends FakeElement {
   }
   /** How far the box is scrolled sideways, which a test sets: 0 for a new box, as in a browser. */
   scrollLeft = 0;
+  /** How often a field was asked to report its validity (askText.ts asks before it sends). */
+  validityReports = 0;
+  /** As a browser checks a text field: a `pattern` must match the whole value; an empty value passes. */
+  reportValidity(): boolean {
+    this.validityReports++;
+    const pattern = this.getAttribute("pattern");
+    return !pattern || this.value === "" || new RegExp("^(?:" + pattern + ")$", "u").test(this.value);
+  }
   get hidden(): boolean {
     return this.getAttribute("hidden") !== null;
   }

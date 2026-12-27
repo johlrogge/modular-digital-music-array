@@ -4,14 +4,14 @@
 // status says, Bandcamp being down included.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
 import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, reportFault, toast } from "./core.js";
+import { api } from "./core.js";
+import { toast } from "./toast.js";
 import { type Failure, failure } from "./errors.js";
 import { createPoller, type Env } from "./poll.js";
 import { disabledWhen, sectionHead } from "./listViews.js";
-import { settingsPage } from "./lists.js";
+import { settingsPage } from "./pageHead.js";
 import { bandcampLine, bandcampSummary } from "./logic.js";
 import type { BandcampStatus, BandcampSync } from "../../types/api.d.ts";
 
@@ -277,10 +277,5 @@ export function bandcampPage(body: HostElement, world: World): () => void {
 
 /** The page at #/settings/bandcamp; the router calls what it returns when the page is left. */
 export function viewBandcamp(root: HTMLElement): () => void {
-  return bandcampPage(settingsPage(root, "Bandcamp", []), {
-    doc: document,
-    frames: pageFrames,
-    say: toast,
-    report: reportFault,
-  });
+  return settingsPage(root, "Bandcamp", (body, world) => bandcampPage(body, { ...world, say: toast }));
 }

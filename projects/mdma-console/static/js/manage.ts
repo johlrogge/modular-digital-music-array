@@ -10,11 +10,14 @@
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
-import { api, confirmDlg, reportFault, route, toast } from "./core.js";
+import { api } from "./core.js";
+import { confirmDlg } from "./overlays.js";
+import { toast } from "./toast.js";
+import { route } from "./router.js";
 import { type Failure, reason } from "./errors.js";
-import { pageHead } from "./lists.js";
+import { headPart } from "./pageHead.js";
+import { pageWorld } from "./pageFrames.js";
 import { failedNote, iconButton, loadingNote, note, sectionHead } from "./listViews.js";
 import {
   CONFIRM_NOTE,
@@ -346,7 +349,7 @@ export function view(s: State): View<Action>[] {
 export interface World extends RootWorld {
   /** A toast; `warn` when something was left undone. */
   readonly say: (text: string, warn: boolean) => void;
-  /** Asks `title` with `text`: `yes` on `ok`, `no` on any other close (core.js's confirmDlg, through overlays.ts). */
+  /** Asks `title` with `text`: `yes` on `ok`, `no` on any other close (overlays.ts confirmDlg). */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown, no: () => unknown) => unknown;
 }
 
@@ -406,11 +409,9 @@ export function managePage(body: HostElement, world: World): () => void {
 
 /** The Manage page; the router calls what it returns when the page is left. */
 function viewManage(root: HTMLElement): () => void {
-  pageHead(root, { href: "#/library", text: "Library" }, "Manage");
-  return mountPage(root, [(body) => managePage(body, {
-    doc: document,
-    frames: pageFrames,
-    report: reportFault,
+  const world = pageWorld();
+  return mountPage(root as unknown as HostElement, [headPart({ href: "#/library", text: "Library" }, "Manage", world), (body) => managePage(body, {
+    ...world,
     say: (text, warn) => toast(text, null, undefined, { warn }),
     confirm: (title, text, ok, yes, no) => confirmDlg(title, text, ok, yes, { onCancel: no }),
   })], document);

@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// The library's grid tabs on utsikt (#262 S5.2): library.ts's route drawn by core.js's router, with
+// The library's grid tabs on utsikt (#262 S5.2): library.ts's route drawn by router.js, with
 // narrow.js's bar, the tabs and the grid as roots, on an in-memory page (fakeBrowser.ts) behind a
 // faked node. Everything happens through the page's own wiring: the router, the player, tracks and
 // playlists events, the bar's answers, clicks. The design's refresh paths, one test each: a narrowing
@@ -17,12 +17,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el(
-    "div",
-    { id: "toast" },
-    doc.el("span", { id: "toast-msg" }),
-    doc.el("button", { id: "toast-act" }),
-  ),
+  doc.el("div", { id: "toast" }),
 );
 let hash = "#/library/albums";
 (globalThis as Record<string, unknown>).location = {
@@ -36,6 +31,8 @@ let hash = "#/library/albums";
 
 const node = fakeNode({});
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -43,7 +40,7 @@ const { GRID_LIMIT, libraryShown } = await import("../static/js/library.ts");
 core.init();
 lists.init();
 views.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -97,7 +94,7 @@ async function drawn(): Promise<void> {
 
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 
@@ -152,7 +149,7 @@ function changesDuring(fn: () => void): number {
 /** Each test starts on a fresh `#/library/albums`: the four tracks and two playlists, nothing narrowed, the player idle. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     doc.recorders.clear();
     store.nb.lib = "";
     store.f.lib = {};
@@ -423,6 +420,40 @@ test("on the Playlists tab the name of a new playlist being typed survives a pla
     field.value,
     names(),
   ], [true, "Road trip", ["Late"]]);
+});
+
+test("the new-playlist bar is a root: New playlist says whether the name's field is open, the field sits in the bar's row, and Esc gives the focus back", async () => {
+  await go("#/library/playlists");
+  const bar = viewRoot.querySelector(".newpl-bar")!;
+  const opener = () => bar.querySelectorAll("button").find((b) => b.textContent === "New playlist")!;
+  const before = [opener().getAttribute("aria-expanded"), bar.querySelector('a[href="#/bin"]')!.getAttribute("class")];
+  opener().click();
+  doc.animate();
+  doc.body.querySelectorAll('#overlays [role="menuitem"]').find((b) => b.textContent.includes("Empty playlist"))!.click();
+  await drawn();
+  const field = bar.querySelector("input.newpl")!;
+  const open = [opener().getAttribute("aria-expanded"), doc.activeElement === field, field.getAttribute("pattern")];
+  doc.press("Escape");
+  await drawn();
+  assertEquals([before, open, bar.querySelector("input.newpl"), opener().getAttribute("aria-expanded"), doc.activeElement === opener()], [
+    ["false", "btn ghost"],
+    ["true", true, "[A-Za-z0-9_\\-]+"],
+    null,
+    "false",
+    true,
+  ]);
+});
+
+test("leaving the Playlists tab with the name's field open closes it", async () => {
+  await go("#/library/playlists");
+  viewRoot.querySelectorAll(".newpl-bar button").find((b) => b.textContent === "New playlist")!.click();
+  doc.animate();
+  doc.body.querySelectorAll('#overlays [role="menuitem"]').find((b) => b.textContent.includes("Empty playlist"))!.click();
+  await drawn();
+  const field = viewRoot.querySelector("input.newpl")!;
+  field.type("Half");
+  await go("#/library/albums");
+  assertEquals([field.parent, viewRoot.querySelector("input.newpl")], [null, null]);
 });
 
 Deno.test("libraryShown works an answer out once: the counts while narrowed, a grid tab's cards, its note; the Tracks tab unnarrowed asks no work", () => {

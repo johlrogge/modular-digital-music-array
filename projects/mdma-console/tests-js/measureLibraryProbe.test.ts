@@ -49,7 +49,7 @@ g.KeyboardEvent = class {
 };
 
 const view = doc.el("section", { id: "view" });
-doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
+doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
 const app = doc.el("script", { type: "module" });
 app.src = import.meta.resolve("../static/js/app.js");
 const pageQuery = doc.querySelector.bind(doc);
@@ -59,6 +59,7 @@ g.location = { get hash() { return hash; }, set hash(h: string) { hash = h; } };
 g.history = { replaceState: (_s: unknown, _t: string, h: string) => void (hash = h) };
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const { rowPane } = await import("../static/js/rowPane.ts");
 const { LIBRARY_KIND, NO_MATCHES_NOTE, NO_MUSIC_NOTE } = await import("../static/js/libraryTracks.ts");
@@ -67,6 +68,7 @@ const { placeholderTrack } = await import("../static/js/logic.js");
 const HASHES = ["sha256:a", "sha256:b", "sha256:c", "sha256:d"];
 const TRACKS = HASHES.map((h, i) => ({ ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist", added: "2026-12-0" + (i + 1) + "T00:00:00Z", marks: [] as string[] }));
 
+core.init();
 lists.init();
 /**
  * A windowed list's stand-in (utsikt's, static/js/ui/windowed.ts): `rows` rows of ROW_PX each, the
@@ -78,7 +80,7 @@ const ROW_PX = 50;
 const OVERSCAN_PX = 200;
 let drawWindow = () => {};
 
-core.route("library/:tab?", (root: El) => {
+router.route("library/:tab?", (root: El) => {
   const box = doc.el("div");
   root.append(box);
   if (windowedRows !== null) {
@@ -100,7 +102,7 @@ core.route("library/:tab?", (root: El) => {
   const pane = rowPane({ kind: LIBRARY_KIND, rows: { order: "sorted" }, empty: { missing: () => NO_MUSIC_NOTE, none: NO_MATCHES_NOTE } }, () => bar);
   box.append(pane.el as unknown as El);
   bar.refresh();
-  core.onView("sort", () => bar.refresh());
+  router.onView("sort", () => bar.refresh());
   return () => pane.dispose();
 });
 
@@ -153,7 +155,7 @@ async function withProbe(fn: (probe: LibraryProbe, node: ReturnType<typeof fakeN
     core.startSync();
     await core.loadCatalogue();
     hash = PLACE.route;
-    core.renderRoute();
+    router.renderRoute();
     await installLibraryProbe(PLACE);
     const probe = g.__library as LibraryProbe;
     await until(probe.show());

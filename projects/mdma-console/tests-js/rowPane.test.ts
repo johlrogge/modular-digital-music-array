@@ -15,7 +15,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 let hash = "#/settings";
 (globalThis as Record<string, unknown>).location = {
@@ -33,6 +33,8 @@ const held: string[] = [];
 const node = fakeNode({}, held);
 
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const collections = await import("../static/js/collections.js");
@@ -48,7 +50,7 @@ lists.init();
 views.init();
 collections.init();
 playlist.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -88,7 +90,7 @@ async function drawn(): Promise<void> {
 /** The route at `to` drawn, as the router draws it on a hashchange. */
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 
@@ -122,7 +124,7 @@ function recorded(): El[] {
 /** Each test starts with the four tracks, nothing narrowed, sorted by title, the player idle, on another page. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     held.splice(0);
     for (const key of ["GET /api/bandcamp/playlist-links", "GET /api/bandcamp/playlist-sync", "GET /api/bandcamp/playlists"]) delete node.answers[key];
     doc.recorders.clear();

@@ -1,16 +1,17 @@
 // Building blocks for lists of music: the action menu, the rules of a track row's keys (trackRow.ts draws
-// the rows, on utsikt), the bin moves and the page builders still in DOM (cards, queue buttons and the bulk bar are listViews.ts views).
+// the rows, on utsikt), the bin moves and the places a row's focus goes back to. The pages' views are
+// listViews.ts's and pageHead.ts's.
 // Every click that can change what is heard goes through core's `actions`; nothing here calls a
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
 // exception is a preview row (the playlist workbench's), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { setFocusHome, $$, goToItems, fill, kicker, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
-import { restoreTarget } from "./overlays.js";
-import { conflictCurrent, reason } from "./errors.js";
-import { loader } from "./flow.js";
+import { goToItems, store, actions, queueBusy, setOf, enc, plural, playlistHref, marksOf, keyText, api, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$ } from "./dom.js";
+import { toast } from "./toast.js";
+import { restoreTarget, setFocusHome, openMenu } from "./overlays.js";
+import { conflictCurrent } from "./errors.js";
 import { chord, noModifiers } from "./keys.js";
-import { SETTINGS_LINK } from "./links.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { QUEUE_BUTTONS, queueRun } from "./listViews.js";
@@ -367,100 +368,6 @@ export function rowLabel({ title, artist, previews, previewing, playing }) {
 /** What the cells of a row show: the console's own formatting, handed to the column registry's text() (trackRow.ts). */
 export const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
 
-/** A page's heading row: title, an optional line under it, an optional `link` node, and the Settings gear on phones. */
-export function topbar(title, sub, link) {
-  const gear = h("a", { class: "icon-btn status-dot mobile-only", href: "#/settings", "aria-label": "Settings" }, [icon("gear")]);
-  return h("div", { class: "topbar" }, [
-    h("div", {}, [h("h1", { text: title, tabindex: "-1" }), sub ? h("div", { class: "sub", text: sub }) : null]),
-    link ? h("div", { style: "display:flex;align-items:center;gap:4px" }, [link, gear]) : gear,
-  ]);
-}
-
-/** The link back to the page this one belongs to. */
-export const backLink = (href, text) => h("a", { class: "back", href }, [icon("left", "sm"), text]);
-
-/** A sub page's head: a back link to `back` ({ href, text }), then the title. Returns the topbar. */
-export function pageHead(root, back, title) {
-  const top = topbar(title);
-  root.append(h("div", { class: "coll-bar" }, [backLink(back.href, back.text)]), top);
-  return top;
-}
-
-/** A settings page: its head (back to Settings, `title`), then `kids` in the page's settings-wrap, which is returned. */
-export function settingsPage(root, title, kids) {
-  pageHead(root, SETTINGS_LINK, title);
-  const wrap = h("div", { class: "settings-wrap" }, kids);
-  root.appendChild(wrap);
-  return wrap;
-}
-
-/** A note in place of rows. link: { href, text } adds a link after the text. */
-export function emptyNote(title, text, link) {
-  return h("div", { class: "empty" }, [h("b", { text: title }), text, link ? h("a", { class: "link", href: link.href, text: link.text }) : null]);
-}
-
-/** The nodes of a failed load: the note and a "Try again" that calls `retry`. */
-export const failedNote = (title, e, retry) => [emptyNote(title, reason(e)), h("button", { class: "link", text: "Try again", onclick: retry })];
-
-/* ------------------------------------------------------------ settings-page builders */
-
-/** A note in place of rows while they load. */
-export const loadingNote = (text = "Loading…") => h("div", { class: "empty", text });
-
-/** A section's head: the title, its `count` as a kicker and a `link` node at the far end, when given; `spaced` sets space above it (a section below others). */
-export const sectionHead = (title, { count, link, spaced = false } = {}) => h("div", { class: "section-head" + (spaced ? " spaced" : "") }, [h("h2", {}, [title, ...(count == null ? [] : [" ", kicker(count)])]), link]);
-
-/** A button with an icon before its label. `attrs.class` is added to "btn". */
-export const btn = (iconId, label, attrs = {}) => h("button", { ...attrs, class: ["btn", attrs.class].filter(Boolean).join(" ") }, [icon(iconId, "sm"), label]);
-
-
-/** Set aria-pressed on each of `buttons` to what `isOn(button, index)` says. */
-export const pressOnly = (buttons, isOn) => buttons.forEach((b, i) => b.setAttribute("aria-pressed", String(isOn(b, i))));
-
-/** A row's title cell: the title and, under it, a small `sub` (text or a node). `keepSmall` keeps the sub line small on narrow screens too. */
-export const titleCell = (title, sub, { keepSmall = false } = {}) => h("span", { class: "ttl" + (keepSmall ? " keep-small" : "") }, [title, sub ? h("small", {}, [sub]) : null]);
-
-/**
- * What a region shows for a loader state ({ kind, busy }, flow.js): "keep" what is there while a value
- * is fetched again, "loading" while there is none yet (first load, or Try again after a failure),
- * else the settled "failed" or "ready".
- */
-export const regionShows = ({ kind, busy }) => (busy ? (kind === "ready" ? "keep" : "loading") : kind);
-
-/**
- * Draw what `load(arg)` resolves into `region`: loadingNote until the first answer, then
- * `render(value, arg)` (an array of nodes), or `failed(error, retry)` (default: failedNote(failTitle))
- * with a Try again that loads again with the same `arg`. An answer that comes after `life.gone` is
- * dropped, and so is one a newer `reload()` has overtaken (flow.js loader). Returns { reload(arg) }.
- */
-export function loadInto(region, { life, load, render, failTitle, failed = (e, retry) => failedNote(failTitle, e, retry) }) {
-  const view = loader(load, () => {
-    if (life.gone) return;
-    const state = view.state();
-    const { value, error, arg } = state;
-    const draw = {
-      keep: () => {},
-      loading: () => region.replaceChildren(loadingNote()),
-      failed: () => region.replaceChildren(...failed(error, () => view.retry())),
-      ready: () => fill(region, ...render(value, arg)),
-    };
-    draw[regionShows(state)]();
-  });
-  return { reload: (arg) => view.reload(arg) };
-}
-
-/** The onChange for flow.js exclusive that only says so: while a run is out `el` is aria-busy. */
-export const markBusy = (el) => (on) => el.setAttribute("aria-busy", String(on));
-
-/** The onChange for flow.js exclusive: while a run is out `el` is aria-busy and its buttons are disabled. */
-export const holding = (el) => {
-  const mark = markBusy(el);
-  return (on) => {
-    mark(on);
-    for (const b of el.querySelectorAll("button")) b.disabled = on;
-  };
-};
-
 /* ============================================================ row keys */
 
 /** What every track row answers to for moving between rows (aria-keyshortcuts). */
@@ -553,5 +460,5 @@ export function anchorIn(opener, home) {
   };
 }
 
-/** anchorIn for an opener in a row: core.js openMenu asks it. */
+/** anchorIn for an opener in a row: overlays.ts openMenu asks it. */
 export const rowAnchor = (opener) => anchorIn(opener, rowHome(opener));

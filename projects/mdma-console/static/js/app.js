@@ -6,7 +6,8 @@
 // module evaluation order: dependencies first). Keep it: listeners for the same event fire in the
 // order they were added (core's capture handlers first, then the player's keys before the rows',
 // the narrowing cache before the views'), and the first route that matches wins.
-import { init as initCore, startRouter, loadCatalogue, loadPlaylists, loadMarksConfig, refreshPlayer, startSync } from "./core.js";
+import { init as initCore, loadCatalogue, loadPlaylists, loadMarksConfig, refreshPlayer, startSync } from "./core.js";
+import { startRouter } from "./router.js";
 import { init as initPlayer } from "./player.js";
 import { init as initListen } from "./listen.js";
 import { init as initNarrow } from "./narrow.js";

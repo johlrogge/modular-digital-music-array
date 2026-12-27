@@ -1,5 +1,5 @@
 // The routes of Home (home.ts), the library (library.ts) and Marked (marked.ts), and home as the fallback.
-import { route, routeFallback } from "./core.js";
+import { route, routeFallback } from "./router.js";
 import { viewHome } from "./home.js";
 import { viewLibrary } from "./library.js";
 import { viewMarked } from "./marked.js";

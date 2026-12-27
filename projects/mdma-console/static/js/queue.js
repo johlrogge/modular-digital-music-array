@@ -5,9 +5,14 @@
 //
 // Every edit goes through actions.editQueue(expect, next, label), from upNext.ts's effects. Nothing here
 // touches playback.
-import { $$, api, h, on, onView, reportFault, route, store } from "./core.js";
+import { api, on, reportFault, store } from "./core.js";
+import { $$ } from "./dom.js";
+import { onView, route } from "./router.js";
 import { reason } from "./errors.js";
-import { btn } from "./lists.js";
+import { viewsOf } from "./ui/view.js";
+import { iconButton } from "./listViews.js";
+import { classed, domPart, mountPage, mountRoot } from "./pageRoots.js";
+import { pageWorld } from "./pageFrames.js";
 import { historyLoader, startedAPlay } from "./historyLogic.js";
 import { narrowedView, matchSet, clearNarrowing } from "./narrow.js";
 import { keptWidths, rowSource, world } from "./rowWorld.js";
@@ -19,12 +24,11 @@ const KEY = "queue"; // the Up next view's key in store.nb
 /* ------------------------------------------------------------ recently played */
 
 /**
- * The Recently played section below Up next (ADR-017 §2.10): what the node's library lists as played,
- * newest first, 50 at a time, drawn by its root (recentlyPlayed.ts). It starts over when the playing
- * track changes (a new play is the newest entry). Returns { el, reload(), sync(), dispose() }.
+ * The Recently played section below Up next (ADR-017 §2.10), on the empty `el`: what the node's library
+ * lists as played, newest first, 50 at a time, drawn by its root (recentlyPlayed.ts). It starts over when
+ * the playing track changes (a new play is the newest entry). Returns { reload(), sync(), dispose() }.
  */
-function historySection() {
-  const el = h("section", { class: "qhistory" });
+function historySection(el) {
   const loader = historyLoader(
     (path) => api(path),
     () => sync(),
@@ -37,7 +41,7 @@ function historySection() {
   };
   const root = recentlyPlayed(el, source(), keptWidths(HISTORY_ID), { ...world(), load: (op) => (op === "retry" ? loader.retry() : loader.more()) });
   const sync = () => root.dispatch({ type: "history-synced", ...source() });
-  return { el, reload: () => loader.reload(), sync, dispose: root.stop };
+  return { reload: () => loader.reload(), sync, dispose: root.stop };
 }
 
 /* ------------------------------------------------------------ badges */
@@ -110,51 +114,63 @@ export function init() {
 
   /* ------------------------------------------------------------ the view */
 
-  route(
-    "queue",
-    (root) => {
-      const box = h("div", { class: "qview" });
-      const upNext = upNextView(box, synced(), keptWidths(LIST_ID), { ...world(), clearNarrowing: () => clearNarrowing(KEY) });
-      // The live Up next, as the panels' Clear takes it.
-      const clear = btn("trash", "Clear", { class: "ghost", onclick: () => upNext.dispatch({ type: "clear", queue: store.player.queue.slice() }) });
-      root.appendChild(h("div", { class: "topbar" }, [h("h1", { text: "Up next" }), clear]));
-      // The controller owns the bar, the stale guard and the failure policy, and rebuilds the bar
-      // (badge, chips, text) when this view's filters change or Clear is pressed. The match set is
-      // the catalogue's, whatever Up next holds: only a filter change or a new catalogue asks again.
-      const view = narrowedView({
-        key: KEY,
-        placeholder: "Filter Up next",
-        fetch: matchSet,
-        render: (state, ctx) => upNext.dispatch({ type: "narrowed", narrow: narrowOf(state, ctx) }),
-      });
-      root.appendChild(view.el);
-      root.appendChild(box);
-      roots.set(box, upNext.dispatch);
-      const history = historySection();
-      root.appendChild(history.el);
-      history.reload();
-      view.refresh({ bar: true });
-      let before = { ...store.player };
-      onView("player", () => {
-        // A play that started is a new entry at the top of Recently played (a preview is none).
-        const after = { ...store.player };
-        if (startedAPlay(before, after)) history.reload();
-        else history.sync();
-        before = after;
-      });
-      onView("tracks", () => {
-        view.refresh();
-        history.sync();
-      });
-      onView("notation", history.sync); // the Key column
-      onView("marks", history.sync); // the heart, the chips and the energy
-      return () => {
-        roots.delete(box);
-        upNext.stop();
-        history.dispose();
-        view.dispose();
-      };
-    },
-    { nav: "queue" },
-  );
+  route("queue", viewQueue, { nav: "queue" });
 }
+
+const v = viewsOf();
+
+/** The view's head: its title, and Clear, which clears the live Up next (as the panels' Clear takes it). */
+const headView = () => [v("div", { class: "topbar" }, v("h1", {}, "Up next"), iconButton("trash", "Clear", "ghost", { type: "clear" }))];
+
+/**
+ * The `queue` view, a page of parts: the head (a root), the narrowing bar, Up next's root and Recently
+ * played's. The bar's controller owns its stale guard and failure policy, and rebuilds the bar (badge,
+ * chips, text) when this view's filters change or Clear is pressed. The match set is the catalogue's,
+ * whatever Up next holds: only a filter change or a new catalogue asks again.
+ */
+function viewQueue(root) {
+  const page = pageWorld();
+  /** Up next's root, once its part has run. */
+  let upNext = null;
+  let history = null;
+  const view = narrowedView({
+    key: KEY,
+    placeholder: "Filter Up next",
+    fetch: matchSet,
+    render: (state, ctx) => upNext?.dispatch({ type: "narrowed", narrow: narrowOf(state, ctx) }),
+  });
+  const head = (host) =>
+    mountRoot(host, { init: { state: null, effects: [] }, update: (s) => ({ state: s, effects: ["clear"] }), view: headView }, page, () =>
+      upNext?.dispatch({ type: "clear", queue: store.player.queue.slice() })).stop;
+  const list = (box) => {
+    upNext = upNextView(box, synced(), keptWidths(LIST_ID), { ...world(), clearNarrowing: () => clearNarrowing(KEY) });
+    roots.set(box, upNext.dispatch);
+    return () => {
+      roots.delete(box);
+      upNext.stop();
+    };
+  };
+  const played = (el) => {
+    history = historySection(el);
+    return history.dispose;
+  };
+  const stop = mountPage(root, [head, domPart(view.el, view.dispose), classed("qview", list), classed("qhistory", played)], page.doc);
+  history.reload();
+  view.refresh({ bar: true });
+  let before = { ...store.player };
+  onView("player", () => {
+    // A play that started is a new entry at the top of Recently played (a preview is none).
+    const after = { ...store.player };
+    if (startedAPlay(before, after)) history.reload();
+    else history.sync();
+    before = after;
+  });
+  onView("tracks", () => {
+    view.refresh();
+    history.sync();
+  });
+  onView("notation", history.sync); // the Key column
+  onView("marks", history.sync); // the heart, the chips and the energy
+  return stop;
+}
+

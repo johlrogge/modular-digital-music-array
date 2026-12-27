@@ -4,7 +4,9 @@
 // its rows are drawn from, the widths the user left its columns at, and the registry of the lists mounted on
 // the page, which the bare page's keys enter (#274 S4.4). One place for them, for every list's page (#274 S3).
 import { trackTitle } from "./logic.js";
-import { $$, actions, confirmDlg, getKeyNotation, reportFault, setOf, store } from "./core.js";
+import { actions, getKeyNotation, reportFault, setOf, store } from "./core.js";
+import { $$ } from "./dom.js";
+import { confirmDlg } from "./overlays.js";
 import { editFrom, previewAction, rowStepAction, trackMenu } from "./lists.js";
 import { setSort } from "./narrow.js";
 import { parseWidths, widthsKey } from "./trackListLogic.js";

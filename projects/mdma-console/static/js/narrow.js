@@ -10,7 +10,10 @@
 // store.nb, store.f and store.sort persist in sessionStorage (so they are gone when the tab
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
 // "sort"; typing only asks that view's bar again.
-import { h, store, api, emit, on, openMenu, openSheet, toast, keyText, renderRoute, reportFault } from "./core.js";
+import { h, store, api, emit, on, keyText, reportFault } from "./core.js";
+import { openMenu, openSheet } from "./overlays.js";
+import { toast } from "./toast.js";
+import { renderRoute } from "./router.js";
 import { filterGroups, LIKED, RANGES, rangeOn, bpmParam, migrateBpmRange, keyFromCursor, anyFromCursor, emptyFilters, filterReach, parseKeyFilter } from "./logic.js";
 import { relativeParams } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
@@ -18,7 +21,7 @@ import { debounce } from "./flow.js";
 import { safeStorage } from "./storage.js";
 import { FILTERS_EMPTY_NOTE, searchFailedWords } from "./listViews.js";
 import { mountRoot } from "./pageRoots.js";
-import { pageFrames } from "./pageFrames.js";
+import { pageFrames, pageWorld } from "./pageFrames.js";
 import { answerOf, clearChip, initial, NO_SIDES, update, view } from "./narrowBar.js";
 import { init as sheetInit, update as sheetUpdate, view as sheetView } from "./filtersSheet.js";
 
@@ -489,7 +492,7 @@ export function narrowedView(o) {
     }
   }
 
-  const root = mountRoot(el, { init: { state: initial(o.key), effects: [] }, update, view }, { doc: document, frames: pageFrames, report: reportFault }, run);
+  const root = mountRoot(el, { init: { state: initial(o.key), effects: [] }, update, view }, pageWorld(), run);
   root.onStop(() => {
     gone = true;
     typed.cancel();

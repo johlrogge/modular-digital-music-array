@@ -60,11 +60,11 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 // What player.js draws into: the bar and the full player.
-for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-title", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
-  doc.body.append(doc.el(id === "p-artist" ? "a" : "div", { id }));
+for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-sub", "bar-title", "bar-warn", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
+  doc.body.append(doc.el(id === "p-artist" || id === "bar-warn" ? "a" : "div", { id }));
 }
 let hash = "#/settings";
 g.location = {
@@ -107,6 +107,8 @@ const node = fakeNode({
 });
 
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const narrow = await import("../static/js/narrow.js");
 const player = await import("../static/js/player.js");
@@ -120,7 +122,7 @@ lists.init();
 player.init();
 timeline.init();
 workbench.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -148,7 +150,7 @@ async function drawn(): Promise<void> {
 
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 const openWorkbench = () => go("#/playlist/" + PLAYLIST + "/edit");
@@ -184,7 +186,7 @@ const picker = () => tl().querySelector("select.tl-profile");
 /** Each test opens the workbench of PLAYLIST with nothing narrowed and nothing playing, the catalogue sorted by title. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     doc.recorders.clear();
     for (const k of ["workbench-lib", "workbench-pl"]) {
       store.nb[k] = "";
@@ -812,7 +814,7 @@ test("while the playlist pane is narrowed nothing reorders: the hint shows, Alt+
   const e = key("ArrowDown", { altKey: true });
   await openMenu(plRow(A));
   const moves = [menuItem("Move down (Alt+↓)"), menuItem("Remove from playlist (Del)") !== null];
-  core.closeMenu();
+  layer.closeMenu();
   assertEquals([before, hint.hidden, e.defaultPrevented, edits(), moves], [true, false, false, [], [null, true]]);
   assertEquals(plPane().querySelectorAll(".handle").map((h) => [h.classList.contains("off"), h.getAttribute("title")]), [[true, "Reordering is off while filtered"], [true, "Reordering is off while filtered"]]);
   await searched("workbench-pl", "", null);
@@ -1069,8 +1071,7 @@ test("a playlist changed elsewhere (a 409) is drawn as it is now, empties Undo a
   ]);
   node.sent.splice(0);
   appliesTo([line(B), line(A)], [line(B), line(A), line(C)]);
-  // core.js toast takes its action as the `onclick` property, which the fake page doesn't dispatch to.
-  (act as unknown as { onclick: () => void }).onclick();
+  act.click();
   await drawn();
   assertEquals(edits(), [{ version: "v3", ops: [{ op: "Insert", at: 2, hashes: [C], duplicates: "Skip" }] }]);
 });

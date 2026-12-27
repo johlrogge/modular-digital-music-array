@@ -4,10 +4,11 @@
 // runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
 import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, confirmDlg, reportFault, toast } from "./core.js";
+import { api } from "./core.js";
+import { confirmDlg } from "./overlays.js";
+import { toast } from "./toast.js";
 import { type Failure, reason } from "./errors.js";
 import { createPoller, type Env } from "./poll.js";
 import { attempt, confirmText } from "./destructive.js";
@@ -23,7 +24,7 @@ import {
   sectionHead,
   titleCell,
 } from "./listViews.js";
-import { settingsPage } from "./lists.js";
+import { settingsPage } from "./pageHead.js";
 import {
   canActOn,
   doneRows,
@@ -282,7 +283,7 @@ export function view(state: State): View<Action>[] {
 export interface World extends RootWorld {
   /** A toast. */
   readonly say: (text: string) => void;
-  /** Asks `title` with `text`, and calls `yes` on `ok`: core.js's confirmDlg. */
+  /** Asks `title` with `text`, and calls `yes` on `ok`: overlays.ts confirmDlg. */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown) => unknown;
   /** Timers for the polling; the browser's when not given. */
   readonly env?: Env;
@@ -388,11 +389,5 @@ export function addMusicPage(body: HostElement, world: World): () => void {
 
 /** The page at #/settings/add; the router calls what it returns when the page is left. */
 export function viewAddMusic(root: HTMLElement): () => void {
-  return addMusicPage(settingsPage(root, "Add music", []), {
-    doc: document,
-    frames: pageFrames,
-    say: toast,
-    report: reportFault,
-    confirm: confirmDlg,
-  });
+  return settingsPage(root, "Add music", (body, world) => addMusicPage(body, { ...world, say: toast, confirm: confirmDlg }));
 }

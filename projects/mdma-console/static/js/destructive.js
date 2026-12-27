@@ -1,7 +1,7 @@
 // @ts-check
 // Destructive flows, said once: a delete into the bin with Undo, a restore, and the request of an
 // irreversible one with its report (`attempt`; the page asks the confirm first, as an effect: bin.ts,
-// addmusic.ts). Pure: the toast and the requests come in as arguments (core.js's toast in the page),
+// addmusic.ts). Pure: the toast and the requests come in as arguments (toast.ts toast in the page),
 // so nothing here touches the page. What a refusal says is the caller's:
 // `reasons(e)` returns the text for a failure it knows (see `refusalsFrom`) or null, so playlists
 // and recordings each bring their own words.
@@ -9,7 +9,7 @@ import { failure, isConflict } from "./errors.js";
 import { callOr } from "./calls.js";
 
 /**
- * @typedef {(msg: string, act?: (() => unknown) | null, label?: string) => unknown} Toast core.js toast
+ * @typedef {(msg: string, act?: (() => unknown) | null, label?: string) => unknown} Toast toast.ts toast
  * @typedef {(e: any) => string | null} Reasons
  * @typedef {import("./errors.js").Failure} Failure what a request throws (core.js's ApiError)
  */

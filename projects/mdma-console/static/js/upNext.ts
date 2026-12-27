@@ -275,7 +275,7 @@ export interface Node extends RowNode {
 
 /** What a root needs from around it, so that tests can supply it. */
 export interface World extends ListWorld {
-  /** Asks `title` with `text`, and calls `yes` on `ok`: core.js's confirmDlg. */
+  /** Asks `title` with `text`, and calls `yes` on `ok`: overlays.ts confirmDlg. */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown) => unknown;
   readonly node: Node;
 }
