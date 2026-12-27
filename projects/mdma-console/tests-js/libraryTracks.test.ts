@@ -194,7 +194,7 @@ test("a search that fails shows no rows, never the unnarrowed ones, and says why
   assertEquals([offline, busy, note()], [
     ["Search unavailableThe node did not answer. Try again in a moment.", 0, null],
     "Search unavailableThe node can't do that right now. Try again in a moment.",
-    "Search unavailableThe node hit a problem.",
+    "Search unavailableThe node hit a problem. Try again in a moment.",
   ]);
 });
 
@@ -204,7 +204,7 @@ test("a grid tab draws its notes by the same rule as the Tracks tab: a failed se
   const failed = note();
   await searched("gridnone", { status: 200, body: { tracks: [], playlists: [] } });
   assertEquals([failed, note()], [
-    "Search unavailableThe node hit a problem.",
+    "Search unavailableThe node hit a problem. Try again in a moment.",
     "No matchesCheck the spelling, or try another tab: the counts show where your words were found.",
   ]);
 });

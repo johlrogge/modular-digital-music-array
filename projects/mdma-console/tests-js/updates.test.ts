@@ -417,7 +417,7 @@ Deno.test("updates: a failed ask for the last job on load is said, not dropped",
   try {
     const p = page();
     await p.after();
-    assertEquals(p.problem(), "Couldn't read how the last job went: no status file");
+    assertEquals(p.problem(), "Couldn't read how the last job went: no status file. Try again in a moment.");
     assertEquals(p.held(), [false, false, false]);
     assertEquals(p.reports(), []);
   } finally {

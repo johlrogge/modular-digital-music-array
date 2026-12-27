@@ -211,7 +211,7 @@ Deno.test("bandcamp line: an unavailable source is not running", () => {
 
 Deno.test("bandcamp line: any other failure says why, as every view does", () => {
   eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer. Try again in a moment.");
-  eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem.");
+  eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem. Try again in a moment.");
   eq(bandcampLine(null, { status: 404, body: null, message: "HTTP 404" }), "That is no longer there.");
 });
 

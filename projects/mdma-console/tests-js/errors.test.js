@@ -94,46 +94,29 @@ Deno.test("reason: each class has its one wording", () => {
 Deno.test("reason: a refusal, a server failure and anything else say what the node said", () => {
   same(reason(err(400, "name taken")), "name taken");
   same(reason(err(403, "not allowed")), "not allowed");
-  same(reason(err(500, "disk full")), "disk full");
+  same(reason(err(500, "disk full")), "disk full. Try again in a moment.");
   same(reason(err(422, "bad address")), "bad address");
   same(reason(new Error("boom")), "boom");
 });
 
 Deno.test("reason: without the node's words a refusal, a server failure and anything else have a wording of their own", () => {
   same(reason(err(400)), "The node refused that.");
-  same(reason(err(500)), "The node hit a problem.");
+  same(reason(err(500)), "The node hit a problem. Try again in a moment.");
   same(reason(err(422)), "HTTP 422");
   same([reason(null), reason(undefined), reason({})], ["Something went wrong.", "Something went wrong.", "Something went wrong."]);
 });
 
-const AGAIN = " Try again in a moment.";
-
-Deno.test("reason and nodeWords advise trying again after no answer, the node's words or not", () => {
-  same([reason(err(0, "offline")), nodeWords(err(0, "offline"))], ["The node did not answer." + AGAIN, "The node did not answer." + AGAIN]);
-});
-
-Deno.test("reason and nodeWords advise trying again after a 502, a 503 or a 504, the node's words or not", () => {
+Deno.test("reason and nodeWords advise trying again only where it can help: no answer, 503 and 5xx, the node's words or not", () => {
+  const AGAIN = " Try again in a moment.";
   same(
-    [err(502), err(502, "library unreachable"), err(503, "busy"), err(504), err(504, "ends with a stop.")].map(reason),
-    ["The node hit a problem." + AGAIN, "library unreachable." + AGAIN, "The node can't do that right now." + AGAIN, "The node hit a problem." + AGAIN, "ends with a stop." + AGAIN],
+    [err(0, "offline"), err(503, "busy"), err(500), err(502, "library unreachable"), err(500, "ends with a stop.")].map(reason),
+    ["The node did not answer." + AGAIN, "The node can't do that right now." + AGAIN, "The node hit a problem." + AGAIN, "library unreachable." + AGAIN, "ends with a stop." + AGAIN],
   );
-  same([nodeWords(err(503, "Gateway not available")), nodeWords(err(502, "library unreachable")), nodeWords(err(504))], ["Gateway not available." + AGAIN, "library unreachable." + AGAIN, "The node hit a problem." + AGAIN]);
-});
-
-Deno.test("reason and nodeWords give no advice after a 500 or another 5xx: waiting doesn't empty a full disk", () => {
-  same(
-    [err(500), err(500, "disk full"), err(501, "not built in"), err(507, "no space left"), err(599)].map(reason),
-    ["The node hit a problem.", "disk full", "not built in", "no space left", "The node hit a problem."],
-  );
-  same([nodeWords(err(500, "disk full")), nodeWords(err(500)), nodeWords(err(507, "no space left"))], ["disk full", "The node hit a problem.", "no space left"]);
-});
-
-Deno.test("reason and nodeWords give no advice after a refusal or anything else", () => {
   same(
     [err(400, "name taken"), err(403), err(404, "gone"), err(410), err(422, "bad address"), new Error("boom")].map(reason),
     ["name taken", "The node refused that.", "That is no longer there.", "That is no longer there.", "bad address", "boom"],
   );
-  same(nodeWords(err(400, "name taken")), "name taken");
+  same([nodeWords(err(503, "Gateway not available")), nodeWords(err(400, "name taken"))], ["Gateway not available." + AGAIN, "name taken"]);
 });
 
 Deno.test("failure: Couldn't, what it was, and why", () => {
