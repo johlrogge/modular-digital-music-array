@@ -352,6 +352,16 @@ export function runText(f) {
 }
 
 /**
+ * The summary of a run the person left the page during: the group whose answer came after it was
+ * the last one sent, and the rest are not tried (a run that stopped by itself says why, as `runText`).
+ * @param {ReturnType<typeof foldRun>} f
+ */
+export function leftText(f) {
+  if (f.stopped || !f.notTried) return runText(f);
+  return runText(f) + " You left the page, so the run stopped; " + plural(f.notTried, "group") + " not tried.";
+}
+
+/**
  * How the summary is shown: a warning when anything was left undone.
  * @param {ReturnType<typeof foldRun>} f
  * @returns {"warn" | "ok"}

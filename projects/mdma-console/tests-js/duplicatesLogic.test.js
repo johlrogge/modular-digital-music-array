@@ -30,6 +30,7 @@ import {
   failedOutcome,
   foldRun,
   runText,
+  leftText,
   runTone,
   PAGE_SIZE,
   mergedText,
@@ -319,6 +320,15 @@ Deno.test("the summary of a run says what was merged and what was not", () => {
   );
   same(runText({ ...base, stopped: "unsent", notTried: 2 }), "Nothing was merged. Nothing was sent to the node, so the run stopped; 2 groups not tried.");
   same(runText({ ...base, changed: 1 }), "Nothing was merged. 1 group changed meanwhile.");
+});
+
+Deno.test("a run left during a merge says what was merged and how many groups were not tried", () => {
+  const base = { groups: 0, copies: 0, changed: 0, refused: 0, stopped: null, notTried: 0 };
+  same(leftText({ ...base, groups: 1, copies: 1, notTried: 2 }), "Merged 1 copy in 1 group. You left the page, so the run stopped; 2 groups not tried.");
+  // left during the last group: nothing was left out
+  same(leftText({ ...base, groups: 2, copies: 3 }), "Merged 3 copies in 2 groups.");
+  // a run that stopped by itself says why, once
+  same(leftText({ ...base, stopped: "silent", notTried: 1 }), "Nothing was merged. The node did not answer (that group may still be merging), so the run stopped; 1 group not tried.");
 });
 
 Deno.test("finishing waits while the toggles of a safe group differ from the preselection", () => {
