@@ -7,6 +7,18 @@ Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21
 - **Builds on:** ADR-003 (ContentHash entity key), ADR-004 (redeploy together), ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (duplicate merges).
 - **Related:** ADR-034 (POPM rating stays in the `aiff` block until mapped), ADR-036 (waveforms).
 
+## Amendment, 2026-12-27 (Proposed): the ingest worker's encoder takes its CpuBudget from the playback verdict (#289)
+
+Decision 7 keeps nice 19 and the idle IO class. As in ADR-039 §5.7 and ADR-051 §3, the encoder asks the library's one playback verdict, the identity lane's (`ProbedPlayback`), and maps it to a budget in one place (`ingest_budget` in `library_service`; `Verdict::budget`, which the import uses, is unchanged):
+
+- nothing plays (paused counts): Full, `flac -j(cores−1)`, the source hashes and the checks in parallel;
+- a deck plays, a preview included, or a capture records: Full with at most 2 threads (`flac -j2`, the checks in parallel up to 2). Playback and the requests need at most two cores (Joakim, Ludwig 1472), and nice 19 still gives them the CPU first;
+- no answer from playback: Quiet, `flac -j1`, hashes and checks in turn, since we cannot tell whether music plays.
+
+It asks before `flac` starts and before the checks start, never during a run. One job at a time stays. The worker logs one line when a job starts (its queue wait and attempt) and one per encode (each phase, and the budget at both points).
+
+Measured on stage2: <before/after from the phase log, idle and while playing, with xruns while playing at -j2>.
+
 ## Amendment, 2026-12-19: every new file is stored by the background worker (#241)
 
 A 905 MB FLAC was uploaded fine, yet `mdma upload` said `NOT ingested: Timed out`: `IngestFile` hashed and stored FLAC, MP3 and M4A on the request thread, and the clients wait 5 s (the gateway 10 s). Only AIFF and WAV answered `Pending`, and even they were hashed on the request. One path now; no timeout is raised and no size is special-cased. The request reads no file at all, and the one IPC thread is never held by a file:

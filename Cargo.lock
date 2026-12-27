@@ -6132,6 +6132,7 @@ dependencies = [
  "music-facts",
  "music-primitives",
  "pretty_assertions",
+ "retry",
  "rstest",
  "storage_primitives",
  "tempfile",

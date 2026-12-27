@@ -239,6 +239,12 @@ impl IdentityLaneConfig {
         }
     }
 
+    /// The library's one playback verdict: the lane paces by it, and the ingest worker's encoder
+    /// takes its budget from it (ADR-037 amendment 2026-12-27).
+    pub(super) fn verdicts(&self) -> Arc<dyn PlaybackVerdicts> {
+        Arc::clone(&self.verdicts)
+    }
+
     /// Test-only: who starts the lane's thread.
     #[cfg(test)]
     pub(super) fn with_start(mut self, start: LaneStart) -> Self {

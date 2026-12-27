@@ -1060,6 +1060,8 @@ impl LibraryService {
         let tracks_count = loaded.tracks.len();
         let album_cover_cache = AlbumCovers::build(&loaded.tracks);
 
+        // The ingest worker's encoder paces by the library's one playback verdict, the lane's.
+        let conversion = conversion.paced_by(identity_lane.verdicts());
         let conversions = Arc::new(conversion::Conversions::new(conversion));
         let free_space = Arc::clone(&identity_lane.free_space);
         let lane_start = identity_lane.start;
@@ -5287,6 +5289,21 @@ mod tests {
         addrs: &AcidAddrs,
         conversion: ConversionConfig,
     ) -> Arc<LibraryService> {
+        service_over_lane(
+            music_dir,
+            addrs,
+            conversion,
+            IdentityLaneConfig::for_tests(),
+        )
+    }
+
+    /// [`service_over`] with the identity lane, and so the playback verdict, built from `lane`.
+    pub(super) fn service_over_lane(
+        music_dir: &Path,
+        addrs: &AcidAddrs,
+        conversion: ConversionConfig,
+        lane: IdentityLaneConfig,
+    ) -> Arc<LibraryService> {
         LibraryService::new_with_conversion(
             music_dir.to_path_buf(),
             addrs.scratch_dir(),
@@ -5294,7 +5311,7 @@ mod tests {
             &addrs.events,
             test_version(),
             conversion,
-            IdentityLaneConfig::for_tests(),
+            lane,
         )
         .unwrap()
     }

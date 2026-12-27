@@ -39,12 +39,14 @@ use storage_primitives::fs::FreeSpace;
 use storage_primitives::ByteSize;
 
 mod flac_tool;
+mod phase_recorder;
 mod refusal;
 mod tags;
 
 #[cfg(test)]
 mod tests;
 
+pub use phase_recorder::PhaseRecorder;
 pub use refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
 
 #[cfg(feature = "test-support")]
@@ -265,6 +267,16 @@ impl CpuBudget {
         match self {
             CpuBudget::Quiet => NonZeroUsize::MIN,
             CpuBudget::Full { threads } => threads,
+        }
+    }
+}
+
+/// `quiet -j1` or `full -j<threads>`: the budget in a log line.
+impl std::fmt::Display for CpuBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuBudget::Quiet => write!(f, "quiet -j1"),
+            CpuBudget::Full { threads } => write!(f, "full -j{threads}"),
         }
     }
 }

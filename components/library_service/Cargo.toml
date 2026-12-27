@@ -73,5 +73,7 @@ nng-transport = { workspace = true, features = ["test-support"] }
 lofty = "0.18"
 # Builds the AIFF files of the conversion worker tests in memory
 audio-fixtures = { workspace = true }
+# The `flac` that writes down its arguments, in the tests of the ingest worker's budget
+lossless-encoder = { workspace = true, features = ["test-support"] }
 # A capture session that records, for the identity lane's verdict
 wav-parts = { workspace = true }
