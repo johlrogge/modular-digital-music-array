@@ -158,6 +158,6 @@ Amends §2 ("in `static/js/ui/`") and slice S1. Decided by Joakim, 2026-12-20: t
 - **The gzipped budget drops** by about the size of the dropped comments, and is re-baselined to the measured size.
 - **Two kinds of source during the migration.** `deno check` covers both `.ts` and `@ts-check` `.js`.
 - **Pages on utsikt need `Map.groupBy`** (Safari 17.4, Chrome 117, Firefox 119). Older browsers are not supported.
-- **The minimum is raised to browsers with CSS anchor positioning** (Chrome 125, Safari 26, Firefox 148: 148 for `position-try-order`, raised from 147 by Joakim in Ludwig question 761), so menus are placed by CSS, with no measuring in JS and no mount hooks in utsikt. Decided by Joakim, 2026-12-23 (Ludwig question 754).
+- **The minimum is raised to browsers with CSS anchor positioning** (Chrome 129, Safari 26, Firefox 148: 148 for `position-try-order`, raised from 147 by Joakim in Ludwig question 761; Chrome raised from 125 to 129 on 2026-12-27, because Chrome 125–128 know `position-area` and `position-try-fallbacks` only by their old names `inset-area` (renamed in 129) and `position-try-options` (128), which the console's CSS doesn't use), so menus are placed by CSS, with no measuring in JS and no mount hooks in utsikt. Decided by Joakim, 2026-12-23 (Ludwig question 754).
 - **Focus, Esc and redraw behaviour get one owner** (§3) instead of one per module.
 - **The editor is not touched until its first usable release.**
