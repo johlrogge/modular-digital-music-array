@@ -16,7 +16,8 @@ import { clockText, fmtMs } from "./format.js";
 import { noModifiers } from "./keys.js";
 import { NO_GRID, hotCueMs, isPreviewOf, markTarget, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
-import { leftAt, overview, phrasesOf, profilePicker, waveformRow } from "./overview.js";
+import { leftAt, phrasesOf, profilePicker, waveformRow } from "./overview.js";
+import { overview } from "./overviewStrip.js";
 import { browserStorage, pref } from "./storage.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
 import { fracOf, nextRecheck, outcomeOf, spanMs } from "./waveformDraw.js";
@@ -231,11 +232,18 @@ export function timeline(el, t) {
   const url = t.spectrum_url || null;
   const old = $(".tl", el);
   if (old && old._of === t.hash && old._url === url && !old.hasAttribute("data-failed")) return;
+  stopTimeline(el);
   const tl = h("div", { class: "tl", "aria-busy": "true" });
   tl._of = t.hash;
   tl._url = url;
   el.replaceChildren(tl);
   withTimeline(t, tl, (data, spec) => draw(tl, data, t.hash, spec));
+}
+
+/** Stop the timeline drawn in `el`, if one is: its clock and its strip let go at once (the deck hides or leaves). */
+export function stopTimeline(el) {
+  const tl = $(".tl", el);
+  if (tl && tl._stop) tl._stop();
 }
 
 /**
