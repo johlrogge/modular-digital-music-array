@@ -103,7 +103,11 @@ export function clearChip(f: Filters, id: string): Filters {
   return { ...x, [r.lo]: "", [r.hi]: "" };
 }
 
-/** What a bar is told beside its text and filters, read when it is drawn anew: narrow.js reads it. */
+/**
+ * What a bar is told beside its text and filters, read when it is drawn anew: narrow.js reads it, on the
+ * bar's first ask and on each that draws it anew. Only then: a page's placeholder may count the whole
+ * catalogue (the library's albums), so a first draw reads it once (#262 S5.3, "Bar first draw").
+ */
 export interface Told {
   readonly placeholder: string;
   readonly hint: string | null;
@@ -125,7 +129,10 @@ export interface Shown extends Told {
 }
 
 export interface State {
-  readonly shown: Shown;
+  /** The view key. */
+  readonly key: string;
+  /** Null until the first ask tells the bar what to show: nothing is drawn until then. */
+  readonly shown: Shown | null;
   /** The newest ask: only its answer is drawn. */
   readonly asked: number;
   /** The query (narrow.js matchQuery) whose failure was toasted, so it is toasted once. */
@@ -194,9 +201,9 @@ export type Effect =
   /** The newest answer: the sheet's preview is told what it resolved to, and the page draws it. */
   | { readonly type: "answer"; readonly answer: Answer; readonly ctx: Ctx; readonly resolved: ApiResolved | null; readonly sides: Sides };
 
-/** The bar of the view `key` before its first ask: `told`, the text and the filters as they are kept. */
-export function initial(key: string, told: Told, text: string, f: Filters): State {
-  return { shown: { ...told, key, text, f, resolved: null }, asked: 0, toasted: null };
+/** The bar of the view `key` before its first ask: told nothing yet, so drawn as nothing. */
+export function initial(key: string): State {
+  return { key, shown: null, asked: 0, toasted: null };
 }
 
 const none = (s: State): Step<State, Effect> => ({ state: s, effects: [] });
@@ -207,21 +214,24 @@ export function update(s: State, a: Action): Step<State, Effect> {
     case "refresh": {
       const asked = s.asked + 1;
       // Drawn anew: until the answer, a relative chip says what was asked for.
-      const shown = a.bar ? { ...s.shown, ...a.bar, text: a.text, f: a.f, resolved: null } : s.shown;
+      const shown = a.bar ? { ...a.bar, key: s.key, text: a.text, f: a.f, resolved: null } : s.shown;
       const ctx: Ctx = { keep: a.keep, text: a.text, f: a.f, narrowed: isNarrowedBy(a.text, a.f), nFilters: filterGroups(a.f) };
       return only({ ...s, shown, asked }, { type: "fetch", n: asked, text: a.text, f: a.f, qs: a.qs, ctx });
     }
     case "typed":
+      if (s.shown === null) throw new Error("words typed in the bar of " + s.key + " before it was drawn");
       if (a.text === s.shown.text) return none(s);
       return { state: { ...s, shown: { ...s.shown, text: a.text } }, effects: [{ type: "keep-text", text: a.text }, { type: "soon" }] };
     case "answered": {
       if (a.n !== s.asked) return none(s); // a newer ask is out: this answer is stale
       const resolved = resolvedOf(a.answer);
       const failed = a.answer.kind === "failed";
-      const same = s.shown.resolved === resolved && s.shown.sides.before === a.sides.before && s.shown.sides.after === a.sides.after;
+      const shown = s.shown;
+      if (shown === null) throw new Error("an answer for the bar of " + s.key + ", which was never told what to show");
+      const same = shown.resolved === resolved && shown.sides.before === a.sides.before && shown.sides.after === a.sides.after;
       const state: State = {
         ...s,
-        shown: same ? s.shown : { ...s.shown, resolved, sides: a.sides },
+        shown: same ? shown : { ...shown, resolved, sides: a.sides },
         toasted: failed ? a.qs : null,
       };
       const answer: Effect = { type: "answer", answer: a.answer, ctx: a.ctx, resolved, sides: a.sides };
@@ -324,5 +334,5 @@ function bar(s: Shown): Element<Action, "div"> {
 }
 
 export function view(s: State): View<Action>[] {
-  return [memo("div", "nb", bar, s.shown)];
+  return s.shown ? [memo("div", "nb", bar, s.shown)] : [];
 }
