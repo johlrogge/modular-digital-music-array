@@ -33,7 +33,7 @@ Proposed, 2026-12-07. Joakim decided: "Everything lossless should be stored as F
    - Plays and the cover follow `Replaces` as today.
 6. **Orphan cleanup.** `cleanup_merge_orphans` also accepts `Replaces` sourced from `mdma-reconvert`, deleting an orphan blob only when the head of the chain carries `EncodedFrom(orphan)`.
 7. **Protocol, wire-compatible.** `IdentityBackfillScope.include_reconvert` and `include_refused` (serde default); `IdentityBackfillProgress` gains `converted` and `refused` (serde default). An older node echoes a scope without the flag, and the CLI says "this node cannot reconvert; update it". No new requests and no new `MusicValue`.
-8. **CLI.**
+8. **CLI.** *Amended by ADR-074 (2026-12-27, Joakim, Ludwig 1479): `dedup --deep` does not reconvert ("deduping is not the same as recompressing"); when duplicates differ in format, the FLAC copy may be preselected as the one to keep. The `dedup --deep` bullet below no longer holds.*
    - `mdma library reconvert [--retry-refused]` starts the run and follows `GetIdentityBackfillStatus`. Ctrl-C stops following only; cancel with `mdma library identity cancel`. The summary lists converted, refused grouped by reason (AIFF-C under libFLAC 1.5.0 named explicitly), failed, and space freed.
    - **`dedup --deep` includes reconvert by default** (Joakim decided), with `--no-reconvert` to skip it. It plans reconvert items for AIFF/WAV blobs (the encoder computes the source's PcmHash anyway) and PcmHash items for the rest, then scans and applies.
 

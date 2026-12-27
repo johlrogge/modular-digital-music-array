@@ -474,6 +474,35 @@ mod tests {
         }
     }
 
+    /// The gateway parses a library request typed: the ingest settings cross the envelope both
+    /// ways, and so does their answer.
+    #[test]
+    fn the_ingest_settings_cross_the_gateway_envelope_and_so_does_their_answer() {
+        use library_ipc_protocol::{IngestSettings, LosslessStorage};
+        let settings = IngestSettings {
+            lossless_storage: LosslessStorage::Flac,
+        };
+        for request in [
+            LibraryRequest::GetIngestSettings,
+            LibraryRequest::SetIngestSettings { settings },
+        ] {
+            let json = serde_json::to_string(&GatewayRequest::Library { request }).unwrap();
+            assert!(json.contains(r#""service":"library""#), "{json}");
+            let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+        let answer = GatewayResponse::Library {
+            response: LibraryResponse::IngestSettings(settings),
+        };
+        let json = serde_json::to_string(&answer).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<GatewayResponse>(&json).unwrap(),
+            GatewayResponse::Library {
+                response: LibraryResponse::IngestSettings(back)
+            } if back == settings
+        ));
+    }
+
     #[test]
     fn library_request_roundtrip() {
         let req = GatewayRequest::Library {

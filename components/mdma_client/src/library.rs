@@ -6,16 +6,17 @@ use library_ipc_client::{
     content_to_hashes, dotted_service_value, energy_sources, interpret_archive_emptied,
     interpret_archive_listing, interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
     interpret_identity_backfill, interpret_identity_backfill_status,
-    interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
-    interpret_recording, interpret_recordings, interpret_tracks_resolved, resolve_full_hashes,
-    ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
-    CoverSweepReport, CueEdit, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
-    FactType, FileIdentity, FileMatch, GridBy, GridStep, IdentityBackfillScope,
-    IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem,
-    IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
-    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
-    ProtocolError, RecordingId, RecordingInfo, ResolveError, ServiceFactList, ServiceKey,
-    ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    interpret_identity_prioritised, interpret_ingest_settings, interpret_known_files,
+    interpret_playlist_entries, interpret_recording, interpret_recordings,
+    interpret_tracks_resolved, resolve_full_hashes, ArchiveEmptyReport, ArchiveListing,
+    BeatGridInfo, CanonicalHash, ClientError, ContentHash, CoverSweepReport, CueEdit, CueInfo,
+    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity, FileMatch,
+    GridBy, GridStep, IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus,
+    IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSettings, IngestSource,
+    LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
+    MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
+    Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -701,6 +702,19 @@ impl LibraryBackend {
                 self.request(&LibraryRequest::CancelIdentityBackfill)?,
             ),
         }
+    }
+
+    /// The node's ingest settings (ADR-074).
+    pub fn ingest_settings(&self) -> Result<IngestSettings, ClientError> {
+        interpret_ingest_settings(self.request(&LibraryRequest::GetIngestSettings)?)
+    }
+
+    /// Keep `settings` as the node's ingest settings; answers what the node keeps now.
+    pub fn set_ingest_settings(
+        &self,
+        settings: IngestSettings,
+    ) -> Result<IngestSettings, ClientError> {
+        interpret_ingest_settings(self.request(&LibraryRequest::SetIngestSettings { settings })?)
     }
 
     /// Have the node compute what one track still lacks now, ahead of any backfill.

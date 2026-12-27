@@ -4,8 +4,9 @@
 //! and answers `Pending`, whatever the format: the hash and the store of a long
 //! recording must not outlast the client's wait. One background thread (nice 19,
 //! idle IO) takes the jobs in order and runs each to one of four ends ([`JobEnd`]).
-//! A lossless file (AIFF, WAV) is encoded first; FLAC, MP3 and M4A are stored as they
-//! are (the "refused" end below, without the warning):
+//! A lossless file (AIFF, WAV) is encoded first when the node's ingest settings say FLAC
+//! (ADR-074, read when the job starts); otherwise it is stored as uploaded, as FLAC, MP3 and
+//! M4A always are (the "refused" end below, without the warning):
 //!
 //! - **verified**: the FLAC goes into `blobs/`, then its facts are written, then the
 //!   source AIFF is removed (the crash order of ADR-037 decision 7);
@@ -27,7 +28,7 @@
 use super::identity_lane::PlaybackVerdicts;
 use super::*;
 use crate::identity::lower_current_thread_priority;
-use crate::ipc::{ConversionState, InboxConversion};
+use crate::ipc::{ConversionState, InboxConversion, LosslessStorage};
 use crate::pipeline::{AudioFormat, ExtractedTrack, IngestError, IngestWarning, ValidatedAudio};
 use lossless_encoder::{
     BudgetPoint, CpuBudget, EncodeError, Encoder, Phase, PhaseRecorder, Verified,
@@ -659,6 +660,16 @@ pub(super) enum WorkerNote {
         checks_budget_took: Option<Duration>,
         phases: Vec<(Phase, Duration)>,
     },
+    /// A lossless file was stored as it was uploaded, as the node's settings say (ADR-074): no
+    /// encode ran. `took` is the store's time (the hash before it is in the job's).
+    StoredAsUploaded {
+        file: PathBuf,
+        format: AudioFormat,
+        took: Duration,
+    },
+    /// A lossless file's job needed the node's ingest settings and they cannot be read: it waits
+    /// for them (retried). Never noted for a job that does not need them.
+    SettingsUnreadable { file: PathBuf, error: String },
 }
 
 impl WorkerNote {
@@ -717,6 +728,17 @@ impl WorkerNote {
                     "Ingest encode"
                 );
             }
+            WorkerNote::StoredAsUploaded { file, format, took } => tracing::info!(
+                file = %file.display(),
+                format = ?format,
+                store_ms = took.as_millis(),
+                "Ingest stored as uploaded"
+            ),
+            WorkerNote::SettingsUnreadable { file, error } => tracing::error!(
+                file = %file.display(),
+                %error,
+                "The ingest settings cannot be read; the job waits for them"
+            ),
         }
     }
 }
@@ -991,6 +1013,13 @@ impl LibraryService {
             Err(IngestError::FileNotFound(_)) => return JobEnd::SourceGone,
             Err(e) => return end_for_error(e.into()),
         };
+        // How the node stores a lossless file, as it is when the job starts (ADR-074): a change
+        // after it is the next job's. Read only for a lossless file: no other job needs it, nor
+        // waits or logs for a settings file that cannot be read.
+        let lossless_storage = validated
+            .format
+            .stores_as_flac()
+            .then(|| self.ingest_settings().map(|s| s.lossless_storage));
         let client = match AcidClient::connect(&self.acid_socket) {
             Ok(c) => c,
             Err(e) => return end_for_error(e.into()),
@@ -1007,10 +1036,33 @@ impl LibraryService {
             hook(&job.path);
         }
 
-        // A file that is not lossless (FLAC, MP3, M4A) is stored as it is; a lossless
-        // one is encoded first, and stored as it is only when the encoder refuses it.
-        if !validated.format.stores_as_flac() {
-            return self.store_as_it_is(&client, validated, job);
+        // The one decision (ADR-074): a lossless file (AIFF, WAV) is encoded only when the
+        // node says FLAC, and then stored as it is only when the encoder refuses it. Anything
+        // else (FLAC, MP3, M4A, or a lossless file the node keeps as uploaded) is stored as it is.
+        let lossless = lossless_storage.is_some();
+        let encode = match lossless_storage {
+            None | Some(Ok(LosslessStorage::AsUploaded)) => false,
+            Some(Ok(LosslessStorage::Flac)) => true,
+            Some(Err(e)) => {
+                self.note(WorkerNote::SettingsUnreadable {
+                    file: job.path.clone(),
+                    error: e.to_string(),
+                });
+                return JobEnd::Retry(e.to_string());
+            }
+        };
+        if !encode {
+            let format = validated.format;
+            let started = Instant::now();
+            let ended = self.store_as_it_is(&client, validated, job);
+            if lossless && matches!(ended, JobEnd::Stored { .. }) {
+                self.note(WorkerNote::StoredAsUploaded {
+                    file: job.path.clone(),
+                    format,
+                    took: started.elapsed(),
+                });
+            }
+            return ended;
         }
 
         let clock = RealClock::start();

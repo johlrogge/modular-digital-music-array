@@ -414,6 +414,7 @@ mod dedup_tests;
 mod identity_item_tests;
 mod identity_items;
 mod identity_lane;
+mod ingest_settings;
 mod known_files;
 #[cfg(test)]
 mod known_files_tests;
@@ -2600,6 +2601,9 @@ impl LibraryService {
             LibraryRequest::TrackBinList => self.track_bin_list(),
             LibraryRequest::TrackPurge { hash } => self.track_purge(&hash),
             LibraryRequest::TrackBinEmpty => self.track_bin_empty(),
+
+            LibraryRequest::GetIngestSettings => self.get_ingest_settings(),
+            LibraryRequest::SetIngestSettings { settings } => self.set_ingest_settings(settings),
 
             LibraryRequest::TrackReplace {
                 old_hash,
@@ -5304,9 +5308,21 @@ mod tests {
         conversion: ConversionConfig,
         lane: IdentityLaneConfig,
     ) -> Arc<LibraryService> {
+        service_in(music_dir, &addrs.scratch_dir(), addrs, conversion, lane)
+    }
+
+    /// [`service_over_lane`] with the metadata (the playlists, the node's settings) in
+    /// `metadata_dir`, which the caller keeps: a restart over it keeps them.
+    pub(super) fn service_in(
+        music_dir: &Path,
+        metadata_dir: &Path,
+        addrs: &AcidAddrs,
+        conversion: ConversionConfig,
+        lane: IdentityLaneConfig,
+    ) -> Arc<LibraryService> {
         LibraryService::new_with_conversion(
             music_dir.to_path_buf(),
-            addrs.scratch_dir(),
+            metadata_dir.to_path_buf(),
             &addrs.facts,
             &addrs.events,
             test_version(),
