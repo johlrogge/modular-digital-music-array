@@ -26,18 +26,9 @@ export type Pane = "lib" | "pl";
 /**
  * Where the workbench is measured, as the probe (workbenchProbe.ts) takes it: the route, the API
  * path of the playlist it loads (the one the gate serves), the element whose DOM its samples watch,
- * each pane's list box, and a drawn row in such a box.
- */
-export interface Place {
-  route: string;
-  playlist: string;
-  region: string;
-  rows: Record<Pane, string>;
-  row: string;
-}
-
-/**
- * The rows, as each build draws them; one selector reads both:
+ * each pane's list box, a drawn row in such a box, and the playlist pane's line count.
+ *
+ * A pane's rows are `rows[pane] + " " + row`, one selector for both builds:
  * - `dom`, today's (develop): workbench.js puts each pane in a `section.wb-pane[data-pane=lib|pl]`
  *   (the pane tabs in `.wb-bar` carry `data-pane` too, but on a button, which holds no list), and
  *   trackList.js narrowedTracks → lists.js pagedList draws its `ul.trows`, one `<li data-at>` per
@@ -46,17 +37,17 @@ export interface Place {
  * - `utsikt`, S4.2/S4.3's (the design, #274 S4 section 5): the same sections, each pane a rowPane.ts
  *   `narrowedRows` whose windowed `ul.trows` holds trackRow.ts rows with the same `li[data-at]` and
  *   `.trow[data-mid]`, only the rows on screen drawn.
+ * The count is the `.kicker` in the playlist pane's heading (workbench.js `count`: the whole
+ * playlist's length, narrowed or not), which stays DOM in both builds (#262 S5).
  */
-export const ROWS = {
-  dom: {
-    lib: '#view [data-pane="lib"] ul.trows li[data-at] .trow[data-mid]',
-    pl: '#view [data-pane="pl"] ul.trows li[data-at] .trow[data-mid]',
-  },
-  utsikt: {
-    lib: '#view [data-pane="lib"] ul.trows li[data-at] .trow[data-mid]',
-    pl: '#view [data-pane="pl"] ul.trows li[data-at] .trow[data-mid]',
-  },
-} as const;
+export interface Place {
+  route: string;
+  playlist: string;
+  region: string;
+  rows: Record<Pane, string>;
+  row: string;
+  count: string;
+}
 
 export const PLACE: Place = {
   route: "#/playlist/" + PLAYLIST_NAME + "/edit",
@@ -64,6 +55,7 @@ export const PLACE: Place = {
   region: "#view",
   rows: { lib: '#view [data-pane="lib"] ul.trows', pl: '#view [data-pane="pl"] ul.trows' },
   row: "li[data-at] .trow[data-mid]",
+  count: '#view [data-pane="pl"] h2 .kicker',
 };
 
 /** Where the page is first opened: away from the workbench, so the playlist is served before it is first asked for. */
@@ -108,13 +100,17 @@ export interface Snapshot {
 
 /**
  * The made-up playlist of `lines` lines over the node's tracks (`real`, their hashes in GET
- * /api/tracks's order): each in turn, again from the first when there are fewer (a playlist keeps
- * duplicates). Only the node's own tracks, so a line has its track in every catalogue (a made-up
- * catalogue starts with the node's, libraryPlan.ts syntheticCatalogue). A throw when there is no track.
+ * /api/tracks's order): each in turn from the one at index `lines` (wrapping), round again when there
+ * are fewer (a playlist keeps duplicates). Starting at its length makes playlists of other lengths
+ * differ from their first line where the catalogue allows (60 and 1,000 lines over 967 tracks start
+ * at 60 and 33); the run checks the pane's line count too. Only the node's own tracks, so a line has
+ * its track in every catalogue (a made-up catalogue starts with the node's, libraryPlan.ts
+ * syntheticCatalogue). A throw when there is no track.
  */
 export function servedPlaylist(real: readonly Hash[], lines: number): Snapshot {
   if (!real.length) throw new Error("the node's catalogue is empty: a made-up playlist has no track to name");
-  return { version: "measure-" + lines, entries: Array.from({ length: lines }, (_, i) => ({ status: "Track", hash: real[i % real.length] })) };
+  const hashes = Array.from({ length: lines }, (_, i) => real[(lines + i) % real.length]);
+  return { version: "measure-" + lines, entries: hashes.map((hash) => ({ status: "Track" as const, hash })) };
 }
 
 /** One step of a run: a catalogue (the library measurement's lengths) with a served playlist of `lines`. */

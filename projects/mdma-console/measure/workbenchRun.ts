@@ -27,6 +27,8 @@ export interface WorkbenchDriver {
   step(): Promise<Drawn>;
   calm(): Promise<void>;
   drawnRows(pane: Pane): Promise<DrawnRow[]>;
+  /** The playlist's length as the playlist pane says it. */
+  lines(): Promise<number>;
 }
 
 export interface WorkbenchEnv {
@@ -72,6 +74,7 @@ function bounded(env: WorkbenchEnv, d: WorkbenchDriver): WorkbenchDriver {
     step: () => b("a cursor step", () => d.step()),
     calm: () => b("waiting for the page to go quiet", () => d.calm()),
     drawnRows: (pane) => b("reading the drawn rows", () => d.drawnRows(pane)),
+    lines: () => b("reading the playlist's line count", () => d.lines()),
   };
 }
 
@@ -142,10 +145,12 @@ async function measureStep(env: Reached, page: WorkbenchDriver, hashes: string[]
   env.log("workbench: " + where);
   await page.show();
   await page.top("pl");
-  // The playlist pane draws the served lines, each at its place: a pane drawing another playlist would measure that one.
+  // The playlist pane draws the served playlist: its length, and its lines each at its place. A pane
+  // still drawing the last step's playlist would measure that one.
   const drawn = await page.drawnRows("pl");
-  if (!drawn.length || drawn.some((r) => served.entries[r.at]?.hash !== r.hash)) {
-    throw new Error("the playlist pane does not draw the served playlist of " + step.lines + " lines (" + drawn.length + " rows drawn)");
+  const count = await page.lines();
+  if (count !== step.lines || !drawn.length || drawn.some((r) => served.entries[r.at]?.hash !== r.hash)) {
+    throw new Error("the playlist pane does not draw the served playlist of " + step.lines + " lines (it says " + count + " lines, " + drawn.length + " rows drawn)");
   }
   const total = env.warmups + env.runs;
   const run = async (scenario: Scenario, once: () => Promise<Sampled>) => {

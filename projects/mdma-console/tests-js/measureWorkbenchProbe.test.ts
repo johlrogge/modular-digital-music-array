@@ -7,13 +7,13 @@
 //
 // The playlist is the harness's: the gate answers its GET itself (gate.ts serveGet), so the node is
 // never asked for it, and nothing is sent to the node but reads. The rows are found by the plan's
-// selectors (workbenchPlan.ts PLACE, ROWS), which these tests hold against today's markup.
+// selectors (workbenchPlan.ts PLACE), which these tests hold against today's markup.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals, fakeNode } from "./fakeNode.ts";
 import { pageTime } from "./measureFrames.ts";
 import { installGate } from "../measure/gate.ts";
 import { installWorkbenchProbe, type WorkbenchProbe } from "../measure/workbenchProbe.ts";
-import { PLACE, ROWS, servedPlaylist } from "../measure/workbenchPlan.ts";
+import { PLACE, servedPlaylist } from "../measure/workbenchPlan.ts";
 import { syntheticCatalogue } from "../measure/libraryPlan.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -117,10 +117,11 @@ async function rejects(p: Promise<unknown>): Promise<string> {
 Deno.test("the plan's row selectors find today's workbench rows: the library in its sort, the served playlist in file order, and nothing of the pane tabs", async () => {
   await withProbe(6, async (probe) => {
     assertEquals(probe.drawnRows("lib"), [...HASHES].reverse().map((hash, at) => ({ at, hash })));
-    assertEquals(probe.drawnRows("pl"), [0, 1, 2, 3, 4, 5].map((at) => ({ at, hash: HASHES[at % 4] })));
-    // The full selectors (ROWS) read the same rows as the place's box and row.
-    assertEquals([view.querySelectorAll(ROWS.dom.lib).length, view.querySelectorAll(ROWS.dom.pl).length], [4, 6]);
-    assertEquals(ROWS.dom, ROWS.utsikt);
+    assertEquals(probe.drawnRows("pl"), servedPlaylist(HASHES, 6).entries.map((e, at) => ({ at, hash: e.hash })));
+    // Each pane's whole selector, its box and its row, reads the same rows from the page.
+    assertEquals([view.querySelectorAll(PLACE.rows.lib + " " + PLACE.row).length, view.querySelectorAll(PLACE.rows.pl + " " + PLACE.row).length], [4, 6]);
+    // The playlist pane's heading says the playlist's length.
+    assertEquals(probe.lines(), 6);
     // The bar's pane tabs carry data-pane too: buttons, holding no list.
     assertEquals(view.querySelectorAll('[data-pane="pl"]').map((e: El) => e.tagName.toLowerCase()).sort(), ["button", "section"]);
   });
@@ -244,5 +245,7 @@ Deno.test("without a served playlist the workbench draws no playlist row, and sh
     hash = "#/settings";
     core.renderRoute();
     assertEquals(await rejects(until(probe.show(), 1100)), "the workbench drew no row in " + PLACE.rows.lib + " " + PLACE.row + " or " + PLACE.rows.pl + " " + PLACE.row + " at " + PLACE.route);
+    // And no line count: a pane with no heading count is never read as some length.
+    assertEquals(await rejects((async () => probe.lines())()), "no line count in " + PLACE.count + ": \"\"");
   });
 });

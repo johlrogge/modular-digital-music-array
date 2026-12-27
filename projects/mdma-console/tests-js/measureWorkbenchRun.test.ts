@@ -21,20 +21,26 @@ function node(state = "paused") {
 type Hooks = {
   /** What a sample of `scenario` changed and whether a frame callback ran. */
   drawn?: (scenario: string) => Partial<Drawn>;
-  /** The playlist rows the page draws, from the served one (default: its first 3 lines at their places). */
-  plRows?: (served: Snapshot) => { at: number; hash: string }[];
+  /** The playlist rows the page draws, from the one it shows (default: its first 3 lines at their places). */
+  plRows?: (shown: Snapshot) => { at: number; hash: string }[];
+  /** Whether playlist `n` served (from 1) never reaches the pane, which goes on showing the one before. */
+  stale?: (n: number) => boolean;
 };
 
 /** A page driven as workbenchProbe.ts is: it draws the node's catalogue or the made-up one, and the playlist served to it. */
 function stubPage(hooks: Hooks = {}) {
-  let served: Snapshot | null = null;
+  let shown: Snapshot | null = null;
+  let playlists = 0;
   let focus: Pane | null = null;
   const calls: string[] = [];
   const sample = (scenario: string) => async (): Promise<Drawn> => (calls.push(scenario), { ms: 5, drew: true, changed: true, framed: true, ...hooks.drawn?.(scenario) });
   const driver: WorkbenchDriver = {
     ready: async (n) => (assertEquals(n, CATALOGUE.length), "asset1"),
     catalogue: async (rows) => (calls.push("catalogue " + rows), rows === null ? CATALOGUE.length : syntheticCatalogue(CATALOGUE, rows).length),
-    playlist: async (s) => void (calls.push("playlist " + s.entries.length), (served = s)),
+    async playlist(s) {
+      calls.push("playlist " + s.entries.length);
+      if (!hooks.stale?.(++playlists)) shown = s;
+    },
     show: async () => void calls.push("show"),
     firstDraw: sample("first-draw"),
     noChange: sample("no-change"),
@@ -43,7 +49,8 @@ function stubPage(hooks: Hooks = {}) {
     end: async () => (assertEquals(focus, "lib"), sample("end")()),
     step: async () => (assertEquals(focus, "pl"), sample("cursor-step")()),
     calm: async () => {},
-    drawnRows: async (pane) => (pane === "pl" && served ? (hooks.plRows ?? ((s) => s.entries.slice(0, 3).map((e, at) => ({ at, hash: e.hash }))))(served) : []),
+    drawnRows: async (pane) => (pane === "pl" && shown ? (hooks.plRows ?? ((s) => s.entries.slice(0, 3).map((e, at) => ({ at, hash: e.hash }))))(shown) : []),
+    lines: async () => shown?.entries.length ?? 0,
   };
   return { driver, calls, opened: 0, closed: false };
 }
@@ -155,8 +162,23 @@ Deno.test("a playlist pane that draws other lines than the served ones fails bef
   try {
     const page = stubPage({ plRows: (s) => s.entries.slice(0, 3).map((e, at) => ({ at: at + 1, hash: e.hash })) });
     const { env: e, files } = env(page);
-    assertEquals(await rejects(measureWorkbench(e)), "the playlist pane does not draw the served playlist of 60 lines (3 rows drawn)");
+    assertEquals(await rejects(measureWorkbench(e)), "the playlist pane does not draw the served playlist of 60 lines (it says 60 lines, 3 rows drawn)");
     assertEquals([page.calls.includes("first-draw"), files.size], [false, 0]);
+  } finally {
+    fake.node.restore();
+  }
+});
+
+Deno.test("a playlist pane still drawing the 60-line playlist at the 1,000-line step fails there, by its line count, keeping the 60-line samples", async () => {
+  const fake = node();
+  try {
+    // Over 4 tracks both playlists start at the same track (60 and 1,000 are 0 mod 4): the rows drawn
+    // agree, and only the length the pane says tells them apart.
+    const page = stubPage({ stale: (n) => n === 2 });
+    const { env: e, files } = env(page);
+    assertEquals(await rejects(measureWorkbench(e)), "the playlist pane does not draw the served playlist of 1000 lines (it says 60 lines, 3 rows drawn)");
+    const saved = JSON.parse(files.get("workbench-dom-T-partial.json")!);
+    assertEquals(saved.series.map((s: { lines: number }) => s.lines), [60, 60, 60, 60, 60]);
   } finally {
     fake.node.restore();
   }

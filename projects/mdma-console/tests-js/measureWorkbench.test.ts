@@ -10,7 +10,6 @@ import {
   PLAN,
   PLAYLIST_LINES,
   PLAYLIST_NAME,
-  ROWS,
   SCENARIOS,
   servedPlaylist,
   steps,
@@ -32,9 +31,12 @@ const throws = (fn: () => unknown, part: string) => {
 
 Deno.test("the workbench is its edit route for the made-up playlist, the whole view watched, and each pane's rows read the same in today's DOM build and the utsikt one", () => {
   assertEquals([PLACE.route, PLACE.playlist, PLACE.region], ["#/playlist/" + PLAYLIST_NAME + "/edit", "/api/playlists/" + PLAYLIST_NAME, "#view"]);
-  assertEquals(ROWS.dom, ROWS.utsikt);
-  assertEquals(ROWS.utsikt, { lib: '#view [data-pane="lib"] ul.trows li[data-at] .trow[data-mid]', pl: '#view [data-pane="pl"] ul.trows li[data-at] .trow[data-mid]' });
-  assertEquals([PLACE.rows.lib + " " + PLACE.row, PLACE.rows.pl + " " + PLACE.row], [ROWS.utsikt.lib, ROWS.utsikt.pl]);
+  // One selector a pane, for today's DOM panes and the utsikt ones alike.
+  assertEquals([PLACE.rows.lib + " " + PLACE.row, PLACE.rows.pl + " " + PLACE.row], [
+    '#view [data-pane="lib"] ul.trows li[data-at] .trow[data-mid]',
+    '#view [data-pane="pl"] ul.trows li[data-at] .trow[data-mid]',
+  ]);
+  assertEquals(PLACE.count, '#view [data-pane="pl"] h2 .kicker');
   // The page opens elsewhere: the playlist is served before the workbench first asks for it.
   assertEquals(OPEN_ROUTE === PLACE.route, false);
 });
@@ -59,14 +61,22 @@ Deno.test("the steps are the library measurement's catalogues, shortest first, e
   assertEquals(steps(1000).map((s) => s.rows + " " + s.catalogue), ["1000 real", "1000 real", "10000 synthetic", "10000 synthetic"]);
 });
 
-Deno.test("the served playlist names the node's tracks in turn, again from the first when it has fewer, and refuses an empty catalogue", () => {
+Deno.test("the served playlist names the node's tracks in turn from the one at its length, round again when it has fewer, and refuses an empty catalogue", () => {
   const real = ["sha256:aa", "sha256:bb", "sha256:cc"];
   const s = servedPlaylist(real, 7);
-  assertEquals(s.entries.map((e) => e.hash), ["sha256:aa", "sha256:bb", "sha256:cc", "sha256:aa", "sha256:bb", "sha256:cc", "sha256:aa"]);
+  // 7 lines start at track 7 mod 3 = 1.
+  assertEquals(s.entries.map((e) => e.hash), ["sha256:bb", "sha256:cc", "sha256:aa", "sha256:bb", "sha256:cc", "sha256:aa", "sha256:bb"]);
   assertEquals([s.entries.every((e) => e.status === "Track"), s.version], [true, "measure-7"]);
-  assertEquals(servedPlaylist(real, 2).entries.map((e) => e.hash), ["sha256:aa", "sha256:bb"]);
+  assertEquals(servedPlaylist(real, 2).entries.map((e) => e.hash), ["sha256:cc", "sha256:aa"]);
   assertEquals(servedPlaylist(real, 1000).entries.length, 1000);
   throws(() => servedPlaylist([], 60), "empty");
+});
+
+Deno.test("over a catalogue like stage2's, the 60-line and the 1,000-line playlists differ from their first line on", () => {
+  const real = Array.from({ length: 967 }, (_, i) => "sha256:" + i);
+  const [short, long] = PLAYLIST_LINES.map((n) => servedPlaylist(real, n).entries.map((e) => e.hash));
+  assertEquals([short[0], long[0]], ["sha256:60", "sha256:33"]);
+  assertEquals(short.every((h, i) => h !== long[i]), true);
 });
 
 Deno.test("the gate answers a served GET itself, never asking the node, held or not; other requests and other methods still reach the node", async () => {

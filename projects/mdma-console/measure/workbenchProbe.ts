@@ -48,6 +48,8 @@ export interface WorkbenchProbe {
   step(): Promise<Drawn>;
   calm(): Promise<void>;
   drawnRows(pane: Pane): DrawnRow[];
+  /** The playlist's length as the playlist pane's heading says it; a throw when it says none. */
+  lines(): number;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -157,6 +159,11 @@ export async function installWorkbenchProbe(place: Place): Promise<string> {
       const box = rowsBox(pane);
       if (!box) throw new Error("no workbench rows to read: " + place.rows[pane] + " is not on the page");
       return [...box.querySelectorAll<HTMLElement>(place.row)].map((row) => ({ at: atOf(row), hash: row.dataset.mid as string }));
+    },
+    lines() {
+      const text = document.querySelector(place.count)?.textContent ?? "";
+      if (!/^\d+$/.test(text.trim())) throw new Error("no line count in " + place.count + ": " + JSON.stringify(text));
+      return Number(text.trim());
     },
   };
   w.__workbench = probe;

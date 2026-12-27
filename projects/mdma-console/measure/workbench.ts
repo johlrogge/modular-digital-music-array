@@ -45,6 +45,7 @@ async function pageDriver(page: Page, origin: string, cpuThrottle: number): Prom
     step: () => call<Drawn>("step()"),
     calm: () => call<void>("calm()"),
     drawnRows: (pane) => call<DrawnRow[]>("drawnRows(" + args(pane) + ")"),
+    lines: () => call<number>("lines()"),
   };
 }
 
