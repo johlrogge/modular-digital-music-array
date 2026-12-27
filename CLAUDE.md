@@ -78,6 +78,8 @@ Worktrees and disk:
 - Give build tools the worktree's full path. Afterwards, check that `Cargo.lock` and `target/` in the main checkout are untouched.
 - Check `df -h /home` first. A coverage build takes about 50 GB per worktree: at most two at a time. Delete a worktree's `target/` once its checks pass, and remove merged worktrees. The coverage baseline is updated once, on `develop`.
 - Don't run two big rewrites in one worktree: workspace-wide cargo tools make one half-done rewrite block the other's tests.
+- Rust work runs one at a time, in one worktree, so only one `target/` grows; keep it between fix rounds and check its size with `du -sh` (over 20 GB: `cargo clean`, or delete `target/debug/incremental`).
+- JS-only branches (`projects/mdma-console/static/js`, `tests-js`, `measure`, CSS) can run in parallel and build no Rust: iterate with `just console-js-check` and `just console-js-test`, and a reviewer of such a branch runs only those. The full `just check`, `just test` and `just lint` (the JS size budget is a cargo test) run once before the merge, on the branch tip in the main checkout, whose `target/` builds incrementally.
 
 ## Boundaries
 
