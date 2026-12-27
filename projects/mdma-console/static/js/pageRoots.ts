@@ -125,3 +125,9 @@ export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDo
   }
   return () => runAll(stops.splice(0));
 }
+
+/** A part of an element made elsewhere, `el` (a bar's root host, a DOM ask's slot, a pane), in its host, stopped by `stop`. */
+export const domPart = (el: HostElement | HTMLElement, stop?: () => void): Part => (host) => {
+  host.insertBefore(el as HostElement, null);
+  return stop;
+};

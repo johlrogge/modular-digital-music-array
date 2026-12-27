@@ -61,6 +61,7 @@ The base is develop 45405878 (#274 S4.4 is on stage2). I wrote no files. I read:
   - rowPane's `above(rows, narrowed)` returns a `View<X>` with owner actions instead of a DOM node;
   - `onChange` goes away;
   - this covers the collection header, the artist's album grid and the library's bulk bar.
+  - *As built (S5.4, ADR-073 amended):* the collection header sits above the narrowing bar, so it is a sibling root fed from the pane's answer, and `onChange` stays as its feed (and the workbench's, until S5.9).
 
   Independent parts are sibling roots: the page head, the narrowing bar, the library tabs, the workbench panes, Recently played. This keeps ADR-072 (a list is a root, owners extend its state) unchanged.
 - **Cards and heads become views in `listViews.ts`:**
@@ -142,6 +143,7 @@ Sizes assume a JS-only branch, `console-js-check`/`console-js-test` while iterat
 
 **S5.4: collection pages (a day).**
 - The album, artist and playlist header becomes a view in the pane's root, through `above`; `onChange` is deleted.
+  - *As built:* the header is a sibling root above the bar (`collectionHead.ts`), and `onChange` stays as its feed; see the log's S5.4.
 - Also: the Bandcamp badge, Sync and options menu; Marked's chips.
 - Deletes collections.js `collectionHeader`, lists.js `queueButtons`, playlist.js's header DOM, and lists.js `moveSetToBin` wiring as DOM.
 - Refresh paths to test:

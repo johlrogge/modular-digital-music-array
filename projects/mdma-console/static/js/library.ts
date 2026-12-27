@@ -12,7 +12,7 @@ import type { Step } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
-import { mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
+import { domPart, mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
 import { h, icon, onView, plural, reportFault } from "./core.js";
 import { groupAlbums, groupArtists, playlistsByName, visiblePlaylists } from "./logic.js";
 import { btn } from "./lists.js";
@@ -234,12 +234,6 @@ const roots = (): RootWorld => ({
   frames: pageFrames,
   report: reportFault,
 });
-
-/** A part of an element made elsewhere, `el`, in its host (the bar's root host, the new-playlist bar, the Tracks tab's pane), stopped by `stop`. */
-const domPart = (el: HTMLElement, stop?: () => void): Part => (host) => {
-  host.insertBefore(el as unknown as HostElement, null);
-  return stop;
-};
 
 /** The head: the title and the links to the library's other pages (on a narrow phone, icons named by their text). */
 function headPart(world: RootWorld): Part {

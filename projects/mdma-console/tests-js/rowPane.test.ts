@@ -28,7 +28,9 @@ let hash = "#/settings";
 };
 
 const A = "sha256:a", B = "sha256:b", C = "sha256:c", D = "sha256:d";
-const node = fakeNode({});
+/** Requests the node holds until `node.release(key)`. */
+const held: string[] = [];
+const node = fakeNode({}, held);
 
 const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
@@ -121,6 +123,8 @@ function recorded(): El[] {
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
     core.closeMenu();
+    held.splice(0);
+    for (const key of ["GET /api/bandcamp/playlist-links", "GET /api/bandcamp/playlist-sync", "GET /api/bandcamp/playlists"]) delete node.answers[key];
     doc.recorders.clear();
     for (const key of ["marked", "album", "artist", "playlist", "lib"]) {
       store.nb[key] = "";
@@ -671,3 +675,335 @@ Deno.test("a pane that takes an owner's actions must say the owner's mount", () 
   assertEquals([typeof unowned, typeof named], ["function", "function"]);
 });
 
+
+/* ------------------------------------------------------------ collection heads (#262 S5.4) */
+
+const { headUpdate, headInitial } = await import("../static/js/collectionHead.ts");
+const { chipsOf, markedUpdate } = await import("../static/js/marked.ts");
+
+/** The collection's header, and the words of its buttons in order. */
+const head = () => viewRoot.querySelector(".coll");
+const buttons = () => head()!.querySelectorAll(".btn-row .btn").map((b) => b.textContent);
+const button = (words: string) => head()!.querySelectorAll(".btn-row .btn").find((b) => b.textContent === words)!;
+const toastSays = () => doc.body.querySelector("#toast-msg")!.textContent;
+
+test("the head is a root of its own above the bar: the back link, then the header; the bar and the rows after it", async () => {
+  await go("#/album/Album");
+  const hosts = viewRoot.children as El[];
+  const at = (selector: string) => hosts.findIndex((host) => host.querySelector(selector) !== null);
+  assertEquals(
+    [at(".coll-bar a.back"), at(".coll"), at(".nb") > at(".coll"), at("ul.trows") >= at(".nb"), hosts[0]!.querySelector("a.back")!.getAttribute("href")],
+    [0, 0, true, true, "#/library/albums"],
+  );
+});
+
+test("a narrowing changes the header's \"N songs from X\" and its buttons; nothing shown leaves the header with no button", async () => {
+  await go("#/album/Album");
+  const all = buttons();
+  await searched("album", "headtwo", { status: 200, body: [B, D] });
+  const two = buttons();
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [], queued: 2 } };
+  button("Queue next · 2").click();
+  await drawn();
+  const said = toastSays();
+  await searched("album", "headnone", { status: 200, body: [] });
+  assertEquals([all, two, node.posts().map((p) => p.body), said, head() !== null, buttons()], [
+    ["Play now", "Queue next", "Queue last", "Replace queue", "Move 4 songs to bin"],
+    ["Play now · 2", "Queue next · 2", "Queue last · 2", "Replace queue · 2", "Move 2 songs to bin"],
+    [{ action: "next", hashes: [B, D] }],
+    "2 songs from Album play next",
+    true,
+    [],
+  ]);
+});
+
+test("a queue button whose request is out shows it busy on the header, and a second press sends nothing", async () => {
+  await go("#/album/Album");
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [], queued: 4 } };
+  held.push("POST /api/queue");
+  button("Queue last").click();
+  doc.animate();
+  const waiting = [button("Queue last").getAttribute("aria-busy"), button("Queue last").getAttribute("aria-disabled"), button("Queue next").getAttribute("aria-busy")];
+  button("Queue last").click();
+  await drawn();
+  const sent = node.posts().length;
+  node.release("POST /api/queue");
+  await drawn();
+  assertEquals([waiting, sent, button("Queue last").getAttribute("aria-busy"), node.posts().map((p) => p.body)], [
+    ["true", "true", null],
+    1,
+    null,
+    [{ action: "last", hashes: [A, B, C, D] }],
+  ]);
+});
+
+test("the bin move is one at a time: held while it runs, a second press starts nothing, and it is let go when it ends", async () => {
+  await go("#/album/Album");
+  await searched("album", "headbin", { status: 200, body: [C] });
+  const path = "DELETE /api/tracks/" + encodeURIComponent(C);
+  node.answers[path] = { status: 200, body: {} };
+  held.push(path);
+  button("Move 1 song to bin").click();
+  doc.animate();
+  const during = button("Move 1 song to bin").getAttribute("disabled");
+  button("Move 1 song to bin").click();
+  await drawn();
+  const deletes = () => node.sent.filter((r) => r.method === "DELETE").map((r) => r.path);
+  const once = deletes();
+  node.release(path);
+  await drawn();
+  assertEquals([during, once, deletes(), button("Move 1 song to bin").getAttribute("disabled"), toastSays()], [
+    "disabled",
+    ["/api/tracks/" + encodeURIComponent(C)],
+    ["/api/tracks/" + encodeURIComponent(C)],
+    null,
+    "Moved 1 song to bin",
+  ]);
+});
+
+test("an album without a cover shows its placeholder sleeve; one whose cover fails to load drops it", async () => {
+  await go("#/album/Album");
+  const bare = [head()!.querySelector(".art")!.textContent, head()!.querySelector(".art img")];
+  catalogue(FOUR.map((t) => ({ ...t, cover_url: "/covers/album.jpg" })));
+  await go("#/album/Album");
+  const img = head()!.querySelector(".art img")!;
+  const src = img.getAttribute("src");
+  img.fire("error");
+  await drawn();
+  assertEquals([bare, src, head()!.querySelector(".art img"), head()!.querySelector(".art")!.textContent], [["A", null], "/covers/album.jpg", null, "A"]);
+});
+
+test("an album or a playlist the library lacks has no header; an empty playlist has one, with its own buttons and no queue buttons", async () => {
+  await go("#/album/Nowhere");
+  const album = head();
+  node.answers["GET /api/playlists/Gone"] = { status: 404, body: {} };
+  await go("#/playlist/Gone");
+  const gone = head();
+  node.answers["GET /api/playlists/Empty"] = { status: 200, body: { version: 1, entries: [] } };
+  node.answers["GET /api/bandcamp/playlist-links"] = { status: 200, body: [] };
+  await go("#/playlist/Empty");
+  assertEquals([album, gone, head()!.querySelector("h1")!.textContent, buttons(), head()!.querySelector(".sub")!.textContent], [
+    null,
+    null,
+    "Empty",
+    ["Edit", "Link to Bandcamp…", "Delete"],
+    "0 songs",
+  ]);
+});
+
+/** The playlist "Mix" linked to Bandcamp with `pending` items not in the library yet. */
+const linked = (pending: { artist: string; title: string }[] = []) => {
+  node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX };
+  node.answers["GET /api/bandcamp/playlist-links"] = { status: 200, body: [{ local: "Mix", source: "https://fan.bandcamp.com/mix", pending }] };
+};
+
+test("a linked playlist's badge and Sync; with pending items the badge discloses them; unlinked it offers Link; not known, neither", async () => {
+  linked();
+  await go("#/playlist/Mix");
+  const plain = [head()!.querySelector("span.bc-badge")!.textContent, head()!.querySelector(".bc-badge")!.getAttribute("title"), buttons()];
+  linked([{ artist: "Ann", title: "One" }, { artist: "Bo", title: "Two" }]);
+  await go("#/playlist/Mix");
+  const badge = head()!.querySelector("button.bc-badge")!;
+  const closed = [badge.textContent, badge.getAttribute("aria-expanded"), head()!.querySelector(".bc-pending")];
+  badge.click();
+  doc.animate();
+  const open = [badge.getAttribute("aria-expanded"), head()!.querySelectorAll(".bc-pending li").map((li) => li.textContent)];
+  node.answers["GET /api/bandcamp/playlist-links"] = { status: 200, body: [] };
+  await go("#/playlist/Mix");
+  const unlinked = [head()!.querySelector(".bc-badge"), buttons()];
+  delete node.answers["GET /api/bandcamp/playlist-links"];
+  await go("#/playlist/Mix");
+  assertEquals([plain, closed, open, unlinked, buttons()], [
+    ["Bandcamp", "Linked to https://fan.bandcamp.com/mix", ["Play now", "Queue next", "Queue last", "Replace queue", "Edit", "Sync", "", "Delete"]],
+    ["Bandcamp · 2 pending", "false", null],
+    ["true", ["Ann – One", "Bo – Two"]],
+    [null, ["Play now", "Queue next", "Queue last", "Replace queue", "Edit", "Link to Bandcamp…", "Delete"]],
+    ["Play now", "Queue next", "Queue last", "Replace queue", "Edit", "Delete"],
+  ]);
+});
+
+/** `fn` on a page as a browser has one: a viewport 800 px high (the fake's is none: only the overscan's rows draw). */
+async function inViewport(fn: () => Promise<void>): Promise<void> {
+  doc.viewport.resize(800);
+  try {
+    await fn();
+  } finally {
+    doc.viewport.resize(0);
+  }
+}
+
+/** The playlist "Mix" with C added at its end, as the node reads it after a sync. */
+const MIX_SYNCED = { version: 8, entries: [...MIX.entries, { status: "Track", hash: C }] };
+
+/** A sync of "Mix" that another client started (409) and that is over: the page reads what is true now. */
+function syncedElsewhere(): void {
+  node.answers["POST /api/playlists/Mix/sync"] = { status: 409, body: {} };
+  node.answers["GET /api/bandcamp/playlist-sync"] = { status: 200, body: { local: "Mix", phase: "none" } };
+}
+
+test("Sync shows its progress on its button and starts no second sync; once over, the page reads the playlist again through its watcher, the new line shows and the header follows", () =>
+  inViewport(async () => {
+    linked();
+    await go("#/playlist/Mix");
+    const before = [head()!.querySelector(".sub")!.textContent, rows()];
+    syncedElsewhere();
+    held.push("POST /api/playlists/Mix/sync");
+    const sync = button("Sync");
+    sync.click();
+    doc.animate();
+    const running = [sync.textContent, sync.getAttribute("aria-disabled"), head()!.querySelector(".sync-label")!.getAttribute("aria-live")];
+    sync.click();
+    await drawn();
+    const posts = node.posts().length;
+    node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX_SYNCED };
+    node.release("POST /api/playlists/Mix/sync");
+    await drawn();
+    assertEquals([before, running, posts, head()!.querySelector(".sub")!.textContent, button("Sync") === sync, sync.getAttribute("aria-disabled"), rows()], [
+      ["Bandcamp · 3 songs · 1 unavailable", [["0", A], ["2", B], ["3", A]]],
+      ["Starting", "true", "polite"],
+      1,
+      "Bandcamp · 4 songs · 1 unavailable",
+      true,
+      null,
+      [["0", A], ["2", B], ["3", A], ["4", C]],
+    ]);
+  }));
+
+test("on a narrowed playlist, a line a sync adds that the narrowing matches shows, and the header counts and queues it", () =>
+  inViewport(async () => {
+    linked();
+    await go("#/playlist/Mix");
+    // The answer is the tracks matching, over the library: a line added of a track it holds is in it already.
+    await searched("playlist", "mixac", { status: 200, body: [A, C] });
+    const before = [rows(), button("Play now · 2") !== undefined];
+    syncedElsewhere();
+    node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX_SYNCED };
+    button("Sync").click();
+    await drawn();
+    node.answers["POST /api/queue"] = { status: 200, body: { queue: [], queued: 3 } };
+    button("Queue last · 3").click();
+    await drawn();
+    assertEquals([before, rows(), node.posts().filter((p) => p.path === "/api/queue").map((p) => p.body)], [
+      [[["0", A], ["3", A]], true],
+      [["0", A], ["3", A], ["4", C]],
+      [{ action: "last", hashes: [A, A, C] }],
+    ]);
+  }));
+
+test("the Bandcamp options menu unlinks: the header then offers Link; Link's menu lists the fan's playlists, and Paste a URL asks under the header", async () => {
+  linked();
+  await go("#/playlist/Mix");
+  head()!.querySelector('[data-act="link-options"]')!.click();
+  doc.animate();
+  const items = doc.body.querySelectorAll('#overlays [role="menuitem"]');
+  const words = items.map((b) => b.textContent);
+  node.answers["DELETE /api/playlists/Mix/link"] = { status: 200, body: {} };
+  items[0]!.click();
+  await drawn();
+  const after = [head()!.querySelector(".bc-badge"), buttons(), toastSays()];
+  node.answers["GET /api/bandcamp/playlists"] = { status: 200, body: [{ title: "Fav", track_count: 3, source: "s1", linked_to: null }, { title: "Old", track_count: 1, source: "s2", linked_to: "Other" }] };
+  const link = button("Link to Bandcamp…");
+  const closed = [link.getAttribute("aria-expanded"), link.getAttribute("aria-haspopup")];
+  link.click();
+  await drawn();
+  const offered = doc.body.querySelectorAll('#overlays [role="menuitem"]');
+  const listed = offered.map((b) => b.textContent);
+  offered.find((b) => b.textContent === "Paste a URL…")!.click();
+  await drawn();
+  const field = viewRoot.querySelector("input.newpl")!;
+  const open = link.getAttribute("aria-expanded");
+  // The header drawn again (a narrowing) while the field is open says it is still open.
+  await searched("playlist", "mixlink", { status: 200, body: [B] });
+  const redrawn = [buttons()[0], link.getAttribute("aria-expanded")];
+  doc.press("Escape");
+  await drawn();
+  assertEquals([words, after, listed, closed, field.getAttribute("aria-label"), head()!.contains(field), open, redrawn, link.getAttribute("aria-expanded"), doc.activeElement === link, viewRoot.querySelector("input.newpl")], [
+    ["Unlink from Bandcamp"],
+    [null, ["Play now", "Queue next", "Queue last", "Replace queue", "Edit", "Link to Bandcamp…", "Delete"], "Unlinked from Bandcamp"],
+    ["Fav · 3 tracks", "Old · 1 track · linked to Other", "Paste a URL…"],
+    ["false", "menu"],
+    "Bandcamp playlist URL",
+    false,
+    "true",
+    ["Play now · 1", "true"],
+    "false",
+    true,
+    null,
+  ]);
+});
+
+test("an empty playlist's header waits for the catalogue, which reaches the head with the pane's answer", async () => {
+  catalogue([]);
+  node.answers["GET /api/playlists/Empty"] = { status: 200, body: { version: 1, entries: [] } };
+  node.answers["GET /api/bandcamp/playlist-links"] = { status: 200, body: [] };
+  await go("#/playlist/Empty");
+  const before = [head(), note()];
+  catalogue(FOUR);
+  core.emit("tracks");
+  await drawn();
+  assertEquals([before, head()!.querySelector("h1")!.textContent, buttons(), note()], [
+    [null, "No music yetYour library is empty or still loading. Back to Library"],
+    "Empty",
+    ["Edit", "Link to Bandcamp…", "Delete"],
+    "Empty playlistThis playlist has no songs. Back to Library",
+  ]);
+});
+
+test("Delete is held while the node is asked, and let go when the playlist could not be binned", async () => {
+  linked();
+  await go("#/playlist/Mix");
+  node.answers["DELETE /api/playlists/Mix?version=7"] = { status: 502, body: {} };
+  held.push("DELETE /api/playlists/Mix?version=7");
+  button("Delete").click();
+  doc.animate();
+  const during = button("Delete").getAttribute("disabled");
+  button("Delete").click();
+  await drawn();
+  const asked = node.sent.filter((r) => r.method === "DELETE").length;
+  node.release("DELETE /api/playlists/Mix?version=7");
+  await drawn();
+  assertEquals([during, asked, button("Delete").getAttribute("disabled"), hash], ["disabled", 1, null, "#/playlist/Mix"]);
+});
+
+test("Marked's head counts each mark in chips, the address's current; a mark changed counts again in the same chips", async () => {
+  await go("#/marked/liked");
+  const chips = () => viewRoot.querySelectorAll(".mk-chips a.chip").map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("aria-current")]);
+  const first = chips();
+  const liked = viewRoot.querySelectorAll(".mk-chips a.chip")[1]!;
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [C], tracks: [{ ...FOUR[2]!, marks: [] }] } };
+  rowOf(C).querySelector(".heart-btn")!.click();
+  await drawn();
+  assertEquals([first, chips(), viewRoot.querySelectorAll(".mk-chips a.chip")[1] === liked, viewRoot.querySelector("a.back")!.getAttribute("href")], [
+    [["All2", "#/marked", null], ["Liked2", "#/marked/liked", "page"]],
+    [["All1", "#/marked", null], ["Liked1", "#/marked/liked", "page"]],
+    true,
+    "#/library/tracks",
+  ]);
+});
+
+Deno.test("Marked's chips as data: All, Liked, the macro marks and a mark of the address that is none of them; the same counts keep the state", () => {
+  const tracks = FOUR.map((t, i) => ({ ...t, marks: i === 3 ? ["warmup"] : t.marks }));
+  const chips = chipsOf("odd", ["warmup"], tracks);
+  const s = { chips, mark: "odd" };
+  assertEquals([chips, markedUpdate(s, { type: "counted", chips: chipsOf("odd", ["warmup"], tracks) }).state === s], [
+    [["", 3], ["liked", 2], ["warmup", 1], ["odd", 0]],
+    true,
+  ]);
+});
+
+Deno.test("the head as data: a press acts on the rows shown then; one busy, a sync running, or a playlist not loaded asks nothing", () => {
+  const rowsShown = [FOUR[1]!, FOUR[3]!];
+  const s = headInitial({ all: FOUR, rows: rowsShown, narrowed: true, catalogue: true }, null);
+  const pressed = headUpdate(s, { type: "queue", which: "now" });
+  const again = headUpdate(pressed.state, { type: "queue", which: "now" });
+  const side = { status: "ready" as const, version: 3, link: { source: "s", pending: [] }, busy: "Starting" };
+  const syncing = headUpdate(headInitial(null, side), { type: "sync" });
+  const loading = headUpdate(headInitial(null, { ...side, status: "loading" }), { type: "delete" });
+  const deleting = headUpdate(headInitial(null, side), { type: "delete" });
+  const failed = headUpdate(deleting.state, { type: "delete-done", binned: false });
+  const binned = headUpdate(deleting.state, { type: "delete-done", binned: true });
+  assertEquals(
+    [pressed.effects, pressed.state.busy, again.effects, syncing.effects, loading.effects, deleting.effects, failed.state.deleting, binned.state.deleting],
+    [[{ type: "queue", which: "now", rows: rowsShown, narrowed: true }], ["now"], [], [], [], [{ type: "delete", version: 3 }], false, true],
+  );
+});

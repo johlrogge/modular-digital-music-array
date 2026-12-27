@@ -23,7 +23,8 @@
 // filters' note, or the page's words). What goes above the rows (the artist's albums, the library's bulk
 // bar: rowsAbove.ts) is drawn in the same root by its owner (PaneOwner.above, ADR-073), from the rows the
 // state shows, so a grid above that changes height with the narrowing moves the window in the same draw.
-// A collection's header beside them is still the page's DOM, from `onChange` (until #262 S5.4).
+// What the page shows of the rows elsewhere (a collection's head, a sibling root above the bar: collections.js;
+// the workbench's counts) it is told through `onChange`, the one way out of the pane's answer.
 import { type Dispatch, type Step } from "./ui/app.js";
 import { type Tagged, type View } from "./ui/view.js";
 import { FILTERS_EMPTY_NOTE, note, type NoteLink, searchFailedWords } from "./listViews.js";
@@ -266,7 +267,10 @@ export interface PaneOptions<T extends PaneTrack> {
   readonly rows: PaneRows<T>;
   /** The notes when the page has no items, and when the words match none. */
   readonly empty: { readonly missing: () => Note; readonly none: Note };
-  /** Told what the pane shows (a collection's header, until #262 S5.4 draws it in the root through PaneOwner.above). */
+  /**
+   * Told what the pane shows, after each answer and each change of its items: the one way out of the pane's
+   * answer (a collection's head, which it is dispatched to; the workbench's counts; narrowedRows hides its bar by it).
+   */
   readonly onChange?: (told: Told<T>) => void;
   /** The set of hashes in the bar's answer, when its lookup answers more than the set (the library's matchLibrary). */
   readonly setOf?: (data: unknown) => ReadonlySet<string>;

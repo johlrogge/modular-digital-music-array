@@ -291,9 +291,10 @@ export const askName = (slot, opener, cfg) => askText(slot, opener, { pattern: N
  * resolves true to close the input or false to keep it open (it reports its own failures); Esc, or
  * leaving the field empty, cancels. A text the field's pattern refuses is reported by the field.
  * cfg: { label (aria-label), placeholder, submit, pattern (none: any text), hint (the field's title),
- * value (a text to start with, selected: typing replaces it) }.
+ * value (a text to start with, selected: typing replaces it), expanded(open) (says whether the field is
+ * open: by default on the opener's aria-expanded; a root that draws its opener draws it from its state) }.
  */
-export function askText(slot, opener, { label, placeholder, submit, pattern, hint, value }) {
+export function askText(slot, opener, { label, placeholder, submit, pattern, hint, value, expanded = (on) => opener.setAttribute("aria-expanded", String(on)) }) {
   const open = slot.querySelector("input");
   if (open) {
     open.focus();
@@ -302,7 +303,7 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
   const sending = exclusive();
   const close = (refocus) => {
     slot.replaceChildren();
-    opener.setAttribute("aria-expanded", "false");
+    expanded(false);
     if (refocus) opener.focus();
   };
   const input = h("input", {
@@ -337,7 +338,7 @@ export function askText(slot, opener, { label, placeholder, submit, pattern, hin
     if (!sending.busy() && !input.value) close(false);
   });
   slot.replaceChildren(input);
-  opener.setAttribute("aria-expanded", "true");
+  expanded(true);
   input.focus();
   input.select();
 }

@@ -215,6 +215,11 @@ export function linkButton<A extends Tagged>(href: string, icon: string, label: 
   );
 }
 
+/** The way back from a page, an arrow before its words: lists.js's DOM `backLink` (the workbench's, until S5.9). */
+export function backLink<A extends Tagged>(link: NoteLink): View<A> {
+  return viewsOf<A>()("a", { class: "back", href: link.href }, glyph<A>("left", "i sm"), link.text);
+}
+
 /* ------------------------------------------------------------ buttons on a set of tracks */
 
 /** What a set of tracks can be given to: Play now, Queue next, Queue last, Replace queue (core.js actions). */
@@ -244,24 +249,26 @@ export function queueRun(which: QueueWhich, set: unknown, subject: string): Prom
 
 /**
  * The one set of buttons that act on a set of tracks: Play now (primary, always offered: a deliberate click
- * plays), Queue next, Queue last and Replace queue. A press gives `press(which)`. One whose request is out
- * (`busy`) is aria-busy and aria-disabled, never `disabled`: that would drop the keyboard focus.
+ * plays), Queue next, Queue last and Replace queue, `suffix` after each label (" · 5" for a narrowed set).
+ * A press gives `press(which)`. One whose request is out (`busy`) is aria-busy and aria-disabled, never
+ * `disabled`: that would drop the keyboard focus. As buttons, for a row that holds others too (a collection's header).
  */
-export function queueButtons<A extends Tagged>(busy: readonly QueueWhich[], press: (which: QueueWhich) => A): View<A> {
+export function queueButtonViews<A extends Tagged>(busy: readonly QueueWhich[], press: (which: QueueWhich) => A, suffix = ""): View<A>[] {
   const v = viewsOf<A>();
-  return v(
-    "div",
-    { class: "btn-row" },
-    QUEUE_BUTTONS.map(([which, cls, icon, label]) =>
-      v("button", {
-        key: which,
-        type: "button",
-        class: cls,
-        ...(busy.includes(which) ? { "aria-busy": "true" as const, "aria-disabled": "true" as const } : {}),
-        on: { click: press(which) },
-      }, glyph<A>(icon, icon === "play" ? "i fill sm" : "i sm"), label)
-    ),
+  return QUEUE_BUTTONS.map(([which, cls, icon, label]) =>
+    v("button", {
+      key: which,
+      type: "button",
+      class: cls,
+      ...(busy.includes(which) ? { "aria-busy": "true" as const, "aria-disabled": "true" as const } : {}),
+      on: { click: press(which) },
+    }, glyph<A>(icon, icon === "play" ? "i fill sm" : "i sm"), label + suffix)
   );
+}
+
+/** queueButtonViews in a row of their own. */
+export function queueButtons<A extends Tagged>(busy: readonly QueueWhich[], press: (which: QueueWhich) => A): View<A> {
+  return viewsOf<A>()("div", { class: "btn-row" }, queueButtonViews(busy, press));
 }
 
 /** The bulk bar's two menus: Set energy and Add to playlist. */

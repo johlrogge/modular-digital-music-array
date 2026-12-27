@@ -529,7 +529,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .qfilter .btn{min-height:36px}
 
 /* ================= COLLECTION HEADER (album / playlist / artist) ================= */
-.coll{display:grid;grid-template-columns:minmax(120px,200px) 1fr;gap:var(--s-5);align-items:end;margin:var(--s-2) 0 var(--s-3)}
+.coll{display:grid;grid-template-columns:minmax(120px,200px) minmax(0,1fr);gap:var(--s-5);align-items:end;margin:var(--s-2) 0 var(--s-3)}
 .coll .art{width:100%;font-size:3.5rem}
 .coll .art.round{font-size:3rem}
 .coll h1,.wb-head h1{margin:4px 0 2px;font-size:var(--fs-3xl);line-height:1.05;letter-spacing:-.03em;font-weight:800}
@@ -537,7 +537,7 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .coll .sub a{color:var(--text);text-decoration:none;font-weight:600}
 .coll .btn-row{margin-top:var(--s-4)}
 @media (max-width:599px){
-  .coll{grid-template-columns:1fr;gap:var(--s-4)}
+  .coll{grid-template-columns:minmax(0,1fr);gap:var(--s-4)}
   .coll .art{width:min(64vw,240px)}
   .coll h1,.wb-head h1{font-size:var(--fs-2xl)}
 }

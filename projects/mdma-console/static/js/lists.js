@@ -1,5 +1,5 @@
 // Building blocks for lists of music: the action menu, the rules of a track row's keys (trackRow.ts draws
-// the rows, on utsikt), the DOM queue buttons and the page builders (cards and the bulk bar are listViews.ts views).
+// the rows, on utsikt), the bin moves and the page builders still in DOM (cards, queue buttons and the bulk bar are listViews.ts views).
 // Every click that can change what is heard goes through core's `actions`; nothing here calls a
 // playback route. A plain tap on a row or card opens a menu or a page and NEVER plays; the one
 // exception is a preview row (the playlist workbench's), which can always go Back.
@@ -8,7 +8,7 @@
 import { setFocusHome, $$, goToItems, fill, kicker, h, icon, store, actions, queueBusy, setOf, enc, plural, openMenu, playlistHref, marksOf, keyText, api, toast, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { restoreTarget } from "./overlays.js";
 import { conflictCurrent, reason } from "./errors.js";
-import { exclusive, loader } from "./flow.js";
+import { loader } from "./flow.js";
 import { chord, noModifiers } from "./keys.js";
 import { SETTINGS_LINK } from "./links.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
@@ -366,39 +366,6 @@ export function rowLabel({ title, artist, previews, previewing, playing }) {
 
 /** What the cells of a row show: the console's own formatting, handed to the column registry's text() (trackRow.ts). */
 export const CELL_FMT = { title: trackTitle, bpm: (t) => bpmText(t), key: keyText, dur: fmt };
-
-/* ============================================================ queue buttons */
-
-/**
- * listViews.ts queueButtons as DOM, for a collection's header until #262 S5.4 draws it in the pane's root:
- * the same buttons (QUEUE_BUTTONS) on a set of tracks (setOf, or core's ofPlaylist). `subject` names the set
- * in the toasts; opts.suffix is appended to the labels (e.g. " · 5"). Which entries can play, and how many
- * were skipped, is the server's answer.
- */
-export function queueButtons(set, subject, { suffix = "" } = {}) {
-  const row = h("div", { class: "btn-row" });
-  for (const [which, cls, ic, label] of QUEUE_BUTTONS) {
-    const b = h("button", { class: cls }, [icon(ic, ic === "play" ? "fill sm" : "sm"), label + suffix]);
-    b.onclick = gated(b, () => queueRun(which, set, subject));
-    row.appendChild(b);
-  }
-  return row;
-}
-
-/**
- * The click handler that runs `run` with `button` aria-busy and aria-disabled (dimmed by the CSS) until it
- * settles; a click while it runs does nothing. Not `disabled`: a disabled button drops the keyboard focus,
- * and the person who pressed it would lose their place in the list.
- */
-function gated(button, run) {
-  const gate = exclusive((on) => {
-    for (const attr of ["aria-busy", "aria-disabled"]) {
-      if (on) button.setAttribute(attr, "true");
-      else button.removeAttribute(attr);
-    }
-  });
-  return () => gate.run(run);
-}
 
 /** A page's heading row: title, an optional line under it, an optional `link` node, and the Settings gear on phones. */
 export function topbar(title, sub, link) {
