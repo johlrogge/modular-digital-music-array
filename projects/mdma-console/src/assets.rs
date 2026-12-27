@@ -214,7 +214,8 @@ mod tests {
     // Lowered 190 to 182 KiB with the old DOM lists deleted (#274 S4.4: trackList.js, pointer.js, lists.js's rows and rowNav out; the bare page's keys through rowWorld.js's list registry); measured 186162 B
     // Raised 182 to 184 KiB with Home on utsikt (#262 S5.1: home.ts, cards and tiles as listViews.ts views); the DOM cards stay in lists.js until S5.2; measured 188173 B
     // Raised 184 to 187 KiB with the library grids, the bulk bar, the artist's album grid and the rail on utsikt (#262 S5.2: library.ts, rowsAbove.ts, rail.ts, one card model; the DOM cards deleted); measured 191128 B
-    const JS_BUDGET_GZ: usize = 187 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 187 to 189 KiB with the narrowing bar as an utsikt root (#262 S5.3a: narrowBar.ts; the bar's DOM out of narrow.js); measured 192848 B
+    const JS_BUDGET_GZ: usize = 189 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
