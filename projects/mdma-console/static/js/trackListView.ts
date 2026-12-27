@@ -656,6 +656,12 @@ function landing(s: ListState, drag: Drag): number {
   return Math.max(0, Math.min(s.matched - 1, from + by));
 }
 
+/** `state` with the row keyed `key` as the Tab stop, which takes the focus: it carries the next ask (RowIn.focusAsk). */
+const asking = <S extends ListState>(state: S, key: RowKey): S => ({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
+
+/** The key of the row at place `place` among the rows the narrowing shows. */
+const keyOfPlace = (s: ListState, place: number): RowKey => keyAt(s.items, atOfPlace(s, place));
+
 /** The place, from `from` on by `dir` and then back the other way, of the nearest row that takes the focus; -1 when none does. */
 function stopNear(s: ListState, from: number, dir: 1 | -1): number {
   const takes = (place: number) => takesFocus(s, s.items[atOfPlace(s, place)]!);
@@ -684,9 +690,7 @@ function stepTo<S extends ListState>(state: S, from: RowKey, by: RowStep): Step<
     : by === "page-down"
     ? move(page(state))
     : move(by);
-  if (to < 0) return none(state);
-  const key = keyAt(state.items, atOfPlace(state, to));
-  return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
+  return to < 0 ? none(state) : none(asking(state, keyOfPlace(state, to)));
 }
 
 /**
@@ -701,7 +705,7 @@ function previewStep<S extends ListState>(state: S, at: number, step: number): S
     const track = trackAt(state, state.items, to);
     if (track === null) continue;
     const key = keyAt(state.items, to);
-    return doing({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 }, { type: "preview", track });
+    return doing(asking(state, key), { type: "preview", track });
   }
   return none(state);
 }
@@ -739,8 +743,8 @@ function focusAt<S extends ListState>(state: S, at: number, ask: boolean): Step<
   const from = placeFrom(state, at);
   const to = from < state.matched ? stopNear(state, from, 1) : stopNear(state, state.matched - 1, -1);
   if (to < 0) return none(state);
-  const key = keyAt(state.items, atOfPlace(state, to));
-  return none(ask ? { ...state, tabStop: key, stepped: key, asked: state.asked + 1 } : { ...state, tabStop: key, stepped: null });
+  const key = keyOfPlace(state, to);
+  return none(ask ? asking(state, key) : { ...state, tabStop: key, stepped: null });
 }
 
 /**
@@ -751,9 +755,7 @@ function focusAt<S extends ListState>(state: S, at: number, ask: boolean): Step<
 function enter<S extends ListState>(state: S, by: ListEnter): Step<S, ListEffect> {
   const stop = by === "stop" && state.tabStop !== null ? placeOfKey(state, state.tabStop) : -1;
   const to = stop >= 0 ? stop : by === "last" ? stopNear(state, state.matched - 1, -1) : stopNear(state, 0, 1);
-  if (to < 0) return none(state);
-  const key = keyAt(state.items, atOfPlace(state, to));
-  return none({ ...state, tabStop: key, stepped: key, asked: state.asked + 1 });
+  return to < 0 ? none(state) : none(asking(state, keyOfPlace(state, to)));
 }
 
 /**
