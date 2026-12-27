@@ -200,3 +200,17 @@ Budget `full -j2` at both points on every file, asks 0 ms, verified on the first
 | 89 MB, pair | 7866 | 1020 | 2473 | 2604 | 1021 | 7326 |
 
 Per MB about 1.3–1.4× the idle `-j3` time; 49–55 °C, never throttled. **The dropout check is not valid:** stage2's iFi DAC was absent, so the player ran on the Silent output and no PipeWire stream existed (and `pw-top`/`wpctl` aren't readable as admin). Decoding ran, nothing in the logs, but an xrun test needs the DAC connected and PipeWire's counters readable (as `_pipewire` or with sudo). The player was put back paused on the same track at 2:40, queue unchanged; the test tracks were purged.
+
+## Dropout test with the DAC (2026-12-27, stage2, Ludwig 1476)
+
+Real output to the iFi DAC (sink S32LE 44.1 kHz, quantum 512 ≈ 11.6 ms; the `mdma-audio` stream running while muted, so the test is valid). PipeWire's ERR (xrun) counter read every second with `sudo -u _pipewire pw-top -b`:
+
+| phase | samples | ERR sink / stream | stream max wait / busy (µs) |
+|---|---|---|---|
+| baseline, no ingest | 59 | 0 / 0 | 13.8 / 18.5 |
+| one ingest | 44 | 0 / 0 | 14.4 / 17.0 |
+| two at once | 59 | 0 / 0 | 31.9 / 27.4 |
+
+No xrun, underrun or warning in the audio and playback logs. Ingest at `full -j2`, asks 0 ms: 61 MB alone 4953 ms; 84 and 87 MB as a pair 7144 and 7181 ms (the second waited 6341 ms). 50–55 °C, never throttled. It can't see a glitch inside our own ring buffer if PipeWire's callback still got data; nothing suggests one.
+
+Found on the way: the audio service had switched to the silent output when the DAC went away, and stayed there when it came back, until `mdma playback set-output` forced a retry (#291).
