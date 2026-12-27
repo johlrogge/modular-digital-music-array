@@ -364,3 +364,7 @@ The bare page's keys are the list model's, and the old DOM list code is gone: ev
   - The bare keys are `rowStepAction`'s steps, limited to j, k, g and G (`bareKey`), with its guard; `BARE_KEYS` is gone. trackListView.ts's `stepTo`, `previewStep`, `focusAt` and `enter` share `asking` (the Tab stop and the ask) and `keyOfPlace`.
   - New tests in listRegistry.test.ts: hidden lists passed for a shown one, a `display: contents` box entered, the panel entered over a page with no list and not entered once the player closes, Esc from the panel then j back to the panel, a header click not counting as use, a dropped list, and focus elsewhere.
   - JS measured 186267 B, so 182 KiB holds.
+
+## S4.4 on stage2 (2026-12-27, develop ac4c65de, console asset 5d390b33, cpu 1)
+
+`target/measure/workbench-utsikt-2026-12-27T14-25-23-158Z.json` against S4.3: the 967- and 1,000-track groups within about 3 ms everywhere. The 10,000-track group ran last as the dev machine's load rose to about 4, and came out 1.5–15 ms higher (End p95 61 ms); likely load, not the deletion. Re-measure on an idle machine before reading anything into it.
