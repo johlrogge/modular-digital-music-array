@@ -455,7 +455,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.63.1 → 0.67.1
+mdma self-update --check    # only say: mdma 0.63.1 → 0.68.0
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -505,7 +505,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.67.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.68.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -525,6 +525,16 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.68
+
+**Use "Update all" on the node** and run `mdma self-update` for the CLI. The console now needs Chrome 129, Safari 26 or Firefox 148 or later.
+
+- **Lossless uploads are stored as uploaded by default (ADR-074):** an AIFF or WAV is listed and playable in about a second. Settings > Add music > "Store lossless files" switches to "compressed to FLAC"; FLAC files already stored are unchanged.
+- **The console's pages run on utsikt:** every page but Recordings and the editor's timeline. Up next gains drag to reorder and swipe from anywhere in a row, and its edits resolve tracks 1000 at a time.
+- **Faster ingest:** the conversion uses every core but one while nothing plays, and the library logs each ingest's phases.
 
 ---
 
