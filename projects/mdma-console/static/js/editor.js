@@ -16,7 +16,8 @@
 // While it is open no key reaches the page: a capture listener on window, there only while the editor is
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
-import { $$, actions, api, call, enc, h, on, store } from "./core.js";
+import { actions, api, call, enc, h, on, store } from "./core.js";
+import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
 import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";

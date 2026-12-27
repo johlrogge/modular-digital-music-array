@@ -16,6 +16,7 @@ const MODULES = {
   pageHead: () => import("../static/js/pageHead.ts"),
   domPage: () => import("../static/js/domPage.js"),
   playerMarks: () => import("../static/js/playerMarks.ts"),
+  dom: () => import("../static/js/dom.js"),
   logic: () => import("../static/js/logic.js"),
   format: () => import("../static/js/format.js"),
   routeMatch: () => import("../static/js/routeMatch.js"),

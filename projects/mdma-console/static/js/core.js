@@ -36,6 +36,7 @@ import { debounce, requestGuard, sequence } from "./flow.js";
 import { init as initOverlays } from "./overlays.js";
 import { pageFrames } from "./pageFrames.js";
 import { init as initToast, toast } from "./toast.js";
+import { $ } from "./dom.js";
 
 /* ============================================================ store + events */
 
@@ -68,10 +69,9 @@ export function emit(evt, detail) {
   for (const fn of Array.from(listeners.get(evt) || [])) fn(detail);
 }
 
-/* ============================================================ DOM helpers */
+/* ============================================================ DOM */
 
-export const $ = (s, r) => (r || document).querySelector(s);
-export const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+// What the shell's template painters use is dom.js's. `h` stays here until host v1's own (#262 S5.10).
 
 /**
  * Create an element. attrs: text, html (trusted only), on<event> handlers, else attributes.
@@ -92,50 +92,6 @@ export function h(tag, attrs, kids) {
   }
   for (const c of shown(kids)) e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
-}
-
-/**
- * Replace el's children with kids, skipping null, undefined and false like `h` does. Use it instead
- * of el.replaceChildren(...) when a child can be absent: the DOM would render those as "null".
- */
-export function fill(el, ...kids) {
-  el.replaceChildren(...shown(kids));
-  return el;
-}
-
-const SVG = "http://www.w3.org/2000/svg";
-
-/** An <svg><use> referencing a sprite symbol "#i-<id>". cls: "sm", "fill", ... */
-export function icon(id, cls) {
-  const s = document.createElementNS(SVG, "svg");
-  s.setAttribute("class", "i " + (cls || ""));
-  const u = document.createElementNS(SVG, "use");
-  u.setAttribute("href", "#i-" + id);
-  s.appendChild(u);
-  return s;
-}
-
-/**
- * Whether the keys belong to what has the focus (`a`, default the active element) rather than to the
- * page: a text field, a menu, a sheet or a dialog.
- */
-export function typing(a = document.activeElement) {
-  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,[data-layer-sheet],#confirm"));
-}
-
-/** Write `text` into `el` only when it changed: a live region announces every write, repeats included. */
-export const setText = (el, text) => {
-  if (el.textContent !== text) el.textContent = text;
-};
-
-/** Paint a toggle button from its view ({ pressed, label, title, icon?, keys? }: logic.js likeView, muteButton); classes stay the caller's. */
-export function paintToggle(btn, view) {
-  btn.setAttribute("aria-pressed", String(view.pressed));
-  btn.setAttribute("aria-label", view.label);
-  btn.title = view.title;
-  if (view.keys) btn.setAttribute("aria-keyshortcuts", view.keys);
-  const use = btn.querySelector("use");
-  if (use && view.icon) use.setAttribute("href", "#i-" + view.icon);
 }
 
 /* ------------------------------------------------------------ key notation */

@@ -1,7 +1,8 @@
 // The DOM builders of the two pages not yet on utsikt (#262): Recordings (S5.6, after #237) and the
 // workbench's frame (S5.9). Moved here from lists.js in S5.8, when every other page's head and notes became
 // utsikt views (listViews.ts, pageHead.ts); this file goes with those two pages' DOM. Nothing new uses it.
-import { fill, h, icon } from "./core.js";
+import { h } from "./core.js";
+import { fill, icon } from "./dom.js";
 import { paddedCount } from "./format.js";
 import { reason } from "./errors.js";
 import { loader } from "./flow.js";

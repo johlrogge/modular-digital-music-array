@@ -15,7 +15,8 @@
 // time (localSound.js). When the recording stops, listening along carries on.
 //
 // Importing it does nothing; init() wires the page.
-import { $$, on, store } from "./core.js";
+import { on, store } from "./core.js";
+import { $$ } from "./dom.js";
 import { claimLocal, releaseLocal, onLocalFree } from "./localSound.js";
 import { browserStorage, pref } from "./storage.js";
 import {

@@ -6,7 +6,8 @@
 // exception is a preview row (the playlist workbench's), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { $$, goToItems, store, actions, queueBusy, setOf, enc, plural, playlistHref, marksOf, keyText, api, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { goToItems, store, actions, queueBusy, setOf, enc, plural, playlistHref, marksOf, keyText, api, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
 import { restoreTarget, setFocusHome, openMenu } from "./overlays.js";
 import { conflictCurrent } from "./errors.js";

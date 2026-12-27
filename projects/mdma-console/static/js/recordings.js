@@ -2,7 +2,8 @@
 // artist, genre, description, cover), Export (pick a preset, follow the render, download) and Delete
 // (into the bin, with Undo); the Bin page (bin.ts) restores and purges. Everything it decides or says is in
 // recordingsLogic.js; this file only draws and calls the node.
-import { cachedPromise, fill, h, icon, api, call, enc } from "./core.js";
+import { cachedPromise, h, api, call, enc } from "./core.js";
+import { fill, icon } from "./dom.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { failure } from "./errors.js";

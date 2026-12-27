@@ -5,7 +5,8 @@
 // The nav slot (navUi.ts) hooks in here: it subscribes with onExtensionsChange() and reads `extensions().list()`
 // (each entry's `contributes`, `parts.nav` and `host`), draws the entries and polls through the host's
 // createPoller, which stops when the extension is dropped.
-import { api, fill, h, icon } from "./core.js";
+import { api, h } from "./core.js";
+import { fill, icon } from "./dom.js";
 import { confirmDlg } from "./overlays.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
