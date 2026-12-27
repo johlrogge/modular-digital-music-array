@@ -76,11 +76,18 @@ Deno.test("a swipe to the right past the threshold adds the row's track; a short
 
 Deno.test("a row's menu has Add to playlist first among its own items, as its primary item, and choosing it adds the row's track", () => {
   const [menu] = after(pane(), { type: "row-open", key: B + "#0", anchor: "more" }) as Extract<LibEffect, { type: "menu" }>[];
-  assertEquals([menu!.type, menu!.at, menu!.extra], ["menu", 1, [{ icon: "plus", label: "Add to playlist", act: { type: "add-at", at: 1 }, primary: true }]]);
+  assertEquals([menu!.type, menu!.at, menu!.extra], ["menu", 1, [{ icon: "plus", label: "Add to playlist", act: { type: "add-track", track: track(B) }, primary: true }]]);
   assertEquals(after(pane(), menu!.extra[0]!.act), [{ type: "add", track: track(B) }]);
 });
 
-Deno.test("an Add of a row that is gone adds nothing; the list's other effects are the list's", () => {
-  assertEquals(after(pane(), { type: "add-at", at: 5 }), []);
+Deno.test("the menu's Add adds the track it was opened on, though the rows moved under the open menu", () => {
+  const opened = libUpdate(pane(), { type: "row-open", key: B + "#0", anchor: "more" });
+  const add = (opened.effects[0] as Extract<LibEffect, { type: "menu" }>).extra[0]!.act;
+  // A reload sorts the catalogue anew while the menu is open: B is first now, A where B was.
+  const moved = libUpdate(opened.state, { type: "sourced", ...source, items: [B, A] }).state;
+  assertEquals([moved.items, after(moved, add)], [[B, A], [{ type: "add", track: track(B) }]]);
+});
+
+Deno.test("the list's other effects are the list's", () => {
   assertEquals(after(pane(), { type: "row-preview", key: A + "#0" }), [{ type: "preview", track: track(A) }]);
 });

@@ -141,11 +141,27 @@ export function paneView(s: State): View<Action>[] {
 /** Runs a pane's root on `box` from `source`; feed it with the dispatch it returns, and stop it as the page ends. */
 export type PaneMount = (box: HTMLElement, source: Source, none: Note, kind: ListKind, world: ListWorld) => { dispatch: Dispatch<Action>; stop: () => void };
 
+/**
+ * Runs a pane's root on `box`, with an owner's update (`ownUpdate`, which hands the pane's actions to
+ * `update`) and its effect runner (`own`, which gives back the list's effects): the one place a pane's
+ * root is made, for the pane's own (mountPane) and its owners' (workbenchRows.ts).
+ */
+export function mountOwned<A extends { readonly type: string }, E>(
+  box: HTMLElement,
+  source: Source,
+  none: Note,
+  kind: ListKind,
+  world: ListWorld,
+  ownUpdate: (state: State, action: A) => Step<State, E>,
+  own: (effect: E, act: (action: A) => void) => ListEffect<A> | null,
+): { dispatch: Dispatch<A>; stop: () => void } {
+  const init: Step<State, E> = { state: initial(source, none, keptWidths(kind.listId), kind, world.remPx()).state, effects: [] };
+  // An owner's actions hold the pane's (Action), so the pane's view gives only actions its update takes.
+  return mountList<State, A, E>(box, { init, update: ownUpdate, view: paneView as (s: State) => View<A>[] }, world, own);
+}
+
 /** The pane's own root, with no owner: every effect is the list's. */
-export const mountPane: PaneMount = (box, source, none, kind, world) => {
-  const app = { init: initial(source, none, keptWidths(kind.listId), kind, world.remPx()), update, view: paneView };
-  return mountList<State, Action, Effect>(box, app, world, (effect) => effect);
-};
+export const mountPane: PaneMount = (box, source, none, kind, world) => mountOwned<Action, Effect>(box, source, none, kind, world, update, (effect) => effect);
 
 /* ------------------------------------------------------------ the catalogue sorted */
 

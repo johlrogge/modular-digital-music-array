@@ -614,3 +614,42 @@ test("a relative key filter that leaves nothing says so in its own words", async
   await drawn();
   assertEquals([libNote(), libRows()], ["Nothing matches these filters" + emptyHint(narrow.filtersOf("workbench-lib"), resolved, ""), []]);
 });
+
+test("a playlist changed elsewhere (a 409) that brings the cursor new neighbours makes the library ask its relative bar again", async () => {
+  const timers: (() => void)[] = [];
+  const kept = g.setTimeout;
+  g.setTimeout = (fn: () => void) => timers.push(fn);
+  try {
+    store.f["workbench-lib"] = { ...KEY_FROM_CURSOR, steps: 3 };
+    const before = relativePath([B]);
+    const after = relativePath([C]); // the playlist is A, C now: the cursor at the end, C's line before it
+    node.answers["GET " + before] = { status: 200, body: { tracks: [B], resolved: { bpm: null, key: "8A+-3", dropped: [] } } };
+    node.answers["GET " + after] = { status: 200, body: { tracks: [A, B], resolved: { bpm: null, key: "9A+-3", dropped: [] } } };
+    core.emit("filters", "workbench-lib");
+    await drawn();
+    const first = libRows();
+    node.answers[EDIT] = { status: 409, body: { error: "changed", current: { version: "v3", entries: [line(A), line(C)] } } };
+    libRow(B).querySelector('[data-col="actions"] button')!.click();
+    await drawn();
+    const asked = node.sent.filter((s) => s.path === after).length;
+    timers.splice(0).forEach((fn) => fn());
+    await drawn();
+    assertEquals([first, toastText(), asked, node.sent.filter((s) => s.path === after).length, libRows()], [[["1", B]], "This playlist changed elsewhere", 0, 1, [["0", A], ["1", B]]]);
+  } finally {
+    g.setTimeout = kept;
+  }
+});
+
+test("a marks event repaints the marked library row in place, and no other node of the pane", async () => {
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...TRACKS[1]!, marks: ["liked"] }] } };
+  const heart = libRow(B).querySelector(".heart-btn")!;
+  const changed = recorded();
+  heart.click();
+  await drawn();
+  const li = libRow(B).closest("li")!;
+  const now = libRow(B).querySelector(".heart-btn")!;
+  assertEquals(
+    [now === heart, now.getAttribute("aria-pressed"), changed.length > 0, changed.every((n) => li.contains(n)), libRow(A).querySelector(".heart-btn")!.getAttribute("aria-pressed")],
+    [true, "true", true, true, "false"],
+  );
+});
