@@ -279,3 +279,19 @@ The library's Tracks tab, Marked, and the album, artist and playlist pages draw 
 ## S3.4 on stage2 (2026-12-26, develop e7e02e2c, console asset 0a6f681d, cpu 1)
 
 The library harness after the Tracks tab moved onto the shared pane (`target/measure/library-utsikt-2026-12-26T20-07-14-100Z.json`): p95 within 3 ms of 804ed1d8 everywhere, first draw at 10,000 rows 83 → 49 ms. The deep no-change median at 10,000 rose 9 → 18 ms (p95 unchanged at 19). The four pages were not drawn by hand yet. The harness runs have written 552 mark facts on stage2 in all, each put back.
+
+## S4.1 built (2026-12-27, `feature/preview-deck`, not merged)
+
+The first slice of S4 (the workbench on utsikt; plan approved in Ludwig 1312). The preview timeline left the rows, while both panes are still DOM.
+
+- **The deck:** one `.wb-deck` per workbench (workbench.js `previewDeck`), under the panes. It says "Previewing “title” · artist" and holds the timeline (timeline.js `timeline(el, t)`, which was `timeline(li, t)`).
+  - It shows whatever the node previews, also when narrowing hides every row of the track, and is hidden (its timeline gone) while nothing is.
+  - It draws the timeline again only when the previewed hash changes. A player event for the same preview leaves it as drawn, since its playhead runs on player.js's clock. The title follows the "tracks" event.
+  - It is sticky at the bottom above the player bar (`--deck-bottom`: above the floating bar and the tab bar on a phone, above the bar from 1024px). While it shows, `html.wb-decked` sets `scroll-padding-bottom` from the deck's height (`--wb-deck-h`, from a ResizeObserver), so a focused row is kept clear of it.
+- **Rows:** no row holds a timeline. `decorate` is gone from the library pane, and in the playlist pane it is only `editable` (Delete). Rows still show as previewing.
+- **timeline.js:** every behaviour stays (pins, the overview with seek, compute-waveform, the profile picker, beat steps and step size, the document keys, the focus kept across a redraw). One change: `releaseTimeline(hash)` (the editor closing) now draws the previewed track's timeline again from the same cached object, so the editor's grid and cue edits show in the deck. Before, the next player event redrew the rows and so the timeline.
+- **PageUp/PageDown:** unchanged. DOM rows leave them to the browser, and the timeline takes them while previewing.
+- **Tests:** `workbench.test.ts`, the first tests of the workbench, on the fake page behind a fake node: hidden with no preview; one timeline, in the deck, named after the track, and none in a row; the same preview leaves it as drawn; it follows a preview to another track; it hides when the preview ends, and plain playback shows none; it shows with both panes narrowed past the track; the keys (Left/Right, Shift+Right, PageDown, 1) seek the previewed track, `.`/`,` change the step, and without a preview they take nothing; the focused control survives a redraw; E opens the editor, and closing it draws the deck's timeline again; a preview already on when the page opens is in the deck. fakeBrowser.ts learnt the `>` combinator (tested), keeps attribute values as text, as a browser does, and its `getComputedStyle` answers `getPropertyValue` (empty: nothing is styled).
+- **Lines:** code +80 −27 (workbench.js +53 −14, timeline.js +15 −11, app.css +12 −2), tests +274 −9.
+- **Budget:** JS measured 192271 B, so 188 KiB holds; CSS 15309 B of 15 KiB.
+- **For devops on stage2, by hand:** the deck's layout at 390, 800 and 1280 px wide (one pane under 1024px, both above; the deck above the player bar, and above the tab bar on a phone); with a preview on, Down through the library's last rows and Tab into the playlist's: the focused row is never under the deck; Left/Right, Shift+Left/Right, PageUp/PageDown, `,` `.` and 1..8 while previewing; a seek by click (and Alt+click) on the overview; E on a row and Close, and the deck still runs.

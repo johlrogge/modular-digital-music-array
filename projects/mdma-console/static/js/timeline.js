@@ -1,4 +1,4 @@
-// The preview timeline: the workbench row being previewed expands into a progress bar with the
+// The preview timeline: the workbench's preview deck shows the track being previewed as a progress bar with the
 // track's cues and phrase lines (never beats or bars: those belong to a zoomed-in view), and beat
 // steps (ADR-031). The node holds every rule: it says where the bars, phrases and cues are
 // (GET /api/tracks/:hash/timeline), where a click lands (the nearest beat, or exactly where asked
@@ -121,9 +121,9 @@ const beats = (hash, dir) => seekBeats(dir * step, hash);
 const jump = (hash, cue) => seekMs(hash, cue.at_ms);
 const seekMs = (hash, ms) => seekTo(ms, { placement: "free", hash });
 
-// A player event redraws the rows and so the timeline, which drops the keyboard focus with the old
-// control. The control that had it (by its data attribute) is remembered here and focused again in
-// the new timeline.
+// A redraw of the timeline (another preview, a state change, the editor closing) drops the keyboard
+// focus with the old control. The control that had it (by its data attribute) is remembered here and
+// focused again in the new timeline.
 let focused = null;
 
 /** A selector that finds in another timeline the control `b` is, or null for anything else. */
@@ -208,16 +208,20 @@ export function withTimeline(t, el, draw) {
   );
 }
 
-/** Drop the fetched timeline of `hash` unless it is the track being previewed (its timeline is still on the page). */
+/**
+ * Done with the fetched timeline of `hash` (the editor closed). The track being previewed keeps it, and its
+ * timeline is drawn again: the editor's edits are in that same object. Any other track's goes.
+ */
 export function releaseTimeline(hash) {
-  if (!previewing(hash)) timelines.delete(hash);
+  if (previewing(hash)) repaint(hash);
+  else timelines.delete(hash);
 }
 
-/** Put the timeline of track `t` (the one being previewed) under its row `li`. */
-export function timeline(li, t) {
-  const el = h("div", { class: "tl", "aria-busy": "true" });
-  li.appendChild(el);
-  withTimeline(t, el, (data, spec) => draw(el, data, t.hash, spec));
+/** Draw the timeline of track `t` (the one being previewed) in `el`, in place of what `el` held. */
+export function timeline(el, t) {
+  const tl = h("div", { class: "tl", "aria-busy": "true" });
+  el.replaceChildren(tl);
+  withTimeline(t, tl, (data, spec) => draw(tl, data, t.hash, spec));
 }
 
 /**

@@ -1,6 +1,6 @@
 // utsikt's in-memory DOM (ui/dom.ts) grown to what the DOM-world rows need: trackList.js, lists.js's
 // rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
-// [attr], [attr="value"] and :focus-within, joined by spaces or listed with commas. Nothing is laid out
+// [attr], [attr="value"] and :focus-within, joined by spaces or `>` or listed with commas. Nothing is laid out
 // (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
 // (MutationObserver) are told by `mutated()`, as a browser would after a change. Installed with
 // `{ mutations: "recorded" }`, a MutationObserver is told of the changes under the node it observes
@@ -30,7 +30,23 @@ function compound(text: string): Compound {
   throw new Error("fakeBrowser: a selector it doesn't know: " + text);
 }
 
-const parse = (selector: string): Compound[][] => selector.split(",").map((s) => s.trim().split(/\s+/).map(compound));
+/** A compound and how it joins the one before it: a descendant (a space) or a child (`>`). */
+type Step = Compound & { child: boolean };
+
+function chainOf(text: string): Step[] {
+  const steps: Step[] = [];
+  let child = false;
+  for (const token of text.trim().split(/\s*(>)\s*|\s+/).filter(Boolean)) {
+    if (token === ">") child = true;
+    else {
+      steps.push({ ...compound(token), child });
+      child = false;
+    }
+  }
+  return steps;
+}
+
+const parse = (selector: string): Step[][] => selector.split(",").map(chainOf);
 
 function fits(e: El, c: Compound): boolean {
   if (c.tag && e.tag !== c.tag) return false;
@@ -40,11 +56,16 @@ function fits(e: El, c: Compound): boolean {
   return !c.focusWithin || e.contains(e.doc.activeElement);
 }
 
-function matches(e: El, chain: Compound[]): boolean {
-  if (!fits(e, chain.at(-1)!)) return false;
-  let rest = chain.length - 2;
-  for (let at = e.parent; at && rest >= 0; at = at.parent) if (at instanceof El && fits(at, chain[rest]!)) rest--;
-  return rest < 0;
+/** Whether `e` is the `last` step of `chain`, its parent (`>`) or an ancestor (a space) the step before, and so on. */
+function matches(e: El, chain: Step[], last = chain.length - 1): boolean {
+  const step = chain[last]!;
+  if (!fits(e, step)) return false;
+  if (last === 0) return true;
+  for (let at = e.parent; at; at = at.parent) {
+    if (at instanceof El && matches(at, chain, last - 1)) return true;
+    if (step.child) return false;
+  }
+  return false;
 }
 
 const camel = (name: string) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -145,8 +166,9 @@ export class El extends FakeElement {
   #changed(): void {
     (this.doc as Browser).changed(this);
   }
+  /** As in a browser, the value is kept as text (core.js h() sets numbers). */
   override setAttribute(name: string, value: string): void {
-    super.setAttribute(name, value);
+    super.setAttribute(name, String(value));
     this.#changed();
   }
   override removeAttribute(name: string): void {
@@ -323,7 +345,8 @@ export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } 
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
   g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};
-  g.getComputedStyle = (e: El) => e.computedStyle;
+  // Nothing is styled, so no custom property has a value (the editor's view falls back to its own colours).
+  g.getComputedStyle = (e: El) => Object.assign(Object.create(e.computedStyle), { getPropertyValue: () => "" });
   g.setTimeout = () => 0;
   g.clearTimeout = () => {};
   g.MutationObserver = opts.mutations === "recorded" ? recordingObserver(doc) : class {
