@@ -376,6 +376,46 @@ test("a click on the overview seeks there on the beat, and with Alt exactly ther
   assertEquals(seeks(), [{ to_ms: 60_000, placement: "snap", hash: B }, { to_ms: 180_000, placement: "free", hash: B }]);
 });
 
+/* The overview strip on utsikt's canvas paint (#262 S5.9, overviewStrip.ts; its painting is overviewStrip.test.ts's). */
+
+const strip = () => tl().querySelector(".tl-bar")!;
+
+test("the deck's strip follows the playhead: each position moves its head and its played part", async () => {
+  // The clock stands still, so the position is where the node said (player.js runs it on performance.now).
+  const now = performance.now;
+  performance.now = () => 1_000;
+  try {
+    await playing(B);
+    at(B, 60_000);
+    await drawn();
+    const quarter = [strip().style.getPropertyValue("--head"), strip().style.getPropertyValue("--played")];
+    at(B, 120_000);
+    await drawn();
+    assertEquals([quarter, strip().style.getPropertyValue("--head"), strip().querySelectorAll(".tl-fill").length], [["25%", "25%"], "50%", 1]);
+  } finally {
+    performance.now = now;
+  }
+});
+
+test("a track with a spectrum has a canvas in the deck's strip, and phrase lines and cues placed along it", async () => {
+  await playing(A);
+  const at = (sel: string) => strip().querySelectorAll(sel).map((i) => i.style.getPropertyValue("--at"));
+  assertEquals([strip().getAttribute("class"), strip().querySelectorAll("canvas.tl-canvas").length, at(".tl-phrase").slice(0, 3), at(".tl-cue").length], ["tl-bar wf", 1, ["0%", "6.666666666666667%", "13.333333333333334%"], 0]);
+});
+
+test("the deck's strip stops when the preview ends and when the page is left: its root draws nothing, and a position after draws nothing", async () => {
+  await playing(B);
+  const ended = strip().parent as El;
+  await playing(null);
+  await playing(B);
+  const left = strip().parent as El;
+  await go("#/settings");
+  const atOnce = left.children.length;
+  at(B, 60_000);
+  await drawn();
+  assertEquals([ended.children.length, atOnce, left.children.length], [0, 0, 0]);
+});
+
 test("Compute waveform asks the node, and the deck says it is queued", async () => {
   node.answers["POST /api/tracks/" + encodeURIComponent(B) + "/waveform"] = { status: 200, body: { status: "queued" } };
   await playing(B);

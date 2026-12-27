@@ -55,7 +55,7 @@ import { NO_MUSIC, NONE } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
 import { lifetime } from "./poll.js";
 import { load, notes, rowsOf } from "./playlist.js";
-import { timeline } from "./timeline.js";
+import { stopTimeline, timeline } from "./timeline.js";
 
 const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
@@ -84,7 +84,10 @@ function previewDeck() {
       shown = now;
       el.hidden = !now;
       html.classList.toggle("wb-decked", !!now);
-      if (!now) slot.replaceChildren(); // no timeline left for the preview keys to find
+      if (!now) {
+        stopTimeline(slot);
+        slot.replaceChildren(); // no timeline left for the preview keys to find
+      }
     }
     if (!now) return;
     const t = store.tracks.get(now) || placeholderTrack(now); // the catalogue may not be loaded yet
@@ -98,6 +101,7 @@ function previewDeck() {
   paint();
   const stop = () => {
     offs.forEach((off) => off());
+    stopTimeline(slot); // its clock and its strip, at once
     if (ro) ro.disconnect();
     html.classList.remove("wb-decked");
     html.style.removeProperty("--wb-deck-h");

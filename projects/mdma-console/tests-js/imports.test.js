@@ -48,6 +48,7 @@ const MODULES = {
   library: () => import("../static/js/library.js"),
   rowsAbove: () => import("../static/js/rowsAbove.js"),
   overview: () => import("../static/js/overview.js"),
+  overviewStrip: () => import("../static/js/overviewStrip.js"),
   editorKeys: () => import("../static/js/editorKeys.js"),
   editorLogic: () => import("../static/js/editorLogic.js"),
   editorView: () => import("../static/js/editorView.js"),
