@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # Replacement enclosure for the node

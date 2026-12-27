@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Beacon doesn't set the node timezone (/etc/localtime)

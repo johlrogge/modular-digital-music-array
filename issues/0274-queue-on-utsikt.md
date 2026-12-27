@@ -1,6 +1,7 @@
 ---
 status: doing
 needs: [279, utsikt#34]
+roadmap: console-utsikt
 
 ---
 

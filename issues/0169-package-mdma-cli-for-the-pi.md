@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: cli
 ---
 
 # Package mdma-cli for the Pi (xbps)

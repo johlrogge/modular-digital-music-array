@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # beacon log_tail loses lines appended between backfill and follow

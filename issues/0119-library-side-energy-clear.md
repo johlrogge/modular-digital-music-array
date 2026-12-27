@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: metadata
 ---
 
 # Library-side energy clear in one request

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Promo site with downloadable beacon image and onboarding guide

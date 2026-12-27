@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: bandcamp
 ---
 
 # Long source operations (sync) should be async with progress

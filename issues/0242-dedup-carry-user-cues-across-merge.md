@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: grid-editor
 ---
 
 # Dedup: carry user cues across a merge by translating beats onto the survivor's grid

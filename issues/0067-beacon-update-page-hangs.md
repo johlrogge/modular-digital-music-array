@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Beacon update page hangs at "Update started" when already current or on failure

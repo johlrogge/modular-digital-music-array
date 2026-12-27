@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: cli
 ---
 
 # CLI: group related commands, with group-level options

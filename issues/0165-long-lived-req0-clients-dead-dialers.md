@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # Long-lived Req0 clients still exposed to dead dialers (ADR-030 #111)

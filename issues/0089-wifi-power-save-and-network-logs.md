@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # Wifi drops off the network when idle (power save on); network daemon logs are lost

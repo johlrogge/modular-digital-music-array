@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Beacon: fall back to public DNS when the DHCP resolver doesn't answer

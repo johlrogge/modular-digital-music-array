@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: library
 ---
 
 # blob_path_for keeps an uppercase extension, breaking playback after restart

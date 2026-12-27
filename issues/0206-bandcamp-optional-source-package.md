@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: updates
 ---
 
 # Make Bandcamp an optional source package

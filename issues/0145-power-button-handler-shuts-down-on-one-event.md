@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # Power-button handler shuts MDMA nodes down on one spurious event

@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # Laptop disk housekeeping for exported audio (rekordbox and CDJ exports)

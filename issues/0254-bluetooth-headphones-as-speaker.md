@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: listening
 ---
 
 # Bluetooth headphones as a node speaker

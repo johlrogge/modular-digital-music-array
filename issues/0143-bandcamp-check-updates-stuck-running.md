@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: bandcamp
 ---
 
 # Bandcamp check-updates job stuck "already running" after its CLI session died

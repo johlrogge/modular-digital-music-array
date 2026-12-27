@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: onboarding
 ---
 
 # Beacon self-update kills its own xbps transaction, leaving the package unpacked

@@ -1,6 +1,7 @@
 ---
 status: open
 needs: [260, 261, utsikt#12]
+roadmap: console-utsikt
 ---
 
 # The console's web UI on utsikt

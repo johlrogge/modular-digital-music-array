@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: reliability
 ---
 
 # nng 1.4 listener stops accepting for good after one failed handshake

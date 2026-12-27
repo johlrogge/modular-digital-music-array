@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: library
 ---
 
 # Brainstorm: purge strategy across layers (recordings, deleted, explore)

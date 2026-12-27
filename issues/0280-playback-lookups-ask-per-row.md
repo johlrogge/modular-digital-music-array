@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: listening
 ---
 
 # Play-now, marks, the CLI and the TUI still ask the library per row

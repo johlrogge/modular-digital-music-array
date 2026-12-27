@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: rekordbox
 ---
 
 # Stick import: same-named playlists can't be chosen separately

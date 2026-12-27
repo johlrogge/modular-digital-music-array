@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: cdj
 ---
 
 # CDJ stick date added uses the UTC day of AddedAt

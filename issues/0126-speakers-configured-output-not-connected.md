@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: listening
 ---
 
 # Speakers: say when the configured output is not connected

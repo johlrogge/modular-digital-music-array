@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: recordings
 ---
 
 # Recordings: adoption progress (part, phase, percent) in the console

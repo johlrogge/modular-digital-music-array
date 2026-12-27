@@ -1,5 +1,6 @@
 ---
 status: open
+roadmap: library
 ---
 
 # One library-owned cover store for every layer (tracks and recordings)
