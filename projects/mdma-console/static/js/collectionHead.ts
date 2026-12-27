@@ -25,6 +25,8 @@ export interface Shown {
   readonly all: readonly Line[];
   readonly rows: readonly Line[];
   readonly narrowed: boolean;
+  /** The console's catalogue is loaded (a playlist's rows need it), as the page read it with this answer. */
+  readonly catalogue: boolean;
 }
 
 /** A Bandcamp playlist's link as the source has it: its address, and the items not in the library yet. */
@@ -57,6 +59,8 @@ export interface HeadState {
   readonly deleting: boolean;
   /** The Bandcamp badge discloses the pending items. */
   readonly pendingOpen: boolean;
+  /** The field "Link to Bandcamp…" asks in is open (core.js askText says so). */
+  readonly asking: boolean;
   /** The covers that failed to load. */
   readonly broken: readonly string[];
 }
@@ -77,6 +81,7 @@ export type HeadAction =
   | { readonly type: "bin-done" }
   | { readonly type: "cover-failed"; readonly src: string }
   | { readonly type: "pending" }
+  | { readonly type: "asking"; readonly open: boolean }
   | { readonly type: "sync" }
   | { readonly type: "link-options" }
   | { readonly type: "link-to" }
@@ -123,13 +128,14 @@ export const headInitial = (shown: Shown | null, side: PlaylistSide | null): Hea
   moving: false,
   deleting: false,
   pendingOpen: false,
+  asking: false,
   broken: [],
 });
 
 export function headUpdate(s: HeadState, a: HeadAction): Step<HeadState, HeadEffect> {
   switch (a.type) {
     case "shown":
-      return stay({ ...s, shown: { all: a.all, rows: a.rows, narrowed: a.narrowed } });
+      return stay({ ...s, shown: { all: a.all, rows: a.rows, narrowed: a.narrowed, catalogue: a.catalogue } });
     case "side":
       return stay({ ...s, side: a.side });
     case "queue": {
@@ -149,6 +155,8 @@ export function headUpdate(s: HeadState, a: HeadAction): Step<HeadState, HeadEff
       return s.broken.includes(a.src) ? stay(s) : stay({ ...s, broken: [...s.broken, a.src] });
     case "pending":
       return stay({ ...s, pendingOpen: !s.pendingOpen });
+    case "asking":
+      return a.open === s.asking ? stay(s) : stay({ ...s, asking: a.open });
     case "sync":
       // While a sync runs the button says so, keeps the focus, and does nothing.
       return s.side && s.side.link && !s.side.busy ? to(s, { type: "sync" }) : stay(s);
@@ -307,10 +315,18 @@ export const playlistActions = (name: string) => (s: HeadState): View<HeadAction
     ]
     : side.link === null
     ? [
-      // askText (core.js) says whether its field is open on this button: aria-expanded is its, not drawn here.
+      // Whether its field is open is told by core.js askText (`asking`), so a redraw draws what is true.
       v(
         "button",
-        { key: "link-to", type: "button", class: "btn", "aria-haspopup": "menu", "data-act": "link-to", on: { click: { type: "link-to" } } },
+        {
+          key: "link-to",
+          type: "button",
+          class: "btn",
+          "aria-haspopup": "menu",
+          "aria-expanded": s.asking ? "true" : "false",
+          "data-act": "link-to",
+          on: { click: { type: "link-to" } },
+        },
         glyph<HeadAction>("cloud", "i sm"),
         "Link to Bandcamp…",
       ),

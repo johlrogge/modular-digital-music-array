@@ -822,35 +822,73 @@ test("a linked playlist's badge and Sync; with pending items the badge discloses
   ]);
 });
 
-test("Sync shows its progress on its button and starts no second sync; once over, the page reads the playlist again through its watcher and the header follows", async () => {
-  linked();
-  await go("#/playlist/Mix");
-  const before = head()!.querySelector(".sub")!.textContent;
-  // Another client started a sync (409), and it is over: the page reads what is true now.
+/** `fn` on a page as a browser has one: a viewport 800 px high (the fake's is none: only the overscan's rows draw). */
+async function inViewport(fn: () => Promise<void>): Promise<void> {
+  doc.viewport.resize(800);
+  try {
+    await fn();
+  } finally {
+    doc.viewport.resize(0);
+  }
+}
+
+/** The playlist "Mix" with C added at its end, as the node reads it after a sync. */
+const MIX_SYNCED = { version: 8, entries: [...MIX.entries, { status: "Track", hash: C }] };
+
+/** A sync of "Mix" that another client started (409) and that is over: the page reads what is true now. */
+function syncedElsewhere(): void {
   node.answers["POST /api/playlists/Mix/sync"] = { status: 409, body: {} };
   node.answers["GET /api/bandcamp/playlist-sync"] = { status: 200, body: { local: "Mix", phase: "none" } };
-  held.push("POST /api/playlists/Mix/sync");
-  const sync = button("Sync");
-  sync.click();
-  doc.animate();
-  const running = [sync.textContent, sync.getAttribute("aria-disabled"), head()!.querySelector(".sync-label")!.getAttribute("aria-live")];
-  sync.click();
-  await drawn();
-  const posts = node.posts().length;
-  node.answers["GET /api/playlists/Mix"] = { status: 200, body: { version: 8, entries: [...MIX.entries, { status: "Track", hash: C }] } };
-  node.release("POST /api/playlists/Mix/sync");
-  await drawn();
-  assertEquals([before, running, posts, head()!.querySelector(".sub")!.textContent, button("Sync") === sync, sync.getAttribute("aria-disabled"), viewRoot.querySelector(".loadmore")!.textContent], [
-    "Bandcamp · 3 songs · 1 unavailable",
-    ["Starting", "true", "polite"],
-    1,
-    "Bandcamp · 4 songs · 1 unavailable",
-    true,
-    null,
-    // The pane read the lines again (the fake page lays out no new height, so the window waits for a scroll).
-    "5 tracks",
-  ]);
-});
+}
+
+test("Sync shows its progress on its button and starts no second sync; once over, the page reads the playlist again through its watcher, the new line shows and the header follows", () =>
+  inViewport(async () => {
+    linked();
+    await go("#/playlist/Mix");
+    const before = [head()!.querySelector(".sub")!.textContent, rows()];
+    syncedElsewhere();
+    held.push("POST /api/playlists/Mix/sync");
+    const sync = button("Sync");
+    sync.click();
+    doc.animate();
+    const running = [sync.textContent, sync.getAttribute("aria-disabled"), head()!.querySelector(".sync-label")!.getAttribute("aria-live")];
+    sync.click();
+    await drawn();
+    const posts = node.posts().length;
+    node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX_SYNCED };
+    node.release("POST /api/playlists/Mix/sync");
+    await drawn();
+    assertEquals([before, running, posts, head()!.querySelector(".sub")!.textContent, button("Sync") === sync, sync.getAttribute("aria-disabled"), rows()], [
+      ["Bandcamp · 3 songs · 1 unavailable", [["0", A], ["2", B], ["3", A]]],
+      ["Starting", "true", "polite"],
+      1,
+      "Bandcamp · 4 songs · 1 unavailable",
+      true,
+      null,
+      [["0", A], ["2", B], ["3", A], ["4", C]],
+    ]);
+  }));
+
+test("on a narrowed playlist, a line a sync adds that the narrowing matches shows, and the header counts and queues it", () =>
+  inViewport(async () => {
+    linked();
+    await go("#/playlist/Mix");
+    // The answer is the tracks matching, over the library: a line added of a track it holds is in it already.
+    await searched("playlist", "mixac", { status: 200, body: [A, C] });
+    const before = [rows(), button("Play now · 2") !== undefined];
+    syncedElsewhere();
+    node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX_SYNCED };
+    button("Sync").click();
+    await drawn();
+    node.answers["POST /api/queue"] = { status: 200, body: { queue: [], queued: 3 } };
+    button("Queue last · 3").click();
+    await drawn();
+    assertEquals([before, rows(), node.posts().filter((p) => p.path === "/api/queue").map((p) => p.body)], [
+      [[["0", A], ["3", A]], true],
+      [["0", A], ["3", A], ["4", C]],
+      [{ action: "last", hashes: [A, A, C] }],
+    ]);
+  }));
 
 test("the Bandcamp options menu unlinks: the header then offers Link; Link's menu lists the fan's playlists, and Paste a URL asks under the header", async () => {
   linked();
@@ -865,6 +903,7 @@ test("the Bandcamp options menu unlinks: the header then offers Link; Link's men
   const after = [head()!.querySelector(".bc-badge"), buttons(), toastSays()];
   node.answers["GET /api/bandcamp/playlists"] = { status: 200, body: [{ title: "Fav", track_count: 3, source: "s1", linked_to: null }, { title: "Old", track_count: 1, source: "s2", linked_to: "Other" }] };
   const link = button("Link to Bandcamp…");
+  const closed = [link.getAttribute("aria-expanded"), link.getAttribute("aria-haspopup")];
   link.click();
   await drawn();
   const offered = doc.body.querySelectorAll('#overlays [role="menuitem"]');
@@ -872,14 +911,41 @@ test("the Bandcamp options menu unlinks: the header then offers Link; Link's men
   offered.find((b) => b.textContent === "Paste a URL…")!.click();
   await drawn();
   const field = viewRoot.querySelector("input.newpl")!;
-  assertEquals([words, after, listed, field.getAttribute("aria-label"), head()!.contains(field), link.getAttribute("aria-expanded"), link.getAttribute("aria-haspopup")], [
+  const open = link.getAttribute("aria-expanded");
+  // The header drawn again (a narrowing) while the field is open says it is still open.
+  await searched("playlist", "mixlink", { status: 200, body: [B] });
+  const redrawn = [buttons()[0], link.getAttribute("aria-expanded")];
+  doc.press("Escape");
+  await drawn();
+  assertEquals([words, after, listed, closed, field.getAttribute("aria-label"), head()!.contains(field), open, redrawn, link.getAttribute("aria-expanded"), doc.activeElement === link, viewRoot.querySelector("input.newpl")], [
     ["Unlink from Bandcamp"],
     [null, ["Play now", "Queue next", "Queue last", "Replace queue", "Edit", "Link to Bandcamp…", "Delete"], "Unlinked from Bandcamp"],
     ["Fav · 3 tracks", "Old · 1 track · linked to Other", "Paste a URL…"],
+    ["false", "menu"],
     "Bandcamp playlist URL",
     false,
     "true",
-    "menu",
+    ["Play now · 1", "true"],
+    "false",
+    true,
+    null,
+  ]);
+});
+
+test("an empty playlist's header waits for the catalogue, which reaches the head with the pane's answer", async () => {
+  catalogue([]);
+  node.answers["GET /api/playlists/Empty"] = { status: 200, body: { version: 1, entries: [] } };
+  node.answers["GET /api/bandcamp/playlist-links"] = { status: 200, body: [] };
+  await go("#/playlist/Empty");
+  const before = [head(), note()];
+  catalogue(FOUR);
+  core.emit("tracks");
+  await drawn();
+  assertEquals([before, head()!.querySelector("h1")!.textContent, buttons(), note()], [
+    [null, "No music yetYour library is empty or still loading. Back to Library"],
+    "Empty",
+    ["Edit", "Link to Bandcamp…", "Delete"],
+    "Empty playlistThis playlist has no songs. Back to Library",
   ]);
 });
 
@@ -927,7 +993,7 @@ Deno.test("Marked's chips as data: All, Liked, the macro marks and a mark of the
 
 Deno.test("the head as data: a press acts on the rows shown then; one busy, a sync running, or a playlist not loaded asks nothing", () => {
   const rowsShown = [FOUR[1]!, FOUR[3]!];
-  const s = headInitial({ all: FOUR, rows: rowsShown, narrowed: true }, null);
+  const s = headInitial({ all: FOUR, rows: rowsShown, narrowed: true, catalogue: true }, null);
   const pressed = headUpdate(s, { type: "queue", which: "now" });
   const again = headUpdate(pressed.state, { type: "queue", which: "now" });
   const side = { status: "ready" as const, version: 3, link: { source: "s", pending: [] }, busy: "Starting" };

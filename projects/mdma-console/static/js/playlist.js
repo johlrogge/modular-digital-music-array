@@ -230,9 +230,10 @@ async function unlinkNow(name, unlinked) {
   return true;
 }
 
-/** Ask for the address of the Bandcamp playlist to link `name` to, in `slot`; `linked(link)` hears of the link made. */
-function askLink(slot, opener, name, linked) {
+/** Ask for the address of the Bandcamp playlist to link `name` to, in `slot`; `linked(link)` hears of the link made, `expanded(open)` whether the field is open. */
+function askLink(slot, opener, name, linked, expanded) {
   askText(slot, opener, {
+    expanded,
     label: "Bandcamp playlist URL",
     placeholder: "Bandcamp playlist URL",
     hint: "The address of your Bandcamp playlist",
@@ -306,7 +307,7 @@ const runPage = (name, slot, act) => (effect, back, host) => {
       return;
     case "link-to": {
       const at = opener();
-      const paste = [null, "Paste a URL…", () => askLink(slot, at, name, act.linked)];
+      const paste = [null, "Paste a URL…", () => askLink(slot, at, name, act.linked, (open) => back({ type: "asking", open }))];
       pickBandcamp(at, { head: "Link to Bandcamp", extra: paste }, (playlist) => linkNow(name, playlist.source, act.linked));
       return;
     }
@@ -403,7 +404,7 @@ function viewPlaylist(root, params) {
       covers: albumCovers,
       byline: (_all, s) => bandcampBadge(s),
       stats: playlistStats,
-      whenEmpty: (s) => s.side?.status === "ready" && store.order.length > 0,
+      whenEmpty: (s) => s.side?.status === "ready" && !!s.shown?.catalogue,
       actions: playlistActions(name),
       // Narrowed rows always carry a hash (setOf checks): an unavailable line has none, so no
       // search matches it. The playlist route cannot queue a subset, so the shown rows go as hashes.

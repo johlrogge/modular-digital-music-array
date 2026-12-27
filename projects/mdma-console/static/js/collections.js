@@ -29,20 +29,23 @@ export { SETTINGS_LINK, backLink, pageHead }; // defined in links.js and lists.j
  * null for an album or an artist). Returns the router's cleanup (`stop`), the head's root (`head()`, which
  * the page gives its side as it changes), and the pane's `reread` (the page has new rows).
  */
+/** What the pane told, as the head takes it: with whether the catalogue is loaded, read here, with the answer. */
+const shownOf = ({ all, rows, narrowed }) => ({ all, rows, narrowed, catalogue: store.order.length > 0 });
+
 export function collectionPage(root, o) {
   /** @type {import("./pageRoots.ts").Root<import("./collectionHead.ts").HeadAction> | null} */
   let head = null;
   const pane = narrowedRows({
     ...o.pane,
     // What the pane shows, handed to the head as an action: never a closure the head reads.
-    onChange: ({ all, rows, narrowed }) => head?.dispatch({ type: "shown", all, rows, narrowed }),
+    onChange: (told) => head?.dispatch({ type: "shown", ...shownOf(told) }),
   });
   const world = { doc: document, frames: pageFrames, report: reportFault };
   return {
     head: () => head,
     reread: pane.reread,
     stop: mountPage(root, [
-      headPart(o.head, world, () => ({ shown: pane.told(), side: o.side ?? null }), (r) => (head = r)),
+      headPart(o.head, world, () => ({ shown: pane.told() && shownOf(pane.told()), side: o.side ?? null }), (r) => (head = r)),
       ...(o.slot ? [domPart(o.slot)] : []),
       domPart(pane.el, () => pane.dispose()),
     ], world.doc),
