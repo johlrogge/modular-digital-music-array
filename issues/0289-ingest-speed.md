@@ -11,4 +11,4 @@ Joakim chose (Ludwig 1469):
 - **A:** log each ingest's phases (queue wait, hashes, encode, checks, budget), one line when a job starts and one per encode.
 - **B:** the ingest worker's encoder takes its CpuBudget from the library's playback verdict: Full (`-j(cores−1)`, checks in parallel) while nothing plays, Quiet while a deck, a preview or a capture runs. Asked before flac and before the checks, never during a run; one job at a time stays.
 
-Done when both are on stage2, an ingest there is measured idle and while playing (phases logged, no xruns), and the measurement says where the minute went. The architect's notes: the session scratchpad's `ingest-speed.md`, to be copied into `docs/design/` with the slice.
+Done when both are on stage2, an ingest there is measured idle and while playing (phases logged, no xruns), and the measurement says where the minute went. The architect's notes: `docs/design/289-ingest-speed.md`.
