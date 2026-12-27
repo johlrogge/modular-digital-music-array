@@ -28,7 +28,7 @@
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
 import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
-import { paddedCount, plural } from "./format.js";
+import { plural } from "./format.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
@@ -122,9 +122,6 @@ export function icon(id, cls) {
 export function typing(a = document.activeElement) {
   return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,[data-layer-sheet],#confirm"));
 }
-
-/** A section heading's count: <span class="kicker">07</span>. */
-export const kicker = (n) => h("span", { class: "kicker", text: paddedCount(n) });
 
 /** Write `text` into `el` only when it changed: a live region announces every write, repeats included. */
 export const setText = (el, text) => {

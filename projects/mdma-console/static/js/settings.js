@@ -1,7 +1,9 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
-import { h, icon } from "./core.js";
 import { route } from "./router.js";
-import { sectionHead, titleCell, topbar } from "./lists.js";
+import { viewsOf } from "./ui/view.js";
+import { glyph, sectionHead, titleCell, topbar } from "./listViews.js";
+import { mountRoot } from "./pageRoots.js";
+import { pageWorld } from "./pageHead.js";
 import { viewSpeakers } from "./speakers.js";
 import { viewKeyNotation } from "./keyNotation.js";
 import { viewTheme } from "./theme.js";
@@ -48,34 +50,56 @@ const SECTIONS = [
 const ENTRIES = SECTIONS.flatMap(([, es]) => es);
 const pageOf = (id) => ENTRIES.find((e) => e.id === id && e.view) || null;
 
-// The built-in sections plus what installed extensions contribute (a settings slot entry has an `href`
-// to its plugin page instead of a `view`). The index is drawn again when the extensions change.
+const v = viewsOf();
+
+/**
+ * The index: its title, then each section with an entry shown (one with a page, built in or a plugin's), a
+ * link each. `sections` are settingsSections' (the built-in ones plus what installed extensions contribute:
+ * a settings slot entry has an `href` to its plugin page instead of a `view`).
+ * @param {readonly [string, readonly { id?: string, href?: string, view?: unknown, muted?: boolean, icon: string, title: string, sub: string }[]][]} sections
+ */
+export function indexView(sections) {
+  const shown = sections.map(([title, entries]) => [title, entries.filter((e) => e.view || e.href)]).filter(([, entries]) => entries.length);
+  return [
+    topbar("Settings", ""),
+    ...shown.map(([title, entries]) =>
+      v(
+        "div",
+        { key: title, class: "section" },
+        sectionHead(title),
+        v(
+          "div",
+          { class: "list" },
+          entries.map((e) => {
+            const href = e.href || "#/settings/" + e.id;
+            return v(
+              "a",
+              { key: href, href, ...(e.muted ? { class: "muted" } : {}) },
+              v("span", { class: "ico" }, glyph(e.icon, "i")),
+              titleCell(e.title, e.sub),
+              v("span", { class: "chev" }, glyph("right", "i sm")),
+            );
+          }),
+        ),
+      )
+    ),
+  ];
+}
+
+/** The index, a root: drawn again when the extensions change. */
 function viewIndex(root) {
-  const draw = () => {
-    root.replaceChildren(topbar("Settings"));
-    for (const [title, entries] of settingsSections(SECTIONS)) {
-      const shown = entries.filter((e) => e.view || e.href);
-      if (!shown.length) continue;
-      root.appendChild(
-        h("div", { class: "section" }, [
-          sectionHead(title),
-          h(
-            "div",
-            { class: "list" },
-            shown.map((e) =>
-              h("a", { href: e.href || "#/settings/" + e.id, class: e.muted ? "muted" : null }, [
-                h("span", { class: "ico" }, [icon(e.icon)]),
-                titleCell(e.title, e.sub),
-                h("span", { class: "chev" }, [icon("right", "sm")]),
-              ]),
-            ),
-          ),
-        ]),
-      );
-    }
+  const sections = () => settingsSections(SECTIONS);
+  const index = mountRoot(
+    root,
+    { init: { state: sections(), effects: [] }, update: (_s, a) => ({ state: a.sections, effects: [] }), view: indexView },
+    pageWorld(),
+    () => {},
+  );
+  const off = onExtensionsChange(() => index.dispatch({ type: "sections", sections: sections() }));
+  return () => {
+    off();
+    index.stop();
   };
-  draw();
-  return onExtensionsChange(draw);
 }
 
 /** Register the settings pages. app.js calls it. */

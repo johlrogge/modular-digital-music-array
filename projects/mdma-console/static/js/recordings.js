@@ -10,7 +10,7 @@ import { binWithUndo } from "./destructive.js";
 import { latest } from "./flow.js";
 import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
-import { btn, topbar, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./lists.js";
+import { btn, topbar, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./domPage.js";
 import { mountPanels } from "./extensionsUi.js";
 import { claimLocal, releaseLocal } from "./localSound.js";
 import {

@@ -11,10 +11,10 @@
 import type { Step } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { pageFrames } from "./pageFrames.js";
 import { classed, domPart, mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
 import { askSlot } from "./askText.js";
-import { plural, reportFault } from "./core.js";
+import { fixedPart, pageWorld } from "./pageHead.js";
+import { plural } from "./core.js";
 import { onView } from "./router.js";
 import { groupAlbums, groupArtists, playlistsByName, visiblePlaylists } from "./logic.js";
 import { type AnswerCtx, catalogueRefresh, type Note, rowPane } from "./rowPane.js";
@@ -230,34 +230,16 @@ export function gridView(
 
 /* ------------------------------------------------------------ the page */
 
-/** The roots' world: the page's document, its frame queue and the fault report. */
-const roots = (): RootWorld => ({
-  doc: document,
-  frames: pageFrames,
-  report: reportFault,
-});
-
 /** The head: the title and the links to the library's other pages (on a narrow phone, icons named by their text). */
 function headPart(world: RootWorld): Part {
   // Recordings has no tab on a phone: it is reached from here, like Marked and Manage.
-  const views = [
+  return fixedPart([
     topbar<never>("Library", "", [
       linkButton("#/recordings", "disc", "Recordings", { short: true }),
       linkButton("#/marked", "heart", "Marked", { short: true }),
       linkButton("#/manage", "wrench", "Manage", { short: true }),
     ]),
-  ];
-  return (host) =>
-    mountRoot<null, never, never>(
-      host,
-      {
-        init: { state: null, effects: [] },
-        update: (state) => ({ state, effects: [] }),
-        view: () => views,
-      },
-      world,
-      () => {},
-    ).stop;
+  ], world);
 }
 
 type BarAction = { readonly type: "new" } | { readonly type: "asking"; readonly open: boolean };
@@ -295,7 +277,7 @@ export function viewLibrary(
   query: { focus?: unknown },
 ): () => void {
   const tab: Tab = TABS.find(([id]) => id === params.tab)?.[0] ?? "tracks";
-  const world = roots();
+  const world = pageWorld();
   let tabs: Root<TabsAction> | null = null;
   let grid: Root<GridAction> | null = null;
 

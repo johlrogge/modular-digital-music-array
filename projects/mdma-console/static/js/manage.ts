@@ -10,13 +10,12 @@
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
-import { api, confirmDlg, reportFault } from "./core.js";
+import { api, confirmDlg } from "./core.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { type Failure, reason } from "./errors.js";
-import { pageHead } from "./lists.js";
+import { headPart, pageWorld } from "./pageHead.js";
 import { failedNote, iconButton, loadingNote, note, sectionHead } from "./listViews.js";
 import {
   CONFIRM_NOTE,
@@ -408,11 +407,9 @@ export function managePage(body: HostElement, world: World): () => void {
 
 /** The Manage page; the router calls what it returns when the page is left. */
 function viewManage(root: HTMLElement): () => void {
-  pageHead(root, { href: "#/library", text: "Library" }, "Manage");
-  return mountPage(root, [(body) => managePage(body, {
-    doc: document,
-    frames: pageFrames,
-    report: reportFault,
+  const world = pageWorld();
+  return mountPage(root as unknown as HostElement, [headPart({ href: "#/library", text: "Library" }, "Manage", world), (body) => managePage(body, {
+    ...world,
     say: (text, warn) => toast(text, null, undefined, { warn }),
     confirm: (title, text, ok, yes, no) => confirmDlg(title, text, ok, yes, { onCancel: no }),
   })], document);

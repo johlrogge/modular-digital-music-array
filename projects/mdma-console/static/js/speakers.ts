@@ -2,13 +2,12 @@
 // are effects, as data; `speakersPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
-import { mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, h, reportFault } from "./core.js";
+import { api } from "./core.js";
 import { toast } from "./toast.js";
 import { type Failure, failure, reason } from "./errors.js";
-import { settingsPage } from "./lists.js";
+import { pageWorld, settingsParts } from "./pageHead.js";
 import { failedNote, glyph, loadingNote, note } from "./listViews.js";
 import { speakerRows } from "./logic.js";
 
@@ -151,10 +150,9 @@ export function speakersPage(body: HostElement, world: World): () => void {
 
 /**
  * The page at #/settings/speakers. Its root is not stopped when the page is left: a late answer only
- * changes nodes that are no longer shown, and a switch still toasts its outcome.
+ * changes nodes that are no longer shown, and a switch still toasts its outcome. The router stops the head.
  */
-export function viewSpeakers(root: HTMLElement): void {
-  const body = h("div", { class: "section" });
-  settingsPage(root, "Speakers", [body]);
-  speakersPage(body, { doc: document, frames: pageFrames, say: toast, report: reportFault });
+export function viewSpeakers(root: HTMLElement): () => void {
+  const world = pageWorld();
+  return mountPage(root as unknown as HostElement, settingsParts("Speakers", (body) => void speakersPage(body, { ...world, say: toast }), world, "settings-wrap section"), world.doc);
 }

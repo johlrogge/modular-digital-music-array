@@ -1,6 +1,6 @@
-// lists.js helpers (and core.js goToItems) on stand-in elements: pressOnly, goToItems, holding, markBusy, regionShows.
+// domPage.js helpers (and core.js goToItems) on stand-in elements: pressOnly, goToItems, holding, markBusy, regionShows.
 import { goToItems } from "../static/js/core.js";
-import { holding, markBusy, pressOnly, regionShows } from "../static/js/lists.js";
+import { holding, markBusy, pressOnly, regionShows } from "../static/js/domPage.js";
 import { exclusive } from "../static/js/flow.js";
 
 function same(actual, expected) {

@@ -9,7 +9,6 @@ import { store, catalogue, plural, setOf, reportFault } from "./core.js";
 import { route } from "./router.js";
 import { fmtTotal } from "./format.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
-import { backLink, pageHead } from "./lists.js";
 import { narrowedRows } from "./rowPane.js";
 import { aboveMount, artistAbove } from "./rowsAbove.js";
 import { pageKind } from "./trackListView.js";
@@ -21,7 +20,7 @@ import { albumByline, headPart } from "./collectionHead.js";
 
 export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
 
-export { SETTINGS_LINK, backLink, pageHead }; // defined in links.js and lists.js; the pages keep importing them from here
+export { SETTINGS_LINK }; // defined in links.js; the pages keep importing it from here
 
 /**
  * A collection page drawn into `root`: its head (collectionHead.ts HeadSpec `o.head`), then `o.ask` when

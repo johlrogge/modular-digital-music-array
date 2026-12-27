@@ -10,10 +10,9 @@
 // `restoreRequest` for the Undo of a playlist deleted from its page.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, confirmDlg, enc, loadPlaylists, reportFault } from "./core.js";
+import { api, confirmDlg, enc, loadPlaylists } from "./core.js";
 import { NAME_HINT, NAME_PATTERN } from "./askText.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
@@ -21,7 +20,8 @@ import { type Failure, isGone, reason } from "./errors.js";
 import { attempt, confirmText, restoreRefused, runRestore } from "./destructive.js";
 import type { Env } from "./poll.js";
 import { ago, formatBytes, plural } from "./format.js";
-import { pageHead, reloadAfterBin } from "./lists.js";
+import { reloadAfterBin } from "./lists.js";
+import { headPart, pageWorld } from "./pageHead.js";
 import { failedNote, iconButton, loadingNote, note, sectionHead, sleeve, titleCell } from "./listViews.js";
 import {
   type BinnedTrack,
@@ -747,12 +747,14 @@ export function binPage(body: HostElement, world: World): () => void {
 
 /** The Bin page; the router calls what it returns when the page is left. */
 function viewBin(root: HTMLElement): () => void {
-  const heading = pageHead(root, { href: "#/library", text: "Library" }, "Bin").querySelector("h1")!;
-  return mountPage(root, [(body) => binPage(body, {
-    doc: document,
-    frames: pageFrames,
+  const world = pageWorld();
+  let head: HostElement | null = null;
+  // The title can take the focus (listViews.ts topbar): the page gives it the focus when what had it went.
+  const heading = { focus: () => ((head as unknown as ParentNode | null)?.querySelector("[data-heading]") as HTMLElement | null)?.focus() };
+  const headed = headPart({ href: "#/library", text: "Library" }, "Bin", world, { focusable: true });
+  return mountPage(root as unknown as HostElement, [(host) => headed((head = host)), (body) => binPage(body, {
+    ...world,
     say: toast,
-    report: reportFault,
     confirm: confirmDlg,
     library: reloadAfterBin,
     playlists: loadPlaylists,

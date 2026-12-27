@@ -3,16 +3,15 @@
 // job's polling, the confirm, the toast and the reload are effects, as data; `updatesPage` runs them.
 import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
-import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, appInfo, confirmDlg, reportFault } from "./core.js";
+import { api, appInfo, confirmDlg } from "./core.js";
 import { toast } from "./toast.js";
 import { type Failure, failure, reason } from "./errors.js";
 import { refreshExtensions } from "./extensionsUi.js";
 import { type Env, followJob } from "./poll.js";
 import { disabledWhen, failedNote, labelledList, listRow, loadingNote, note, sectionHead, titleCell } from "./listViews.js";
-import { settingsPage } from "./lists.js";
+import { pageWorld, settingsParts } from "./pageHead.js";
 import {
   consoleChanged,
   installJob,
@@ -403,11 +402,10 @@ function follow(job: Job, pending: Pending[], act: (action: Action) => void, wor
 
 /** The page at #/settings/updates; the router calls what it returns when the page is left. */
 export function viewUpdates(root: HTMLElement): () => void {
-  return mountPage(settingsPage(root, "Updates", []), [(body) => updatesPage(body, {
-    doc: document,
-    frames: pageFrames,
+  const world = pageWorld();
+  return mountPage(root as unknown as HostElement, settingsParts("Updates", (body) => updatesPage(body, {
+    ...world,
     say: toast,
-    report: reportFault,
     confirm: (yes) =>
       confirmDlg(
         "Update all?",
@@ -418,5 +416,5 @@ export function viewUpdates(root: HTMLElement): () => void {
     reloadPage: () => location.reload(),
     refreshExtensions,
     version: appInfo().version,
-  })], document);
+  }), world), world.doc);
 }

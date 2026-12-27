@@ -8,8 +8,9 @@
 import { api, confirmDlg, fill, h, icon } from "./core.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
-import { pageHead } from "./collections.js";
-import { emptyNote } from "./lists.js";
+import { loadingNote, note } from "./listViews.js";
+import { mountPage, mountRoot } from "./pageRoots.js";
+import { headViews, pageWorld } from "./pageHead.js";
 import { formatBytes, formatDuration } from "./format.js";
 import { createPoller, followJob, lifetime } from "./poll.js";
 import { createHost } from "./host.js";
@@ -108,7 +109,20 @@ export function mountPanels(mount, container, ctx, life) {
   });
 }
 
-/** The route `#/ext/<pkg>/<id>[/rest]`: waits for the registry, then draws the plugin's page. */
+/**
+ * A plugin page's frame: its head (back and title) once the registry knows the page, and a note in place
+ * of the plugin's view while it loads, can't run or failed (`note`: "loading", [title, text] or null).
+ * @param {{ head: { back: { href: string, text: string }, title: string } | null, note: "loading" | readonly [string, string] | null }} frame
+ */
+const frameView = (frame) => [
+  ...(frame.head ? headViews(frame.head.back, frame.head.title) : []),
+  ...(frame.note === "loading" ? [loadingNote()] : frame.note ? [note(frame.note[0], frame.note[1])] : []),
+];
+
+/**
+ * The route `#/ext/<pkg>/<id>[/rest]`: waits for the registry, then draws the plugin's page. A page of two
+ * parts: the frame (a root: frameView) and the plugin's own DOM, in a host of its own (host v1).
+ */
 function viewExtPage(/** @type {HTMLElement} */ root, /** @type {Record<string, string>} */ params, /** @type {Record<string, string | true>} */ query) {
   const life = lifetime(); // the page's, ended by the router when it is left
   /** The life of what is drawn now: ended when the page is drawn again, and when it is left. */
@@ -118,7 +132,20 @@ function viewExtPage(/** @type {HTMLElement} */ root, /** @type {Record<string, 
   let shown = null;
   /** @type {string | undefined} */
   let shownState;
-  root.appendChild(h("div", { class: "empty", text: "Loading…" }));
+  const world = pageWorld();
+  /** @type {import("./pageRoots.ts").Root<any> | null} */
+  let frame = null;
+  /** @type {HTMLElement} */
+  let body = /** @type {any} */ (null);
+  life.onEnd(
+    mountPage(/** @type {any} */ (root), [
+      (host) => {
+        frame = mountRoot(host, { init: { state: { head: null, note: "loading" }, effects: [] }, update: (_s, a) => ({ state: a.frame, effects: [] }), view: frameView }, world, () => {});
+        return frame.stop;
+      },
+      (host) => void (body = /** @type {any} */ (host)),
+    ], world.doc),
+  );
   const reg = /** @type {NonNullable<typeof registry>} */ (registry);
 
   const draw = () => {
@@ -127,15 +154,18 @@ function viewExtPage(/** @type {HTMLElement} */ root, /** @type {Record<string, 
     const mine = drawn;
     shown = reg.get(params.pkg);
     shownState = shown ? shown.state : undefined;
-    root.replaceChildren();
+    body.replaceChildren();
     const out = pageOutcome(shown, params.id);
-    pageHead(root, out.back, out.title);
-    if (out.kind === "not_running") return void root.appendChild(emptyNote("Not running", "This is installed, but the part of the node it needs is not running."));
-    if (out.kind === "unavailable") return void root.appendChild(emptyNote("This page is unavailable", "Nothing on this node provides it."));
-    const body = h("div");
-    root.appendChild(body);
+    const head = { back: out.back, title: out.title };
+    const say = (/** @type {readonly [string, string] | null} */ note) => frame?.dispatch({ type: "frame", frame: { head, note } });
+    if (out.kind === "not_running") return void say(["Not running", "This is installed, but the part of the node it needs is not running."]);
+    if (out.kind === "unavailable") return void say(["This page is unavailable", "Nothing on this node provides it."]);
+    say(null);
     // `rest` is as typed in the address: the plugin decodes it.
-    runView(out.view, body, { params: query, rest: rawRest(location.hash), life: mine }, mine, (e) => body.replaceChildren(emptyNote("This page could not be shown", e instanceof Error ? e.message : String(e))));
+    runView(out.view, body, { params: query, rest: rawRest(location.hash), life: mine }, mine, (e) => {
+      body.replaceChildren();
+      say(["This page could not be shown", e instanceof Error ? e.message : String(e)]);
+    });
   };
 
   reg.ready.then(() => {
