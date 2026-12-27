@@ -313,3 +313,15 @@ The first slice of S4 (the workbench on utsikt; plan approved in Ludwig 1312). T
 - **Lines:** code +94 −29 (workbench.js +53 −14, timeline.js +29 −13, app.css +12 −2), tests +487 −10.
 - **Budget:** JS measured 192347 B, so 188 KiB holds; CSS 15309 B of 15 KiB.
 - **For devops on stage2, by hand:** the deck's layout at 390, 800 and 1280 px wide (one pane under 1024px, both above; the deck above the player bar, and above the tab bar on a phone); with a preview on, Down through the library's last rows and Tab into the playlist's: the focused row is never under the deck; Left/Right, Shift+Left/Right, PageUp/PageDown, `,` `.` and 1..8 while previewing; a seek by click (and Alt+click) on the overview; E on a row and Close, and the deck still runs.
+
+## utsikt v0.26.0 and the workbench DOM baseline on stage2 (2026-12-27, develop 2cca51d5, console asset a960db00, cpu 1, this machine idle)
+
+Up next (`target/measure/upnext-utsikt-2026-12-27T10-46-03-570Z.json`) against 804ed1d8: `#/queue` no-change 8.4–9.7 → 5.8–6.4 ms; one-row and Alt-move about as before (p95 12–22 ms, the highest at 10,000 rows); first draw 33–39 ms; panel 4–14 ms.
+
+The workbench, DOM panes with the preview deck (`target/measure/workbench-dom-2026-12-27T10-50-11-632Z.json`; nothing written on the node). p95 in ms, 60- and 1,000-line playlists:
+
+| catalogue | first draw | no-change | library scroll | library End | cursor step |
+|---|---|---|---|---|---|
+| 967 | 111–114 | 110–113 | 0.8–1.0 | 50–78 | 7–9 |
+| 1,000 | 107–110 | 116 | 1.0 | 51–79 | 7 |
+| 10,000 | 190–195 | 144–145 | 2.5–3.2 | 49–80 | 7 |
