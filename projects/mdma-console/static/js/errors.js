@@ -18,7 +18,7 @@ export function classify(e) {
   return s >= 500 ? "server" : "other";
 }
 
-/** The classes of a node that didn't answer, or couldn't: trying again later can help with these alone. */
+/** The classes of a node that didn't answer, or couldn't: the player shows as offline (isDown). Whether waiting helps is PASSING's. */
 const DOWN = ["network", "unavailable", "server"];
 
 /** @param {Failure | null | undefined} e */
@@ -57,21 +57,28 @@ const WORDING = {
 const FALLBACK = { refused: "The node refused that.", server: "The node hit a problem." };
 
 /**
- * What follows why a request failed when trying again can help (a node down, DOWN): said here alone, so
- * no caller says it a second time.
+ * What follows why a request failed when waiting can help: said here alone, so no caller says it a
+ * second time.
  */
 const AGAIN = " Try again in a moment.";
 
 /**
- * `words`, and when the failure `e` is of a class that trying again can help, the advice to.
+ * The failures that waiting can help: no answer (status 0), and a node that can't answer for now: a proxy
+ * with nothing behind it (502), a service not ready (503), or one too slow (504). A 500 or any other 5xx,
+ * such as a full disk, stays until someone acts on it.
+ */
+const PASSING = [0, 502, 503, 504];
+
+/**
+ * `words`, and when waiting can help with the failure `e` (PASSING), the advice to try again.
  * @param {string} words
  * @param {Failure | null | undefined} e
  */
-const advised = (words, e) => (!isDown(e) ? words : (/[.!?]$/.test(words) ? words : words + ".") + AGAIN);
+const advised = (words, e) => (!(e && PASSING.includes(e.status)) ? words : (/[.!?]$/.test(words) ? words : words + ".") + AGAIN);
 
 /**
  * Why a request failed, in words for the user, and whether to try again in a moment: after a node that
- * didn't answer, couldn't (503) or hit a problem (5xx, in its own words or ours), never after a refusal.
+ * didn't answer, or couldn't for now (502, 503, 504), never after a refusal or a fault of its own (500).
  * @param {Failure | null | undefined} e
  */
 export function reason(e) {

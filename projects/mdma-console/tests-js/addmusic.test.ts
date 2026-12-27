@@ -384,7 +384,7 @@ Deno.test("add music: a failed ingest says why and lets go of the row", async ()
     await p.after();
     p.press("Ingest b.flac");
     await p.after();
-    assertEquals(p.said, ["Couldn't ingest b.flac: library is down. Try again in a moment."]);
+    assertEquals(p.said, ["Couldn't ingest b.flac: library is down"]);
     assertEquals(p.actions("Inbox")[1], ["Ingest b.flac", "Remove b.flac"]);
     assertEquals(p.reports(), []);
   } finally {
@@ -539,7 +539,7 @@ Deno.test("add music: a removed file that the node still lists is read again, no
     p.press("Remove a.flac");
     p.asked[0]!.yes();
     await p.after();
-    assertEquals(p.said, ["Couldn't remove a.flac: disk full. Try again in a moment."]);
+    assertEquals(p.said, ["Couldn't remove a.flac: disk full"]);
     assertEquals(reads(node), 2);
     assertEquals(p.actions("Inbox")[0], ["Ingest a.flac", "Remove a.flac"]);
   } finally {
