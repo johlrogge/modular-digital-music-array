@@ -134,6 +134,20 @@ console-measure-workbench host label cpu="1": (_check-deploy-host "console-measu
 console-measure-workbench-compare a b:
     deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/workbench.ts compare {{quote(a)}} {{quote(b)}}
 
+# Read-only: the catalogue is the node's own, then 1,000 and 10,000 made-up rows, as console-measure-library's (labelled
+# synthetic in the JSON), served to this browser only. Scenarios: first draw (the switch from Tracks), a catalogue event
+# (one album's artist changed in the served catalogue, then back), a narrowing answer (a word typed in the bar), a player
+# event (which may draw nothing; the table says how often it changed the DOM). Nothing is written on the node. Production
+# is refused all the same, with no override. `cpu`, samples: as console-measure-upnext.
+# Measure the console's library Albums grid (#262 S5.2) on <host> in headless Chromium; `label` names the build deployed there.
+[group('test')]
+console-measure-grids host label cpu="1": (_check-deploy-host "console-measure-grids" host) (_console-measure "grids" host label cpu)
+
+# Compare two grids measurements (console-measure-grids's JSON files): per catalogue and scenario, b's p95 over a's
+[group('test')]
+console-measure-grids-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/grids.ts compare {{quote(a)}} {{quote(b)}}
+
 # Internal: run the console measurement `harness` (projects/mdma-console/measure/<harness>.ts) on <host>, after its guard.
 # The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
 # here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1, and read

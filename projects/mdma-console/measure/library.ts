@@ -12,7 +12,7 @@
 // one-row change writes real mark facts on the node (libraryRun.ts). Production is refused, by its
 // names in scripts/deploy/check-host.sh (read here, the one place they are defined), whatever the flags.
 import type { Page } from "./cdp.ts";
-import { args, cli, label, openConsole, option, session } from "./cli.ts";
+import { args, CHECK_HOST, cli, label, openConsole, option, session } from "./cli.ts";
 import { connect } from "./address.ts";
 import type { Drawn } from "./gate.ts";
 import { installLibraryProbe, type MarkAnswer, type Settled, type Sort } from "./libraryProbe.ts";
@@ -26,8 +26,6 @@ const CALL_TIMEOUT_MS = 120_000;
 
 /** How long the put-back waits for a cut-off mark call to land: longer than any page call the run waited for. */
 const LATE_MARK_MS = CALL_TIMEOUT_MS + 30_000;
-
-const CHECK_HOST = new URL("../../../scripts/deploy/check-host.sh", import.meta.url);
 
 /** The console's page at `origin` in `page`, driven through the library probe. The run bounds every call (CALL_TIMEOUT_MS). */
 async function pageDriver(page: Page, origin: string, cpuThrottle: number): Promise<LibraryDriver> {
