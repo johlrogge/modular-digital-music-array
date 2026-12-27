@@ -6,10 +6,12 @@
 //   reaches the console: a page the draw asks for, or a QueueChanged, lands after the sample, never
 //   inside it, and never before a timed call's own answer. It counts the requests in flight, for `calm`.
 // - The frame watch: it wraps requestAnimationFrame, so a sample knows when the frame callbacks its
-//   call asked for (utsikt's draw is one) have run.
+//   call asked for (utsikt's draw is one) have run. A frame the page asked for before the watch and
+//   that has not run yet is watched too: utsikt's frame queue puts a draw asked for in it, not in a
+//   frame of its own (a sibling root's viewport measure, #57, often asks for one just before).
 // - The sample: from its start (the call that redraws, or for a timed call the moment its answer's
 //   body has been read) to the first paint after the last of what the call caused: a change in the
-//   watched region (a MutationObserver), or a frame callback asked for since the start. A paint is a
+//   watched region (a MutationObserver), or a watched frame callback. A paint is a
 //   requestAnimationFrame callback posting a MessageChannel message, which runs after that frame's
 //   style, layout and paint. The sample goes on, frame by frame, until QUIET_FRAMES paints in a row
 //   find no change and no frame callback is left: the frames after the last change are not in its
@@ -28,7 +30,7 @@
 //   the node, so the node holds nothing for it, and it is never held: it stands for no server event,
 //   and the draw that asked for it is what a sample times.
 
-/** One sample of a draw: how long, whether the harness's `drew` held at its end, whether the region changed, and whether a frame callback asked for since its start ran. */
+/** One sample of a draw: how long, whether the harness's `drew` held at its end, whether the region changed, and whether a watched frame callback (asked for since its start, or not yet run at it) ran. */
 export interface Drawn {
   ms: number;
   drew: boolean;
@@ -55,7 +57,7 @@ export interface Gate {
   inflight(): number;
   /** How many requests whose URL holds `part` were sent since the gate was installed. */
   sent(part: string): number;
-  /** Count the frame callbacks asked for from now on, until `unwatchFrames`. */
+  /** Count the frame callbacks not yet run and those asked for from now on, until `unwatchFrames`. */
   watchFrames(): FrameWatch;
   unwatchFrames(): void;
   /** Call `fn` after the next frame's paint (not a frame callback the watch counts). */
@@ -113,6 +115,12 @@ export function installGate(): void {
   const caf0 = w.cancelAnimationFrame.bind(w);
   let watch: FrameWatch | null = null;
   const byId = new Map<number, { watch: FrameWatch; entry: object }>();
+  // Every frame the page asked for that has not run, watched or not: a watch takes them on.
+  const outstanding = new Map<number, object>();
+  const watched = (by: FrameWatch, id: number, entry: object) => {
+    by.pending.add(entry);
+    byId.set(id, { watch: by, entry });
+  };
   let sampling = false;
   let armed: { path: string; watch: () => Watch; what: string; done: (o: Outcome) => void } | null = null;
   // The path of a URL as the console asks for it ("/api/tracks", or a full URL): no origin, no query.
@@ -134,7 +142,11 @@ export function installGate(): void {
     },
     inflight: () => inflight,
     sent: (part) => sentUrls.filter((u) => u.includes(part)).length,
-    watchFrames: () => (watch = { pending: new Set(), ran: false }),
+    watchFrames: () => {
+      const now: FrameWatch = { pending: new Set(), ran: false };
+      for (const [id, entry] of outstanding) watched(now, id, entry);
+      return (watch = now);
+    },
     unwatchFrames: () => void (watch = null),
     afterPaint: (fn) =>
       raf0(() => {
@@ -222,26 +234,26 @@ export function installGate(): void {
   };
   w.__gate = gate;
   w.requestAnimationFrame = (callback: (t: number) => void) => {
-    const mine = watch;
     const entry = {};
     const id: number = raf0((t: number) => {
-      if (mine) {
-        mine.pending.delete(entry);
-        mine.ran = true;
+      const asked = byId.get(id);
+      if (asked) {
+        asked.watch.pending.delete(asked.entry);
+        asked.watch.ran = true;
       }
       byId.delete(id);
+      outstanding.delete(id);
       callback(t);
     });
-    if (mine) {
-      mine.pending.add(entry);
-      byId.set(id, { watch: mine, entry });
-    }
+    outstanding.set(id, entry);
+    if (watch) watched(watch, id, entry);
     return id;
   };
   w.cancelAnimationFrame = (id: number) => {
     const asked = byId.get(id);
     if (asked) asked.watch.pending.delete(asked.entry);
     byId.delete(id);
+    outstanding.delete(id);
     caf0(id);
   };
   const fetch0 = w.fetch.bind(w);

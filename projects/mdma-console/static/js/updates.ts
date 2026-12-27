@@ -340,8 +340,7 @@ const LOADS: Record<Lists, (gen: number) => Promise<Action>> = {
  * answer that comes later does nothing.
  */
 export function updatesPage(body: HostElement, world: World): () => void {
-  const stops: (() => void)[] = [];
-  const root = mountRoot(body, { init: init(world.version), update, view }, world, (effect, act) => {
+  return mountRoot(body, { init: init(world.version), update, view }, world, (effect, act, at) => {
     switch (effect.type) {
       case "load": {
         const { list, gen } = effect;
@@ -364,7 +363,7 @@ export function updatesPage(body: HostElement, world: World): () => void {
         world.confirm(() => act({ type: "confirmed" }));
         break;
       case "follow":
-        stops.push(follow(effect.job, effect.pending, act, world).stop);
+        at.onStop(follow(effect.job, effect.pending, act, world).stop);
         break;
       case "say":
         world.say(effect.text);
@@ -376,11 +375,7 @@ export function updatesPage(body: HostElement, world: World): () => void {
         world.refreshExtensions();
         break;
     }
-  });
-  return () => {
-    root.stop();
-    stops.splice(0).forEach((stop) => stop());
-  };
+  }).stop;
 }
 
 /** Poll until the node says how the job went; the asks fail while the console restarts, and that is no error. */

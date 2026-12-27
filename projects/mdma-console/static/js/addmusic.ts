@@ -319,7 +319,7 @@ async function upload(files: File[], maxBytes: number | null, act: (action: Acti
  */
 export function addMusicPage(body: HostElement, world: World): () => void {
   let poller: ReturnType<typeof createPoller> | null = null;
-  const root = mountRoot(body, { init: init(), update, view }, world, (effect, act) => {
+  return mountRoot(body, { init: init(), update, view }, world, (effect, act, at) => {
     /** Ingest or remove `path`, said with a toast; the list is read again after. */
     const onFile = (path: string, route: string, what: string, done: Done) => ({
       toast: world.say,
@@ -343,6 +343,7 @@ export function addMusicPage(body: HostElement, world: World): () => void {
           pauseWhenHidden: true,
           env: world.env ?? null,
         });
+        at.onStop(poller.stop);
         poller.start();
         poller.poke({ failFast: true });
         break;
@@ -382,11 +383,7 @@ export function addMusicPage(body: HostElement, world: World): () => void {
         world.say(effect.text);
         break;
     }
-  });
-  return () => {
-    root.stop();
-    poller?.stop();
-  };
+  }).stop;
 }
 
 /** The page at #/settings/add; the router calls what it returns when the page is left. */

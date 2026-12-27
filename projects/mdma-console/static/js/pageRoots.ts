@@ -1,11 +1,11 @@
 // A root's one lifecycle, and a page as a stack of roots (ADR-073, #262 S5.0). `mountRoot` runs an utsikt
-// App on an empty host until its `stop`: it draws through the page's frame queue (pageFrames.ts), reports
-// what an update, view or draw threw, and guards every way an action comes in (the renderer's events, the
-// effects' answers, the owner's dispatch), so that nothing reaches `update` after `stop`. `stop` draws
-// nothing in the host at once, which releases what the renderer watched (observers, the window's
-// listeners, an open gesture) before the page empties the host. utsikt's `start` has no stop of its own
-// (utsikt ask 2); when it gets one, this is where it goes. `mountPage` makes one empty host per part of a
-// page, in order, and stops them all when the route leaves.
+// App on an empty host until its `stop`: it draws through the page's frame queue (pageFrames.ts) and
+// reports what an update, view or draw threw. utsikt's own `stop` draws the host empty at once, which
+// releases what the renderer watched (observers, the window's listeners, an open gesture), and drops every
+// later action and draw. What mountRoot adds is what the root's effects started outside utsikt (a poll, a
+// job followed): `onStop` hands it over, and the root's stop releases it, even when utsikt's stop
+// throws. `mountPage` makes one empty host per part of a page, in order, and stops them all when the route
+// leaves.
 import { type App, type Dispatch, start } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type Frames } from "./ui/frame.js";
@@ -24,19 +24,28 @@ export interface RootWorld {
 export interface Root<A> {
   /** Gives the root an action; after `stop`, nothing. */
   readonly dispatch: Dispatch<A>;
-  /** Draws nothing in the host at once, and drops every action and draw after it. Twice is once. */
+  /**
+   * Draws nothing in the host at once, drops every action and draw after it, and releases what the
+   * effects handed to `onStop`, also when the empty draw throws. Twice is once. Throws the first error
+   * after it all.
+   */
   readonly stop: () => void;
+  /** Calls `release` when the root stops; at once when it already has. */
+  readonly onStop: (release: () => void) => void;
 }
 
-/** What an effect runs beside: the state last drawn (null before the first draw), and whether the root stopped. */
+/** What an effect runs beside: the state last drawn, whether the root stopped, and what to release then. */
 export interface RootAt<S> {
+  /** The state last drawn: null before the first draw, and after the stop. */
   readonly drawn: () => S | null;
   readonly gone: () => boolean;
+  /** Calls `release` when the root stops; at once when it already has. */
+  readonly onStop: (release: () => void) => void;
 }
 
 /**
  * Runs `app` on `host` until the returned `stop`. `run` performs an effect; the `act` it gets gives an
- * action back, and does nothing once the root stopped.
+ * action back, and does nothing once the root stopped (utsikt drops it).
  */
 export function mountRoot<S, A extends Tagged, E>(
   host: HostElement,
@@ -46,37 +55,55 @@ export function mountRoot<S, A extends Tagged, E>(
 ): Root<A> {
   let gone = false;
   let drawn: S | null = null;
-  let draw: ((views: readonly View<A>[]) => void) | null = null;
-  const at: RootAt<S> = { drawn: () => drawn, gone: () => gone };
-  // The state rides with its views, so the draw knows which state it drew. `start` views a state once:
-  // an action that keeps the state, by reference, draws the same screen, which utsikt draws as nothing.
-  const view = (state: S) => ({ state, views: app.view(state) });
-  const dispatch = start<S, A, E, ReturnType<typeof view>>({ init: app.init, update: app.update, view }, {
-    mount: (inner) => {
-      const d = renderer(host, world.doc, (action: A) => act(action, inner), { frames: world.frames });
-      draw = d;
+  const releases: (() => void)[] = [];
+  const at: RootAt<S> = {
+    drawn: () => drawn,
+    gone: () => gone,
+    onStop: (release) => (gone ? release() : void releases.push(release)),
+  };
+  // The state rides with its views, so the draw knows which state it drew; the stopped root's is none.
+  // `start` views a state once: an action that keeps the state, by reference, draws the same screen,
+  // which utsikt draws as nothing.
+  type Screen = { readonly state: S | null; readonly views: View<A>[] };
+  const view = (state: S): Screen => ({ state, views: app.view(state) });
+  const root = start<S, A, E, Screen>({ init: app.init, update: app.update, view }, {
+    mount: (dispatch) => {
+      const draw = renderer(host, world.doc, dispatch, { frames: world.frames });
       return (screen) => {
-        if (gone) return;
-        d(screen.views);
+        draw(screen.views);
         // Drawn only once the draw ended: one that threw is drawn again by the next action (ui/app.ts).
         drawn = screen.state;
       };
     },
     schedule: world.frames.draw,
+    empty: { state: null, views: [] },
     report: world.report,
-    run: (effect, inner) => run(effect, (action) => act(action, inner), at),
+    run: (effect, dispatch) => run(effect, dispatch, at),
   });
-  function act(action: A, to: Dispatch<A>): void {
-    if (!gone) to(action);
-  }
   return {
-    dispatch: (action) => act(action, dispatch),
+    dispatch: root.dispatch,
+    onStop: at.onStop,
     stop: () => {
       if (gone) return;
-      draw?.([]);
+      // Gone first: an effect that asks, or hands over a release, during or after a stop that threw
+      // finds the root stopped.
       gone = true;
+      runAll([root.stop, ...releases.splice(0)]);
     },
   };
+}
+
+/** Calls each of `calls`, also after one that throws, and throws the first error after them all. */
+function runAll(calls: readonly (() => void)[]): void {
+  const errors: unknown[] = [];
+  for (const call of calls) {
+    try {
+      call();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
 }
 
 /** A part of a page: it runs on the empty host it is given, and returns how to stop it, if it stops. */
@@ -95,15 +122,5 @@ export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDo
     const stop = part(host);
     if (stop) stops.push(stop);
   }
-  return () => {
-    const errors: unknown[] = [];
-    for (const stop of stops.splice(0)) {
-      try {
-        stop();
-      } catch (error) {
-        errors.push(error);
-      }
-    }
-    if (errors.length) throw errors[0];
-  };
+  return () => runAll(stops.splice(0));
 }

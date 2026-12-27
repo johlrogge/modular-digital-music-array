@@ -155,7 +155,7 @@ Deno.test("a mounted list is in the world's registry, whose enter gives it the b
   let dropped = 0;
   const world = {
     doc,
-    frames: { next: (f: () => void) => doc.frame(f), draw: (draw: () => void) => draw() },
+    frames: handFrames(doc, (draw) => draw()),
     report: (e: unknown) => {
       throw e;
     },
@@ -446,7 +446,7 @@ Deno.test("a draw that throws partway is tried again by the next action, even on
   const reports: string[] = [];
   const world = {
     doc,
-    frames: { next: (f: () => void) => doc.frame(f), draw: (draw: () => void) => draw() },
+    frames: handFrames(doc, (draw) => draw()),
     report: (e: unknown) => void reports.push((e as Error).message),
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },

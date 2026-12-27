@@ -517,13 +517,12 @@ test("Up next and Recently played are windowed on one page, each by what the win
   });
 });
 
-// #262 S5.0, the suspected stale window: utsikt measures a `watch.viewport` only after its own root's draw,
-// a scroll or a resize (ui/reconcile.ts), never after a sibling root's. So when a Clear shrinks Up next
-// above Recently played, the page lays Recently played out higher, but its window stays on the rows it
-// showed until the next scroll. The fake page lays nothing out: the test moves the lists' boxes by hand, as
-// a browser would after the Clear. This pins the fault as it is; it is utsikt's ask 1 (#262's design §6),
-// and when utsikt measures after any root's draw on the frame queue, `afterClear` becomes `followed`.
-test("known fault (utsikt ask 1): a Clear moves Recently played up under its window, which follows only at the next scroll", async () => {
+// #262 S5.0, the stale window that was: when a Clear shrinks Up next above Recently played, the page lays
+// Recently played out higher with no scroll, and only a draw tells its window. utsikt v0.27.0 (#57)
+// re-measures every root's `watch.viewport` on the page's frame queue after any root's draw that changed
+// something, so Up next's draw moves Recently played's window. The fake page lays nothing out: the test
+// moves the lists' boxes by hand, as a browser would after the Clear.
+test("a Clear moves Recently played up under its window, and the window follows it with no scroll", async () => {
   const many = Array.from({ length: 2000 }, (_, i) => ({ hash: [A, B, C, D][i % 4]!, at_ms: 5000 - i }));
   node.answers[HISTORY] = { status: 200, body: { plays: many, next: null } };
   go("#/settings");
@@ -544,10 +543,8 @@ test("known fault (utsikt ask 1): a Clear moves Recently played up under its win
     queued([]);
     doc.tick();
     doc.animate();
-    const afterClear = runsIn(history());
-    scroll(60200 + 30000 + 1); // the next scroll, of one pixel: row 1,500 at the top, and a 1,514th row in view
-    const followed = runsIn(history());
-    assertEquals([before, afterClear, followed], [[[496, 513]], [[496, 513]], [[1496, 1514]]]);
+    // Row 1,500 at the top now, 1,000 rows on from where the window was.
+    assertEquals([before, runsIn(history())], [[[496, 513]], [[1496, 1513]]]);
   });
 });
 
