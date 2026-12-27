@@ -11,7 +11,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import type { Action as LayerAction } from "./overlays.ts";
 import { BPM_DEFAULT_TOLERANCE, BPM_PRESETS, bpmFromCursor, emptyFilters, filterReach, FROM_CURSOR, keyFilter, keyFromCursor, markLabel, RANGES } from "./logic.js";
 import { chooseSteps, cursorSettings, fixedSettings, keyPreview, SIDES, sideOf } from "./relativeLogic.js";
-import { glyph } from "./listViews.js";
+import { glyph, segmentedView } from "./listViews.js";
 import { ADDED, type Filters, type Sides } from "./narrowBar.ts";
 import type { ApiResolved } from "../../types/api.d.ts";
 
@@ -206,26 +206,12 @@ function numberField(lift: Lift, s: State, field: Field, label: string, placehol
   );
 }
 
-/** A segmented group `id` of `choices` ([value, label]); `on` says which is pressed. */
-function seg(id: string, label: string, choices: readonly (readonly [string, string])[], on: (value: string) => boolean, msg: (value: string) => Msg, lift: Lift, disabled = false) {
-  return v(
-    "div",
-    { class: "seg", role: "group", "aria-label": label, id },
-    choices.map(([value, text]) =>
-      v("button", {
-        type: "button",
-        key: value,
-        "aria-pressed": String(on(value)) as "true" | "false",
-        disabled: disabled ? "disabled" : "enabled",
-        "data-value": value,
-        on: { click: lift(msg(value)) },
-      }, text)
-    ),
-  );
-}
+/** A segmented group `id` of `choices` ([value, label]), `current` pressed; a press gives `msg(value)`. */
+const seg = (lift: Lift, id: string, label: string, choices: readonly (readonly [string, string])[], current: string, msg: (value: string) => Msg, disabled = false) =>
+  segmentedView<LayerAction, string>(label, choices, current, (value) => lift(msg(value)), { id, disabled });
 
 /** A chip that is pressed when `on`. */
-const chip = (lift: Lift, text: View<LayerAction>[], on: boolean, msg: Msg, attrs: Record<`data-${string}`, string> & { "aria-label"?: string; disabled?: "disabled" | "enabled" } = {}) =>
+const chip = (lift: Lift, text: View<LayerAction>[], on: boolean, msg: Msg, attrs: Record<`data-${string}`, string> & { "aria-label"?: string; "aria-describedby"?: string; disabled?: "disabled" | "enabled" } = {}) =>
   v("button", { type: "button", class: "chip", "aria-pressed": String(on) as "true" | "false", ...attrs, on: { click: lift(msg) } }, text);
 
 const MODES = [["fixed", "Fixed"], [FROM_CURSOR, "From cursor"]] as const;
@@ -235,7 +221,7 @@ const UNITS = [["bpm", "BPM"], ["%", "%"]] as const;
 
 /** The Fixed / From cursor choice of `dimension`, in the workbench library only (ADR-062 section 3.8). */
 const modeSeg = (lift: Lift, s: State, id: string, label: string, dimension: "bpm" | "key", cursor: boolean) =>
-  s.relative ? v("div", { class: "f-gap" }, seg(id, label, MODES, (m) => (m === FROM_CURSOR) === cursor, (m) => ({ type: "mode", dimension, cursor: m === FROM_CURSOR }), lift)) : null;
+  s.relative ? v("div", { class: "f-gap" }, seg(lift, id, label, MODES, cursor ? FROM_CURSOR : "fixed", (m) => ({ type: "mode", dimension, cursor: m === FROM_CURSOR }))) : null;
 
 /** A group of the sheet under its heading. */
 const group = (heading: string, id: string | null, ...kids: (View<LayerAction> | null)[]) =>
@@ -258,7 +244,7 @@ function tempo(lift: Lift, s: State, bpmCursor: boolean) {
       bpmCursor ? null : v("span", { class: "num pm" }, "±"),
       numberField(lift, s, "bt", "Tolerance", "5", "decimal", 5),
     ),
-    v("div", { class: "f-gap" }, seg("f-bu", "Tolerance unit", UNITS, (u) => u === d.bu, (unit) => ({ type: "unit", unit }), lift)),
+    v("div", { class: "f-gap" }, seg(lift, "f-bu", "Tolerance unit", UNITS, d.bu, (unit) => ({ type: "unit", unit }))),
     bpmCursor ? null : v(
       "div",
       { class: "chips f-gap", id: "f-bpm-presets" },
@@ -305,14 +291,14 @@ function key(lift: Lift, s: State, keyCursor: boolean) {
       }),
     ),
     v("span", { class: "kicker f-gap" }, "Keys that mix well · steps"),
-    seg("f-steps", "Steps", STEPS, (n) => Number(n) === d.steps, (n) => ({ type: "steps", steps: Number(n) }), lift),
+    seg(lift, "f-steps", "Steps", STEPS, String(d.steps), (n) => ({ type: "steps", steps: Number(n) })),
     // The shapes are the same keys at one step.
-    v("div", { class: "f-gap" }, seg("f-shape", "Shape", SHAPES, (x) => x === d.shape, (shape) => ({ type: "shape", shape }), lift, d.steps < 2)),
+    v("div", { class: "f-gap" }, seg(lift, "f-shape", "Shape", SHAPES, d.shape, (shape) => ({ type: "shape", shape }), d.steps < 2)),
     v(
       "div",
       { class: "chips f-gap" },
-      chip(lift, ["+ Power jump"], !!d.jump, { type: "jump" }, { "data-jump": "" }),
-      v("span", { class: "hint" }, "Also seven steps up the wheel: one semitone higher"),
+      chip(lift, ["+ Power jump"], !!d.jump, { type: "jump" }, { "data-jump": "", "aria-describedby": "f-jump-hint" }),
+      v("span", { class: "hint", id: "f-jump-hint" }, "Also seven steps up the wheel: one semitone higher"),
     ),
   );
 }
@@ -345,7 +331,7 @@ export function view(s: State, lift: Lift): View<LayerAction>[] {
             "div",
             { id: "f-side-group", role: "group", "aria-labelledby": "f-side-h" },
             v("div", { class: "kicker f-gap", id: "f-side-h" }, "Neighbours"),
-            seg("f-side", "Neighbours", SIDES, (x) => x === sideOf(d), (side) => ({ type: "side", side }), lift),
+            seg(lift, "f-side", "Neighbours", SIDES, sideOf(d), (side) => ({ type: "side", side })),
           )
           : null,
         tempo(lift, s, bpmCursor),

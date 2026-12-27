@@ -414,6 +414,20 @@ test("the tempo from the cursor has no centre to type, and a sheet for another v
   assertEquals(inSheet("#f-keys button").filter((b) => b.getAttribute("data-centre") === "true").length, 0);
 });
 
+test("what the workbench's answer resolved is kept for its view: another view's later answer, resolving nothing, leaves the workbench sheet's centres as they were", async () => {
+  store.f[narrow.WORKBENCH_LIB_KEY] = { kmode: "cursor", steps: 1 };
+  const wb = mounted(narrow.WORKBENCH_LIB_KEY, { relative: { sides: () => ({ before: "sha256:a", after: null }) } });
+  const other = mounted("t");
+  await drawn();
+  wb.asks[0]!.answer({ tracks: new Set(), resolved: { bpm: null, key: "8A+-1", dropped: [] } });
+  await drawn();
+  other.asks[0]!.answer(null); // the other view's answer: no `resolved`
+  await drawn();
+  await openFrom(wb.view.el as unknown as El);
+  const centres = inSheet("#f-keys button").filter((b) => b.getAttribute("data-centre") === "true").map((b) => b.textContent);
+  assertEquals(centres, ["A minor"]);
+});
+
 /* ------------------------------------------------------------ as data */
 
 const OPENING = { key: "t", relative: false, draft: emptyFilters(), keys: [], keysFailed: false, marks: [""], resolved: null, sides: { before: null, after: null }, opened: 7 };

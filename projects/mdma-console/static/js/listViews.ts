@@ -429,27 +429,37 @@ export function albumTile<A extends Tagged>(a: Album, acts: CoverActs<A>): View<
   return v("a", { key: "album:" + a.name, href: albumHref(a.name) }, sleeveOf(a.name, coversOf([a.cover], acts)), v("span", {}, a.name));
 }
 
+/** What a segmented control may have beside its items. */
+export interface SegmentedOptions<Id extends string> {
+  /** Each item's count after its text (`.n`: the library's tabs while narrowed). */
+  readonly counts?: Readonly<Record<Id, number>> | null;
+  /** The group's id (the filters sheet's groups). */
+  readonly id?: string;
+  /** Every button disabled (the sheet's shapes below 2 steps). */
+  readonly disabled?: boolean;
+}
+
 /**
  * A segmented control: a group of buttons labelled `label`, one per item
  * ([id, text]), with the one whose id is `current` pressed. A press gives `pick(id)`.
- * `counts`, when given, puts each item's count after its text (`.n`: the library's tabs while narrowed).
  */
 export function segmentedView<A extends Tagged, Id extends string>(
   label: string,
   items: readonly (readonly [Id, string])[],
   current: Id,
   pick: (id: Id) => A,
-  counts: Readonly<Record<Id, number>> | null = null,
+  { counts = null, id: groupId, disabled = false }: SegmentedOptions<Id> = {},
 ): View<A> {
   const v = viewsOf<A>();
   return v(
     "div",
-    { class: "seg", role: "group", "aria-label": label },
+    { class: "seg", role: "group", "aria-label": label, ...(groupId ? { id: groupId } : {}) },
     items.map(([id, text]) =>
       v("button", {
         key: id,
         type: "button", // utsikt's types require it
         "aria-pressed": id === current ? "true" : "false",
+        ...(disabled ? { disabled: "disabled" as const } : {}),
         on: { click: pick(id) },
       }, text, counts ? v("span", { class: "n" }, String(counts[id])) : null)
     ),

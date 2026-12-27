@@ -120,7 +120,7 @@ export function icon(id, cls) {
  * page: a text field, a menu, a sheet or a dialog.
  */
 export function typing(a = document.activeElement) {
-  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,#fsheet,#confirm"));
+  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,[data-layer-sheet],#confirm"));
 }
 
 /** A section heading's count: <span class="kicker">07</span>. */
