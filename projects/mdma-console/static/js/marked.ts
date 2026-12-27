@@ -50,9 +50,6 @@ export const markedUpdate = (s: MarkedHead, a: MarkedAction): Step<MarkedHead, n
   effects: [],
 });
 
-/** The current chip says so: utsikt's `a` takes no aria-current, so it is cast in this one place (a possible utsikt ask). */
-const CURRENT = { "aria-current": "page" } as Record<never, never>;
-
 const v = viewsOf<never>();
 
 export const markedView = (s: MarkedHead): View<never>[] => [
@@ -64,7 +61,7 @@ export const markedView = (s: MarkedHead): View<never>[] => [
     s.chips.map(([m, n]) =>
       v(
         "a",
-        { key: m, class: "chip", href: "#/marked" + (m ? "/" + enc(m) : ""), ...(m === s.mark ? CURRENT : {}) },
+        { key: m, class: "chip", href: "#/marked" + (m ? "/" + enc(m) : ""), ...(m === s.mark ? { "aria-current": "page" as const } : {}) },
         m ? markLabel(m) : "All",
         v("span", { class: "num" }, String(n)),
       )

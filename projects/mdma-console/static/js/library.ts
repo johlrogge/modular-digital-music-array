@@ -37,7 +37,7 @@ import {
   note,
   playCard,
   playlistCard,
-  segmentedView,
+  segmentedLinks,
   topbar,
 } from "./listViews.js";
 import type { ApiPlaylist } from "../../types/api.d.ts";
@@ -157,26 +157,20 @@ export interface TabsState {
 export type TabsAction = {
   readonly type: "counts";
   readonly counts: Counts | null;
-} | { readonly type: "tab"; readonly tab: Tab };
-type TabsEffect = { readonly type: "go"; readonly tab: Tab };
+};
 
-export function tabsUpdate(
-  s: TabsState,
-  a: TabsAction,
-): Step<TabsState, TabsEffect> {
-  switch (a.type) {
-    case "counts":
-      return sameCounts(s.counts, a.counts) ? { state: s, effects: [] } : { state: { ...s, counts: a.counts }, effects: [] };
-    case "tab":
-      return { state: s, effects: [{ type: "go", tab: a.tab }] };
-  }
+export function tabsUpdate(s: TabsState, a: TabsAction): Step<TabsState, never> {
+  return sameCounts(s.counts, a.counts) ? { state: s, effects: [] } : { state: { ...s, counts: a.counts }, effects: [] };
 }
 
 const sameCounts = (a: Counts | null, b: Counts | null) => a === b || (!!a && !!b && TABS.every(([id]) => a[id] === b[id]));
 
-/** The tabs: a segmented control, the current tab pressed, each with its count while narrowed. */
+/**
+ * The tabs: links to `#/library/:tab`, the current tab the page, each with its count while narrowed. A tab
+ * is a page of its own, so it is a link the browser follows (and opens in a new tab), not a toggle.
+ */
 export function tabsView(s: TabsState): View<TabsAction>[] {
-  const tabs = segmentedView<TabsAction, Tab>("Library", TABS, s.tab, (tab) => ({ type: "tab", tab }), { counts: s.counts });
+  const tabs = segmentedLinks<TabsAction, Tab>("Library", TABS, s.tab, (tab) => "#/library/" + tab, s.counts);
   return [viewsOf<TabsAction>()("div", { class: "seg-scroll" }, tabs)];
 }
 
@@ -329,7 +323,7 @@ export function viewLibrary(
   });
 
   const tabsPart: Part = (host) => {
-    const r = mountRoot<TabsState, TabsAction, TabsEffect>(
+    const r = mountRoot<TabsState, TabsAction, never>(
       host,
       {
         init: { state: { tab, counts: null }, effects: [] },
@@ -337,9 +331,7 @@ export function viewLibrary(
         view: tabsView,
       },
       world,
-      (effect) => {
-        location.hash = "#/library/" + effect.tab;
-      },
+      () => {},
     );
     tabs = r;
     return r.stop;

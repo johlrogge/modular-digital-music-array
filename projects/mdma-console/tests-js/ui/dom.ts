@@ -1,4 +1,4 @@
-// Copied from utsikt v0.27.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.30.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
@@ -53,6 +53,47 @@ export class FakeElement extends FakeNode implements HostElement {
   readonly focusCalls: ({ preventScroll: boolean } | undefined)[] = [];
   readonly scrolls: { block: "nearest" }[] = [];
   #value = "";
+
+  /** Whether `getContext("2d")` gives a context, which a test may turn off. */
+  hasContext = true;
+  /**
+   * What was done to the canvas: each set of its backing size, which resets the
+   * context in a browser, and each call and property set on the context, in order.
+   */
+  readonly drawn: [string, ...unknown[]][] = [];
+  #width = 0;
+  #height = 0;
+
+  get width(): number {
+    return this.#width;
+  }
+
+  set width(width: number) {
+    this.#width = width;
+    this.drawn.push(["width", width]);
+  }
+
+  get height(): number {
+    return this.#height;
+  }
+
+  set height(height: number) {
+    this.#height = height;
+    this.drawn.push(["height", height]);
+  }
+  #context: CanvasRenderingContext2D | null = null;
+
+  /** A context that records into `drawn`, the same one each time. */
+  getContext(kind: "2d"): CanvasRenderingContext2D | null {
+    if (kind !== "2d" || !this.hasContext) return null;
+    const { drawn } = this;
+    this.#context ??= new Proxy({}, {
+      get: (_, name) => (...args: unknown[]) =>
+        drawn.push([String(name), ...args]),
+      set: (_, name, value) => (drawn.push([String(name), value]), true),
+    }) as CanvasRenderingContext2D;
+    return this.#context;
+  }
 
   constructor(
     readonly doc: FakeDocument,
@@ -475,6 +516,7 @@ export class FakeRect {
 export class FakeViewport implements HostViewport {
   innerHeight = 0;
   scrollY = 0;
+  devicePixelRatio = 1;
   /** How high the page is, for `scrollTo`; endless unless a test sets it. */
   pageHeight = Infinity;
   readonly listeners: (Listeners[number] & { passive: boolean })[] = [];

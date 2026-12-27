@@ -180,12 +180,6 @@ const nextFocus = (token: string) => token.replace(/\d+$/, (n) => String(+n + 1)
 const v = viewsOf<LayerAction>();
 type Lift = (msg: Msg) => LayerAction;
 
-/**
- * utsikt's text field takes no `inputmode` or `maxlength`; the sheet's number fields had both (a number pad
- * on a phone, and the length the server reads). The renderer writes them as any attribute. A possible utsikt ask.
- */
-const numberPad = (mode: "decimal" | "numeric", max: number) => ({ inputmode: mode, maxlength: String(max) }) as Record<never, never>;
-
 /** A labelled number field of the draft. */
 function numberField(lift: Lift, s: State, field: Field, label: string, placeholder: string, mode: "decimal" | "numeric", max: number, focus?: string) {
   const id = "f-" + field;
@@ -199,7 +193,9 @@ function numberField(lift: Lift, s: State, field: Field, label: string, placehol
       name: field,
       value: String(s.draft[field] ?? ""),
       placeholder,
-      ...numberPad(mode, max),
+      // A number pad on a phone, and the length the server reads.
+      inputmode: mode,
+      maxlength: max,
       ...(focus ? { focus: { when: focus } } : {}),
       on: { input: (e) => lift({ type: "field", field, value: e.currentTarget.value }) },
     }),

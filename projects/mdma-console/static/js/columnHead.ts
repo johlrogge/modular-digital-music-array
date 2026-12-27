@@ -131,7 +131,7 @@ function divider(col: Column, c: Cols): View<ColAct | SortAct> {
     "aria-valuemin": col.minPx ?? 0,
     "aria-valuemax": MAX_PX,
     capture: "pointer",
-    keys: "own",
+    owns: ["keydown"],
     on: {
       pointerdown: ({ button, pointerId, clientX: x }) => (c.resize || button !== 0 ? null : { type: "col-resize-began", id, pointerId, x }),
       // Only the resize's pointer moves it: a hover, or another pointer, gives nothing and so captures nothing.
