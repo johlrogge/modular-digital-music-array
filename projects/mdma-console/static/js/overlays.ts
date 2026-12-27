@@ -1,9 +1,11 @@
 // The overlay layer: one small utsikt App on #overlays, outside the page the beat grid editor makes
 // inert. It draws the confirm dialogs, a stack: a confirm asked over another opens on top of it,
-// and each is answered on its own (#271); and the action menu, one at a time: a menu opened over a
-// menu replaces it (#272). core.js's confirmDlg and openMenu ask it. Esc is the layer's one
-// capture-phase listener: it closes the menu first, else the top confirm, and stops there, so
-// nothing behind sees it (utsikt hears Esc last, at the document). utsikt keeps Tab inside the top
+// and each is answered on its own (#271); the action menu, one at a time: a menu opened over a
+// menu replaces it (#272); and under them both a sheet, a modal with a state of its own (the filters
+// sheet, narrow.js and filtersSheet.ts), one at a time. core.js's confirmDlg, openMenu and openSheet
+// ask it. Esc is the layer's one capture-phase listener: it closes the menu first, else the top
+// confirm, else the sheet, and stops there, so nothing behind sees it (utsikt hears Esc last, at the
+// document): one stack, so one Esc, one Tab trap and one focus return for every overlay. utsikt keeps Tab inside the top
 // confirm, closes the menu on a click outside it and ignores the page behind a confirm; the focus
 // goes back to the opener here, since utsikt only returns it inside its root. Every close carries
 // the overlay's id, so a stale one does nothing. The menu's opener has the class `opening` while it
@@ -34,7 +36,7 @@ export const restoreTarget = (opener: Focusable | null, home: Back["home"]): Foc
 
 /** Whether the focus is lost to an overlay: nowhere, on the page itself, or inside a menu or confirm. Anything else took it and keeps it. */
 export const focusIsLost = (active: { closest?: (selector: string) => unknown } | null, body: unknown): boolean =>
-  !active || active === body || !!active.closest?.("#menu,#confirm");
+  !active || active === body || !!active.closest?.("#menu,#confirm,[data-layer-sheet]");
 
 /** What a closing overlay focuses: `back` when the overlay still had the focus, else null (an action moved it itself). */
 export const closeFocus = (back: Back | null, active: Parameters<typeof focusIsLost>[0], body: unknown): Focusable | null =>
@@ -97,10 +99,32 @@ export interface Menu extends MenuAsk {
   readonly id: number;
 }
 
-/** The open confirms, the top one last, the open menu, and the id the next overlay gets. */
+/**
+ * A sheet as asked: a modal whose state, update and view are its own (filtersSheet.ts). The layer
+ * keeps its state and draws it under every confirm and menu; `view` lifts the sheet's messages into
+ * the layer's actions. An update that gives the state null closes it: the focus goes back first, then
+ * its effects run. Esc closes it with no effect (a cancel), as its own close message should. The layer
+ * holds sheets of any state, message and effect: each is only ever given its own.
+ */
+export interface SheetAsk<S = any, M = any, E = any> {
+  readonly init: Step<S, E>;
+  readonly update: (state: S, msg: M) => Step<S | null, E>;
+  readonly view: (state: S, lift: (msg: M) => Action) => View<Action>[];
+  /** Performs an effect; `tell` gives the open sheet a message, and does nothing once it closed. */
+  readonly run: (effect: E, tell: (msg: M) => void) => void;
+  readonly back: Back | null;
+}
+
+export interface Sheet extends SheetAsk {
+  readonly id: number;
+  readonly state: unknown;
+}
+
+/** The open confirms, the top one last, the open menu, the open sheet, and the id the next overlay gets. */
 export interface State {
   readonly confirms: readonly Confirm[];
   readonly menu: Menu | null;
+  readonly sheet: Sheet | null;
   readonly next: number;
 }
 
@@ -111,15 +135,21 @@ export type Action =
   | { type: "menuClosed"; id: number }
   | { type: "chosen"; id: number; at: number }
   /** A redraw took the menu's anchor off the page; `anchor` is what is in its place, or null. */
-  | { type: "moved"; id: number; anchor: Anchor | null };
+  | { type: "moved"; id: number; anchor: Anchor | null }
+  | { type: "sheetOpened"; sheet: SheetAsk }
+  /** A message for the sheet `id`: from its view, its effects, or the page around it. */
+  | { type: "sheetTold"; id: number; msg: unknown }
+  /** Esc: the sheet closes with no effect. */
+  | { type: "sheetClosed"; id: number };
 
 /** The caller's callbacks, the focus going back and the anchor class are effects: `update` never calls them. */
 export type Effect =
   | { type: "call"; fn: () => unknown }
   | { type: "focus"; back: Back }
-  | { type: "anchor"; anchor: Anchor; on: boolean };
+  | { type: "anchor"; anchor: Anchor; on: boolean }
+  | { type: "sheet"; sheet: Sheet; effect: unknown };
 
-export const INIT: State = { confirms: [], menu: null, next: 0 };
+export const INIT: State = { confirms: [], menu: null, sheet: null, next: 0 };
 
 const calls = (fn: (() => unknown) | null): Effect[] => (fn ? [{ type: "call", fn }] : []);
 const anchors = (menu: MenuAsk, on: boolean): Effect[] =>
@@ -134,6 +164,15 @@ const menuCloses = (menu: Menu, back: boolean): Effect[] => [
 
 /** The open menu when it is `id`'s, else null: a stale close finds nothing. */
 const menuOf = (state: State, id: number): Menu | null => (state.menu?.id === id ? state.menu : null);
+
+/** The open sheet when it is `id`'s, else null. */
+const sheetOf = (state: State, id: number): Sheet | null => (state.sheet?.id === id ? state.sheet : null);
+
+/** The sheet's own effects, as the layer's: each runs with the sheet it came from. */
+const sheetRuns = (sheet: Sheet, effects: readonly unknown[]): Effect[] => effects.map((effect) => ({ type: "sheet", sheet, effect }));
+
+/** The focus back to where the sheet was opened from. */
+const sheetBack = (sheet: Sheet): Effect[] => (sheet.back ? [{ type: "focus", back: sheet.back }] : []);
 
 export function update(state: State, action: Action): Step<State, Effect> {
   switch (action.type) {
@@ -183,14 +222,34 @@ export function update(state: State, action: Action): Step<State, Effect> {
       const moved = { ...menu, anchor: action.anchor, back };
       return { state: { ...state, menu: moved }, effects: [...anchors(menu, false), ...anchors(moved, true)] };
     }
+    case "sheetOpened": {
+      // In place of an open sheet, which closes as if by Esc; an open menu closes, as for a confirm.
+      const sheet: Sheet = { ...action.sheet, id: state.next, state: action.sheet.init.state };
+      const effects = [...(state.menu ? menuCloses(state.menu, false) : []), ...sheetRuns(sheet, action.sheet.init.effects)];
+      return { state: { ...state, menu: null, sheet, next: state.next + 1 }, effects };
+    }
+    case "sheetTold": {
+      const sheet = sheetOf(state, action.id);
+      if (!sheet) return { state, effects: [] };
+      const step = sheet.update(sheet.state, action.msg);
+      if (step.state === null) return { state: { ...state, sheet: null }, effects: [...sheetBack(sheet), ...sheetRuns(sheet, step.effects)] };
+      const next = step.state === sheet.state ? sheet : { ...sheet, state: step.state };
+      return { state: next === sheet ? state : { ...state, sheet: next }, effects: sheetRuns(next, step.effects) };
+    }
+    case "sheetClosed": {
+      const sheet = sheetOf(state, action.id);
+      if (!sheet) return { state, effects: [] };
+      return { state: { ...state, sheet: null }, effects: sheetBack(sheet) };
+    }
   }
 }
 
-/** What Esc does: closes the menu, else answers the top confirm "no", or nothing when neither is open. */
+/** What Esc does: closes the menu, else answers the top confirm "no", else closes the sheet, or nothing when none is open. */
 export function escape(state: State): Action | null {
   if (state.menu) return { type: "menuClosed", id: state.menu.id };
   const top = state.confirms.at(-1);
-  return top ? { type: "answered", id: top.id, yes: false } : null;
+  if (top) return { type: "answered", id: top.id, yes: false };
+  return state.sheet ? { type: "sheetClosed", id: state.sheet.id } : null;
 }
 
 const v = viewsOf<Action>();
@@ -269,8 +328,20 @@ function menuView(menu: Menu): View<Action>[] {
   ];
 }
 
+// The sheet under the confirms and the menu: a modal, so with a confirm over it, Tab stays in the
+// confirm and the sheet gives no actions. Its scrim and its panel are the sheet's own view.
+function sheetView(sheet: Sheet): View<Action> {
+  const lift = (msg: unknown): Action => ({ type: "sheetTold", id: sheet.id, msg });
+  return v(
+    "div",
+    { key: "sheet-" + sheet.id, "data-layer-sheet": "", overlay: { kind: "modal", close: { type: "sheetClosed", id: sheet.id } } },
+    sheet.view(sheet.state, lift),
+  );
+}
+
 export function view(state: State): View<Action>[] {
   return [
+    ...(state.sheet ? [sheetView(state.sheet)] : []),
     ...state.confirms.map((c, i) => dialog(c, i === state.confirms.length - 1)),
     ...(state.menu ? menuView(state.menu) : []),
   ];
@@ -292,6 +363,15 @@ export interface Overlays {
   readonly menu: (menu: MenuAsk) => void;
   /** Closes the open menu, if any. */
   readonly closeMenu: () => void;
+  /** Opens a sheet, in place of the open one; what it gives tells that sheet, while it is open. */
+  readonly sheet: <S, M, E>(sheet: SheetAsk<S, M, E>) => OpenSheet<M>;
+}
+
+/** An open sheet, as its opener holds it. */
+export interface OpenSheet<M> {
+  /** Gives the sheet a message; nothing once it closed. */
+  readonly tell: (msg: M) => void;
+  readonly isOpen: () => boolean;
 }
 
 /** Runs the overlay layer on `root`, for the page's whole life: it is never stopped. */
@@ -320,6 +400,11 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
       case "anchor":
         effect.anchor.classList.toggle("opening", effect.on);
         break;
+      case "sheet": {
+        const { id } = effect.sheet;
+        effect.sheet.run(effect.effect, (msg) => dispatch({ type: "sheetTold", id, msg }));
+        break;
+      }
     }
   });
   // Capture phase, registered at core.js's init before every feature module's: it runs before every
@@ -351,6 +436,15 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
     menu: (menu) => dispatch({ type: "menuOpened", menu }),
     closeMenu: () => {
       if (current.menu) dispatch({ type: "menuClosed", id: current.menu.id });
+    },
+    sheet: (sheet) => {
+      dispatch({ type: "sheetOpened", sheet });
+      // `update` ran: the id is the open sheet's, unless an update threw (reported).
+      const id = current.sheet?.id ?? -1;
+      return {
+        tell: (msg) => dispatch({ type: "sheetTold", id, msg }),
+        isOpen: () => current.sheet?.id === id,
+      };
     },
   };
 }

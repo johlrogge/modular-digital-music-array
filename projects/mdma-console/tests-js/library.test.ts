@@ -272,6 +272,23 @@ test("filters ask again and say which albums show; a sort, which a grid doesn't 
   assertEquals([changes, node.sent.length, names()], [0, 0, ["Green"]]);
 });
 
+test("the bar's Filters button opens the sheet; Show results keeps the library's filters and narrows the grid, the focus back on the button (#262 S5.3b)", async () => {
+  const path = "/api/library/match?mark=liked";
+  node.answers["GET " + path] = { status: 200, body: { tracks: [D], playlists: [] } };
+  const badge = viewRoot.querySelector(".filters-btn")!;
+  badge.focus();
+  badge.click();
+  await drawn();
+  const opened = doc.querySelector("#overlays #fsheet") !== null;
+  doc.querySelectorAll("#overlays #f-mark button").find((b) => b.textContent === "Liked")!.click();
+  doc.querySelector("#overlays #f-apply")!.click();
+  await drawn();
+  assertEquals(
+    [opened, doc.querySelector("#overlays #fsheet"), (store.f.lib as { mark: string }).mark, names(), node.sent.map((s) => s.path), badge.querySelector(".badge")?.textContent, doc.activeElement === badge],
+    [true, null, "liked", ["Red"], [path], "1", true],
+  );
+});
+
 test("Home's search link (#/library/tracks?focus) puts the focus in the bar's field once its frames are drawn, with no timer", async () => {
   await go("#/library/tracks?focus");
   assertEquals([input().getAttribute("placeholder"), doc.activeElement === input()], ["Filter 4 tracks", true]);

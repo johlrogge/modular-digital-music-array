@@ -39,6 +39,7 @@ export const relativeKey = (f) => (f.steps ? reachSuffix(f.steps, f.shape, f.jum
 export const BOTH = "both";
 export const BEFORE = "before";
 export const AFTER = "after";
+/** The sides as the sheet offers them: [value, label]. @type {readonly (readonly [string, string])[]} */
 export const SIDES = [[BOTH, "Both"], [BEFORE, "Track before"], [AFTER, "Track after"]];
 
 /**

@@ -123,48 +123,6 @@
   </div>
 </div>
 
-<!-- Filters sheet -->
-<div class="sheet-scrim" id="f-scrim"></div>
-<div class="sheet" id="fsheet" role="dialog" aria-modal="true" aria-labelledby="f-h">
-  <div class="grab" aria-hidden="true"></div>
-  <header><h2 id="f-h">Filters</h2><button class="icon-btn" data-close-filters aria-label="Close"><svg class="i"><use href="#i-close"/></svg></button></header>
-  <div class="q-scroll" style="padding:0 var(--s-5) var(--s-4)">
-    <div class="fgroup" style="margin-top:0" role="group" aria-labelledby="f-side-h" id="f-side-group" hidden><span class="kicker" id="f-side-h">Neighbours</span>
-      <div class="seg" role="group" aria-label="Neighbours" id="f-side"><button aria-pressed="true" data-side="both">Both</button><button aria-pressed="false" data-side="before">Track before</button><button aria-pressed="false" data-side="after">Track after</button></div>
-    </div>
-    <div class="fgroup" role="group" aria-labelledby="f-bpm-h"><span class="kicker" id="f-bpm-h">Tempo · BPM</span>
-      <div class="seg" role="group" aria-label="Tempo centre" id="f-bmode" hidden style="margin-bottom:var(--s-2)"><button aria-pressed="true" data-mode="fixed">Fixed</button><button aria-pressed="false" data-mode="cursor">From cursor</button></div>
-      <div id="f-braw" class="hint" hidden><span id="f-braw-text"></span><button class="btn ghost" id="f-braw-replace">Replace</button></div>
-      <div class="range2">
-        <label class="field" id="f-bc-field">Around<input id="f-bc" class="num" inputmode="decimal" placeholder="122" maxlength="6"></label>
-        <span class="num" id="f-bc-pm" style="padding-bottom:12px;color:var(--text-3)">±</span>
-        <label class="field">Tolerance<input id="f-bt" class="num" inputmode="decimal" placeholder="5" maxlength="5"></label>
-      </div>
-      <div class="seg" role="group" aria-label="Tolerance unit" id="f-bu" style="margin-top:var(--s-2)"><button aria-pressed="true" data-unit="bpm">BPM</button><button aria-pressed="false" data-unit="%">%</button></div>
-      <div class="chips" style="margin-top:var(--s-3)" id="f-bpm-presets"></div>
-    </div>
-    <div class="fgroup" role="group" aria-labelledby="f-energy-h"><span class="kicker" id="f-energy-h">Energy · 1–10</span>
-      <div class="range2">
-        <label class="field">From<input id="f-emin" class="num" inputmode="numeric" placeholder="1" maxlength="2"></label>
-        <span class="num" style="padding-bottom:12px;color:var(--text-3)">—</span>
-        <label class="field">To<input id="f-emax" class="num" inputmode="numeric" placeholder="10" maxlength="2"></label>
-      </div>
-    </div>
-    <div class="fgroup"><span class="kicker">Key</span>
-      <div class="seg" role="group" aria-label="Key centre" id="f-kmode" hidden style="margin-bottom:var(--s-2)"><button aria-pressed="true" data-mode="fixed">Fixed</button><button aria-pressed="false" data-mode="cursor">From cursor</button></div>
-      <div class="keys" id="f-keys"></div>
-      <span class="kicker" style="display:block;margin-top:var(--s-3)">Keys that mix well · steps</span>
-      <div class="seg" role="group" aria-label="Steps" id="f-steps"><button aria-pressed="false" data-steps="0">Off</button><button aria-pressed="false" data-steps="1">1</button><button aria-pressed="false" data-steps="2">2</button><button aria-pressed="false" data-steps="3">3</button></div>
-      <div class="seg" role="group" aria-label="Shape" id="f-shape" style="margin-top:var(--s-2)"><button aria-pressed="false" data-shape="straight">Straight</button><button aria-pressed="false" data-shape="any">Any path</button></div>
-      <label class="radio" style="padding:0;border:0;margin-top:var(--s-2)"><input type="checkbox" id="f-jump"><span class="ttl">+ Power jump<small style="display:block;color:var(--text-3);font-size:var(--fs-xs)">Also seven steps up the wheel: one semitone higher</small></span></label>
-    </div>
-    <div class="fgroup"><span class="kicker">Added</span><div class="chips" id="f-added"></div></div>
-    <div class="fgroup"><span class="kicker">Mark</span><div class="chips" id="f-mark"></div></div>
-    <div class="fgroup"><span class="kicker">Analysis</span><div class="chips" id="f-unanalysed"></div></div>
-  </div>
-  <div class="foot"><button class="btn ghost" id="f-reset">Reset</button><button class="btn primary" id="f-apply">Show results</button></div>
-</div>
-
 <div class="vh" id="nav-live" role="status" aria-live="polite"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"><span id="toast-msg"></span><button id="toast-act" hidden>Undo</button></div>
 <div id="overlays"></div>

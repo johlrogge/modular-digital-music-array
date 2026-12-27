@@ -176,7 +176,7 @@ const sameCounts = (a: Counts | null, b: Counts | null) => a === b || (!!a && !!
 
 /** The tabs: a segmented control, the current tab pressed, each with its count while narrowed. */
 export function tabsView(s: TabsState): View<TabsAction>[] {
-  const tabs = segmentedView<TabsAction, Tab>("Library", TABS, s.tab, (tab) => ({ type: "tab", tab }), s.counts);
+  const tabs = segmentedView<TabsAction, Tab>("Library", TABS, s.tab, (tab) => ({ type: "tab", tab }), { counts: s.counts });
   return [viewsOf<TabsAction>()("div", { class: "seg-scroll" }, tabs)];
 }
 

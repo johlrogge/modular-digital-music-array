@@ -120,7 +120,7 @@ export function icon(id, cls) {
  * page: a text field, a menu, a sheet or a dialog.
  */
 export function typing(a = document.activeElement) {
-  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,#fsheet,#confirm"));
+  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,[data-layer-sheet],#confirm"));
 }
 
 /** A section heading's count: <span class="kicker">07</span>. */
@@ -386,13 +386,19 @@ export function openMenu(anchor, items, head, opts = {}) {
 /** Close the open menu, if any. */
 export const closeMenu = () => overlays.closeMenu();
 
+/**
+ * Open a sheet (overlays.ts SheetAsk: a modal with a state of its own, as narrow.js's filters sheet) in
+ * place of any open one, under every confirm and menu. Returns { tell(msg), isOpen() } for that sheet.
+ */
+export const openSheet = (sheet) => overlays.sheet(sheet);
+
 /* ============================================================ init */
 
 /**
  * Read the key notation and start the overlay layer (the confirms and the menu). app.js calls it
  * first, before every feature module's init(): the layer's capture-phase Esc handler must be the
- * first one registered, so that Esc closes the topmost overlay (the menu, then the top confirm) and
- * the player or sheet behind it stays.
+ * first one registered, so that Esc closes the topmost overlay (the menu, then the top confirm, then
+ * the sheet) and the player behind it stays.
  */
 export function init() {
   keyNotation = keyNotationPref.read();

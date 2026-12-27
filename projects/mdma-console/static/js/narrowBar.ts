@@ -8,8 +8,8 @@
 // toasts once per query. What the bar shows (`shown`) is replaced only when it changes, and drawn through
 // utsikt's memo: an answer, which changes only the count, draws nothing in the bar. The text field and the
 // chips are kept by the renderer across a draw, so the focus stays on them; a chip removed hands the
-// focus to its neighbour (the renderer's refocus). The match cache, the persistence and the filters sheet
-// stay narrow.js's.
+// focus to its neighbour (the renderer's refocus). The match cache and the persistence stay narrow.js's;
+// the filters sheet is filtersSheet.ts, which narrow.js opens from the Filters button.
 import type { Step } from "./ui/app.js";
 import { type Element, memo, type View, viewsOf } from "./ui/view.js";
 import { BPM_DEFAULT_TOLERANCE, bpmChip, filterGroups, isNarrowedBy, keyFromCursor, markLabel, RANGES, rangeOn, reachLabel } from "./logic.js";

@@ -40,10 +40,7 @@ const { paneNote, rowPane, sortedHashes } = await import("../static/js/rowPane.t
 type PaneTrack = import("../static/js/rowPane.ts").PaneTrack;
 const narrow = await import("../static/js/narrow.js");
 core.init();
-// As app.js: narrow.js empties its answers on "tracks" and "marks" before any page hears them. Its filter
-// sheet is given the fields it wires.
-for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
-doc.body.append(doc.el("button", { "data-close-filters": "" }));
+// As app.js: narrow.js empties its answers on "tracks" and "marks" before any page hears them.
 narrow.init();
 lists.init();
 views.init();
@@ -539,6 +536,33 @@ test("a narrowed pane asks the bar again on a marks event: its answer may hang o
   await core.actions.unmark(B, "Charlie", "liked");
   await drawn();
   assertEquals(node.sent.filter((s) => s.method === "GET").map((s) => s.path), ["/api/tracks/match?q=markreask"]);
+});
+
+test("on Marked, an album, an artist and a playlist the bar's Filters button opens the sheet; Show results keeps the page's filters and narrows its rows, the focus back on the button (#262 S5.3b)", async () => {
+  node.answers["GET /api/playlists/Mix"] = { status: 200, body: MIX };
+  node.answers["GET /api/tracks/match?unanalysed=true"] = { status: 200, body: [A] };
+  const seen: unknown[] = [];
+  for (const [to, key] of [["#/marked", "marked"], ["#/album/Album", "album"], ["#/artist/Artist", "artist"], ["#/playlist/Mix", "playlist"]]) {
+    await go(to);
+    const badge = viewRoot.querySelector(".filters-btn")!;
+    badge.focus();
+    badge.click();
+    await drawn();
+    const opened = doc.querySelector("#overlays #fsheet") !== null;
+    doc.querySelectorAll("#overlays #f-unanalysed button").find((b) => b.textContent === "Unanalysed (no beat grid)")!.click();
+    doc.querySelector("#overlays #f-apply")!.click();
+    await drawn();
+    seen.push([
+      key,
+      opened,
+      doc.querySelector("#overlays #fsheet"),
+      (store.f[key] as { unanalysed: boolean }).unanalysed,
+      rows().length > 0 && rows().every(([, h]) => h === A),
+      viewRoot.querySelector(".filters-btn .badge")?.textContent,
+      doc.activeElement === viewRoot.querySelector(".filters-btn"),
+    ]);
+  }
+  assertEquals(seen, ["marked", "album", "artist", "playlist"].map((key) => [key, true, null, true, true, "1", true]));
 });
 
 test("a marks event asks a narrowed Tracks tab again through its bar (#262 S5.3a), and the field keeps its node, the focus and its words", async () => {

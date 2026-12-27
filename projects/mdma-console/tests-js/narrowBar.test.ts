@@ -34,9 +34,6 @@ const bar = await import("../static/js/narrowBar.ts");
 const { relativeChips } = await import("../static/js/relativeLogic.js");
 const { FROM_CURSOR } = await import("../static/js/logic.js");
 core.init();
-// narrow.js's sheet is given the fields it wires.
-for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
-doc.body.append(doc.el("button", { "data-close-filters": "" }), doc.el("div", { id: "fsheet" }));
 narrow.init();
 await settle();
 const migrated = { f: JSON.parse(JSON.stringify(core.store.f)), v2: sessionStorage.getItem("mdma-f.v2") };

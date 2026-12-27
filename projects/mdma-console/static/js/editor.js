@@ -30,7 +30,7 @@ import { releaseTimeline, withTimeline } from "./timeline.js";
 import { fracOf, spanMs } from "./waveformDraw.js";
 
 const SETTLED_MS = 0.5; // a drawn playhead this near a frozen prediction has settled: no more frames
-const BEHIND ="#app, #player, #fsheet"; // what the editor covers: inert while it is open (menus, confirm and toast stay live)
+const BEHIND ="#app, #player"; // what the editor covers: inert while it is open (the overlay layer, with the filters sheet, and the toast stay live)
 
 const zoomPref = pref(browserStorage, "mdma-editor-zoom", ZOOMS.map(String), String(DEFAULT_ZOOM)); // seconds visible, per device
 
