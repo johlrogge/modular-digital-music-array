@@ -3,14 +3,20 @@
 // effects every list shares (the menu, the queue and mark requests, the preview, the editor, keeping
 // the widths, the sort) with their runner. Up next's panels and view (upNext.ts), Recently played
 // (recentlyPlayed.ts) and the pages' lists (rowPane.ts: the library's Tracks tab, Marked, an album, an artist,
-// a playlist) are roots of it, and so is the workbench's library pane (workbenchRows.ts, #274 S4.2).
+// a playlist) are roots of it, and so are the workbench's two panes (workbenchRows.ts, #274 S4.2, S4.3).
 //
 // A preview list (ListKind.previews, the workbench's panes) previews where another list opens: a click on
 // a row, P, and Shift+Up/Down, which previews the next track row and takes the focus there (`preview-step`).
 // Space on one of its rows is the page's play/pause (player.js reads `data-previews`), and PageUp and
 // PageDown are the preview timeline's (timeline.js), never a page of rows. A list may draw one tool button
-// first in each row's actions cell (ListKind.tool: the library pane's Add); a click on it is the owner's
-// `tool` effect.
+// first in each row's actions cell (ListKind.tool: the library pane's Add, the playlist pane's Remove); a
+// click on it is the owner's `tool` effect, and so is Delete or Backspace when the tool takes it (Tool.key).
+// A tool on lines (Tool.lines) is drawn on the unavailable lines too, which then take the focus.
+//
+// Esc on any row lets go of it (`blur`: the focus leaves the row). An owner may feed its list an insertion
+// cursor (`insertion`, the workbench's, ADR-062 §2), drawn as a marker on the li of the first row shown at
+// its gap or after it, else below the last row shown; and put the Tab stop on a row by its index after an
+// edit (`focus-at`), with the focus or without it (OwnerAction: no view gives them).
 //
 // A sorted list (Order "sorted") is given its items in the store's sort by its owner, and draws a header
 // whose labels sort (columnHead.ts): a click gives the `sort` effect, which sorts the store (the world's
@@ -282,6 +288,11 @@ export interface ListState extends ListSource {
   /** A drag of a row to a new place, on its handle. */
   readonly drag: Drag | null;
   /**
+   * Where the owner's insertion cursor is (the workbench's, ADR-062 §2), drawn as a marker on the rows: a gap
+   * in the items (gap i is before item i), "end" after the last, or null for none (every other list).
+   */
+  readonly insertion: Insertion;
+  /**
    * The drawn rows, worked out from the rest by the update (rowsOf): a row is the same object as in the
    * state before unless something it shows changed, so the draw skips it (trackRow's memo).
    */
@@ -319,7 +330,19 @@ export type ListBaseAction =
 /** A new narrowing of the list: the view's, never a panel's. */
 export type NarrowAction = { readonly type: "narrowed"; readonly narrow: Narrow };
 
-/** Everything the model takes: the base actions, the header's (a sorted list's sort among them), and a narrowing. */
+/** A gap of the items an owner's insertion cursor is at (ListState.insertion): before item i, after the last, or none. */
+export type Insertion = number | "end" | null;
+
+/**
+ * What only a page's own list is fed by its owner, never a panel's: its insertion cursor (`insertion`), and
+ * the Tab stop put on the first row the narrowing shows that takes the focus at index `at` or after it, else
+ * on the last one, after an edit (`focus-at`); with `ask`, that row takes the focus too.
+ */
+export type OwnerAction =
+  | { readonly type: "insertion"; readonly at: Insertion }
+  | { readonly type: "focus-at"; readonly at: number; readonly ask: boolean };
+
+/** What the model takes from its views: the base actions, the header's (a sorted list's sort among them), and a narrowing; its update takes an owner's too (OwnerAction). */
 export type ListAction = ListBaseAction | ColAct | SortAct | NarrowAction;
 
 /** What a list asks of the world, and what it asks its owner to do (`moved`, `quick`, `tool`). */
@@ -339,7 +362,9 @@ export type ListEffect<A = ListBaseAction> =
   /** The owner's: a swipe committed the quick action of the row `key`, at `at` (ListKind.quick.does "owner"). */
   | { readonly type: "quick"; readonly key: RowKey; readonly at: number }
   /** The owner's: the tool button (ListKind.tool) of the row `key`, at `at`, was pressed. */
-  | { readonly type: "tool"; readonly key: RowKey; readonly at: number };
+  | { readonly type: "tool"; readonly key: RowKey; readonly at: number }
+  /** Esc on the row `key`: whatever in it has the focus lets go of it. */
+  | { readonly type: "blur"; readonly key: RowKey };
 
 /**
  * The list of `source`, drawn as `kind`, with the widths the user left its columns at, its rows as high
@@ -368,6 +393,7 @@ export function listInitial(source: ListSource, widths: Readonly<Record<string, 
     swipe: null,
     settling: false,
     drag: null,
+    insertion: null,
   });
   return derived({ ...state, rows: [], ctx: listOf(state, null) }, null, true);
 }
@@ -502,7 +528,7 @@ export function moveEntries(items: readonly ListItem[], at: number, allowed: boo
  * What `action` makes of `state`, with the drawn rows and the list worked out again for the new state:
  * each row the same object as before unless what it shows changed.
  */
-export function listUpdate<S extends ListState>(state: S, action: ListAction): Step<S, ListEffect> {
+export function listUpdate<S extends ListState>(state: S, action: ListAction | OwnerAction): Step<S, ListEffect> {
   const step = act(state, action);
   if (step.state === state) return step;
   // A sync may bring a new catalogue copy of any drawn track: every drawn row is worked out from it again.
@@ -542,8 +568,8 @@ function endOf(s: Pick<ListState, "kind" | "now">, item: ListItem): string {
   return playedText({ playedAt: item.playedAt }, s.now);
 }
 
-/** Whether the row of `item` takes the focus (trackRow.ts focusable): a track's, or an unavailable line with an end cell. */
-const takesFocus = (s: Pick<ListState, "kind" | "now">, item: ListItem) => focusable({ kind: hashOf(item) === null ? "unavailable" : "track", end: endOf(s, item) });
+/** Whether the row of `item` takes the focus (trackRow.ts focusable): a track's, or an unavailable line with an end cell or the list's tool. */
+const takesFocus = (s: Pick<ListState, "kind" | "now">, item: ListItem) => focusable({ kind: hashOf(item) === null ? "unavailable" : "track", end: endOf(s, item) }, s.kind);
 
 /**
  * The rows `s` draws, from the rows of `was`, the state before. `fresh`: worked out from the tracks and the
@@ -572,7 +598,7 @@ function rowsOf(s: ListState, was: ListState | null, fresh: boolean): readonly R
   });
   const prev = was?.rows ?? [];
   if (!fresh && was && was.keys === keys && was.places === s.places && was.coverFailed === s.coverFailed) {
-    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, s.places[i]!, stopAt(r.key, focusable(r))))));
+    return sameRows(prev, prev.map((r, i) => withMarks(r, marks(r.key, s.places[i]!, stopAt(r.key, focusable(r, s.kind))))));
   }
   const before = new Map(prev.map((r) => [r.key, r]));
   const rows = keys.map((key, i): RowIn => {
@@ -674,6 +700,53 @@ function previewStep<S extends ListState>(state: S, at: number, step: number): S
   return none(state);
 }
 
+/** The place of the first row the narrowing shows at index `at` or after it; `s.matched` when none is. */
+function placeFrom(s: Placed, at: number): number {
+  if (!s.matches) return Math.max(0, Math.min(at, s.matched));
+  let [lo, hi] = [0, s.matches.length];
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (s.matches[mid]! < at) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** The index in the items of the row keyed `key`, while the narrowing shows it; else -1. */
+export function atOfKey(s: Placed, key: RowKey): number {
+  const place = placeOfKey(s, key);
+  return place < 0 ? -1 : atOfPlace(s, place);
+}
+
+/** The index in the items of the first row the narrowing shows that takes the focus, drawn or not; null when none does. */
+export function firstStop(s: ListState): number | null {
+  const place = stopNear(s, 0, 1);
+  return place < 0 ? null : atOfPlace(s, place);
+}
+
+/**
+ * After an owner's edit: the Tab stop goes to the first row the narrowing shows that takes the focus at index `at`
+ * or after it, else to the last such row, drawn or not; with `ask`, it takes the focus too (a removed row's next,
+ * a moved row), else only the Tab stop moves (an add, while the focus is in another list).
+ */
+function focusAt<S extends ListState>(state: S, at: number, ask: boolean): Step<S, ListEffect> {
+  const from = placeFrom(state, at);
+  const to = from < state.matched ? stopNear(state, from, 1) : stopNear(state, state.matched - 1, -1);
+  if (to < 0) return none(state);
+  const key = keyAt(state.items, atOfPlace(state, to));
+  return none(ask ? { ...state, tabStop: key, stepped: key, asked: state.asked + 1 } : { ...state, tabStop: key, stepped: null });
+}
+
+/**
+ * Where the insertion marker is drawn (ListState.insertion): a line above the first row the narrowing shows at the
+ * gap or after it, else below the last row it shows; none without a cursor or rows.
+ */
+function insertMark(s: ListState): { readonly place: number; readonly side: "before" | "after" } | null {
+  if (s.insertion === null || !s.matched) return null;
+  const from = placeFrom(s, s.insertion === "end" ? s.items.length : s.insertion);
+  return from < s.matched ? { place: from, side: "before" } : { place: s.matched - 1, side: "after" };
+}
+
 type Narrowed = Pick<ListState, "items" | "narrow" | "matches" | "matched" | "seen">;
 
 /**
@@ -700,7 +773,7 @@ function rekeyed<S extends ListState>(state: S, next: S): Step<S, ListEffect> {
   return none(present(state.drag.key) && !narrowed(next) ? { ...next, swipe } : dragEnded({ ...next, swipe }));
 }
 
-function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEffect> {
+function act<S extends ListState>(state: S, action: ListAction | OwnerAction): Step<S, ListEffect> {
   // An action comes from a row, drawn or once drawn, or names one: its index in the items, or -1 when the narrowing shows none such.
   const atOf = (key: RowKey) => {
     const place = placeOfKey(state, key);
@@ -778,6 +851,10 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
     case "row-focus":
       // A click, or Tab: the Tab stop moves there, and no row carries a step's ask any more.
       return none(state.tabStop === action.key ? state : { ...state, tabStop: action.key, stepped: null });
+    case "insertion":
+      return none(state.insertion === action.at ? state : { ...state, insertion: action.at });
+    case "focus-at":
+      return focusAt(state, action.at, action.ask);
     case "row-step":
       return stepTo(state, action.key, action.by);
     case "row-cover-failed":
@@ -811,6 +888,14 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
     case "list-swipe-dropped":
       return none(state.swipe?.pointerId === action.pointerId ? { ...state, swipe: null } : state);
   }
+  // A line's tool and keys act on any line, an unavailable one too (Tool.lines).
+  if (action.type === "row-tool" || (action.type === "row-key" && action.act.type === "delete")) {
+    const at = atOf(action.key);
+    const tool = state.kind.tool;
+    const takes = action.type === "row-tool" || tool?.key === "Delete";
+    return at >= 0 && tool && takes ? doing(state, { type: "tool", key: action.key, at }) : none(state);
+  }
+  if (action.type === "row-key" && action.act.type === "let-go") return doing(state, { type: "blur", key: action.key });
   // The rest act on a row's track.
   const at = atOf(action.key);
   const track = at < 0 ? null : trackAt(state, state.items, at);
@@ -838,8 +923,6 @@ function act<S extends ListState>(state: S, action: ListAction): Step<S, ListEff
       return state.settling ? none({ ...state, settling: false }) : open();
     case "row-preview":
       return doing(state, { type: "preview", track });
-    case "row-tool":
-      return state.kind.tool ? doing(state, { type: "tool", key: action.key, at }) : none(state);
     case "row-quick":
       return queue(action.quick, true);
     case "row-like":
@@ -918,7 +1001,13 @@ export function listView<A extends Tagged>(s: ListState): View<A | ListAction> {
     if (!r) throw new Error("track list " + s.kind.listId + ": its window draws place " + place + ", which its update didn't");
     return r;
   };
-  const rows = windowed({ length: n, slice: (start) => [rowAt(start)] }, win, (r, place) => trackRow(r, s.ctx, { at: place + 1, of: n }), gap);
+  const mark = insertMark(s);
+  const rows = windowed(
+    { length: n, slice: (start) => [rowAt(start)] },
+    win,
+    (r, place) => trackRow(r, s.ctx, { at: place + 1, of: n, insert: mark?.place === place ? mark.side : null }),
+    gap,
+  );
   return v(
     "div",
     {
@@ -986,10 +1075,15 @@ export interface ListWorld {
  */
 type Drawn = Pick<ListState, "keys" | "ats">;
 
+/** The li drawn in `box` for `key`, found by the index the last draw (`drawn`) gave it; null when it drew none. */
+function drawnLi(box: HTMLElement, drawn: Drawn | null, key: RowKey): HTMLElement | null {
+  const i = drawn ? drawn.keys.indexOf(key) : -1;
+  return i < 0 ? null : box.querySelector<HTMLElement>('li[data-at="' + drawn!.ats[i] + '"]');
+}
+
 /** The row drawn in `box` for `key`, and its menu button: found by the index the last draw (`drawn`) gave it. */
 function drawnRow(box: HTMLElement, drawn: Drawn | null, key: RowKey): { row: HTMLElement; more: HTMLElement } {
-  const i = drawn ? drawn.keys.indexOf(key) : -1;
-  const li = i < 0 ? null : box.querySelector<HTMLElement>('li[data-at="' + drawn!.ats[i] + '"]');
+  const li = drawnLi(box, drawn, key);
   const row = li?.querySelector<HTMLElement>(".trow[data-mid]");
   const more = row?.querySelector<HTMLElement>('button[aria-haspopup="menu"]');
   if (!row || !more) throw new Error("track list: no row drawn for " + key);
@@ -1050,6 +1144,13 @@ export function runListEffect<A>(e: ListEffect<A>, at: At<A>): void {
     case "sort":
       world.sort(e.by);
       break;
+    case "blur": {
+      // The row, or a button in it, lets go of the focus; one the focus already left keeps what has it now.
+      const li = drawnLi(box, drawn, e.key);
+      const active = world.doc.activeElement as unknown as HTMLElement | null;
+      if (li && active && li.contains(active)) active.blur();
+      break;
+    }
     case "moved":
     case "quick":
     case "tool":

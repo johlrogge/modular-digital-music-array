@@ -335,26 +335,29 @@ const REPEAT = { type: "repeat" };
 /**
  * What a key does to a track row, from the key's fields alone: one rule for lists.js's DOM rows and trackRow.ts's.
  * ctx: place (keyPlace), previews (a preview row), reorder (it can be moved now: its index `at`, and whether it is the
- * list's `last` row; null while it can't), macros (the node's macro marks).
+ * list's `last` row; null while it can't), macros (the node's macro marks), deletes (Delete and Backspace are the
+ * row's tool: the workbench's Remove).
  * Null when it is not the row's key; otherwise the row takes it (its default is stopped), and:
  * "move" (Alt+Up/Down, to the index a step away; with no room there, as on the first row's Alt+Up, the key is
- * not the row's and the browser keeps it), "play-now" (Shift+Enter), "open" (Enter,
+ * not the row's and the browser keeps it), a line's keys (lineKeyAction: "let-go", "delete"), "play-now" (Shift+Enter), "open" (Enter,
  * Space but on a preview row, where Space is the page's play/pause), "preview" (P), "edit" (E), "preview-step"
  * (Shift+Up/Down on a preview row, step), "queue" (Shift+N / Shift+L, which), "mark" (M, Shift+1..9), or "repeat":
  * a held key that plays, previews, edits or marks, which does nothing again. A held Shift+N is not taken: each
  * queue request adds the track again.
- * @typedef {{ type: "move", to: number } | { type: "preview-step", step: number } | { type: "play-now" | "open" | "preview" | "edit" | "repeat" } | { type: "queue", which: "next" | "last" } | { type: "mark", mark: string }} RowKeyAct
+ * @typedef {{ type: "move", to: number } | { type: "preview-step", step: number } | { type: "play-now" | "open" | "preview" | "edit" | "repeat" } | { type: "queue", which: "next" | "last" } | { type: "mark", mark: string } | LineKeyAct} RowKeyAct
  * @param {import("./keys.js").KeyLike & { repeat?: boolean }} e
- * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: { at: number, last: boolean } | null, macros?: readonly string[] }} ctx
+ * @param {{ place: "row" | "control" | "outside", previews?: boolean, reorder?: { at: number, last: boolean } | null, macros?: readonly string[], deletes?: boolean }} ctx
  * @returns {RowKeyAct | null}
  */
-export function rowKeyAction(e, { place, previews = false, reorder = null, macros = [] }) {
+export function rowKeyAction(e, { place, previews = false, reorder = null, macros = [], deletes = false }) {
   if (!ownsKey(place, e.key)) return null;
   const step = reorder ? MOVE_STEP[chord(e)] : undefined;
   if (step) {
     const to = stepTarget(reorder, step);
     return to === null ? null : { type: "move", to };
   }
+  const line = lineKeyAction(e, { place, deletes });
+  if (line) return line;
   if (!noModifiers(e)) return null;
   const once = (act) => (e.repeat ? REPEAT : act);
   if (e.key === "Enter" && enterAction(e.shiftKey) === "play-now") return once({ type: "play-now" });
@@ -367,6 +370,24 @@ export function rowKeyAction(e, { place, previews = false, reorder = null, macro
   const mark = markKeyAction(e, macros);
   return mark ? once({ type: "mark", mark }) : null;
 }
+
+/**
+ * What a key does to any line of a list, a track's or an unavailable one, from the key's fields alone: Esc lets
+ * go of the line ("let-go": the focus leaves it), and with `deletes` Delete or Backspace is its tool ("delete": the
+ * workbench's Remove). Neither with a modifier, Shift included. Null for any other key, and for one not the line's.
+ * @typedef {{ type: "let-go" | "delete" }} LineKeyAct
+ * @param {import("./keys.js").KeyLike} e
+ * @param {{ place: "row" | "control" | "outside", deletes?: boolean }} ctx
+ * @returns {LineKeyAct | null}
+ */
+export function lineKeyAction(e, { place, deletes = false }) {
+  if (!ownsKey(place, e.key) || !noModifiers(e) || e.shiftKey) return null;
+  if (e.key === "Escape") return { type: "let-go" };
+  return deletes && (e.key === "Delete" || e.key === "Backspace") ? { type: "delete" } : null;
+}
+
+/** What a row whose tool takes Delete answers to besides its other keys (aria-keyshortcuts). */
+export const DELETE_KEYS = "Delete Backspace";
 
 /**
  * What a key does to a focused row's queue: "next" for Shift+N, "last" for Shift+L, else null. A bare
@@ -595,7 +616,8 @@ function resolvedRow(t, opts, index) {
   row.addEventListener("keydown", (e) => {
     // rowKeyAction decides (trackRow.ts asks it too); a move is trackList.js's (its reorder), not this handler's.
     const key = rowKeyAction(e, { place: keyPlace(e.target, row), previews: !!activate, reorder: null, macros: store.macros });
-    if (!key) return;
+    // Esc on a DOM row is rowNav's: it lets go of whatever in the row has the focus.
+    if (!key || key.type === "let-go") return;
     e.preventDefault();
     switch (key.type) {
       case "play-now":
