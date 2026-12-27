@@ -42,9 +42,9 @@ export interface Place {
 
 /**
  * The rows, as each build draws them; both are the same markup, so one selector reads both:
- * - `dom`, today's (develop): views.js viewLibrary → trackList.js trackList → lists.js pagedList,
- *   whose `ul.trows` holds one `<li data-at>` per row, each with a `.trow[data-mid]` (lists.js trackRow),
- *   60 at a time;
+ * - `dom`, before #274 S3.3: views.js viewLibrary → trackList.js trackList → lists.js pagedList (both
+ *   deleted in S4.4), whose `ul.trows` held one `<li data-at>` per row, each with a `.trow[data-mid]`
+ *   (lists.js trackRow), 60 at a time;
  * - `utsikt`, S3.3's: trackListView.ts, its windowed `ul.trows` of trackRow.ts rows, the same
  *   `li[data-at]` and `.trow[data-mid]`, only the rows on screen drawn.
  */
@@ -58,11 +58,11 @@ export const PLACE: Place = {
   region: "#view",
   rows: "#view ul.trows",
   row: "li[data-at] .trow[data-mid]",
-  // The title column's sort button: trackList.js draws `.th[data-col=title] button[data-sort]`, and
-  // columnHead.ts (brief D) the same `data-col` and `data-sort`.
+  // The title column's sort button: columnHead.ts draws `.th[data-col=title] button[data-sort]`, as the
+  // DOM header did.
   sort: '#view [data-col="title"] button[data-sort]',
-  // A row's heart: lists.js trackRow's `button.heart-btn`, `on` while the track is liked (its
-  // `_msync` repaints it in place on a "marks" event), and trackRow.ts's the same.
+  // A row's heart: trackRow.ts's `button.heart-btn`, `on` while the track is liked, drawn again in place on a
+  // "marks" event, as lists.js's DOM row's was.
   heart: ".heart-btn",
 };
 

@@ -69,7 +69,7 @@ function test(name: string, fn: () => void | Promise<void>): void {
 }
 
 /** The row of the panel at queue index `at`. */
-const rowAt = (at: number) => lists.rowAt(panel, at) as El | null;
+const rowAt = (at: number) => panel.querySelector('li[data-at="' + at + '"] .trow') as El | null;
 const active = () => doc.activeElement as El | null;
 const toastText = () => doc.querySelector("#toast-msg")!.textContent;
 
@@ -349,20 +349,6 @@ test("the panel's list draws the rows its height shows and 4 beyond, the count u
     doc.resize(ul, { width: 0, height: 0 });
     doc.animate();
     queued([]);
-  }
-});
-
-test("a DOM list leaves PageUp and PageDown to the browser, to scroll: rowNav steps on none of them", () => {
-  const rows = [0, 1, 2].map((i) => doc.el("div", { class: "trow", tabindex: i ? "-1" : "0" }));
-  const list = doc.el("ul", { class: "trows" }, ...rows.map((r) => doc.el("li", {}, r)));
-  doc.body.append(list);
-  try {
-    rows[0]!.focus();
-    const keys = ["PageDown", "PageUp"].map((key) => doc.press(key).defaultPrevented);
-    const end = doc.press("End").defaultPrevented; // the keys it does take
-    assertEquals([keys, end, doc.activeElement === rows[2]], [[false, false], true, true]);
-  } finally {
-    list.remove();
   }
 });
 
@@ -791,24 +777,64 @@ test("a mouse press after a touch swipe ends it: the click opens the menu, a mou
   });
 });
 
-test("the panel's Tab stop is the row's own: lists.js writes no tabindex or _rove on it, and j from the bare page enters at it", () => {
+test("the panel's Tab stop is the row's own, drawn from its state, and j from the bare page enters at it at the draw", () => {
   queued([A, B, C]);
-  const ul = panel.querySelector("ul.trows")!;
   const tabs = () => panel.querySelectorAll(".trow").map((r) => r.getAttribute("tabindex"));
   const drawn = tabs();
   rowAt(2)!.focus();
-  const unwritten = [tabs(), "_rove" in ul]; // before the draw the focus asks for: lists.js wrote nothing
+  const unwritten = tabs(); // before the draw the focus asks for: nothing wrote on the rows
   doc.animate();
-  assertEquals([unwritten, tabs()], [[drawn, false], ["-1", "-1", "0"]]);
+  assertEquals([unwritten, tabs()], [drawn, ["-1", "-1", "0"]]);
   doc.activeElement = null;
-  doc.press("j");
-  assertEquals(active() === rowAt(2), true);
+  const e = doc.press("j");
+  const atKey = [e.defaultPrevented, active()];
+  doc.animate();
+  assertEquals([atKey, active() === rowAt(2)], [[true, null], true]);
   doc.activeElement = null;
 });
 
-// Focus from the state (#274, S2.2): a row key gives an action, utsikt stops its default (so lists.js's
-// rowNav leaves it), and the draw focuses the row the state names, scrolling it into view: one focus and
-// one scroll, both at the draw, none at the key.
+// From the bare page (#274 S4.4): j and k enter the list at its Tab stop, g at its first row, G at its last,
+// through the registry of mounted lists (rowWorld.js) and the list's own state: the focus comes at the draw.
+const BARE_KEYS: [string, { shiftKey?: boolean }, number][] = [["j", {}, 1], ["k", {}, 1], ["J", {}, 1], ["g", {}, 0], ["G", { shiftKey: true }, 2]];
+for (const [key, held, to] of BARE_KEYS) {
+  test(key + " from the bare page enters the panel at row " + to + ", at the draw", () => {
+    queued([A, B, C]);
+    rowAt(1)!.focus(); // the Tab stop
+    doc.animate();
+    doc.activeElement = null;
+    const e = doc.press(key, held);
+    doc.animate();
+    assertEquals([e.defaultPrevented, active() === rowAt(to)], [true, true]);
+    doc.activeElement = null;
+  });
+}
+
+test("from the bare page, a key with a modifier, Shift on j, the arrows and Home are left to the browser, and so is j while something has the focus", () => {
+  queued([A, B, C]);
+  for (const [key, held] of [["j", { ctrlKey: true }], ["g", { altKey: true }], ["j", { shiftKey: true }], ["ArrowDown", {}], ["Home", {}]] as const) {
+    doc.activeElement = null;
+    const e = doc.press(key, held);
+    doc.animate();
+    assertEquals([key, held, e.defaultPrevented, active()], [key, held, false, null]);
+  }
+  clearButton.focus();
+  const e = doc.press("j");
+  doc.animate();
+  assertEquals([e.defaultPrevented, active() === clearButton], [false, true]);
+  doc.activeElement = null;
+});
+
+test("an empty panel has no row to enter: j from the bare page is left to the browser", () => {
+  queued([]);
+  doc.activeElement = null;
+  const e = doc.press("j");
+  doc.animate();
+  assertEquals([e.defaultPrevented, active()], [false, null]);
+});
+
+// Focus from the state (#274, S2.2): a row key gives an action, utsikt stops its default, and the draw
+// focuses the row the state names, scrolling it into view: one focus and one scroll, both at the draw,
+// none at the key.
 const KEY_STEPS: [string, { shiftKey?: boolean }, number, number][] = [
   ["ArrowDown", {}, 0, 1],
   ["j", {}, 0, 1],

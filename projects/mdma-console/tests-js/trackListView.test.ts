@@ -124,6 +124,61 @@ Deno.test("a key's step goes past the unavailable lines, and End and Home go to 
   assertEquals(after(s, { type: "row-open", key: "~t2#0", anchor: "more" }).effects, []);
 });
 
+/* ------------------------------------------------------------ the bare page's keys (#274 S4.4) */
+
+Deno.test("a key on the bare page enters the list at its Tab stop, its first row or its last, past the lines, and asks for the focus", () => {
+  const s = after(listInitial(source(lines), {}, LINES, 16), { type: "row-focus", key: B + "#0" }).state;
+  const entered = (by: "stop" | "first" | "last", from = s) => {
+    const next = after(from, { type: "list-enter", by }).state;
+    return [next.tabStop, next.stepped, next.asked - from.asked];
+  };
+  assertEquals([entered("stop"), entered("first"), entered("last")], [[B + "#0", B + "#0", 1], [A + "#0", A + "#0", 1], [B + "#0", B + "#0", 1]]);
+  // With no Tab stop chosen yet, the first row that takes the focus is it.
+  const fresh = listInitial(source(lines), {}, LINES, 16);
+  assertEquals(entered("stop", fresh), [A + "#0", A + "#0", 1]);
+  // The row it enters at carries the ask, so the draw focuses it.
+  assertEquals(after(s, { type: "list-enter", by: "first" }).state.rows.find((r) => r.key === A + "#0")!.focusAsk, s.asked + 1);
+});
+
+Deno.test("a Tab stop the narrowing hides is not entered at: the first row it shows is; a list with no row that takes the focus is not entered", () => {
+  const s = after(listInitial(source(lines), {}, LINES, 16), { type: "row-focus", key: A + "#0" }, { type: "narrowed", narrow: { kind: "matched", set: new Set([B]), filters: 0 } }).state;
+  assertEquals(after(s, { type: "list-enter", by: "stop" }).state.tabStop, B + "#0");
+  const none = listInitial(source([{ token: "t1", reason: "Gone" }]), {}, LINES, 16);
+  assertEquals(after(none, { type: "list-enter", by: "first" }).state === none, true);
+});
+
+Deno.test("a mounted list is in the world's registry, whose enter gives it the bare page's key, until it stops", () => {
+  const doc = new Browser();
+  const box = doc.el("div");
+  doc.body.append(box);
+  const added: [unknown, (by: "stop" | "first" | "last") => void][] = [];
+  let dropped = 0;
+  const world = {
+    doc,
+    frames: { next: (f: () => void) => doc.frame(f), draw: (draw: () => void) => draw() },
+    report: (e: unknown) => {
+      throw e;
+    },
+    node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
+    storage: { get: () => null, set: () => {} },
+    remPx: () => 16,
+    sort: () => {},
+    lists: { add: (b: HTMLElement, enter: (by: "stop" | "first" | "last") => void) => (added.push([b, enter]), () => void dropped++) },
+  };
+  const app = { init: { state: listInitial(source(plays), {}, PLAYED, 16), effects: [] }, update: listUpdate, view: (s: ListState) => [listView<ListAction>(s)] };
+  const { stop } = mountList<ListState, ListAction, ListEffect>(box as unknown as HTMLElement, app, world, (effect) => effect);
+  doc.viewport.resize(600);
+  box.querySelector("ul.trows")!.rect = { x: 0, y: 0, width: 1000, height: 180 };
+  doc.tick();
+  const [b, enter] = added[0]!;
+  enter("last");
+  const last = box.querySelectorAll(".trow")[2]!;
+  const entered = [added.length, b === box, doc.activeElement === last];
+  stop();
+  stop();
+  assertEquals([entered, dropped], [[1, true, true], 1]);
+});
+
 Deno.test("a narrowing never matches an unavailable line", () => {
   const s = after(listInitial(source(lines), {}, LINES, 16), { type: "narrowed", narrow: { kind: "matched", set: new Set([A, B]), filters: 0 } }).state;
   assertEquals([s.rows.map((r) => r.key), s.matched], [[A + "#0", B + "#0"], 2]);
@@ -188,6 +243,7 @@ Deno.test("a primary menu entry reaches the menu as its primary item; the others
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
   };
   const box = doc.el("div");
   box.append(doc.el("li", { "data-at": "0" }, doc.el("div", { class: "trow", "data-mid": A }, doc.el("button", { "aria-haspopup": "menu" }))));
@@ -212,6 +268,7 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
   };
   const at = { box: doc.el("div") as unknown as HTMLElement, drawn: null, world, listId: "history", act: () => {} };
   runListEffect({ type: "moved", expect: [A, B], from: 0, to: 1 }, at);
@@ -314,6 +371,7 @@ Deno.test("the blur effect takes the focus from what has it in the row, and leav
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
   };
   const at = { box: box as unknown as HTMLElement, drawn: { keys: ["~t0#0", A + "#0"], ats: [1, 2] }, world, listId: "wb-pl", act: () => {} };
   button.focus();
@@ -339,6 +397,7 @@ function inPage(n: number) {
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
   };
   const many: ListItem[] = Array.from({ length: n }, (_, i) => (i % 2 ? A : B));
   const app = { init: { state: listInitial(source(many), {}, PLAYED, 16), effects: [] }, update: listUpdate, view: (s: ListState) => [listView<ListAction>(s)] };
@@ -393,6 +452,7 @@ Deno.test("a draw that throws partway is tried again by the next action, even on
     storage: { get: () => null, set: () => {} },
     remPx: () => 16,
     sort: () => {},
+    lists: { add: () => () => {} },
   };
   const create = doc.createElementNS.bind(doc);
   let fail = true;

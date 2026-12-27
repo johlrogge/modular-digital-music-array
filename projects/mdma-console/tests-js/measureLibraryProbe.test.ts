@@ -1,10 +1,10 @@
 /// <reference lib="deno.ns" />
-// The library measurement's probe (measure/libraryProbe.ts) in the console's own page: core.js,
-// lists.js, narrow.js and trackList.js's real DOM list on an in-memory page (fakeBrowser.ts, its
+// The library measurement's probe (measure/libraryProbe.ts) in the console's own page: core.js and
+// rowPane.ts's real pane (a root of trackListView.ts, windowed) on an in-memory page (fakeBrowser.ts, its
 // MutationObserver told of every change as a browser's is) behind a faked node, the gate and the
 // probe installed as the harness installs them. The library route here stands in for views.js
-// viewLibrary's Tracks tab: trackList.js's sortable list of the sorted catalogue, drawn again on
-// "tracks" and "sort", as narrowedView does. Time moves only by frames (measureFrames.ts), with
+// viewLibrary's Tracks tab: rowPane.ts's pane of the sorted catalogue under a bar that answers all,
+// asked again on "tracks" and "sort", as narrowedView is. Time moves only by frames (measureFrames.ts), with
 // timeouts that run once their time has come, so a settle's 5 s is 500 frames.
 //
 // The page's event stream is the console's own (core.js startSync) over a stream the test speaks
@@ -30,6 +30,8 @@ const g = globalThis as Any;
 const doc = new Browser();
 install(doc, { mutations: "recorded" });
 const time = pageTime(doc, { timers: true });
+// The window shows 800 px of the page: the pane, windowed, draws the rows it shows.
+doc.viewport.resize(800);
 const { frame, until } = time;
 g.ResizeObserver = class {
   observe() {}
@@ -58,9 +60,9 @@ g.history = { replaceState: (_s: unknown, _t: string, h: string) => void (hash =
 
 const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
-const { trackList } = await import("../static/js/trackList.js");
-const { setSort } = await import("../static/js/narrow.js");
-const { sortTracks, placeholderTrack } = await import("../static/js/logic.js");
+const { rowPane } = await import("../static/js/rowPane.ts");
+const { LIBRARY_KIND, NO_MATCHES_NOTE, NO_MUSIC_NOTE } = await import("../static/js/libraryTracks.ts");
+const { placeholderTrack } = await import("../static/js/logic.js");
 
 const HASHES = ["sha256:a", "sha256:b", "sha256:c", "sha256:d"];
 const TRACKS = HASHES.map((h, i) => ({ ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist", added: "2026-12-0" + (i + 1) + "T00:00:00Z", marks: [] as string[] }));
@@ -69,7 +71,7 @@ lists.init();
 /**
  * A windowed list's stand-in (utsikt's, static/js/ui/windowed.ts): `rows` rows of ROW_PX each, the
  * page scrolling, and only the rows of the viewport and OVERSCAN_PX around it drawn, again on every
- * scroll. Null: the DOM list, as views.js draws it today.
+ * scroll. Null: the library's pane, as views.js draws it.
  */
 let windowedRows: number | null = null;
 const ROW_PX = 50;
@@ -92,16 +94,14 @@ core.route("library/:tab?", (root: El) => {
     drawWindow();
     return;
   }
-  let list: { destroy(): void } | null = null;
-  const draw = () => {
-    list?.destroy();
-    box.innerHTML = "";
-    const sorted = sortTracks(core.catalogue(), core.store.sort.by, core.store.sort.dir);
-    list = trackList(box, sorted, { listId: "library", sortable: true, onSort: (by: string) => setSort(by), storage: { get: () => null, set() {} } });
-  };
-  draw();
-  core.onView("tracks", draw);
-  core.onView("sort", draw);
+  // The bar stands in for narrow.js's: no words and no filters, so its answer is all, given again when the
+  // catalogue or the sort is new, as narrowedView's is. The pane hears the player and the marks itself.
+  const bar = { el: doc.el("div") as unknown as HTMLElement, refresh: (): void => pane.answer({ kind: "all" }, { text: "", f: {}, nFilters: 0, narrowed: false }) };
+  const pane = rowPane({ kind: LIBRARY_KIND, rows: { order: "sorted" }, empty: { missing: () => NO_MUSIC_NOTE, none: NO_MATCHES_NOTE } }, () => bar);
+  box.append(pane.el as unknown as El);
+  bar.refresh();
+  core.onView("sort", () => bar.refresh());
+  return () => pane.dispose();
 });
 
 /** A server event stream the test speaks for: `say(event)` sends one, as the console's /player/events does. */
@@ -189,7 +189,7 @@ Deno.test("a mark goes through the console's own action to POST /api/marks, time
     const a = await until(probe.mark("sha256:c", "liked", true, true));
     assertEquals(node.posts().map((p) => p.body), [{ action: "mark", hashes: ["sha256:c"], mark: "liked" }]);
     assertEquals([a.ok, a.marks, a.changed, a.framed !== null, a.ms !== null && a.ms >= FRAME_MS], [true, ["liked"], true, true, true]);
-    // The row says so: lists.js repaints its heart in place (_msync), the change the sample watched.
+    // The row says so: its heart is drawn again in place (the root fed the marks), the change the sample watched.
     assertEquals(rowOf("sha256:c").querySelector('[aria-pressed="true"]') !== null, true);
     const b = await until(probe.mark("sha256:c", "liked", false, true));
     assertEquals([b.ok, b.marks, b.changed], [true, [], true]);

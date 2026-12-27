@@ -893,6 +893,33 @@ test("a new snapshot keeps the selection by index, clamped to the playlist's len
 
 /* After an add, and Undo and Redo. */
 
+test("from the bare page, j, g and G enter the pane the focus was last in, at its Tab stop, first and last rows; on a page just opened, the first pane", async () => {
+  await reopen([line(A), line(B), line(C)]);
+  const pane = () => (doc.activeElement as El | null)?.closest("section[data-pane]")?.getAttribute("data-pane") ?? null;
+  const libFirst = () => viewRoot.querySelector('[data-pane="lib"] li[data-at="0"] .trow');
+  doc.activeElement = null;
+  key("j");
+  await drawn();
+  const opened = [pane(), doc.activeElement === libFirst()];
+  plRow(B).focus();
+  await drawn();
+  doc.activeElement = null;
+  key("j");
+  await drawn();
+  const stop = doc.activeElement === plRow(B);
+  doc.activeElement = null;
+  key("G", { shiftKey: true });
+  await drawn();
+  const last = doc.activeElement === plRow(C);
+  libRow(C).focus();
+  await drawn();
+  doc.activeElement = null;
+  key("g");
+  await drawn();
+  assertEquals([opened, stop, last, pane(), doc.activeElement === libFirst()], [["lib", true], true, true, "lib", true]);
+  doc.activeElement = null;
+});
+
 test("after an add the inserted line is the playlist pane's Tab stop, and the focus stays in the library", async () => {
   appliesTo([line(A), line(B)], [line(A), line(C), line(B)]);
   plRow(A).focus();
@@ -945,6 +972,31 @@ test("Undo with the focus on a playlist line keeps the focus at that place, and 
   historyButtonEl("Undo").click(); // the focus stays at 1, on B now; the cursor is the one from before the move
   await drawn();
   assertEquals([moved, doc.activeElement === plRow(B), said(), marker()], ["Adding after “Charlie” (2 of 3)", true, ["Adding after “Charlie” (3 of 3)", "polite"], [["2", "ins-after"]]]);
+});
+
+test("Undo with the focus on the row of the line it lands on holds no focus event: Tab away and back onto that line moves the cursor", async () => {
+  const abc = [line(A), line(B), line(C)];
+  const acb = [line(A), line(C), line(B)];
+  await reopen(abc);
+  appliesTo(abc, acb);
+  plRow(C).focus();
+  key("ArrowUp", { altKey: true }); // C to 1: the cursor saved with the edit is after line 2
+  await drawn();
+  plRow(A).focus(); // A's row, at 0 before and after the Undo: its node stays, and its focus() gives no focus event
+  await drawn();
+  const a = plRow(A);
+  node.answers["POST /api/playlists/" + PLAYLIST + "/revert"] = { status: 200, body: { snapshot: { version: "v3", entries: abc }, previous: { version: "v2", entries: acb } } };
+  historyButtonEl("Undo").click();
+  await drawn();
+  const undone = [doc.activeElement === a, plRow(A) === a, said(), marker()];
+  libRow(A).focus();
+  plRow(A).focus();
+  await drawn();
+  assertEquals([undone, said(), marker()], [
+    [true, true, ["Adding after “Charlie” (3 of 3)", "polite"], [["2", "ins-after"]]],
+    ["Adding after “Alpha” (1 of 3)", "off"],
+    [["1", "ins-before"]],
+  ]);
 });
 
 /* A conflict. */

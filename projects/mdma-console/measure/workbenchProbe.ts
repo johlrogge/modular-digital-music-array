@@ -14,8 +14,8 @@
 // - End: an End keydown on the focused library row;
 // - cursor step: an ArrowDown keydown on the focused playlist row: the focus moves to the next line
 //   and the insertion cursor follows it (ADR-062 section 2).
-// The keys are dispatched in the page so the sample starts with them (lists.js rowNav and trackRow.ts
-// read only the key; no default action is wanted).
+// The keys are dispatched in the page so the sample starts with them (trackRow.ts reads only the
+// key; no default action is wanted).
 import type { Drawn, Gate, Watch } from "./gate.ts";
 import type { DrawnRow } from "./libraryPlan.ts";
 import type { Pane, Place, Snapshot } from "./workbenchPlan.ts";

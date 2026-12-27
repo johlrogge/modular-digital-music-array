@@ -1,7 +1,7 @@
-// The track row as an utsikt view (#274, S1): what lists.js's trackRow draws as DOM nodes, drawn from
-// plain data. The utsikt lists (trackListView.ts: Up next, Recently played) draw their rows with it; the other lists still draw lists.js's,
-// and the tests draw a track both ways and compare (trackRow.test.ts).
-// What both ways read is in one place: the cell texts (CELL_FMT, COLUMNS, techLine), the preview rule
+// The track row as an utsikt view (#274, S1): what lists.js's trackRow drew as DOM nodes, drawn from
+// plain data. Every list (trackListView.ts) draws its rows with it; the tests compare them with lists.js's
+// rows, frozen before they were deleted (#274 S4.4, trackRow.test.ts).
+// What the rows read beside it is in one place: the cell texts (CELL_FMT, COLUMNS, techLine), the preview rule
 // (previewAction), the keys (rowKeyAction, the key lists) and the menu (trackMenuItems, which the page
 // opens on a row-open action).
 //
@@ -12,9 +12,9 @@
 // #274 S3.1), which the DOM row doesn't. An unavailable playlist line is a row of its own kind (UnavailableIn).
 // A row moves the focus a page on PageUp and PageDown (#274 S3.2), which a DOM row leaves to the browser; a
 // preview row leaves them too, to the preview timeline (#274 S4.2). A row may draw a tool button first in its
-// actions cell (ListCtx.tool, the workbench's Add or Remove), as the DOM row draws its `end` buttons; a tool on
+// actions cell (ListCtx.tool, the workbench's Add or Remove), as the DOM row drew its `end` buttons; a tool on
 // Delete takes Delete and Backspace too, and a tool on lines is drawn on the unavailable lines, which then take
-// the focus (#274 S4.3). Esc on a row lets go of it (`let-go`), as the DOM rows' rowNav does. The insertion
+// the focus (#274 S4.3). Esc on a row lets go of it (`let-go`). The insertion
 // marker is the li's class (`ins-before`, `ins-after`), outside the row's memo.
 import { type Element as ViewOf, memo, type View, viewsOf } from "./ui/view.js";
 import { glyph, sleeve } from "./listViews.js";
@@ -681,7 +681,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
             ? { type: "row-swipe-moved", key, pointerId, x, y }
             : null,
         click: (event) => (fromControl(event) ? null : press),
-        // The row owns the keys it acts on (utsikt stops their default, so lists.js's rowNav leaves them);
+        // The row owns the keys it acts on (utsikt stops their default, so the bare page's keys leave them);
         // a key it gives null for, such as Alt+Up on the first row, stays the browser's.
         keydown: (event) => {
           const place = keyPlace(event.target, event.currentTarget);

@@ -436,11 +436,10 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 .home-search:hover{color:var(--text-2)}
 
 /* ================= TRACK ROWS (Tracks tab, albums, playlists, artists) ================= */
-/* One track list (trackList.js). trackList.js measures the wrapper .tlist and toggles .compact on it (trackListLogic
+/* One track list (trackListView.ts). It measures the wrapper .tlist and draws .compact on it (trackListLogic
    COMPACT_PX): a compact row is handle, lead, title and actions, titles may wrap to two lines and there is no header;
    otherwise the header and rows share the column template in --tlist-cols (from the list's preset and its remembered
-   widths), and it hides the columns that do not fit with [hidden]. */
-.tlist [data-col][hidden]{display:none!important}
+   widths), and the columns that do not fit are left out. */
 .trows{list-style:none;margin:0;padding:0;position:relative}
 /* A windowed list (trackListView.ts, utsikt's "Long lists"): every row is --row high (trackListLogic.js rowPx, one
    height per layout, from the root font size), and a gap holds the place of the rows not drawn. The row fills its li,
@@ -452,7 +451,6 @@ details.more summary{cursor:pointer;min-height:44px;display:flex;align-items:cen
 /* A list that scrolls itself (the full player's Up next): its rows scroll in the height left to them, the foot under them. */
 .tlist.scrolls{display:flex;flex-direction:column;flex:0 1 auto;min-height:0}
 .tlist.scrolls > .trows{flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
-.tlist-drop{position:absolute;left:0;right:0;height:2px;margin-top:-1px;background:var(--accent-strong);pointer-events:none;z-index:6}
 .tlist.has-handle .trow{grid-template-columns:auto auto minmax(0,1fr) auto}
 .trow .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;line-clamp:2;white-space:normal;overflow-wrap:anywhere}
 .trow{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:var(--s-3);padding:6px var(--s-2);border-radius:var(--r-sm);min-height:60px;cursor:pointer;user-select:none;touch-action:pan-y;background:var(--bg);transition:background .16s}

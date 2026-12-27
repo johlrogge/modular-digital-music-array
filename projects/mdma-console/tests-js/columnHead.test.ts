@@ -139,7 +139,7 @@ Deno.test("each header cell tells its width as it is drawn, and a resize's moves
   ], 7]); // a label per column, and no handle's cell
 });
 
-Deno.test("a sorted list's header sorts by its columns' labels: a button saying how it sorts now, as trackList.js's does; a click gives the sort", () => {
+Deno.test("a sorted list's header sorts by its columns' labels: a button saying how it sorts now, as the DOM header's did; a click gives the sort", () => {
   const library = columnsFor("library");
   const { root, acts } = drawn(emptyCols({}), false, { by: "title", dir: "asc" }, library);
   const buttons = root.all("button").map((b) => [b.parent!.getAttribute("data-col"), b.getAttribute("data-sort"), b.getAttribute("aria-label"), b.text]);

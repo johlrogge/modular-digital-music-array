@@ -1,5 +1,5 @@
-// utsikt's in-memory DOM (ui/dom.ts) grown to what the DOM-world rows need: trackList.js, lists.js's
-// rows and menus, core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
+// utsikt's in-memory DOM (ui/dom.ts) grown to what the console's pages need: the track lists, the menus,
+// core.js's toast. Selectors are the simple ones the console uses: tags, #id, .class,
 // [attr], [attr="value"] and :focus-within, joined by spaces or `>` or listed with commas. Nothing is laid out
 // (every box is 0 by 0 unless a test sets its `rect`), frames and timers run only when the test says, and the page watchers
 // (MutationObserver) are told by `mutated()`, as a browser would after a change. Installed with
@@ -185,8 +185,18 @@ export class El extends FakeElement {
   }
   /** The computed style a test gives it (getComputedStyle answers it): a shown block box unless a test says otherwise. */
   computedStyle: { display: string; visibility: string; fontSize?: string } = { display: "block", visibility: "visible" };
-  /** Nothing is styled here: shown, unless a test says otherwise. */
-  checkVisibility(_options?: { visibilityProperty?: boolean; opacityProperty?: boolean }): boolean {
+  /**
+   * As a browser's, from the computed styles tests give: false out of the page, while it or an element above it is
+   * `display: none` or [hidden], while it is `display: contents` itself (no box of its own; its children have theirs),
+   * and, with `visibilityProperty`, while it or an element above it is `visibility: hidden`. Nothing is laid out,
+   * so opacity is not read.
+   */
+  checkVisibility(options?: { visibilityProperty?: boolean; opacityProperty?: boolean }): boolean {
+    if (!this.isConnected || this.computedStyle.display === "contents") return false;
+    for (let e: El | null = this; e; e = e.parentElement) {
+      if (e.hidden || e.computedStyle.display === "none") return false;
+      if (options?.visibilityProperty && e.computedStyle.visibility === "hidden") return false;
+    }
     return true;
   }
   /** Nothing is animated here. */

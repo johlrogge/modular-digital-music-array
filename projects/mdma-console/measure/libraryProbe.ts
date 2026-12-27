@@ -12,16 +12,16 @@
 // - one-row: a real mark or unmark of one drawn track through the console's own actions.mark and
 //   actions.unmark (POST /api/marks), the path a row's heart takes; timed from its answer, as an
 //   edit is in Up next's probe (gate.ts `arm`). The answer carries the track as it is now: core.js
-//   puts it in the store and fires "marks", and lists.js repaints the row's heart in place (`_msync`);
+//   puts it in the store and fires "marks", and the row's heart is drawn again in place;
 //   the catalogue is not loaded again. Only a Facts event of the owned log makes core.js reload it
 //   (2 s after the last one), and on a node none reaches the page today: the console's event bridge
 //   dials playback's events.sock, not the gateway's, which is where ACID's events are relayed;
 // - sort: a click on the title column's sort button;
 // - scroll: the page scrolled one viewport down (the library follows the page's scroll);
 // - End: an End keydown on the focused row, dispatched in the page so the sample starts with it
-//   (lists.js rowNav and trackRow.ts read only its key; no default action is wanted);
-// - no-change deep: a `player` event with the page scrolled to a fixed row (`deep`): today's list
-//   draws again every row it has paged in (trackList.js redrawList keeps their count), which a
+//   (trackRow.ts reads only its key; no default action is wanted);
+// - no-change deep: a `player` event with the page scrolled to a fixed row (`deep`): the DOM list
+//   drew again every row it had paged in (trackList.js redrawList, deleted in #274 S4.4), which a
 //   windowed list does not.
 import type { Drawn, Gate, Heard, Watch } from "./gate.ts";
 import type { DrawnRow, Place } from "./libraryPlan.ts";

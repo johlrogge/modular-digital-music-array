@@ -36,7 +36,8 @@ const views = await import("../static/js/views.js");
 const collections = await import("../static/js/collections.js");
 const playlist = await import("../static/js/playlist.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
-const { paneNote, sortedHashes } = await import("../static/js/rowPane.ts");
+const { paneNote, rowPane, sortedHashes } = await import("../static/js/rowPane.ts");
+type PaneTrack = import("../static/js/rowPane.ts").PaneTrack;
 const narrow = await import("../static/js/narrow.js");
 core.init();
 // As app.js: narrow.js empties its answers on "tracks" and "marks" before any page hears them. Its filter
@@ -581,5 +582,19 @@ test("the playlist page is read-only: no drag handle, Alt+Down moves nothing, an
     [handles, moved, hint, node.posts().map((s) => [s.path, s.body]), rows()],
     [0, [0, [["0", A], ["2", B], ["3", A]]], "Queue last", [["/api/queue", { action: "last", hashes: [B] }]], [["0", A], ["2", B], ["3", A]]],
   );
+});
+
+// A type check, made by `just check` (deno check): a pane that takes an owner's actions says the owner's
+// mount, or it doesn't type-check; one with none is the pane's own root, which takes no owner's actions.
+Deno.test("a pane that takes an owner's actions must say the owner's mount", () => {
+  type Own = { readonly type: "own" };
+  type Options = import("../static/js/rowPane.ts").PaneOptions<PaneTrack>;
+  const bar = () => ({ el: doc.el("div") as unknown as HTMLElement, refresh: () => {} });
+  const unowned = (o: Options): import("../static/js/rowPane.ts").Pane<PaneTrack, Own> =>
+    // @ts-expect-error: a pane with no mount takes no owner's actions
+    rowPane(o, bar);
+  // @ts-expect-error: the owner's actions named, and no mount
+  const named = (o: Options) => rowPane<PaneTrack, Own>({ ...o }, bar);
+  assertEquals([typeof unowned, typeof named], ["function", "function"]);
 });
 

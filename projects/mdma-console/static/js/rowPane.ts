@@ -234,7 +234,7 @@ export type PaneRows<T> =
   | { readonly order: "own"; readonly tracks: () => readonly T[] };
 
 /** What a page asks of its pane. */
-export interface PaneOptions<T extends PaneTrack, X = never> {
+export interface PaneOptions<T extends PaneTrack> {
   /** The list's kind: its order must be the rows' (a sorted kind for sorted rows). */
   readonly kind: ListKind;
   readonly rows: PaneRows<T>;
@@ -250,10 +250,17 @@ export interface PaneOptions<T extends PaneTrack, X = never> {
    * workbench's: which relative filter was dropped, relativeLogic.js emptyHint), or null for the filters' note.
    */
   readonly filtersNote?: (state: unknown, ctx: FiltersCtx) => string | null;
-  /** How the pane's root is mounted: its owner's (workbenchRows.ts), or the pane's own (mountPane). */
-  readonly mount?: PaneMount<X>;
 }
 
+/** How the root of a pane with an owner (workbenchRows.ts) is mounted: the owner's, which takes its actions `X`. */
+export interface Owned<X> {
+  readonly mount: PaneMount<X>;
+}
+
+/** A pane with no owner says no mount: its root is the pane's own (mountPane), which takes no owner's actions. */
+export interface Unowned {
+  readonly mount?: undefined;
+}
 /** What the bar's answer was asked with: its words, its filters and how many filter groups are on (narrow.js narrowedView). */
 export interface FiltersCtx {
   readonly text: string;
@@ -293,15 +300,23 @@ export interface PaneHandle<T, X> {
   readonly told: () => Told<T> | null;
 }
 
+/** A pane as its page has it: its ways in (PaneHandle), its node, the bar's answers, and its end. */
+export type Pane<T, X> = PaneHandle<T, X> & { el: HTMLElement; answer: (state: unknown, ctx: AnswerCtx) => void; dispose: () => void };
+
 /**
  * The pane of `o` under the page's bar `view()`: the rows, and what the page draws above them. Give it
  * each answer of the bar (`answer`); it hears the catalogue, the player, the marks and the notation
- * itself. Call `dispose()` from the page's cleanup.
+ * itself. Call `dispose()` from the page's cleanup. A pane with an owner gives its mount; one with none
+ * takes no owner's actions.
  */
-export function rowPane<T extends PaneTrack, X = never>(
-  o: PaneOptions<T, X>,
-  view: () => Bar,
-): PaneHandle<T, X> & { el: HTMLElement; answer: (state: unknown, ctx: AnswerCtx) => void; dispose: () => void } {
+export function rowPane<T extends PaneTrack, X>(o: PaneOptions<T> & Owned<X>, view: () => Bar): Pane<T, X>;
+export function rowPane<T extends PaneTrack>(o: PaneOptions<T> & Unowned, view: () => Bar): Pane<T, never>;
+export function rowPane<T extends PaneTrack, X>(o: PaneOptions<T> & Partial<Owned<X>>, view: () => Bar): Pane<T, X> | Pane<T, never> {
+  return o.mount ? paneOf(o, o.mount, view) : paneOf<T, never>(o, mountPane, view);
+}
+
+/** rowPane, its root mounted by `mount`. */
+function paneOf<T extends PaneTrack, X>(o: PaneOptions<T>, mount: PaneMount<X>, view: () => Bar): Pane<T, X> {
   if ((o.kind.order.kind === "sorted") !== (o.rows.order === "sorted")) throw new Error("track list " + o.kind.listId + ": its kind's order is not its rows'");
   const rows = o.rows;
   const above = h("div");
@@ -356,8 +371,7 @@ export function rowPane<T extends PaneTrack, X = never>(
     const words = ctx.nFilters && o.filtersNote ? o.filtersNote(state, ctx) : null;
     filters = words ? [FILTERS_EMPTY_NOTE[0], words] : null;
     if (root) feed();
-    // A pane with no owner takes no owner's actions: its X is never.
-    else root = (o.mount ?? (mountPane as PaneMount<X>))(box, source(), o.empty.none, o.kind, world() as ListWorld);
+    else root = mount(box, source(), o.empty.none, o.kind, world() as ListWorld);
     root.dispatch({ type: "narrowed", narrow });
     tell(true);
   }
@@ -404,7 +418,7 @@ export function rowPane<T extends PaneTrack, X = never>(
 }
 
 /** What a page asks of its bar and pane: the pane's options, and the bar's view key, name and placeholder. */
-export interface NarrowedOptions<T extends PaneTrack, X = never> extends PaneOptions<T, X> {
+export interface NarrowedOptions<T extends PaneTrack> extends PaneOptions<T> {
   /** The view key its narrowing is kept under (narrow.js), and the name shown (a new one resets the narrowing). */
   readonly key: string;
   readonly instance?: string;
@@ -415,21 +429,30 @@ export interface NarrowedOptions<T extends PaneTrack, X = never> extends PaneOpt
   readonly relative?: { readonly sides: () => unknown };
 }
 
+/** narrowedRows's pane as its page has it: the pane's ways in, its node with the bar's, the bar asked again debounced, and its end. */
+export type NarrowedPane<T, X> = PaneHandle<T, X> & { el: HTMLElement; refreshSoon: (opts?: { keep?: boolean }) => void; dispose: () => void };
+
 /**
  * narrow.js's bar over the pane of `o`, with no page chrome; hidden while the page has no tracks, as there
  * is nothing to narrow. `refreshSoon(opts)` asks the bar again, debounced (the workbench's cursor moved to
  * other neighbours); `reread`, `act` and `told` are the pane's (PaneHandle). Call `dispose()` from the page's cleanup.
+ * A pane with an owner gives its mount, as rowPane's.
  */
-export function narrowedRows<T extends PaneTrack, X = never>(
-  o: NarrowedOptions<T, X>,
-): PaneHandle<T, X> & { el: HTMLElement; refreshSoon: (opts?: { keep?: boolean }) => void; dispose: () => void } {
-  const pane = rowPane<T, X>({
+export function narrowedRows<T extends PaneTrack, X>(o: NarrowedOptions<T> & Owned<X>): NarrowedPane<T, X>;
+export function narrowedRows<T extends PaneTrack>(o: NarrowedOptions<T> & Unowned): NarrowedPane<T, never>;
+export function narrowedRows<T extends PaneTrack, X>(o: NarrowedOptions<T> & Partial<Owned<X>>): NarrowedPane<T, X> | NarrowedPane<T, never> {
+  return o.mount ? narrowedOf(o, o.mount) : narrowedOf<T, never>(o, mountPane);
+}
+
+/** narrowedRows, its root mounted by `mount`. */
+function narrowedOf<T extends PaneTrack, X>(o: NarrowedOptions<T>, mount: PaneMount<X>): NarrowedPane<T, X> {
+  const pane = paneOf<T, X>({
     ...o,
     onChange: (told) => {
       view.el.hidden = told.all.length === 0;
       o.onChange?.(told);
     },
-  }, () => view);
+  }, mount, () => view);
   const view = narrowedView({
     key: o.key,
     instance: o.instance,

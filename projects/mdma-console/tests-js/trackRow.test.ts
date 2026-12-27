@@ -1,33 +1,25 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// The shared track row on utsikt (#274, S1): trackRow.ts draws a track as lists.js's DOM row does. The
-// parity tests draw the same tracks both ways on one in-memory page (fakeBrowser.ts): lists.js's rows
-// through trackList.js, as Up next and the library draw them today, and trackRow.ts's through utsikt's
-// renderer. Tags, classes, data-* and aria-* (and every other attribute but the inline style) must be
-// the same, but for the two approved differences: a cell that does not fit is left out, not hidden, and
-// a busy quick button is dimmed by the CSS (aria-busy), not by an inline opacity. And one utsikt asks for:
-// its buttons say type="button", which a button outside a form (every row's) already is.
+// The shared track row on utsikt (#274, S1): trackRow.ts draws a track as lists.js's DOM row did. The
+// parity tests compare trackRow.ts's rows, drawn by utsikt's renderer on an in-memory page (fakeBrowser.ts),
+// with lists.js's rows as trackList.js drew them, frozen once before both were deleted (#274 S4.4, Joakim's
+// choice): fixtures/dom_rows.json, each case's rows as `shape` reads them. Tags, classes, data-* and aria-*
+// (and every other attribute but the inline style) must be the same, but for the two approved differences:
+// a cell that does not fit is left out, not hidden, and a busy quick button is dimmed by the CSS
+// (aria-busy), not by an inline opacity. And one utsikt asks for: its buttons say type="button", which a
+// button outside a form (every row's) already is.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { FakeElement, FakeText } from "./ui/dom.ts";
-import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
+import { assertEquals } from "./fakeNode.ts";
 import { renderer } from "../static/js/ui/reconcile.ts";
+import frozen from "./fixtures/dom_rows.json" with { type: "json" };
 import type { ApiTrack } from "../types/api.d.ts";
 
 const doc = new Browser();
 install(doc);
-// trackList.js measures its wrapper when a ResizeObserver says it changed: the test sets the width and says so.
-const resized: (() => void)[] = [];
-(globalThis as Record<string, unknown>).ResizeObserver = class {
-  constructor(changed: () => void) {
-    resized.push(changed);
-  }
-  observe() {}
-  disconnect() {}
-};
 doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
 
 const core = await import("../static/js/core.js");
-const { trackList } = await import("../static/js/trackList.js");
 const { PAGE_KEYS, ROW_KEYS } = await import("../static/js/lists.js");
 const { columnsFor, visibleColumns, actionsPxFor, isCompact } = await import("../static/js/trackListLogic.js");
 const { trackRow, rowIn, stableRow, swipeBegan, unavailableIn } = await import("../static/js/trackRow.ts");
@@ -79,7 +71,7 @@ interface Line {
   reason: string;
 }
 
-/** How a list is drawn: its preset, its width (0: not measured), and the trackList options that matter to a row. */
+/** How a list is drawn: its preset, its width (0: not measured), and what of the list matters to a row (trackList.js's options, as the frozen rows were drawn with). */
 interface Case {
   name: string;
   listId: string;
@@ -87,7 +79,7 @@ interface Case {
   player: RowPlayer;
   /** The rows: a track's hash, or an unavailable line. */
   hashes: (string | Line)[];
-  /** The text each row's end cell shows (Recently played's played-at), as trackList's `end` draws it. */
+  /** The text each row's end cell shows (Recently played's played-at), as trackList.js's `end` drew it. */
   end?: string;
   reorder?: { enabled: boolean; hint: string };
   previews?: boolean;
@@ -120,42 +112,15 @@ const CASES: Case[] = [
   { name: "an unavailable line with an end cell", listId: "playlist", px: 0, player: IDLE, hashes: [A, { token: "t2", reason: "Gone" }], end: "just now" },
 ];
 
-const QUEUE = "POST /api/queue";
-
-/** lists.js's rows for `c`, drawn by trackList.js as the console draws them today. */
-async function domRows(c: Case): Promise<El[]> {
-  core.store.player = { ...core.store.player, ...c.player } as typeof core.store.player;
-  const box = doc.el("div");
-  doc.body.append(box);
-  const rows = c.hashes.map((h, at) => (typeof h === "string" ? { ...core.store.tracks.get(h)!, at } : { kind: "unresolved", at, ...h }));
-  resized.length = 0;
-  trackList(box, rows, {
-    listId: c.listId,
-    storage: { get: () => null, set() {} },
-    sub: c.sub,
-    markCurrent: c.markCurrent,
-    previews: c.previews,
-    quick: c.quick && { ...c.quick, run() {} },
-    number: (t: { at: number }) => t.at + 1,
-    reorder: c.reorder && { enabled: () => c.reorder!.enabled, disabledHint: c.reorder.hint, onMove() {} },
-    end: c.end === undefined ? undefined : () => [core.h("span", { class: "sub played-at", text: c.end })],
-  });
-  const wrap = box.querySelector(".tlist")!;
-  if (c.px) {
-    Object.defineProperty(wrap, "clientWidth", { get: () => c.px });
-    resized.forEach((r) => r());
-    doc.animate();
-  }
-  if (c.busyNext !== undefined) {
-    const button = box.querySelectorAll(".trow")[c.busyNext]!.querySelectorAll(".qa")[1]!;
-    assertEquals(button.getAttribute("aria-label"), "Queue next");
-    button.click();
-    await settle();
-  }
-  return box.querySelector("ul.trows")!.children.filter((n): n is El => n instanceof FakeElement && n.tag === "li") as El[];
+/** lists.js's rows for `c` as trackList.js drew them, frozen (fixtures/dom_rows.json): each li's shape, and the inline styles they carried. */
+function domRows(c: Case): { rows: Shape[]; styles: string[] } {
+  // The JSON as it was written (its type, as deno infers it, is each case's own literal).
+  const rows = (frozen.cases as unknown as Record<string, { rows: Shape[]; styles: string[] }>)[c.name];
+  if (!rows) throw new Error("no frozen DOM rows for the case '" + c.name + "'");
+  return rows;
 }
 
-/** The context trackRow.ts gets for `c`: the columns that fit, as trackList.js measures them. */
+/** The context trackRow.ts gets for `c`: the columns that fit, as trackList.js measured them. */
 function ctxOf(c: Case, tool: ListCtx["tool"] = null): ListCtx {
   const all = columnsFor(c.listId);
   const opts = { handle: !!c.reorder, actionsPx: actionsPxFor(c.end !== undefined) };
@@ -228,17 +193,16 @@ function shape(e: FakeElement): Shape {
 /**
  * The DOM row's shape with what the differences change: hidden cells left out, a button's type said
  * (utsikt requires it), and the page keys among the row's keys, since an utsikt row moves the focus a
- * page on PageUp and PageDown where a DOM row leaves them to the browser (#274 S3.2); a preview row leaves
+ * page on PageUp and PageDown where a DOM row left them to the browser (#274 S3.2); a preview row leaves
  * them too (`data-previews`, #274 S4.2), to the preview timeline. The busy button's
- * inline opacity is not in a shape: inlineStyles checks it.
+ * inline opacity is not in a shape: the frozen styles say it.
  */
-function approved(e: FakeElement): Shape | null {
-  if (e.getAttribute("hidden") !== null && e.getAttribute("data-col") !== null) return null;
-  const s = shape(e);
+function approved(s: Shape): Shape | null {
+  if (s.attrs["hidden"] !== undefined && s.attrs["data-col"] !== undefined) return null;
   const keys = s.attrs["aria-keyshortcuts"];
   const paged = keys === undefined || s.attrs["data-previews"] !== undefined ? s.attrs : { ...s.attrs, "aria-keyshortcuts": keys.replace(ROW_KEYS, ROW_KEYS + " " + PAGE_KEYS) };
-  const attrs = e.tag === "button" ? Object.fromEntries(Object.entries({ ...paged, type: "button" }).sort(([a], [b]) => a.localeCompare(b))) : paged;
-  return { ...s, attrs, kids: e.children.filter((n): n is FakeElement => n instanceof FakeElement).map(approved).filter((k): k is Shape => k !== null) };
+  const attrs = s.tag === "button" ? Object.fromEntries(Object.entries({ ...paged, type: "button" }).sort(([a], [b]) => a.localeCompare(b))) : paged;
+  return { ...s, attrs, kids: s.kids.map(approved).filter((k): k is Shape => k !== null) };
 }
 
 /**
@@ -270,57 +234,42 @@ function differences(view: (Shape | null)[], dom: (Shape | null)[], at = ""): st
   return out;
 }
 
-/** The inline styles a DOM row carries: the CSS gives the utsikt row the same (app.css). */
-const inlineStyles = (e: FakeElement): string[] => [
-  ...(e.getAttribute("style") ? [e.tag + (e.getAttribute("data-col") ? "[" + e.getAttribute("data-col") + "]" : "") + " " + e.getAttribute("style")] : []),
-  ...(e as El).style.opacity ? [e.tag + "." + e.getAttribute("class") + " opacity " + (e as El).style.opacity] : [],
-  ...e.children.filter((n): n is FakeElement => n instanceof FakeElement).flatMap(inlineStyles),
-];
-
 for (const c of CASES) {
-  Deno.test("trackRow parity: " + c.name, async () => {
-    const node = fakeNode({}, [QUEUE]);
-    try {
-      const dom = await domRows(c);
-      const { lis } = viewRows(c);
-      assertEquals(lis.length, c.hashes.length);
-      assertEquals(differences(lis.map((li) => unplaced(shape(li))), dom.map(approved)), []);
-      // What the utsikt row has no inline style for: the li's position and the title cell's min-width are
-      // app.css rules, and the busy quick button's dimming is `.qa[aria-busy="true"]`.
-      for (const li of lis) assertEquals(li.all("*").filter((e) => e.getAttribute("style") !== null).map((e) => e.tag), []);
-      const styles = new Set(dom.flatMap(inlineStyles));
-      const expected = new Set(["li position:relative", "div[title] min-width:0", ...(c.busyNext === undefined ? [] : ["button.qa opacity .55"])]);
-      assertEquals([...styles].sort(), [...expected].sort());
-    } finally {
-      node.restore();
-      core.resetQueueGuard();
-    }
+  Deno.test("trackRow parity: " + c.name, () => {
+    const dom = domRows(c);
+    const { lis } = viewRows(c);
+    assertEquals(lis.length, c.hashes.length);
+    assertEquals(differences(lis.map((li) => unplaced(shape(li))), dom.rows.map(approved)), []);
+    // What the utsikt row has no inline style for: the li's position and the title cell's min-width are
+    // app.css rules, and the busy quick button's dimming is `.qa[aria-busy="true"]`.
+    for (const li of lis) assertEquals(li.all("*").filter((e) => e.getAttribute("style") !== null).map((e) => e.tag), []);
+    const expected = ["li position:relative", "div[title] min-width:0", ...(c.busyNext === undefined ? [] : ["button.qa opacity .55"])];
+    assertEquals(dom.styles, [...expected].sort());
   });
 }
 
-Deno.test("trackRow parity: a busy quick button is aria-busy and aria-disabled both ways", async () => {
+/** Every element of `s` and under it, in order. */
+const allOf = (s: Shape): Shape[] => [s, ...s.kids.flatMap(allOf)];
+
+Deno.test("trackRow parity: a busy quick button is aria-busy and aria-disabled both ways", () => {
   const c = CASES.find((x) => x.busyNext !== undefined)!;
-  const node = fakeNode({}, [QUEUE]);
-  try {
-    const dom = await domRows(c);
-    const { lis } = viewRows(c);
-    const busy = (li: El) => li.querySelectorAll(".qa").map((b) => [b.getAttribute("aria-label"), b.getAttribute("aria-busy"), b.getAttribute("aria-disabled")]);
-    const want = [["Play now", null, null], ["Queue next", "true", "true"], ["Queue last", null, null]];
-    assertEquals([busy(dom[1]!), busy(lis[1]!)], [want, want]);
-  } finally {
-    node.restore();
-    core.resetQueueGuard();
-  }
+  const dom = domRows(c).rows[1]!;
+  const { lis } = viewRows(c);
+  const busy = (li: El) => li.querySelectorAll(".qa").map((b) => [b.getAttribute("aria-label"), b.getAttribute("aria-busy"), b.getAttribute("aria-disabled")]);
+  const frozenBusy = allOf(dom).filter((e) => e.attrs["class"]?.split(" ").includes("qa")).map((b) => [b.attrs["aria-label"], b.attrs["aria-busy"] ?? null, b.attrs["aria-disabled"] ?? null]);
+  const want = [["Play now", null, null], ["Queue next", "true", "true"], ["Queue last", null, null]];
+  assertEquals([frozenBusy, busy(lis[1]!)], [want, want]);
 });
 
-Deno.test("trackRow parity: the cells that do not fit are hidden in the DOM row and left out of the utsikt row", async () => {
+Deno.test("trackRow parity: the cells that do not fit are hidden in the DOM row and left out of the utsikt row", () => {
   const c = CASES[1]!;
-  const dom = await domRows(c);
+  const dom = domRows(c).rows[0]!;
   const { lis } = viewRows(c);
   const cols = (li: El) => li.querySelectorAll("[data-col]").map((e) => e.getAttribute("data-col") + (e.hidden ? " hidden" : ""));
-  const hidden = cols(dom[0]!).filter((x) => x.endsWith(" hidden"));
+  const frozenCols = allOf(dom).filter((e) => e.attrs["data-col"] !== undefined).map((e) => e.attrs["data-col"] + (e.attrs["hidden"] !== undefined ? " hidden" : ""));
+  const hidden = frozenCols.filter((x) => x.endsWith(" hidden"));
   assertEquals(hidden.length > 0, true); // the case is narrow enough to hide something
-  assertEquals(cols(lis[0]!), cols(dom[0]!).filter((x) => !x.endsWith(" hidden")));
+  assertEquals(cols(lis[0]!), frozenCols.filter((x) => !x.endsWith(" hidden")));
 });
 
 /* ------------------------------------------------------------ what the utsikt row gives */

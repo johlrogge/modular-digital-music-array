@@ -7,7 +7,6 @@ import { greeting } from "./format.js";
 import { art } from "./art.js";
 import { groupAlbums, groupArtists, collate, visiblePlaylists, LIKED, markLabel } from "./logic.js";
 import { topbar, bulkBar, emptyNote, sectionHead, btn, linkBtn, albumCard, artistCard, playlistCard, playlistTile, recentAlbums } from "./lists.js";
-import { redrawList } from "./trackList.js";
 import { catalogueRefresh, narrowedRows, rowPane } from "./rowPane.js";
 import { narrowedView, matchLibrary, filterCount, LIBRARY_KEY } from "./narrow.js";
 import { narrowOf, pageKind } from "./trackListView.js";
@@ -151,20 +150,20 @@ function viewLibrary(root, params, query) {
     if (tracksPane) return tracksPane.answer(state, ctx);
     const narrow = narrowOf(state, ctx, (data) => data.tracks);
     const empty = libraryNote({ failed: narrow.kind === "failed" ? narrow.reason : null, catalogue: store.order.length > 0, shown: counts[tab], filters: nFilters });
-    redrawList(region, null, keep, () => {
-      const box = h("div", { class: "section", style: "margin-top:var(--s-4)" });
-      region.appendChild(box);
-      if (empty) {
-        box.appendChild(emptyNote(...empty));
-      } else {
-        const grid = h("div", { class: "grid" });
-        const items = tab === "albums" ? albums : tab === "artists" ? artists : playlists.slice().sort((a, b) => collate(a.name, b.name));
-        for (const it of items.slice(0, GRID_LIMIT)) grid.appendChild(tab === "albums" ? albumCard(it) : tab === "artists" ? artistCard(it) : playlistCard(it));
-        box.appendChild(grid);
-        if (items.length > GRID_LIMIT) box.appendChild(h("div", { class: "loadmore", text: "Showing " + GRID_LIMIT + " of " + items.length + " · narrow to find more" }));
-      }
-      return null;
-    });
+    // The grid is drawn anew; a redraw for the same query (`keep`) puts the scroll back after it.
+    const scrollY = window.scrollY;
+    const box = h("div", { class: "section", style: "margin-top:var(--s-4)" });
+    region.replaceChildren(box);
+    if (empty) {
+      box.appendChild(emptyNote(...empty));
+    } else {
+      const grid = h("div", { class: "grid" });
+      const items = tab === "albums" ? albums : tab === "artists" ? artists : playlists.slice().sort((a, b) => collate(a.name, b.name));
+      for (const it of items.slice(0, GRID_LIMIT)) grid.appendChild(tab === "albums" ? albumCard(it) : tab === "artists" ? artistCard(it) : playlistCard(it));
+      box.appendChild(grid);
+      if (items.length > GRID_LIMIT) box.appendChild(h("div", { class: "loadmore", text: "Showing " + GRID_LIMIT + " of " + items.length + " · narrow to find more" }));
+    }
+    if (keep) window.scrollTo(0, scrollY);
   }
 
   // The controller owns the bar, the stale guard and the failure policy; it also refreshes on

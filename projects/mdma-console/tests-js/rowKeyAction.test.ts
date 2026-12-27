@@ -68,7 +68,7 @@ Deno.test("rowKeyAction: Alt+Up / Alt+Down move the row a step while the list ca
 });
 
 Deno.test("rowKeyAction: Alt+Up on the first row and Alt+Down on the last are not the row's: the browser keeps them", () => {
-  // As trackList.js's DOM rows give it (`last` from their items) and trackRow.ts's (RowIn.last).
+  // As trackRow.ts gives it (RowIn.last).
   assertEquals(act("ArrowUp", { altKey: true }, { reorder: { at: 0, last: false } }), null);
   assertEquals(act("ArrowDown", { altKey: true }, { reorder: { at: 2, last: true } }), null);
   assertEquals(act("ArrowUp", { altKey: true }, { reorder: { at: 2, last: true } }), { type: "move", to: 1 });

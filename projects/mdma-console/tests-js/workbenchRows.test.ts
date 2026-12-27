@@ -220,18 +220,32 @@ Deno.test("Esc lets go of the line: the cursor goes back to the end, said aloud,
 
 Deno.test("the focus put back after an edit selects the line it lands on; after Undo or Redo it keeps the cursor, once", () => {
   // Selected at once: a line that has the focus already (a moved one) takes no new focus to say so.
-  const follow = plAfter(playlistPane(), { type: "refocus", at: 2, follow: true });
+  const follow = plAfter(playlistPane(), { type: "refocus", at: 2, follow: true, onRow: false });
   assertEquals([follow.effects, follow.state.cursor, follow.state.tabStop, follow.state.stepped], [[said(cursorAfter(2), false)], cursorAfter(2), B + "#0", B + "#0"]);
   assertEquals(plAfter(follow.state, { type: "row-focus", key: B + "#0" }).effects, [said(cursorAfter(2), false)]);
   // Past the end: the last line.
-  assertEquals(plAfter(playlistPane(), { type: "refocus", at: 9, follow: true }).effects, [said(cursorAfter(3), false)]);
-  const kept = plAfter(playlistPane(cursorBefore(1)), { type: "refocus", at: 2, follow: false }, { type: "row-focus", key: B + "#0" });
+  assertEquals(plAfter(playlistPane(), { type: "refocus", at: 9, follow: true, onRow: false }).effects, [said(cursorAfter(3), false)]);
+  const kept = plAfter(playlistPane(cursorBefore(1)), { type: "refocus", at: 2, follow: false, onRow: false }, { type: "row-focus", key: B + "#0" });
   assertEquals([kept.effects, kept.state.cursor, kept.state.kept], [[], cursorBefore(1), null]);
   // The next focus on it is the user's again.
   assertEquals(plAfter(kept.state, { type: "row-focus", key: B + "#0" }).effects, [said(cursorAfter(2), false)]);
   // Another line's focus, before the asked one lands, follows, and the hold is gone.
-  const other = plAfter(playlistPane(cursorBefore(1)), { type: "refocus", at: 2, follow: false }, { type: "row-focus", key: C + "#0" }, { type: "row-focus", key: B + "#0" });
+  const other = plAfter(playlistPane(cursorBefore(1)), { type: "refocus", at: 2, follow: false, onRow: false }, { type: "row-focus", key: C + "#0" }, { type: "row-focus", key: B + "#0" });
   assertEquals(other.effects, [said(cursorAfter(3), false), said(cursorAfter(2), false)]);
+});
+
+Deno.test("after Undo or Redo with the focus on the landed line's row already, nothing is held: the next focus on it moves the cursor", () => {
+  // The focus is on B's row, the Tab stop; Undo puts back its cursor, and the focus lands on B again: its node
+  // stays, so no focus event comes, and none may be swallowed later.
+  const focused = plAfter(playlistPane(), { type: "row-focus", key: B + "#0" }, { type: "cursor", cursor: cursorBefore(1) }).state;
+  const undone = plAfter(focused, { type: "refocus", at: 2, follow: false, onRow: true });
+  assertEquals([undone.effects, undone.state.cursor, undone.state.kept, undone.state.tabStop], [[], cursorBefore(1), null, B + "#0"]);
+  // Tab away and back onto it: the cursor follows, the first time.
+  assertEquals(plAfter(undone.state, { type: "row-focus", key: B + "#0" }).effects, [said(cursorAfter(2), false)]);
+  // On a button in it (not the row), or on another line's row, the landed row takes a new focus: that one is held.
+  const button = plAfter(focused, { type: "refocus", at: 2, follow: false, onRow: false }, { type: "row-focus", key: B + "#0" });
+  const other = plAfter(plAfter(playlistPane(), { type: "row-focus", key: C + "#0" }).state, { type: "cursor", cursor: cursorBefore(1) }, { type: "refocus", at: 2, follow: false, onRow: true }, { type: "row-focus", key: B + "#0" });
+  assertEquals([button.effects, button.state.cursor, other.effects, other.state.cursor], [[], cursorBefore(1), [], cursorBefore(1)]);
 });
 
 Deno.test("the page's cursor fed to the pane draws its marker, and tells the page nothing back", () => {
