@@ -2,7 +2,8 @@
 // The nav slot of console extensions, without a page (ADR-049 section 3.1): checking a plugin's
 // `nav.<id>.status()` answer, the words for it, when to announce a change, the dot on the Home tab,
 // where entries go, and the poll -> status -> model flow of one entry (the host is injected, so a fake
-// one drives it in Deno). navUi.js draws it. Tested in tests-js/navLogic.test.js.
+// one drives it in Deno), and the live region's announcer as an update. navUi.ts draws it. Tested in
+// tests-js/navLogic.test.js.
 import { byString, isObject } from "./host.js";
 import { extHref } from "./extensionsLogic.js";
 
@@ -27,7 +28,8 @@ export const ACTION_TIMEOUT_MS = 30000;
 export const ANNOUNCE_DELAY_MS = 50;
 export const NO_ANSWER = "No answer";
 export const NOT_RUNNING = "Not running";
-export const HOME_DOT_LABEL = "Home, activity";
+/** What the Home tab's name gains while it shows the dot: it reads "Home, activity". */
+export const HOME_DOT_TEXT = ", activity";
 /** The menu entries a plugin may name in `after`; any other name places the entry before Settings. */
 export const NAV_ANCHORS = ["home", "library", "queue", "playlists", "recordings", "bin"];
 export const END_ANCHOR = "settings";
@@ -144,6 +146,9 @@ export const homeDot = (activities) => activities.some((a) => a === "busy" || a 
  * @typedef {{ pkg: string, id: string, title: string, icon: string, after: string, pollS: number, state: "live" | "not_running", part: { status?: () => Promise<unknown>, action?: (actionId: string, lineKey: string, host?: any) => Promise<unknown> } | null, host: any, ext: any, href: string }} NavInfo
  */
 
+/** An entry's key, "pkg/id": the one way to name it. @param {{ pkg: string, id: string }} i */
+export const keyOf = (i) => i.pkg + "/" + i.id;
+
 /**
  * The nav contributions of the live and not running extensions, by package then id.
  * @param {any[]} exts the registry's entries
@@ -207,7 +212,7 @@ export function refreshNavOf(items, pkg) {
  * @param {{ notRunning?: boolean, current?: boolean }} [opts]
  */
 export function entryView(info, model, { notRunning = false, current = false } = {}) {
-  const base = { id: info.pkg + "/" + info.id, href: info.href, title: info.title, icon: info.icon, current };
+  const base = { id: keyOf(info), href: info.href, title: info.title, icon: info.icon, current };
   if (notRunning) {
     return { ...base, activity: /** @type {Activity} */ ("idle"), progress: undefined, notRunning: true, lines: [{ text: NOT_RUNNING, detail: "", activity: /** @type {Activity} */ ("idle"), progress: undefined, action: null, key: "", fid: "", busy: false }], more: 0, empty: "", description: info.title + ": " + NOT_RUNNING };
   }
@@ -273,22 +278,28 @@ function within({ setTimer, clearTimer }, ms, step) {
 }
 
 /**
- * The live region's speaker: clears the text, then sets it after a short delay (so the same words twice
- * in a row are announced twice); a newer text replaces one still waiting.
- * @param {{ el: { textContent: string | null }, setTimer?: (fn: () => void, ms: number) => unknown, clearTimer?: (t: unknown) => void, delayMs?: number }} p
- * @returns {(text: string) => void}
+ * @typedef {{ text: string, seq: number }} Announcer the live region's text, and how many texts it was given
+ * @typedef {{ type: "say", text: string } | { type: "shown", seq: number, text: string }} AnnouncerAction
+ * @typedef {{ type: "wait", seq: number, text: string, ms: number }} AnnouncerEffect
  */
-export function createAnnouncer({ el, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(/** @type {any} */ (t)), delayMs = ANNOUNCE_DELAY_MS }) {
-  /** @type {unknown} */
-  let pending = null;
-  return (text) => {
-    if (pending !== null) clearTimer(pending);
-    el.textContent = "";
-    pending = setTimer(() => {
-      pending = null;
-      el.textContent = text;
-    }, delayMs);
-  };
+
+/** The live region before it was given anything. @type {Announcer} */
+export const SILENT = { text: "", seq: 0 };
+
+/**
+ * The live region's speaker, as an update: `say` clears the text and waits a short delay (so the same words
+ * twice in a row are announced twice); `shown` comes back after the wait and sets the text, unless a newer
+ * text was said meanwhile, which replaces the one still waiting.
+ * @param {Announcer} state
+ * @param {AnnouncerAction} action
+ * @returns {{ state: Announcer, effects: AnnouncerEffect[] }}
+ */
+export function announcer(state, action) {
+  if (action.type === "say") {
+    const seq = state.seq + 1;
+    return { state: { text: "", seq }, effects: [{ type: "wait", seq, text: action.text, ms: ANNOUNCE_DELAY_MS }] };
+  }
+  return { state: action.seq === state.seq ? { ...state, text: action.text } : state, effects: [] };
 }
 
 /**
@@ -307,7 +318,7 @@ export function reconcile(prev, infos) {
   const dispose = [];
   const wanted = new Set();
   for (const info of infos) {
-    const key = info.pkg + "/" + info.id;
+    const key = keyOf(info);
     wanted.add(key);
     const had = prev.get(key);
     if (had && had.info.ext === info.ext && had.info.state === info.state && had.info.part === info.part) keep.push(info);
@@ -389,7 +400,7 @@ export function createNavEntry({ info, host, onChange, setTimer = (fn, ms) => se
         if (!running) return;
         fails++;
         if (fails !== MAX_FAILS) return;
-        console.error("nav status of " + info.pkg + "/" + info.id + " does not answer", e);
+        console.error("nav status of " + keyOf(info) + " does not answer", e);
         set(noAnswer());
         retune(MAX_POLL_S);
       },

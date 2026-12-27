@@ -1,6 +1,6 @@
 // The nav slot's decisions: checking a status, the words, the announcements, the Home dot, placement,
 // and the poll -> status -> model flow of one entry driven through a fake host.
-import { ACTION_TIMEOUT_MS, MAX_FAILS, MAX_POLL_S, announcement, anchorOf, createAnnouncer, createNavEntry, describeStatus, entriesAfter, entryView, homeDot, lineFid, navEntries, navStatusOf, reconcile, refreshNavOf, whatOf } from "../static/js/navLogic.js";
+import { ACTION_TIMEOUT_MS, MAX_FAILS, MAX_POLL_S, SILENT, announcement, announcer, anchorOf, createNavEntry, describeStatus, entriesAfter, entryView, homeDot, lineFid, navEntries, navStatusOf, reconcile, refreshNavOf, whatOf } from "../static/js/navLogic.js";
 import { byString } from "../static/js/host.js";
 import { createPoller } from "../static/js/poll.js";
 
@@ -92,15 +92,16 @@ Deno.test("announcement: the transition table", () => {
 });
 
 Deno.test("the announcer clears, then sets the text after a delay; a newer text replaces a pending one", () => {
-  const timers = [];
-  const el = { textContent: "old" };
-  const say = createAnnouncer({ el, setTimer: (fn, ms) => (timers.push({ fn, ms }), timers.length), clearTimer: (t) => (timers[t - 1] = null), delayMs: 50 });
-  say("Drives: busy");
-  same([el.textContent, timers[0].ms], ["", 50]);
-  say("Drives: done");
-  same(timers[0], null);
-  timers[1].fn();
-  same(el.textContent, "Drives: done");
+  const first = announcer({ text: "old", seq: 0 }, { type: "say", text: "Drives: busy" });
+  same(first, { state: { text: "", seq: 1 }, effects: [{ type: "wait", seq: 1, text: "Drives: busy", ms: 50 }] });
+  const second = announcer(first.state, { type: "say", text: "Drives: done" });
+  same([second.state, second.effects.map((e) => [e.seq, e.text])], [{ text: "", seq: 2 }, [[2, "Drives: done"]]]);
+  // The first wait ends after the second text was said: it shows nothing.
+  same(announcer(second.state, { type: "shown", seq: 1, text: "Drives: busy" }).state, { text: "", seq: 2 });
+  same(announcer(second.state, { type: "shown", seq: 2, text: "Drives: done" }), { state: { text: "Drives: done", seq: 2 }, effects: [] });
+  // The same words again clear the region first, so they are announced again.
+  same(announcer({ text: "Drives: done", seq: 2 }, { type: "say", text: "Drives: done" }).state, { text: "", seq: 3 });
+  same(SILENT, { text: "", seq: 0 });
 });
 
 Deno.test("homeDot: busy, waiting or attention, not ok or idle", () => {

@@ -137,7 +137,7 @@ export function hostFailure(what, e) {
  * @property {(n: number) => string} formatBytes
  * @property {(s: number) => string} formatDuration
  * @property {(hash: string) => unknown} navigate
- * @property {(pkg: string) => unknown} refreshNav ask the nav entries of extension `pkg` to poll now (navUi.js)
+ * @property {(pkg: string) => unknown} refreshNav ask the nav entries of extension `pkg` to poll now (navUi.ts)
  */
 
 /**

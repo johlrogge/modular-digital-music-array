@@ -2,7 +2,7 @@
 // `#/ext/<pkg>/<id>[/rest]` and what the Settings slot and About ask of them. The decisions are in
 // extensionsLogic.js and the loader in extensions.js; this wires them to the page.
 //
-// The nav slot (navUi.js) hooks in here: it subscribes with onExtensionsChange() and reads `extensions().list()`
+// The nav slot (navUi.ts) hooks in here: it subscribes with onExtensionsChange() and reads `extensions().list()`
 // (each entry's `contributes`, `parts.nav` and `host`), draws the entries and polls through the host's
 // createPoller, which stops when the extension is dropped.
 import { api, confirmDlg, fill, h, icon, route, toast } from "./core.js";
@@ -35,7 +35,7 @@ const CORE = {
   refreshNav: (/** @type {string} */ pkg) => navRefresher(pkg),
 };
 
-/** What `host.refreshNav` does: the nav slot (navUi.js, which imports this file) sets it in init(). */
+/** What `host.refreshNav` does: the nav slot (navUi.ts, which imports this file) sets it in init(). */
 let navRefresher = (/** @type {string} */ _pkg) => {};
 
 /** The nav slot says how to poll one extension's entries now. @param {(pkg: string) => void} fn */
