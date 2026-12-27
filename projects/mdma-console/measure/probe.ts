@@ -64,6 +64,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
   const base = app.src.replace(/app\.js(\?.*)?$/, "");
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
+  const router: Any = await import(base + "router.js");
   const store = core.store;
   const EDIT_PATH = "/api/queue/edit";
   // The queue view's rows box (queue.js): drawn on #/queue, and on no route the panel is measured on.
@@ -215,7 +216,7 @@ export async function installProbe(places: Record<Target, Place>): Promise<strin
     // A first draw: the target's route mounted anew, as opening it does (the router's own render).
     firstDraw() {
       history.replaceState(null, "", place().route);
-      return sample(() => core.renderRoute());
+      return sample(() => router.renderRoute());
     },
     // A redraw with nothing changed: what every "player" event (a mute, a state change) asks of Up next.
     noChange: () => sample(() => core.emit("player")),

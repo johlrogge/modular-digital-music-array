@@ -1,4 +1,4 @@
-// Core: store, events, DOM helpers, toast/confirm, API client, sync, hash router, queue actions.
+// Core: store, events, DOM helpers, toast/confirm, API client, sync, queue actions.
 // Feature modules (player, queue, lists, narrow, views, collections, settings) only use what is
 // exported here; each registers its own routes in its init(), which app.js calls. Importing a
 // module does nothing (no DOM, fetch, storage, timers, subscriptions or routes).
@@ -29,7 +29,6 @@
 
 import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { paddedCount, plural } from "./format.js";
-import { match, parseHash } from "./routeMatch.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
@@ -603,96 +602,6 @@ export function startSync() {
   return es;
 }
 
-/* ============================================================ hash router */
-
-const routes = [];
-let notFound = null;
-let currentView = "";
-let cleanup = null;
-let viewOffs = [];
-
-/**
- * Register a view. pattern: "home", "library/:tab?", "album/:name". Optional segments end in "?".
- * viewFn(root, params, query) renders into `root`. It may return a cleanup function, which the
- * router calls before the next render. opts.nav names the nav item to mark current.
- */
-export function route(pattern, viewFn, opts = {}) {
-  routes.push({ segs: pattern.split("/"), viewFn, nav: opts.nav || pattern.split("/")[0] });
-}
-
-/** View (and nav item to highlight) for unknown hashes. */
-export function routeFallback(viewFn, opts = {}) {
-  notFound = { viewFn, nav: opts.nav || "" };
-}
-
-/** Like on(), but removed automatically when the route changes. Use it from inside a viewFn. */
-export function onView(evt, fn) {
-  const off = on(evt, fn);
-  viewOffs.push(off);
-  return off;
-}
-
-function teardown() {
-  for (const off of viewOffs) off();
-  viewOffs = [];
-  if (cleanup) {
-    const fn = cleanup;
-    cleanup = null;
-    try {
-      fn();
-    } catch (e) {
-      console.error("view cleanup failed", e);
-    }
-  }
-}
-
-export function renderRoute() {
-  teardown();
-  const { parts, query } = parseHash(location.hash);
-  let hit = null;
-  for (const r of routes) {
-    const params = match(r.segs, parts);
-    if (params) {
-      hit = { r, params };
-      break;
-    }
-  }
-  const root = $("#view");
-  root.innerHTML = "";
-  root.classList.remove("on");
-  void root.offsetWidth;
-  root.classList.add("on");
-  let viewFn = null;
-  let params = {};
-  if (hit) {
-    viewFn = hit.r.viewFn;
-    params = hit.params;
-    currentView = hit.r.nav;
-  } else if (notFound) {
-    viewFn = notFound.viewFn;
-    currentView = notFound.nav;
-  } else if (routes.length) {
-    viewFn = routes[0].viewFn;
-    currentView = routes[0].nav;
-  }
-  $$("[data-nav]").forEach((a) => {
-    if (a.dataset.nav === currentView) a.setAttribute("aria-current", "page");
-    else a.removeAttribute("aria-current");
-  });
-  if (viewFn) {
-    const result = viewFn(root, params, query);
-    if (typeof result === "function") cleanup = result;
-  }
-}
-
-export function startRouter() {
-  window.addEventListener("hashchange", () => {
-    renderRoute();
-    window.scrollTo(0, 0);
-  });
-  renderRoute();
-}
-
 /* ============================================================ actions */
 
 // The ONLY ways a click may change what is heard. Each one calls the API, applies the returned
@@ -1047,11 +956,11 @@ export const actions = {
   seek: (body) => playerAction("/api/seek", body, "seek", { when: "seek", still: () => !body.hash || store.player.now === body.hash }),
 };
 
-/** How many event subscriptions and routes exist, and whether a fallback is set: for tests that importing registers nothing. */
+/** How many event subscriptions exist: for tests that importing subscribes to nothing (router.js counts the routes). */
 export function registrations() {
   let n = 0;
   for (const set of listeners.values()) n += set.size;
-  return { listeners: n, routes: routes.length, fallback: notFound !== null };
+  return { listeners: n };
 }
 
 /** Read build facts the server put on #app. */

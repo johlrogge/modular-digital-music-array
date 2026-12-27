@@ -5,7 +5,8 @@
 //
 // Every edit goes through actions.editQueue(expect, next, label), from upNext.ts's effects. Nothing here
 // touches playback.
-import { $$, api, h, on, onView, reportFault, route, store } from "./core.js";
+import { $$, api, h, on, reportFault, store } from "./core.js";
+import { onView, route } from "./router.js";
 import { reason } from "./errors.js";
 import { btn } from "./lists.js";
 import { historyLoader, startedAPlay } from "./historyLogic.js";

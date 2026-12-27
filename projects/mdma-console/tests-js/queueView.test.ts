@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The `#/queue` view (#274, S2) on an in-memory page (fakeBrowser.ts) behind a faked node: queue.js's
-// route, drawn by core.js's router, with upNext.ts's utsikt root for Up next, narrow.js's bar above it
+// route, drawn by router.js, with upNext.ts's utsikt root for Up next, narrow.js's bar above it
 // and Recently played below it. Everything happens through the page's own wiring: the router, the
 // player, queue and tracks events, clicks, keys and pointers.
 import { Browser, type El, install } from "./fakeBrowser.ts";
@@ -32,6 +32,7 @@ const node = fakeNode({ [HISTORY]: plays, [EDIT]: { status: 200, body: { queue: 
 
 // Imported once the page is there, and wired as app.js wires it.
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -40,7 +41,7 @@ const { widthsKey } = await import("../static/js/trackListLogic.js");
 core.init();
 lists.init();
 queue.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 /** The views' narrowing texts (core.js store.nb), by view key. */
 const narrowing = core.store.nb as Record<string, string>;
 for (const h of [A, B, C, D]) core.store.tracks.set(h, { ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist" });
@@ -48,7 +49,7 @@ for (const h of [A, B, C, D]) core.store.tracks.set(h, { ...placeholderTrack(h),
 /** The route at `to` drawn, as the router draws it on a hashchange. */
 function go(to: string): void {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   doc.animate();
 }
 

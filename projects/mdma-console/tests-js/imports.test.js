@@ -10,6 +10,7 @@ function assertEquals(actual, expected) {
 // Literal specifiers: Deno loads them with the test (no read permission needed) and runs each when first called.
 const MODULES = {
   core: () => import("../static/js/core.js"),
+  router: () => import("../static/js/router.js"),
   logic: () => import("../static/js/logic.js"),
   format: () => import("../static/js/format.js"),
   routeMatch: () => import("../static/js/routeMatch.js"),
@@ -122,5 +123,6 @@ for (const [m, load] of Object.entries(MODULES)) {
 Deno.test("importing every module subscribes to no event and registers no route", async () => {
   for (const load of Object.values(MODULES)) await load();
   const { registrations } = await MODULES.core();
-  assertEquals(registrations(), { listeners: 0, routes: 0, fallback: false });
+  const { routeRegistrations } = await MODULES.router();
+  assertEquals({ ...registrations(), ...routeRegistrations() }, { listeners: 0, routes: 0, fallback: false });
 });

@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 // The library grids' probe (measure/gridsProbe.ts) on today's Albums tab: library.ts's route drawn by
-// core.js's router, with narrow.js's bar and the grid's root of listViews.ts cards, on an in-memory page
+// router.js, with narrow.js's bar and the grid's root of listViews.ts cards, on an in-memory page
 // (fakeBrowser.ts, its MutationObserver told of every change as a browser's is) behind a faked node,
 // the gate and the probe installed as the harness installs them. Time moves only by frames
 // (measureFrames.ts), with timeouts that run once their time has come, so the bar's 120 ms debounce
@@ -44,6 +44,7 @@ g.location = { get hash() { return hash; }, set hash(h: string) { hash = h; } };
 g.history = { replaceState: (_s: unknown, _t: string, h: string) => void (hash = h) };
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const narrow = await import("../static/js/narrow.js");
 const views = await import("../static/js/views.js");
@@ -76,7 +77,7 @@ async function withProbe(fn: (probe: GridsProbe, node: ReturnType<typeof fakeNod
     installGate();
     await core.loadCatalogue();
     hash = PLACE.route;
-    core.renderRoute();
+    router.renderRoute();
     await installGridsProbe(PLACE);
     const probe = g.__grids as GridsProbe;
     assertEquals(await until(probe.catalogue(null, fromSource(syntheticCatalogue), fromSource(changedCatalogue))), 4);

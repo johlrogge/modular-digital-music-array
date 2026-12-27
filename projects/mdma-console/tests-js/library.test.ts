@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// The library's grid tabs on utsikt (#262 S5.2): library.ts's route drawn by core.js's router, with
+// The library's grid tabs on utsikt (#262 S5.2): library.ts's route drawn by router.js, with
 // narrow.js's bar, the tabs and the grid as roots, on an in-memory page (fakeBrowser.ts) behind a
 // faked node. Everything happens through the page's own wiring: the router, the player, tracks and
 // playlists events, the bar's answers, clicks. The design's refresh paths, one test each: a narrowing
@@ -36,6 +36,7 @@ let hash = "#/library/albums";
 
 const node = fakeNode({});
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -43,7 +44,7 @@ const { GRID_LIMIT, libraryShown } = await import("../static/js/library.ts");
 core.init();
 lists.init();
 views.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -97,7 +98,7 @@ async function drawn(): Promise<void> {
 
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 

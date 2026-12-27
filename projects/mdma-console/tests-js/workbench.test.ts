@@ -107,6 +107,7 @@ const node = fakeNode({
 });
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const narrow = await import("../static/js/narrow.js");
 const player = await import("../static/js/player.js");
@@ -120,7 +121,7 @@ lists.init();
 player.init();
 timeline.init();
 workbench.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -148,7 +149,7 @@ async function drawn(): Promise<void> {
 
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 const openWorkbench = () => go("#/playlist/" + PLAYLIST + "/edit");

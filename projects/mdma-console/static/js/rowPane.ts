@@ -45,7 +45,8 @@ import {
   narrowOf,
   shownItems,
 } from "./trackListView.js";
-import { h, onView, store } from "./core.js";
+import { h, store } from "./core.js";
+import { onView } from "./router.js";
 import { sortKeyOf, sortTracks } from "./logic.js";
 import { matchSet, narrowedView } from "./narrow.js";
 import { keptWidths, rowSource, world } from "./rowWorld.js";

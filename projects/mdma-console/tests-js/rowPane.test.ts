@@ -33,6 +33,7 @@ const held: string[] = [];
 const node = fakeNode({}, held);
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const collections = await import("../static/js/collections.js");
@@ -48,7 +49,7 @@ lists.init();
 views.init();
 collections.init();
 playlist.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -88,7 +89,7 @@ async function drawn(): Promise<void> {
 /** The route at `to` drawn, as the router draws it on a hashchange. */
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 

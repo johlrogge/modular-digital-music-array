@@ -57,19 +57,20 @@ g.location = {
   },
   set hash(h: string) {
     hash = h;
-    core.renderRoute();
+    router.renderRoute();
     for (const fn of onHash.splice(0)) fn();
   },
 };
 g.history = { replaceState: (_s: unknown, _t: string, h: string) => void (hash = h) };
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const workbench = await import("../static/js/workbench.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
 lists.init();
 workbench.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 
 const HASHES = ["sha256:a", "sha256:b", "sha256:c", "sha256:d"];
 const TRACKS = HASHES.map((h, i) => ({ ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist", added: "2026-12-0" + (i + 1) + "T00:00:00Z", marks: [] as string[] }));
@@ -82,7 +83,7 @@ async function withProbe(lines: number, fn: (probe: WorkbenchProbe, node: Return
     installGate();
     await core.loadCatalogue();
     hash = "#/settings";
-    core.renderRoute();
+    router.renderRoute();
     await installWorkbenchProbe(PLACE);
     const probe = g.__workbench as WorkbenchProbe;
     probe.playlist(servedPlaylist(HASHES, lines));
@@ -238,7 +239,7 @@ Deno.test("without a served playlist the workbench draws no playlist row, and sh
     probe.playlist(null);
     node.answers["GET " + PLACE.playlist] = { status: 404, body: { error: "no such playlist" } };
     hash = "#/settings";
-    core.renderRoute();
+    router.renderRoute();
     assertEquals(await rejects(until(probe.show(), 1100)), "the workbench drew no row in " + PLACE.rows.lib + " " + PLACE.row + " or " + PLACE.rows.pl + " " + PLACE.row + " at " + PLACE.route);
     // And no line count: a pane with no heading count is never read as some length.
     assertEquals(await rejects((async () => probe.lines())()), "no line count in " + PLACE.count + ": \"\"");

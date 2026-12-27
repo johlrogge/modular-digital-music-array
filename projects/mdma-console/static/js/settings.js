@@ -1,5 +1,6 @@
 // Settings: an index of sections and the pages behind it (#/settings/<page>).
-import { h, icon, route } from "./core.js";
+import { h, icon } from "./core.js";
+import { route } from "./router.js";
 import { sectionHead, titleCell, topbar } from "./lists.js";
 import { viewSpeakers } from "./speakers.js";
 import { viewKeyNotation } from "./keyNotation.js";

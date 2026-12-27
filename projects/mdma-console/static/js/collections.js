@@ -5,7 +5,8 @@
 // collectionPage() composes them; the album and artist pages are configurations of it, and so is the
 // playlist page (playlist.js). Browsing never changes playback; only Play now does. NO_MUSIC and missing()
 // are the notes shared by every page that needs the catalogue (playlist.js too).
-import { route, store, catalogue, plural, setOf, reportFault } from "./core.js";
+import { store, catalogue, plural, setOf, reportFault } from "./core.js";
+import { route } from "./router.js";
 import { fmtTotal } from "./format.js";
 import { albumOrder, groupAlbums, coverOf } from "./logic.js";
 import { backLink, pageHead } from "./lists.js";

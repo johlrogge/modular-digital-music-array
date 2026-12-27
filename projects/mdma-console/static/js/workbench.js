@@ -35,7 +35,8 @@
 //
 // Both panes are roots of the track list model (#274 S4.2, S4.3): rowPane.ts narrowedRows, owned by
 // workbenchRows.ts, whose adds, removes, moves and cursor moves reach `playlist` here (WorkbenchWorld).
-import { h, icon, on, route, store, playlistHref, plural, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { h, icon, on, store, playlistHref, plural, toast, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { route } from "./router.js";
 import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, gapOf, clampCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
 import { emptyNote, markBusy, pressOnly } from "./lists.js";

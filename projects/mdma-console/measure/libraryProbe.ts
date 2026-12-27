@@ -110,6 +110,7 @@ export async function installLibraryProbe(place: Place): Promise<string> {
   const base = app.src.replace(/app\.js(\?.*)?$/, "");
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
+  const router: Any = await import(base + "router.js");
   const narrow: Any = await import(base + "narrow.js");
   const logic: Any = await import(base + "logic.js");
   const store = core.store;
@@ -166,7 +167,7 @@ export async function installLibraryProbe(place: Place): Promise<string> {
     },
     firstDraw() {
       history.replaceState(null, "", place.route);
-      return sample(() => core.renderRoute());
+      return sample(() => router.renderRoute());
     },
     noChange: () => sample(() => core.emit("player")),
     async mark(hash, mark, on, timed) {
@@ -214,7 +215,7 @@ export async function installLibraryProbe(place: Place): Promise<string> {
     async top() {
       window.scrollTo(0, 0);
       history.replaceState(null, "", place.route);
-      core.renderRoute();
+      router.renderRoute();
       await gate.calm();
       const row = firstRow();
       if (!row) throw new Error("the library draws no row to focus");

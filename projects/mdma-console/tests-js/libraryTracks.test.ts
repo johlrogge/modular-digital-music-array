@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The library's Tracks tab (#274 S3.3) on an in-memory page (fakeBrowser.ts) behind a faked node:
-// library.ts's route, drawn by core.js's router, with rowPane.ts's utsikt pane for the rows (libraryTracks.ts),
+// library.ts's route, drawn by router.js, with rowPane.ts's utsikt pane for the rows (libraryTracks.ts),
 // narrow.js's bar above them and the bulk bar (rowsAbove.ts) in their root while narrowed. Everything happens through the
 // page's own wiring: the router, the player, tracks and marks events, the bar's answers, clicks and keys.
 // The rows are found as the library harness (measure/library.ts) finds them.
@@ -31,6 +31,7 @@ const A = "sha256:a", B = "sha256:b", C = "sha256:c", D = "sha256:d";
 const node = fakeNode({});
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -38,7 +39,7 @@ const { libraryNote } = await import("../static/js/libraryTracks.ts");
 core.init();
 lists.init();
 views.init();
-core.route("settings", (root: El) => root.append(doc.el("h1")));
+router.route("settings", (root: El) => root.append(doc.el("h1")));
 const store = core.store as unknown as {
   nb: Record<string, string>;
   f: Record<string, unknown>;
@@ -72,7 +73,7 @@ async function drawn(): Promise<void> {
 /** The route at `to` drawn, as the router draws it on a hashchange. */
 async function go(to: string): Promise<void> {
   hash = to;
-  core.renderRoute();
+  router.renderRoute();
   await drawn();
 }
 

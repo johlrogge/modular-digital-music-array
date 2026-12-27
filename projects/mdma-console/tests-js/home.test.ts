@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// Home on utsikt (#262 S5.1): home.ts's page drawn by core.js's router, with core.js's store and events,
+// Home on utsikt (#262 S5.1): home.ts's page drawn by router.js, with core.js's store and events,
 // on an in-memory page (fakeBrowser.ts). Only actions.playNow is stubbed: it records what it was given.
 // The parity tests compare the utsikt cards, tiles and page with lists.js's cards and views.js viewHome's
 // page as they were drawn at develop aa930eef, frozen once (fixtures/dom_cards.json). The approved
@@ -28,6 +28,7 @@ let hash = "#/home";
 g.location = { get hash() { return hash; }, set hash(h: string) { hash = h; } };
 
 const core = await import("../static/js/core.js");
+const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { groupAlbums, groupArtists } = await import("../static/js/logic.js");
@@ -36,7 +37,7 @@ const { homePage } = await import("../static/js/home.ts");
 core.init();
 lists.init();
 views.init();
-core.route("elsewhere", () => {});
+router.route("elsewhere", () => {});
 
 const TRACKS = frozen.tracks as ApiTrack[];
 const PLAYLISTS = frozen.playlists as ApiPlaylist[];
@@ -61,7 +62,7 @@ function show(to = "#/home"): void {
   Date.prototype.getHours = () => 9;
   try {
     hash = to;
-    core.renderRoute();
+    router.renderRoute();
   } finally {
     Date.prototype.getHours = hours;
   }

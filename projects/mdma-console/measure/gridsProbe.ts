@@ -63,6 +63,7 @@ export async function installGridsProbe(place: Place): Promise<string> {
   const base = app.src.replace(/app\.js(\?.*)?$/, "");
   const asset = (app.src.match(/\/static\/([^/]+)\/js\//) || [])[1] || "unknown";
   const core: Any = await import(base + "core.js");
+  const router: Any = await import(base + "router.js");
   const narrow: Any = await import(base + "narrow.js");
   const store = core.store;
   const KEY: string = narrow.LIBRARY_KEY;
@@ -83,7 +84,7 @@ export async function installGridsProbe(place: Place): Promise<string> {
   const sample = (start: () => void) => gate.sample(watched, start);
   const go = (route: string) => {
     history.replaceState(null, "", route);
-    core.renderRoute();
+    router.renderRoute();
   };
   /** Wait for a card; a throw when none comes. */
   const cardsDrawn = async () => {
@@ -148,7 +149,7 @@ export async function installGridsProbe(place: Place): Promise<string> {
       await gate.calm();
       if (cards().length) throw new Error("cards are drawn at " + place.from + ": the switch to " + place.route + " would not draw them anew");
       history.replaceState(null, "", place.route);
-      return sample(() => core.renderRoute());
+      return sample(() => router.renderRoute());
     },
     catalogueEvent(album, on) {
       const s = served;
