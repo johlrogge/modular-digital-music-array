@@ -79,7 +79,7 @@ export function frameUpdate(s: FrameState, a: FrameAction): Step<FrameState, Fra
 const v = viewsOf<FrameAction>();
 
 /** The page's head: the way back to the playlist, "Editing playlist" over its name, and the tip. */
-export function headViews(back: NoteLink, name: string): View<never>[] {
+export function wbHeadViews(back: NoteLink, name: string): View<never>[] {
   const h = viewsOf<never>();
   return [
     backLink(back),
@@ -87,6 +87,9 @@ export function headViews(back: NoteLink, name: string): View<never>[] {
     h("div", { class: "kicker wb-tip" }, "Click a track to preview · click again to pause · Back returns to what was playing"),
   ];
 }
+
+/** The preview deck's head: what is previewed ("" while nothing is: the deck is hidden then). */
+export const deckHeadViews = (said: string): View<never>[] => [viewsOf<never>()("div", { class: "kicker wb-deck-head" }, said)];
 
 /** The library pane's head. */
 export const libHeadViews = (): View<never>[] => [viewsOf<never>()("h2", {}, "Library")];
@@ -111,17 +114,15 @@ export function barView(s: FrameState): View<FrameAction>[] {
   ];
 }
 
-// Attributes utsikt's views don't type, each cast in one place (possible utsikt asks).
+// An attribute utsikt's views don't type, cast in one place (a possible utsikt ask).
 /** The status line is a live region, silent while the focus moving says the same. */
 const live = (on: boolean) => ({ "aria-live": on ? "polite" : "off" }) as Record<never, never>;
-/** The hint keeps its node while it is hidden (the page reads it). */
-const HIDDEN = { hidden: "" } as Record<never, never>;
 
 /** The playlist pane's head: "In the playlist" and its count, where an add goes, and, while narrowed, why it can't reorder. */
 export function plHeadView(s: FrameState): View<FrameAction>[] {
   return [
     v("h2", {}, "In the playlist", v("span", { class: "kicker" }, String(s.count))),
     v("div", { class: "kicker wb-cursor", role: "status", ...live(s.announce) }, s.status),
-    v("div", { class: "idle-note", ...(s.narrowed ? {} : HIDDEN) }, "Clear the filter to reorder"),
+    ...(s.narrowed ? [v("div", { class: "idle-note" }, "Clear the filter to reorder")] : []),
   ];
 }

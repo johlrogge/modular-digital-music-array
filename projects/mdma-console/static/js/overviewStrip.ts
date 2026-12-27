@@ -16,9 +16,10 @@ import { pageWorld } from "./pageFrames.js";
 import { h } from "./core.js";
 import { debounce } from "./flow.js";
 import type { Env } from "./poll.js";
-import { prepareSurface, releaseSpectrum, retainSpectrum } from "./waveform.js";
+import { prepareSurface } from "./waveform.js";
 import { chosenProfile, CUE_COLOUR, cueText, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
-import { makeSurface, RESIZE_MS } from "./overview.js";
+// The spectrum's hold is overview.js's, shared with the editor's zoomed view (holdStrip, until S2).
+import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
@@ -95,12 +96,21 @@ export function stripUpdate(s: StripState, a: StripAction): Step<StripState, Str
   }
 }
 
-/** The canvas's paint: the surface, in device pixels as rendered, with the played part dimmed (waveformDraw.js paintFrame). */
-function drawPicture(g: CanvasRenderingContext2D, p: Picture | null): void {
+/** What the canvas paints with: `draw(g, picture, size)`, hoisted once per strip so a paint comes only with new data. */
+type PictureDraw = (g: CanvasRenderingContext2D, p: Picture | null, size: Size) => void;
+
+/**
+ * The canvas's paint: the surface, rendered in device pixels, with the played part dimmed (waveformDraw.js
+ * paintFrame), scaled from the size it was rendered at to the canvas's backing size at the device pixel ratio
+ * (`ratio`, as the renderer reads it). One to one once rendered at this size; while a new size settles the
+ * old surface is stretched over the canvas, as the browser stretched the old bitmap before.
+ */
+export const pictureDraw = (ratio: () => number): PictureDraw => (g, p, size) => {
   if (!p) return;
-  g.setTransform(1, 0, 0, 1, 0, 0);
+  const r = ratio();
+  g.setTransform(devicePx(size.width, r) / p.w, 0, 0, devicePx(size.height, r) / p.h, 0, 0);
   paintFrame(g, p.surface, p.w, p.h, p.played);
-}
+};
 
 /** What a strip draws that never changes: its marks as fractions along it, its title, and whether it has a waveform. */
 export interface StripMarks {
@@ -114,7 +124,7 @@ const v = viewsOf<StripAction>();
 const pct = (frac: number) => frac * 100 + "%";
 
 /** The strip: the bar (a click on it picks the fraction along it), its canvas or plain fill, the marks, the window and the head. */
-export const stripView = (marks: StripMarks) => (s: StripState): View<StripAction>[] => [
+export const stripView = (marks: StripMarks, draw: PictureDraw) => (s: StripState): View<StripAction>[] => [
   v(
     "div",
     {
@@ -128,7 +138,7 @@ export const stripView = (marks: StripMarks) => (s: StripState): View<StripActio
       },
     },
     marks.waveform
-      ? v("canvas", { class: "tl-canvas", paint: paint(drawPicture, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
+      ? v("canvas", { class: "tl-canvas", paint: paint(draw, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
       : v("div", { class: "tl-fill", style: { "--w": pct(s.played) } }),
     marks.phrases.map((at) => v("i", { class: "tl-phrase", "aria-hidden": "true", style: { "--at": pct(at) } })),
     // A hot cue's marker sits at the top, the others' at the bottom.
@@ -170,8 +180,6 @@ export interface StripOptions {
  * how much of the strip is dimmed (a playhead passes both; a cursor only the head), both 0..1; `visible` is
  * { from_ms, to_ms } or omitted.
  */
-export { RESIZE_MS };
-
 export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const el = h("div") as HTMLElement;
   const meta = o.spec.meta ? o.spec : null;
@@ -185,10 +193,14 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   };
   let root: Root<StripAction> | null = null;
   let stopped = false;
+  let release = () => {}; // the spectrum's hold, from start()
+  /** The device pixel ratio, as the renderer reads it for the canvas. */
+  const ratio = () => (world.doc.viewport ?? window).devicePixelRatio || 1;
+  const draw = pictureDraw(ratio);
   const later = debounce((e: StripEffect & { type: "render" }, act: (a: StripAction) => void) => renderNow(e, act), RESIZE_MS, world.env);
   const renderNow = (e: StripEffect & { type: "render" }, act: (a: StripAction) => void) => {
-    const ratio = (world.doc.viewport ?? window).devicePixelRatio || 1; // as the renderer reads it for the canvas
-    const [w, hh] = [devicePx(e.size.width, ratio), devicePx(e.size.height, ratio)];
+    const r = ratio();
+    const [w, hh] = [devicePx(e.size.width, r), devicePx(e.size.height, r)];
     world.prepare(meta!.url!, e.profile, w, hh).then(
       (done) => done && act({ type: "rendered", asked: e.asked, surface: done.surface, w, h: hh }),
       // A tile failed (not kept, so the next draw asks again): say so instead of an empty strip.
@@ -204,8 +216,8 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   return {
     el,
     start() {
-      if (meta) retainSpectrum(meta.url); // other tracks' spectra do not evict it while it is on screen
-      root = mountRoot(el, { init: { state: stripInitial(profile), effects: [] }, update: stripUpdate, view: stripView(marks) }, world, run);
+      release = holdSpectrum(meta ? meta.url! : null); // other tracks' spectra do not evict it while it is on screen
+      root = mountRoot(el, { init: { state: stripInitial(profile), effects: [] }, update: stripUpdate, view: stripView(marks, draw) }, world, run);
     },
     paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null) {
       const window = visible && { from: fracOf(visible.from_ms, o.span()), to: fracOf(visible.to_ms, o.span()) };
@@ -220,7 +232,7 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
       if (stopped) return;
       stopped = true;
       later.cancel();
-      if (meta) releaseSpectrum(meta.url);
+      release();
       root?.stop();
     },
   };

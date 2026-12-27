@@ -11,7 +11,8 @@ import type { ApiCue, WaveformProfiles } from "../types/api.d.ts";
 
 const doc = new Browser();
 install(doc);
-const { overview, stripInitial, stripUpdate, RESIZE_MS } = await import("../static/js/overviewStrip.ts");
+const { overview, stripInitial, stripUpdate } = await import("../static/js/overviewStrip.ts");
+const { RESIZE_MS } = await import("../static/js/overview.js");
 
 const PROFILES = { active: "rgb", profiles: [{ id: "rgb" }, { id: "blue" }] } as unknown as WaveformProfiles;
 const RGB = PROFILES.profiles[0]!;
@@ -120,6 +121,23 @@ Deno.test("a new size is rendered once it has settled, and a render a newer one 
   await settle();
   doc.tick();
   assertEquals(drawnSince(canvas()).filter((c) => c[0] === "drawImage"), [["drawImage", "NEW", 0, 0]]);
+});
+
+Deno.test("while a new size settles the old surface is stretched over the canvas, and painted one to one once rendered at it", async () => {
+  const { asked, canvas, time } = strip(SPEC, 2);
+  await sized(canvas(), 100, 50);
+  asked[0]!.answer("OLD");
+  await settle();
+  doc.tick();
+  drawnSince(canvas());
+  await sized(canvas(), 150, 25);
+  const stretched = drawnSince(canvas()).filter((c) => c[0] === "setTransform" || c[0] === "drawImage");
+  await time.pass(RESIZE_MS);
+  asked[1]!.answer("NEW");
+  await settle();
+  doc.tick();
+  assertEquals([asked.map((a) => [a.w, a.h]), stretched], [[[200, 100], [300, 50]], [["setTransform", 1.5, 0, 0, 0.5, 0, 0], ["drawImage", "OLD", 0, 0]]]);
+  assertEquals(drawnSince(canvas()).filter((c) => c[0] === "setTransform" || c[0] === "drawImage"), [["setTransform", 1, 0, 0, 1, 0, 0], ["drawImage", "NEW", 0, 0]]);
 });
 
 Deno.test("another profile is rendered at once; the profile is the one chosen", async () => {

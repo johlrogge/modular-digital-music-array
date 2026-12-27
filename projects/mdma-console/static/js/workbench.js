@@ -37,7 +37,7 @@
 // workbenchRows.ts, whose adds, removes, moves and cursor moves reach `playlist` here (WorkbenchWorld).
 // The frame around them is a stack of roots too (#262 S5.9, workbenchFrame.ts): the head, the note while
 // loading, the bar and each pane's head, told what the pane shows (its `onChange`), the history and the cursor.
-import { h, on, store, playlistHref, plural, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { on, store, playlistHref, plural, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
@@ -46,7 +46,7 @@ import { exclusive } from "./flow.js";
 import { pageWorld } from "./pageFrames.js";
 import { classed, domPart, mountPage, mountRoot } from "./pageRoots.js";
 import { fixedPart } from "./pageHead.js";
-import { barView, frameInitial, frameUpdate, headViews, libHeadViews, noteViews, plHeadView } from "./workbenchFrame.js";
+import { barView, deckHeadViews, frameInitial, frameUpdate, libHeadViews, noteViews, plHeadView, wbHeadViews } from "./workbenchFrame.js";
 import { narrowedRows } from "./rowPane.js";
 import { LIB_KIND, PL_KIND, libraryMount, playlistMount } from "./workbenchRows.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
@@ -67,12 +67,23 @@ const quoted = (t) => "“" + trackTitle(t) + "”";
  * whose rows narrowing hides, and is hidden while nothing is. It is painted on every player and tracks
  * event, but the timeline is drawn again only when it is out of date (timeline.js timeline). While the deck shows, the
  * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). A part of the page
- * (the section is its host, so it sticks within the frame); its stop is the page's.
+ * (the section is its host, so it sticks within the frame); its stop is the page's. Its head is a root; its
+ * timeline is DOM in a host of its own (timeline.js), so no root draws the section, and its height is watched
+ * by hand until the timeline is a root (it waits for utsikt's `select`, for the profile picker; log, S5.9).
  */
 const previewDeck = classed("wb-deck", (el) => {
-  const head = h("div", { class: "kicker wb-deck-head" });
-  const slot = h("div");
-  el.append(head, slot);
+  const world = pageWorld();
+  /** @type {import("./pageRoots.ts").Root<{ type: "said"; said: string }>} */
+  let head;
+  /** @type {any} */
+  let slot = null;
+  const stopParts = mountPage(el, [
+    (host) => {
+      head = mountRoot(host, { init: { state: "", effects: [] }, update: (_s, a) => ({ state: a.said, effects: [] }), view: deckHeadViews }, world, () => {});
+      return head.stop;
+    },
+    (host) => void (slot = host),
+  ], world.doc);
   const html = document.documentElement;
   const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => html.style.setProperty("--wb-deck-h", el.offsetHeight + "px"));
   if (ro) ro.observe(el);
@@ -92,7 +103,7 @@ const previewDeck = classed("wb-deck", (el) => {
     if (!now) return;
     const t = store.tracks.get(now) || placeholderTrack(now); // the catalogue may not be loaded yet
     const said = "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "");
-    if (head.textContent !== said) head.textContent = said;
+    head.dispatch({ type: "said", said });
     // Drawn again only for another track, a spectrum the track has got since (a reload of the catalogue), or a fetch
     // that failed; otherwise it stays as drawn, its playhead on player.js's clock.
     timeline(slot, t);
@@ -102,6 +113,7 @@ const previewDeck = classed("wb-deck", (el) => {
   return () => {
     offs.forEach((off) => off());
     stopTimeline(slot); // its clock and its strip, at once
+    stopParts();
     if (ro) ro.disconnect();
     html.classList.remove("wb-decked");
     html.style.removeProperty("--wb-deck-h");
@@ -361,7 +373,7 @@ function viewWorkbench(root, params) {
   };
   life.onEnd(
     mountPage(root, [
-      fixedPart(headViews({ href: playlistHref(name), text: "Playlist" }, name), world),
+      fixedPart(wbHeadViews({ href: playlistHref(name), text: "Playlist" }, name), world),
       (host) => {
         note = mountRoot(host, noteApp, world, () => {});
         return note.stop;

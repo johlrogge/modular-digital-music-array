@@ -854,7 +854,7 @@ test("the menu's Move up moves its line", async () => {
 });
 
 test("while the playlist pane is narrowed nothing reorders: the hint shows, Alt+Down sends nothing, the menu has no moves, the handles are off", async () => {
-  const hint = plPane().querySelector(".idle-note")!;
+  const hint = { get hidden() { return plPane().querySelector(".idle-note") === null; } };
   const before = hint.hidden;
   await searched("workbench-pl", "both of them", [A, B]);
   plRow(A).focus();
@@ -1139,7 +1139,7 @@ test("the head: the way back to the playlist, the title and the tip; under it th
   const [head, noteHost, frame] = parts();
   assertEquals([head, noteHost], ["div(a.back(svg.i.sm(use)) div.wb-head(span.kicker h1) div.kicker.wb-tip)", "div"]);
   assertEquals(frame!.startsWith("div(div(div.wb-bar(div.seg[group](button button(span.n)) button.btn(svg.i.sm(use)) button.btn(svg.i.sm(use)))) div.wb(section.wb-pane(div(h2) div("), true);
-  assertEquals(frame!.includes("section.wb-pane(div(h2(span.kicker) div.kicker.wb-cursor[status] div.idle-note) div("), true);
+  assertEquals(frame!.includes("section.wb-pane(div(h2(span.kicker) div.kicker.wb-cursor[status]) div("), true);
   assertEquals([panesBox().getAttribute("data-show"), panesBox().getAttribute("aria-busy")], ["lib", "false"]);
 });
 

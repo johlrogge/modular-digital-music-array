@@ -14,20 +14,33 @@ export const makeSurface = (w, h) => Object.assign(document.createElement("canva
 export const RESIZE_MS = 120;
 
 /**
- * What every strip with a waveform holds while it is on screen: its spectrum `url` (when it has one) is retained, so
- * other tracks' spectra do not evict it, and its size is observed, `onResize` running once the size has settled for
- * RESIZE_MS. Returns release(), which lets go of both and can be called more than once.
+ * What every waveform on screen holds, the overview strip (overviewStrip.ts) and the editor's zoomed view alike: its
+ * spectrum `url` (when it has one) is retained, so other tracks' spectra do not evict it. Returns release(), which can
+ * be called more than once.
+ * @param {string | null} url
+ */
+export function holdSpectrum(url) {
+  let held = !!url;
+  if (url) retainSpectrum(url);
+  return () => {
+    if (held) releaseSpectrum(/** @type {string} */ (url));
+    held = false;
+  };
+}
+
+/**
+ * The editor's zoomed view's hold (editorView.js): its spectrum (holdSpectrum), and its size observed by hand,
+ * `onResize` running once the size has settled for RESIZE_MS. The observing half stays until the editor is an App
+ * (S2); the overview strip has utsikt's `watch.resized` instead. Returns release(), which lets go of both.
  * @param {{ el: Element, url: string | null, onResize: () => void }} strip
  */
 export function holdStrip({ el, url, onResize }) {
-  let held = !!url;
-  if (url) retainSpectrum(url);
+  const release = holdSpectrum(url);
   const settle = debounce(onResize, RESIZE_MS);
   const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(settle);
   if (ro) ro.observe(el);
   return () => {
-    if (held) releaseSpectrum(/** @type {string} */ (url));
-    held = false;
+    release();
     settle.cancel();
     if (ro) ro.disconnect();
   };
