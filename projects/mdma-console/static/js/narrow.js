@@ -1,23 +1,26 @@
-// The one narrowing bar: text field, Sort button, Filters button with a count badge, and removable
-// chips for the active filters. It also owns the filters sheet (#fsheet in app.html), sorting and
-// narrowedView(), the controller every narrowed view is built on. Nothing is matched here or
-// anywhere in the browser: text, BPM, energy, key and added all go to the server (GET /api/library/match
-// for the Library, GET /api/tracks/match for Up next). See ADR 029.
+// The narrowing of every narrowed view: narrowedView(), the controller each is built on, around the bar
+// (narrowBar.ts, an utsikt root: text field, Sort button, Filters button with a count badge, and
+// removable chips for the active filters); the filters sheet (#fsheet in app.html); sorting; the match
+// cache; and the persistence. Nothing is matched here or anywhere in the browser: text, BPM, energy, key
+// and added all go to the server (GET /api/library/match for the Library, GET /api/tracks/match for Up
+// next). See ADR 029.
 //
 // Narrowing state is per view: store.nb[key] is the text and store.f[key] the filters of the
 // view `key`. Clearing one view never touches another. Sort is global; a view opts in to it.
 // store.nb, store.f and store.sort persist in sessionStorage (so they are gone when the tab
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
-// "sort"; typing only calls the bar's onChange.
-import { $, $$, h, icon, store, api, emit, on, openMenu, toast, keyText, renderRoute } from "./core.js";
-import { filterGroups, isNarrowedBy, LIKED, markLabel, RANGES, rangeOn, bpmParam, bpmChip, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange, FROM_CURSOR, bpmFromCursor, keyFromCursor, anyFromCursor, keyReach, reachLabel } from "./logic.js";
-import { relativeParams, relativeChips, sideOf, cursorSettings, fixedSettings, clearRelative, chooseSteps, keyPreview } from "./relativeLogic.js";
+// "sort"; typing only asks that view's bar again.
+import { $, $$, h, store, api, emit, on, openMenu, toast, keyText, renderRoute, reportFault } from "./core.js";
+import { filterGroups, LIKED, markLabel, RANGES, rangeOn, bpmParam, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange, FROM_CURSOR, bpmFromCursor, keyFromCursor, anyFromCursor, keyReach } from "./logic.js";
+import { relativeParams, sideOf, cursorSettings, fixedSettings, chooseSteps, keyPreview } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
-import { lifetime } from "./poll.js";
-import { debounce, latest } from "./flow.js";
+import { debounce } from "./flow.js";
 import { safeStorage } from "./storage.js";
 import { pressOnly } from "./lists.js";
 import { FILTERS_EMPTY_NOTE, searchFailedWords } from "./listViews.js";
+import { mountRoot } from "./pageRoots.js";
+import { pageFrames } from "./pageFrames.js";
+import { ADDED, answerOf, clearChip, initial, NO_SIDES, update, view } from "./narrowBar.js";
 
 /** Key of the Library view's narrowing state. */
 export const LIBRARY_KEY = "lib";
@@ -75,12 +78,7 @@ function persist() {
 
 /* ============================================================ filters model */
 
-export const ADDED = [
-  ["any", "Any time"],
-  ["7", "Last 7 days"],
-  ["30", "Last 30 days"],
-  ["365", "Last 12 months"],
-];
+export { ADDED };
 
 // The keys the filter sheet offers ([{ musical, camelot, open_key, note, mode }], chip order), asked
 // of the server once. The filter stores "<note> <mode>"; keyText says how a key is shown.
@@ -119,7 +117,7 @@ const keyFor = (note, mode) => KEYS.find((k) => k.note === note && k.mode === mo
 const reachMarks = new Map();
 // What the relative filters last resolved to (and the neighbours it was about): the sheet's wheel previews it.
 let lastResolved = null;
-let lastSides = { before: null, after: null };
+let lastSides = NO_SIDES;
 
 function loadReach(query) {
   if (reachMarks.has(query)) return;
@@ -496,145 +494,46 @@ export function init() {
   });
 }
 
-/* ============================================================ the bar */
-
-function clearFilter(key, clear) {
-  const f = filtersOf(key);
-  clear(f);
-  store.f[key] = f;
-  persist();
-  emit("filters", key);
-}
-
-/**
- * The narrowing bar for a view.
- * o.key: view key in store.nb and store.f. o.placeholder. o.onChange: called (debounced) when the text changes.
- * o.sort: true to show the Sort button (opens a menu; changing it emits "sort").
- * o.hint: small line under the chips. Returns an element with focusInput() and dispose().
- */
-function narrowBar(o) {
-  const input = h("input", {
-    type: "search",
-    placeholder: o.placeholder,
-    autocomplete: "off",
-    value: store.nb[o.key] || "",
-    "aria-label": o.placeholder,
-  });
-  const search = debounce(() => o.onChange(), 120);
-  input.addEventListener("input", () => {
-    store.nb[o.key] = input.value;
-    persist();
-    search();
-  });
-  // Esc lets go of the field so row keys like j/k work next. preventDefault: Chromium would clear a search field's text, un-narrowing the list.
-  input.addEventListener("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    e.preventDefault();
-    input.blur();
-  });
-  const row = h("div", { class: "search-row" }, [h("label", { class: "search-field" }, [icon("search", "sm"), input])]);
-  if (o.sort) {
-    const sb = h("button", { class: "btn sort-btn", "aria-label": "Sort" }, [icon("sort", "sm"), h("span", { class: "lbl", text: sortLabel() })]);
-    sb.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openMenu(
-        sb,
-        SORTS.map(([by, label, dir]) => {
-          const on = store.sort.by === by && store.sort.dir === dir;
-          return [on ? "check" : "sort", label, () => setSort(by, dir)];
-        }),
-      );
-    });
-    row.appendChild(sb);
-  }
-  const n = filterCount(o.key);
-  const fb = h("button", { class: "btn filters-btn", "aria-label": "Filters" + (n ? ", " + n + " on" : ""), "aria-haspopup": "dialog" }, [
-    icon("sliders", "sm"),
-    h("span", { class: "lbl", text: "Filters" }),
-    n ? h("span", { class: "badge", text: String(n) }) : null,
-  ]);
-  fb.addEventListener("click", () => openFilters(o.key));
-  row.appendChild(fb);
-
-  const chips = h("div", { class: "chips" });
-  // Returns what rewrites the chip: its text, and whether the dimension it is about was dropped.
-  const chip = (label, clear) => {
-    const text = h("span", { text: label });
-    const el = h("button", { class: "chip", "aria-pressed": "true", "aria-label": "Remove filter " + label, onclick: () => clearFilter(o.key, clear) }, [
-      text,
-      h("span", { class: "x", "aria-hidden": "true", text: "✕" }),
-    ]);
-    chips.appendChild(el);
-    return (next, dropped = false) => {
-      text.textContent = next;
-      el.setAttribute("aria-label", "Remove filter " + next);
-      el.dataset.dropped = String(dropped);
-    };
-  };
-  const f = filtersOf(o.key);
-  // The chips of the filters that take their centre from the cursor say what the server resolved them to
-  // (bar.showResolved), once it has answered; until then what was asked for.
-  const sides = () => (o.relative ? o.relative.sides() : { before: null, after: null });
-  const relative = {};
-  const relativeChip = (dimension, clear) => {
-    const first = relativeChips(f, null, sides()).find((c) => c.dimension === dimension);
-    if (first) relative[dimension] = chip(first.text, clear);
-  };
-  const tempo = bpmChip(f);
-  if (tempo) chip(tempo, (x) => ((x.bc = ""), (x.bt = BPM_DEFAULT_TOLERANCE), (x.bu = "bpm"), (x.braw = "")));
-  // Removing a relative chip removes the filter: the fixed value kept behind it (the sheet's Fixed) goes too.
-  relativeChip("bpm", (x) => clearRelative(x, "bpm"));
-  for (const r of RANGES) {
-    if (rangeOn(f, r)) chip(r.pre + (f[r.lo] || "…") + "–" + (f[r.hi] || "…") + r.post, (x) => (x[r.lo] = x[r.hi] = ""));
-  }
-  relativeChip("key", (x) => clearRelative(x, "key"));
-  if (f.key && !keyFromCursor(f)) {
-    const { note, mode } = parseKeyFilter(f.key);
-    const reach = reachLabel(f.steps, f.shape, f.jump);
-    chip((keyText(keyFor(note, mode)) || "Key") + (reach ? " " + reach : ""), (x) => ((x.key = ""), (x.steps = 0), (x.shape = "straight"), (x.jump = false), (x.stepsBumped = false)));
-  }
-  if (f.added !== "any") {
-    const a = ADDED.find((x) => x[0] === f.added);
-    chip(a ? a[1] : f.added, (x) => (x.added = "any"));
-  }
-  if (f.mark) chip(markLabel(f.mark), (x) => (x.mark = ""));
-  if (f.unanalysed) chip("Unanalysed", (x) => (x.unanalysed = false));
-  const bar = h("div", { class: "nb" }, [row, chips]);
-  if (o.hint) bar.appendChild(h("div", { class: "hint", text: o.hint }));
-  /** Say what the relative filters resolved to (the `resolved` of an answer; null for none). */
-  bar.showResolved = (resolved) => {
-    lastResolved = resolved;
-    lastSides = sides();
-    if (draft && sheetOpen()) paintFilters(); // the wheel previews the cursor's keys live
-    for (const c of relativeChips(f, resolved, sides())) if (relative[c.dimension]) relative[c.dimension](c.text, c.dropped);
-  };
-  bar.focusInput = () => input.focus();
-  bar.dispose = search.cancel; // call from the view's cleanup: no stray search after leaving
-  return bar;
-}
-
 /* ============================================================ narrowed view */
 
 /** What a view shows in place of rows when the search failed with `error` (the `error` of a { kind: "failed" } state). */
 export const searchFailedNote = (error) => searchFailedWords(reason(error));
 export { FILTERS_EMPTY_NOTE };
 
+/** The fixed key filter of `f` as the notation shows it ("Key" until the keys are known). */
+function keyNameOf(f) {
+  if (!f.key) return "";
+  const { note, mode } = parseKeyFilter(f.key);
+  return keyText(keyFor(note, mode)) || "Key";
+}
+
+/** The Sort menu at `anchor`, the bar's Sort button: the sorts, the one in use checked. */
+function sortMenu(anchor) {
+  if (!anchor) throw new Error("the bar has no Sort button to open its menu at");
+  openMenu(
+    anchor,
+    SORTS.map(([by, label, dir]) => {
+      const on = store.sort.by === by && store.sort.dir === dir;
+      return [on ? "check" : "sort", label, () => setSort(by, dir)];
+    }),
+  );
+}
+
 /**
- * The controller of a narrowed view: owns the narrowing bar, the stale-reply guard, the debounce
- * disposal and the one failure policy. It subscribes to events itself, so the view MUST call
- * dispose() from its cleanup.
+ * The controller of a narrowed view: the narrowing bar (narrowBar.ts, an utsikt root in `el`), which
+ * owns the asking, the stale-reply guard, the debounce and the one failure policy. It subscribes to
+ * events itself, so the view MUST call dispose() from its cleanup.
  *
  * o.key: view key. o.instance: for pages of one album, artist or the like: the name shown; another
- * name than the one the state belongs to resets this key's text and filters, before the first
- * bar is built (see claimNarrowing). o.placeholder, o.hint: as for narrowBar; each may be a function, evaluated
- * whenever the bar is rebuilt. o.sort: boolean, true shows the Sort button and makes the view
- * follow the global sort; a view that keeps its own order leaves it off and never refreshes on
- * a sort change. o.relative: { sides() -> { before, after } } for a view whose filters may take their
- * centre from the playlist cursor: the chips of those say what the server resolved them to
- * (the `resolved` of an answer, also one that says `everything`), and refreshSoon(opts) is refresh,
- * debounced (the cursor moved). With { keep: true } the bar and its text field are left alone (only the
- * relative chips are rewritten from the answer) and render keeps scroll and the rows already drawn;
- * a burst of calls asks once, with the last opts.
+ * name than the one the state belongs to resets this key's text and filters, before the bar is first
+ * drawn (see claimNarrowing). o.placeholder, o.hint: each may be a function, evaluated whenever the bar
+ * is drawn anew. o.sort: boolean, true shows the Sort button and makes the view follow the global sort; a
+ * view that keeps its own order leaves it off and never refreshes on a sort change. o.relative:
+ * { sides() -> { before, after } } for a view whose filters may take their centre from the playlist
+ * cursor: the chips of those say what the server resolved them to (the `resolved` of an answer, also one
+ * that says `everything`), and refreshSoon(opts) is refresh, debounced (the cursor moved). With
+ * { keep: true } render keeps scroll and the rows already drawn; a burst of calls asks once, with the last
+ * opts. o.env: the debounces' timers (poll.js's Env; the browser's by default).
  * o.fetch(text, f): Promise of the server's answer for the view's text and
  * filters (null when nothing is narrowed). o.render(state, ctx): draw the rows, where `state` is
  *   { kind: "all" }               nothing is narrowed: show everything;
@@ -644,88 +543,93 @@ export { FILTERS_EMPTY_NOTE };
  * the request went out.
  *
  * Failure policy: on { kind: "failed" } the view must show no rows (never the unfiltered ones)
- * and say the search failed (searchFailedNote is the standard wording). The controller toasts
+ * and say the search failed (searchFailedNote is the standard wording). The bar toasts
  * once per query state. A reply that is no longer the latest, or arrives after dispose(), is
  * dropped.
  *
- * Returns { el, refresh({ bar, keep }), focus(), dispose() }. `el` holds the bar: put it in the
- * view. refresh({ bar: true }) rebuilds the bar too (badge, chips, text); { keep: true } tells
- * render this is the same query with new data, so keep rows and scroll. refresh returns a promise
- * that resolves once the newest refresh has drawn. The controller also
- * refreshes by itself when its key's filters change ("filters") and, with o.sort, on "sort".
+ * Returns { el, refresh({ bar, keep }), refreshSoon, focus(), dispose() }. `el` holds the bar: put it in
+ * the view. refresh({ bar: true }) draws the bar anew too (badge, chips, text, placeholder); without it
+ * the bar is left alone (a field being typed in). { keep: true } tells render this is the same query with
+ * new data, so keep rows and scroll. refresh returns a promise that resolves once the newest refresh has
+ * drawn (or the view is gone). The controller also refreshes by itself when its key's filters change
+ * ("filters") and, with o.sort, on "sort".
  */
 export function narrowedView(o) {
   if (o.instance !== undefined) claimNarrowing(o.key, o.instance);
   const el = h("div");
   const val = (v) => (typeof v === "function" ? v() : v);
-  const next = latest();
-  const life = lifetime();
-  let barEl = null;
-  let toastedFor = null; // the query state whose failure was already toasted
+  const sides = () => (o.relative ? o.relative.sides() : NO_SIDES);
+  /** What the bar shows beside the text and filters `f`, read now. */
+  const told = (f) => ({ placeholder: val(o.placeholder) || "", hint: val(o.hint) || null, sort: o.sort ? sortLabel() : null, keyName: keyNameOf(f), sides: sides() });
+  /** The refreshes waiting for the newest answer to be drawn. */
+  const waiting = [];
+  const drawn = () => {
+    for (const resolve of waiting.splice(0)) resolve();
+  };
+  let gone = false;
 
-  let last = Promise.resolve(); // the newest run
-
-  /**
-   * Resolves when the newest refresh has drawn (or the view is gone): a refresh that a newer one
-   * supersedes waits for that one, so what follows it sees the final rows.
-   */
-  function refresh(opts) {
-    const mine = run(opts);
-    last = mine;
-    const settle = (p) => p.then(() => (last === p ? undefined : settle(last)));
-    return settle(mine);
-  }
-
-  async function run({ bar = false, keep = false } = {}) {
-    if (life.gone) return;
-    const fresh = next();
-    if (bar || !barEl) {
-      if (barEl) barEl.dispose();
-      el.innerHTML = "";
-      barEl = narrowBar({
-        key: o.key,
-        placeholder: val(o.placeholder),
-        sort: o.sort,
-        hint: val(o.hint),
-        relative: o.relative,
-        onChange: () => refresh(),
-      });
-      el.appendChild(barEl);
-    }
-    // Capture the state now: only these values are used after the await below.
+  function refresh({ bar = false, keep = false } = {}) {
+    if (gone) return Promise.resolve();
     const text = store.nb[o.key] || "";
     const f = filtersOf(o.key);
-    const ctx = { keep, text, f, narrowed: isNarrowedBy(text, f), nFilters: filterGroups(f) };
-    let state;
-    try {
-      const data = await o.fetch(text, f);
-      // An answer that says `everything` (every relative filter dropped, nothing else on) narrows
-      // nothing: it is "all", but still carries the `resolved` the chips are drawn from.
-      state = data === null || data === undefined ? { kind: "all" } : data.everything ? { kind: "all", resolved: data.resolved } : { kind: "matched", data };
-    } catch (e) {
-      state = { kind: "failed", error: e };
-    }
-    if (life.gone || !fresh()) return;
-    if (barEl) barEl.showResolved((state.kind === "matched" ? state.data.resolved : state.kind === "all" ? state.resolved : null) ?? null);
-    if (state.kind === "failed") {
-      const qs = matchQuery(f, text);
-      if (toastedFor !== qs) {
-        toastedFor = qs; // once per query state, not on every re-render
-        toast(failure("search", state.error));
+    const done = new Promise((resolve) => waiting.push(resolve));
+    root.dispatch({ type: "refresh", keep, text, f, qs: matchQuery(f, text), bar: bar ? told(f) : null });
+    return done;
+  }
+  // The same quiet spell for typing and for the cursor, each its own: a burst asks once.
+  const typed = debounce(() => void refresh(), 120, o.env);
+  const refreshSoon = debounce((opts) => void refresh(opts), 120, o.env);
+
+  function run(effect, act, at) {
+    switch (effect.type) {
+      case "fetch": {
+        const { n, text, f, qs, ctx } = effect;
+        new Promise((resolve) => resolve(o.fetch(text, f)))
+          .then(answerOf, (error) => ({ kind: "failed", error }))
+          .then((answer) => at.gone() || act({ type: "answered", n, answer, ctx, qs, sides: sides() }));
+        return;
       }
-    } else {
-      toastedFor = null;
+      case "keep-text":
+        store.nb[o.key] = effect.text;
+        persist();
+        return;
+      case "soon":
+        return typed();
+      case "blur":
+        return el.querySelector("input")?.blur();
+      case "sort-menu":
+        return sortMenu(el.querySelector(".sort-btn"));
+      case "filters":
+        return openFilters(o.key);
+      case "clear":
+        store.f[o.key] = clearChip(filtersOf(o.key), effect.id);
+        persist();
+        return emit("filters", o.key);
+      case "toast":
+        return toast(failure("search", effect.error));
+      case "answer":
+        lastResolved = effect.resolved;
+        lastSides = effect.sides;
+        if (draft && sheetOpen()) paintFilters(); // the wheel previews the cursor's keys live
+        try {
+          o.render(effect.answer, effect.ctx);
+        } finally {
+          drawn();
+        }
     }
-    o.render(state, ctx);
   }
 
-  // The same debounce as typing: a burst (the cursor stepping through rows, a run of edits) asks once.
-  const refreshSoon = debounce((opts) => refresh(opts), 120);
+  const text = store.nb[o.key] || "";
+  const f = filtersOf(o.key);
+  const root = mountRoot(el, { init: { state: initial(o.key, told(f), text, f), effects: [] }, update, view }, { doc: document, frames: pageFrames, report: reportFault }, run);
+  root.onStop(() => {
+    gone = true;
+    typed.cancel();
+    refreshSoon.cancel();
+    drawn();
+  });
+  root.onStop(on("filters", (key) => key === o.key && refresh({ bar: true })));
+  if (o.sort) root.onStop(on("sort", () => refresh({ bar: true })));
 
-  life.onEnd(on("filters", (key) => key === o.key && refresh({ bar: true })));
-  if (o.sort) life.onEnd(on("sort", () => refresh({ bar: true })));
-  life.onEnd(() => barEl && barEl.dispose());
-  life.onEnd(refreshSoon.cancel);
-
-  return { el, refresh, refreshSoon, focus: () => barEl && barEl.focusInput(), dispose: life.end };
+  return { el, refresh, refreshSoon, focus: () => el.querySelector("input")?.focus(), dispose: root.stop };
 }

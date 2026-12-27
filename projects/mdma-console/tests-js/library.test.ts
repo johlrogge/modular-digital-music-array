@@ -1,7 +1,7 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The library's grid tabs on utsikt (#262 S5.2): library.ts's route drawn by core.js's router, with
-// narrow.js's bar (DOM), the tabs and the grid as roots, on an in-memory page (fakeBrowser.ts) behind a
+// narrow.js's bar, the tabs and the grid as roots, on an in-memory page (fakeBrowser.ts) behind a
 // faked node. Everything happens through the page's own wiring: the router, the player, tracks and
 // playlists events, the bar's answers, clicks. The design's refresh paths, one test each: a narrowing
 // answer, a catalogue event (the bar left alone while typed in), a playlists event, filters and sort, the
@@ -217,14 +217,16 @@ test("a catalogue event draws the grid anew from the new catalogue, and leaves t
     field.value,
     doc.activeElement === field,
   ], [["Amber", "Blue", "Green", "Red"], true, "typing", true]);
-  // Not typed in: the bar is drawn anew (its placeholder counts the albums).
+  // Not typed in: the bar is drawn anew from the store (its placeholder counts the albums, its text is the
+  // kept one), in the same field: the bar is a root (#262 S5.3a), which keeps its nodes.
   doc.activeElement = null;
   await catalogued(TRACKS);
   assertEquals([
     names(),
-    input() !== field,
+    input() === field,
+    field.value,
     input().getAttribute("placeholder"),
-  ], [["Blue", "Green", "Red"], true, "Filter 3 albums"]);
+  ], [["Blue", "Green", "Red"], true, "", "Filter 3 albums"]);
 });
 
 test("a playlists event takes a renamed playlist's card along, and a deleted one's away", async () => {

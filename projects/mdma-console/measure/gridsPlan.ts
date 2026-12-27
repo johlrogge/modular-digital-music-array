@@ -51,8 +51,8 @@ export interface Place {
  *   narrowing types it);
  * - `.m` ending with the album's artist (a catalogue event checks the changed artist there);
  * - the cards sorted, so the first two are the same albums from sample to sample;
- * - the narrowing field at `#view input[type="search"]`, its `input` event narrowing (S5.3a draws the
- *   bar as a root with the same field);
+ * - the narrowing field at `#view input[type="search"]`, its `input` event narrowing (since S5.3a the
+ *   bar is a root, narrowBar.ts, with the same field);
  * - the exports the probe uses: core.js `store` (`order`, `nb`), `loadCatalogue`, `renderRoute` and
  *   `emit`; narrow.js `LIBRARY_KEY` and `clearNarrowing`.
  */

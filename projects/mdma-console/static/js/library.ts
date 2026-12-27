@@ -1,5 +1,5 @@
 // The library on utsikt (ADR-073, #262 S5.2): `#/library/:tab`, a page of parts. The head (a root: the title
-// and the links to Recordings, Marked and Manage), narrow.js's bar (still DOM, #262 S5.3), the tabs (a root:
+// and the links to Recordings, Marked and Manage), narrow.js's bar (a root in its own host, narrowBar.ts), the tabs (a root:
 // Tracks / Albums / Artists / Playlists, with their counts while narrowed), on the Playlists tab the
 // new-playlist bar (DOM while its name field is core.js askText's, #262 S5.8), and the region: the Tracks
 // tab's pane (rowPane.ts, libraryTracks.ts: the bulk bar is drawn in its root, rowsAbove.ts) or a grid of
@@ -241,7 +241,7 @@ const roots = (): RootWorld => ({
   report: reportFault,
 });
 
-/** A part of DOM `el` in its host (the bar, the new-playlist bar, the Tracks tab's pane), stopped by `stop`. */
+/** A part of an element made elsewhere, `el`, in its host (the bar's root host, the new-playlist bar, the Tracks tab's pane), stopped by `stop`. */
 const domPart = (el: HTMLElement, stop?: () => void): Part => (host) => {
   host.insertBefore(el as unknown as HostElement, null);
   return stop;

@@ -541,6 +541,28 @@ test("a narrowed pane asks the bar again on a marks event: its answer may hang o
   assertEquals(node.sent.filter((s) => s.method === "GET").map((s) => s.path), ["/api/tracks/match?q=markreask"]);
 });
 
+test("a marks event asks a narrowed Tracks tab again through its bar (#262 S5.3a), and the field keeps its node, the focus and its words", async () => {
+  catalogue(ENERGIES);
+  await go("#/library/tracks");
+  const path = "/api/library/match?q=marksfocus";
+  node.answers["GET " + path] = { status: 200, body: { tracks: [A, B], playlists: [] } };
+  store.nb.lib = "marksfocus";
+  core.emit("filters", "lib");
+  await drawn();
+  const field = viewRoot.querySelector('#view input[type="search"]')!;
+  field.focus();
+  const before = rows().map((r) => r[1]);
+  node.sent.splice(0);
+  node.answers["GET " + path] = { status: 200, body: { tracks: [A], playlists: [] } };
+  node.answers["POST /api/marks"] = { status: 200, body: { changed: [B], tracks: [{ ...ENERGIES[1]!, marks: [] }] } };
+  await core.actions.unmark(B, "Charlie", "liked");
+  await drawn();
+  assertEquals(
+    [before.sort(), node.sent.filter((s) => s.method === "GET").map((s) => s.path), rows().map((r) => r[1]), viewRoot.querySelector('#view input[type="search"]') === field, doc.activeElement === field, field.value],
+    [[A, B], [path], [A], true, true, "marksfocus"],
+  );
+});
+
 /**
  * The view `key`'s filters set to `f` (no text), the server answering `tracks` for them: the library's
  * lookup (`library`) answers its own shape.
