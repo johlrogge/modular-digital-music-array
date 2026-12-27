@@ -237,26 +237,17 @@ fn player_reply(client: &GatewayClient) -> Reply {
 
 /// Send `command`, then answer like `GET /api/player`. A command that fails answers with
 /// `failed`.
-fn then_player(
-    client: &GatewayClient,
-    command: &Command,
-    failed: fn(&PlaybackFailure) -> Reply,
-) -> Reply {
+fn then_player(client: &GatewayClient, command: &Command) -> Reply {
     match send(client, command) {
         Ok(_) => player_reply(client),
-        Err(failure) => failed(&failure),
+        Err(failure) => playback_failed(&failure),
     }
 }
 
-/// `command` to deck A, answered like `GET /api/player`; a failure by the transport policy
-/// ([`transport_failed`]).
+/// `command` to deck A, answered like `GET /api/player`; a failure by the one playback policy
+/// ([`playback_failure_status`]: a refusal is a 409 with playback's words).
 async fn deck_a(state: &Arc<AppState>, command: Command) -> Response {
-    respond(
-        gw(state, move |client| {
-            then_player(client, &command, transport_failed)
-        })
-        .await,
-    )
+    respond(gw(state, move |client| then_player(client, &command)).await)
 }
 
 /// `GET /api/player`.
@@ -285,12 +276,7 @@ pub struct MuteRequest {
 /// `GET /api/player`. The node plays on either way.
 pub async fn mute(State(state): State<Arc<AppState>>, Json(req): Json<MuteRequest>) -> Response {
     let command = Command::SetMute { muted: req.muted };
-    respond(
-        gw(&state, move |client| {
-            then_player(client, &command, transport_failed)
-        })
-        .await,
-    )
+    respond(gw(&state, move |client| then_player(client, &command)).await)
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,17 +306,6 @@ fn click_of(state: &AppState, hash: &ContentHash) -> Result<Click, Reply> {
                 "the track has no beat grid to click along with",
             )
         })
-}
-
-/// The one policy of every transport route (pause, resume, preview, back, seek): a refusal by
-/// playback is a 409 with its own words (it said no to this state of the player); a gateway that
-/// does not know the command or an answer of the wrong kind is a 502, an unreachable node a 503
-/// ([`playback_failure_status`]).
-fn transport_failed(failure: &PlaybackFailure) -> Reply {
-    match failure {
-        PlaybackFailure::Refused(message) => error_reply(StatusCode::CONFLICT, message.clone()),
-        other => playback_failed(other),
-    }
 }
 
 /// `POST /api/preview {hash, from_ms?, click?}`: play the track at once on deck A (from `from_ms`, a seek
@@ -372,7 +347,7 @@ pub async fn preview(
                         from_ms,
                         click,
                     };
-                    then_player(client, &command, transport_failed)
+                    then_player(client, &command)
                 }
                 Err(reply) => reply,
             }
@@ -439,7 +414,7 @@ fn seek_failed(error: SeekError) -> Reply {
             error_reply(StatusCode::CONFLICT, error.to_string())
         }
         SeekError::NoBeatGrid => error_reply(StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
-        SeekError::Playback(e) => transport_failed(&e.into()),
+        SeekError::Playback(e) => playback_failed(&e.into()),
         SeekError::Library(e) => library_failed(&e),
         SeekError::Node(e) => error_reply(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     }
@@ -671,7 +646,8 @@ pub struct QueueRequest {
 /// Replies: 200 `{queued, queue}`, with `previous` (Up next as it was just before, for Undo) for
 /// next, last and replace, and for `now` of several tracks (Restore; the cut track stays cut);
 /// `now` of one track has none, it loses nothing; the
-/// failure's status (502/503) with `{error, queued: 0}` when playback refuses or cannot be reached
+/// failure's status (409 refused, 502 an old node, 503/504 unreachable) with `{error, queued: 0}`
+/// when playback refuses or cannot be reached
 /// (every action is one atomic command, so Up next is then as it was; no 207); 422/503
 /// when a hash can't be resolved (nothing sent); 400 without hashes; 422 for an unknown action.
 pub async fn queue(State(state): State<Arc<AppState>>, Json(req): Json<QueueRequest>) -> Response {
@@ -1184,7 +1160,7 @@ mod tests {
     async fn play_now_of_a_set_that_playback_refuses_has_no_previous() {
         let gw = playback_script(Some(X), &[C], |c| matches!(c, Command::QueueNow { .. }));
         let res = queue_call(&gw, "now", json!([A, B])).await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::CONFLICT);
         assert!(body_json(res).await.get("previous").is_none());
     }
 
@@ -1248,10 +1224,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn play_now_that_playback_refuses_is_502_and_changes_nothing() {
+    async fn play_now_that_playback_refuses_is_409_and_changes_nothing() {
         let gw = playback_script(None, &[A], |c| matches!(c, Command::QueueNow { .. }));
         let res = queue_call(&gw, "now", json!([A])).await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(res).await, json!({"error": "boom", "queued": 0}));
     }
 
@@ -1414,8 +1390,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_library_failing_behind_the_gateway_is_502_on_an_api_route_and_nothing_is_sent() {
-        // The gateway's "library unreachable" arrives as `Internal`: a 502 until it is typed
-        // (#100), the one policy of `library_failure_status`.
+        // A gateway error other than its "library service unreachable" is a lasting fault: 502,
+        // the one policy of `library_failure_status`.
         let gw = FakeGateway::start(|req| match req {
             GatewayRequest::Library { .. } => GatewayResponse::Error {
                 message: "library unavailable".into(),
@@ -1439,12 +1415,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_queue_insert_is_502_with_nothing_queued_and_never_207() {
+    async fn a_refused_queue_insert_is_409_with_nothing_queued_and_never_207() {
         // One command for the whole set: a refusal changes nothing, so there is no partial path.
         for action in ["next", "last"] {
             let gw = playback_script(None, &[], |c| matches!(c, Command::QueueInsert { .. }));
             let res = queue_call(&gw, action, json!([A, B, C])).await;
-            assert_eq!(res.status(), StatusCode::BAD_GATEWAY, "{action}");
+            assert_eq!(res.status(), StatusCode::CONFLICT, "{action}");
             let body = body_json(res).await;
             assert_eq!(body["queued"], 0, "{action}");
             assert_eq!(body["error"], "boom", "{action}");
@@ -1666,7 +1642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_edit_whose_replace_playback_refuses_is_502() {
+    async fn queue_edit_whose_replace_playback_refuses_is_409() {
         let gw = playback_script(Some(X), &[A], |c| matches!(c, Command::QueueReplace { .. }));
         let res = send_post_json(
             test_app_with(gw.addr()),
@@ -1674,7 +1650,7 @@ mod tests {
             &json!({"expect": [A], "queue": [B]}),
         )
         .await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(res).await, json!({"error": "boom"}));
     }
 
@@ -1893,9 +1869,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_does_not_know_get_transport_is_502() {
-        let gw = playback_script(Some(X), &[], |c| matches!(c, Command::GetTransport { .. }));
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Playback {
+                request: Command::GetTransport { .. },
+            } => playback_err("invalid command: unknown variant `get_transport`, expected one of"),
+            _ => playback_ok(None),
+        });
         let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn a_get_transport_that_playback_refuses_is_409() {
+        let gw = playback_script(Some(X), &[], |c| matches!(c, Command::GetTransport { .. }));
+        let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
     }
 
     // ---- preview ----
@@ -2464,10 +2452,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_replace_that_playback_refuses_is_502_and_queued_nothing() {
+    async fn queue_replace_that_playback_refuses_is_409_and_queued_nothing() {
         let gw = playback_script(Some(X), &[C], |c| matches!(c, Command::QueueReplace { .. }));
         let res = queue_call(&gw, "replace", json!([A])).await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::CONFLICT);
         // A change that did not happen has nothing to undo: no `previous`.
         assert_eq!(body_json(res).await, json!({"error": "boom", "queued": 0}));
     }
@@ -2555,7 +2543,7 @@ mod tests {
     async fn a_playlist_replace_that_playback_refuses_queued_nothing() {
         let gw = playback_script(Some(X), &[C], |c| matches!(c, Command::QueueReplace { .. }));
         let res = queue_playlist(&gw, "set", "replace").await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(res.status(), StatusCode::CONFLICT);
         let body = body_json(res).await;
         assert_eq!(body["queued"], 0);
         assert_eq!(body["skipped"], set_skipped());

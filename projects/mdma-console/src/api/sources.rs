@@ -1543,6 +1543,10 @@ mod tests {
         );
         assert_eq!(
             source_request_failure_status(&E::Client(ClientError::Nng(nng::Error::TimedOut))),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            source_request_failure_status(&E::Client(ClientError::Nng(nng::Error::Closed))),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

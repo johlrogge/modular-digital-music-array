@@ -271,10 +271,12 @@ Deno.test("how a failed merge was answered: by the library, not sent, silent, or
   same(answerKind(failed(merge.refused[0])), "library");
   same(answerKind(failed(merge.failed)), "library");
   same(answerKind({ status: 503, body: { error: "Gateway not available" } }), "unsent");
-  same(answerKind({ status: 503, body: { error: "Timed out" } }), "silent");
-  same(answerKind({ status: 502, body: { error: "library service unreachable: Timed out" } }), "silent");
+  same(answerKind({ status: 504, body: { error: "nng error: Timed out" } }), "silent");
+  same(answerKind({ status: 503, body: { error: "library service unreachable: recv failed: Timed out" } }), "silent");
   same(answerKind({ status: 0 }), "silent");
   same(answerKind({ status: 409, body: { error: "track a: its audio was purged" } }), "other");
+  // a lasting fault in the library is its answer, not silence
+  same(answerKind({ status: 502, body: { error: "Protocol error: disk full" } }), "other");
 });
 
 Deno.test("each group's result: merged, changed meanwhile, refused with the statement, or no answer", () => {
@@ -285,8 +287,8 @@ Deno.test("each group's result: merged, changed meanwhile, refused with the stat
   same(failedOutcome(step, { status: 409, body: { error: "track a: its audio was purged" } }), { kind: "refused", copies: 0, text: "Night Drive – Kessler: Couldn't merge: track a: its audio was purged" });
   same(failedOutcome(step, failed(merge.refused[0])), { kind: "refused", copies: 0, text: "Night Drive – Kessler: " + merge.refused[0].body.error + "." });
   same(failedOutcome(step, failed(merge.failed)).kind, "refused");
-  same(failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } }), { kind: "silent", copies: 0, text: "Night Drive – Kessler: The node did not answer in time; it may still be merging." });
-  same(failedOutcome(step, { status: 503, body: { error: "Timed out" } }).kind, "silent");
+  same(failedOutcome(step, { status: 503, body: { error: "library service unreachable: recv failed: Timed out" } }), { kind: "silent", copies: 0, text: "Night Drive – Kessler: The node did not answer in time; it may still be merging." });
+  same(failedOutcome(step, { status: 504, body: { error: "nng error: Timed out" } }).kind, "silent");
   same(failedOutcome(step, { status: 0 }).kind, "silent");
   same(failedOutcome(step, { status: 503, body: { error: "Gateway not available" } }), { kind: "unsent", copies: 0, text: "Night Drive – Kessler: Couldn't merge: Gateway not available. Try again in a moment." });
 });
@@ -295,7 +297,7 @@ Deno.test("a run goes on after 409 and 422 and stops when the node does not answ
   const done = { kind: "merged", copies: 2 };
   const changed = failedOutcome(step, { status: 409, body: { reason: "no_duplicates", error: "gone" } });
   const refused = failedOutcome(step, { status: 422, body: { reason: "no_losers", error: "nothing to merge" } });
-  const silent = failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } });
+  const silent = failedOutcome(step, { status: 503, body: { error: "library service unreachable: recv failed: Timed out" } });
   const unsent = failedOutcome(step, { status: 503, body: { error: "Gateway not available" } });
   same([changed.kind, refused.kind], ["changed", "refused"]);
   same([changed, refused, done, silent, unsent].map(stopsRun), [false, false, false, true, true]);
@@ -365,7 +367,7 @@ Deno.test("a typed refusal is the library's statement, and the list is refreshed
 });
 
 Deno.test("a merge that did nothing says the library's errors", () => {
-  same(mergeFailText(failed(merge.failed)), "Couldn't merge: " + merge.failed.body.error + ". Try again in a moment.");
+  same(mergeFailText(failed(merge.failed)), "Couldn't merge: " + merge.failed.body.error);
 });
 
 Deno.test("a purged copy or a fact from a newer mdma says the node's sentence", () => {
@@ -375,8 +377,8 @@ Deno.test("a purged copy or a fact from a newer mdma says the node's sentence", 
 
 Deno.test("no answer in time may still be merging, for one group and for all; no gateway at all sent nothing", () => {
   const maybe = "The node did not answer in time; it may still be merging. The list is refreshed.";
-  same(mergeFailText({ status: 502, body: { error: "library service unreachable: Timed out" } }), maybe);
-  same(mergeFailText({ status: 503, body: { error: "Timed out" } }), maybe);
+  same(mergeFailText({ status: 503, body: { error: "library service unreachable: recv failed: Timed out" } }), maybe);
+  same(mergeFailText({ status: 504, body: { error: "nng error: Timed out" } }), maybe);
   same(mergeFailText({ status: 0 }), maybe);
   same(mergeFailText({ status: 503, body: { error: "Gateway not available" } }), "Couldn't merge: Gateway not available. Try again in a moment.");
 });

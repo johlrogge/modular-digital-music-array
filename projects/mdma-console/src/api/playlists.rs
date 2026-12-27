@@ -896,10 +896,16 @@ mod tests {
         use super::super::gateway_failure_status as status;
         use gateway_client::ClientError as E;
         assert_eq!(status(&E::Service("x".into())), StatusCode::BAD_GATEWAY);
-        assert_eq!(status(&E::Refused("x".into())), StatusCode::BAD_GATEWAY);
+        assert_eq!(status(&E::Refused("x".into())), StatusCode::CONFLICT);
+        assert_eq!(
+            status(&E::Service(
+                "bandcamp service unreachable: send failed: Closed".into()
+            )),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(
             status(&E::Nng(nng::Error::TimedOut)),
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::GATEWAY_TIMEOUT
         );
         let bad = serde_json::from_str::<u8>("x").unwrap_err();
         assert_eq!(

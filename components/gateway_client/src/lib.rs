@@ -6,8 +6,8 @@
 pub use acid_protocol::{AcidRequest, AcidResponse};
 pub use admin_ipc_protocol::{AdminRequest, AdminResponse};
 pub use gateway_protocol::{
-    is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry,
-    ReplyBudget, SourceEntry, SourceName, UndescribedCause, MAX_SOURCE_REPLY,
+    is_service_unreachable, is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity,
+    RawSourceEntry, ReplyBudget, SourceEntry, SourceName, UndescribedCause, MAX_SOURCE_REPLY,
 };
 pub use library_ipc_protocol::{LibraryRequest, LibraryResponse};
 pub use media_protocol::{Command, Response};

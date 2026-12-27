@@ -2363,6 +2363,39 @@ mod tests {
         assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
+    /// The Speakers switch: a device playback does not have is its refusal (409, its words), a
+    /// playback service the gateway cannot reach is "not now" (503): only waiting helps that.
+    #[tokio::test]
+    async fn switching_speakers_is_409_for_a_refusal_and_503_for_an_unreachable_playback() {
+        use crate::test_support::{
+            body_json, playback_err, send_post_json, test_app_with, FakeGateway,
+        };
+        let refusing = FakeGateway::start(|_| playback_err("no such device: hdmi-1"));
+        let res = send_post_json(
+            test_app_with(refusing.addr()),
+            "/player/audio-output",
+            &serde_json::json!({"device_name": "hdmi-1"}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(res).await["error"], "no such device: hdmi-1");
+
+        let down = FakeGateway::start(|_| {
+            gateway_client::GatewayResponse::service_unreachable("playback", "send failed: Closed")
+        });
+        let res = send_post_json(
+            test_app_with(down.addr()),
+            "/player/audio-output",
+            &serde_json::json!({"device_name": "hdmi-1"}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            body_json(res).await["error"],
+            "playback service unreachable: send failed: Closed"
+        );
+    }
+
     fn name(n: &str) -> crate::types::PackageName {
         crate::types::PackageName::new(n).unwrap()
     }

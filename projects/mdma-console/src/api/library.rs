@@ -1057,7 +1057,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_tracks_library_error_is_502() {
-        // The gateway's "library unreachable" arrives as `Internal` (#100): a 502.
+        // A gateway error other than its "library service unreachable" is a lasting fault: 502.
         let gw = FakeGateway::start(|_| GatewayResponse::Error {
             message: "down".into(),
         });
