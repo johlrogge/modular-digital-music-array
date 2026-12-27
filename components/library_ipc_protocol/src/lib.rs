@@ -936,10 +936,12 @@ impl<'de> Deserialize<'de> for ProtocolError {
 
 impl ProtocolError {
     /// `hash` starts every one of `candidates`, which are different tracks. The
-    /// candidates are sorted, so the text does not depend on the order of the index.
+    /// candidates are sorted, so the text does not depend on the order of the index, and
+    /// each is named once (the index can hold one hash twice, hidden and visible).
     pub fn ambiguous_hash<'a>(hash: &str, candidates: impl IntoIterator<Item = &'a str>) -> Self {
         let mut candidates: Vec<String> = candidates.into_iter().map(str::to_owned).collect();
         candidates.sort();
+        candidates.dedup();
         ProtocolError::AmbiguousHash {
             hash: hash.to_owned(),
             candidates,
@@ -1237,6 +1239,36 @@ pub fn energy_sources(version: &str) -> [FactSource; 2] {
 }
 
 // ============================================================================
+// Ingest Settings (ADR-074)
+// ============================================================================
+
+/// How the library stores a lossless upload (AIFF, WAV): the node's choice (ADR-074).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LosslessStorage {
+    /// Stored as it was uploaded: no encode, so the track is listed as soon as it is hashed.
+    AsUploaded,
+    /// Encoded to a verified FLAC first (ADR-037), when the format can be.
+    Flac,
+}
+
+/// The library's ingest settings, as the node keeps them and the wire carries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestSettings {
+    pub lossless_storage: LosslessStorage,
+}
+
+impl Default for IngestSettings {
+    /// A node that has not chosen stores lossless files as uploaded, new and existing nodes
+    /// alike (Joakim, Ludwig 1479).
+    fn default() -> Self {
+        Self {
+            lossless_storage: LosslessStorage::AsUploaded,
+        }
+    }
+}
+
+// ============================================================================
 // Request Types
 // ============================================================================
 
@@ -1363,6 +1395,13 @@ pub enum LibraryRequest {
 
     /// Get a playlist's entries resolved to full hashes, in file order.
     PlaylistEntries { name: PlaylistName },
+
+    /// Resolve each of `hashes` (full or prefix) to the visible track it names, as `GetTrack`
+    /// would one by one (ADR-026, amendment 2026-12-25). Answered with
+    /// `LibraryResponse::TracksResolved`: one `PlaylistEntry` per hash, in the order asked.
+    /// One to `MAX_RESOLVE_TRACKS` hashes; any other count is refused as `InvalidRequest`. A
+    /// node that predates it refuses the request.
+    ResolveTracks { hashes: Vec<ContentHash> },
 
     /// Get a playlist's entries with the version they were read at.
     PlaylistSnapshot { name: PlaylistName },
@@ -1695,6 +1734,17 @@ pub enum LibraryRequest {
     /// the answer only says what would be moved. Fails closed: if what refers to covers
     /// cannot be read in full, nothing is moved and the answer says why.
     CoverSweep { apply: bool },
+
+    // -------------------------------------------------------------------------
+    // Ingest settings (ADR-074)
+    // -------------------------------------------------------------------------
+    /// The node's ingest settings. Answered with `IngestSettings`; a settings file that cannot
+    /// be read is an `Internal` error, never the default.
+    GetIngestSettings,
+
+    /// Keep `settings` as the node's ingest settings; a job the worker has not started yet
+    /// follows them. Answered with `IngestSettings` (what is kept now).
+    SetIngestSettings { settings: IngestSettings },
 }
 
 // ============================================================================
@@ -1816,6 +1866,9 @@ pub enum LibraryResponse {
     /// A playlist's entries in file order, duplicates kept; the position is
     /// the index.
     PlaylistEntries(Vec<PlaylistEntry>),
+
+    /// Answer to `ResolveTracks`: one entry per hash asked about, in order.
+    TracksResolved(Vec<PlaylistEntry>),
 
     /// Answer to `PlaylistSnapshot`.
     PlaylistSnapshot(PlaylistSnapshot),
@@ -1942,6 +1995,9 @@ pub enum LibraryResponse {
 
     /// Answer to `CoverSweep`.
     CoverSweep(CoverSweepReport),
+
+    /// Answer to `GetIngestSettings` and `SetIngestSettings`.
+    IngestSettings(IngestSettings),
 
     /// Error response.
     Error(ProtocolError),
@@ -2393,6 +2449,9 @@ pub enum IngestResult {
 
 /// The most files one `KnownFiles` request may ask about.
 pub const MAX_KNOWN_FILES: usize = 1000;
+
+/// The most hashes one `ResolveTracks` request may ask about.
+pub const MAX_RESOLVE_TRACKS: usize = 1000;
 
 /// What a client knows of a file without sending it: the hashes it computed.
 /// Absent hashes are not sent.
@@ -2991,6 +3050,60 @@ pub struct OrphanInfo {
 mod tests {
     use super::*;
 
+    /// The ingest settings travel as plain JSON, in a request and in its answer, and each
+    /// choice has its own name on the wire (the console and the settings file read them).
+    #[test]
+    fn the_ingest_settings_travel_as_plain_json() {
+        for (storage, name) in [
+            (LosslessStorage::AsUploaded, "as_uploaded"),
+            (LosslessStorage::Flac, "flac"),
+        ] {
+            let settings = IngestSettings {
+                lossless_storage: storage,
+            };
+            let request = LibraryRequest::SetIngestSettings { settings };
+            let wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                wire,
+                serde_json::json!({"type": "SetIngestSettings", "settings": {"lossless_storage": name}})
+            );
+            match parse_request(wire.to_string().as_bytes()) {
+                Ok(LibraryRequest::SetIngestSettings { settings: back }) => {
+                    assert_eq!(back, settings)
+                }
+                other => panic!("{other:?}"),
+            }
+            let answer = LibraryResponse::IngestSettings(settings);
+            let json = serde_json::to_string(&answer).unwrap();
+            match serde_json::from_str::<LibraryResponse>(&json).unwrap() {
+                LibraryResponse::IngestSettings(back) => assert_eq!(back, settings),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(matches!(
+            parse_request(br#"{"type":"GetIngestSettings"}"#),
+            Ok(LibraryRequest::GetIngestSettings)
+        ));
+    }
+
+    /// A node that has not chosen stores lossless files as uploaded (Joakim, Ludwig 1479).
+    #[test]
+    fn the_default_ingest_settings_store_lossless_files_as_uploaded() {
+        assert_eq!(
+            IngestSettings::default().lossless_storage,
+            LosslessStorage::AsUploaded
+        );
+    }
+
+    /// A choice the node does not know is refused, never taken as some other choice.
+    #[test]
+    fn an_unknown_lossless_storage_is_refused() {
+        assert!(parse_request(
+            br#"{"type":"SetIngestSettings","settings":{"lossless_storage":"mp3"}}"#
+        )
+        .is_err());
+    }
+
     #[test]
     fn known_files_travel_as_plain_json() {
         let request = LibraryRequest::KnownFiles {
@@ -3550,6 +3663,40 @@ mod tests {
             other => panic!("expected PlaylistEntries, got {other:?}"),
         }
         assert!(json.contains(r#""status":"Track""#), "{json}");
+    }
+
+    #[test]
+    fn resolve_tracks_travels_as_plain_json_and_its_answer_roundtrips() {
+        let request = LibraryRequest::ResolveTracks {
+            hashes: vec![ContentHash::new("sha256:aa"), ContentHash::new("bb")],
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"type": "ResolveTracks", "hashes": ["sha256:aa", "bb"]})
+        );
+        match serde_json::from_value::<LibraryRequest>(wire).unwrap() {
+            LibraryRequest::ResolveTracks { hashes } => assert_eq!(
+                hashes,
+                vec![ContentHash::new("sha256:aa"), ContentHash::new("bb")]
+            ),
+            other => panic!("expected ResolveTracks, got {other:?}"),
+        }
+
+        let full = CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", "ab".repeat(32))))
+            .unwrap();
+        let entries = vec![
+            PlaylistEntry::Track { hash: full },
+            PlaylistEntry::Unresolved {
+                error: EntryError::Unknown {
+                    hash: ContentHash::new("bb"),
+                },
+            },
+        ];
+        match roundtrip(&LibraryResponse::TracksResolved(entries.clone())) {
+            LibraryResponse::TracksResolved(back) => assert_eq!(back, entries),
+            other => panic!("expected TracksResolved, got {other:?}"),
+        }
     }
 
     fn roundtrip<T>(value: &T) -> T

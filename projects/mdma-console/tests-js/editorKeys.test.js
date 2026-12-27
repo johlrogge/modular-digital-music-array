@@ -9,7 +9,7 @@ function same(actual, expected) {
 
 const key = (k, mods = {}) => ({ key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...mods });
 
-// Every key a page handler listens to today: player.js, lists.js rowNav, timeline.js.
+// Every key a page handler listens to today: player.js, rowWorld.js's bare page keys, timeline.js.
 const PAGE_KEYS = [" ", "b", "B", "m", "M", "j", "k", "g", "G", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "PageUp", "PageDown", ",", ".", "1", "8", "!", "Enter", "e", "p"];
 
 Deno.test("no key leaks to the page while the editor is open, and none has its default taken", () => {

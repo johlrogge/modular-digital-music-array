@@ -4,10 +4,14 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, markLabel, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmtMs, remainingText } from "./format.js";
-import { $, $$, actions, artistHref, goToItems, h, icon, keyText, marksOf, on, openMenu, paintToggle, refreshPlayer, store, typing } from "./core.js";
+import { actions, artistHref, goToItems, keyText, marksOf, on, refreshPlayer, store } from "./core.js";
+import { $, $$, paintToggle, setText, typing } from "./dom.js";
+import { openMenu } from "./overlays.js";
+import { pageWorld } from "./pageFrames.js";
+import { startMarks } from "./playerMarks.js";
 import { noModifiers } from "./keys.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
@@ -99,9 +103,15 @@ function render() {
   }
   $("#bar-kick").hidden = !pv;
   $("#bar-title").textContent = title || "";
+  // The output warning is the template's link, shown in place of the line under the title.
   const warning = idle ? null : outputWarning(p);
-  if (warning) $("#bar-artist").replaceChildren(h("a", { href: warning.href, text: warning.text }));
-  else $("#bar-artist").textContent = sub || "";
+  const warn = $("#bar-warn");
+  warn.hidden = !warning;
+  if (warning) {
+    setText(warn, warning.text);
+    warn.setAttribute("href", warning.href);
+  }
+  $("#bar-sub").textContent = warning ? "" : sub || "";
   paintArt($("#bar-art"), barTrack);
 
   if (!idle) {
@@ -155,6 +165,11 @@ function render() {
 // (not from the store at click time).
 let shown = null; // { track, marks } or null
 
+/** Tells the macro chips (playerMarks.ts, on #p-marks) what is shown; init() starts them. */
+let tellMarks = (/** @type {import("./playerMarks.ts").Shown} */ _shown) => {
+  throw new Error("player.js: the marks drawn before init()");
+};
+
 function renderMarks(track) {
   const marks = track ? marksOf(track.hash) : [];
   shown = track ? { track, marks } : null;
@@ -164,11 +179,7 @@ function renderMarks(track) {
     b.classList.toggle("on", view.pressed);
     paintToggle(b, view);
   });
-  $("#p-marks").replaceChildren(
-    ...(track ? store.macros : []).map((m, i) =>
-      h("button", { class: "chip", "data-macro": m, "aria-pressed": String(marks.includes(m)), "aria-keyshortcuts": "Shift+" + (i + 1), title: "Shift+" + (i + 1) }, [icon("tag", "sm"), markLabel(m)]),
-    ),
-  );
+  tellMarks({ track: !!track, macros: store.macros, marks });
 }
 
 /** Mark the shown track with `mark`, or unmark it when the painted marks have it. */
@@ -279,6 +290,7 @@ function closePlayer() {
 
 /** Subscribe to the store, start the progress clock, wire the bar, overlay, keys and seek bars, and draw once. app.js calls it. */
 export function init() {
+  tellMarks = startMarks($("#p-marks"), pageWorld());
   on("tracks", render);
   on("queue", render);
   on("marks", render);
@@ -356,9 +368,9 @@ export function init() {
     const a = document.activeElement;
     if (e.key === " " && noModifiers(e)) {
       // Space toggles playback only from the page itself or the player overlay, never from inside
-      // a menu, sheet, dialog, narrowing bar or any control. A preview row (lists.js) may have the
-      // focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
-      if (a && a !== document.body && a !== playerEl() && !a._preview) return;
+      // a menu, sheet, dialog, narrowing bar or any control. A preview row (`data-previews`: the workbench's)
+      // may have the focus too, as it is what was clicked: Space on it plays or pauses like anywhere else.
+      if (a && a !== document.body && a !== playerEl() && !a.hasAttribute("data-previews")) return;
       e.preventDefault();
       togglePlay();
       return;

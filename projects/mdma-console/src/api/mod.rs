@@ -29,6 +29,7 @@ pub mod player;
 pub mod playlists;
 pub mod recordings;
 pub mod refusal;
+pub mod settings;
 pub use refusal::refusal_status;
 pub mod source_request;
 pub mod sources;
@@ -164,6 +165,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/recordings/:id/listen", get(recordings::listen))
         .route("/api/recordings/:id/parts/:n", get(recordings::part))
         .route("/api/inbox", get(system::inbox))
+        // The node's ingest settings, which the library keeps (ADR-074).
+        .route(
+            "/api/settings/ingest",
+            get(settings::get_ingest).put(settings::put_ingest),
+        )
         .route("/api/inbox/delete", post(inbox::delete))
         .route("/api/inbox/ingest", post(inbox::ingest))
         // One audio file into the inbox, streamed (ADR-046 §5). The body is never extracted, so
@@ -276,7 +282,8 @@ pub fn gateway_unavailable() -> Reply {
 /// Why a playback command did not give its answer.
 #[derive(Debug)]
 pub enum PlaybackFailure {
-    /// The gateway or playback service could not be reached, or its answer was unreadable.
+    /// The call failed on the way: the gateway or the playback service behind it could not be
+    /// reached, or the answer could not be read ([`transport_status`] says which).
     Unreachable(gateway_client::ClientError),
     /// The playback service refused the command.
     Refused(String),
@@ -305,35 +312,86 @@ impl From<gateway_client::ClientError> for PlaybackFailure {
     }
 }
 
-/// The one policy for a playback command that failed, shared by every route:
-/// - the playback service cannot be reached: 503;
-/// - it refused the command, or answered something unexpected: 502.
+/// The one policy for a playback command that failed, shared by every route (ADR-031 §S3):
+/// - the playback service cannot answer for now: [`transport_status`] (503, or 504 timed out);
+/// - it refused the command: [`playback_refusal_status`];
+/// - it answered something unexpected (an old node, the wrong answer): 502, a lasting fault.
 pub fn playback_failure_status(failure: &PlaybackFailure) -> StatusCode {
     match failure {
-        PlaybackFailure::Unreachable(e) => gateway_failure_status(e),
-        PlaybackFailure::Refused(_) | PlaybackFailure::Unexpected(_) => StatusCode::BAD_GATEWAY,
+        PlaybackFailure::Unreachable(e) => transport_status(e),
+        PlaybackFailure::Refused(message) => playback_refusal_status(message),
+        PlaybackFailure::Unexpected(_) => StatusCode::BAD_GATEWAY,
     }
 }
 
-/// The one policy for a gateway call that failed in transit, whichever service it was for: the
-/// gateway answered with an error or refused: 502; it cannot be reached or its answer is
-/// unreadable: 503.
-pub fn gateway_failure_status(error: &gateway_client::ClientError) -> StatusCode {
-    use gateway_client::ClientError as E;
+/// A playback service that said no: 409 with its words (ADR-031 §S3), except one too old to know
+/// the command ([`gateway_client::is_unsupported_request`]), a lasting fault: 502 (ADR-016 §5).
+pub fn playback_refusal_status(message: &str) -> StatusCode {
+    refusal_status(playback_refusal_kind(message))
+}
+
+/// The kind of a playback refusal ([`playback_refusal_status`]).
+fn playback_refusal_kind(message: &str) -> source_protocol::RefusalKind {
+    if gateway_client::is_unsupported_request(message) {
+        source_protocol::RefusalKind::Failed
+    } else {
+        source_protocol::RefusalKind::Conflict
+    }
+}
+
+/// The one classification of a call over NNG that failed, whichever service it was for, by its
+/// cause, so that a page can tell whether waiting can help:
+/// - can't answer for now (`unavailable`): the gateway, or the service behind it
+///   (`ServiceUnreachable`), cannot be reached, or the console gave up waiting;
+/// - the service refused the request ([`playback_refusal_status`]: `conflict`);
+/// - a lasting fault (`failed`): the gateway answered with an error of its own (an old node, a
+///   service's answer it could not read), or its answer could not be read here.
+pub fn transport_kind(error: &nng_transport::NngClientError) -> source_protocol::RefusalKind {
+    use nng_transport::NngClientError as E;
+    use source_protocol::RefusalKind as K;
     match error {
-        E::Service(_) | E::Refused(_) => StatusCode::BAD_GATEWAY,
-        E::Connection(_) | E::Nng(_) | E::Serialization(_) => StatusCode::SERVICE_UNAVAILABLE,
+        E::Connection(_) | E::Nng(_) | E::ServiceUnreachable(_) => K::Unavailable,
+        E::Refused(message) => playback_refusal_kind(message),
+        E::Service(_) | E::Serialization(_) => K::Failed,
+    }
+}
+
+/// Whether the console gave up waiting, dialling or for the reply: the one rule for timeouts.
+fn timed_out(error: &nng_transport::NngClientError) -> bool {
+    use nng_transport::{ConnectionError, NngClientError as E};
+    matches!(
+        error,
+        E::Nng(nng::Error::TimedOut)
+            | E::Connection(
+                ConnectionError::Nng(nng::Error::TimedOut)
+                    | ConnectionError::Dial {
+                        cause: nng::Error::TimedOut,
+                        ..
+                    }
+            )
+    )
+}
+
+/// The status of a call over NNG that failed: its kind's ([`transport_kind`], by
+/// [`refusal_status`]: 503, 409 or 502; ADR-049 §7.2 keeps 502 for a lasting fault behind the
+/// console, 500 for the console's own bugs), or 504 when the console gave up waiting, which no
+/// kind says.
+pub fn transport_status(error: &nng_transport::NngClientError) -> StatusCode {
+    if timed_out(error) {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        refusal_status(transport_kind(error))
     }
 }
 
 /// The one policy for a source request that failed in transit: a source the gateway has no socket
 /// for is 404 (the route exists; the source it fronts does not, ADR-038 §6.3); any other failure
-/// is the gateway's ([`gateway_failure_status`]).
+/// is the gateway's ([`transport_status`]).
 pub fn source_request_failure_status(error: &gateway_client::SourceRequestError) -> StatusCode {
     use gateway_client::SourceRequestError as E;
     match error {
         E::NotInstalled(_) => StatusCode::NOT_FOUND,
-        E::Client(e) => gateway_failure_status(e),
+        E::Client(e) => transport_status(e),
     }
 }
 
@@ -526,7 +584,8 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 }
 
 /// The one policy for a library call that failed, shared by every route:
-/// - transport (the gateway or library cannot be reached): 503;
+/// - transport ([`transport_status`]: the gateway or the library behind it cannot be reached:
+///   503, or 504 timed out; an answer that cannot be read: 502);
 /// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
 /// - a grid or a cue that changed under the edit (`GridChanged`, `CueChanged`): 409;
 /// - a playlist that already exists, a track holding a fact from a newer mdma that a merge
@@ -537,13 +596,11 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 /// - a merge whose copies are not (or no longer) one duplicate group: 409, as for a purged
 ///   track;
 /// - a spectrum backfill the node's disk has no room for: 507;
-/// - anything else (`InvalidRequest` from an old node, `Internal`): 502.
-///
-/// A gateway's "library service unreachable" still arrives as `Internal`, so it is a 502 rather
-/// than a 503 until it is typed (#100).
+/// - anything else (`InvalidRequest` from an old node, `Internal` such as a full disk, a failed
+///   ingestion): 502, a lasting fault behind the console.
 pub fn library_failure_status(error: &ClientError) -> StatusCode {
     match error {
-        ClientError::Transport(_) => StatusCode::SERVICE_UNAVAILABLE,
+        ClientError::Transport(e) => transport_status(e),
         ClientError::Protocol(
             ProtocolError::PlaylistNotFound { .. }
             | ProtocolError::BinEntryNotFound { .. }
@@ -598,9 +655,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
 /// [`library_failure_status`]; any other refusal (not in the queue, ambiguous in or across the
 /// queue and library, not full) is a 422.
 pub fn resolve_failed(e: ResolveError) -> Reply {
-    let status = match &e {
-        ResolveError::Lookup { source, .. } => library_failure_status(source),
-        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    let status = match e.library_failure() {
+        Some(source) => library_failure_status(source),
+        None => StatusCode::UNPROCESSABLE_ENTITY,
     };
     error_reply(status, e.to_string())
 }
@@ -629,15 +686,22 @@ pub fn resolve_for_playback(
 
 /// Like [`resolve_for_playback`], for making `hashes` the whole `queue` (an edit or a replace):
 /// entries the queue holds stay even when their track has left the library, new ones must exist
-/// in it.
+/// in it. The library is asked in batches; a debug line gives the row count and how many
+/// requests that took, so a log shows the batch path ran.
 pub fn resolve_for_queue_replace(
     state: &AppState,
     queue: &[ContentHash],
     hashes: &[ContentHash],
 ) -> Result<Vec<CanonicalHash>, Reply> {
-    library_backend(state)?
+    let resolved = library_backend(state)?
         .resolve_for_queue_replace(queue, hashes)
-        .map_err(resolve_failed)
+        .map_err(resolve_failed)?;
+    tracing::debug!(
+        rows = hashes.len(),
+        library_requests = resolved.library_requests,
+        "queue edit resolved"
+    );
+    Ok(resolved.hashes)
 }
 
 /// Queue entries for resolved `hashes`, all from the audio source.
@@ -758,6 +822,180 @@ mod refusal_tests {
         assert_eq!(
             refusal_reply(StatusCode::BAD_GATEWAY, &Plain),
             (StatusCode::BAD_GATEWAY, json!({"error": "plain"}))
+        );
+    }
+}
+
+/// Each failure has the status of its cause, so that a page can tell "can't answer for now"
+/// (503, 504: waiting can help) from a refusal (4xx) and a lasting fault (502).
+#[cfg(test)]
+mod failure_status_tests {
+    use super::*;
+    use nng_transport::{ConnectionError, NngClientError as E};
+    use pretty_assertions::assert_eq;
+
+    /// The gateway's own words for a service it could not reach.
+    fn words(service: &str) -> String {
+        match gateway_client::GatewayResponse::service_unreachable(
+            service,
+            "recv failed: Timed out",
+        ) {
+            gateway_client::GatewayResponse::Error { message } => message,
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    /// That answer as gateway_client reads it.
+    fn unreachable(service: &str) -> E {
+        gateway_client::gateway_error(words(service))
+    }
+
+    fn unreadable() -> serde_json::Error {
+        serde_json::from_str::<u8>("x").unwrap_err()
+    }
+
+    #[test]
+    fn a_call_that_cannot_answer_for_now_is_503_or_504_when_the_console_gave_up_waiting() {
+        let cases = [
+            (E::Nng(nng::Error::TimedOut), StatusCode::GATEWAY_TIMEOUT),
+            (
+                E::Connection(ConnectionError::Nng(nng::Error::TimedOut)),
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                E::Connection(ConnectionError::Dial {
+                    address: "tcp://node:5555".into(),
+                    cause: nng::Error::TimedOut,
+                }),
+                StatusCode::GATEWAY_TIMEOUT,
+            ),
+            (
+                E::Connection(ConnectionError::Dial {
+                    address: "tcp://node:5555".into(),
+                    cause: nng::Error::ConnectionRefused,
+                }),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                E::Nng(nng::Error::ConnectionRefused),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (E::Nng(nng::Error::Closed), StatusCode::SERVICE_UNAVAILABLE),
+            (
+                E::Connection(ConnectionError::DnsResolution("no host".into())),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (unreachable("library"), StatusCode::SERVICE_UNAVAILABLE),
+            (unreachable("playback"), StatusCode::SERVICE_UNAVAILABLE),
+            (
+                unreachable("source 'bandcamp'"),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(transport_status(&error), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_409_and_a_lasting_fault_behind_the_console_is_502() {
+        let cases = [
+            (E::Refused("no such device".into()), StatusCode::CONFLICT),
+            (
+                E::Refused("invalid command: unknown variant `x`".into()),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                E::Service("library response parse error: expected value".into()),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                E::Service("Invalid request: unknown variant `x`".into()),
+                StatusCode::BAD_GATEWAY,
+            ),
+            // An answer this console cannot read is the node's lasting fault, as the gateway's
+            // own parse error is.
+            (E::Serialization(unreadable()), StatusCode::BAD_GATEWAY),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(transport_status(&error), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_playback_command_is_409_refused_502_old_or_unexpected_503_or_504_unreachable() {
+        let status = |e: E| playback_failure_status(&PlaybackFailure::from(e));
+        assert_eq!(
+            status(E::Refused("no such device".into())),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(E::Refused("invalid command: unknown variant `x`".into())),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            status(E::Service("Unexpected response".into())),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            status(unreachable("playback")),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(E::Nng(nng::Error::TimedOut)),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            status(E::Nng(nng::Error::ConnectionRefused)),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// The words of an unreachable playback service stay the gateway's own.
+    #[test]
+    fn an_unreachable_playback_service_keeps_the_gateways_words() {
+        let failure = PlaybackFailure::from(unreachable("playback"));
+        assert!(
+            matches!(failure, PlaybackFailure::Unreachable(_)),
+            "{failure:?}"
+        );
+        assert_eq!(playback_failed(&failure).1["error"], words("playback"));
+    }
+
+    #[test]
+    fn a_library_that_cannot_answer_for_now_is_503_or_504() {
+        let via_gateway = |e: E| library_failure_status(&map_gw_to_lib_error(e));
+        assert_eq!(
+            via_gateway(unreachable("library")),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            via_gateway(E::Nng(nng::Error::TimedOut)),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            via_gateway(E::Nng(nng::Error::ConnectionRefused)),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn a_lasting_fault_in_the_library_is_502() {
+        let internal = |m: &str| {
+            library_failure_status(&ClientError::Protocol(ProtocolError::Internal {
+                message: m.into(),
+            }))
+        };
+        assert_eq!(internal("disk full"), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            internal("No space left on device (os error 28)"),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            library_failure_status(&map_gw_to_lib_error(E::Service(
+                "Invalid request: unknown variant `x`".into()
+            ))),
+            StatusCode::BAD_GATEWAY
         );
     }
 }

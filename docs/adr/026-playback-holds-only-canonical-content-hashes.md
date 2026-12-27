@@ -8,6 +8,8 @@ Amended by ADR-039 (proposed): §2.1, §2.3 and §3, plus a new play-fact rule (
 
 Amended by ADR-065 (2026-12-14): C1 `PlayRef` only for audible and held-listen items, never `QueueEntry`; C3 recordings write no plays, for now.
 
+Amended 2026-12-25 (#279): replace/edit asks the library in batches, not once per hash (see "Amendment 2026-12-25").
+
 Builds on ADR-017 (play facts; its Context and §6.4 are corrected by this ADR), ADR-004 (readers and writers deploy together), ADR-009 (gateway compatibility). Related: ADR-011 (read-your-writes), ADR-013 (duplicate merge).
 
 ## Context
@@ -109,9 +111,10 @@ The first unresolved entry fails the whole batch with its 1-based position (`Unp
 
 - 422: a refused hash (unknown, ambiguous, not canonical, not in queue, ambiguous across sets).
 - 404: a missing playlist.
-- 503: a library or playback that cannot be reached.
+- 503: a library or playback that cannot be reached (504: the console gave up waiting).
 - 502: an old node or another protocol error.
 - **Known gap:** the gateway's "service unreachable" arrives as an untyped Internal error, so it is a 502 for now. #100 tracks a typed `GatewayResponse::ServiceUnreachable`.
+- *Amended 2026-12-27 (Joakim decided, Ludwig 1307: "Try again in a moment." only where waiting can help):* the gap is closed without a wire change: the gateway builds the message in one place (`GatewayResponse::service_unreachable`), `gateway_client` reads it once into `NngClientError::ServiceUnreachable`, a transport failure, and the console answers 503.
 
 ### A8. Deploy
 
@@ -162,3 +165,20 @@ Play facts are written to the log of the ref's layer. Plays of a recording go to
 ### C4. Deploy (updates §3)
 
 Deploy library, gateway and console first, then playback and mdma-audio together.
+
+## Amendment 2026-12-25: replace/edit resolves in batches (#279)
+
+Updates A1.2's Replace/edit set. It stays above as written. Found by #274's measurement: an Up next edit sent one `get_track` per row, about 15 ms each on stage2, so about 15 s at 967 rows.
+
+### D1. One request per 1000 hashes
+
+1. **Decided:** `LibraryBackend::resolve_for_queue_replace` asks the library side through `LibraryRequest::ResolveTracks { hashes }`, one request per `MAX_RESOLVE_TRACKS` (1000) hashes: one at 967 rows, ten at 10,000. The answer, `LibraryResponse::TracksResolved`, is one `PlaylistEntry` per hash in the order asked; any other count is refused as `InvalidRequest`.
+2. The library and its stub answer it with `library_projection::resolve_tracks`, which indexes the catalogue `GetTrack` reads once per batch (`PrefixIndex`: sorted normalized hashes, each prefix's range found by binary search) and applies `resolve_prefix`'s and `resolve_entry`'s rules to each hash, so a batch costs one pass over the catalogue, not one per hash. The queue side of an edit is indexed the same way, once per edit. The client reads each entry as `resolve_full_hash` reads a `get_track` answer (`library_ipc_client::resolved_entry`): unknown, hidden and purged are `TrackNotFound`, an ambiguous prefix is `AmbiguousHash` with its candidates sorted and each named once (in both paths), a legacy short-hash entity is `NotCanonical`. So each hash resolves as it did with a lookup of its own.
+3. A1.1 still holds: every ID is resolved, full hashes too, with no canonical shortcut. `combine` is unchanged: a hash naming different tracks in the queue and the library is refused (`AmbiguousAcrossQueueAndLibrary`), and a stale queue entry survives.
+4. The first hash that does not resolve fails the lot, and no later batch is sent. A failed batch request, or an answer without one entry per hash, is `ResolveError::BatchLookup` (how many hashes, and why), which blames no single hash. A node that predates the request refuses it; the edit fails (the console answers 502, A7), with no fallback to a lookup per row.
+5. The console logs one debug line per edit with its row count and the number of library requests.
+6. Add (`next`, `append`, play-now, playlist to queue) and Remove are unchanged (#280 covers the other per-row lookups).
+
+### D2. Deploy
+
+Gateway and library before the console and CLI, as A8: a new client against an old node fails every edit and replace until the node is updated.

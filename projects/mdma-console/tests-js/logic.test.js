@@ -1,8 +1,8 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
 import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
-import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey } from "../static/js/logic.js";
+import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey, recentAlbums, cardTracks, playlistTracksIn } from "../static/js/logic.js";
 
-import { fill } from "../static/js/core.js";
+import { fill } from "../static/js/dom.js";
 
 import golden from "./fixtures/bpm_params.json" with { type: "json" }; // shared with the Rust test in src/api/library.rs
 
@@ -205,13 +205,14 @@ Deno.test("bandcamp line: the status's own words when the status came", () => {
   eq(bandcampLine({ connected: false }, null), "Bandcamp is not running");
 });
 
-Deno.test("bandcamp line: an unavailable source is not running", () => {
+Deno.test("bandcamp line: an unavailable source is not running, nor one the console gave up waiting for", () => {
   eq(bandcampLine(null, { status: 503, body: null, message: "HTTP 503" }), "Bandcamp is not running");
+  eq(bandcampLine(null, { status: 504, body: null, message: "HTTP 504" }), "Bandcamp is not running");
 });
 
 Deno.test("bandcamp line: any other failure says why, as every view does", () => {
-  eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer.");
-  eq(bandcampLine(null, { status: 500, body: null, message: "HTTP 500" }), "The node hit a problem. Try again in a moment.");
+  eq(bandcampLine(null, { status: 0, body: { error: "offline" }, message: "offline" }), "The node did not answer. Try again in a moment.");
+  eq(bandcampLine(null, { status: 502, body: null, message: "HTTP 502" }), "The node hit a problem.");
   eq(bandcampLine(null, { status: 404, body: null, message: "HTTP 404" }), "That is no longer there.");
 });
 
@@ -257,7 +258,7 @@ Deno.test("upload row: a refusal carries the node's reason, not a transport erro
   const row = uploadRow("b.txt", { error: { status: 415, body: { error: "the name is not that of an audio file the library takes" } } });
   eq(JSON.stringify(row), JSON.stringify({ name: "b.txt", ok: false, text: "the name is not that of an audio file the library takes" }));
   eq(uploadRow("big.flac", { error: { status: 413, body: { error: "a file may have at most 4294967296 bytes" } } }).text, "a file may have at most 4294967296 bytes");
-  eq(uploadRow("a.flac", { error: { status: 0, body: { error: "offline" } } }).text, "The node did not answer.");
+  eq(uploadRow("a.flac", { error: { status: 0, body: { error: "offline" } } }).text, "The node did not answer. Try again in a moment.");
 });
 
 Deno.test("ingest summary: counts ingested and failed, plural-aware", () => {
@@ -556,6 +557,22 @@ Deno.test("group albums: the cover is that of the smallest content hash that has
   ]);
   eq(albums[0].cover, "/cover/h1");
   eq(albums[1].cover, null);
+});
+
+Deno.test("recent albums: the album with the newest track first", () => {
+  const albums = recentAlbums([tr("h1", { album: "Old", added: "2026-01-01" }), tr("h2", { album: "New", added: "2026-03-01" }), tr("h3", { album: "Old", added: "2026-02-01" })]);
+  eq(albums.map((a) => a.name).join(","), "New,Old");
+});
+
+Deno.test("card tracks: an album's in album order, an artist's, a playlist's lines with placeholders; none once gone", () => {
+  const tracks = [tr("h1", { album: "A", artist: "X", track_number: 2 }), tr("h2", { album: "B", artist: "Y" }), tr("h3", { album: "A", artist: "X", track_number: 1 })];
+  const library = { tracks, byHash: new Map(tracks.map((t) => [t.hash, t])), playlists: [{ name: "P", hashes: ["h2", "gone", "h2"] }] };
+  eq(order(cardTracks({ kind: "album", name: "A" }, library)), "h3,h1");
+  eq(order(cardTracks({ kind: "artist", name: "X" }, library)), "h1,h3");
+  eq(order(cardTracks({ kind: "playlist", name: "P" }, library)), "h2,gone,h2");
+  eq(cardTracks({ kind: "playlist", name: "P" }, library)[1].title, null);
+  eq(order(playlistTracksIn(library.playlists[0], library.byHash)), "h2,gone,h2");
+  for (const kind of ["album", "artist", "playlist"]) eq(cardTracks({ kind, name: "Nope" }, library).length, 0);
 });
 
 Deno.test("group albums: names group by exact string, though they sort accent- and case-insensitively", () => {

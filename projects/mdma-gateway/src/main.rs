@@ -182,11 +182,7 @@ where
 
     let resp_bytes = match slot.exchange_within(&request_bytes, recv_timeout) {
         Ok(reply) => reply,
-        Err(e) => {
-            return GatewayResponse::Error {
-                message: format!("{} service unreachable: {}", service_name, e),
-            }
-        }
+        Err(e) => return GatewayResponse::service_unreachable(service_name, e),
     };
 
     match serde_json::from_slice(resp_bytes.as_slice()) {
@@ -1375,7 +1371,8 @@ mod tests {
 
         match ask_playback(&gateway_address) {
             GatewayResponse::Error { message } => assert!(
-                message.starts_with("playback service unreachable: recv failed:"),
+                message.starts_with("playback service unreachable: recv failed:")
+                    && gateway_protocol::is_service_unreachable(&message),
                 "{message}"
             ),
             other => panic!("unexpected reply: {other:?}"),
@@ -1971,7 +1968,8 @@ mod tests {
 
         match ask_playback(&gateway) {
             GatewayResponse::Error { message } => assert!(
-                message.starts_with("playback service unreachable: send failed:"),
+                message.starts_with("playback service unreachable: send failed:")
+                    && gateway_protocol::is_service_unreachable(&message),
                 "{message}"
             ),
             other => panic!("unexpected reply: {other:?}"),

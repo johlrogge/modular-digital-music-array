@@ -2104,13 +2104,12 @@ mod tests {
         let ingest = ingest_on(&node);
         let said = RefCell::new(Vec::new());
         let warn = |line: &str| said.borrow_mut().push(line.to_string());
-        // a cache file where no file can be: a folder that is not there
-        let cache = HashCache::load(
-            Some(std::path::PathBuf::from(
-                "/nonexistent/mdma/hash-cache.json",
-            )),
-            KeyScheme::path(),
-        );
+        // a cache file where no file can be: its folder is a link to a folder that is not
+        // there, so there is no cache to read and no folder can be made for it
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("cache");
+        std::os::unix::fs::symlink(dir.path().join("gone"), &folder).unwrap();
+        let cache = HashCache::load(Some(folder.join("hash-cache.json")), KeyScheme::path());
         let host = StickHost::new(
             &node.library.backend,
             &stick.files,

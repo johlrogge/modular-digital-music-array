@@ -57,39 +57,7 @@ ssh mdma@mdma-909-studio.local 'ls -lh /music'
 
 **Recovery:**
 
-1. **Check snapshot history**:
-```bash
-ssh mdma@mdma-909-studio.local
-ls -lh /var/lib/mdma/snapshots/
-```
-
-2. **View what changed**:
-```bash
-LATEST=$(ls -t /var/lib/mdma/snapshots/pre-update-*.txt | head -1)
-PREVIOUS=$(ls -t /var/lib/mdma/snapshots/pre-update-*.txt | head -2 | tail -1)
-diff "$PREVIOUS" "$LATEST"
-```
-
-3. **Downgrade problematic package**:
-```bash
-# If mdma-909 is broken, find previous version
-xbps-query -R mdma-909
-
-# Force install previous version
-sudo xbps-install -f mdma-909-0.0.9_1
-```
-
-4. **Verify health**:
-```bash
-mdma-health-check
-```
-
-5. **Restart services**:
-```bash
-sudo sv restart mdma-909
-```
-
-**Recovery time:** 2-5 minutes
+There is no official rollback yet (no snapshots, no `mdma-update` wrapper). See RELEASING.md Troubleshooting, "Rollback a bad deploy", and step 10 for the update path. Any manual downgrade needs Joakim's OK and is recorded as a workaround.
 
 ### Scenario 3: NVMe Drive Failure
 
@@ -284,7 +252,7 @@ ssh mdma@mdma-909-studio.local 'mdma-health-check'
 # Connect monitor and keyboard to unit
 # Check network status
 ip addr show
-systemctl status NetworkManager  # or dhcpcd
+sv status dhcpcd wpa_supplicant
 
 # Restart networking
 sudo sv restart dhcpcd
@@ -438,7 +406,6 @@ Verified on mdma-stage on 2026-10-26.
 - SSH keys (`~/.ssh/mdma_deploy_ed25519`)
 
 **Important (should backup):**
-- Package snapshots (`/var/lib/mdma/snapshots/`)
 - Configuration files (`/etc/mdma/`)
 
 **Not needed (can regenerate):**
@@ -462,8 +429,8 @@ rsync -avP --delete /music/ nas.local:/mdma-backups/music/
 rsync -avP --delete /metadata/ nas.local:/mdma-backups/metadata/
 ```
 
-#### Strategy 3: ZFS Snapshots (Advanced)
-If using ZFS on NVMe:
+#### Strategy 3: ZFS Snapshots (not used by MDMA)
+MDMA does not use ZFS; this is only an example for a node set up that way:
 ```bash
 # Daily snapshots
 zfs snapshot tank/music@$(date +%Y%m%d)
@@ -491,9 +458,8 @@ This ensures recovery procedures actually work when needed.
 **When all else fails:**
 
 1. Review this documentation
-2. Check project knowledge in Claude.ai
-3. Review MDMA GitHub issues
-4. SSH to unit and examine logs: `journalctl -xe`
-5. Take deep breath, you've got this
+2. Review MDMA GitHub issues
+3. SSH to unit and examine logs: `tail /var/log/socklog/daemon/current` and `/var/log/mdma-klog`
+4. Take deep breath, you've got this
 
 Remember: The music is safe on separate partitions. Everything else is just code and configuration, which can be rebuilt.

@@ -1,5 +1,5 @@
 // Text formatting shown across the console: durations, counts, times, BPM, sync progress.
-import { formatBytes, formatDuration, plural, fmt, fmtMs, remainingText, clockText, fmtTotal, ago, greeting, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
+import { formatBytes, formatDuration, plural, fmt, fmtMs, remainingText, clockText, fmtTotal, ago, greeting, untilNextHour, phaseText, reportText, subOf, songCounts, paddedCount, bpmText } from "../static/js/format.js";
 
 function eq(actual, expected) {
   if (actual !== expected) throw new Error("expected " + JSON.stringify(expected) + ", got " + JSON.stringify(actual));
@@ -163,4 +163,34 @@ Deno.test("bpmText: digits asks for decimals", () => {
   eq(bpmText({ bpm: 128 }, " BPM", 2), "128.00 BPM");
   eq(bpmText({ bpm: 127.6 }, "", 1), "127.6");
   eq(bpmText({ bpm: null }, "", 2), "");
+});
+
+// Stockholm's clocks in 2026: CET (UTC+1) until 29 March 01:00 UTC, CEST (UTC+2) until 25 October 01:00 UTC.
+const SPRING = Date.UTC(2026, 2, 29, 1);
+const AUTUMN = Date.UTC(2026, 9, 25, 1);
+const stockholm = (at) => (at.getTime() >= SPRING && at.getTime() < AUTUMN ? 120 : 60);
+const MIN = 60000;
+
+Deno.test("untilNextHour: the wait to the next turn of the hour on the local clock, a whole hour at the turn itself", () => {
+  eq(untilNextHour(new Date(Date.UTC(2026, 11, 27, 10, 30)), stockholm), 30 * MIN); // 11:30 CET
+  eq(untilNextHour(new Date(Date.UTC(2026, 11, 27, 10, 59, 59, 999)), stockholm), 1);
+  eq(untilNextHour(new Date(Date.UTC(2026, 11, 27, 11)), stockholm), 60 * MIN); // 12:00 CET
+  // A zone half an hour off UTC turns its hours at :30 UTC.
+  eq(untilNextHour(new Date(Date.UTC(2026, 11, 27, 10, 0)), () => 330), 30 * MIN);
+});
+
+Deno.test("untilNextHour: across a change of the clocks the wait ends at the change, and the next is reckoned from there", () => {
+  // Forward: at 01:30 CET the next turn is the change, 30 minutes on, when the clock reads 03:00 CEST.
+  eq(untilNextHour(new Date(SPRING - 30 * MIN), stockholm), 30 * MIN);
+  eq(untilNextHour(new Date(SPRING), stockholm), 60 * MIN);
+  // Back: at 02:30 CEST the next turn is the change, when the clock reads 02:00 CET; then 03:00 CET an hour on.
+  eq(untilNextHour(new Date(AUTUMN - 30 * MIN), stockholm), 30 * MIN);
+  eq(untilNextHour(new Date(AUTUMN), stockholm), 60 * MIN);
+  eq(untilNextHour(new Date(AUTUMN + 15 * MIN), stockholm), 45 * MIN);
+});
+
+Deno.test("untilNextHour: by default the zone is the Date's own", () => {
+  const now = new Date(2026, 11, 27, 11, 30, 0, 0);
+  const next = new Date(now.getTime() + untilNextHour(now));
+  eq([next.getHours(), next.getMinutes(), next.getSeconds()].join(":"), "12:0:0");
 });

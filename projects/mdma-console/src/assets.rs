@@ -178,7 +178,51 @@ mod tests {
     // Raised 147 to 148 KiB with the editor's drag-to-scrub, wheel scrolling and cue markers in the overview; measured 150737 B
     // Raised 148 to 149 KiB with the per-band height curves, the silence floor and the stacked overview; measured 151730 B
     // Raised 148 to 149 KiB with the editor's d prefix (dd, dm, dA to dH); measured 151701 B
-    const JS_BUDGET_GZ: usize = 149 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 149 to 152 KiB with utsikt (the view layer, ADR-068 S1) and Settings > Speakers on it; measured 154850 B
+    // Raised 152 to 153 KiB with utsikt v0.7.0 (the overlay stack, ADR-068); measured 156558 B
+    // Raised 153 to 155 KiB with Settings > Updates on utsikt (#261: updates.js out, updates.ts and listViews.ts in); measured 157969 B
+    // Raised 155 to 156 KiB with Settings > About on utsikt (#263) merged with Command line (#266); measured 159140 B
+    // Raised 156 to 157 KiB with Settings > Key notation on utsikt (#264: keyNotation.ts, segmentedView in listViews.ts) merged in; measured 159858 B, 159765 B with About and Command line on reportFault
+    // Raised 157 to 158 KiB with Settings > Advanced on utsikt (#270: advanced.ts, glyph in listViews.ts) merged with Rekordbox (#267); measured 161004 B
+    // Settings > Bandcamp on utsikt (#268: bandcamp.js out, bandcamp.ts in) with utsikt v0.9.0 merged in: measured 161721 B, so 158 KiB holds
+    // Raised 158 to 159 KiB with utsikt v0.10.0 (on/off attributes as words; disabled on text and file inputs) and disabledWhen in listViews.ts; measured 161924 B
+    // Raised 159 to 160 KiB with Settings > Add music on utsikt (#269: addmusic.js out, addmusic.ts in); measured 162972 B
+    // Raised 160 to 161 KiB with utsikt v0.11.0 and the confirm on the overlay stack (#271: overlays.ts); measured 164394 B
+    // Menus on the overlay stack (#272: openMenu's DOM, placement and outside click out of core.js, into overlays.ts and CSS anchor positioning): measured 164470 B, so 161 KiB holds
+    // Raised 161 to 162 KiB with the menu following a redrawn opener and a confirm taking an open menu's place (#272: anchorIn in lists.js, the moved action and the page watch in overlays.ts; nothing removed from core.js); measured 164942 B
+    // Raised 162 to 164 KiB with utsikt v0.12.0 and the Bin on utsikt (#273: bin.js, binView.js and recordings.js's bin rows out, bin.ts and sleeve in listViews.ts in); measured 167402 B
+    // Raised 164 to 165 KiB with utsikt v0.15.0 (focusable rows, pointer events and capture, watch from one ResizeObserver and one IntersectionObserver); measured 168241 B
+    // Raised 165 to 168 KiB with the shared track row on utsikt (#274 S1: trackRow.ts, rowKeyAction in lists.js); measured 171396 B.
+    // trackRow.js is in the table but no page imports it yet, so no page loads it until Up next moves onto it
+    // Raised 168 to 173 KiB with Up next's panel on utsikt (#274 S1: upNext.ts, trackRow.ts's swipe; no drag yet); measured 176805 B
+    // Raised 173 to 174 KiB with utsikt v0.17.0 (drag to reorder: the gesture overlay, autoscroll); measured 177506 B
+    // Raised 174 to 175 KiB with drag to reorder in Up next's panel (#274 S1: the handle, dropAt, autoscroll); measured 178454 B
+    // Raised 175 to 176 KiB with utsikt v0.18.0's swipe recipe in Up next's panel (#274 S1: the list hears the press, a row takes the finger past the slop); measured 179405 B
+    // Raised 176 to 177 KiB with utsikt v0.21.0 (memo, state-driven focus, and windowed.ts, which install copies and no page imports yet); measured 180337 B
+    // Up next's rows on utsikt's memo, their heights read as a drag begins, and its sync without a pass over the queue (#274): measured 181169 B, so 177 KiB holds
+    // Raised 177 to 178 KiB with Up next's review fixes (#274: a per-row last flag for the moves, a drag reading its rows again after a sync, a resize or an unfinished read); measured 181298 B
+    // Raised 178 to 179 KiB with the queue view on utsikt (#274 S2.1: columnHead.ts, queueView in upNext.ts; queue.js's DOM rows, filter bar and Now playing out) and utsikt v0.22.0; measured 182625 B
+    // Raised 179 to 180 KiB with Up next's focus from the state (#274 S2.2: row-step, rowStepAction, the focus ask and the paging step); measured 183586 B
+    // Raised 180 to 183 KiB with the one track list model (#274 S3.1, ADR-072: trackListView.ts out of upNext.ts, Recently played on utsikt in recentlyPlayed.ts, rowWorld.js, trackRow.ts's unavailable lines, end cell and place in the list); measured 186846 B
+    // Raised 183 to 184 KiB with windowed track lists (#274 S3.2, ADR-072: windowOf, the keys worked out as far as drawn, page steps, the panel's list as its own scroller) and utsikt v0.25.0; measured 187577 B
+    // Raised 184 to 185 KiB with the library's Tracks tab on utsikt (#274 S3.3: libraryTracks.ts, the sorted header in columnHead.ts, the narrowing's filters and reason in trackListView.ts, libraryNote, sorted again on a changed sort key); measured 189224 B
+    // Raised 185 to 187 KiB with Marked, the album, artist and playlist pages on utsikt (#274 S3.4: rowPane.ts narrowedRows, pageKind, notes with a link; the library's Tracks tab on the same pane, one sort, retry advice in errors.js); measured 190970 B
+    // Raised 187 to 188 KiB with utsikt v0.26.0 (#274: the page's one frame queue, ui/frame.ts and pageFrames.ts, the renderer's write-back of acted elements and its draw-change tracking); measured 191911 B
+    // The workbench's preview deck (#274 S4.1: the timeline out of the rows, one deck per workbench): measured 192347 B, so 188 KiB holds
+    // Raised 188 to 190 KiB with the workbench's library pane on utsikt (#274 S4.2: workbenchRows.ts, preview rows and the row tool in the list model, rowPane.ts's fetch, relative and filters note), while trackList.js stays for the playlist pane until S4.4; measured 193605 B
+    // The S4.3 playlist pane on utsikt (#274: the insertion marker, Remove, focus after an edit): measured 194313 B, so 190 KiB held
+    // Lowered 190 to 182 KiB with the old DOM lists deleted (#274 S4.4: trackList.js, pointer.js, lists.js's rows and rowNav out; the bare page's keys through rowWorld.js's list registry); measured 186162 B
+    // Raised 182 to 184 KiB with Home on utsikt (#262 S5.1: home.ts, cards and tiles as listViews.ts views); the DOM cards stay in lists.js until S5.2; measured 188173 B
+    // Raised 184 to 187 KiB with the library grids, the bulk bar, the artist's album grid and the rail on utsikt (#262 S5.2: library.ts, rowsAbove.ts, rail.ts, one card model; the DOM cards deleted); measured 191128 B
+    // Raised 187 to 189 KiB with the narrowing bar as an utsikt root (#262 S5.3a: narrowBar.ts; the bar's DOM out of narrow.js); measured 192848 B
+    // Raised 189 to 191 KiB with the filters sheet as an utsikt root (#262 S5.3b: filtersSheet.ts on the overlay layer; #fsheet's markup and painting out); measured 195503 B
+    // Raised 191 to 192 KiB with utsikt v0.28.0-v0.30.0 (canvas paint, owns, aria-current, search and number fields; #262); measured 195956 B
+    // Raised 192 to 194 KiB with the collection heads and Marked as utsikt roots (#262 S5.4: collectionHead.ts, marked.ts; collectionHeader and playlist.js's header DOM out); measured 197866 B
+    // Raised 194 to 195 KiB with Find duplicates as an utsikt root (#262 S5.5: manage.ts; confirmIrreversible out) on top of the plugin nav (S5.7); measured 198968 B
+    // Raised 195 to 198 KiB with the router, toast, askText and page heads as roots (#262 S5.8: core.js 1054 to 754 lines); measured 202457 B
+    // Raised 198 to 200 KiB with the workbench frame, the deck's head and the overview strip on utsikt's canvas paint (#262 S5.9: workbenchFrame.ts, overviewStrip.ts); measured 204586 B
+    // Raised 200 to 202 KiB with how lossless files are stored on Add music (#290, ADR-074: losslessStorage.ts as a root of its own); measured 205848 B
+    const JS_BUDGET_GZ: usize = 202 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

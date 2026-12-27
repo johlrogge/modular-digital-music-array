@@ -224,7 +224,7 @@ sudo pacman -S nss-mdns
 sudo sed -i 's/^hosts:.*/hosts: files mymachines mdns_minimal [NOTFOUND=return] resolve [!UNAVAIL=return] dns/' /etc/nsswitch.conf
 
 # Restart avahi
-sudo systemctl restart avahi-daemon
+sudo sv restart avahi-daemon
 
 # Try pinging again
 ping welcome-to-mdma.local

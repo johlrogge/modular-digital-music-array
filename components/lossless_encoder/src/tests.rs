@@ -1386,6 +1386,35 @@ fn the_observer_is_told_the_budget_of_the_encode_and_of_the_checks() {
 }
 
 #[test]
+fn a_slow_budget_probe_is_timed_at_both_points_and_in_no_phase() {
+    // The clock moves only when the probe answers: two seconds, as a probe of a playback
+    // service that is down waits for its timeouts.
+    let clock = Arc::new(retry::FakeClock::default());
+    let probe_clock = Arc::clone(&clock);
+    let run = dr40x_wav();
+    let recorder = crate::PhaseRecorder::new(&*clock);
+    Encoder::new()
+        .with_budget(move || {
+            probe_clock.advance(std::time::Duration::from_secs(2));
+            CpuBudget::Quiet
+        })
+        .encode_observed(&run.src, run.staging(), &recorder)
+        .expect("verified");
+    for at in [BudgetPoint::Encode, BudgetPoint::Checks] {
+        assert_eq!(
+            recorder.budget_took(at),
+            Some(std::time::Duration::from_secs(2)),
+            "{at:?}"
+        );
+    }
+    assert!(
+        recorder.phases().iter().all(|(_, took)| took.is_zero()),
+        "{:?}",
+        recorder.phases()
+    );
+}
+
+#[test]
 fn the_observer_is_told_the_budget_of_a_known_source_too() {
     let run = dr40x_wav();
     let log = BudgetLog::default();

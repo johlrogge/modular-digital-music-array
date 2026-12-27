@@ -426,11 +426,11 @@ Cross-compile and deploy to a Raspberry Pi:
 ```bash
 just beacon-cross       # cross-compile beacon for aarch64
 just deploy-dev         # build and deploy all services to welcome-to-mdma.local
-just deploy-library     # deploy one service; optional host, defaults to prod (PI_HOST)
-just deploy-library mdma-stage.local
+just deploy-library mdma-stage2.local   # deploy one service; the host is required (argument or PI_HOST)
+just deploy-library mdma-johlyroger.local --production   # production (alias pi) needs --production after the host
 ```
 
-Deploy recipes use the project ssh config with BatchMode, so they never hang on a host-key prompt.
+Deploy recipes use the project ssh config with BatchMode, so they never hang on a host-key prompt. Hosts, deploying, power, hangs and reinstall are in the [runbook](docs/runbook.md).
 
 From the laptop on the same network, the CLI finds nodes on its own:
 
@@ -455,7 +455,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.63.1 → 0.67.1
+mdma self-update --check    # only say: mdma 0.63.1 → 0.68.0
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -505,7 +505,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.67.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.68.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -525,6 +525,16 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.68
+
+**Use "Update all" on the node** and run `mdma self-update` for the CLI. The console now needs Chrome 129, Safari 26 or Firefox 148 or later.
+
+- **Lossless uploads are stored as uploaded by default (ADR-074):** an AIFF or WAV is listed and playable in about a second. Settings > Add music > "Store lossless files" switches to "compressed to FLAC"; FLAC files already stored are unchanged.
+- **The console's pages run on utsikt:** every page but Recordings and the editor's timeline. Up next gains drag to reorder and swipe from anywhere in a row, and its edits resolve tracks 1000 at a time.
+- **Faster ingest:** the conversion uses every core but one while nothing plays, and the library logs each ingest's phases.
 
 ---
 
@@ -856,7 +866,7 @@ PcmHash v1 (ADR-012) is a container-independent identity hash over decoded lossl
 
 Merged-away files go to `/music/archive/`, never deleted directly. `mdma library archive` lists them; `mdma library archive empty [--yes]` is the only way to delete them permanently, and it deletes only what was listed.
 
-Bandcamp sync defers, and resync and check refuse, when the library is unreachable, instead of re-downloading everything. `just deploy-<svc> [host]` takes an optional host (default prod / `PI_HOST`) and never hangs on a host-key prompt.
+Bandcamp sync defers, and resync and check refuse, when the library is unreachable, instead of re-downloading everything. `just deploy-<svc> <host> [--production]` takes a required host (no default; production, `mdma-johlyroger.local`, alias `pi`, needs `--production` after it) and never hangs on a host-key prompt.
 
 Provisioned nodes now run socklog as the syslog daemon; logs go under `/var/log/socklog/`. avahi-daemon is enabled on upgrade, which fixes mDNS discovery on nodes where it was missing.
 

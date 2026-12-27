@@ -269,7 +269,7 @@ fn internal_error(message: String) -> library_ipc_client::LibraryResponse {
 }
 
 /// The default fake library: it answers `GetTrack` for the tracks it holds, and
-/// refuses every other request.
+/// `ResolveTracks` with the library's own resolver over them; it refuses every other request.
 fn resolve_get_track(
     tracks: &[String],
     grid: Option<&library_ipc_client::BeatGridInfo>,
@@ -278,9 +278,19 @@ fn resolve_get_track(
     use library_ipc_client::{LibraryRequest, LibraryResponse, ProtocolError};
     let hash = match request {
         LibraryRequest::GetTrack { hash } => hash,
+        LibraryRequest::ResolveTracks { hashes } => {
+            let indexed: Vec<library_projection::IndexedTrackInfo> = tracks
+                .iter()
+                .map(|t| library_projection::IndexedTrackInfo::new_empty(t.clone()))
+                .collect();
+            return match library_projection::resolve_tracks(&indexed, &hashes) {
+                Ok(entries) => LibraryResponse::TracksResolved(entries),
+                Err(e) => LibraryResponse::Error(e),
+            };
+        }
         other => {
             return internal_error(format!(
-                "the fake library only answers GetTrack, got {other:?}"
+                "the fake library only answers GetTrack and ResolveTracks, got {other:?}"
             ))
         }
     };

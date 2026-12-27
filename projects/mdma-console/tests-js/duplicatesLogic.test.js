@@ -30,6 +30,9 @@ import {
   failedOutcome,
   foldRun,
   runText,
+  leftText,
+  leftTone,
+  LEFT_BEFORE_OK,
   runTone,
   PAGE_SIZE,
   mergedText,
@@ -271,10 +274,12 @@ Deno.test("how a failed merge was answered: by the library, not sent, silent, or
   same(answerKind(failed(merge.refused[0])), "library");
   same(answerKind(failed(merge.failed)), "library");
   same(answerKind({ status: 503, body: { error: "Gateway not available" } }), "unsent");
-  same(answerKind({ status: 503, body: { error: "Timed out" } }), "silent");
-  same(answerKind({ status: 502, body: { error: "library service unreachable: Timed out" } }), "silent");
+  same(answerKind({ status: 504, body: { error: "nng error: Timed out" } }), "silent");
+  same(answerKind({ status: 503, body: { error: "library service unreachable: recv failed: Timed out" } }), "silent");
   same(answerKind({ status: 0 }), "silent");
   same(answerKind({ status: 409, body: { error: "track a: its audio was purged" } }), "other");
+  // a lasting fault in the library is its answer, not silence
+  same(answerKind({ status: 502, body: { error: "Protocol error: disk full" } }), "other");
 });
 
 Deno.test("each group's result: merged, changed meanwhile, refused with the statement, or no answer", () => {
@@ -285,17 +290,17 @@ Deno.test("each group's result: merged, changed meanwhile, refused with the stat
   same(failedOutcome(step, { status: 409, body: { error: "track a: its audio was purged" } }), { kind: "refused", copies: 0, text: "Night Drive – Kessler: Couldn't merge: track a: its audio was purged" });
   same(failedOutcome(step, failed(merge.refused[0])), { kind: "refused", copies: 0, text: "Night Drive – Kessler: " + merge.refused[0].body.error + "." });
   same(failedOutcome(step, failed(merge.failed)).kind, "refused");
-  same(failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } }), { kind: "silent", copies: 0, text: "Night Drive – Kessler: The node did not answer in time; it may still be merging." });
-  same(failedOutcome(step, { status: 503, body: { error: "Timed out" } }).kind, "silent");
+  same(failedOutcome(step, { status: 503, body: { error: "library service unreachable: recv failed: Timed out" } }), { kind: "silent", copies: 0, text: "Night Drive – Kessler: The node did not answer in time; it may still be merging." });
+  same(failedOutcome(step, { status: 504, body: { error: "nng error: Timed out" } }).kind, "silent");
   same(failedOutcome(step, { status: 0 }).kind, "silent");
-  same(failedOutcome(step, { status: 503, body: { error: "Gateway not available" } }), { kind: "unsent", copies: 0, text: "Night Drive – Kessler: Couldn't merge: Gateway not available" });
+  same(failedOutcome(step, { status: 503, body: { error: "Gateway not available" } }), { kind: "unsent", copies: 0, text: "Night Drive – Kessler: Couldn't merge: Gateway not available. Try again in a moment." });
 });
 
 Deno.test("a run goes on after 409 and 422 and stops when the node does not answer, counting what was not tried", () => {
   const done = { kind: "merged", copies: 2 };
   const changed = failedOutcome(step, { status: 409, body: { reason: "no_duplicates", error: "gone" } });
   const refused = failedOutcome(step, { status: 422, body: { reason: "no_losers", error: "nothing to merge" } });
-  const silent = failedOutcome(step, { status: 502, body: { error: "library service unreachable: Timed out" } });
+  const silent = failedOutcome(step, { status: 503, body: { error: "library service unreachable: recv failed: Timed out" } });
   const unsent = failedOutcome(step, { status: 503, body: { error: "Gateway not available" } });
   same([changed.kind, refused.kind], ["changed", "refused"]);
   same([changed, refused, done, silent, unsent].map(stopsRun), [false, false, false, true, true]);
@@ -317,6 +322,18 @@ Deno.test("the summary of a run says what was merged and what was not", () => {
   );
   same(runText({ ...base, stopped: "unsent", notTried: 2 }), "Nothing was merged. Nothing was sent to the node, so the run stopped; 2 groups not tried.");
   same(runText({ ...base, changed: 1 }), "Nothing was merged. 1 group changed meanwhile.");
+});
+
+Deno.test("a run left during a merge says what was merged and how many groups were not tried", () => {
+  const base = { groups: 0, copies: 0, changed: 0, refused: 0, stopped: null, notTried: 0 };
+  same(leftText({ ...base, groups: 1, copies: 1, notTried: 2 }), "Merged 1 copy in 1 group. You left the page, so the run stopped; 2 groups not tried.");
+  // left during the last group: nothing was left out
+  same(leftText({ ...base, groups: 2, copies: 3 }), "Merged 3 copies in 2 groups.");
+  // a run that stopped by itself says why, once
+  same(leftText({ ...base, stopped: "silent", notTried: 1 }), "Nothing was merged. The node did not answer (that group may still be merging), so the run stopped; 1 group not tried.");
+  // a warning when anything was left undone, groups not tried included
+  same([leftTone({ ...base, groups: 2, copies: 3 }), leftTone({ ...base, groups: 1, copies: 1, notTried: 2 }), leftTone({ ...base, refused: 1 })], ["ok", "warn", "warn"]);
+  same(LEFT_BEFORE_OK, "Nothing was merged: you left the page.");
 });
 
 Deno.test("finishing waits while the toggles of a safe group differ from the preselection", () => {
@@ -375,8 +392,8 @@ Deno.test("a purged copy or a fact from a newer mdma says the node's sentence", 
 
 Deno.test("no answer in time may still be merging, for one group and for all; no gateway at all sent nothing", () => {
   const maybe = "The node did not answer in time; it may still be merging. The list is refreshed.";
-  same(mergeFailText({ status: 502, body: { error: "library service unreachable: Timed out" } }), maybe);
-  same(mergeFailText({ status: 503, body: { error: "Timed out" } }), maybe);
+  same(mergeFailText({ status: 503, body: { error: "library service unreachable: recv failed: Timed out" } }), maybe);
+  same(mergeFailText({ status: 504, body: { error: "nng error: Timed out" } }), maybe);
   same(mergeFailText({ status: 0 }), maybe);
-  same(mergeFailText({ status: 503, body: { error: "Gateway not available" } }), "Couldn't merge: Gateway not available");
+  same(mergeFailText({ status: 503, body: { error: "Gateway not available" } }), "Couldn't merge: Gateway not available. Try again in a moment.");
 });

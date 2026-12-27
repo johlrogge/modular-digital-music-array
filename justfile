@@ -2,11 +2,9 @@
 # -Wl,--fix-cortex-a53-843419 flag passed by newer rustc (see script header).
 export CARGO_ZIGBUILD_ZIG_PATH := `realpath scripts/ci/zig-filter.sh`
 
-# Project ssh config (holds stage hosts + known_hosts); used if present
-deploy_ssh_config := env_var('HOME') + "/.metadev/projects/modular-digital-music-array/.ssh/config"
-
-# Shared ssh/scp options for deploy recipes: never prompt, fail fast
-deploy_ssh_opts := "-4 -o BatchMode=yes -o ConnectTimeout=10" + if path_exists(deploy_ssh_config) == "true" { " -F " + deploy_ssh_config } else { "" }
+# Shared ssh/scp options for deploy recipes: never prompt, fail fast.
+# Plain ssh: ~/.ssh/config, known_hosts and the ssh agent.
+deploy_ssh_opts := "-4 -o BatchMode=yes -o ConnectTimeout=10"
 
 default:
     just --list
@@ -15,6 +13,25 @@ default:
 [group('setup')]
 check-prereqs:
     ./scripts/utils/check-prerequisites.sh
+
+# Compile-check the workspace (dev profile) and type-check the console JS
+[group('build')]
+check: console-js-check
+    cargo polylith cargo --profile dev check
+
+# Run the workspace tests (dev profile) and the console's JS unit tests
+[group('test')]
+test: console-js-test
+    cargo polylith cargo --profile dev test
+
+# Lint the workspace and its tests with clippy (dev profile); any warning fails
+[group('build')]
+lint:
+    cargo polylith cargo --profile dev clippy --all-targets -- -D warnings
+
+# List the local issues in issues/
+issues:
+    ludwig issues
 
 # watch and run check, test, build and clippy when files change
 [group('build')]
@@ -65,8 +82,8 @@ console-js-test:
     shopt -s nullglob
     # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
     # The console's deno.json turns on sloppy imports, so `./x.js` finds `x.ts` (ADR-068 D3). tests-js/ is
-    # scanned for .js and .ts tests alike.
-    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
+    # scanned for .js and .ts tests alike. check-host.sh is read for the library measurement's production names.
+    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static,scripts/deploy/check-host.sh projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
 # Type-check the console JS and TS (JSDoc types in `// @ts-check` files, real types in .ts; via deno check)
 [group('test')]
@@ -74,7 +91,83 @@ console-js-check:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/*/console/*.js
+    deno check --config projects/mdma-console/deno.json projects/mdma-console/static/js/*.js projects/mdma-console/static/js/*.ts projects/mdma-console/static/js/ui/*.ts projects/mdma-console/tests-js/*.ts projects/mdma-console/tests-js/ui/*.ts projects/mdma-console/measure/*.ts projects/*/console/*.js
+
+# Measure the console's Up next redraw cost on <host> in headless Chromium (#274); `label` names the rows deployed there.
+# Fills Up next through /api/queue/edit (60, the library's count, 1,000, 10,000) and puts it back; refuses a playing node.
+# Three targets, each sampled on its own: the full player's Up next panel open and closed (on #/settings), and #/queue.
+# How the node is reached and what Deno may do: _console-measure.
+# `cpu` slows the browser's CPU that many times (DevTools throttling). Samples and the saved queue go to target/measure/.
+[group('test')]
+console-measure-upnext host label cpu="1" *flags: (_check-deploy-host "console-measure-upnext" host flags) (_console-measure "upnext" host label cpu)
+
+# Compare two Up next measurements (console-measure-upnext's JSON files): per target, median and p95 of each, b's p95 over a's
+[group('test')]
+console-measure-upnext-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/upnext.ts compare {{quote(a)}} {{quote(b)}}
+
+# The library's own catalogue, then 1,000 and 10,000 made-up rows that the harness serves to this browser only (labelled
+# synthetic in the JSON). Scenarios: first draw, a player event, one row, a sort click, a viewport scroll, End; scroll and
+# End are judged against the frame budget alone. The one-row change marks one drawn track liked and unmarks it through the
+# console's API: real mark facts on <host> for good, counted in the output; every mark it set is taken off again on every
+# way out. Production is refused, with no override (here and in the harness). `cpu`, samples: as console-measure-upnext.
+# Measure the console's library Tracks tab (#274 S3) on <host> in headless Chromium; `label` names the build deployed there.
+[group('test')]
+console-measure-library host label cpu="1": (_check-deploy-host "console-measure-library" host) (_console-measure "library" host label cpu)
+
+# Compare two library measurements (console-measure-library's JSON files): per length and scenario, b's p95 over a's
+[group('test')]
+console-measure-library-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/library.ts compare {{quote(a)}} {{quote(b)}}
+
+# Measure the console's playlist workbench (#274 S4) on <host> in headless Chromium; `label` names the build deployed there.
+# Read-only: the playlist (60 and 1,000 lines over the node's tracks) is made up and served to this browser only, and
+# the catalogue is the node's own, then 1,000 and 10,000 made-up rows, as console-measure-library's (all labelled
+# synthetic in the JSON). Scenarios: first draw, a player event, a library scroll, library End, a cursor step (Down in
+# the playlist pane); no edit and no mark, so nothing is written on the node. Production is refused all the same, with
+# no override. `cpu`, samples: as console-measure-upnext.
+[group('test')]
+console-measure-workbench host label cpu="1": (_check-deploy-host "console-measure-workbench" host) (_console-measure "workbench" host label cpu)
+
+# Compare two workbench measurements (console-measure-workbench's JSON files): per catalogue, playlist and scenario, b's p95 over a's
+[group('test')]
+console-measure-workbench-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/workbench.ts compare {{quote(a)}} {{quote(b)}}
+
+# Read-only: the catalogue is the node's own, then 1,000 and 10,000 made-up rows, as console-measure-library's (labelled
+# synthetic in the JSON), served to this browser only. Scenarios: first draw (the switch from Tracks), a catalogue event
+# (one album's artist changed in the served catalogue, then back), a narrowing answer (a word typed in the bar), a player
+# event (which may draw nothing; the table says how often it changed the DOM). Nothing is written on the node. Production
+# is refused all the same, with no override. `cpu`, samples: as console-measure-upnext.
+# Measure the console's library Albums grid (#262 S5.2) on <host> in headless Chromium; `label` names the build deployed there.
+[group('test')]
+console-measure-grids host label cpu="1": (_check-deploy-host "console-measure-grids" host) (_console-measure "grids" host label cpu)
+
+# Compare two grids measurements (console-measure-grids's JSON files): per catalogue and scenario, b's p95 over a's
+[group('test')]
+console-measure-grids-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/grids.ts compare {{quote(a)}} {{quote(b)}}
+
+# Internal: run the console measurement `harness` (projects/mdma-console/measure/<harness>.ts) on <host>, after its guard.
+# The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
+# here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1, and read
+# only its output, the temporary directory and scripts/deploy/check-host.sh (production's names, for the library's refusal).
+_console-measure harness host label cpu:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # devenv.nix's chromium, not whatever the host has installed.
+    chromium="${DEVENV_PROFILE:-}/bin/chromium"
+    if [ -z "${DEVENV_PROFILE:-}" ] || [ ! -x "$chromium" ]; then echo "error: no chromium from devenv.nix: run this in the devenv shell (devenv shell -- just console-measure-{{harness}} …)" >&2; exit 1; fi
+    out="$PWD/target/measure"
+    tmp="${TMPDIR:-/tmp}"
+    mkdir -p "$out"
+    address="$(bash scripts/deploy/node-address.sh {{quote(host)}})"
+    net="$address"
+    case "$address" in *:*) net="[$address]" ;; esac
+    MDMA_CHROMIUM="$chromium" deno run --config projects/mdma-console/deno.json \
+        --allow-net=127.0.0.1,"$net" --allow-run="$chromium" --allow-env=MDMA_CHROMIUM,PATH,TMPDIR \
+        --allow-read="$out","$tmp","$PWD/scripts/deploy/check-host.sh" --allow-write="$out","$tmp" \
+        projects/mdma-console/measure/{{harness}}.ts measure {{quote(host)}} "$address" {{quote(label)}} "$out" --cpu-throttle {{quote(cpu)}}
 
 # Test the console extension packaging helpers (scripts/package/lib-srcpkg.sh) on a fixture
 [group('test')]
@@ -86,6 +179,11 @@ console-ext-package-test:
 installer-test:
     bash -n scripts/install-mdma.sh
     deno test --no-check --allow-run --allow-read --allow-write --allow-env scripts/install-mdma.test.ts
+
+# Test scripts/deploy/node-address.sh (a node's address from `ssh -G`) against a stub ssh
+[group('test')]
+node-address-test:
+    deno test --no-check --allow-run --allow-read --allow-write --allow-env scripts/deploy/node-address.test.ts
 
 # Fail if a crate's coverage is >0.3 below its best in quality/test-baseline.json, warn within 0.3 (test counts are info only)
 [group('test')]
@@ -347,6 +445,7 @@ ci-simulate:
     just console-js-check
     just test-baseline-script-test
     just installer-test
+    just node-address-test
     just console-ext-package-test
     just pkg-verify-static
     just pkg-build-all
@@ -708,14 +807,14 @@ pi-scan-quick:
 
 # SSH into the provisioned Pi (mdma-johlyroger.local)
 pi-ssh:
-    ssh -4 -i ~/.ssh/mdma_pi admin@mdma-johlyroger.local
+    ssh -4 admin@mdma-johlyroger.local
 
 # SSH into the unprovisioned beacon Pi (welcome-to-mdma.local)
 pi-ssh-beacon:
     ssh -4 root@welcome-to-mdma.local
 
 # Authorize the mdma_pi SSH key on the beacon Pi (welcome-to-mdma.local)
-# Enables passwordless SSH access for MCP tools and scripts after first-time setup
+# Enables passwordless SSH access for scripts after first-time setup
 beacon-authorize-key:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -922,13 +1021,18 @@ library-cross:
     file target/aarch64-unknown-linux-gnu/release/mdma-library
     ls -lh target/aarch64-unknown-linux-gnu/release/mdma-library
 
+# Internal: the one host guard every deploy-* recipe runs first (before the cross build)
+[group('dev')]
+[positional-arguments]
+_check-deploy-host recipe host *flags:
+    @bash scripts/deploy/check-host.sh "$@"
+
 # Internal: deploy a standard MDMA service to the provisioned Pi
 [group('dev')]
-_deploy-svc svc bin host *extra_scp:
+_deploy-svc svc bin host flags *extra_scp: (_check-deploy-host "deploy-" + trim_start_match(svc, "mdma-") host flags)
     #!/usr/bin/env bash
     set -euo pipefail
-    HOST="{{host}}"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
+    HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/{{bin}}"
     RUN_SCRIPT="void-packages/srcpkgs/{{svc}}/files/{{svc}}/run"
     POST_INSTALL="scripts/deploy/post-install-{{svc}}.sh"
@@ -936,7 +1040,7 @@ _deploy-svc svc bin host *extra_scp:
     echo "Deploying {{svc}} to $HOST..."
 
     # Upload binary, run script, and any extra files
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "$RUN_SCRIPT" {{extra_scp}} "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo sv stop {{svc}} 2>/dev/null || true
@@ -963,28 +1067,28 @@ _deploy-svc svc bin host *extra_scp:
 
 # Deploy console to Pi
 [group('dev')]
-deploy-console host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): console-cross
-    @just _deploy-svc mdma-console mdma-console {{host}}
+deploy-console host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-console" host flags) console-cross
+    @just _deploy-svc mdma-console mdma-console {{quote(host)}} {{quote(flags)}}
 
 # Deploy library to Pi
 [group('dev')]
-deploy-library host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): library-cross
-    @just _deploy-svc mdma-library mdma-library {{host}}
+deploy-library host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-library" host flags) library-cross
+    @just _deploy-svc mdma-library mdma-library {{quote(host)}} {{quote(flags)}}
 
 # Deploy playback to Pi
 [group('dev')]
-deploy-playback host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): playback-cross
-    @just _deploy-svc mdma-playback mdma-playback {{host}}
+deploy-playback host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-playback" host flags) playback-cross
+    @just _deploy-svc mdma-playback mdma-playback {{quote(host)}} {{quote(flags)}}
 
 # Deploy audio source to Pi
 [group('dev')]
-deploy-audio host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): audio-cross
-    @just _deploy-svc mdma-audio mdma-audio {{host}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
+deploy-audio host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-audio" host flags) audio-cross
+    @just _deploy-svc mdma-audio mdma-audio {{quote(host)}} {{quote(flags)}} "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/share/pipewire/pipewire.conf.d/10-mdma-rates.conf" "void-packages/srcpkgs/mdma-audio/files/rootfs/usr/libexec/mdma/apply-pipewire-rates"
 
 # Deploy capture source to Pi
 [group('dev')]
-deploy-capture host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): capture-cross
-    @just _deploy-svc mdma-capture mdma-capture {{host}}
+deploy-capture host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-capture" host flags) capture-cross
+    @just _deploy-svc mdma-capture mdma-capture {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile gateway for aarch64 (dev profile workspace)
 [group('build')]
@@ -1121,8 +1225,8 @@ bandcamp-cross:
 
 # Deploy gateway to Pi (single external TCP port)
 [group('dev')]
-deploy-gateway host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): gateway-cross
-    @just _deploy-svc mdma-gateway mdma-gateway {{host}}
+deploy-gateway host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-gateway" host flags) gateway-cross
+    @just _deploy-svc mdma-gateway mdma-gateway {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile CLI for aarch64 (dev profile workspace)
 [group('build')]
@@ -1167,17 +1271,16 @@ cli-linux-portable glibc="2.31":
 
 # Deploy CLI (mdma) to Pi - installs as /usr/bin/mdma, no service required
 [group('dev')]
-deploy-cli host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): cli-cross
+deploy-cli host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-cli" host flags) cli-cross
     #!/usr/bin/env bash
     set -euo pipefail
 
-    HOST="{{host}}"
+    HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
 
     echo "Deploying mdma CLI to $HOST..."
 
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo mv /tmp/mdma /usr/bin/mdma
@@ -1189,13 +1292,13 @@ deploy-cli host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): cli-cros
 
 # Deploy bandcamp service to Pi (includes conf file)
 [group('dev')]
-deploy-bandcamp host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): bandcamp-cross
-    @just _deploy-svc mdma-bandcamp mdma-bandcamp {{host}} "void-packages/srcpkgs/mdma-bandcamp/files/rootfs/etc/mdma/bandcamp.conf.example"
+deploy-bandcamp host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-bandcamp" host flags) bandcamp-cross
+    @just _deploy-svc mdma-bandcamp mdma-bandcamp {{quote(host)}} {{quote(flags)}} "void-packages/srcpkgs/mdma-bandcamp/files/rootfs/etc/mdma/bandcamp.conf.example"
 
 # Deploy acid service to Pi
 [group('dev')]
-deploy-acid host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): acid-cross
-    @just _deploy-svc mdma-acid mdma-acid {{host}}
+deploy-acid host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-acid" host flags) acid-cross
+    @just _deploy-svc mdma-acid mdma-acid {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile admin service for aarch64 (dev profile workspace)
 [group('build')]
@@ -1214,8 +1317,8 @@ admin-cross:
 
 # Deploy admin service to Pi
 [group('dev')]
-deploy-admin host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): admin-cross
-    @just _deploy-svc mdma-admin mdma-admin {{host}}
+deploy-admin host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-admin" host flags) admin-cross
+    @just _deploy-svc mdma-admin mdma-admin {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile USB service for aarch64 (dev profile workspace)
 [group('build')]
@@ -1234,8 +1337,8 @@ usb-cross:
 
 # Deploy USB service to Pi
 [group('dev')]
-deploy-usb host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): usb-cross
-    @just _deploy-svc mdma-usb mdma-usb {{host}}
+deploy-usb host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-usb" host flags) usb-cross
+    @just _deploy-svc mdma-usb mdma-usb {{quote(host)}} {{quote(flags)}}
 
 # Cross-compile TUI for aarch64 (dev profile workspace)
 [group('build')]
@@ -1254,17 +1357,16 @@ tui-cross:
 
 # Deploy TUI (mdma-tui) to Pi - installs as /usr/bin/mdma-tui, no service required
 [group('dev')]
-deploy-tui host=env_var_or_default("PI_HOST", "mdma-johlyroger.local"): tui-cross
+deploy-tui host=env_var_or_default("PI_HOST", "") *flags: (_check-deploy-host "deploy-tui" host flags) tui-cross
     #!/usr/bin/env bash
     set -euo pipefail
 
-    HOST="{{host}}"
+    HOST={{quote(host)}}
     BINARY="target/aarch64-unknown-linux-gnu/release/mdma-tui"
-    SSH_KEY="$HOME/.ssh/mdma_pi"
 
     echo "Deploying mdma-tui to $HOST..."
 
-    SSH_OPTS=({{deploy_ssh_opts}} -i "$SSH_KEY")
+    SSH_OPTS=({{deploy_ssh_opts}})
     scp "${SSH_OPTS[@]}" "$BINARY" "admin@${HOST}:/tmp/"
 
     ssh "${SSH_OPTS[@]}" "admin@${HOST}" 'sudo mv /tmp/mdma-tui /usr/bin/mdma-tui

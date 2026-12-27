@@ -173,6 +173,14 @@ export interface PutAnswer {
   files?: string[];
 }
 
+/** How the node stores a lossless upload (library_ipc_protocol LosslessStorage, ADR-074). */
+export type LosslessStorage = "as_uploaded" | "flac";
+
+/** GET and PUT /api/settings/ingest (api/settings.rs): the library's ingest settings. */
+export interface IngestSettings {
+  lossless_storage: LosslessStorage;
+}
+
 /** A playlist of GET /api/playlists, as logic.js reads it (full hashes). */
 export interface ApiPlaylist {
   name: string;
@@ -230,6 +238,14 @@ export interface BandcampStatus {
   downloads_queued?: number | null;
   downloads_completed?: number | null;
   downloads_failed?: number | null;
+  /** The configured Bandcamp username, "" when none is. */
+  configured_username?: string;
+}
+
+/** POST /bandcamp/sync. */
+export interface BandcampSync {
+  total_items?: number | null;
+  new_items?: number | null;
 }
 
 /** An audio output of GET /player/audio-outputs. */

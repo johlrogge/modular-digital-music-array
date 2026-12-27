@@ -352,6 +352,27 @@ export function runText(f) {
 }
 
 /**
+ * The summary of a run the person left the page during: the group whose answer came after it was
+ * the last one sent, and the rest are not tried (a run that stopped by itself says why, as `runText`).
+ * @param {ReturnType<typeof foldRun>} f
+ */
+export function leftText(f) {
+  if (f.stopped || !f.notTried) return runText(f);
+  return runText(f) + " You left the page, so the run stopped; " + plural(f.notTried, "group") + " not tried.";
+}
+
+/**
+ * How the summary of a run left during a merge is shown: a warning when anything was left undone,
+ * groups not tried included.
+ * @param {ReturnType<typeof foldRun>} f
+ * @returns {"warn" | "ok"}
+ */
+export const leftTone = (f) => (runTone(f) === "warn" || f.notTried ? "warn" : "ok");
+
+/** What a merge or Finish confirmed after the person left the page says: it was not sent. */
+export const LEFT_BEFORE_OK = "Nothing was merged: you left the page.";
+
+/**
  * How the summary is shown: a warning when anything was left undone.
  * @param {ReturnType<typeof foldRun>} f
  * @returns {"warn" | "ok"}
@@ -389,10 +410,10 @@ const NO_GATEWAY = "Gateway not available";
 /**
  * How a failed merge was answered, said once for the text and for the run:
  * - "library": with its own words (a typed refusal, or the errors of a merge that did nothing);
- * - "unsent": nothing was sent (the dial-time 503; until #100 types the gateway's "library service
- *   unreachable" it is told from the others by its sentence);
- * - "silent": not in time, or not at all (a gateway that gave up answers 502, a console that gave
- *   up 503, a lost connection): the merge may still be going on;
+ * - "unsent": nothing was sent (the dial-time 503, told by its sentence from the gateway's "library
+ *   service unreachable", which is a 503 too but may have reached the library);
+ * - "silent": not in time, or not at all (a gateway that gave up answers 503, a console that gave
+ *   up 504, a lost connection): the merge may still be going on;
  * - "other": anything else (a purged copy, a fact from a newer mdma, an unknown hash).
  * @param {import("./errors.js").Failure} e
  * @returns {"library" | "unsent" | "silent" | "other"}

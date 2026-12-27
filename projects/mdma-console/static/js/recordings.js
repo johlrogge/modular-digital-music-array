@@ -1,14 +1,17 @@
 // Recordings (#174): the recorder imports with their cover and metadata. The list has Edit (title,
 // artist, genre, description, cover), Export (pick a preset, follow the render, download) and Delete
-// (into the bin, with Undo); the Bin page (binView.js) restores and purges. Everything it decides or says is in
+// (into the bin, with Undo); the Bin page (bin.ts) restores and purges. Everything it decides or says is in
 // recordingsLogic.js; this file only draws and calls the node.
-import { cachedPromise, fill, h, icon, route, api, call, enc, toast, confirmDlg } from "./core.js";
-import { isGone, failure } from "./errors.js";
-import { confirmIrreversible, binWithUndo, runRestore } from "./destructive.js";
+import { cachedPromise, h, api, call, enc } from "./core.js";
+import { fill, icon } from "./dom.js";
+import { toast } from "./toast.js";
+import { route } from "./router.js";
+import { failure } from "./errors.js";
+import { binWithUndo } from "./destructive.js";
 import { latest } from "./flow.js";
 import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
-import { btn, topbar, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./lists.js";
+import { btn, topbar, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./domPage.js";
 import { mountPanels } from "./extensionsUi.js";
 import { claimLocal, releaseLocal } from "./localSound.js";
 import {
@@ -23,13 +26,11 @@ import {
   BIN_REFUSALS,
   RESTORE_REFUSED,
   NO_RECORDINGS,
-  EMPTY_BIN,
   choosePreset,
   chooseLevel,
   exportStartText,
   exportView,
-  importView,
-  lostText,
+  followJobView,
   titleOf,
   subLine,
   partLines,
@@ -40,37 +41,17 @@ import {
   nextPart,
   preloadPart,
   handoffDelay,
-  binSub,
   metadataPlan,
   clearedText,
   PLAY_LOCALLY,
   ON_THIS_DEVICE,
-  purgeText,
 } from "./recordingsLogic.js";
 
 const BASE = "/api/recordings";
-const POLL_MS = 1000;
 const MAX_FAILS = 5;
 
 /** A recording's address under the recordings routes. */
 const at = (id, sub) => BASE + "/" + enc(id) + (sub ? "/" + sub : "");
-
-/** Follow a job to its end, telling `show(view)` the line each time. `read` maps an answer to a JobView, `fetch` asks again. Returns the follower (stop it with the page). */
-function follow({ fetch, read, what, show, onDone }) {
-  return followJob({
-    fetch,
-    classify: (answer) => read(answer).kind,
-    intervalMs: POLL_MS,
-    maxFails: MAX_FAILS,
-    onProgress: (a) => show(read(a)),
-    onDone: (a) => {
-      show(read(a));
-      if (onDone) onDone(a);
-    },
-    onFailed: (a) => show(read(a)),
-    onLost: (why) => show({ kind: "lost", text: lostText(why, what) }),
-  });
-}
 
 /** The cover and the lines every recording row starts with. */
 function rowHead(rec, sub) {
@@ -451,7 +432,7 @@ function viewRecordings(root) {
       // What the node says it started is what later statuses are compared with.
       const read = (s) => exportView(s, { preset: status.preset, normalize: status.normalize });
       show(read(status));
-      if (read(status).kind === "progress") stops.push(follow({ fetch: () => api(status.status_url), read, what: "export", show }).stop);
+      if (read(status).kind === "progress") stops.push(followJobView({ fetch: () => api(status.status_url), read, what: "export", show }).stop);
     };
   }
 
@@ -459,66 +440,6 @@ function viewRecordings(root) {
   watch(undefined); // saves already under way when the page opens
   return life.end;
 }
-
-/* ============================================================ the bin */
-
-/** A binned recording's row: Restore (following the copy back from the card) and Purge. */
-function binRow(rec, draw, life) {
-  const say = h("div", { class: "rec-panel idle-note", role: "status" });
-  const restoreBtn = btn("undo", "Restore", { "aria-label": "Restore “" + titleOf(rec) + "”", onclick: () => restore() });
-  const purge = () =>
-    confirmIrreversible({
-      confirm: confirmDlg,
-      toast,
-      title: "Purge “" + titleOf(rec) + "”?",
-      what: "the recording's audio",
-      okLabel: "Purge",
-      perform: () => api(BASE + "/bin/" + enc(rec.id) + "?confirm=true", { method: "DELETE" }),
-      done: purgeText,
-      failWhat: "purge",
-      reasons: BIN_REFUSALS,
-      ignore: isGone,
-      after: () => draw(true),
-    });
-  async function restore() {
-    // disabled while the import job runs (re-enabled by show/follow), not just while the request is out
-    restoreBtn.disabled = true;
-    const out = await runRestore(() => api(at(rec.id, "restore"), { method: "POST" }), { reasons: BIN_REFUSALS, own: RECORDING_RESTORE_OWN });
-    if (out.kind === "restored" && out.value.restoring) {
-      const show = (view) => {
-        say.textContent = view.text;
-        restoreBtn.disabled = view.kind === "progress";
-      };
-      const first = importView(out.value.import);
-      show(first);
-      if (first.kind !== "progress") return;
-      const fetch = () => api(out.value.import_url);
-      life.onEnd(follow({ fetch, read: importView, what: "restore", show, onDone: () => (toast("Restored “" + titleOf(out.value) + "”"), draw(true)) }).stop);
-      return;
-    }
-    restoreBtn.disabled = false;
-    if (out.kind === "restored") {
-      toast("Restored “" + titleOf(out.value) + "”");
-      draw(true);
-    } else toast(out.kind === "taken" ? RESTORE_REFUSED : out.text);
-  }
-  return h("div", { class: "bin-row rec-row" }, [
-    ...rowHead(rec, binSub(rec)),
-    h("div", { class: "btn-row" }, [restoreBtn, btn("trash", "Purge", { class: "danger", "aria-label": "Purge “" + titleOf(rec) + "”", onclick: purge })]),
-    say,
-  ]);
-}
-
-/**
- * The recordings' part of the Bin page (binView.js): how the section lists, draws a row, and
- * empties. Emptying purges every binned recording's audio (the page asks first).
- */
-export const recordingsBin = {
-  load: () => api(BASE + "/bin"),
-  row: binRow,
-  empty: () => api(BASE + "/bin?confirm=true", { method: "DELETE" }),
-  note: EMPTY_BIN,
-};
 
 /** The recordings' own bin page moved into the one Bin page (ADR-055): the old address goes there. */
 function viewRecordingsBin() {

@@ -1,42 +1,35 @@
 # MDMA Roadmap
 
-**Last updated:** December 10, 2026
+**Last updated:** December 27, 2026
 
-> **Current focus (2026-12-10):** Priority 20, MDMA is the master (the rekordbox exit), with the Virtual CDJ (Priority 13) as the end goal. Sections dated before December are partly stale; the statuses of Priorities 15–19 are not re-verified in this update.
+> **Current focus (2026-12-27):** the console on utsikt (#262), alongside MDMA is the master (rekordbox in, grids and cues, CDJ out). The statuses of Library, Bandcamp and the playlist bin are not re-verified in this update.
 
-## Where We Are
+## Where We Are {#where-we-are}
 
-**Milestone 1 Part 1 (Pi Provisioning): COMPLETE**
+**Nodes:** provisioned by the beacon from SD onto NVMe; production (mdma-johlyroger) and stage2 are updated through the console's Updates page. One beta tester onboarded (2026-12-05/06; #192, #193, #194).
 
-NVMe boot working. mdma-console stub deployed. `just deploy-dev` working.
+**Listening:** the web console is the home listening app (VISION, A Console for Listening), moving onto utsikt (ADR-068, #262).
 
-**Milestone 1 Part 2 (Music Library): Operational**
+**DJ library:** MDMA writes CDJ sticks (ADR-045) and imports rekordbox sticks on the node (ADR-057); the beat grid editor has slices 1–2 on develop (ADR-067, ADR-069).
 
-mdma-library running with nng IPC. 347 tracks indexed. Bandcamp sync operational. mdma-cli for search/list/facts from laptop.
-
-> **Note (updated v0.16.0):** `mdma-acid` is a running standalone service. All library fact reads and writes now go through ACID over IPC — the last direct file accesses were removed in #71. ADR-001 is Accepted. Priority 15 Phase A is complete; Phases B–D (EAVT indexes, filtered subscriptions, derived facts) are the remaining work.
-
-**Milestone 1 Part 3 (Audio Playback): COMPLETE — Feb 20, 2026**
-
-Playback bugs fixed and verified on real hardware. 192 kHz upsampled output through iFi USB DAC. Full chain working.
-
-**Gateway + Packaging: COMPLETE — Feb 22, 2026**
-
-All services behind the gateway. Only port 5555 exposed. void-packages as single source of truth for run scripts. Clean deploy from laptop via `just deploy-*`. Verified end-to-end: ping, status, search, queue, playback, source commands all work through gateway.
+**Recordings:** DR-40X takes are imported into Recordings (ADR-039); playing them on the node is decided, not built (ADR-065, #237).
 
 ---
 
-## The Vision
+## The Vision {#the-vision}
 
 **A continuous hi-fi stream that brings people together through music.**
 
-Always output at the iFi DAC's maximum supported rate (probe at startup — likely 192 kHz). Upsample all sources. A single ordered queue feeds the stream. The system is a music player first; DJ tools come later.
+A single ordered queue feeds the stream. The node is a music player for the living room. For DJ work MDMA is the master of the DJ library and feeds the CDJs (VISION, MDMA Is the Master).
 
-**Virtual deck progression:**
-1. Now: one queue → deck A (music player)
-2. Near future: multiple virtual decks for mixlists (sets with mixing instructions)
-3. Later: MIDI controller (A&H K3) for manual mixing
-4. Eventually: MDMA-101 hardware
+**How it is controlled:**
+1. Now: the web console, a home listening app for casual listeners, dark by default. The focus is a music player: no DJ console for now, and no screen on the node; an optional HDMI screen may come later (VISION, A Console for Listening).
+2. Next: the MDMA 101 remote as the main control; not built (Pico RP2040 with Embassy is the leading idea; ADR-023 Proposed). Design library and playback features as if it existed: a jog wheel and a small screen.
+3. Later, optional: a MIDI controller (A&H K3) for manual mixing. The DJ vision stays, but the focus is the music player (Joakim, Ludwig 1344).
+
+**For DJs:** the CDJ sticks come from MDMA and the end goal is a virtual CDJ on Pro DJ Link. Every round trip keeps grids, cues and keys; lossy stays lossy. What the user made is never purged by itself (VISION).
+
+**Not now (VISION):** an MDMA node on a microcontroller, a pure-Rust replacement for NNG, several queues at a party.
 
 **Architecture constraints (locked):**
 - Two external NNG TCP ports: 5555 (API gateway, req/rep) + 5556 (event bus, pub/sub) — no per-service ports
@@ -49,77 +42,15 @@ Always output at the iFi DAC's maximum supported rate (probe at startup — like
 
 ---
 
-## Before Beta
+## The console on utsikt {#console-utsikt}
 
-The following must work reliably before inviting beta testers onto the system.
-
-### Getting Started (Onboarding)
-
-The ideal golden path for setting up a new MDMA node:
-
-1. Flash the MDMA ISO to an SD card
-2. Insert SD card into the Raspberry Pi and boot
-3. Browse to `welcome-to-mdma.local` and provision through the web UI
-4. All services start automatically on the NVMe
-
-The ISO contains a minimal Void Linux image with the beacon service pre-installed
-and running. No SSH, no scripts, no manual intervention — just flash, boot, and
-provision.
-
-**Current workaround:** We have been unable to produce a working bootable ISO with
-the beacon pre-installed. Until that is solved, onboarding uses a bootstrap script:
-
-1. Start with a Raspberry Pi running Void Linux from SD card
-2. SSH in and run the bootstrap script — it installs the beacon via XBPS
-3. Browse to `welcome-to-mdma.local` and provision through the web UI
-
-The workaround adds friction (SSH access, running a script) that we want to eliminate
-before beta.
-
-**Network:** Provisioning needs an ethernet cable once. Wifi can be configured during
-provisioning (optional SSID, passphrase and country code on the beacon form, #41), after
-which the unit runs on wifi when ethernet is unplugged. If the beacon finds no ethernet
-link it reuses the installed system's wifi (#72); provisioning over wifi works but is
-discouraged (NVMe dropout on 2.4 GHz, #69). See ADR-008.
-
-### Recovery
-
-If the system becomes unbootable or needs to be reprovisioned:
-
-1. Edit `cmdline.txt` on the SD card to boot back into beacon mode
-2. Browse to `welcome-to-mdma.local` and re-provision through the web UI
-3. Re-provisioning will NOT overwrite existing partitions
-4. Music and metadata are preserved on the NVMe
-
-This gives users a safe path back without losing their library.
-
-Broken wifi (wrong passphrase, moved router) is fixed the same way: plug in ethernet and
-reprovision with the beacon (#41). Update: on wifi-only units the beacon now reuses the
-installed system's wifi when there is no ethernet link, so recovery works without a cable
-(#72, ADR-008 amendment).
-
-### Validation: Full Reinstall from SD Card
-
-Deferred until time permits. Not blocking current work, but must happen before beta.
-
-**Constraint:** `/music` must survive. The NVMe partition layout keeps `/music` on its
-own partition (`/dev/nvme0n1p4`), so reinstalling root does not touch it. Verify this
-holds before wiping anything.
-
-**What to test:**
-- Fresh SD card boot → beacon → provision NVMe → all services start automatically
-- `/music` and `/metadata` intact after reinstall
-- `mdma search` works immediately against the existing library
-- Bandcamp sync resumes without re-downloading
-- Bandcamp cookies + username configured correctly
-
-This should happen before inviting other users onto the system.
+The console's web UI moves onto utsikt in the slices of ADR-068 §7 (#262). The Settings pages, menus, the confirm dialog and the Bin are done; next is Up next with its rows as utsikt views (#274), then the track lists and the workbench, then plugin pages and the keymap (#243).
 
 ---
 
-## Active Priorities
+## MDMA is the master: the rekordbox exit {#master}
 
-### 20. MDMA Is the Master: the Rekordbox Exit (current focus, 2026-12-10)
+### 20. MDMA Is the Master: the Rekordbox Exit (was Priority 20)
 
 **Why:** Joakim's flow is import into MDMA → export to rekordbox → analyse (key and beat grids) and edit there → rekordbox writes the USB → CDJ. With the rekordbox stick import (ADR-057) and the Pioneer stick export (ADR-045), MDMA becomes the master: everything on a rekordbox stick is collected into MDMA, edits happen in MDMA, and MDMA writes the final stick. Rekordbox shrinks to key analysis, then goes away. The end goal is no USB at all: the node serves chosen playlists to the CDJs (Priority 13, M8).
 
@@ -141,7 +72,18 @@ This should happen before inviting other users onto the system.
 | 7. Make the final USB from MDMA | Laptop CLI (`mdma cdj stick`) | Node "Make CDJ stick" (ADR-045 B1-Pi); players' history kept; a rekordbox stick can be converted |
 | 8. No USB | — | Virtual CDJ (Priority 13, M8), once the roundtrip is solid |
 
-**M1 — Put the rekordbox USB into MDMA, collect everything, metadata first (steps 2 and 5):**
+Its parts follow as Rekordbox in and out, Grids, cues and waveforms, Edit metadata, and Out to the CDJs.
+
+**Not in this priority:** the tempo-map grid fact (the variable-tempo half of #205, decided from the stick import's count of variable-tempo tracks), key detection, playlist folders on the stick, `mdma cdj stick --append`, OneLibrary, writing edited metadata back into audio files.
+
+---
+
+## Rekordbox in and out: stick import and XML {#rekordbox}
+
+Everything on a rekordbox stick comes into MDMA, quickly, honestly reported and resolved track by track; the XML export hands unanalysed tracks to rekordbox until MDMA's own analysis lands.
+
+### M1 — Put the rekordbox USB into MDMA, collect everything, metadata first (steps 2 and 5)
+
 - One rekordbox source and `GridMethod` on the beat grid (ADR-057 amendment)
 - Structured import report; `# missing:` lines in playlists
 - Every key notation rekordbox can be set to (classic sharps and flats, alphanumeric) parses to MDMA's key; a key that does not parse is named in the report
@@ -152,48 +94,10 @@ This should happen before inviting other users onto the system.
 - Console Rekordbox page describes the stick flow first
 - Done when: `--unanalysed` export → rekordbox → stick → node import resolves every track and brings in rekordbox's keys, grids, cues, My Tags and an artist changed in rekordbox, with no audio copied; importing an MDMA-written stick writes 0 facts
 
-**M2 — Musical time (ADR-059):**
-- BPM as a fixed-point integer with 6 decimals (micro-BPM); no floating point in the model or on the wire; existing hundredths facts read unchanged
-- Cue positions anchored to beats (beat index plus offset, ms derived from the grid); a grid change moves the cues; tracks without a grid keep ms
-- The view resolves cue positions; imports do not convert them (ADR-059). Exports resolve through the shown grid and round at their format's limit (PQTZ hundredths, ms cues); the MDMA-stick roundtrip still writes 0 facts
-- Lands before editing and analysis write grids or cues
+### M5 — Audio from a rekordbox stick, for new nodes
 
-**M3 — Edit metadata in MDMA (ADR-058):**
-- Single-track metadata edit in the console and the CLI, written as user facts
-- Bulk edits on marked or selected tracks: change a field on N tracks, delete N tracks to the bin (ADR-055)
-- CLI commands take items from arguments or stdin through one hicli abstraction (johlrogge/hicli#50, "Reusable items from args or stdin input")
-- One precedence rule: user edits > rekordbox import > upload retags (ADR-046 S3b) > file tags at ingest (ADR-052)
-
-**M4 — Waveforms and the beatgrid editor (ADR-054, amended):**
-- Overview waveform with cues and skip points (beat-jump targets), no bar lines (W1a–W6)
-- Beatgrid editor: full screen width, scrollable and zoomable (W7); edits the grid (downbeat, micro-BPM; `GridMethod::User`) and beat-anchored cues
-
-**M5 — Audio from a rekordbox stick, for new nodes:**
 - Typed ingest refusals; per-track async import engine with inbox copy on the node
 - CLI audio upload last, if wanted
-
-**M6 — Final USB from MDMA, on the node (step 7):**
-- Read the players' history back before any replace (ADR-045 Phase C)
-- Node "Make CDJ stick" (ADR-045 B1-Pi)
-- "Make this an MDMA CDJ stick": a confirmed conversion of a rekordbox stick that offers the import first (ADR-045 and ADR-057 amendments)
-
-**M7 — Beat grids without rekordbox:**
-- Measure aubio BPM and first beat against the rekordbox grids already in the library before building on it
-- Node analysis writes BPM and grid as `GridMethod::Analysis`; never replaces a rekordbox or user grid
-- Key stays rekordbox's (through the stick import) until key detection is decided
-- Done when: a new track's beat grid goes import → analysis → review in the editor → final USB without rekordbox
-
-**M8 — Virtual CDJ: no USB (Priority 13):**
-- Gate, not a date: on stage2, stick import → edits in MDMA → node stick export → import of that stick writes 0 facts (grids, cues, metadata, My Tags, energy), and the CDJ plays the stick
-- Hardware spike on the CDJ-2000/NXS: a player browses and loads from the node (announce on Pro DJ Link; serve the M6 export build over NFS and/or dbserver; reuse `prodj`)
-- ADR-060 after the spike; slices planned from it
-
-**M9 — Track structure and set roles (ADR-061):**
-- Declare the track's structure in the editor: sections (intro, verse, drop[n], outro, …) anchored on beats
-- Set roles per track (opener, banger, cooldown, ramp-up, keep pace, …; vocabulary provisional, Joakim confirms); rekordbox My Tags collected in M1 are a source
-- Per-DJ rules place hot cues from the structure (for example 16 beats before each drop); manual cues always win; generated cues are a projection, not stored facts
-
-**Not in this priority:** the tempo-map grid fact (the variable-tempo half of #205, decided from the stick import's count of variable-tempo tracks), key detection, playlist folders on the stick, `mdma cdj stick --append`, OneLibrary, writing edited metadata back into audio files.
 
 ---
 
@@ -230,6 +134,89 @@ ecosystem broadly — shared with Priority 13 (Virtual CDJ).
 **Shared infrastructure:** The FLAC-to-AIFF transcoding pipeline and ContentHash-to-TrackID
 identity mapping are also used by Priority 13 (Virtual CDJ). Factor these into reusable
 components when implementing.
+
+---
+
+## Grids, cues and waveforms {#grid-editor}
+
+Beat grids and cues at rekordbox precision, edited in MDMA's full-width editor, and later analysed without rekordbox.
+
+### M2 — Musical time (ADR-059)
+
+- BPM as a fixed-point integer with 6 decimals (micro-BPM); no floating point in the model or on the wire; existing hundredths facts read unchanged
+- Cue positions anchored to beats (beat index plus offset, ms derived from the grid); a grid change moves the cues; tracks without a grid keep ms
+- The view resolves cue positions; imports do not convert them (ADR-059). Exports resolve through the shown grid and round at their format's limit (PQTZ hundredths, ms cues); the MDMA-stick roundtrip still writes 0 facts
+- Lands before editing and analysis write grids or cues
+
+### M4 — Waveforms and the beatgrid editor (ADR-054, amended)
+
+- Overview waveform with cues and skip points (beat-jump targets), no bar lines (W1a–W6)
+- Beatgrid editor: full screen width, scrollable and zoomable (W7); edits the grid (downbeat, micro-BPM; `GridMethod::User`) and beat-anchored cues
+
+### M7 — Beat grids without rekordbox
+
+- Measure aubio BPM and first beat against the rekordbox grids already in the library before building on it
+- Node analysis writes BPM and grid as `GridMethod::Analysis`; never replaces a rekordbox or user grid
+- Key stays rekordbox's (through the stick import) until key detection is decided
+- Done when: a new track's beat grid goes import → analysis → review in the editor → final USB without rekordbox
+
+### M9 — Track structure and set roles (ADR-061)
+
+- Declare the track's structure in the editor: sections (intro, verse, drop[n], outro, …) anchored on beats
+- Set roles per track (opener, banger, cooldown, ramp-up, keep pace, …; vocabulary provisional, Joakim confirms); rekordbox My Tags collected in M1 are a source
+- Per-DJ rules place hot cues from the structure (for example 16 beats before each drop); manual cues always win; generated cues are a projection, not stored facts
+
+### Audio Analysis (sub-priority of 15)
+
+Once ACID exists as a service, analysis becomes a fact producer that writes through ACID:
+
+- **BPM and Key Detection** — analyze audio, write `Bpm`, `Key` facts via ACID
+  - *2026-12-10:* BPM and beat grid analysis (aubio) is Priority 20 M7, measured against rekordbox grids first, on micro-BPM precision (M2). Key comes from rekordbox analysis through the stick import until key detection is decided; file tags are the fallback.
+- **ReplayGain** — loudness normalization facts
+- **Audio Fingerprinting** — Chromaprint fingerprints for near-duplicate detection
+
+These are separate binaries or services that talk to ACID. They do NOT touch the
+fact stream directly.
+
+---
+
+## Edit metadata in MDMA {#metadata}
+
+Metadata and enrichment are edited in MDMA, single and bulk, as user facts that win over imports.
+
+### M3 — Edit metadata in MDMA (ADR-058)
+
+- Single-track metadata edit in the console and the CLI, written as user facts
+- Bulk edits on marked or selected tracks: change a field on N tracks, delete N tracks to the bin (ADR-055)
+- CLI commands take items from arguments or stdin through one hicli abstraction (johlrogge/hicli#50, "Reusable items from args or stdin input")
+- One precedence rule: user edits > rekordbox import > upload retags (ADR-046 S3b) > file tags at ingest (ADR-052)
+
+### User Enrichment Facts
+
+User-authored metadata written as facts through ACID:
+- `Rating`, `Energy`, `Tag`, `Comment` for tracks
+- `CuePoint`, `LoopRegion` for DJ performance data
+- Written via CLI and web UI
+- Prerequisite for Rekordbox round-trip sync (Priority 12 Phase B)
+- *2026-12-10:* Metadata editing (single and bulk) is Priority 20 M3 (ADR-058). Cue points become beat-anchored (M2, ADR-059) and are edited in the waveform editor (M4); track structure and set roles are M9 (ADR-061).
+
+---
+
+## Out to the CDJs: sticks and the virtual CDJ {#cdj}
+
+The final stick comes from the node, then no stick at all: the node serves playlists to the CDJs on Pro DJ Link.
+
+### M6 — Final USB from MDMA, on the node (step 7)
+
+- Read the players' history back before any replace (ADR-045 Phase C)
+- Node "Make CDJ stick" (ADR-045 B1-Pi)
+- "Make this an MDMA CDJ stick": a confirmed conversion of a rekordbox stick that offers the import first (ADR-045 and ADR-057 amendments)
+
+### M8 — Virtual CDJ: no USB (Priority 13)
+
+- Gate, not a date: on stage2, stick import → edits in MDMA → node stick export → import of that stick writes 0 facts (grids, cues, metadata, My Tags, energy), and the CDJ plays the stick
+- Hardware spike on the CDJ-2000/NXS: a player browses and loads from the node (announce on Pro DJ Link; serve the M6 export build over NFS and/or dbserver; reuse `prodj`)
+- ADR-060 after the spike; slices planned from it
 
 ---
 
@@ -281,6 +268,110 @@ serves it via NFSv3. The CDJ sees the NFS share as equivalent to a USB stick.
 **Key crate:** `rekordcrate` (PDB/ANLZ read/write, Rust, available on crates.io).
 
 ---
+
+## Beta: onboarding and the beacon {#onboarding}
+
+Flash, boot, provision through the web UI, recover without losing the library.
+
+The following must work reliably before inviting beta testers onto the system.
+
+### Getting Started (Onboarding)
+
+The ideal golden path for setting up a new MDMA node:
+
+1. Flash the MDMA ISO to an SD card
+2. Insert SD card into the Raspberry Pi and boot
+3. Browse to `welcome-to-mdma.local` and provision through the web UI
+4. All services start automatically on the NVMe
+
+The ISO contains a minimal Void Linux image with the beacon service pre-installed
+and running. No SSH, no scripts, no manual intervention — just flash, boot, and
+provision.
+
+**Current workaround:** We have been unable to produce a working bootable ISO with
+the beacon pre-installed. Until that is solved, onboarding uses a bootstrap script:
+
+1. Start with a Raspberry Pi running Void Linux from SD card
+2. SSH in and run the bootstrap script — it installs the beacon via XBPS
+3. Browse to `welcome-to-mdma.local` and provision through the web UI
+
+The workaround adds friction (SSH access, running a script) that we want to eliminate
+before beta.
+
+**Network:** Provisioning needs an ethernet cable once. Wifi can be configured during
+provisioning (optional SSID, passphrase and country code on the beacon form, #41), after
+which the unit runs on wifi when ethernet is unplugged. If the beacon finds no ethernet
+link it reuses the installed system's wifi (#72); provisioning over wifi works but is
+discouraged. The NVMe dropout when the radio transmits (#69) is fixed by PCIe Gen1 (stage5 writes `dtparam=pciex1_gen=1`); its hardware cause continues in #255. See ADR-008.
+
+### Recovery
+
+If the system becomes unbootable or needs to be reprovisioned:
+
+1. Edit `cmdline.txt` on the SD card to boot back into beacon mode
+2. Browse to `welcome-to-mdma.local` and re-provision through the web UI
+3. Re-provisioning will NOT overwrite existing partitions
+4. Music and metadata are preserved on the NVMe
+
+This gives users a safe path back without losing their library.
+
+Broken wifi (wrong passphrase, moved router) is fixed the same way: plug in ethernet and
+reprovision with the beacon (#41). Update: on wifi-only units the beacon now reuses the
+installed system's wifi when there is no ethernet link, so recovery works without a cable
+(#72, ADR-008 amendment).
+
+### Validation: Full Reinstall from SD Card
+
+Deferred until time permits. Not blocking current work, but must happen before more beta testers are invited.
+
+**Constraint:** `/music` must survive. The NVMe partition layout keeps `/music` on its
+own partition (`/dev/nvme0n1p4`), so reinstalling root does not touch it. Verify this
+holds before wiping anything.
+
+**What to test:**
+- Fresh SD card boot → beacon → provision NVMe → all services start automatically
+- `/music` and `/metadata` intact after reinstall
+- `mdma search` works immediately against the existing library
+- Bandcamp sync resumes without re-downloading
+- Bandcamp cookies + username configured correctly
+
+This should happen before more beta testers are invited.
+
+---
+
+## Beta: security {#security}
+
+A node on a home LAN whose console has no login: whatever grants access is approved by an existing key holder, and services run without root.
+
+---
+
+## Updates and packages {#updates}
+
+Nodes are updated only through the console's Updates page (RELEASING.md step 10). An update either finishes or says how to finish it; plugins install, update and uninstall cleanly; an upgrade doesn't grow with the library.
+
+---
+
+## Reliability: the node stays up and reachable {#reliability}
+
+No hangs, renames or spurious shutdowns; IPC recovers from restarts; faults are reported by their cause.
+
+---
+
+## Listening at home {#listening}
+
+The console as a home listening app: the library is live, speakers are honest about what is connected, playback positions and art are right, and actions on many tracks are quick.
+
+---
+
+## Recordings {#recordings}
+
+Takes from the DR-40X, and later straight from an interface, land in Recordings, play on the node and can join the library as tracks. The user's work is never purged by itself (VISION; ADR-039, ADR-064, ADR-065).
+
+---
+
+## Library and facts {#library}
+
+The library's facts, identity and lifecycle: ACID, duplicates, bins, covers and purging.
 
 ### 15. ACID — The Fact Store Service
 
@@ -359,29 +450,6 @@ form (for storage/queries).
 
 ---
 
-#### Audio Analysis (sub-priority of 15)
-
-Once ACID exists as a service, analysis becomes a fact producer that writes through ACID:
-
-- **BPM and Key Detection** — analyze audio, write `Bpm`, `Key` facts via ACID
-  - *2026-12-10:* BPM and beat grid analysis (aubio) is Priority 20 M7, measured against rekordbox grids first, on micro-BPM precision (M2). Key comes from rekordbox analysis through the stick import until key detection is decided; file tags are the fallback.
-- **ReplayGain** — loudness normalization facts
-- **Audio Fingerprinting** — Chromaprint fingerprints for near-duplicate detection
-
-These are separate binaries or services that talk to ACID. They do NOT touch the
-fact stream directly.
-
-#### User Enrichment Facts
-
-User-authored metadata written as facts through ACID:
-- `Rating`, `Energy`, `Tag`, `Comment` for tracks
-- `CuePoint`, `LoopRegion` for DJ performance data
-- Written via CLI and web UI
-- Prerequisite for Rekordbox round-trip sync (Priority 12 Phase B)
-- *2026-12-10:* Metadata editing (single and bulk) is Priority 20 M3 (ADR-058). Cue points become beat-anchored (M2, ADR-059) and are edited in the waveform editor (M4); track structure and set roles are M9 (ADR-061).
-
----
-
 ### 16. Tiered Track Identity and Duplicate Merge (#55)
 
 **Why:** The same audio can exist as several tracks (retag, re-download, prerelease → full release), splitting play history and making playlist import ambiguous.
@@ -391,16 +459,6 @@ User-authored metadata written as facts through ACID:
 - `mdma library dedup` scan + `--apply`; self-healing merge at ingest
 - AddedAt projection becomes latest-wins
 - Bandcamp hardening: no silent re-download on failed retract or unreachable library
-
----
-
-### 17. Three-way Bandcamp Playlist Sync (ADR-032)
-
-**Why:** The Bandcamp import drops unmatched items and replaces the playlist whole, so local edits are lost and later Bandcamp changes cannot be pulled in safely.
-
-- One-way three-way merge (base = last synced, theirs = Bandcamp now, ours = local); local changes win; MDMA never writes to Bandcamp
-- Sync only from a console Sync button; "Bandcamp" link badge; unmatched items shown as pending
-- Phases: 0 ADR, 1 `sequence_merge`, 2 `playlist_edit::ops_between`, 3 mdma-bandcamp link/sync requests, 4 console routes and UI, 5 stage2 hardware test
 
 ---
 
@@ -424,7 +482,27 @@ User-authored metadata written as facts through ACID:
 
 ---
 
-## Post-Beta: Party Modes (placeholder — needs design discussion)
+## Bandcamp {#bandcamp}
+
+Bandcamp purchases and playlists sync without losing local edits or stalling the node.
+
+### 17. Three-way Bandcamp Playlist Sync (ADR-032)
+
+**Why:** The Bandcamp import drops unmatched items and replaces the playlist whole, so local edits are lost and later Bandcamp changes cannot be pulled in safely.
+
+- One-way three-way merge (base = last synced, theirs = Bandcamp now, ours = local); local changes win; MDMA never writes to Bandcamp
+- Sync only from a console Sync button; "Bandcamp" link badge; unmatched items shown as pending
+- Phases: 0 ADR, 1 `sequence_merge`, 2 `playlist_edit::ops_between`, 3 mdma-bandcamp link/sync requests, 4 console routes and UI, 5 stage2 hardware test
+
+---
+
+## The command line {#cli}
+
+The `mdma` CLI on the laptop and the node: a clear command tree, packaged and current.
+
+---
+
+## Post-Beta: Party Modes (placeholder — needs design discussion) {#post-beta-party-modes}
 
 See `documents/vision/The_Art_of_Shared_Listening_-_Party_Modes_Marketing_Copy.md` for initial thinking.
 
@@ -444,55 +522,16 @@ scoping work.
 
 ---
 
-## Future Clients
+## What to Defer {#what-to-defer}
 
-Ordered by complexity — simplest ships first.
-
-### ~~Polybar Widget~~ (priority 5 — COMPLETE)
-
-Status bar module. Shell script + polybar config. First pub/sub consumer — proved the event model works from an external process.
-
-### ~~TUI Client~~ — COMPLETE (v0.8.0, extended in v0.13.0)
-
-Terminal-based player interface. Real-time display of now playing, queue, search. Runs on the laptop. Talks to the gateway.
-
-Think: `cmus` or `ncmpcpp` but for MDMA. Built with ratatui. Multi-pane tabs (nnn-style), field-aware search grammar, DJ shortcuts (add-playing, play-immediate, cut/paste, undo), modal keybindings, command palette, live event sync.
-
-### mdmamp (Desktop Player)
-
-**mdmamp** — MDMA Music Player. Graphical desktop client built with **Bevy**. The name flirts with Winamp.
-
-Full-featured player UI: library browser, queue management, now playing with waveform, search. Connects to the Pi's gateway from any machine on the network.
-
-Long-term vision: the primary way non-technical users interact with the system.
-
-### Future Enhancements
-
-**Tabbed UI:**
-The current single-page layout mixes playback (now playing, queue, controls) with library management (search, inbox, bandcamp, packages). As the UI grows, split into two tabs:
-- **Playback tab:** Now playing, queue, player controls — the DJ-facing view
-- **Library tab:** Search, inbox management, bandcamp sync, package updates — the librarian view
-
-This keeps each view focused and prevents the page from becoming an endless scroll. Not blocking current work.
-
-**Cover Art & Fact Stream Aggregation:**
-The web library should display cover art for tracks. This is a good case for fact stream aggregation and persisting: generate library pages as new tracks are added to the library, and use Stainless facts functionality to only request facts after a certain timestamp to update as needed. This avoids rebuilding the entire library view on every request and enables incremental, event-driven UI updates.
-
----
-
-## What to Defer
-
-- Manual DJ mixing (MIDI, crossfader) — after queue + virtual decks proven
-- MDMA-101 hardware — long-term; design data model to accommodate it
+- Manual DJ mixing (MIDI, an A&H K3) — an option, after the music player; the focus is the music player (Ludwig 1344)
+- The MDMA 101 remote — the main control to be (VISION); not scheduled. Design features as if it existed.
 - Gapless playback — desirable, becomes prerequisite for post-beta Party Modes. Not blocking current work.
-- Multi-deck UI — after single queue works
-- CDJ/Pro DJ Link integration — Priority 13 (Virtual CDJ) is Priority 20 M8, gated on a solid data roundtrip; it starts with a hardware spike
-- Auto-updates — manual deploys fine during development
-- TUI client — after polybar + web UI prove the interaction model
-- mdmamp — after pub/sub, polybar, and web UI are solid
-- MCP tools for smoke testing — custom MCP server wrapping mdma CLI for structured, approval-free agent testing; Bash allowlisting suffices for now
-- Audio fingerprinting / near-duplicate detection — useful but not blocking any current milestone; Phase C of Priority 15
-- User enrichment facts — energy is built; metadata editing, beat-anchored cues, track structure and roles are scheduled in Priority 20 (M2, M3, M4, M9)
+- Several queues at a party, an MDMA node on a microcontroller, a pure-Rust replacement for NNG — VISION, Not Now.
+- Virtual CDJ — in Out to the CDJs, gated on a solid data roundtrip; it starts with a hardware spike.
+- Automatic updates — a node updates when the user presses Update all on the Updates page.
+- Audio fingerprinting / near-duplicate detection — useful but not blocking any current milestone; under Audio Analysis in Grids, cues and waveforms
+- User enrichment facts — energy is built; metadata editing, beat-anchored cues, track structure and roles are scheduled in Grids, cues and waveforms and Edit metadata
 - New features for the rekordbox XML import — maintenance only; the stick import replaces it (Priority 20)
 - CLI audio upload for the rekordbox stick import — the node path comes first; most imports are metadata-only
 - Tempo-map grid fact (the variable-tempo half of #205) — decide from the count of variable-tempo tracks the stick import reports; the precision half is Priority 20 M2
@@ -502,7 +541,7 @@ The web library should display cover art for tracks. This is a good case for fac
 
 ---
 
-## Active Service Architecture
+## Active Service Architecture {#active-service-architecture}
 
 ```
 stainless_facts    = Generic fact stream operations (crate, mandatory access layer)
@@ -515,7 +554,6 @@ mdma-console       = HTTP frontend (web UI player)
 mdma-cli           = CLI frontend (gateway-aware, dual-mode dispatch)
 mdma-tui           = TUI client (ratatui, v0.2.0)
 mdma-acid          = Fact store service — sole owner of the fact stream (Priority 15)
-mdmamp             = Desktop player (Bevy, future)
 beacon             = Provisioning and service discovery
 
 source_protocol    = Unified request/response for music sources
@@ -543,32 +581,13 @@ event_protocol     = Pub/sub event types + topic-prefixed wire format
 
 ---
 
-## Development Workflow
+## Development Workflow {#development-workflow}
 
-```bash
-# Cross-compile and deploy playback to Pi
-just playback-cross && just deploy-playback
-
-# Deploy library service
-just deploy-dev
-
-# Watch mode (check → test → build → clippy)
-just watch
-
-# Connect to Pi
-ssh -4 -i ~/.ssh/mdma_pi admin@mdma-909.local
-```
-
-**Environment vars for CLI from laptop:** `MDMA_NODE` sets the node hostname; the CLI derives the gateway address automatically.
-```bash
-export MDMA_NODE="mdma-909.local"
-```
-
-Two external ports: 5555 (gateway) and 5556 (events). No per-service TCP ports exposed.
+Work goes through `just` recipes (`just --list`). Commands, profiles and deploy rules are in CLAUDE.md, hosts and procedures in `docs/runbook.md`, releases in `RELEASING.md`. `MDMA_NODE` defaults to `mdma-stage2.local` and the CLI derives the gateway from it. Production is updated only through the console's Updates page.
 
 ---
 
-## Strategic Principles
+## Strategic Principles {#strategic-principles}
 
 - **Deploy First:** Code runs on live hardware within minutes of being written
 - **stainless_facts is the access layer:** Never parse or write JSONL directly
@@ -579,7 +598,7 @@ Two external ports: 5555 (gateway) and 5556 (events). No per-service TCP ports e
 
 ---
 
-## Completed Priorities
+## Completed Priorities {#completed-priorities}
 
 ### ~~1. Hi-Res Resampler~~ — COMPLETE
 
@@ -821,8 +840,39 @@ Unix pipes.
 
 ---
 
-## Update History
+### ~~Milestone 1 and the Gateway~~ (was Where We Are)
 
+**Milestone 1 Part 1 (Pi Provisioning): COMPLETE**
+
+NVMe boot working. mdma-console stub deployed. `just deploy-dev` working.
+
+**Milestone 1 Part 2 (Music Library): Operational**
+
+mdma-library running with nng IPC. 347 tracks indexed. Bandcamp sync operational. mdma-cli for search/list/facts from laptop.
+
+> **Note (updated v0.16.0):** `mdma-acid` is a running standalone service. All library fact reads and writes now go through ACID over IPC — the last direct file accesses were removed in #71. ADR-001 is Accepted. Priority 15 Phase A is complete; Phases B–D (EAVT indexes, filtered subscriptions, derived facts) are the remaining work.
+
+**Milestone 1 Part 3 (Audio Playback): COMPLETE — Feb 20, 2026**
+
+Playback bugs fixed and verified on real hardware. 192 kHz upsampled output through iFi USB DAC. Full chain working.
+
+**Gateway + Packaging: COMPLETE — Feb 22, 2026**
+
+All services behind the gateway. Only port 5555 exposed. void-packages as single source of truth for run scripts. Clean deploy from laptop via `just deploy-*`. Verified end-to-end: ping, status, search, queue, playback, source commands all work through gateway.
+
+---
+
+### ~~TUI Client~~ — COMPLETE (v0.8.0, extended in v0.13.0)
+
+Terminal-based player interface. Real-time display of now playing, queue, search. Runs on the laptop. Talks to the gateway.
+
+Think: `cmus` or `ncmpcpp` but for MDMA. Built with ratatui. Multi-pane tabs (nnn-style), field-aware search grammar, DJ shortcuts (add-playing, play-immediate, cut/paste, undo), modal keybindings, command palette, live event sync.
+
+---
+
+## Update History {#update-history}
+
+- **2026-12-27:** Sections keyed and the open issues sorted under them (`roadmap:`): Active Priorities split into one section per priority; Before Beta split into onboarding, security, updates and reliability; a new Recordings section. Brought in step with VISION.md: the console is the listening app and the 101 remote the main control to be; mdmamp, virtual decks for mixlists and the multi-deck UI removed; the MIDI mixing step stays, open until Joakim decides. #69 (NVMe dropout) shown as fixed.
 - **2026-12-10:** Re-prioritised around Joakim's flow (import → rekordbox analysis → USB → CDJ): MDMA becomes the master and the Virtual CDJ the end goal. New Priority 20: M1 stick into MDMA collecting everything (every pdb field, My Tags, every key notation, metadata first, audio only for tracks the library lacks, `--unanalysed` export); M2 musical time (micro-BPM fixed point, beat-anchored cues, ADR-059); M3 metadata editing, single and bulk, CLI items from args or stdin (ADR-058); M4 overview waveform with skip points and a full-width zoomable beatgrid editor; M5 stick audio for new nodes; M6 final USB from the node with history kept and rekordbox-stick conversion; M7 beat grids without rekordbox (aubio, measured first); M8 Virtual CDJ, gated on a solid roundtrip (ADR-060); M9 track structure and set roles generating hot cues (ADR-061). MDMA user edits now win over rekordbox imports. The XML import goes to maintenance; the CLI audio upload, key detection and the tempo-map half of #205 are deferred.
 - **2026-12-10 (later):** Virtual CDJ moved ahead of track structure (M8 ↔ M9).
 

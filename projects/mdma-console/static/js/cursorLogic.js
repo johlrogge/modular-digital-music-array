@@ -52,23 +52,6 @@ export const followFocus = (cursor, at) => (cursor.selected === null && cursor.g
 export const escapeCursor = (_cursor) => endCursor();
 
 /**
- * Where the insertion marker goes: a line above the first drawn row at or after `gap`, else below the
- * last drawn row, but only when that is the last visible row (a paged list that has not drawn the
- * gap's neighbours has no marker rather than a wrong one). `drawnAts` are the full indexes of the
- * drawn rows in order; `lastVisibleAt` is that of the last row the pane shows.
- * @param {number} gap
- * @param {number[]} drawnAts
- * @param {number | null} lastVisibleAt
- * @returns {{ at: number, side: "before" | "after" } | null}
- */
-export function markerFor(gap, drawnAts, lastVisibleAt) {
-  const next = drawnAts.find((at) => at >= gap);
-  if (next !== undefined) return { at: next, side: "before" };
-  const last = drawnAts[drawnAts.length - 1];
-  return last !== undefined && last === lastVisibleAt ? { at: last, side: "after" } : null;
-}
-
-/**
  * What a step of the row keys does to the cursor, for the row at full index `at` that has the focus:
  * up from the first visible row goes before it, and down from there selects it again. Any other step
  * moves the focus, and the focus moves the cursor, so it is null here. `visible` are the rows shown

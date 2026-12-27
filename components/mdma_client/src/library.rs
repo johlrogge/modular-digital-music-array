@@ -1,21 +1,22 @@
 //! Library backend abstraction — works in both gateway and direct mode.
 
 use crate::error::map_gw_to_lib_error;
-use crate::queue_resolve::{combine, queue_entries, resolve_queue_entry, Outcome};
+use crate::queue_resolve::{resolve_queue_replace, QueueReplaceResolution};
 use library_ipc_client::{
     content_to_hashes, dotted_service_value, energy_sources, interpret_archive_emptied,
     interpret_archive_listing, interpret_cover_sweep, interpret_dedup_merged, interpret_dedup_scan,
     interpret_identity_backfill, interpret_identity_backfill_status,
-    interpret_identity_prioritised, interpret_known_files, interpret_playlist_entries,
-    interpret_recording, interpret_recordings, resolve_full_hash, resolve_full_hashes,
-    ArchiveEmptyReport, ArchiveListing, BeatGridInfo, CanonicalHash, ClientError, ContentHash,
-    CoverSweepReport, CueEdit, CueInfo, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource,
-    FactType, FileIdentity, FileMatch, GridBy, GridStep, IdentityBackfillScope,
-    IdentityBackfillStart, IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem,
-    IngestResult, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
-    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
-    ProtocolError, RecordingId, RecordingInfo, ResolveError, ServiceFactList, ServiceKey,
-    ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    interpret_identity_prioritised, interpret_ingest_settings, interpret_known_files,
+    interpret_playlist_entries, interpret_recording, interpret_recordings,
+    interpret_tracks_resolved, resolve_full_hashes, ArchiveEmptyReport, ArchiveListing,
+    BeatGridInfo, CanonicalHash, ClientError, ContentHash, CoverSweepReport, CueEdit, CueInfo,
+    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity, FileMatch,
+    GridBy, GridStep, IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus,
+    IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSettings, IngestSource,
+    LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
+    MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
+    Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -111,25 +112,22 @@ impl LibraryBackend {
     /// The canonical hash of each of `hashes`, for making them the whole `queue`
     /// (an edit or a replace): every hash is resolved against what `queue` already
     /// holds and against the library, and the two answers are combined (see
-    /// [`combine`]). So an entry whose track has left the library survives, a new
-    /// entry must exist in the library, and a hash that names different tracks in
-    /// the two is refused rather than silently taken from one.
+    /// [`combine`](crate::queue_resolve::combine)). So an entry whose track has left
+    /// the library survives, a new entry must exist in the library, and a hash that
+    /// names different tracks in the two is refused rather than silently taken from
+    /// one. The library is asked
+    /// in batches (`ResolveTracks`, one per `MAX_RESOLVE_TRACKS` hashes), never once
+    /// per row; a node that predates the request fails the lot.
     pub fn resolve_for_queue_replace(
         &self,
         queue: &[ContentHash],
         hashes: &[ContentHash],
-    ) -> Result<Vec<CanonicalHash>, ResolveError> {
-        let entries = queue_entries(queue);
-        hashes
-            .iter()
-            .map(|hash| {
-                combine(
-                    hash,
-                    Outcome::of_queue(resolve_queue_entry(&entries, hash)),
-                    Outcome::of_library(resolve_full_hash(hash, |hash| self.get_track(hash))),
-                )
-            })
-            .collect()
+    ) -> Result<QueueReplaceResolution, ResolveError> {
+        resolve_queue_replace(queue, hashes, |batch| {
+            interpret_tracks_resolved(self.request(&LibraryRequest::ResolveTracks {
+                hashes: batch.to_vec(),
+            })?)
+        })
     }
 
     pub fn get_facts(
@@ -704,6 +702,19 @@ impl LibraryBackend {
                 self.request(&LibraryRequest::CancelIdentityBackfill)?,
             ),
         }
+    }
+
+    /// The node's ingest settings (ADR-074).
+    pub fn ingest_settings(&self) -> Result<IngestSettings, ClientError> {
+        interpret_ingest_settings(self.request(&LibraryRequest::GetIngestSettings)?)
+    }
+
+    /// Keep `settings` as the node's ingest settings; answers what the node keeps now.
+    pub fn set_ingest_settings(
+        &self,
+        settings: IngestSettings,
+    ) -> Result<IngestSettings, ClientError> {
+        interpret_ingest_settings(self.request(&LibraryRequest::SetIngestSettings { settings })?)
     }
 
     /// Have the node compute what one track still lacks now, ahead of any backfill.

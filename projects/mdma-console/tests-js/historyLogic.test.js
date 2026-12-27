@@ -113,10 +113,10 @@ Deno.test("a failed More keeps the rows, and Retry asks for the same page again"
   same([h.state().rows.map((r) => r.hash), h.state().error, h.state().failed], [["a", "b"], null, null]);
 });
 
-Deno.test("a failure keeps the error itself: a 500 is told in errors.js's wording", async () => {
-  const h = historyLoader(node([failure(500)]).get);
+Deno.test("a failure keeps the error itself: a 502 is told in errors.js's wording", async () => {
+  const h = historyLoader(node([failure(502)]).get);
   await h.reload();
-  same(reason(h.state().error), "The node hit a problem. Try again in a moment.");
+  same(reason(h.state().error), "The node hit a problem.");
 });
 
 Deno.test("Retry with nothing failed asks for nothing", async () => {

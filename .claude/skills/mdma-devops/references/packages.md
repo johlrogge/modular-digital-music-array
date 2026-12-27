@@ -295,7 +295,7 @@ xbps-install -Su
 
 3. **Configure units**:
 ```
-repository=https://yourusername.github.io/mdma/aarch64
+repository=https://johlrogge.github.io/modular-digital-music-array/aarch64
 ```
 
 ## Update Workflow
@@ -474,9 +474,8 @@ Repository sources live in `/etc/xbps.d/`:
 3. **Commit and push** to main branch
 4. **GitHub Actions** builds packages automatically
 5. **Packages published** to repository (GitHub Pages or local)
-6. **Units check for updates** (manual or cron)
-7. **Apply update** with `mdma-update`
-8. **Verify** with `mdma-health-check`
+6. **Apply update** through the console Updates page (RELEASING.md step 10)
+7. **Verify** read-only over SSH (`xbps-query -l | grep mdma`, `sv status`)
 
 Time from git push to running on live units: **2-5 minutes**
 
@@ -486,25 +485,18 @@ Time from git push to running on live units: **2-5 minutes**
 2. Apply fix
 3. Tag with version (e.g., `v0.1.1`)
 4. Push tag → triggers build
-5. SSH to unit: `mdma-update`
+5. Update the unit through the console Updates page (RELEASING.md step 10)
 6. Verify fix applied
 
 Time to live: **<60 seconds** after package built
 
 ## Monitoring Updates
 
-### Cron-based Update Check
+### Update Check
 
-Configure `/etc/cron.d/mdma-update-check`:
+Updates are checked from the console Updates page ("Check for updates"). There is no cron job or notifier script.
 
-```cron
-# Check for updates daily at 4 AM
-0 4 * * * mdma /usr/bin/mdma-update-check-notify
-```
-
-Script notifies via log file or could integrate with notification system.
-
-### Update Notification
+### Update Notification (idea, not built)
 
 Units can broadcast update availability via mDNS TXT records:
 
@@ -517,8 +509,8 @@ Discovery script on dev machine detects this and notifies user.
 
 ## Best Practices
 
-1. **Never update during playback** - Check audio state first
-2. **Always snapshot before update** - Enable rollback
+1. **Updates can stop playback** - Check what is playing and ask first
+2. **No snapshots, no official rollback yet** - see RELEASING.md Troubleshooting
 3. **Run health checks after update** - Verify system stable
 4. **Test on one unit first** - Don't update entire fleet simultaneously
 5. **Keep local package cache** - Fast rollback if needed

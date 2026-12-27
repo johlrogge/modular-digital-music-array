@@ -39,12 +39,14 @@ use storage_primitives::fs::FreeSpace;
 use storage_primitives::ByteSize;
 
 mod flac_tool;
+mod phase_recorder;
 mod refusal;
 mod tags;
 
 #[cfg(test)]
 mod tests;
 
+pub use phase_recorder::PhaseRecorder;
 pub use refusal::{EncodeError, EnvironmentError, Refusal, RefusalReason};
 
 #[cfg(feature = "test-support")]
@@ -183,10 +185,13 @@ impl Phase {
 /// observer cannot stop the encode.
 ///
 /// `budget` tells what the machine was asked to give at each of the two points the encoder asks
-/// ([`BudgetPoint`]); an observer that does not log or record it need not implement it.
+/// ([`BudgetPoint`]), and `asking` comes just before the ask, so that the ask itself can be timed
+/// (a probe of playback may wait for an answer); an observer that does not log or record them
+/// need not implement them.
 pub trait EncodeObserver: Sync {
     fn started(&self, phase: Phase);
     fn finished(&self, phase: Phase, staged_flac: Option<&Path>);
+    fn asking(&self, _at: BudgetPoint) {}
     fn budget(&self, _at: BudgetPoint, _budget: CpuBudget) {}
 }
 
@@ -213,6 +218,7 @@ fn ask_budget(
     at: BudgetPoint,
     observer: &dyn EncodeObserver,
 ) -> CpuBudget {
+    observer.asking(at);
     let budget = probe();
     observer.budget(at, budget);
     budget
@@ -265,6 +271,16 @@ impl CpuBudget {
         match self {
             CpuBudget::Quiet => NonZeroUsize::MIN,
             CpuBudget::Full { threads } => threads,
+        }
+    }
+}
+
+/// `quiet -j1` or `full -j<threads>`: the budget in a log line.
+impl std::fmt::Display for CpuBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuBudget::Quiet => write!(f, "quiet -j1"),
+            CpuBudget::Full { threads } => write!(f, "full -j{threads}"),
         }
     }
 }

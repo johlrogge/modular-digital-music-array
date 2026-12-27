@@ -336,6 +336,41 @@ mod tests {
         assert!(body_json(res).await["error"].is_string());
     }
 
+    /// A full disk lasts until someone acts (502, the library's words); a library the gateway
+    /// cannot reach is "not now" (503): the page tells only the second to try again.
+    #[tokio::test]
+    async fn a_full_disk_is_502_and_an_unreachable_library_is_503_on_every_inbox_write() {
+        let full = inbox_gateway(LibraryResponse::Error(ProtocolError::Internal {
+            message: "disk full".into(),
+        }));
+        let down = FakeGateway::start(|_| {
+            GatewayResponse::service_unreachable("library", "recv failed: Timed out")
+        });
+        for (route, body) in [
+            ("/api/inbox/delete", Some(body("a.mp3"))),
+            ("/api/inbox/ingest", Some(body("a.mp3"))),
+            ("/ingest-all", None),
+        ] {
+            let res = send_json(test_app_with(full.addr()), "POST", route, body.as_ref()).await;
+            assert_eq!(res.status(), StatusCode::BAD_GATEWAY, "{route}");
+            let said = body_json(res).await["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(said.contains("disk full"), "{route}: {said}");
+            let res = send_json(test_app_with(down.addr()), "POST", route, body.as_ref()).await;
+            assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE, "{route}");
+            let said = body_json(res).await["error"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                said.contains("library service unreachable"),
+                "{route}: {said}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_that_is_not_an_ingest_result_is_502() {
         let gw = inbox_gateway(LibraryResponse::Pong);

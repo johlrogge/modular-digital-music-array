@@ -274,9 +274,10 @@ ssh-unit hostname:
 health-check hostname:
     ssh mdma@{{hostname}}.local 'mdma-health-check'
 
-# Update a unit's packages
+# Updates go through the console Updates page (RELEASING.md step 10).
+# There is no `mdma-update` wrapper; this recipe only lists installed MDMA packages (read-only).
 update-unit hostname:
-    ssh mdma@{{hostname}}.local 'mdma-update'
+    ssh mdma@{{hostname}}.local 'xbps-query -l | grep mdma'
 
 # Generate SSH deployment keys
 generate-deploy-keys:

@@ -35,7 +35,7 @@ Deno.test("done toasts the sentence of a success", async () => {
 Deno.test("a failure toasts the standard text and is not ok", async () => {
   const t = recorder();
   same((await callOr(t.toast, "save it", failing(failure(0)))).ok, false);
-  same(t.said, ["Couldn't save it: The node did not answer."]);
+  same(t.said, ["Couldn't save it: The node did not answer. Try again in a moment."]);
 });
 
 Deno.test("a status the call has its own sentence for says that", async () => {

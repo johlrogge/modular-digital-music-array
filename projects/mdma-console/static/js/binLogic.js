@@ -2,7 +2,7 @@
 // The bin's decisions and words (ADR-055): how a binned track is named, what the purge and empty
 // questions say, how the track bin's refusals read, what an empty of every kind reports, and the
 // set operations of moving tracks to the bin and back. Pure: the requests come in as arguments, so
-// nothing here touches the page. bin.js and binView.js draw it. Tested in tests-js/binLogic.test.js.
+// nothing here touches the page. bin.ts draws it. Tested in tests-js/binLogic.test.js.
 import { plural, formatBytes, ago } from "./format.js";
 import { reason } from "./errors.js";
 import { refusalsFrom } from "./destructive.js";

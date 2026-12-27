@@ -17,7 +17,9 @@
 // The insertion cursor (ADR-062 section 2, cursorLogic.js) is a gap in the full playlist that
 // follows the focus of the playlist pane: after the row that has it, before the first row after one
 // step up from it. Adding inserts at that gap and moves the cursor past what was inserted. It lives
-// here, in the browser, per open playlist; nothing is stored on the node.
+// here, in the browser, per open playlist; nothing is stored on the node. This page is its one owner:
+// the playlist pane's root is fed a copy to draw its marker from, and asks for every move (its
+// `cursor` effect, from the focus, a step past the first row, or Esc).
 //
 // One request at a time: while one is out (and the list is being redrawn from its answer) every
 // other edit, Undo or Redo is dropped, never queued. A queued Remove would be sent with a fresh
@@ -28,98 +30,130 @@
 // one page where a plain click previews. A click on a row
 // (either pane) previews its track; a click on the previewing row pauses or resumes it; Back, B or
 // the toast's Back action ends it. What a preview holds and goes back to is the node's (ADR-031),
-// and so is which track is the preview: every row of it shows as previewing. The previewing row
-// expands into a timeline (timeline.js): seek, cues, bar lines and beat steps.
-import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
-import { isPreviewOf, trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
-import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
-import { addKeys, emptyNote, focusedRow, markBusy, pressOnly, rowAt, rowOwnsKey, rowStep, setRove } from "./lists.js";
+// and so is which track is the preview: every row of it shows as previewing. The preview deck under
+// the panes holds its timeline (timeline.js): seek, cues, bar lines and beat steps.
+//
+// Both panes are roots of the track list model (#274 S4.2, S4.3): rowPane.ts narrowedRows, owned by
+// workbenchRows.ts, whose adds, removes, moves and cursor moves reach `playlist` here (WorkbenchWorld).
+// The frame around them is a stack of roots too (#262 S5.9, workbenchFrame.ts): the head, the note while
+// loading, the bar and each pane's head, told what the pane shows (its `onChange`), the history and the cursor.
+import { on, store, playlistHref, plural, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { toast } from "./toast.js";
+import { route } from "./router.js";
+import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
+import { endCursor, gapOf, clampCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
 import { exclusive } from "./flow.js";
-import { noModifiers } from "./keys.js";
-import { narrowedTracks } from "./trackList.js";
+import { pageWorld } from "./pageFrames.js";
+import { classed, domPart, mountPage, mountRoot } from "./pageRoots.js";
+import { fixedPart } from "./pageHead.js";
+import { barView, deckHeadViews, frameInitial, frameUpdate, libHeadViews, noteViews, plHeadView, wbHeadViews } from "./workbenchFrame.js";
+import { narrowedRows } from "./rowPane.js";
+import { LIB_KIND, PL_KIND, libraryMount, playlistMount } from "./workbenchRows.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
 import { nearHashes, nearKey, shouldRequery, sidesOf, sideOf, emptyHint } from "./relativeLogic.js";
-import { reorderAllowed } from "./trackListLogic.js";
-import { NO_MUSIC, NONE, backLink } from "./collections.js";
+import { NO_MUSIC, NONE } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
 import { lifetime } from "./poll.js";
-import { load, notes, rowsOf, PLAYLIST_ROW } from "./playlist.js";
-import { timeline } from "./timeline.js";
+import { load, notes, rowsOf } from "./playlist.js";
+import { stopTimeline, timeline } from "./timeline.js";
 
 const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
 const quoted = (t) => "“" + trackTitle(t) + "”";
 
-/** A small button inside a row. It never opens the row's menu. */
-const tool = (id, label, run) =>
-  h(
-    "button",
-    {
-      class: "icon-btn more-btn",
-      title: label,
-      "aria-label": label,
-      tabindex: "-1",
-      onclick: (e) => {
-        e.stopPropagation();
-        run();
-      },
+/**
+ * The preview deck: under the panes, kept in view at the bottom above the player bar, it says what is
+ * being previewed and holds its timeline (timeline.js). It shows whatever the node previews, also a track
+ * whose rows narrowing hides, and is hidden while nothing is. It is painted on every player and tracks
+ * event, but the timeline is drawn again only when it is out of date (timeline.js timeline). While the deck shows, the
+ * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). A part of the page
+ * (the section is its host, so it sticks within the frame); its stop is the page's. Its head is a root; its
+ * timeline is DOM in a host of its own (timeline.js), so no root draws the section, and its height is watched
+ * by hand until the timeline is a root (it waits for utsikt's `select`, for the profile picker; log, S5.9).
+ */
+const previewDeck = classed("wb-deck", (el) => {
+  const world = pageWorld();
+  /** @type {import("./pageRoots.ts").Root<{ type: "said"; said: string }>} */
+  let head;
+  /** @type {any} */
+  let slot = null;
+  const stopParts = mountPage(el, [
+    (host) => {
+      head = mountRoot(host, { init: { state: "", effects: [] }, update: (_s, a) => ({ state: a.said, effects: [] }), view: deckHeadViews }, world, () => {});
+      return head.stop;
     },
-    [icon(id, "sm")],
-  );
-
-/** A button for a history stack: "Undo · 3", disabled while the stack is empty or a request is out. */
-function historyButton(name, iconId, stack, run, busy) {
-  const label = h("span");
-  const el = h("button", { class: "btn", onclick: run }, [icon(iconId, "sm"), label]);
+    (host) => void (slot = host),
+  ], world.doc);
+  const html = document.documentElement;
+  const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => html.style.setProperty("--wb-deck-h", el.offsetHeight + "px"));
+  if (ro) ro.observe(el);
+  let shown = null; // the hash previewed when last painted
+  const previewed = () => (store.player.preview ? store.player.now : null);
   const paint = () => {
-    el.disabled = stack.length === 0 || busy();
-    label.textContent = name + (stack.length ? " · " + stack.length : "");
+    const now = previewed();
+    if (now !== shown) {
+      shown = now;
+      el.hidden = !now;
+      html.classList.toggle("wb-decked", !!now);
+      if (!now) {
+        stopTimeline(slot);
+        slot.replaceChildren(); // no timeline left for the preview keys to find
+      }
+    }
+    if (!now) return;
+    const t = store.tracks.get(now) || placeholderTrack(now); // the catalogue may not be loaded yet
+    const said = "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "");
+    head.dispatch({ type: "said", said });
+    // Drawn again only for another track, a spectrum the track has got since (a reload of the catalogue), or a fetch
+    // that failed; otherwise it stays as drawn, its playhead on player.js's clock.
+    timeline(slot, t);
   };
-  return { el, paint };
-}
+  const offs = [on("player", paint), on("tracks", paint)];
+  paint();
+  return () => {
+    offs.forEach((off) => off());
+    stopTimeline(slot); // its clock and its strip, at once
+    stopParts();
+    if (ro) ro.disconnect();
+    html.classList.remove("wb-decked");
+    html.style.removeProperty("--wb-deck-h");
+  };
+}, { tag: "section", attrs: { "aria-label": "Preview", hidden: "" } });
 
 function viewWorkbench(root, params) {
   const name = params.name;
   const undo = [];
   const redo = [];
-  const wb = h("div", { class: "wb", "data-show": "lib", "aria-busy": "false" });
   let snap = null; // { version, entries }: the last answer of the server
-  const busyMark = markBusy(wb);
-  const sending = exclusive((on) => {
-    busyMark(on);
-    paintHistory();
-  });
+  const world = pageWorld();
+  // The frame's roots (workbenchFrame.ts), once the playlist has loaded: the bar and the playlist pane's head,
+  // told the same actions; `tell` before they are mounted is dropped, as they start from what is now.
+  /** @type {import("./pageRoots.ts").Root<import("./workbenchFrame.ts").FrameAction>[]} */
+  const frame = [];
+  const tell = (a) => frame.forEach((r) => r.dispatch(a));
+  const sending = exclusive((on) => tell({ type: "busy", on }));
   const life = lifetime();
   let libPane = null;
   let plPane = null;
   let cursor = endCursor(); // nothing selected: the end, so adding appends
-  const status = h("div", { class: "kicker wb-cursor", role: "status", "aria-live": "polite" });
 
-  const titleOf = (entry) => (entry.status === "Track" ? trackTitle(store.tracks.get(entry.hash) || placeholderTrack(entry.hash)) : "an unavailable line");
+  /** The track of a playlist entry, or null for an unavailable line. */
+  const trackOf = (entry) => (entry.status === "Track" ? store.tracks.get(entry.hash) || placeholderTrack(entry.hash) : null);
+  const titleOf = (entry) => (entry.status === "Track" ? trackTitle(trackOf(entry)) : "an unavailable line");
 
   /**
-   * Say where an add goes, and draw the marker (cursorLogic markerFor). The status line is read out
-   * (`announce`) only when the cursor moved for a reason other than the focus moving, which the
-   * screen reader already says: an add, Undo or Redo, a step before the first track, a conflict.
+   * Say where an add goes. The status line is read out (`announce`) only when the cursor moved for a
+   * reason other than the focus moving, which the screen reader already says: an add, Undo or Redo, a
+   * step before the first track, Esc, a conflict. The playlist pane draws the marker.
    */
-  function paintCursor(announce = false) {
-    if (!plPane || !snap) return;
-    status.setAttribute("aria-live", announce ? "polite" : "off");
-    status.textContent = cursorStatus(cursor, snap.entries, titleOf);
-    const items = $$("ul.trows > li[data-at]", plPane.el);
-    for (const li of items) li.classList.remove("ins-before", "ins-after");
-    const rows = plPane.rows();
-    const mark = markerFor(
-      gapOf(cursor, snap.entries.length),
-      items.map((li) => Number(li.dataset.at)),
-      rows.length ? rows[rows.length - 1].at : null,
-    );
-    const li = mark && items.find((it) => Number(it.dataset.at) === mark.at);
-    if (li) li.classList.add(mark.side === "before" ? "ins-before" : "ins-after");
+  function sayCursor(announce = false) {
+    if (snap) tell({ type: "status", text: cursorStatus(cursor, snap.entries, titleOf), announce });
   }
+  /** The cursor is `next`: said, drawn by the playlist pane, and the library asks again if its neighbours are others. */
   const setCursor = (next, announce = false) => {
     cursor = next;
-    paintCursor(announce);
+    sayCursor(announce);
+    if (plPane) plPane.act({ type: "cursor", cursor });
     syncLibrary();
   };
 
@@ -136,55 +170,36 @@ function viewWorkbench(root, params) {
     if (libPane && snap && shouldRequery(filtersOf(LIB_KEY), snap.entries, gap(), askedNear)) libPane.refreshSoon({ keep: true });
   }
 
-  /** Make the drawn playlist row at full index `at` the list's Tab stop, so tabbing back does not move the cursor. */
-  const roveTo = (at) => {
-    const row = rowAt(plPane.el, at);
-    if (row && row.hasAttribute("tabindex")) setRove(row);
-  };
+  const paintHistory = () => tell({ type: "history", undo: undo.length, redo: redo.length });
 
-  // A row is previewing when the node says its track is the preview: every row of that track, in
-  // both panes, whoever started the preview and however the page got here.
-  const previewRow = { previews: true };
-  /** A row that is previewing gets the timeline under it. */
-  const withTimeline = (li, row, t) => {
-    if (isPreviewOf(t.hash, store.player)) timeline(li, t);
-  };
-
-  const undoBtn = historyButton("Undo", "left", undo, () => undoIt(), sending.busy);
-  const redoBtn = historyButton("Redo", "right", redo, () => redoIt(), sending.busy);
-  const paintHistory = () => {
-    undoBtn.paint();
-    redoBtn.paint();
-  };
-
-  /** The position of the playlist row that has the focus, or null. */
+  /** The position of the playlist line that has the focus (the row, or a button in it), or null. */
   const focusedAt = () => {
-    const row = focusedRow(plPane.el);
-    return row ? Number(row.closest("li").dataset.at) : null;
+    const a = document.activeElement;
+    const li = a && plPane.el.contains(a) ? a.closest("li[data-at]") : null;
+    return li ? Number(li.dataset.at) : null;
+  };
+
+  /** Whether the focus is on a playlist line's row itself, not on a button in it. */
+  const focusOnRow = () => {
+    const a = document.activeElement;
+    return !!a && plPane.el.contains(a) && a.classList.contains("trow");
   };
 
   /**
-   * Put the focus on the first drawn row at position `at` or after it, else on the last drawn row.
-   * A narrowed pane lacks some positions and a paged list has not drawn the far ones.
+   * Feed the playlist pane `next`, the snapshot of an answer (the list is never patched), and put the
+   * focus back: on the first line the pane shows at position `at` or after it, else on its last, by
+   * default the line that had it. The line it lands on is selected (`follow`), as any focus selects,
+   * but after Undo or Redo, which put back the cursor saved with the edit.
    */
-  const focusRow = (at) => {
-    const items = $$("[data-at]", plPane.el);
-    const item = items.find((li) => Number(li.dataset.at) >= at) || items[items.length - 1];
-    if (item) $(".trow", item).focus();
-  };
-
-  /**
-   * Draw the playlist pane from `next`, the snapshot of an answer (the list is never patched), and
-   * put the focus back: on row `at`, by default the one that had it.
-   */
-  async function show(next, at = focusedAt()) {
+  function show(next, at = focusedAt(), follow = true) {
     snap = next;
     cursor = clampCursor(cursor, next.entries.length); // a new snapshot: the selection stays by index
     loadPlaylists(); // the Library's playlist cards show the new count
     if (life.gone) return; // an answer that arrives after leaving the page draws nothing
-    await plPane.refresh({ keep: true });
-    if (at !== null) focusRow(at);
-    paintCursor();
+    plPane.reread();
+    plPane.act({ type: "cursor", cursor });
+    if (at !== null) plPane.act({ type: "refocus", at, follow, onRow: focusOnRow() });
+    sayCursor();
     syncLibrary(); // the neighbours may be other tracks now
   }
 
@@ -192,10 +207,10 @@ function viewWorkbench(root, params) {
    * Run `call(version)` (core.js editPlaylist or revertPlaylist) at the version last seen. Resolves
    * the body of an applied answer, else null: after a failure, and for a call made while another
    * is out. On 409 the playlist is redrawn from `current`, the history is dropped, and a toast
-   * offers `retry` when there is one. `at`: the row to focus afterwards (see show). `call` runs
+   * offers `retry` when there is one. `at` and `follow`: where the focus goes afterwards (see show). `call` runs
    * here, once the call is let through, so it sees the snapshot the request is sent against.
    */
-  async function send(call, retry, at) {
+  async function send(call, retry, at, follow) {
     const res = await sending.run(async () => {
       let res;
       try {
@@ -204,15 +219,16 @@ function viewWorkbench(root, params) {
         const current = conflictCurrent(e);
         if (current) {
           undo.length = redo.length = 0;
-          await show(current);
-          paintCursor(true);
+          paintHistory();
+          show(current);
+          sayCursor(true);
           toast("This playlist changed elsewhere", retry, "Try again");
         } else {
           toast(failure("change the playlist", e));
         }
         return null;
       }
-      await show(res.snapshot, at);
+      show(res.snapshot, at, follow);
       return res;
     });
     return res ?? null;
@@ -244,7 +260,7 @@ function viewWorkbench(root, params) {
   async function travel(from, to, said, back, label) {
     if (!from.length) return;
     const current = cursor; // the live cursor is clamped against the reverted snapshot by then
-    const res = await send((version) => revertPlaylist(name, version, from[from.length - 1].previous));
+    const res = await send((version) => revertPlaylist(name, version, from[from.length - 1].previous), undefined, undefined, false);
     if (!res) return;
     setCursor(clampCursor(travelHistory(from, to, current, res.previous), snap.entries.length), true);
     paintHistory();
@@ -256,7 +272,8 @@ function viewWorkbench(root, params) {
   // The ops. Rows carry their own position (`at`, 0-based, as the server counts), so they are
   // right even in a narrowed pane. The server says whether an op is valid.
   // Adding inserts at the cursor's gap in the full playlist (also while the pane is narrowed), then
-  // moves the cursor past what was inserted. Nothing is refocused: the focus is in the library.
+  // moves the cursor past what was inserted. Nothing is refocused, as the focus is in the library: the
+  // inserted line only becomes the playlist pane's Tab stop.
   function add(hashes, duplicates, said) {
     let gap = 0;
     let lenBefore = 0;
@@ -268,173 +285,109 @@ function viewWorkbench(root, params) {
     const applied = (res) => {
       const added = res.snapshot.entries.length - lenBefore;
       setCursor(advance(cursor, gap, lenBefore, res.snapshot.entries.length), true);
-      if (added > 0) roveTo(cursor.selected);
-      return added > 0 && plPane.narrowed() && !insertedVisible(plPane.rows(), gap, added) ? " (hidden by the filter)" : "";
+      if (added > 0) plPane.act({ type: "focus-at", at: cursor.selected, ask: false });
+      const told = plPane.told();
+      return added > 0 && told && told.narrowed && !insertedVisible(told.rows, gap, added) ? " (hidden by the filter)" : "";
     };
     return edit(ops, said, () => add(hashes, duplicates, said), null, applied);
   }
   const addTrack = (t) => add([t.hash], "Skip", "Added " + quoted(t));
-  const remove = (t) => edit(() => [{ op: "Remove", at: t.at }], "Removed " + quoted(t), undefined, t.at);
+  /** Remove the line at `at`; the focus goes to the line after it, which is at `at` then. */
+  const remove = (at) => edit(() => [{ op: "Remove", at }], "Removed " + quoted(trackOf(snap.entries[at])), undefined, at);
+  /** Move the line at `from` to `to`, the focus with it. */
   const move = (from, to) => edit(() => [{ op: "Move", from, to }], "Moved to position " + (to + 1), undefined, to);
+  /** What the panes' roots reach here (workbenchRows.ts WorkbenchWorld). */
+  const playlist = { add: addTrack, remove, move, cursor: setCursor };
 
-  /**
-   * What a playlist row can do from the keyboard: Remove is for every row, as its position is its
-   * own. Reordering (the handle, Alt+Up / Alt+Down, the menu's Move up / down: trackList.js) needs
-   * the whole playlist in view, so it exists only while the pane is not narrowed.
-   */
-  function editable(li, row, t) {
-    addKeys(row, "Delete");
-    row.addEventListener("keydown", (e) => {
-      if (!rowOwnsKey(e, row)) return;
-      if (noModifiers(e) && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace")) {
-        e.preventDefault();
-        remove(t);
-      }
-    });
-  }
+  /** What the pane shows, as the frame takes it: the playlist's count, and whether it is narrowed (no reordering then). */
+  const shownOf = ({ all, narrowed }) => ({ count: all.length, narrowed });
 
-  // Reordering the playlist rows: a drag handle first, left. Rows are in playlist order while the
-  // pane is not narrowed, so a row's position is its place in the list.
-  const reorder = {
-    enabled: () => reorderAllowed({ count: snap.entries.length, filtered: plPane.narrowed() }),
-    onMove: move,
-    disabledHint: "Clear the filter to reorder",
+  /** The box of the panes, which shows one of them below 1024px, and is aria-busy while a request is out. */
+  let panes = null;
+  /** A part drawing the frame's state with `view`, starting from what is now; `run` runs its effects. */
+  const framePart = (view, run = () => {}) => (host) => {
+    const told = plPane.told();
+    const now = { ...(told ? shownOf(told) : {}), undo: undo.length, redo: redo.length, busy: sending.busy(), status: cursorStatus(cursor, snap.entries, titleOf) };
+    const r = mountRoot(host, { init: { state: frameInitial(now), effects: [] }, update: frameUpdate, view }, world, run);
+    frame.push(r);
+    return r.stop;
+  };
+  /** The bar's effects: the pane shown and the busy mark on the panes' box, Undo, Redo. */
+  const runs = {
+    show: (e) => panes.setAttribute("data-show", e.pane),
+    busy: (e) => panes.setAttribute("aria-busy", String(e.on)),
+    undo: () => undoIt(),
+    redo: () => redoIt(),
   };
 
-  const hint = h("div", { class: "idle-note", text: "Clear the filter to reorder", hidden: true });
-  const count = h("span", { class: "kicker" });
-  const tabCount = h("span", { class: "n" });
-
-  /**
-   * The cursor follows the focus of `pane`: a row that takes it selects that row (its `at` is its
-   * place in the full playlist, narrowed or not), except that the focus coming back to the row the
-   * cursor is before keeps it there (a redraw refocuses). Up from the first focusable shown row goes
-   * before it, and down from there selects it again: the focus does not move, so the keys are taken
-   * here. Escape lets go of the selection: the cursor returns to the end.
-   */
-  function followCursor(pane) {
-    const rowOf = (el) => el.closest && el.closest(".trow");
-    const atOf = (el) => {
-      const li = el.closest("li[data-at]");
-      return li ? Number(li.dataset.at) : null;
-    };
-    pane.el.addEventListener("focusin", (e) => {
-      const row = rowOf(e.target);
-      const at = row && atOf(row);
-      if (at !== null && at !== undefined) setCursor(followFocus(cursor, at));
-    });
-    pane.el.addEventListener("keydown", (e) => {
-      const own = rowOf(e.target);
-      if (e.defaultPrevented || !noModifiers(e) || e.shiftKey || !own || !rowOwnsKey(e, own)) return;
-      if (e.key === "Escape") {
-        setCursor(escapeCursor(cursor), true);
-        return;
-      }
-      const dir = rowStep(e);
-      const at = atOf(e.target);
-      if (!dir || at === null) return;
-      // An unavailable first row has no tabindex: the first row the keys can reach is the first.
-      const first = pane.rows().find((r) => rowAt(pane.el, r.at)?.hasAttribute("tabindex"));
-      const next = stepCursor(cursor, dir, first ? [first] : [], at);
-      if (!next) return;
-      e.preventDefault();
-      setCursor(next, next.selected === null);
-    });
-  }
-
+  /** The page's parts once the playlist has loaded: the bar, the panes (each its head, then its list), the preview deck. */
   function build() {
-    libPane = narrowedTracks({
+    libPane = narrowedRows({
       key: LIB_KEY,
-      listId: "wb-lib",
       placeholder: "Search the library",
-      tracks: catalogue,
-      order: "global",
+      kind: LIB_KIND,
+      rows: { order: "sorted" },
       fetch: lookup,
       setOf: (data) => (data instanceof Set ? data : data.tracks),
       relative: { sides: () => sidesOf(snap.entries, gap(), sideOf(filtersOf(LIB_KEY))) },
-      filtersHint: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
-      row: {
-        ...previewRow,
-        decorate: withTimeline,
-        sub: "artist",
-        quick: { label: "Add", run: addTrack }, // swipe right
-        end: (t) => [tool("plus", "Add " + quoted(t), () => addTrack(t))],
-        extra: (t) => [["plus", "Add to playlist", () => addTrack(t), "primary"]],
-      },
+      filtersNote: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
       empty: { missing: () => NO_MUSIC, none: NONE },
+      mount: libraryMount(playlist),
     });
-    plPane = narrowedTracks({
+    plPane = narrowedRows({
       key: PL_KEY,
-      listId: "wb-pl",
       instance: name,
       placeholder: "Filter this playlist",
-      tracks: () => rowsOf(snap.entries),
-      order: "natural",
-      row: {
-        ...PLAYLIST_ROW,
-        ...previewRow,
-        reorder,
-        end: (t) => [tool("trash", "Remove " + quoted(t) + " (Del)", () => remove(t))],
-        extra: (t) => [["trash", "Remove from playlist (Del)", () => remove(t)]],
-        decorate: (li, row, t) => {
-          editable(li, row, t);
-          withTimeline(li, row, t);
-        },
-      },
+      kind: PL_KIND,
+      rows: { order: "own", tracks: () => rowsOf(snap.entries) },
       empty: { missing: () => (store.order.length ? ["Empty playlist", "Add songs from the library."] : NO_MUSIC), none: NONE },
-      onChange: ({ all, narrowed }) => {
-        count.textContent = tabCount.textContent = String(all.length);
-        hint.hidden = !narrowed;
-        paintCursor();
+      onChange: (told) => {
+        tell({ type: "shown", ...shownOf(told) });
+        sayCursor(); // a catalogue loaded since names the line the cursor is after
       },
+      mount: playlistMount(playlist, () => cursor),
     });
-
-    followCursor(plPane);
-
-    wb.append(
-      h("section", { class: "wb-pane", "data-pane": "lib" }, [h("h2", { text: "Library" }), libPane.el]),
-      h("section", { class: "wb-pane", "data-pane": "pl" }, [h("h2", {}, ["In the playlist", count]), status, hint, plPane.el]),
-    );
-    paintCursor();
-    // Below 1024px one pane shows at a time.
-    const tabs = h("div", { class: "seg", role: "group", "aria-label": "Pane" });
-    for (const [id, label, n] of [["lib", "Library"], ["pl", "Playlist", tabCount]]) {
-      tabs.appendChild(
-        h(
-          "button",
-          {
-            "data-pane": id,
-            "aria-pressed": String(id === "lib"),
-            onclick: () => {
-              wb.dataset.show = id;
-              pressOnly([...tabs.children], (b) => b.dataset.pane === id);
-            },
-          },
-          [label, n],
-        ),
-      );
-    }
-    paintHistory();
-    return [h("div", { class: "wb-bar" }, [tabs, undoBtn.el, redoBtn.el]), wb];
+    const pane = (id, head, list) => classed("wb-pane", (host) => mountPage(host, [head, domPart(list.el, list.dispose)], world.doc), { tag: "section", attrs: { "data-pane": id } });
+    return [
+      framePart(barView, (e) => runs[e.type](e)),
+      classed(
+        "wb",
+        (host) => {
+          panes = host;
+          return mountPage(host, [pane("lib", fixedPart(libHeadViews(), world), libPane), pane("pl", framePart(plHeadView), plPane)], world.doc);
+        },
+        { attrs: { "data-show": "lib", "aria-busy": "false" } },
+      ),
+      previewDeck,
+    ];
   }
 
-  root.appendChild(backLink(playlistHref(name), "Playlist"));
-  root.appendChild(h("div", { class: "wb-head" }, [h("span", { class: "kicker", text: "Editing playlist" }), h("h1", { text: name })]));
-  root.appendChild(h("div", { class: "kicker wb-tip", text: "Click a track to preview · click again to pause · Back returns to what was playing" }));
-  const body = h("div", {}, [emptyNote(...notes(name).loading())]);
-  root.appendChild(body);
+  /** @type {import("./pageRoots.ts").Root<{ type: "note"; note: import("./rowPane.ts").Note | null }> | null} */
+  let note = null;
+  /** @type {import("./ui/reconcile.ts").HostElement | null} */
+  let body = null;
+  const noteApp = {
+    init: { state: notes(name).loading(), effects: [] },
+    update: (_s, a) => ({ state: a.note, effects: [] }),
+    view: noteViews,
+  };
+  life.onEnd(
+    mountPage(root, [
+      fixedPart(wbHeadViews({ href: playlistHref(name), text: "Playlist" }, name), world),
+      (host) => {
+        note = mountRoot(host, noteApp, world, () => {});
+        return note.stop;
+      },
+      (host) => void (body = host),
+    ], world.doc),
+  );
   load(name).then((state) => {
     if (life.gone) return;
-    body.innerHTML = "";
-    if (state.status !== "ready") {
-      body.appendChild(emptyNote(...notes(name, state)[state.status]()));
-      return;
-    }
+    note.dispatch({ type: "note", note: state.status === "ready" ? null : notes(name, state)[state.status]() });
+    if (state.status !== "ready") return;
     snap = state;
-    for (const part of build()) body.appendChild(part);
+    life.onEnd(mountPage(body, build(), world.doc));
   });
-
-  life.onEnd(() => [libPane, plPane].forEach((pane) => pane && pane.dispose()));
   return life.end;
 }
 

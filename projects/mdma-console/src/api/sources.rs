@@ -14,7 +14,7 @@
 //!   fit the source's `ConfigPage` (or is given twice); 413: a config value over
 //!   `MAX_CONFIG_VALUE_BYTES`;
 //! - every other refusal by `source_failure_status`, every failure of the gateway by
-//!   `gateway_failure_status`; 502 for an answer that is not the one asked for.
+//!   `transport_status`; 502 for an answer that is not the one asked for.
 //!
 //! Descriptions are cached for [`SOURCES_CACHE_TTL`], because a hung source adds up to the
 //! gateway's probe timeout to every `DescribeSources` (§6.5.3). A source the cached answer does
@@ -31,8 +31,8 @@
 
 use super::library::playlist_name;
 use super::{
-    error_reply, fail, gateway_failure_status, gw, reply_response, respond, source_failure_status,
-    source_request_failure_status, Reply,
+    error_reply, fail, gw, reply_response, respond, source_failure_status,
+    source_request_failure_status, transport_status, Reply,
 };
 use crate::AppState;
 use axum::{
@@ -232,7 +232,7 @@ async fn refresh(state: &Arc<AppState>) -> Result<Found, Lookup> {
         _ => {
             let attempt: Attempt = with_gateway(state, |client| client.describe_sources())
                 .await?
-                .map_err(|e| error_reply(gateway_failure_status(&e), e.to_string()));
+                .map_err(|e| error_reply(transport_status(&e), e.to_string()));
             (state.sources.record(&attempt), attempt)
         }
     };
@@ -1543,6 +1543,10 @@ mod tests {
         );
         assert_eq!(
             source_request_failure_status(&E::Client(ClientError::Nng(nng::Error::TimedOut))),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(
+            source_request_failure_status(&E::Client(ClientError::Nng(nng::Error::Closed))),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

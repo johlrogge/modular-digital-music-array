@@ -500,6 +500,13 @@ const KEYERS = {
 };
 
 /**
+ * What a sort by `by` reads of a track (an unknown `by` sorts as "added"): a list sorted by it is out of
+ * order when this changes for one of its tracks.
+ * @param {string} by
+ */
+export const sortKeyOf = (by) => KEYERS[by] || KEYERS.added;
+
+/**
  * @param {string | number | null} x
  * @param {string | number | null} y
  */
@@ -515,7 +522,7 @@ function compareValues(x, y) {
  * @returns {(a: Track, b: Track) => number}
  */
 export function trackComparator(by, dir) {
-  const key = KEYERS[by] || KEYERS.added;
+  const key = sortKeyOf(by);
   const sign = dir === "asc" ? 1 : -1;
   return (a, b) => {
     const x = key(a);
@@ -551,7 +558,7 @@ export function albumOrder(a, b) {
 /**
  * Group tracks into albums by album name (same-named albums by different artists merge, like
  * the old server route). Tracks are in album order; the cover is the album's ([`albumCoverOf`]).
- * @param {Track[]} tracks
+ * @param {readonly Track[]} tracks
  */
 export function groupAlbums(tracks) {
   /** @type {Map<string, { name: string, artist: string | null, tracks: Track[], cover: string | null }>} */
@@ -575,8 +582,17 @@ export function groupAlbums(tracks) {
 }
 
 /**
- * Group tracks into artists: { name, tracks, albums (distinct names, sorted) }.
+ * Albums grouped from tracks, most recently added first (by newest track).
  * @param {Track[]} tracks
+ */
+export function recentAlbums(tracks) {
+  const newest = (/** @type {{ tracks: Track[] }} */ a) => a.tracks.reduce((m, t) => (t.added && t.added > m ? t.added : m), "");
+  return groupAlbums(tracks).sort((a, b) => (newest(a) < newest(b) ? 1 : newest(a) > newest(b) ? -1 : 0));
+}
+
+/**
+ * Group tracks into artists: { name, tracks, albums (distinct names, sorted) }.
+ * @param {readonly Track[]} tracks
  */
 export function groupArtists(tracks) {
   /** @type {Map<string, { name: string, tracks: Track[], albums: Set<string> }>} */
@@ -597,6 +613,16 @@ export function groupArtists(tracks) {
 }
 
 /**
+ * Playlists by name, as people read them (collate): the library's Playlists tab and the rail. A new array.
+ * @template {{ name: string }} P
+ * @param {readonly P[]} playlists
+ * @returns {P[]}
+ */
+export function playlistsByName(playlists) {
+  return playlists.slice().sort((a, b) => collate(a.name, b.name));
+}
+
+/**
  * The playlists to show for one narrowing state. Set algebra on the server's answers; no text is
  * matched here. `playlists` is [{ name, hashes: [full hash], unavailable }]. `narrowed`: text or a filter is on.
  * `matched`: Set of hashes of the tracks matching text and filters together. `names`: Set of
@@ -608,8 +634,8 @@ export function groupArtists(tracks) {
  *   3. its name matched and no filters are on (`filterOnly` null): the name alone is enough;
  *   4. its name matched, filters are on, and it holds a track in `filterOnly`.
  * Otherwise it is hidden.
- * @param {Playlist[]} playlists
- * @param {{ narrowed: boolean, matched: Set<string>, names: Set<string> | null, filterOnly: Set<string> | null }} state
+ * @param {readonly Playlist[]} playlists
+ * @param {{ narrowed: boolean, matched: ReadonlySet<string>, names: ReadonlySet<string> | null, filterOnly: ReadonlySet<string> | null }} state
  */
 export function visiblePlaylists(playlists, { narrowed, matched, names, filterOnly }) {
   if (!narrowed) return playlists;
@@ -643,6 +669,40 @@ export function placeholderTrack(hash) {
     spectrum_url: null,
     marks: [],
   };
+}
+
+/**
+ * A playlist's tracks ({ hashes: [full hash, file order] }), joined with the catalogue `byHash`: a hash
+ * it lacks is a placeholder track.
+ * @param {{ hashes: string[] }} pl
+ * @param {ReadonlyMap<string, Track>} byHash
+ * @returns {Track[]}
+ */
+export const playlistTracksIn = (pl, byHash) => pl.hashes.map((hash) => byHash.get(hash) || placeholderTrack(hash));
+
+/**
+ * The tracks a card stands for (`of`: { kind: "album" | "artist" | "playlist", name }), read from `library`
+ * when it plays, not when it was drawn: an album's in album order, an artist's, a playlist's lines. None when
+ * the library no longer has it.
+ * @param {{ kind: "album" | "artist" | "playlist", name: string }} of
+ * @param {{ tracks: readonly Track[], byHash: ReadonlyMap<string, Track>, playlists: readonly { name: string, hashes: string[] }[] }} library
+ * @returns {Track[]}
+ */
+export function cardTracks(of, library) {
+  switch (of.kind) {
+    case "album": {
+      const album = groupAlbums(library.tracks.filter((t) => t.album === of.name))[0];
+      return album ? album.tracks : [];
+    }
+    case "artist": {
+      const artist = groupArtists(library.tracks.filter((t) => t.artist === of.name))[0];
+      return artist ? artist.tracks : [];
+    }
+    case "playlist": {
+      const pl = library.playlists.find((p) => p.name === of.name);
+      return pl ? playlistTracksIn(pl, library.byHash) : [];
+    }
+  }
 }
 
 /**
@@ -824,6 +884,43 @@ export const reachSuffix = (steps, shape, jump) => (steps ? "+-" + steps + (shap
 export function keyReach(note, mode, steps, shape, jump) {
   return note + (mode === "min" ? "m" : "") + reachSuffix(steps, shape, jump);
 }
+
+/**
+ * The one format of a stored key filter: "<note> <mode>" ("A# min"), the note and mode of a /api/keys entry.
+ * @param {string} note
+ * @param {string} mode
+ */
+export const keyFilter = (note, mode) => note + " " + mode;
+
+/**
+ * The note and mode of a stored key filter (keyFilter's format).
+ * @param {string} s
+ */
+export const parseKeyFilter = (s) => {
+  const [note, mode] = s.split(" ");
+  return { note, mode };
+};
+
+/**
+ * The key query of filters `f`: their key and its reach.
+ * @param {Filters} f
+ */
+export const filterReach = (f) => {
+  const { note, mode } = parseKeyFilter(f.key);
+  return keyReach(note, mode, f.steps, f.shape, f.jump);
+};
+
+/**
+ * A view's filters with every one off. bc, bt, bu: the tempo filter, a centre BPM and a tolerance around it
+ * in "bpm" or "%". steps: how far round the key wheel mixes well (0 = the key alone), shape "straight" | "any"
+ * (any path; only means something from 2 steps), jump: also the power jump (seven steps up). braw: an old
+ * open-ended tempo range kept as the string it was sent as, until it is replaced. bmode, kmode: "fixed", or
+ * "cursor" (the workbench library only): the tempo's centre / the key's centre keys come from the neighbours
+ * of the playlist cursor, and bc / key are not used (ADR-062). side: "both" | "before" | "after", which
+ * neighbour of the cursor the relative filters read (#214). stepsBumped: switching the key to the cursor
+ * raised steps from 0 to 1; switching back undoes it.
+ */
+export const emptyFilters = () => ({ bmode: "fixed", kmode: "fixed", side: "both", stepsBumped: false, bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
 
 /**
  * How far a key filter reaches, for a chip: "±2 · any path · +jump" ("±1", "+jump"); "" for the key

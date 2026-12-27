@@ -5,7 +5,7 @@ description: "Expert Rust development and architecture guidance. Use when workin
 
 # Architect — MDMA project context
 
-MDMA-specific additions to the architect skill. Generic Rust guidance is built into the architect agent.
+MDMA-specific additions to the architect skill.
 
 ## MDMA Architecture
 

@@ -54,12 +54,12 @@ Deno.test("classify: 400 and 403 are refused", () => {
   same([classify(err(400)), classify(err(403))], ["refused", "refused"]);
 });
 
-Deno.test("classify: 503 is unavailable", () => {
-  same(classify(err(503)), "unavailable");
+Deno.test("classify: 503 and 504 are unavailable: the node can't answer for now", () => {
+  same([classify(err(503)), classify(err(504))], ["unavailable", "unavailable"]);
 });
 
-Deno.test("classify: any other 5xx is a server failure", () => {
-  same([500, 502, 504, 599].map((s) => classify(err(s))), ["server", "server", "server", "server"]);
+Deno.test("classify: any other 5xx is a server failure, one that lasts", () => {
+  same([500, 502, 507, 599].map((s) => classify(err(s))), ["server", "server", "server", "server"]);
 });
 
 Deno.test("classify: any other status, no status and no error are other", () => {
@@ -73,8 +73,9 @@ Deno.test("the predicates ask the class", () => {
   same([isConflict(err(409)), isConflict(err(404)), isConflict(null)], [true, false, false]);
 });
 
-Deno.test("isDown: no answer, unavailable or a broken server, and no 4xx", () => {
-  same([0, 500, 503, 502].map((s) => isDown(err(s))), [true, true, true, true]);
+Deno.test("isDown: no answer, or a node that can't answer for now; never a lasting fault or a 4xx", () => {
+  same([0, 503, 504].map((s) => isDown(err(s))), [true, true, true]);
+  same([500, 502, 507].map((s) => isDown(err(s))), [false, false, false]);
   same([400, 404, 409, 422].map((s) => isDown(err(s))), [false, false, false, false]);
   same(isDown(new Error("boom")), false);
 });
@@ -85,15 +86,22 @@ Deno.test("nodeSaid: the node's own sentence, or null", () => {
 });
 
 Deno.test("reason: each class has its one wording", () => {
-  same(reason(err(0, "offline")), "The node did not answer.");
+  same(reason(err(0, "offline")), "The node did not answer. Try again in a moment.");
   same(reason(err(404, "no such track")), "That is no longer there.");
-  same(reason(err(409, "stale")), "That changed elsewhere. Try again.");
+  same(reason(err(409)), "That changed elsewhere. Try again.");
   same(reason(err(503, "down")), "The node can't do that right now. Try again in a moment.");
+  same(reason(err(504, "Timed out")), "The node can't do that right now. Try again in a moment.");
+});
+
+Deno.test("reason: a 409 with the node's words is its refusal in those words, without them a change elsewhere", () => {
+  same([reason(err(409, "no such device")), reason(err(409, "Previewing: go back first"))], ["no such device", "Previewing: go back first"]);
+  same([reason(err(409)), reason(err(409, ""))], ["That changed elsewhere. Try again.", "That changed elsewhere. Try again."]);
 });
 
 Deno.test("reason: a refusal, a server failure and anything else say what the node said", () => {
   same(reason(err(400, "name taken")), "name taken");
   same(reason(err(403, "not allowed")), "not allowed");
+  same(reason(err(502, "disk full")), "disk full");
   same(reason(err(500, "disk full")), "disk full");
   same(reason(err(422, "bad address")), "bad address");
   same(reason(new Error("boom")), "boom");
@@ -101,13 +109,41 @@ Deno.test("reason: a refusal, a server failure and anything else say what the no
 
 Deno.test("reason: without the node's words a refusal, a server failure and anything else have a wording of their own", () => {
   same(reason(err(400)), "The node refused that.");
-  same(reason(err(500)), "The node hit a problem. Try again in a moment.");
+  same([reason(err(500)), reason(err(502))], ["The node hit a problem.", "The node hit a problem."]);
   same(reason(err(422)), "HTTP 422");
   same([reason(null), reason(undefined), reason({})], ["Something went wrong.", "Something went wrong.", "Something went wrong."]);
 });
 
+Deno.test("reason and nodeWords advise trying again only where waiting can help: no answer, 503 and 504", () => {
+  const AGAIN = " Try again in a moment.";
+  same(
+    [err(0, "offline"), err(503, "busy"), err(504)].map(reason),
+    ["The node did not answer." + AGAIN, "The node can't do that right now." + AGAIN, "The node can't do that right now." + AGAIN],
+  );
+  same(
+    [nodeWords(err(503, "library service unreachable: recv failed: Timed out")), nodeWords(err(504, "ends with a stop.")), nodeWords(err(0, "offline"))],
+    ["library service unreachable: recv failed: Timed out." + AGAIN, "ends with a stop." + AGAIN, "The node did not answer." + AGAIN],
+  );
+});
+
+Deno.test("reason and nodeWords give no advice after a fault that lasts: waiting doesn't empty a full disk", () => {
+  same(
+    [err(500), err(502, "disk full"), err(502, "Invalid request: unknown variant"), err(507, "no space left"), err(599)].map(reason),
+    ["The node hit a problem.", "disk full", "Invalid request: unknown variant", "no space left", "The node hit a problem."],
+  );
+  same([nodeWords(err(502, "disk full")), nodeWords(err(500)), nodeWords(err(507, "no space left"))], ["disk full", "The node hit a problem.", "no space left"]);
+});
+
+Deno.test("reason and nodeWords give no advice after a refusal or anything else", () => {
+  same(
+    [err(400, "name taken"), err(403), err(404, "gone"), err(410), err(422, "bad address"), new Error("boom")].map(reason),
+    ["name taken", "The node refused that.", "That is no longer there.", "That is no longer there.", "bad address", "boom"],
+  );
+  same([nodeWords(err(503, "Gateway not available")), nodeWords(err(409, "no such device")), nodeWords(err(400, "name taken"))], ["Gateway not available. Try again in a moment.", "no such device", "name taken"]);
+});
+
 Deno.test("failure: Couldn't, what it was, and why", () => {
-  same(failure("sync", err(0, "offline")), "Couldn't sync: The node did not answer.");
+  same(failure("sync", err(0, "offline")), "Couldn't sync: The node did not answer. Try again in a moment.");
   same(failure("save", err(400, "bad name")), "Couldn't save: bad name");
 });
 
@@ -131,7 +167,7 @@ Deno.test("failure: no error at all still says something", () => {
 Deno.test("nodeWords: what the node said, else the wording of the class", () => {
   same(nodeWords(err(400, "name taken")), "name taken");
   same(nodeWords(err(409, "busy")), "busy");
-  same(nodeWords(err(0, "offline")), "The node did not answer."); // "offline" is the client's, not the node's
+  same(nodeWords(err(0, "offline")), "The node did not answer. Try again in a moment."); // "offline" is the client's, not the node's
   same(nodeWords(err(409)), "That changed elsewhere. Try again.");
   same(nodeWords(null), "Something went wrong.");
 });

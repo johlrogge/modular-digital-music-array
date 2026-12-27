@@ -28,9 +28,9 @@ export function artBg(name) {
   return `${pat}, ${base}`;
 }
 
-/** Paint the placeholder onto an existing element. */
+/** Paint the placeholder onto an existing element: its colours as `--art-bg`, which the CSS paints (listViews.ts sleeve does the same). */
 export function setArt(el, name) {
-  el.style.backgroundImage = artBg(name);
+  el.style.setProperty("--art-bg", artBg(name));
   el.textContent = initials(name);
 }
 

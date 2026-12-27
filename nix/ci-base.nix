@@ -1,5 +1,22 @@
 { pkgs, lib, ... }:
 
+let
+  # cargo-polylith, pinned as metadev pinned it (copied from metadev's devenv.nix
+  # so MDMA no longer depends on the metadev import for it).
+  cargo-polylith-src = builtins.fetchGit {
+    url = "https://github.com/johlrogge/cargo-polylith";
+    rev = "7debce446d547faee894e1b5975450de033bfac5"; # tag 0.14.0
+  };
+
+  cargo-polylith-pkg = pkgs.rustPlatform.buildRustPackage {
+    pname = "cargo-polylith";
+    version = "0.14.0";
+    src = cargo-polylith-src;
+    cargoLock.lockFile = cargo-polylith-src + "/Cargo.lock";
+    nativeBuildInputs = [ pkgs.git ];
+  };
+in
+
 # CI base environment — the minimal closure needed to build, test, and
 # package MDMA. This file IS the CI shell: when CI=true, devenv.nix adds
 # nothing on top of it. The developer shell imports this and layers
@@ -12,7 +29,8 @@
   packages = with pkgs; [
     git
     just
-    deno              # console JS tests (projects/mdma-console/tests-js), run in CI
+    cargo-polylith-pkg  # every build goes through `cargo polylith cargo --profile ...`
+    deno             # console JS tests (projects/mdma-console/tests-js), run in CI
     esbuild           # TypeScript to JS for the console, per file (ADR-068 S0)
 
     # Rust build dependencies (bindgen)

@@ -350,7 +350,7 @@ impl SourceResponse {
 | not_found | 404 | |
 | conflict | 409 | |
 | busy | 409 | `Retry-After` when the refusal gives one |
-| unavailable | 503 | `Retry-After` (given, or 5) |
+| unavailable | 503, or 504 for a console that gave up waiting (amended 2026-12-27) | `Retry-After` (given, or 5) |
 | forbidden | 403 | |
 | too_large | 413 | |
 | no_space | 507 | |
@@ -384,6 +384,7 @@ The console's own refusals:
 - 403 is `forbidden`, `not_allowed`;
 - 503 with no source is `unavailable`, `no_source`;
 - an unreachable gateway is 503 `unavailable`, `gateway`.
+- *Amended 2026-12-27 (Joakim decided, Ludwig 1307: "Try again in a moment." only where waiting can help):* a gateway that cannot reach the source, or a console that gave up waiting, is also `unavailable`, `gateway`: 503, and 504 for the timeout, which no kind says (`transport_kind` gives the kind from the cause, `transport_status` the status). `failed` stays 502 for a lasting fault, as decided above.
 
 **How the existing protocols map** (one exhaustive `match` each, in `source_protocol`; tests pin every variant):
 

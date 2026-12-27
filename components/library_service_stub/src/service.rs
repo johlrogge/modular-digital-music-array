@@ -178,6 +178,8 @@ pub struct LibraryService {
     /// The tracks whose stored file (the stub has no disk: the size its `FileSizeBytes` fact
     /// gives) a purge has deleted. Lock order: after `tracks`.
     freed_files: Mutex<HashSet<String>>,
+    /// The node's ingest settings (ADR-074), in memory: the real service keeps them in a file.
+    ingest_settings: Mutex<crate::ipc::IngestSettings>,
     tracks_count: usize,
     facts_count: usize,
     /// Release version the host binary passed at construction; reported by `GetStatus`.
@@ -443,6 +445,7 @@ impl LibraryService {
             recordings_log: Mutex::new(Vec::new()),
             owned_service_log: Mutex::new(Vec::new()),
             freed_files: Mutex::new(HashSet::new()),
+            ingest_settings: Mutex::new(crate::ipc::IngestSettings::default()),
             facts_count,
             version,
             start_time: Instant::now(),
@@ -552,6 +555,14 @@ impl LibraryService {
 
             LibraryRequest::PlaylistGet { name } => self.with_playlist(&name, |entry, _| {
                 LibraryResponse::PlaylistContent(entry.get().clone())
+            }),
+
+            // The catalogue `GetTrack` reads, so a batch answers as the lookups one by one.
+            LibraryRequest::ResolveTracks { hashes } => self.with_catalog(|tracks, _| {
+                match library_projection::resolve_tracks(tracks, &hashes) {
+                    Ok(entries) => LibraryResponse::TracksResolved(entries),
+                    Err(e) => LibraryResponse::Error(e),
+                }
             }),
 
             LibraryRequest::PlaylistEntries { name } => {
@@ -730,6 +741,15 @@ impl LibraryService {
             | LibraryRequest::ReindexCovers => LibraryResponse::Error(ProtocolError::Internal {
                 message: "ingestion not supported in stub".to_string(),
             }),
+
+            // The stub ingests nothing, but keeps the setting as the real service does.
+            LibraryRequest::GetIngestSettings => {
+                LibraryResponse::IngestSettings(*self.ingest_settings.lock().unwrap())
+            }
+            LibraryRequest::SetIngestSettings { settings } => {
+                *self.ingest_settings.lock().unwrap() = settings;
+                LibraryResponse::IngestSettings(settings)
+            }
 
             // The stub never runs a backfill, so there is nothing to report or cancel.
             LibraryRequest::GetIdentityBackfillStatus | LibraryRequest::CancelIdentityBackfill => {
@@ -1523,6 +1543,26 @@ mod tests {
             .expect("send");
         let reply = req.recv().expect("a reply within the timeout");
         serde_json::from_slice(&reply).expect("reply is a LibraryResponse")
+    }
+
+    #[test]
+    fn the_ingest_settings_default_to_as_uploaded_and_keep_what_is_set() {
+        use crate::ipc::{IngestSettings, LosslessStorage};
+        let svc = empty_service();
+        let read =
+            |svc: &LibraryService| match svc.handle_request(LibraryRequest::GetIngestSettings) {
+                LibraryResponse::IngestSettings(s) => s.lossless_storage,
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(read(&svc), LosslessStorage::AsUploaded);
+        let settings = IngestSettings {
+            lossless_storage: LosslessStorage::Flac,
+        };
+        assert!(matches!(
+            svc.handle_request(LibraryRequest::SetIngestSettings { settings }),
+            LibraryResponse::IngestSettings(kept) if kept == settings
+        ));
+        assert_eq!(read(&svc), LosslessStorage::Flac);
     }
 
     #[test]
@@ -3413,6 +3453,46 @@ mod tests {
             LibraryResponse::PlaylistEntries(entries) => entries,
             other => panic!("expected PlaylistEntries, got {other:?}"),
         }
+    }
+
+    /// The stub answers `ResolveTracks` with the projection's resolver, as the real service does.
+    #[test]
+    fn resolve_tracks_answers_each_hash_in_order() {
+        let a = full_hash("aaaa", 'a');
+        let svc = service_with_playlist("");
+        let asked: Vec<ContentHash> = ["ab", "aaaa", "ffffffff"]
+            .into_iter()
+            .map(ContentHash::new)
+            .collect();
+        match svc.handle_request(LibraryRequest::ResolveTracks {
+            hashes: asked.clone(),
+        }) {
+            LibraryResponse::TracksResolved(entries) => {
+                assert_eq!(entries[1], track_entry(&a));
+                assert!(matches!(
+                    &entries[0],
+                    PlaylistEntry::Unresolved {
+                        error: EntryError::Ambiguous { .. }
+                    }
+                ));
+                assert!(matches!(
+                    &entries[2],
+                    PlaylistEntry::Unresolved {
+                        error: EntryError::Unknown { .. }
+                    }
+                ));
+                assert_eq!(entries.len(), asked.len());
+            }
+            other => panic!("expected TracksResolved, got {other:?}"),
+        }
+        let refused = svc.handle_request(LibraryRequest::ResolveTracks { hashes: vec![] });
+        assert!(
+            matches!(
+                refused,
+                LibraryResponse::Error(ProtocolError::InvalidRequest { .. })
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]

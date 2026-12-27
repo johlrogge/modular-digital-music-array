@@ -1,4 +1,4 @@
-// Core: store, events, DOM helpers, toast/confirm, API client, sync, hash router, queue actions.
+// Core: store, events, DOM helpers, toast/confirm, API client, sync, queue actions.
 // Feature modules (player, queue, lists, narrow, views, collections, settings) only use what is
 // exported here; each registers its own routes in its init(), which app.js calls. Importing a
 // module does nothing (no DOM, fetch, storage, timers, subscriptions or routes).
@@ -28,12 +28,15 @@
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
 import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
-import { paddedCount, plural } from "./format.js";
-import { match, parseHash } from "./routeMatch.js";
+import { plural } from "./format.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
-import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
+import { debounce, requestGuard, sequence } from "./flow.js";
+import { init as initOverlays } from "./overlays.js";
+import { pageFrames } from "./pageFrames.js";
+import { init as initToast, toast } from "./toast.js";
+import { $ } from "./dom.js";
 
 /* ============================================================ store + events */
 
@@ -66,10 +69,9 @@ export function emit(evt, detail) {
   for (const fn of Array.from(listeners.get(evt) || [])) fn(detail);
 }
 
-/* ============================================================ DOM helpers */
+/* ============================================================ DOM */
 
-export const $ = (s, r) => (r || document).querySelector(s);
-export const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+// What the shell's template painters use is dom.js's. `h` stays here until host v1's own (#262 S5.10).
 
 /**
  * Create an element. attrs: text, html (trusted only), on<event> handlers, else attributes.
@@ -92,62 +94,18 @@ export function h(tag, attrs, kids) {
   return e;
 }
 
-/**
- * Replace el's children with kids, skipping null, undefined and false like `h` does. Use it instead
- * of el.replaceChildren(...) when a child can be absent: the DOM would render those as "null".
- */
-export function fill(el, ...kids) {
-  el.replaceChildren(...shown(kids));
-  return el;
-}
-
-const SVG = "http://www.w3.org/2000/svg";
-
-/** An <svg><use> referencing a sprite symbol "#i-<id>". cls: "sm", "fill", ... */
-export function icon(id, cls) {
-  const s = document.createElementNS(SVG, "svg");
-  s.setAttribute("class", "i " + (cls || ""));
-  const u = document.createElementNS(SVG, "use");
-  u.setAttribute("href", "#i-" + id);
-  s.appendChild(u);
-  return s;
-}
-
-/**
- * Whether the keys belong to what has the focus (`a`, default the active element) rather than to the
- * page: a text field, a menu, a sheet or a dialog.
- */
-export function typing(a = document.activeElement) {
-  return !!a && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || !!a.closest("#menu,#fsheet,#confirm"));
-}
-
-/** A section heading's count: <span class="kicker">07</span>. */
-export const kicker = (n) => h("span", { class: "kicker", text: paddedCount(n) });
-
-/** Write `text` into `el` only when it changed: a live region announces every write, repeats included. */
-export const setText = (el, text) => {
-  if (el.textContent !== text) el.textContent = text;
-};
-
-/** Paint a toggle button from its view ({ pressed, label, title, icon?, keys? }: logic.js likeView, muteButton); classes stay the caller's. */
-export function paintToggle(btn, view) {
-  btn.setAttribute("aria-pressed", String(view.pressed));
-  btn.setAttribute("aria-label", view.label);
-  btn.title = view.title;
-  if (view.keys) btn.setAttribute("aria-keyshortcuts", view.keys);
-  const use = btn.querySelector("use");
-  if (use && view.icon) use.setAttribute("href", "#i-" + view.icon);
-}
-
 /* ------------------------------------------------------------ key notation */
 
 // Per-device preference, kept in localStorage like the theme. The server sends every key in all three
 // notations ({ musical, camelot, open_key }); the browser only picks one and never converts.
+/** @typedef {"musical" | "camelot" | "open_key"} KeyNotation */
+/** Each notation and its name. @type {readonly (readonly [KeyNotation, string])[]} */
 export const KEY_NOTATIONS = [
   ["musical", "Musical"],
   ["camelot", "Camelot"],
   ["open_key", "Open Key"],
 ];
+/** @type {KeyNotation} */
 const DEFAULT_KEY_NOTATION = "musical";
 // Storage that is off just does not keep the choice: it lasts until the page reloads.
 const keyNotationPref = pref(
@@ -157,15 +115,21 @@ const keyNotationPref = pref(
   DEFAULT_KEY_NOTATION,
 );
 
+/** @type {KeyNotation} */
 let keyNotation = DEFAULT_KEY_NOTATION; // read from localStorage by init()
 
+/** @returns {KeyNotation} */
 export const getKeyNotation = () => keyNotation;
 
-/** Choose the notation keys are shown in and draw the current view again. */
+/**
+ * Choose the notation keys are shown in: a view drawn from now on shows it, and what listens for
+ * "notation" (the player) draws again. The current view is not drawn again: the choice is made on
+ * Settings > Key notation, which shows no keys and keeps the focus on the pressed button.
+ * @param {KeyNotation} n
+ */
 export function setKeyNotation(n) {
   keyNotation = n;
   keyNotationPref.write(n);
-  renderRoute();
   emit("notation");
 }
 
@@ -206,33 +170,12 @@ export const goToItems = (track) => [
   ...(track.artist ? [["user", "Go to artist", () => (location.hash = artistHref(track.artist))]] : []),
 ];
 
-/* ============================================================ toast + confirm */
+/* ============================================================ faults */
 
-let toastTimer;
-
-/**
- * Show a message; with `act` a button runs it and dismisses the toast. The button says `label`
- * ("Undo" unless told otherwise). `act` may also be a list of [label, fn] for several buttons.
- * `opts.warn`: shown as a warning (something was left undone).
- */
-export function toast(msg, act, label = "Undo", opts = {}) {
-  const acts = Array.isArray(act) ? act : act ? [[label, act]] : [];
-  const t = $("#toast");
-  t.classList.toggle("warn", !!opts.warn);
-  $("#toast-msg").textContent = msg;
-  t.querySelectorAll(".extra").forEach((b) => b.remove());
-  const buttons = [$("#toast-act"), ...acts.slice(1).map(() => t.appendChild(h("button", { class: "extra" })))];
-  buttons[0].hidden = !acts.length;
-  acts.forEach(([text, fn], i) => {
-    buttons[i].textContent = text;
-    buttons[i].onclick = () => {
-      t.classList.remove("on");
-      fn();
-    };
-  });
-  t.classList.add("on");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove("on"), acts.length ? 6000 : 2600);
+/** What a page on utsikt does with what its loop threw: log it and say the page may be out of date. */
+export function reportFault(error) {
+  console.error(error);
+  toast("Something went wrong; the page may be out of date.");
 }
 
 /**
@@ -241,224 +184,19 @@ export function toast(msg, act, label = "Undo", opts = {}) {
  */
 export const call = (what, perform, opts) => callOr(toast, what, perform, opts);
 
-let confirmOnCancel = null;
-
-/** Close the confirm without an answer (Cancel, Esc, or another confirm taking its place) and tell `onCancel`. */
-function closeConfirm() {
-  $("#confirm").classList.remove("open");
-  const fn = confirmOnCancel;
-  confirmOnCancel = null;
-  if (fn) fn();
-}
-
-/**
- * Modal confirm. Runs `fn` only on the OK button. opts.onCancel runs when it closes any other way;
- * opts.destructive: false drops the OK button's warning colour (default: it keeps it).
- */
-export function confirmDlg(title, text, ok, fn, opts = {}) {
-  if (confirmOnCancel) closeConfirm(); // a confirm opened over a confirm: the first one is answered "no"
-  const c = $("#confirm");
-  $("#cf-t").textContent = title;
-  $("#cf-p").textContent = text;
-  $("#cf-ok").textContent = ok;
-  $("#cf-ok").classList.toggle("danger", opts.destructive !== false);
-  confirmOnCancel = opts.onCancel || null;
-  c.classList.add("open");
-  $("#cf-cancel").focus();
-  $("#cf-ok").onclick = () => {
-    confirmOnCancel = null;
-    c.classList.remove("open");
-    fn();
-  };
-  $("#cf-cancel").onclick = closeConfirm;
-}
-
-/** Ask for a playlist name: askText with a name's pattern. */
-export const askName = (slot, opener, cfg) => askText(slot, opener, { pattern: "[A-Za-z0-9_\\-]+", hint: "Letters, digits, _ and - only", ...cfg });
-
-/**
- * Ask for a text with an input in `slot` (no browser prompt); `opener` is the button that asked
- * (it shows aria-expanded and gets the focus back on Esc). Enter calls `submit(text)`, which
- * resolves true to close the input or false to keep it open (it reports its own failures); Esc, or
- * leaving the field empty, cancels. A text the field's pattern refuses is reported by the field.
- * cfg: { label (aria-label), placeholder, submit, pattern (none: any text), hint (the field's title),
- * value (a text to start with, selected: typing replaces it) }.
- */
-export function askText(slot, opener, { label, placeholder, submit, pattern, hint, value }) {
-  const open = slot.querySelector("input");
-  if (open) {
-    open.focus();
-    return;
-  }
-  const sending = exclusive();
-  const close = (refocus) => {
-    slot.replaceChildren();
-    opener.setAttribute("aria-expanded", "false");
-    if (refocus) opener.focus();
-  };
-  const input = h("input", {
-    class: "newpl",
-    type: "text",
-    placeholder,
-    title: hint,
-    pattern,
-    value,
-    "aria-label": label,
-    autocomplete: "off",
-    spellcheck: "false",
-  });
-  async function send() {
-    const name = input.value.trim();
-    if (!name || sending.busy() || !input.reportValidity()) return;
-    await sending.run(async () => {
-      if (await submit(name)) close(false);
-    });
-  }
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      send();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    }
-  });
-  input.addEventListener("blur", () => {
-    if (!sending.busy() && !input.value) close(false);
-  });
-  slot.replaceChildren(input);
-  opener.setAttribute("aria-expanded", "true");
-  input.focus();
-  input.select();
-}
-
-/* ============================================================ action menu */
-
-let menuOnClose = null;
-let menuBack = null; // where the focus goes when the open menu closes: { opener, home }
-let homeOf = () => () => null; // lists.js: the row an opener is in is the keyboard focus unit, and its home
-
-/** lists.js says what an opener's home is: `fn(opener)` returns a function giving the row the opener is in (or the one that replaced it), or null. */
-export const setFocusHome = (fn) => {
-  homeOf = fn;
-};
-
-/** Where a closing menu puts the focus: the opener's home (its row, the keyboard focus unit), else the opener if it is still on the page, else nowhere. */
-export const restoreTarget = (opener, home) => (home && home()) || (opener && opener.isConnected ? opener : null);
-
-/** Whether the focus is lost to the menu: nowhere, on the page itself, or inside the menu being closed. Anything else took it and keeps it. */
-export const focusIsLost = (active, body) => !active || active === body || !!(active.closest && active.closest("#menu"));
-
-/** What a closing menu focuses: `back` ({ opener, home }) when the menu still had the focus, else null (an action moved it itself). */
-export const closeFocus = (back, active, body) => (back && focusIsLost(active, body) ? restoreTarget(back.opener, back.home) : null);
-
-/**
- * Open the action menu (#menu): a bottom sheet on phones, a popover anchored to `anchor` from
- * 600px up (anchor may be null: then it stays where the CSS puts it). items: [icon, label, fn,
- * cls?, disabled?, busy?] (icon may be null; a disabled item is shown dimmed and does nothing; a
- * busy one is waiting for its request, aria-busy) or the
- * string "-" for a separator. head: [title, subtitle?]. The first enabled item gets the focus
- * (the menu itself when none is enabled). opts.onClose runs once when the menu closes, however
- * it closes.
- */
-export function openMenu(anchor, items, head, opts = {}) {
-  if (menuIsOpen() || menuOnClose) closeMenu(); // a menu opened over a menu: finish the first one's cleanup
-  menuOnClose = opts.onClose || null;
-  const opener = anchor || document.activeElement;
-  menuBack = opener ? { opener, home: homeOf(opener) } : null;
-  const m = $("#menu");
-  m.innerHTML = "";
-  if (head) {
-    m.appendChild(
-      h("div", { class: "mh" }, [
-        h("div", { class: "t", text: head[0] }),
-        head[1] ? h("div", { class: "m", text: head[1] }) : null,
-      ]),
-    );
-  }
-  for (const it of items) {
-    if (it === "-") {
-      m.appendChild(h("div", { class: "sep" }));
-      continue;
-    }
-    m.appendChild(
-      h(
-        "button",
-        {
-          role: "menuitem",
-          class: it[3] || null,
-          disabled: it[4] ? "" : null,
-          "aria-busy": it[5] ? "true" : null,
-          onclick: (e) => {
-            e.stopPropagation();
-            closeMenu();
-            it[2]();
-          },
-        },
-        [it[0] ? icon(it[0], "sm") : null, it[1]],
-      ),
-    );
-  }
-  m.classList.add("open");
-  $("#menu-scrim").classList.add("on");
-  if (window.innerWidth >= 600 && anchor) {
-    const r = anchor.getBoundingClientRect();
-    const mw = Math.max(240, m.offsetWidth);
-    const mh = m.offsetHeight;
-    m.style.left = Math.max(8, Math.min(window.innerWidth - mw - 8, r.right - mw)) + "px";
-    m.style.top = (r.bottom + mh + 8 > window.innerHeight ? Math.max(8, r.top - mh - 4) : r.bottom + 4) + "px";
-  }
-  m.setAttribute("tabindex", "-1");
-  (m.querySelector('[role="menuitem"]:not(:disabled)') || m).focus({ preventScroll: true });
-}
-
-const menuIsOpen = () => $("#menu").classList.contains("open");
-
-export function closeMenu() {
-  $("#menu").classList.remove("open");
-  $("#menu-scrim").classList.remove("on");
-  const fn = menuOnClose;
-  const back = menuBack;
-  menuOnClose = null;
-  menuBack = null;
-  // Focus goes back before the chosen item runs (it is called after closeMenu), so an action that moves focus itself wins.
-  const to = closeFocus(back, document.activeElement, document.body);
-  if (to) to.focus({ preventScroll: true });
-  if (fn) fn();
-}
-
 /* ============================================================ init */
 
 /**
- * Read the key notation and wire the menu and confirm overlays to the page. app.js calls it first,
- * before every feature module's init(): its capture handlers must be the first ones registered.
+ * Read the key notation and start the toast and the overlay layer (overlays.ts: the confirms, the menu and
+ * the sheet). app.js calls it
+ * first, before every feature module's init(): the layer's capture-phase Esc handler must be the
+ * first one registered, so that Esc closes the topmost overlay (the menu, then the top confirm, then
+ * the sheet) and the player behind it stays.
  */
 export function init() {
   keyNotation = keyNotationPref.read();
-  document.addEventListener(
-    "click",
-    (e) => {
-      if (menuIsOpen() && !e.target.closest("#menu")) closeMenu();
-    },
-    true,
-  );
-  $("#menu-scrim").addEventListener("click", closeMenu);
-
-  // Esc closes the topmost core overlay (menu, then confirm) and goes no further, so the player
-  // or sheet behind it stays. Capture phase: it runs before every other Esc handler.
-  document.addEventListener(
-    "keydown",
-    (e) => {
-      if (e.key !== "Escape") return;
-      const cf = $("#confirm");
-      if (menuIsOpen()) closeMenu();
-      else if (cf.classList.contains("open")) closeConfirm();
-      else return;
-      e.stopPropagation();
-    },
-    true,
-  );
+  initToast();
+  initOverlays(pageFrames, reportFault);
 }
 
 /* ============================================================ API client */
@@ -524,7 +262,7 @@ function setOffline(off) {
 const reported = new Set();
 
 function loadFailed(kind, label, e) {
-  // No answer or a broken server means offline; a 4xx (e.g. route not there yet) is not.
+  // A node that can't answer for now means offline; a 4xx (e.g. route not there yet) or a lasting fault is not.
   if (isDown(e)) setOffline(true);
   if (!reported.has(kind)) {
     reported.add(kind);
@@ -648,96 +386,6 @@ export function startSync() {
   return es;
 }
 
-/* ============================================================ hash router */
-
-const routes = [];
-let notFound = null;
-let currentView = "";
-let cleanup = null;
-let viewOffs = [];
-
-/**
- * Register a view. pattern: "home", "library/:tab?", "album/:name". Optional segments end in "?".
- * viewFn(root, params, query) renders into `root`. It may return a cleanup function, which the
- * router calls before the next render. opts.nav names the nav item to mark current.
- */
-export function route(pattern, viewFn, opts = {}) {
-  routes.push({ segs: pattern.split("/"), viewFn, nav: opts.nav || pattern.split("/")[0] });
-}
-
-/** View (and nav item to highlight) for unknown hashes. */
-export function routeFallback(viewFn, opts = {}) {
-  notFound = { viewFn, nav: opts.nav || "" };
-}
-
-/** Like on(), but removed automatically when the route changes. Use it from inside a viewFn. */
-export function onView(evt, fn) {
-  const off = on(evt, fn);
-  viewOffs.push(off);
-  return off;
-}
-
-function teardown() {
-  for (const off of viewOffs) off();
-  viewOffs = [];
-  if (cleanup) {
-    const fn = cleanup;
-    cleanup = null;
-    try {
-      fn();
-    } catch (e) {
-      console.error("view cleanup failed", e);
-    }
-  }
-}
-
-export function renderRoute() {
-  teardown();
-  const { parts, query } = parseHash(location.hash);
-  let hit = null;
-  for (const r of routes) {
-    const params = match(r.segs, parts);
-    if (params) {
-      hit = { r, params };
-      break;
-    }
-  }
-  const root = $("#view");
-  root.innerHTML = "";
-  root.classList.remove("on");
-  void root.offsetWidth;
-  root.classList.add("on");
-  let viewFn = null;
-  let params = {};
-  if (hit) {
-    viewFn = hit.r.viewFn;
-    params = hit.params;
-    currentView = hit.r.nav;
-  } else if (notFound) {
-    viewFn = notFound.viewFn;
-    currentView = notFound.nav;
-  } else if (routes.length) {
-    viewFn = routes[0].viewFn;
-    currentView = routes[0].nav;
-  }
-  $$("[data-nav]").forEach((a) => {
-    if (a.dataset.nav === currentView) a.setAttribute("aria-current", "page");
-    else a.removeAttribute("aria-current");
-  });
-  if (viewFn) {
-    const result = viewFn(root, params, query);
-    if (typeof result === "function") cleanup = result;
-  }
-}
-
-export function startRouter() {
-  window.addEventListener("hashchange", () => {
-    renderRoute();
-    window.scrollTo(0, 0);
-  });
-  renderRoute();
-}
-
 /* ============================================================ actions */
 
 // The ONLY ways a click may change what is heard. Each one calls the API, applies the returned
@@ -762,14 +410,18 @@ export const setOf = (tracks) => {
   return ofHashes(tracks.map((t) => t.hash));
 };
 
-/** Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the toast for a 409. */
+/**
+ * Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the
+ * toast for the console's own 409s (an Up next that changed, which carries the queue as it is now, and a
+ * start while something plays, reason "busy"). A 409 in playback's words is its refusal, told in them.
+ */
 async function queueCall(path, body, stale = "Up next changed, try again") {
   try {
     return await api(path, { body });
   } catch (e) {
     const b = e instanceof ApiError ? e.body : null;
     if (b && Array.isArray(b.queue)) applyQueue(b.queue);
-    if (isConflict(e)) {
+    if (isConflict(e) && b && (Array.isArray(b.queue) || b.reason === "busy")) {
       toast(stale);
     } else {
       toast(failure("change Up next", e));
@@ -1088,11 +740,11 @@ export const actions = {
   seek: (body) => playerAction("/api/seek", body, "seek", { when: "seek", still: () => !body.hash || store.player.now === body.hash }),
 };
 
-/** How many event subscriptions and routes exist, and whether a fallback is set: for tests that importing registers nothing. */
+/** How many event subscriptions exist: for tests that importing subscribes to nothing (router.js counts the routes). */
 export function registrations() {
   let n = 0;
   for (const set of listeners.values()) n += set.size;
-  return { listeners: n, routes: routes.length, fallback: notFound !== null };
+  return { listeners: n };
 }
 
 /** Read build facts the server put on #app. */

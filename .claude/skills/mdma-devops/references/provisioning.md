@@ -305,7 +305,7 @@ Batch provisioning of multiple units simultaneously will be supported via beacon
 ## Troubleshooting
 
 ### Unit not found via mDNS
-- Verify Avahi running: `systemctl status avahi-daemon`
+- Verify Avahi running: `sv status avahi-daemon`
 - Check network connectivity
 - Ensure `.local` domain resolution: `ping mdma-909-studio.local`
 - Check firewall rules (port 5353 UDP for mDNS)
@@ -322,5 +322,5 @@ Batch provisioning of multiple units simultaneously will be supported via beacon
 
 ### Beacon mode stuck
 - Unit may need manual intervention
-- SSH in and check `journalctl -xe`
+- SSH in and check `tail /var/log/socklog/daemon/current` and `/var/log/mdma-klog`
 - Verify `/etc/rc.local` beacon script ran

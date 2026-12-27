@@ -22,7 +22,7 @@
 //!   `not_a_duplicate`, or a newer node's kind), a purged copy to keep, a copy holding a fact
 //!   from a newer mdma;
 //! - 502: nothing was merged and the library says why (`errors`), or another refusal;
-//! - 503: no gateway, or the library cannot be reached.
+//! - 503: no gateway, or the library cannot be reached; 504: the console gave up waiting.
 //!
 //! Never an error with a success status.
 

@@ -16,21 +16,24 @@
 // While it is open no key reaches the page: a capture listener on window, there only while the editor is
 // (editorKeys.js decides). The page behind is inert, so Tab and clicks stay in the editor. Esc, the Close
 // button and a change of page leave. Opened by the E key on a focused row and the track menu (lists.js).
-import { $$, actions, api, call, enc, h, on, store, toast } from "./core.js";
+import { actions, api, call, enc, h, on, store } from "./core.js";
+import { $$ } from "./dom.js";
+import { toast } from "./toast.js";
 import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { latest } from "./flow.js";
 import { clockText } from "./format.js";
 import { isPreviewOf, motionTarget, trackTitle } from "./logic.js";
-import { colourLegend, overview, phrasesOf, profilePicker, waveformRow } from "./overview.js";
+import { colourLegend, phrasesOf, profilePicker, waveformRow } from "./overview.js";
+import { overview } from "./overviewStrip.js";
 import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
 import { releaseTimeline, withTimeline } from "./timeline.js";
 import { fracOf, spanMs } from "./waveformDraw.js";
 
 const SETTLED_MS = 0.5; // a drawn playhead this near a frozen prediction has settled: no more frames
-const BEHIND ="#app, #player, #fsheet"; // what the editor covers: inert while it is open (menus, confirm and toast stay live)
+const BEHIND ="#app, #player"; // what the editor covers: inert while it is open (the overlay layer, with the filters sheet, and the toast stay live)
 
 const zoomPref = pref(browserStorage, "mdma-editor-zoom", ZOOMS.map(String), String(DEFAULT_ZOOM)); // seconds visible, per device
 

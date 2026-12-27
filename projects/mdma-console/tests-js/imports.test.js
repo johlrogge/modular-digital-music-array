@@ -10,6 +10,13 @@ function assertEquals(actual, expected) {
 // Literal specifiers: Deno loads them with the test (no read permission needed) and runs each when first called.
 const MODULES = {
   core: () => import("../static/js/core.js"),
+  router: () => import("../static/js/router.js"),
+  toast: () => import("../static/js/toast.ts"),
+  askText: () => import("../static/js/askText.ts"),
+  pageHead: () => import("../static/js/pageHead.ts"),
+  domPage: () => import("../static/js/domPage.js"),
+  playerMarks: () => import("../static/js/playerMarks.ts"),
+  dom: () => import("../static/js/dom.js"),
   logic: () => import("../static/js/logic.js"),
   format: () => import("../static/js/format.js"),
   routeMatch: () => import("../static/js/routeMatch.js"),
@@ -25,12 +32,12 @@ const MODULES = {
   lists: () => import("../static/js/lists.js"),
   queue: () => import("../static/js/queue.js"),
   historyLogic: () => import("../static/js/historyLogic.js"),
-  trackList: () => import("../static/js/trackList.js"),
+  trackRow: () => import("../static/js/trackRow.ts"),
+  rowPane: () => import("../static/js/rowPane.ts"),
   trackListLogic: () => import("../static/js/trackListLogic.js"),
   collections: () => import("../static/js/collections.js"),
   binLogic: () => import("../static/js/binLogic.js"),
   bin: () => import("../static/js/bin.js"),
-  binView: () => import("../static/js/binView.js"),
   duplicatesLogic: () => import("../static/js/duplicatesLogic.js"),
   manage: () => import("../static/js/manage.js"),
   playlist: () => import("../static/js/playlist.js"),
@@ -38,19 +45,24 @@ const MODULES = {
   recordings: () => import("../static/js/recordings.js"),
   views: () => import("../static/js/views.js"),
   rail: () => import("../static/js/rail.js"),
+  library: () => import("../static/js/library.js"),
+  rowsAbove: () => import("../static/js/rowsAbove.js"),
   overview: () => import("../static/js/overview.js"),
+  overviewStrip: () => import("../static/js/overviewStrip.js"),
   editorKeys: () => import("../static/js/editorKeys.js"),
   editorLogic: () => import("../static/js/editorLogic.js"),
   editorView: () => import("../static/js/editorView.js"),
   editor: () => import("../static/js/editor.js"),
   timeline: () => import("../static/js/timeline.js"),
   workbench: () => import("../static/js/workbench.js"),
+  workbenchFrame: () => import("../static/js/workbenchFrame.js"),
   about: () => import("../static/js/about.js"),
   addmusic: () => import("../static/js/addmusic.js"),
   bandcamp: () => import("../static/js/bandcamp.js"),
   clipboard: () => import("../static/js/clipboard.js"),
   rekordboxLogic: () => import("../static/js/rekordboxLogic.js"),
   rekordbox: () => import("../static/js/rekordbox.js"),
+  copying: () => import("../static/js/copying.js"),
   cliLogic: () => import("../static/js/cliLogic.js"),
   cli: () => import("../static/js/cli.js"),
   updates: () => import("../static/js/updates.js"),
@@ -67,7 +79,14 @@ const MODULES = {
   calls: () => import("../static/js/calls.js"),
   keys: () => import("../static/js/keys.js"),
   storage: () => import("../static/js/storage.js"),
-  pointer: () => import("../static/js/pointer.js"),
+  speakers: () => import("../static/js/speakers.js"),
+  keyNotation: () => import("../static/js/keyNotation.js"),
+  listViews: () => import("../static/js/listViews.js"),
+  "ui/app": () => import("../static/js/ui/app.js"),
+  "ui/keys": () => import("../static/js/ui/keys.js"),
+  "ui/overlay": () => import("../static/js/ui/overlay.js"),
+  "ui/reconcile": () => import("../static/js/ui/reconcile.js"),
+  "ui/view": () => import("../static/js/ui/view.js"),
 };
 
 /** Run `fn` with fetch, timers, storage, EventSource and global listeners replaced by traps; resolves to what was touched. */
@@ -112,5 +131,6 @@ for (const [m, load] of Object.entries(MODULES)) {
 Deno.test("importing every module subscribes to no event and registers no route", async () => {
   for (const load of Object.values(MODULES)) await load();
   const { registrations } = await MODULES.core();
-  assertEquals(registrations(), { listeners: 0, routes: 0, fallback: false });
+  const { routeRegistrations } = await MODULES.router();
+  assertEquals({ ...registrations(), ...routeRegistrations() }, { listeners: 0, routes: 0, fallback: false });
 });

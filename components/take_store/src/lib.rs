@@ -20,20 +20,19 @@
 use audio_hash::{content_hash, pcm_hash, pcm_info, WavPcmStreamHasher};
 pub use lossless_encoder::CpuBudget;
 use lossless_encoder::{
-    BudgetPoint, EncodeError, EncodeObserver, Encoder, EnvironmentError, KnownSource, Phase,
+    BudgetPoint, EncodeError, Encoder, EnvironmentError, KnownSource, Phase, PhaseRecorder,
     Refusal, Verified,
 };
 use music_primitives::{CanonicalHash, ContentHash, PcmHash};
 use recordings_facts::{StoredAs, TakeFormat, TakeInfo, TakeLayout};
 use retry::{Clock, RealClock};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 use storage_primitives::fs::FreeSpace;
@@ -129,79 +128,25 @@ pub fn timed<T>(
     )
 }
 
-/// Times the encoder's phases on the store's clock. The encoder's checks run in parallel, so
-/// phases overlap: each phase's start is kept on its own, and each is timed from its own start to
-/// its own end.
-struct PhaseClock<'a> {
-    clock: &'a (dyn Clock + Send + Sync),
-    started: Mutex<HashMap<Phase, Duration>>,
-    done: Mutex<Vec<(Phase, Duration)>>,
-    /// The budget the encode ran with ([`BudgetPoint::Encode`]).
-    encode_budget: Mutex<Option<CpuBudget>>,
-}
-
-impl<'a> PhaseClock<'a> {
-    fn new(clock: &'a (dyn Clock + Send + Sync)) -> Self {
-        Self {
-            clock,
-            started: Mutex::new(HashMap::new()),
-            done: Mutex::new(Vec::new()),
-            encode_budget: Mutex::new(None),
-        }
-    }
-
-    fn encode_budget(&self) -> Option<CpuBudget> {
-        *locked(&self.encode_budget)
-    }
-
-    /// The encoder's phases as timings, in the order of [`Phase`] (that of the parallel ones
-    /// finishing is not fixed), with the size of the file each one handled (the source WAV, or
-    /// the FLAC where it is known).
-    fn timings(&self, wav_bytes: u64, flac_bytes: Option<u64>) -> Vec<PhaseTiming> {
-        let mut done = locked(&self.done).clone();
-        done.sort_by_key(|&(phase, _)| phase);
-        done.into_iter()
-            .map(|(phase, elapsed)| PhaseTiming {
-                phase: phase.name(),
-                elapsed,
-                bytes: match phase {
-                    Phase::ReadSource | Phase::TagFactsSource | Phase::StreamInfo => None,
-                    Phase::HashSource | Phase::Encode | Phase::Rebuild | Phase::HashRebuilt => {
-                        Some(wav_bytes)
-                    }
-                    Phase::Tag | Phase::PcmHashFlac | Phase::CheckTags | Phase::HashFlac => {
-                        flac_bytes
-                    }
-                },
-            })
-            .collect()
-    }
-}
-
-/// The data of a mutex whose holder panicked: a timing is still a timing.
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-impl EncodeObserver for PhaseClock<'_> {
-    fn started(&self, phase: Phase) {
-        let now = self.clock.elapsed();
-        locked(&self.started).insert(phase, now);
-    }
-
-    fn finished(&self, phase: Phase, _: Option<&Path>) {
-        let now = self.clock.elapsed();
-        let started = locked(&self.started).remove(&phase).unwrap_or(now);
-        locked(&self.done).push((phase, now.saturating_sub(started)));
-    }
-
-    fn budget(&self, at: BudgetPoint, budget: CpuBudget) {
-        if at == BudgetPoint::Encode {
-            *locked(&self.encode_budget) = Some(budget);
-        }
-    }
+/// The encoder's phases that `phases` recorded as timings, in the order of [`Phase`] (that of the
+/// parallel ones finishing is not fixed), with the size of the file each one handled (the source
+/// WAV, or the FLAC where it is known).
+fn timings_of(phases: &PhaseRecorder, wav_bytes: u64, flac_bytes: Option<u64>) -> Vec<PhaseTiming> {
+    phases
+        .phases()
+        .into_iter()
+        .map(|(phase, elapsed)| PhaseTiming {
+            phase: phase.name(),
+            elapsed,
+            bytes: match phase {
+                Phase::ReadSource | Phase::TagFactsSource | Phase::StreamInfo => None,
+                Phase::HashSource | Phase::Encode | Phase::Rebuild | Phase::HashRebuilt => {
+                    Some(wav_bytes)
+                }
+                Phase::Tag | Phase::PcmHashFlac | Phase::CheckTags | Phase::HashFlac => flac_bytes,
+            },
+        })
+        .collect()
 }
 
 /// Why a copy was not made. Whatever it left in `staging/` is for [`TakeStore::sweep`].
@@ -410,7 +355,7 @@ impl TakeStore {
             pcm_hash: pcm_hash.clone(),
             bytes: staged.bytes,
         };
-        let phases = PhaseClock::new(&*self.clock);
+        let phases = PhaseRecorder::new(&*self.clock);
         let encoded = self.encoder.encode_known_observed(
             &staged.path,
             &self.layout.staging(),
@@ -419,17 +364,22 @@ impl TakeStore {
         );
         match encoded {
             Ok(verified) => {
-                let timings = phases.timings(staged.bytes, Some(verified.flac_bytes));
-                self.promote_flac(staged, verified, timings, phases.encode_budget())
+                let timings = timings_of(&phases, staged.bytes, Some(verified.flac_bytes));
+                self.promote_flac(
+                    staged,
+                    verified,
+                    timings,
+                    phases.budget_at(BudgetPoint::Encode),
+                )
             }
             Err(EncodeError::Refused(refusal)) => {
-                let timings = phases.timings(staged.bytes, None);
+                let timings = timings_of(&phases, staged.bytes, None);
                 self.keep_wav(
                     staged,
                     refusal,
                     Some(pcm_hash),
                     timings,
-                    phases.encode_budget(),
+                    phases.budget_at(BudgetPoint::Encode),
                 )
             }
             Err(EncodeError::Environment(e)) => Err(e.into()),
@@ -1486,7 +1436,7 @@ mod tests {
         );
         // A phase that runs on its own is its two reads of the clock. The four that run in
         // parallel interleave their reads, so what they took is not fixed here (the
-        // `PhaseClock` test times overlapping phases by hand).
+        // test below times overlapping phases by hand).
         for timing in &taken.timings {
             if !Phase::name_runs_in_parallel(timing.phase) {
                 assert_eq!(timing.elapsed, Duration::from_secs(2), "{}", timing.phase);
@@ -1531,9 +1481,10 @@ mod tests {
 
     #[test]
     fn overlapping_phases_are_each_timed_from_their_own_start_to_their_own_end() {
+        use lossless_encoder::EncodeObserver;
         // A clock that moves a second at every read, and the reads in a fixed interleaving.
         let clock = retry::FakeClock::ticking(Duration::from_secs(1));
-        let phases = PhaseClock::new(&clock);
+        let phases = PhaseRecorder::new(&clock);
         phases.started(Phase::PcmHashFlac); // 0
         phases.started(Phase::Rebuild); // 1
         phases.finished(Phase::Rebuild, None); // 2
@@ -1550,7 +1501,7 @@ mod tests {
         };
         // In the order of `Phase`, whatever the order they ended in.
         assert_eq!(
-            seconds(&phases.timings(1000, Some(10))),
+            seconds(&timings_of(&phases, 1000, Some(10))),
             [
                 ("pcm_hash_flac", 5),
                 ("rebuild", 1),
@@ -1559,8 +1510,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            phases
-                .timings(1000, Some(10))
+            timings_of(&phases, 1000, Some(10))
                 .iter()
                 .map(|t| t.bytes)
                 .collect::<Vec<_>>(),

@@ -174,6 +174,29 @@ impl GatewayResponse {
             message: format!("{} {}", INVALID_REQUEST_PREFIX, e),
         }
     }
+
+    /// The error a gateway answers when the service behind it did not take the request or did
+    /// not reply in time: `"<service> service unreachable: <cause>"`. A client tells it from a
+    /// lasting fault with [`is_service_unreachable`].
+    pub fn service_unreachable(service: &str, cause: impl std::fmt::Display) -> Self {
+        GatewayResponse::Error {
+            message: format!("{service}{SERVICE_UNREACHABLE_MARK}{cause}"),
+        }
+    }
+}
+
+/// What follows the service's name in the error of a gateway that could not reach the service
+/// ([`GatewayResponse::service_unreachable`]). Frozen: gateways up to this one emit it literally
+/// (`"library service unreachable: recv failed: Timed out"`), and clients match on it.
+pub const SERVICE_UNREACHABLE_MARK: &str = " service unreachable: ";
+
+/// True if an error message means "the gateway could not reach the service behind it, for now"
+/// (it is down, restarting or too slow), as opposed to a fault that lasts until someone acts: the
+/// message opens with a service's name (`library`, `source 'bandcamp'`) and the mark.
+pub fn is_service_unreachable(message: &str) -> bool {
+    message
+        .split_once(SERVICE_UNREACHABLE_MARK)
+        .is_some_and(|(service, _)| !service.is_empty() && !service.contains(':'))
 }
 
 /// Prefix of the error a playback service answers when it cannot parse a command (an old
@@ -413,6 +436,72 @@ mod tests {
     use super::*;
     use library_ipc_protocol::MarkFilter;
     use pretty_assertions::assert_eq;
+
+    /// The gateway decodes a `ResolveTracks` and forwards it, and its answer comes back whole.
+    #[test]
+    fn resolve_tracks_roundtrips_through_the_gateway_envelope() {
+        use library_ipc_protocol::{ContentHash, EntryError, PlaylistEntry};
+        let hashes = vec![ContentHash::new("sha256:aa"), ContentHash::new("bb")];
+        let req = GatewayRequest::Library {
+            request: LibraryRequest::ResolveTracks {
+                hashes: hashes.clone(),
+            },
+        };
+        let parsed: GatewayRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        match parsed {
+            GatewayRequest::Library {
+                request: LibraryRequest::ResolveTracks { hashes: back },
+            } => assert_eq!(back, hashes),
+            other => panic!("expected ResolveTracks, got {other:?}"),
+        }
+
+        let entries = vec![PlaylistEntry::Unresolved {
+            error: EntryError::Unknown {
+                hash: ContentHash::new("bb"),
+            },
+        }];
+        let answer = GatewayResponse::Library {
+            response: LibraryResponse::TracksResolved(entries.clone()),
+        };
+        let parsed: GatewayResponse =
+            serde_json::from_str(&serde_json::to_string(&answer).unwrap()).unwrap();
+        match parsed {
+            GatewayResponse::Library {
+                response: LibraryResponse::TracksResolved(back),
+            } => assert_eq!(back, entries),
+            other => panic!("expected TracksResolved, got {other:?}"),
+        }
+    }
+
+    /// The gateway parses a library request typed: the ingest settings cross the envelope both
+    /// ways, and so does their answer.
+    #[test]
+    fn the_ingest_settings_cross_the_gateway_envelope_and_so_does_their_answer() {
+        use library_ipc_protocol::{IngestSettings, LosslessStorage};
+        let settings = IngestSettings {
+            lossless_storage: LosslessStorage::Flac,
+        };
+        for request in [
+            LibraryRequest::GetIngestSettings,
+            LibraryRequest::SetIngestSettings { settings },
+        ] {
+            let json = serde_json::to_string(&GatewayRequest::Library { request }).unwrap();
+            assert!(json.contains(r#""service":"library""#), "{json}");
+            let parsed: GatewayRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+        let answer = GatewayResponse::Library {
+            response: LibraryResponse::IngestSettings(settings),
+        };
+        let json = serde_json::to_string(&answer).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<GatewayResponse>(&json).unwrap(),
+            GatewayResponse::Library {
+                response: LibraryResponse::IngestSettings(back)
+            } if back == settings
+        ));
+    }
 
     #[test]
     fn library_request_roundtrip() {
@@ -967,6 +1056,47 @@ mod tests {
             _ => panic!("wrong variant"),
         }
         assert!(!is_unsupported_request("library service unreachable: x"));
+    }
+
+    #[test]
+    fn service_unreachable_message_is_frozen() {
+        // Gateways up to this one emit it literally; clients match on it.
+        match GatewayResponse::service_unreachable("library", "recv failed: Timed out") {
+            GatewayResponse::Error { message } => {
+                assert_eq!(
+                    message,
+                    "library service unreachable: recv failed: Timed out"
+                );
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn is_service_unreachable_matches_the_gateways_own_message() {
+        for service in ["library", "playback", "acid", "admin", "source 'bandcamp'"] {
+            match GatewayResponse::service_unreachable(service, "send failed: Closed") {
+                GatewayResponse::Error { message } => {
+                    assert!(is_service_unreachable(&message), "{message}");
+                    assert!(!is_unsupported_request(&message), "{message}");
+                }
+                _ => panic!("wrong variant"),
+            }
+        }
+    }
+
+    #[test]
+    fn is_service_unreachable_is_not_any_message_that_mentions_it() {
+        for message in [
+            "disk full",
+            "library response parse error: expected value",
+            "Invalid request: unknown variant `x`",
+            " service unreachable: no service named",
+            "write failed: the library service unreachable: said a track",
+            "service unreachable",
+        ] {
+            assert!(!is_service_unreachable(message), "{message}");
+        }
     }
 
     #[test]
