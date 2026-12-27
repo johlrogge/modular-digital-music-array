@@ -149,6 +149,31 @@ Deno.test("a stop whose empty draw throws still stops the root and releases what
   assertEquals([thrown, released, updates, told[0]!.gone()], ["Error: the page refused", ["poll 1", "registry", "late"], [], true]);
 });
 
+Deno.test("after stop, run is told no state drawn, also when the empty draw throws", () => {
+  const drawnAfter = (refuse: boolean) => {
+    const doc = new Browser();
+    const host = doc.el("div");
+    doc.body.append(host);
+    const draws: (() => void)[] = [];
+    let at: { drawn: () => State | null } | null = null;
+    const r = mountRoot(host as unknown as HostElement, { init: INIT, update, view: listView }, {
+      doc,
+      frames: handFrames(doc, (d) => draws.push(d)),
+      report: () => {},
+    }, (_effect, _act, told) => void (at = told));
+    draws.splice(0).forEach((d) => d());
+    const before = at!.drawn()?.n ?? null;
+    if (refuse) {
+      host.removeChild = () => {
+        throw new Error("the page refused");
+      };
+    }
+    r.stop();
+    return [before, at!.drawn()];
+  };
+  assertEquals([drawnAfter(false), drawnAfter(true)], [[1, null], [1, null]]);
+});
+
 Deno.test("run is told the state last drawn, and none before the first draw", () => {
   const doc = new Browser();
   const host = doc.el("div");

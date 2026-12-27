@@ -88,6 +88,7 @@ export function mountRoot<S, A extends Tagged, E>(
       // Gone first: an effect that asks, or hands over a release, during or after a stop that threw
       // finds the root stopped.
       gone = true;
+      drawn = null;
       runAll([root.stop, ...releases.splice(0)]);
     },
   };
