@@ -9,8 +9,8 @@ import { type HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
-import { actions, appInfo, catalogue, on, reportFault, setOf, store } from "./core.js";
-import { greeting } from "./format.js";
+import { actions, appInfo, on, reportFault, setOf } from "./core.js";
+import { greeting, untilNextHour } from "./format.js";
 import { cardTracks, recentAlbums } from "./logic.js";
 import { mountHomeNav } from "./navUi.js";
 import {
@@ -20,6 +20,7 @@ import {
   type CardRef,
   glyph,
   type Library,
+  libraryNow,
   playlistCard,
   playlistTile,
   sectionHead,
@@ -95,8 +96,11 @@ export function view({ library, broken }: State): View<Action>[] {
 
 /** What Home needs from around it, so that tests can supply it. */
 export interface World extends RootWorld {
-  /** The greeting's hour, and the node's name under it. */
-  readonly hour: number;
+  /** The time now: the greeting is its hour's. */
+  readonly now: () => Date;
+  /** Calls `then` once `ms` have passed, unless the function it returns is called first (setTimeout). */
+  readonly later: (ms: number, then: () => void) => () => void;
+  /** The node's name, under the greeting. */
   readonly node: string;
   /** The library as it is now (core.js's store). */
   readonly library: () => Library;
@@ -108,11 +112,28 @@ export interface World extends RootWorld {
   readonly nav: () => { readonly el: HostElement; readonly unmount: () => void };
 }
 
-/** The head: the greeting and the node. Nothing changes it while the page is up. */
+/** What the head hears: the hour now, at its turn. Its state is the hour the greeting is drawn for. */
+type HeadAction = { readonly type: "hour"; readonly hour: number };
+
+/**
+ * The head: the greeting and the node. The greeting follows the clock: at each hour's turn the hour is read
+ * again, so a page left open past noon says "Good afternoon" (a draw only when the words change).
+ */
 function headPart(world: World) {
   return (host: HostElement) => {
-    const views = [topbar<never>(greeting(world.hour), world.node)];
-    return mountRoot<null, never, never>(host, { init: { state: null, effects: [] }, update: (state) => ({ state, effects: [] }), view: () => views }, world, () => {}).stop;
+    const view = (hour: number) => [topbar<never>(greeting(hour), world.node)];
+    const update = (hour: number, a: HeadAction): Step<number, never> => ({ state: greeting(a.hour) === greeting(hour) ? hour : a.hour, effects: [] });
+    const root = mountRoot<number, HeadAction, never>(host, { init: { state: world.now().getHours(), effects: [] }, update, view }, world, () => {});
+    let cancel = () => {};
+    const atTheHour = () => {
+      cancel = world.later(untilNextHour(world.now()), () => {
+        root.dispatch({ type: "hour", hour: world.now().getHours() });
+        atTheHour();
+      });
+    };
+    atTheHour();
+    root.onStop(() => cancel());
+    return root.stop;
   };
 }
 
@@ -153,9 +174,13 @@ export function viewHome(root: HTMLElement): () => void {
     doc: document,
     frames: pageFrames,
     report: reportFault,
-    hour: new Date().getHours(),
+    now: () => new Date(),
+    later: (ms, then) => {
+      const timer = setTimeout(then, ms);
+      return () => clearTimeout(timer);
+    },
     node: appInfo().node || "",
-    library: () => ({ tracks: catalogue(), byHash: store.tracks, playlists: store.playlists }),
+    library: libraryNow,
     listen: on,
     playNow: (tracks, subject) => void actions.playNow(setOf(tracks), subject),
     nav: mountHomeNav,

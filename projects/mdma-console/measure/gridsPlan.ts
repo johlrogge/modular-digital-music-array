@@ -42,10 +42,10 @@ export interface Place {
 }
 
 /**
- * Today's grid: views.js viewLibrary puts a `div.grid` in its region, with one lists.js `card()`
- * (albumCard) per album: an `a.card` holding the art, the name in `.t` and the artist in `.m`, at most
- * GRID_LIMIT (120) of them. S5.2 makes the cards listViews.ts views with no visible change (the
- * design, section 2). To be measured by this harness, the S5.2 build must keep:
+ * The grid: library.ts draws a `div.grid` in its region root, with one listViews.ts `albumCard`
+ * per album: an `a.card` holding the art, the name in `.t` and the artist in `.m`, at most
+ * GRID_LIMIT (120) of them, with no visible change from the DOM cards (#262 S5.2). To be measured by this
+ * harness, a build must keep:
  * - each card an `a.card` under a `.grid` in `#view`;
  * - `.t` holding exactly the album's name (a catalogue event finds its album by it, and the
  *   narrowing types it);
@@ -75,9 +75,9 @@ export interface TargetPlan {
   scenarios: readonly Scenario[];
   /**
    * The scenarios whose sample may change nothing in the view and run no frame callback either. Only
-   * the player event: today's grid draws itself anew on every one (views.js, for a play button that
-   * no longer depends on the player), the bug S5.1/S5.2 fix, and a utsikt grid that does not hear the
-   * player asks for no frame at all. The table says in how many samples the DOM changed.
+   * the player event: the DOM grid drew itself anew on every one (views.js, for a play button that
+   * no longer depended on the player), the bug S5.2 fixed; the utsikt grid does not hear the
+   * player and asks for no frame at all. The table says in how many samples the DOM changed.
    */
   mayDrawNothing: readonly Scenario[];
 }

@@ -11,6 +11,8 @@ import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals } from "./fakeNode.ts";
 import { differences, type Shape, shape } from "./shape.ts";
 import { renderer } from "../static/js/ui/reconcile.ts";
+import { handFrames } from "./handFrames.ts";
+import type { HostElement } from "../static/js/ui/reconcile.ts";
 import frozen from "./fixtures/dom_cards.json" with { type: "json" };
 import type { ApiPlaylist, ApiTrack } from "../types/api.d.ts";
 import type { CardActs } from "../static/js/listViews.ts";
@@ -32,6 +34,7 @@ const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
 const { groupAlbums, groupArtists } = await import("../static/js/logic.js");
 const { albumCard, artistCard, playlistCard, playlistTile } = await import("../static/js/listViews.ts");
+const { homePage } = await import("../static/js/home.ts");
 core.init();
 lists.init();
 views.init();
@@ -295,4 +298,53 @@ Deno.test("home: leaving lets go of what it heard, and draws nothing after", () 
     doc.animate();
   });
   assertEquals([changes, view.children.length], [0, 0]);
+});
+
+Deno.test("home: the greeting follows the clock: read again at each hour's turn, drawn again only when its words change", () => {
+  const host = doc.el("div");
+  doc.body.append(host);
+  const draws: (() => void)[] = [];
+  const draw = () => draws.splice(0).forEach((d) => d());
+  let now = new Date(2026, 11, 27, 11, 30, 0, 0);
+  const timers: { ms: number; then: () => void; cancelled: boolean }[] = [];
+  const stop = homePage(host as unknown as HostElement, {
+    doc,
+    frames: handFrames(doc, (d) => draws.push(d)),
+    report: (e) => {
+      throw e;
+    },
+    now: () => now,
+    later: (ms, then) => {
+      const timer = { ms, then, cancelled: false };
+      timers.push(timer);
+      return () => void (timer.cancelled = true);
+    },
+    node: "mdma-stage2",
+    library: () => ({ tracks: [], byHash: new Map(), playlists: [] }),
+    listen: () => () => {},
+    playNow: () => {},
+    nav: () => ({ el: doc.el("div"), unmount: () => {} }),
+  });
+  draw();
+  const h1 = () => host.querySelector(".topbar h1")!;
+  const head = h1();
+  const morning = [head.textContent, timers.map((t) => t.ms)];
+  now = new Date(2026, 11, 27, 12, 0, 0, 0);
+  timers.at(-1)!.then();
+  draw();
+  const noon = [h1().textContent, h1() === head, timers.map((t) => t.ms)];
+  now = new Date(2026, 11, 27, 13, 0, 0, 0);
+  let changes = 0;
+  const watch = { target: host, changed: () => void changes++ };
+  doc.recorders.add(watch);
+  timers.at(-1)!.then();
+  draw();
+  doc.recorders.delete(watch);
+  stop();
+  assertEquals([morning, noon, changes, timers.map((t) => t.cancelled)], [
+    ["Good morning", [30 * 60 * 1000]],
+    ["Good afternoon", true, [30 * 60 * 1000, 3600 * 1000]],
+    0,
+    [false, false, true],
+  ]);
 });

@@ -4,8 +4,8 @@
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 import { paddedCount, plural, songCounts } from "./format.js";
 import { artBg } from "./art.js";
-import { albumCovers, coverOf, initials, MOSAIC, playlistTracksIn } from "./logic.js";
-import { albumHref, artistHref, playlistHref } from "./core.js";
+import { albumCovers, cardTracks, coverOf, initials, MOSAIC, playlistTracksIn } from "./logic.js";
+import { actions, albumHref, artistHref, catalogue, playlistHref, setOf, store } from "./core.js";
 import type { ApiPlaylist, ApiTrack } from "../../types/api.d.ts";
 
 /** `disabled` as utsikt takes it, a word: "disabled" when `off`, else "enabled". */
@@ -189,12 +189,105 @@ function settingsGear<A extends Tagged>(): View<A> {
 }
 
 /**
- * A page's heading row, lists.js's `topbar` with no link: the title, a line under it when there is one,
- * and the Settings gear on phones. Its h1 is out of the focus order (utsikt's h1 takes no tabindex).
+ * A page's heading row, lists.js's `topbar`: the title, a line under it when there is one, the `links` at
+ * its far end when there are some (the library's), and the Settings gear on phones. Its h1 is out of the
+ * focus order (utsikt's h1 takes no tabindex).
  */
-export function topbar<A extends Tagged>(title: string, sub: string): View<A> {
+export function topbar<A extends Tagged>(title: string, sub: string, links: readonly View<A>[] = []): View<A> {
   const v = viewsOf<A>();
-  return v("div", { class: "topbar" }, v("div", {}, v("h1", {}, title), sub ? v("div", { class: "sub" }, sub) : null), settingsGear<A>());
+  const head = v("div", {}, v("h1", {}, title), sub ? v("div", { class: "sub" }, sub) : null);
+  return v("div", { class: "topbar" }, head, links.length ? v("div", { class: "top-end" }, ...links, settingsGear<A>()) : settingsGear<A>());
+}
+
+/**
+ * A link that looks like a button, with an icon before its label: lists.js's `linkBtn` was its DOM twin.
+ * `cls` is added to "btn"; `short` puts the label in a `.tl`, which a narrow phone's topbar hides, and
+ * names the link by it.
+ */
+export function linkButton<A extends Tagged>(href: string, icon: string, label: string, { cls = "ghost", short = false } = {}): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "a",
+    { class: cls ? "btn " + cls : "btn", href, ...(short ? { "aria-label": label } : {}) },
+    glyph<A>(icon, "i sm"),
+    short ? v("span", { class: "tl" }, label) : label,
+  );
+}
+
+/* ------------------------------------------------------------ buttons on a set of tracks */
+
+/** What a set of tracks can be given to: Play now, Queue next, Queue last, Replace queue (core.js actions). */
+export type QueueWhich = "now" | "next" | "last" | "replace";
+
+/** The queue buttons, in order: what each does, its class, its icon and its label. lists.js's DOM buttons read it too. */
+export const QUEUE_BUTTONS: readonly (readonly [QueueWhich, string, string, string])[] = [
+  ["now", "btn primary", "play", "Play now"],
+  ["next", "btn", "next-up", "Queue next"],
+  ["last", "btn", "plus", "Queue last"],
+  ["replace", "btn", "queue", "Replace queue"],
+];
+
+/** Gives the set `set` (core.js setOf, ofPlaylist) to `which`, named `subject` in the toast: core.js's queue actions. */
+export function queueRun(which: QueueWhich, set: unknown, subject: string): Promise<unknown> {
+  switch (which) {
+    case "now":
+      return actions.playNow(set, subject);
+    case "next":
+      return actions.queueNext(set, subject);
+    case "last":
+      return actions.queueLast(set, subject);
+    case "replace":
+      return actions.replaceQueue(set, subject);
+  }
+}
+
+/**
+ * The one set of buttons that act on a set of tracks: Play now (primary, always offered: a deliberate click
+ * plays), Queue next, Queue last and Replace queue. A press gives `press(which)`. One whose request is out
+ * (`busy`) is aria-busy and aria-disabled, never `disabled`: that would drop the keyboard focus.
+ */
+export function queueButtons<A extends Tagged>(busy: readonly QueueWhich[], press: (which: QueueWhich) => A): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "div",
+    { class: "btn-row" },
+    QUEUE_BUTTONS.map(([which, cls, icon, label]) =>
+      v("button", {
+        key: which,
+        type: "button",
+        class: cls,
+        ...(busy.includes(which) ? { "aria-busy": "true" as const, "aria-disabled": "true" as const } : {}),
+        on: { click: press(which) },
+      }, glyph<A>(icon, icon === "play" ? "i fill sm" : "i sm"), label)
+    ),
+  );
+}
+
+/** The bulk bar's two menus: Set energy and Add to playlist. */
+export type BulkMenu = "energy" | "playlist";
+
+/** What the bulk bar's buttons give: a queue button's press, and a menu to open. */
+export interface BulkActs<A> {
+  readonly queue: (which: QueueWhich) => A;
+  readonly menu: (menu: BulkMenu) => A;
+}
+
+/**
+ * The bar over a narrowed list: how many tracks match, the queue buttons, Set energy and Add to playlist,
+ * all acting on exactly the `n` tracks shown. A menu opens at its button, found by its `data-menu`.
+ */
+export function bulkBar<A extends Tagged>(n: number, busy: readonly QueueWhich[], acts: BulkActs<A>): View<A> {
+  const v = viewsOf<A>();
+  const menu = (id: BulkMenu, icon: string, label: string) =>
+    v("button", { key: id, type: "button", class: "btn", "aria-haspopup": "menu", "data-menu": id, on: { click: acts.menu(id) } }, glyph<A>(icon, "i sm"), label);
+  return v(
+    "div",
+    { class: "bulk" },
+    v("span", { class: "kicker" }, plural(n, "track") + " match"),
+    queueButtons(busy, acts.queue),
+    menu("energy", "sliders", "Set energy ›"),
+    menu("playlist", "plus", "Add to playlist ›"),
+  );
 }
 
 /* ------------------------------------------------------------ cards and tiles */
@@ -212,11 +305,21 @@ export interface Library {
   readonly playlists: readonly ApiPlaylist[];
 }
 
-/** What the cards of a root give and know: a play pressed, a cover that failed to load, and the covers that did. */
-export interface CardActs<A> {
-  readonly play: (of: CardRef) => A;
+/** The library as core.js's store has it now: what a card's play reads when it runs. */
+export const libraryNow = (): Library => ({ tracks: catalogue(), byHash: store.tracks, playlists: store.playlists });
+
+/** Plays what the card `of` stands for, read from the store as it is when this runs (logic.js cardTracks), named after it. */
+export const playCard = (of: CardRef): void => void actions.playNow(setOf(cardTracks(of, libraryNow())), of.name);
+
+/** What a tile of a root gives and knows: a cover that failed to load, and the covers that did. */
+export interface CoverActs<A> {
   readonly coverFailed: (src: string) => A;
   readonly broken: readonly string[];
+}
+
+/** What the cards of a root give and know: a play pressed, and what a tile does (CoverActs). */
+export interface CardActs<A> extends CoverActs<A> {
+  readonly play: (of: CardRef) => A;
 }
 
 /** An album as logic.js groupAlbums groups it; an artist as groupArtists does. */
@@ -230,7 +333,7 @@ export interface Artist {
   readonly albums: readonly string[];
 }
 
-const coversOf = <A>(srcs: readonly (string | null)[], acts: CardActs<A>): Covers<A> => ({
+const coversOf = <A>(srcs: readonly (string | null)[], acts: CoverActs<A>): Covers<A> => ({
   srcs: srcs.filter((s): s is string => !!s),
   broken: acts.broken,
   failed: acts.coverFailed,
@@ -282,17 +385,23 @@ export function playlistCard<A extends Tagged>(pl: ApiPlaylist, library: Library
 
 /**
  * A link to a playlist's page: its art and its name (the Home quick tiles, the rail). `mosaic: false` is for
- * tiles too small for four covers (the rail): one cover.
+ * tiles too small for four covers (the rail): one cover. `current`: the address shows this playlist; the
+ * rail marks it with `data-current`, as utsikt's `a` takes no aria-current.
  */
-export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library, acts: CardActs<A>, { mosaic = true } = {}): View<A> {
+export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library, acts: CoverActs<A>, { mosaic = true, current = false } = {}): View<A> {
   const v = viewsOf<A>();
   const tracks = playlistTracksIn(pl, library.byHash);
   const covers = mosaic ? albumCovers(tracks) : [coverOf(tracks)];
-  return v("a", { key: "playlist:" + pl.name, href: playlistHref(pl.name) }, sleeveOf(pl.name, coversOf(covers, acts)), v("span", { class: "pl-name" }, pl.name));
+  return v(
+    "a",
+    { key: "playlist:" + pl.name, href: playlistHref(pl.name), ...(current ? { "data-current": "true" } : {}) },
+    sleeveOf(pl.name, coversOf(covers, acts)),
+    v("span", { class: "pl-name" }, pl.name),
+  );
 }
 
 /** A link to an album's page: its cover and its name (the Home quick tiles). */
-export function albumTile<A extends Tagged>(a: Album, acts: CardActs<A>): View<A> {
+export function albumTile<A extends Tagged>(a: Album, acts: CoverActs<A>): View<A> {
   const v = viewsOf<A>();
   return v("a", { key: "album:" + a.name, href: albumHref(a.name) }, sleeveOf(a.name, coversOf([a.cover], acts)), v("span", {}, a.name));
 }

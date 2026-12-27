@@ -1,8 +1,8 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The library's Tracks tab (#274 S3.3) on an in-memory page (fakeBrowser.ts) behind a faked node:
-// views.js's route, drawn by core.js's router, with rowPane.ts's utsikt pane for the rows (libraryTracks.ts),
-// narrow.js's bar above them and lists.js's bulk bar while narrowed. Everything happens through the
+// library.ts's route, drawn by core.js's router, with rowPane.ts's utsikt pane for the rows (libraryTracks.ts),
+// narrow.js's bar above them and the bulk bar (rowsAbove.ts) in their root while narrowed. Everything happens through the
 // page's own wiring: the router, the player, tracks and marks events, the bar's answers, clicks and keys.
 // The rows are found as the library harness (measure/library.ts) finds them.
 import { Browser, type El, install } from "./fakeBrowser.ts";
@@ -167,7 +167,7 @@ test("a player event changes no node but the rows of what stopped and started pl
 test("a search narrows the rows to the server's answer in the sort, with the bulk bar over them and the tabs' counts", async () => {
   await searched("narrows", { status: 200, body: { tracks: [A, B], playlists: [] } });
   assertEquals(
-    [rows(), bulk()!.querySelector(".kicker")!.textContent, viewRoot.querySelector('[role="tab"] .n')!.textContent],
+    [rows(), bulk()!.querySelector(".kicker")!.textContent, viewRoot.querySelector(".seg button .n")!.textContent],
     [[["1", B], ["3", A]], "2 tracks match", "2"],
   );
   await cleared();
@@ -212,7 +212,7 @@ test("a grid tab draws its notes by the same rule as the Tracks tab: a failed se
   ]);
 });
 
-test("a grid tab drawn anew for a new catalogue keeps the page's scroll; a new search starts from where the page is", async () => {
+test("a grid tab keeps the page's scroll for a new catalogue: the grid and its cards stay, nothing is scrolled", async () => {
   await go("#/library/artists");
   const w = (globalThis as unknown as { window: { scrollY: number; scrollTo: (x: number, y: number) => void } }).window;
   const kept = w.scrollTo;
@@ -220,12 +220,12 @@ test("a grid tab drawn anew for a new catalogue keeps the page's scroll; a new s
   w.scrollTo = (_x, y) => void scrolls.push(y);
   try {
     w.scrollY = 900;
-    const grid = viewRoot.querySelector(".grid");
-    await catalogued([...FOUR, track("sha256:e", "Echo", 5)]);
-    const redrawn = [viewRoot.querySelector(".grid") !== grid, viewRoot.querySelectorAll(".grid .card").length, [...scrolls]];
-    scrolls.splice(0);
+    const grid = viewRoot.querySelector(".grid")!;
+    const card = grid.querySelector("a.card")!;
+    await catalogued([...FOUR, { ...track("sha256:e", "Echo", 5), artist: "Other" }]);
+    const same = [viewRoot.querySelector(".grid") === grid, grid.querySelector("a.card") === card, grid.querySelectorAll("a.card").map((c) => c.querySelector(".t")!.textContent)];
     await searched("gridscroll", { status: 200, body: { tracks: [A], playlists: [] } });
-    assertEquals([redrawn, scrolls], [[true, 1, [900]], []]);
+    assertEquals([same, viewRoot.querySelector(".grid") === grid, scrolls, w.scrollY], [[true, true, ["Artist", "Other"]], true, [], 900]);
   } finally {
     w.scrollTo = kept;
     w.scrollY = 0;
@@ -359,9 +359,41 @@ test("a mark repaints the row's heart in place: the same button, pressed", async
 test("the bulk bar acts on the narrowed rows, in the order they are drawn", async () => {
   await searched("bulk", { status: 200, body: { tracks: [A, D], playlists: [] } });
   node.answers["POST /api/queue"] = { status: 200, body: { queue: [D, A], previous: [] } };
-  // lists.js's queue buttons take their click as the `onclick` property, which the fake page doesn't dispatch to.
-  const queueLast = bulk()!.querySelectorAll("button").find((b) => b.textContent === "Queue last") as unknown as { onclick: () => void };
-  queueLast.onclick();
+  bulk()!.querySelectorAll("button").find((b) => b.textContent === "Queue last")!.click();
   await drawn();
   assertEquals(node.posts().map((s) => [s.path, s.body]), [["/api/queue", { action: "last", hashes: [D, A] }]]);
+});
+
+test("the bulk bar acts on the rows shown when it is pressed: a newer answer's, not the one it was drawn for", async () => {
+  await searched("bulknow", { status: 200, body: { tracks: [A, B, D], playlists: [] } });
+  const bar = bulk()!;
+  await searched("bulklater", { status: 200, body: { tracks: [B], playlists: [] } });
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [B], previous: [] } };
+  bulk()!.querySelectorAll("button").find((b) => b.textContent === "Queue next")!.click();
+  await drawn();
+  assertEquals([bulk() === bar, bulk()!.querySelector(".kicker")!.textContent, node.posts().map((s) => s.body)], [true, "1 track match", [{ action: "next", hashes: [B] }]]);
+});
+
+test("a bulk queue button shows it waits while its request is out, and a second press then sends nothing", async () => {
+  await searched("bulkbusy", { status: 200, body: { tracks: [A, C], playlists: [] } });
+  node.answers["POST /api/queue"] = { status: 200, body: { queue: [C, A], previous: [] } };
+  const replace = () => bulk()!.querySelectorAll("button").find((b) => b.textContent === "Replace queue")!;
+  replace().click();
+  doc.animate();
+  const waiting = [replace().getAttribute("aria-busy"), replace().getAttribute("aria-disabled")];
+  replace().click();
+  await drawn();
+  assertEquals([waiting, replace().getAttribute("aria-busy"), node.posts().map((s) => s.body)], [["true", "true"], null, [{ action: "replace", hashes: [C, A] }]]);
+});
+
+test("the bulk bar's Set energy opens its menu at its button, for the rows shown in their order, and sets their energy", async () => {
+  await searched("bulkenergy", { status: 200, body: { tracks: [D, B], playlists: [] } });
+  const button = bulk()!.querySelector('[data-menu="energy"]')!;
+  button.click();
+  doc.animate();
+  const items = doc.body.querySelectorAll('#overlays [role="menuitem"]');
+  node.answers["POST /api/energy"] = { status: 200, body: { changed: [], tracks: [] } };
+  items.find((b) => b.textContent.startsWith("Energy 5"))!.click();
+  await drawn();
+  assertEquals([button.getAttribute("aria-haspopup"), items.length > 9, node.posts().map((s) => [s.path, s.body])], ["menu", true, [["/api/energy", { hashes: [D, B], level: 5 }]]]);
 });

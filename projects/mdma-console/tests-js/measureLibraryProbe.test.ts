@@ -2,7 +2,7 @@
 // The library measurement's probe (measure/libraryProbe.ts) in the console's own page: core.js and
 // rowPane.ts's real pane (a root of trackListView.ts, windowed) on an in-memory page (fakeBrowser.ts, its
 // MutationObserver told of every change as a browser's is) behind a faked node, the gate and the
-// probe installed as the harness installs them. The library route here stands in for views.js
+// probe installed as the harness installs them. The library route here stands in for library.ts
 // viewLibrary's Tracks tab: rowPane.ts's pane of the sorted catalogue under a bar that answers all,
 // asked again on "tracks" and "sort", as narrowedView is. Time moves only by frames (measureFrames.ts), with
 // timeouts that run once their time has come, so a settle's 5 s is 500 frames.
@@ -71,7 +71,7 @@ lists.init();
 /**
  * A windowed list's stand-in (utsikt's, static/js/ui/windowed.ts): `rows` rows of ROW_PX each, the
  * page scrolling, and only the rows of the viewport and OVERSCAN_PX around it drawn, again on every
- * scroll. Null: the library's pane, as views.js draws it.
+ * scroll. Null: the library's pane, as library.ts draws it.
  */
 let windowedRows: number | null = null;
 const ROW_PX = 50;

@@ -1,5 +1,5 @@
 // A page's track list on utsikt (#274 S3, ADR-072): a root of the track list model (trackListView.ts)
-// under narrow.js's bar, for the library's Tracks tab (views.js), Marked, and the album, artist and
+// under narrow.js's bar, for the library's Tracks tab (library.ts), Marked, and the album, artist and
 // playlist pages (collections.js, playlist.js), and the workbench's two panes, whose owner
 // (workbenchRows.ts) mounts their roots (`mount`, mountOwned: an owner's state, actions and effects beside the
 // pane's), and whose library pane asks the bar its own way (`fetch`, `relative`). The page reaches an owned
@@ -20,10 +20,10 @@
 // The notes in the place of rows are drawn from the root's state by one rule (listNote): a failed search,
 // then the page's note for no tracks (its own: an album not found, an empty playlist, no music yet), then
 // nothing matching (the filters' own words for the answer when the page has them, `filtersNote`, else the
-// filters' note, or the page's words). What the page draws above the rows (the artist's
-// albums, the library's bulk bar) and beside them (a collection's header, from `onChange`) stays its DOM;
-// utsikt reads the list's place again after each draw of the root (v0.25.0), so a grid above that changes
-// height with the narrowing moves the window with it.
+// filters' note, or the page's words). What goes above the rows (the artist's albums, the library's bulk
+// bar: rowsAbove.ts) is drawn in the same root by its owner (PaneOwner.above, ADR-073), from the rows the
+// state shows, so a grid above that changes height with the narrowing moves the window in the same draw.
+// A collection's header beside them is still the page's DOM, from `onChange` (until #262 S5.4).
 import { type Dispatch, type Step } from "./ui/app.js";
 import { type Tagged, type View } from "./ui/view.js";
 import { FILTERS_EMPTY_NOTE, note, type NoteLink, searchFailedWords } from "./listViews.js";
@@ -150,14 +150,17 @@ export interface PaneRoot<X = never> {
 export type PaneMount<X = never> = (box: HTMLElement, source: Source, none: Note, kind: ListKind, world: ListWorld) => PaneRoot<X>;
 
 /**
- * An owner of a pane's root (workbenchRows.ts): its state, the pane's with its own fields (`init`), its update of
- * its own actions (`X`), which hands the pane's to `update`, and its effect runner (`run`), which gives back the
- * list's effects.
+ * An owner of a pane's root (workbenchRows.ts, rowsAbove.ts): its state, the pane's with its own fields (`init`),
+ * its update of its own actions (`X`), which hands the pane's to `update`, and its effect runner (`run`), which
+ * gives back the list's effects; `box` is the root's host, to find a button a menu opens at. `above` is what it
+ * draws above the rows, in the same root (ADR-073: what depends on the rows shown, or changes height right above
+ * a windowed list, is drawn in the list's root): an element keyed apart from the rows, or null.
  */
-export interface PaneOwner<S extends State, X, E> {
+export interface PaneOwner<S extends State, X extends Tagged, E> {
   readonly init: (state: State) => S;
   readonly update: (state: S, action: Action | X) => Step<S, E>;
-  readonly run: (effect: E, act: (action: Action | X) => void) => ListEffect<Action | X> | null;
+  readonly run: (effect: E, act: (action: Action | X) => void, box: HTMLElement) => ListEffect<Action | X> | null;
+  readonly above?: (state: S) => View<Action | X> | null;
 }
 
 /** Runs a pane's root on `box` for its owner: the one place a pane's root is made, for the pane's own (mountPane) and its owners'. */
@@ -170,7 +173,30 @@ export function mountOwned<S extends State, X extends Tagged, E>(
   owner: PaneOwner<S, X, E>,
 ): PaneRoot<X> {
   const init: Step<S, E> = { state: owner.init(initial(source, none, keptWidths(kind.listId), kind, world.remPx()).state), effects: [] };
-  return mountList<S, Action | X, E>(box, { init, update: owner.update, view: paneView<X> }, world, owner.run);
+  const above = owner.above;
+  const view = above
+    ? (s: S): View<Action | X>[] => {
+      const over = above(s);
+      return over ? [over, ...paneView<X>(s)] : paneView<X>(s);
+    }
+    : paneView<X>;
+  return mountList<S, Action | X, E>(box, { init, update: owner.update, view }, world, (effect, act) => owner.run(effect, act, box));
+}
+
+/**
+ * The tracks `s` shows, in the order drawn: every item's track while nothing narrows, else those the narrowing
+ * leaves (State.matches). A placeholder line has no track and is left out. What an owner's buttons above the
+ * rows act on, and what its view counts.
+ */
+export function shownTracks(s: State): readonly ApiTrack[] {
+  const ats = s.matches ?? s.items.map((_, at) => at);
+  const out: ApiTrack[] = [];
+  for (const at of ats) {
+    const item = s.items[at];
+    const t = typeof item === "string" ? s.tracks.get(item) : undefined;
+    if (t) out.push(t);
+  }
+  return out;
 }
 
 /** The pane's own root, with no owner: every effect is the list's. */
@@ -240,8 +266,7 @@ export interface PaneOptions<T extends PaneTrack> {
   readonly rows: PaneRows<T>;
   /** The notes when the page has no items, and when the words match none. */
   readonly empty: { readonly missing: () => Note; readonly none: Note };
-  /** What goes between the bar and the rows while some are shown, from the rows shown and whether they are narrowed: a node, or null. */
-  readonly above?: (rows: readonly T[], narrowed: boolean) => HTMLElement | null;
+  /** Told what the pane shows (a collection's header, until #262 S5.4 draws it in the root through PaneOwner.above). */
   readonly onChange?: (told: Told<T>) => void;
   /** The set of hashes in the bar's answer, when its lookup answers more than the set (the library's matchLibrary). */
   readonly setOf?: (data: unknown) => ReadonlySet<string>;
@@ -319,9 +344,7 @@ export function rowPane<T extends PaneTrack, X>(o: PaneOptions<T> & Partial<Owne
 function paneOf<T extends PaneTrack, X>(o: PaneOptions<T>, mount: PaneMount<X>, view: () => Bar): Pane<T, X> {
   if ((o.kind.order.kind === "sorted") !== (o.rows.order === "sorted")) throw new Error("track list " + o.kind.listId + ": its kind's order is not its rows'");
   const rows = o.rows;
-  const above = h("div");
   const box = h("div");
-  const el = h("div", {}, [above, box]);
   let root: PaneRoot<X> | null = null;
   /** The page's tracks as last read, in the order drawn (own order), and the items. */
   let own: readonly T[] = [];
@@ -354,14 +377,11 @@ function paneOf<T extends PaneTrack, X>(o: PaneOptions<T>, mount: PaneMount<X>, 
     const now = { items, narrow, narrowed: narrowedBy && !failed };
     if (!fresh && said && said.items === items && said.narrow === narrow && said.narrowed === now.narrowed) return;
     said = now;
-    if (!o.above && !o.onChange) return;
+    if (!o.onChange) return;
     const shown = shownItems(items, narrow);
     const all = items.map((_, at) => trackAt(at));
-    const showing = shown ? shown.map((at) => all[at]!) : all;
-    const node = o.above && showing.length ? o.above(showing, now.narrowed) : null;
-    above.replaceChildren(...(node ? [node] : []));
-    told = { all, rows: showing, narrowed: now.narrowed, failed };
-    o.onChange?.(told);
+    told = { all, rows: shown ? shown.map((at) => all[at]!) : all, narrowed: now.narrowed, failed };
+    o.onChange(told);
   }
 
   function answer(state: unknown, ctx: AnswerCtx): void {
@@ -401,7 +421,7 @@ function paneOf<T extends PaneTrack, X>(o: PaneOptions<T>, mount: PaneMount<X>, 
   ];
 
   return {
-    el,
+    el: box,
     answer,
     reread() {
       read();

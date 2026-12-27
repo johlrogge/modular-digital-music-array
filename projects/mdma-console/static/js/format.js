@@ -98,6 +98,16 @@ export function greeting(hour) {
   return "Good evening";
 }
 
+/**
+ * How many ms from `now` to the next hour's turn on the local clock (the greeting's next chance to change).
+ * @param {Date} now
+ */
+export function untilNextHour(now) {
+  const next = new Date(now.getTime());
+  next.setHours(now.getHours() + 1, 0, 0, 0);
+  return next.getTime() - now.getTime();
+}
+
 /** @type {Record<string, string>} */
 const PHASES = { fetching: "Fetching", matching: "Matching", syncing: "Downloading", rematching: "Matching", merging: "Merging" };
 

@@ -1,8 +1,8 @@
 // The library's Tracks tab on utsikt (#274 S3.3, ADR-072): `#/library/tracks`, which is also the search
-// (Home's search opens it narrowed). A pane of rowPane.ts under the library's own bar (views.js): the
+// (Home's search opens it narrowed). A pane of rowPane.ts under the library's own bar (library.ts): the
 // whole catalogue in the store's sort, windowed in the page that scrolls, with a header whose labels sort
-// it, and the bulk bar above the rows while narrowed. What is the page's stays views.js's DOM: the tabs,
-// the narrowing bar (narrow.js), the bulk bar and the grid tabs. Here: what the tab is, and its notes.
+// it, and the bulk bar above the rows while narrowed (rowsAbove.ts, in the pane's root). The page's tabs, bar and
+// grid tabs are library.ts's. Here: what the tab is, and its notes.
 import { listNote, type Notes, type Shown } from "./rowPane.js";
 import { type ListKind, pageKind } from "./trackListView.js";
 
@@ -21,7 +21,7 @@ export const LIBRARY_NOTES: Notes = Object.freeze({ missing: NO_MUSIC_NOTE, none
 export const LIBRARY_KIND: ListKind = pageKind(LIBRARY_ID, "artist", "none", { kind: "sorted" });
 
 /**
- * The note a library tab (the Tracks tab's rows, or views.js's grids) shows in the place of what it shows
+ * The note a library tab (the Tracks tab's rows, or library.ts's grids) shows in the place of what it shows
  * none of, as [title, text]; null while it shows some: rowPane.ts listNote with the library's notes.
  */
 export const libraryNote = (t: Shown) => listNote(t, LIBRARY_NOTES);
