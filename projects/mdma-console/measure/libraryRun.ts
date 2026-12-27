@@ -111,13 +111,16 @@ function bounded(env: LibraryEnv, d: LibraryDriver): LibraryDriver {
   };
 }
 
+/** Why production is refused (refusals.ts productionRefusal). */
+const PRODUCTION_WHY = "the library measurement writes mark facts for good, so it runs only on a test node such as mdma-stage2.local";
+
 const tracksOf = (at: Reached) => getJson<ApiTrack[]>(at, "/api/tracks");
 const player = (at: Reached) => getJson<PlayerAnswer>(at, "/api/player");
 const liked = (t: ApiTrack | undefined) => !!t && (t.marks ?? []).includes(MARK);
 
 /** Measure `env.node`'s library: the result, or a throw after the marks were put back (or after saying they could not be). */
 export async function measureLibrary(env: LibraryEnv): Promise<LibraryResult | null> {
-  const production = productionRefusal(env.node, env.address, env.productionNames);
+  const production = productionRefusal(env.node, env.address, env.productionNames, PRODUCTION_WHY);
   if (production) throw new Error("not measuring on " + env.node + ": " + production);
   const at: Reached = { ...env, origin: await env.connect() };
   const before = await player(at);

@@ -39,10 +39,11 @@ const normalise = (n: string) => n.toLowerCase().replace(/\.$/, "").replace(/\.l
 
 /**
  * Why the harness refuses `node`, reached at `address` (node-address.sh's), or null: either is one
- * of the production `names`, as check-host.sh finds them. No flag lets it through: the library
- * harness writes mark facts to the node's log for good.
+ * of the production `names`, as check-host.sh finds them; `why` says what the harness would do
+ * there. No flag lets it through: the library harness writes mark facts to the node's log for good,
+ * and the workbench's is a test node's measurement even though it writes nothing.
  */
-export function productionRefusal(node: string, address: string, names: readonly string[]): string | null {
+export function productionRefusal(node: string, address: string, names: readonly string[], why: string): string | null {
   const hit = [node, address].find((n) => names.includes(normalise(n)));
-  return hit === undefined ? null : node + " is production (" + hit + "): the library measurement writes mark facts for good, so it runs only on a test node such as mdma-stage2.local";
+  return hit === undefined ? null : node + " is production (" + hit + "): " + why;
 }

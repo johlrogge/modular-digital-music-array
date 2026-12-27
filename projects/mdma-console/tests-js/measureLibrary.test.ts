@@ -182,7 +182,7 @@ Deno.test("the real check-host.sh names mdma-johlyroger as production", async ()
 Deno.test("production is refused by its name or by its address, as check-host.sh compares them, and stage2 is not", () => {
   const names = ["mdma-johlyroger", "pi"];
   for (const [node, address] of [["mdma-johlyroger.local", "192.0.2.9"], ["MDMA-JOHLYROGER.local.", "192.0.2.9"], ["alias", "pi.local"], ["pi", "pi"]]) {
-    assertEquals(productionRefusal(node, address, names)?.startsWith(node + " is production"), true);
+    assertEquals(productionRefusal(node, address, names, "why")?.startsWith(node + " is production"), true);
   }
-  assertEquals(productionRefusal("mdma-stage2.local", "192.0.2.7", names), null);
+  assertEquals(productionRefusal("mdma-stage2.local", "192.0.2.7", names, "why"), null);
 });

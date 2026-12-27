@@ -120,6 +120,20 @@ console-measure-library host label cpu="1": (_check-deploy-host "console-measure
 console-measure-library-compare a b:
     deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/library.ts compare {{quote(a)}} {{quote(b)}}
 
+# Measure the console's playlist workbench (#274 S4) on <host> in headless Chromium; `label` names the build deployed there.
+# Read-only: the playlist (60 and 1,000 lines over the node's tracks) is made up and served to this browser only, and
+# the catalogue is the node's own, then 1,000 and 10,000 made-up rows, as console-measure-library's (all labelled
+# synthetic in the JSON). Scenarios: first draw, a player event, a library scroll, library End, a cursor step (Down in
+# the playlist pane); no edit and no mark, so nothing is written on the node. Production is refused all the same, with
+# no override. `cpu`, samples: as console-measure-upnext.
+[group('test')]
+console-measure-workbench host label cpu="1": (_check-deploy-host "console-measure-workbench" host) (_console-measure "workbench" host label cpu)
+
+# Compare two workbench measurements (console-measure-workbench's JSON files): per catalogue, playlist and scenario, b's p95 over a's
+[group('test')]
+console-measure-workbench-compare a b:
+    deno run --config projects/mdma-console/deno.json --allow-read projects/mdma-console/measure/workbench.ts compare {{quote(a)}} {{quote(b)}}
+
 # Internal: run the console measurement `harness` (projects/mdma-console/measure/<harness>.ts) on <host>, after its guard.
 # The node is reached over plain HTTP at the address its ssh config gives (scripts/deploy/node-address.sh, resolved once,
 # here, and handed to the harness); Deno may speak only to that address and to Chromium's DevTools on 127.0.0.1, and read
