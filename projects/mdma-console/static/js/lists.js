@@ -6,9 +6,9 @@
 // exception is a preview row (the playlist workbench's), which can always go Back.
 // Play now is always offered (idle, playing, paused or previewing): a deliberate click on it plays,
 // the server cuts to the set and keeps Up next. Opening a row, a menu or a card never plays.
-import { setFocusHome, $$, goToItems, store, actions, queueBusy, setOf, enc, plural, openMenu, playlistHref, marksOf, keyText, api, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { $$, goToItems, store, actions, queueBusy, setOf, enc, plural, playlistHref, marksOf, keyText, api, call, loadCatalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
 import { toast } from "./toast.js";
-import { restoreTarget } from "./overlays.js";
+import { restoreTarget, setFocusHome, openMenu } from "./overlays.js";
 import { conflictCurrent } from "./errors.js";
 import { chord, noModifiers } from "./keys.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
@@ -459,5 +459,5 @@ export function anchorIn(opener, home) {
   };
 }
 
-/** anchorIn for an opener in a row: core.js openMenu asks it. */
+/** anchorIn for an opener in a row: overlays.ts openMenu asks it. */
 export const rowAnchor = (opener) => anchorIn(opener, rowHome(opener));

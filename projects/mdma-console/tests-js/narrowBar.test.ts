@@ -29,6 +29,7 @@ sessionStorage.setItem("mdma-f.v3", JSON.stringify({ kept: { mark: "fire" } }));
 const KEYS = [{ musical: "A minor", camelot: "8A", open_key: "1m", note: "A", mode: "min" }];
 const node = fakeNode({ "GET /api/keys?v=wheel": { status: 200, body: KEYS } });
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const narrow = await import("../static/js/narrow.js");
 const bar = await import("../static/js/narrowBar.ts");
 const { relativeChips } = await import("../static/js/relativeLogic.js");
@@ -105,7 +106,7 @@ async function changesDuring(fn: () => void | Promise<void>): Promise<number> {
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
     for (const v of views.splice(0)) v.dispose();
-    core.closeMenu();
+    layer.closeMenu();
     viewRoot.replaceChildren();
     doc.recorders.clear();
     for (const key of ["t", "other"]) {

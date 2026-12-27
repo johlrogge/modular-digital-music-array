@@ -31,6 +31,7 @@ let hash = "#/library/albums";
 
 const node = fakeNode({});
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
@@ -148,7 +149,7 @@ function changesDuring(fn: () => void): number {
 /** Each test starts on a fresh `#/library/albums`: the four tracks and two playlists, nothing narrowed, the player idle. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     doc.recorders.clear();
     store.nb.lib = "";
     store.f.lib = {};

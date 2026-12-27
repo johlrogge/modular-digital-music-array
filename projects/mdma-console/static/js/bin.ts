@@ -12,7 +12,8 @@ import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { api, confirmDlg, enc, loadPlaylists } from "./core.js";
+import { api, enc, loadPlaylists } from "./core.js";
+import { confirmDlg } from "./overlays.js";
 import { NAME_HINT, NAME_PATTERN } from "./askText.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
@@ -505,7 +506,7 @@ export function view(state: State): View<Action>[] {
 export interface World extends RootWorld {
   /** A toast. */
   readonly say: (text: string) => void;
-  /** Asks `title` with `text`, and calls `yes` on `ok`: core.js's confirmDlg. */
+  /** Asks `title` with `text`, and calls `yes` on `ok`: overlays.ts confirmDlg. */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown) => unknown;
   /** Reads the catalogue and the playlists again, after a track came out of the bin or went. */
   readonly library: () => Promise<unknown>;

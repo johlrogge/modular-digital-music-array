@@ -7,7 +7,8 @@
 import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmtMs, remainingText } from "./format.js";
-import { $, $$, actions, artistHref, goToItems, keyText, marksOf, on, openMenu, paintToggle, refreshPlayer, reportFault, setText, store, typing } from "./core.js";
+import { $, $$, actions, artistHref, goToItems, keyText, marksOf, on, paintToggle, refreshPlayer, reportFault, setText, store, typing } from "./core.js";
+import { openMenu } from "./overlays.js";
 import { pageFrames } from "./pageFrames.js";
 import { startMarks } from "./playerMarks.js";
 import { noModifiers } from "./keys.js";

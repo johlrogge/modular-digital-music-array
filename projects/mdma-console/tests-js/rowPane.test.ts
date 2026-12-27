@@ -33,6 +33,7 @@ const held: string[] = [];
 const node = fakeNode({}, held);
 
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
@@ -123,7 +124,7 @@ function recorded(): El[] {
 /** Each test starts with the four tracks, nothing narrowed, sorted by title, the player idle, on another page. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     held.splice(0);
     for (const key of ["GET /api/bandcamp/playlist-links", "GET /api/bandcamp/playlist-sync", "GET /api/bandcamp/playlists"]) delete node.answers[key];
     doc.recorders.clear();

@@ -107,6 +107,7 @@ const node = fakeNode({
 });
 
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const narrow = await import("../static/js/narrow.js");
@@ -185,7 +186,7 @@ const picker = () => tl().querySelector("select.tl-profile");
 /** Each test opens the workbench of PLAYLIST with nothing narrowed and nothing playing, the catalogue sorted by title. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     doc.recorders.clear();
     for (const k of ["workbench-lib", "workbench-pl"]) {
       store.nb[k] = "";
@@ -813,7 +814,7 @@ test("while the playlist pane is narrowed nothing reorders: the hint shows, Alt+
   const e = key("ArrowDown", { altKey: true });
   await openMenu(plRow(A));
   const moves = [menuItem("Move down (Alt+↓)"), menuItem("Remove from playlist (Del)") !== null];
-  core.closeMenu();
+  layer.closeMenu();
   assertEquals([before, hint.hidden, e.defaultPrevented, edits(), moves], [true, false, false, [], [null, true]]);
   assertEquals(plPane().querySelectorAll(".handle").map((h) => [h.classList.contains("off"), h.getAttribute("title")]), [[true, "Reordering is off while filtered"], [true, "Reordering is off while filtered"]]);
   await searched("workbench-pl", "", null);

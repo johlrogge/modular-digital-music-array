@@ -19,6 +19,7 @@ doc.body.append(
 
 // Imported once the page is there, and wired as app.js wires it.
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
@@ -45,7 +46,7 @@ function queued(hashes: string[]): void {
  * tests use let go of, a mouse press in the list (ends a settling swipe or drag), the player idle.
  */
 function fresh(): void {
-  core.closeMenu();
+  layer.closeMenu();
   (core.store.player as { state: string }).state = "idle";
   core.emit("player");
   queued([]); // what a test wrote on a row's nodes goes with them: a row nothing changed in is not drawn again
@@ -168,7 +169,7 @@ test("a row's menu opening draws that row alone, and its close draws it again", 
   clickedWithMouse(rowAt(1)!.querySelector(MENU_BUTTON)!);
   doc.animate();
   const opened = [rowAt(1)!.classList.contains("sel"), first!.textContent, last!.textContent];
-  core.closeMenu();
+  layer.closeMenu();
   doc.animate();
   assertEquals(
     [opened, rowAt(1)!.classList.contains("sel"), first!.textContent, last!.textContent],
@@ -195,7 +196,7 @@ test("a row's open menu stays anchored, and keeps the focus, while each event dr
       [event, "Song b, " + event, true, true, true, true],
     );
   }
-  core.closeMenu();
+  layer.closeMenu();
   doc.animate();
   assertEquals([rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening"), rowAt(1)!.classList.contains("sel")], [false, false]);
 });
@@ -401,7 +402,7 @@ test("a compact panel places the menu at the row, and a wide one at the more but
   clickedWithMouse(rowAt(1)!);
   doc.animate();
   assertEquals([rowAt(1)!.classList.contains("opening"), rowAt(1)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, false]);
-  core.closeMenu();
+  layer.closeMenu();
   doc.resize(list, { width: 0, height: 0 });
   doc.animate();
   assertEquals([panel.querySelector(".tlist")!.classList.contains("compact"), rowAt(1)!.classList.contains("opening")], [false, false]);
@@ -430,7 +431,7 @@ function menuLabels(at: number): string[] {
   clickedWithMouse(rowAt(at)!.querySelector(MENU_BUTTON)!);
   doc.animate();
   const labels = doc.querySelector("#menu")!.querySelectorAll("button").map((b) => b.textContent);
-  core.closeMenu();
+  layer.closeMenu();
   doc.animate();
   return labels;
 }
@@ -530,7 +531,7 @@ test("a short swipe snaps back, and the click after it does not open the menu; t
     row.click();
     doc.animate();
     assertEquals(doc.querySelector("#menu") !== null, true);
-    core.closeMenu();
+    layer.closeMenu();
     doc.animate();
   });
 });
@@ -580,7 +581,7 @@ test("a mouse starts no swipe, and a tap on a row's button, drifting within the 
     more.click();
     doc.animate();
     assertEquals([edits(node), swipeOf(1), doc.querySelector("#menu") !== null], [[], ["", "swipe left", false], true]);
-    core.closeMenu();
+    layer.closeMenu();
     doc.animate();
   });
 });
@@ -751,7 +752,7 @@ test("a submenu from a row's menu (Set energy) stays anchored at the row across 
       doc.mutated();
       assertEquals([event, doc.querySelector("#menu") === menu, marked()], [event, true, [true, true, true]]);
     }
-    core.closeMenu();
+    layer.closeMenu();
     doc.animate();
     assertEquals([marked(), writes], [[true, false, false], []]);
   } finally {
@@ -776,7 +777,7 @@ test("a mouse press after a touch swipe ends it: the click opens the menu, a mou
     doc.animate();
     await settle();
     assertEquals([edits(node), captured, doc.querySelector("#menu") !== null], [[], [null, null], true]);
-    core.closeMenu();
+    layer.closeMenu();
     doc.animate();
   });
 });
@@ -923,6 +924,6 @@ test("a menu opened before the draw catches up opens at the track's row, found b
   doc.animate();
   const menu = doc.querySelector("#menu");
   assertEquals([menu !== null, menu?.querySelector(".t")?.textContent, rowAt(2)!.dataset.mid, rowAt(2)!.querySelector(MENU_BUTTON)!.classList.contains("opening")], [true, "Song b", B, true]);
-  core.closeMenu();
+  layer.closeMenu();
   doc.animate();
 });

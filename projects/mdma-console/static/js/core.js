@@ -33,7 +33,7 @@ import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
 import { debounce, requestGuard, sequence } from "./flow.js";
-import { overlaysLayer } from "./overlays.js";
+import { init as initOverlays } from "./overlays.js";
 import { pageFrames } from "./pageFrames.js";
 import { init as initToast, toast } from "./toast.js";
 
@@ -214,7 +214,7 @@ export const goToItems = (track) => [
   ...(track.artist ? [["user", "Go to artist", () => (location.hash = artistHref(track.artist))]] : []),
 ];
 
-/* ============================================================ faults + confirm */
+/* ============================================================ faults */
 
 /** What a page on utsikt does with what its loop threw: log it and say the page may be out of date. */
 export function reportFault(error) {
@@ -228,80 +228,11 @@ export function reportFault(error) {
  */
 export const call = (what, perform, opts) => callOr(toast, what, perform, opts);
 
-let overlays = null; // overlays.ts on #overlays, from init()
-
-/**
- * Modal confirm, on top of any open one (each is answered on its own). Runs `fn` only on the OK
- * button. opts.onCancel runs when it closes any other way; opts.destructive: false drops the OK
- * button's warning colour (default: it keeps it). The focus goes back to the opener on close.
- */
-export function confirmDlg(title, text, ok, fn, opts = {}) {
-  const opener = document.activeElement;
-  overlays.ask({
-    title,
-    text,
-    ok,
-    destructive: opts.destructive !== false,
-    yes: fn,
-    no: opts.onCancel || null,
-    back: opener ? { opener, home: homeOf(opener) } : null,
-  });
-}
-
-/* ============================================================ action menu */
-
-let homeOf = () => () => null; // lists.js: the row an opener is in is the keyboard focus unit, and its home
-let anchorOf = (anchor) => () => (anchor.isConnected ? anchor : null); // lists.js: a row's anchor follows the row
-
-/**
- * lists.js says what an opener's home is: `home(opener)` returns a function giving the row the opener is in (or
- * the one that replaced it), or null; and `follow(anchor)` one giving the anchor, or what replaced it, or null.
- */
-export const setFocusHome = (home, follow) => {
-  homeOf = home;
-  anchorOf = follow;
-};
-
-/**
- * Open the action menu (#menu, drawn by overlays.ts) in place of any open one: a bottom sheet on
- * phones, from 600px up placed by the CSS next to `anchor`, which has the class `opening` while it
- * is open (anchor may be null: then it stays where the CSS puts it). items: [icon, label, fn, cls?,
- * disabled?, busy?] (icon may be null; a disabled item is shown dimmed and does nothing; a busy one
- * is waiting for its request, aria-busy) or the string "-" for a separator. head: [title,
- * subtitle?]. The first enabled item gets the focus (the menu itself when none is enabled).
- * opts.onClose runs once when the menu closes, however it closes; on a choice the focus goes back
- * to the opener's home first, then onClose runs, then the item's fn. When a redraw replaces
- * `anchor`, the menu moves to what is in its place, and closes when nothing is. opts.drawsMark: the
- * anchor draws `opening` itself (an utsikt view, from its state), and the layer leaves its class alone.
- */
-export function openMenu(anchor, items, head, opts = {}) {
-  const opener = anchor || document.activeElement;
-  overlays.menu({
-    head: head || null,
-    entries: items.map((it) =>
-      it === "-" ? it : { icon: it[0] || null, label: it[1], fn: it[2], cls: it[3] || null, disabled: !!it[4], busy: !!it[5] },
-    ),
-    onClose: opts.onClose || null,
-    back: opener ? { opener, home: homeOf(opener) } : null,
-    anchor: anchor || null,
-    follow: anchor ? anchorOf(anchor) : null,
-    drawsMark: !!opts.drawsMark,
-  });
-}
-
-/** Close the open menu, if any. */
-export const closeMenu = () => overlays.closeMenu();
-
-/**
- * Open a sheet (overlays.ts SheetAsk: a modal with a state of its own, as narrow.js's filters sheet) in
- * place of any open one, under every confirm and menu. Returns { tell(msg), isOpen() } for that sheet.
- */
-export const openSheet = (sheet) => overlays.sheet(sheet);
-
 /* ============================================================ init */
 
 /**
- * Read the key notation and start the toast and the overlay layer (the confirms and the menu). app.js calls it
+ * Read the key notation and start the toast and the overlay layer (overlays.ts: the confirms, the menu and
+ * the sheet). app.js calls it
  * first, before every feature module's init(): the layer's capture-phase Esc handler must be the
  * first one registered, so that Esc closes the topmost overlay (the menu, then the top confirm, then
  * the sheet) and the player behind it stays.
@@ -309,17 +240,7 @@ export const openSheet = (sheet) => overlays.sheet(sheet);
 export function init() {
   keyNotation = keyNotationPref.read();
   initToast();
-  overlays =overlaysLayer($("#overlays"), {
-    doc: document,
-    body: document.body,
-    frames: pageFrames,
-    report: reportFault,
-    watch: (changed) => {
-      const seen = new MutationObserver(changed);
-      seen.observe(document.body, { childList: true, subtree: true });
-      return () => seen.disconnect();
-    },
-  });
+  initOverlays(pageFrames, reportFault);
 }
 
 /* ============================================================ API client */

@@ -10,7 +10,8 @@
 // store.nb, store.f and store.sort persist in sessionStorage (so they are gone when the tab
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
 // "sort"; typing only asks that view's bar again.
-import { h, store, api, emit, on, openMenu, openSheet, keyText, reportFault } from "./core.js";
+import { h, store, api, emit, on, keyText, reportFault } from "./core.js";
+import { openMenu, openSheet } from "./overlays.js";
 import { toast } from "./toast.js";
 import { renderRoute } from "./router.js";
 import { filterGroups, LIKED, RANGES, rangeOn, bpmParam, migrateBpmRange, keyFromCursor, anyFromCursor, emptyFilters, filterReach, parseKeyFilter } from "./logic.js";

@@ -11,7 +11,8 @@ import { type Step } from "./ui/app.js";
 import { type HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
-import { api, confirmDlg } from "./core.js";
+import { api } from "./core.js";
+import { confirmDlg } from "./overlays.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { type Failure, reason } from "./errors.js";
@@ -347,7 +348,7 @@ export function view(s: State): View<Action>[] {
 export interface World extends RootWorld {
   /** A toast; `warn` when something was left undone. */
   readonly say: (text: string, warn: boolean) => void;
-  /** Asks `title` with `text`: `yes` on `ok`, `no` on any other close (core.js's confirmDlg, through overlays.ts). */
+  /** Asks `title` with `text`: `yes` on `ok`, `no` on any other close (overlays.ts confirmDlg). */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown, no: () => unknown) => unknown;
 }
 

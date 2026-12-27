@@ -9,7 +9,8 @@
 // (workbench.js), which uses the server's edit routes (ADR-027 §9). A playlist linked to Bandcamp
 // shows a badge and a Sync button (ADR-032): the sync is a job the page starts and polls, and its
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
-import { store, api, call, enc, plural, playlistHref, loadPlaylists, ofPlaylist, setOf, openMenu, closeMenu, revertPlaylist } from "./core.js";
+import { store, api, call, enc, plural, playlistHref, loadPlaylists, ofPlaylist, setOf, revertPlaylist } from "./core.js";
+import { openMenu, closeMenu } from "./overlays.js";
 import { askName, askSlot, askText } from "./askText.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";

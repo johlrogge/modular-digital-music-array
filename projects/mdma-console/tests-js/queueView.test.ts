@@ -32,6 +32,7 @@ const node = fakeNode({ [HISTORY]: plays, [EDIT]: { status: 200, body: { queue: 
 
 // Imported once the page is there, and wired as app.js wires it.
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const queue = await import("../static/js/queue.js");
@@ -95,7 +96,7 @@ async function narrowedTo(text: string, matched: string[]): Promise<void> {
 /** Each test starts on a fresh `#/queue`: nothing narrowed, no menu, the player idle, nothing sent. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     narrowing.queue = "";
     (core.store.player as { state: string; now: string | null }).state = "idle";
     (core.store.player as { now: string | null }).now = null;
@@ -230,7 +231,7 @@ test("narrowed, the view draws only the matching rows with the filter bar, offer
   const menu = doc.querySelector("#menu")!;
   const opened = [menu.querySelector(".t")?.textContent, rowAt(2).querySelector('button[aria-haspopup="menu"]')!.classList.contains("opening")];
   const labels = menu.querySelectorAll("button").map((b) => b.textContent).filter((t) => /Up next|Move to next|Move (up|down)/.test(t!)); // the Up next moves, not the track's own items
-  core.closeMenu();
+  layer.closeMenu();
   doc.animate();
   assertEquals(
     [rows(), bar.querySelector(".msg")!.textContent, rowAt(0).closest("li")!.querySelector(".handle")!.classList.contains("off"), opened, labels],

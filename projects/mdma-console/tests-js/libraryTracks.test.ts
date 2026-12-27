@@ -31,6 +31,7 @@ const A = "sha256:a", B = "sha256:b", C = "sha256:c", D = "sha256:d";
 const node = fakeNode({});
 
 const core = await import("../static/js/core.js");
+const layer = await import("../static/js/overlays.ts");
 const router = await import("../static/js/router.js");
 const lists = await import("../static/js/lists.js");
 const views = await import("../static/js/views.js");
@@ -108,7 +109,7 @@ async function cleared(): Promise<void> {
 /** Each test starts on a fresh `#/library/tracks`: the four tracks, nothing narrowed, newest first, the player idle. */
 function test(name: string, fn: () => void | Promise<void>): void {
   Deno.test(name, async () => {
-    core.closeMenu();
+    layer.closeMenu();
     store.nb.lib = "";
     store.f.lib = {}; // every filter at its default (narrow.js filtersOf)
     store.sort = { by: "added", dir: "desc" };
