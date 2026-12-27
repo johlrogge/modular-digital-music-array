@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 roadmap: library
 ---
 
@@ -10,3 +10,5 @@ A beta tester uploads a batch of AIFFs and waits about a minute per track (Joaki
 Proposed: a node setting, "store lossless files as uploaded / compressed to FLAC", on Settings > Add music; later, the console shows what compressing would save once the disk fills past a threshold, and compressing becomes a user action (ADR-051). A new ADR-074 amends ADR-037 decision 1.
 
 Done when, with the setting on "as uploaded", a batch of 5 AIFFs on stage2 is listed within about a second each, with no encode in the phase log; and "compressed" behaves as today.
+
+Joakim decided (Ludwig 1479): build slice 1 (the switch) with the recommended defaults: "as uploaded" for new and existing nodes, existing FLACs stay, no per-run flag on `mdma upload`; the saving note (threshold 80 %) and the Compress button later. `dedup --deep` does not compress: "deduping is not the same as recompressing"; when duplicates differ in format, the FLAC copy may be preselected as the one to keep.
