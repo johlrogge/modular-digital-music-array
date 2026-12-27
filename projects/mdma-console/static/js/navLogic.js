@@ -146,6 +146,9 @@ export const homeDot = (activities) => activities.some((a) => a === "busy" || a 
  * @typedef {{ pkg: string, id: string, title: string, icon: string, after: string, pollS: number, state: "live" | "not_running", part: { status?: () => Promise<unknown>, action?: (actionId: string, lineKey: string, host?: any) => Promise<unknown> } | null, host: any, ext: any, href: string }} NavInfo
  */
 
+/** An entry's key, "pkg/id": the one way to name it. @param {{ pkg: string, id: string }} i */
+export const keyOf = (i) => i.pkg + "/" + i.id;
+
 /**
  * The nav contributions of the live and not running extensions, by package then id.
  * @param {any[]} exts the registry's entries
@@ -209,7 +212,7 @@ export function refreshNavOf(items, pkg) {
  * @param {{ notRunning?: boolean, current?: boolean }} [opts]
  */
 export function entryView(info, model, { notRunning = false, current = false } = {}) {
-  const base = { id: info.pkg + "/" + info.id, href: info.href, title: info.title, icon: info.icon, current };
+  const base = { id: keyOf(info), href: info.href, title: info.title, icon: info.icon, current };
   if (notRunning) {
     return { ...base, activity: /** @type {Activity} */ ("idle"), progress: undefined, notRunning: true, lines: [{ text: NOT_RUNNING, detail: "", activity: /** @type {Activity} */ ("idle"), progress: undefined, action: null, key: "", fid: "", busy: false }], more: 0, empty: "", description: info.title + ": " + NOT_RUNNING };
   }
@@ -315,7 +318,7 @@ export function reconcile(prev, infos) {
   const dispose = [];
   const wanted = new Set();
   for (const info of infos) {
-    const key = info.pkg + "/" + info.id;
+    const key = keyOf(info);
     wanted.add(key);
     const had = prev.get(key);
     if (had && had.info.ext === info.ext && had.info.state === info.state && had.info.part === info.part) keep.push(info);
@@ -397,7 +400,7 @@ export function createNavEntry({ info, host, onChange, setTimer = (fn, ms) => se
         if (!running) return;
         fails++;
         if (fails !== MAX_FAILS) return;
-        console.error("nav status of " + info.pkg + "/" + info.id + " does not answer", e);
+        console.error("nav status of " + keyOf(info) + " does not answer", e);
         set(noAnswer());
         retune(MAX_POLL_S);
       },

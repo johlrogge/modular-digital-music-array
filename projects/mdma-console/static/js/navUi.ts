@@ -4,7 +4,6 @@
 // placement, the polling of one entry, the announcer's update); `startNav` follows the registry, polls
 // each entry and tells the roots, which draw what it has. utsikt keeps a node, and the focus on it, by
 // its key across a poll. Importing this does nothing: app.js calls init().
-import type { Step } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
@@ -25,6 +24,7 @@ import {
   homeDot,
   type NavInfo,
   type NavModel,
+  keyOf,
   navEntries,
   reconcile,
   refreshNavOf,
@@ -69,8 +69,6 @@ export interface Nav {
 }
 
 type Item = { info: NavInfo; entry: ReturnType<typeof createNavEntry> | null; model: NavModel | null };
-
-const keyOf = (i: { pkg: string; id: string }) => i.pkg + "/" + i.id;
 
 /** Follows the registry: new entries are made and polled at once, ones that went or changed are stopped. */
 export function startNav(world: World): Nav {
@@ -145,16 +143,10 @@ export function startNav(world: World): Nav {
   };
 }
 
-/** What an entries root hears: the entries as they are now, and a line button's press. */
-export type Action =
+/** What an entries root hears: the entries as they are now, and a line button's press (its own effect). */
+type Action =
   | { readonly type: "entries"; readonly entries: readonly Entry[] }
   | { readonly type: "act"; readonly id: string; readonly action: string; readonly key: string; readonly label: string };
-
-type Act = Extract<Action, { type: "act" }>;
-
-export function update(entries: readonly Entry[], a: Action): Step<readonly Entry[], Act> {
-  return a.type === "entries" ? { state: a.entries, effects: [] } : { state: entries, effects: [a] };
-}
 
 const v = viewsOf<Action>();
 
@@ -223,11 +215,15 @@ function entryNode(e: Entry, place: string): View<Action> {
 
 /** A root drawing `nav`'s entries through `draw` on `host`, until the returned function is called. */
 function entriesRoot(host: HostElement, nav: Nav, world: World, anchor: string | null, draw: (entries: readonly Entry[]) => View<Action>[]): () => void {
-  const root = mountRoot<readonly Entry[], Action, Act>(
+  const root = mountRoot<readonly Entry[], Action, Action>(
     host,
-    { init: { state: nav.entries(anchor), effects: [] }, update, view: draw },
+    {
+      init: { state: nav.entries(anchor), effects: [] },
+      update: (entries, a) => (a.type === "entries" ? { state: a.entries, effects: [] } : { state: entries, effects: [a] }),
+      view: draw,
+    },
     world,
-    (a) => nav.act(a.id, a.action, a.key, a.label),
+    (a) => void (a.type === "act" && nav.act(a.id, a.action, a.key, a.label)),
   );
   root.onStop(nav.changed(() => root.dispatch({ type: "entries", entries: nav.entries(anchor) })));
   return root.stop;
@@ -276,18 +272,14 @@ export function homeDotMark(host: HostElement, nav: Nav, world: World): () => vo
 
 /** The live region (`#nav-live`, a polite status): what the entries announce, through navLogic.js's announcer. */
 export function liveRegion(host: HostElement, nav: Nav, world: World): () => void {
-  // One wait at a time: a newer text's wait replaces the one before (whose text the update would drop).
-  let waiting = () => {};
+  // A wait that a newer text overtook comes back with an old `seq`, which the update drops; after the stop,
+  // utsikt drops it.
   const root = mountRoot<Announcer, AnnouncerAction, AnnouncerEffect>(
     host,
     { init: { state: SILENT, effects: [] }, update: announcer, view: (s) => (s.text ? [s.text] : []) },
     world,
-    (wait, act) => {
-      waiting();
-      waiting = world.later(wait.ms, () => act({ type: "shown", seq: wait.seq, text: wait.text }));
-    },
+    (wait, act) => void world.later(wait.ms, () => act({ type: "shown", seq: wait.seq, text: wait.text })),
   );
-  root.onStop(() => waiting());
   root.onStop(nav.said((text) => root.dispatch({ type: "say", text })));
   return root.stop;
 }

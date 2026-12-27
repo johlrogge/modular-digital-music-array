@@ -248,6 +248,31 @@ Deno.test("focus stays on an entry's line button and on its link across a poll t
   p.nav.stop();
 });
 
+Deno.test("a focused line button whose line goes: the focus moves to the next line's button, else the one before, else the entry's link", async () => {
+  const p = rig();
+  const rail = host(p.doc);
+  const stop = railEntries(as(rail), p.nav, p.world, "recordings");
+  const usb = p.ext("mdma-usb", "drives", "recordings");
+  const plugin = p.plugins.get("mdma-usb/drives")!;
+  const eject = (key: string) => ({ key, text: key, activity: "ok", action: { id: "eject", icon: "eject", label: "Eject " + key } });
+  const lines = (...keys: string[]) => void (plugin.status = { activity: "ok", lines: keys.map(eject) });
+  const focused = () => (p.doc.activeElement as El | null)?.getAttribute("aria-label") ?? (p.doc.activeElement as El | null)?.getAttribute("class");
+  lines("A", "B", "C");
+  await p.install([usb]);
+  rail.querySelectorAll("button.nav-act")[1]!.focus();
+  lines("A", "C");
+  await p.poll();
+  assertEquals(focused(), "Eject C");
+  lines("A");
+  await p.poll();
+  assertEquals(focused(), "Eject A");
+  lines();
+  await p.poll();
+  assertEquals([focused(), p.doc.activeElement === rail.querySelector("a.nav-link")], ["nav-link", true]);
+  stop();
+  p.nav.stop();
+});
+
 Deno.test("a line's button runs the plugin's action, busy until it settles, and asks the status again after", async () => {
   const p = rig();
   const rail = host(p.doc);
