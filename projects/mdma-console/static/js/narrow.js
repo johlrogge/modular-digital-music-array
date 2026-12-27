@@ -1,7 +1,7 @@
 // The narrowing of every narrowed view: narrowedView(), the controller each is built on, around the bar
 // (narrowBar.ts, an utsikt root: text field, Sort button, Filters button with a count badge, and
-// removable chips for the active filters); the filters sheet (#fsheet in app.html); sorting; the match
-// cache; and the persistence. Nothing is matched here or anywhere in the browser: text, BPM, energy, key
+// removable chips for the active filters); the filters sheet's opening and its effects (filtersSheet.ts,
+// drawn by the overlay layer); sorting; the match cache; and the persistence. Nothing is matched here or anywhere in the browser: text, BPM, energy, key
 // and added all go to the server (GET /api/library/match for the Library, GET /api/tracks/match for Up
 // next). See ADR 029.
 //
@@ -10,17 +10,17 @@
 // store.nb, store.f and store.sort persist in sessionStorage (so they are gone when the tab
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
 // "sort"; typing only asks that view's bar again.
-import { $, $$, h, store, api, emit, on, openMenu, toast, keyText, renderRoute, reportFault } from "./core.js";
-import { filterGroups, LIKED, markLabel, RANGES, rangeOn, bpmParam, BPM_PRESETS, BPM_DEFAULT_TOLERANCE, migrateBpmRange, FROM_CURSOR, bpmFromCursor, keyFromCursor, anyFromCursor, keyReach } from "./logic.js";
-import { relativeParams, sideOf, cursorSettings, fixedSettings, chooseSteps, keyPreview } from "./relativeLogic.js";
+import { h, store, api, emit, on, openMenu, openSheet, toast, keyText, renderRoute, reportFault } from "./core.js";
+import { filterGroups, LIKED, RANGES, rangeOn, bpmParam, migrateBpmRange, keyFromCursor, anyFromCursor, emptyFilters, filterReach, parseKeyFilter } from "./logic.js";
+import { relativeParams } from "./relativeLogic.js";
 import { failure, reason } from "./errors.js";
 import { debounce } from "./flow.js";
 import { safeStorage } from "./storage.js";
-import { pressOnly } from "./lists.js";
 import { FILTERS_EMPTY_NOTE, searchFailedWords } from "./listViews.js";
 import { mountRoot } from "./pageRoots.js";
 import { pageFrames } from "./pageFrames.js";
-import { ADDED, answerOf, clearChip, initial, NO_SIDES, update, view } from "./narrowBar.js";
+import { answerOf, clearChip, initial, NO_SIDES, update, view } from "./narrowBar.js";
+import { init as sheetInit, update as sheetUpdate, view as sheetView } from "./filtersSheet.js";
 
 /** Key of the Library view's narrowing state. */
 export const LIBRARY_KEY = "lib";
@@ -78,19 +78,10 @@ function persist() {
 
 /* ============================================================ filters model */
 
-export { ADDED };
-
 // The keys the filter sheet offers ([{ musical, camelot, open_key, note, mode }], chip order), asked
 // of the server once. The filter stores "<note> <mode>"; keyText says how a key is shown.
 let KEYS = [];
 let keysState = "idle"; // idle | asking | ready | failed
-
-/** The one format of a stored key filter: "<note> <mode>" ("A# min"), the note and mode of a /api/keys entry. */
-const keyFilter = (note, mode) => note + " " + mode;
-const parseKeyFilter = (s) => {
-  const [note, mode] = s.split(" ");
-  return { note, mode };
-};
 
 function loadKeys() {
   if (keysState === "asking" || keysState === "ready") return;
@@ -101,51 +92,36 @@ function loadKeys() {
       keysState = "ready";
       // Bars drawn before the answer show a placeholder for an active key: draw them again.
       if (Object.values(store.f).some((f) => f && f.key)) renderRoute();
-      if (draft && sheetOpen()) paintFilters();
+      openNow()?.tell({ type: "keys", keys: wheelKeys(), failed: false });
     },
     () => {
       keysState = "failed"; // asked again when the sheet next opens
-      if (draft && sheetOpen()) paintFilters();
+      openNow()?.tell({ type: "keys", keys: [], failed: true });
     },
   );
 }
 
 const keyFor = (note, mode) => KEYS.find((k) => k.note === note && k.mode === mode);
 
-// Which keys a reach includes, as the server says (GET /api/keys?reach=): key query -> Set of
-// camelot names, null while asked. Nothing about the wheel is worked out here.
+// Which keys a reach includes, as the server says (GET /api/keys?reach=): key query -> the camelot
+// names, null while asked. Nothing about the wheel is worked out here.
 const reachMarks = new Map();
-// What the relative filters last resolved to (and the neighbours it was about): the sheet's wheel previews it.
-let lastResolved = null;
-let lastSides = NO_SIDES;
 
-function loadReach(query) {
-  if (reachMarks.has(query)) return;
+/** Tells the sheet (`tell`, at once when known; else the open sheet at the answer) which keys the reach `query` includes. */
+function loadReach(query, tell) {
+  const known = reachMarks.get(query);
+  if (known) return tell({ type: "reach", query, included: known });
+  if (known === null) return; // asked already: its answer tells the open sheet
   reachMarks.set(query, null);
   api("/api/keys?v=wheel&reach=" + encodeURIComponent(query)).then(
     (keys) => {
-      reachMarks.set(query, new Set(keys.filter((k) => k.included).map((k) => k.camelot)));
-      if (draft && sheetOpen()) paintFilters();
+      const included = keys.filter((k) => k.included).map((k) => k.camelot);
+      reachMarks.set(query, included);
+      openNow()?.tell({ type: "reach", query, included });
     },
-    () => reachMarks.delete(query), // no highlight; asked again at the next paint
+    () => reachMarks.delete(query), // no highlight; asked again at the sheet's next change
   );
 }
-
-// bc, bt, bu: the tempo filter, a centre BPM and a tolerance around it in "bpm" or "%".
-// steps: how far round the key wheel mixes well (0 = the key alone), shape "straight" | "any" (any
-// path; only means something from 2 steps), jump: also the power jump (seven steps up).
-// braw: an old open-ended tempo range kept as the string it was sent as, until it is replaced.
-// bmode, kmode: "fixed", or "cursor" (the workbench library only): the tempo's centre / the key's centre
-// keys come from the neighbours of the playlist cursor, and bc / key are not used (ADR-062).
-// side: "both" | "before" | "after", which neighbour of the cursor the relative filters read (#214).
-// stepsBumped: switching the key to the cursor raised steps from 0 to 1; switching back undoes it.
-const emptyFilters = () => ({ bmode: "fixed", kmode: "fixed", side: "both", stepsBumped: false, bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
-
-/** The key query of filters `f` (their key and reach). */
-const reachOf = (f) => {
-  const { note, mode } = parseKeyFilter(f.key);
-  return keyReach(note, mode, f.steps, f.shape, f.jump);
-};
 
 /** A copy of the filters of view `key` (all off when it has none). Safe to hold and to edit. */
 export function filtersOf(key) {
@@ -173,7 +149,7 @@ export function matchQuery(f, text = "", near = undefined) {
   const bpm = bpmParam(f);
   if (bpm) p.set("bpm", bpm);
   for (const r of RANGES) if (rangeOn(f, r)) p.set(r.param, (f[r.lo] || r.floor) + ".." + (f[r.hi] || r.ceil));
-  if (f.key && !keyFromCursor(f)) p.set("key", reachOf(f));
+  if (f.key && !keyFromCursor(f)) p.set("key", filterReach(f));
   if (near) for (const [name, value] of relativeParams(f, near)) p.set(name, value);
   if (f.added !== "any") {
     const days = Number(f.added);
@@ -308,141 +284,56 @@ function sortLabel() {
 
 /* ============================================================ filters sheet */
 
-let draft = null;
-let sheetKey = null; // the view whose filters the sheet is editing
+// The open filters sheet (filtersSheet.ts, drawn by the overlay layer): the view it edits, and the
+// overlay layer's handle on it ({ tell, isOpen }).
+let sheet = null;
+let opened = 0; // counts the openings: each gives the sheet a new focus token
+// What each view's newest answer resolved the cursor's neighbours to (and the neighbours): the sheet's
+// wheel previews it, for the view it edits only.
+const resolvedOf = new Map();
 
-function openFilters(key) {
-  sheetKey = key;
-  draft = filtersOf(key);
+/** The keys of the wheel, named as the notation shows them now. */
+const wheelKeys = () => KEYS.map((k) => ({ note: k.note, mode: k.mode, camelot: k.camelot, name: keyText(k) }));
+
+/** The open sheet's handle, or null; with `key`, only when it edits that view's filters. */
+function openNow(key) {
+  if (!sheet || !sheet.handle.isOpen()) return null;
+  return key === undefined || sheet.key === key ? sheet.handle : null;
+}
+
+/** Opens the sheet on a draft of view `key`'s filters; `back` is where the focus goes when it closes (the Filters button). */
+function openFilters(key, back) {
   if (keysState === "failed") loadKeys();
-  paintFilters();
-  $("#fsheet").classList.add("open");
-  $("#f-scrim").classList.add("on");
-  $("#f-bc").focus({ preventScroll: true });
+  const { resolved, sides } = resolvedOf.get(key) ?? { resolved: null, sides: NO_SIDES };
+  const init = sheetInit({
+    key,
+    relative: key === WORKBENCH_LIB_KEY,
+    draft: filtersOf(key),
+    keys: wheelKeys(),
+    keysFailed: keysState === "failed",
+    marks: ["", LIKED, ...store.macros],
+    resolved,
+    sides,
+    opened: ++opened,
+  });
+  sheet = { key, handle: openSheet({ init, update: sheetUpdate, view: sheetView, run: runSheet, back }) };
 }
 
-const sheetOpen = () => $("#fsheet").classList.contains("open");
-
-function closeFilters() {
-  $("#fsheet").classList.remove("open");
-  $("#f-scrim").classList.remove("on");
-}
-
-function setValue(el, v) {
-  if (el.value !== v) el.value = v; // leave the caret alone while typing
-}
-
-/** The buttons of the sheet's group `id`: the one `isOn` says is pressed, and a press does `pick(button)` and paints again. */
-function pressGroup(id, isOn, pick) {
-  const buttons = $$(id + " button");
-  pressOnly(buttons, isOn);
-  for (const b of buttons) {
-    b.onclick = () => {
-      pick(b);
-      paintFilters();
-    };
+/** The sheet's effects: Show results keeps the draft for its view and asks it again; a reach is asked of the server. */
+function runSheet(effect, tell) {
+  switch (effect.type) {
+    case "apply":
+      store.f[effect.key] = effect.f;
+      persist();
+      return emit("filters", effect.key);
+    case "reach":
+      return loadReach(effect.query, tell);
   }
-}
-
-/** A chip of the sheet that is pressed when `on`; clicking it does `pick()` on the draft and paints again. */
-const toggleChip = (kids, on, pick, attrs = {}) =>
-  h("button", { ...attrs, class: "chip", "aria-pressed": String(on), onclick: () => (pick(), paintFilters()) }, kids);
-
-function paintFilters() {
-  for (const { lo, hi } of RANGES) {
-    setValue($("#f-" + lo), draft[lo]);
-    setValue($("#f-" + hi), draft[hi]);
-  }
-  // Fixed or From cursor for the tempo and the key, in the workbench library only (ADR-062 section 3.8).
-  // From cursor has no centre to type or pick: the neighbours of the cursor give it.
-  const relativeSheet = sheetKey === WORKBENCH_LIB_KEY;
-  const bpmCursor = relativeSheet && bpmFromCursor(draft);
-  const keyCursor = relativeSheet && keyFromCursor(draft);
-  for (const [id, dimension, cursor] of [["#f-bmode", "bpm", bpmCursor], ["#f-kmode", "key", keyCursor]]) {
-    $(id).hidden = !relativeSheet;
-    pressGroup(
-      id,
-      (b) => (b.dataset.mode === FROM_CURSOR) === cursor,
-      (b) => {
-        // A toggle, not a removal: Fixed keeps the centre typed or picked before.
-        if (b.dataset.mode === FROM_CURSOR) cursorSettings(draft, dimension);
-        else fixedSettings(draft, dimension);
-      },
-    );
-  }
-  // Which neighbour of the cursor counts, when any dimension takes its centre from it (#214).
-  $("#f-side-group").hidden = !(bpmCursor || keyCursor);
-  pressGroup("#f-side", (b) => b.dataset.side === sideOf(draft), (b) => (draft.side = b.dataset.side));
-  $("#f-bc-field").hidden = $("#f-bc-pm").hidden = bpmCursor;
-  $("#f-bpm-presets").hidden = bpmCursor;
-  const braw = $("#f-braw");
-  braw.hidden =!draft.braw || bpmCursor;
-  $("#f-braw-text").textContent = draft.braw ? "Saved range " + draft.braw + " BPM is still applied. " : "";
-  $("#f-braw-replace").onclick = () => ((draft.braw = ""), paintFilters(), $("#f-bc").focus());
-  setValue($("#f-bc"), draft.bc);
-  setValue($("#f-bt"), draft.bt);
-  pressGroup("#f-bu", (b) => b.dataset.unit === draft.bu, (b) => (draft.bu = b.dataset.unit));
-  $("#f-jump").checked = draft.jump;
-  pressGroup("#f-steps", (b) => Number(b.dataset.steps) === draft.steps, (b) => chooseSteps(draft, Number(b.dataset.steps)));
-  pressGroup("#f-shape", (b) => b.dataset.shape === draft.shape, (b) => (draft.shape = b.dataset.shape));
-  $$("#f-shape button").forEach((b) => (b.disabled = draft.steps < 2)); // the shapes are the same keys at one step
-  // From cursor previews the keys the reach covers around the neighbours' keys (the resolved centres); fixed, around the picked key.
-  const preview = keyCursor ? keyPreview(draft, lastResolved, lastSides) : null;
-  const reach = preview ? preview.query : draft.key && !keyCursor && (draft.steps || draft.jump) ? reachOf(draft) : null;
-  if (reach) loadReach(reach);
-  const included = reach && reachMarks.get(reach);
-
-  const pre = $("#f-bpm-presets");
-  pre.innerHTML = "";
-  for (const { name, bc, bt } of BPM_PRESETS) {
-    const on = draft.bc === bc && draft.bt === bt && draft.bu === "bpm";
-    pre.appendChild(
-      toggleChip([name + " ", h("span", { class: "num", text: bc + " ±" + bt })], on, () => {
-        draft.bc = on ? "" : bc;
-        draft.bt = on ? BPM_DEFAULT_TOLERANCE : bt;
-        draft.bu = "bpm";
-        draft.braw = "";
-      }),
-    );
-  }
-
-  const keys = $("#f-keys");
-  keys.innerHTML = "";
-  if (keysState === "failed") keys.appendChild(h("span", { class: "hint", text: "Keys unavailable" }));
-  if (preview && preview.note) keys.appendChild(h("span", { class: "hint", text: preview.note }));
-  for (const k of KEYS) { // the server's order: the minor row, then the major row, a relative pair per column
-    const val = keyFilter(k.note, k.mode); // what the filter stores and matchQuery turns into the key query, whatever is shown
-    const on = draft.key === val;
-    keys.appendChild(
-      toggleChip([keyText(k)], on, () => (draft.key = on ? "" : val), {
-        "aria-label": keyText(k),
-        "data-included": !!included && included.has(k.camelot),
-        "data-centre": !!preview && preview.centres.includes(k.camelot),
-        // From cursor the wheel only shows; the neighbours' keys are the centres.
-        disabled: keyCursor,
-      }),
-    );
-  }
-
-  const added = $("#f-added");
-  added.innerHTML = "";
-  for (const [val, label] of ADDED) added.appendChild(toggleChip([label], draft.added === val, () => (draft.added = val)));
-
-  const marks = $("#f-mark");
-  marks.innerHTML = "";
-  for (const m of ["", LIKED, ...store.macros]) marks.appendChild(toggleChip([m ? markLabel(m) : "Any"], draft.mark === m, () => (draft.mark = m)));
-
-  const analysis = $("#f-unanalysed");
-  analysis.innerHTML = "";
-  for (const [on, label] of [[false, "Any"], [true, "Unanalysed (no beat grid)"]]) analysis.appendChild(toggleChip([label], !!draft.unanalysed === on, () => (draft.unanalysed = on)));
 }
 
 /* ============================================================ init */
 
-/**
- * Restore the session's narrowing state, ask for the keys, subscribe the match cache and wire the
- * filter sheet. app.js calls it.
- */
+/** Restore the session's narrowing state, ask for the keys and subscribe the match cache. app.js calls it. */
 export function init() {
   restore();
   persist(); // writes the migrated Library filters under the new key
@@ -455,42 +346,6 @@ export function init() {
   on("playlists", () => {
     // The library answers carry playlist names, so they are stale; plain track answers stay.
     for (const url of [...cache.keys()]) if (url.startsWith(LIBRARY_MATCH.path)) cache.delete(url);
-  });
-  // A range with a cap (energy: 1 to 10) keeps what is typed inside its scale.
-  for (const { lo, hi, cap } of RANGES) {
-    for (const field of [lo, hi]) {
-      $("#f-" + field).addEventListener("input", (e) => {
-        const n = e.target.value.replace(/\D/g, "");
-        draft[field] = cap ? (+n ? String(Math.min(cap, n)) : "") : n;
-        paintFilters();
-      });
-    }
-  }
-  for (const field of ["bc", "bt"]) {
-    $("#f-" + field).addEventListener("input", (e) => {
-      draft[field] = e.target.value.replace(/[^\d.]/g, "");
-      draft.braw = ""; // typing a centre replaces the saved range
-      paintFilters();
-    });
-  }
-  $("#f-jump").addEventListener("change", (e) => {
-    draft.jump = e.target.checked;
-    paintFilters();
-  });
-  $("#f-scrim").addEventListener("click", closeFilters);
-  $("[data-close-filters]").addEventListener("click", closeFilters);
-  $("#f-reset").addEventListener("click", () => {
-    draft = emptyFilters();
-    paintFilters();
-  });
-  $("#f-apply").addEventListener("click", () => {
-    store.f[sheetKey] = draft;
-    persist();
-    closeFilters();
-    emit("filters", sheetKey);
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && sheetOpen()) closeFilters();
   });
 }
 
@@ -563,6 +418,11 @@ export function narrowedView(o) {
   const sides = () => (o.relative ? o.relative.sides() : NO_SIDES);
   /** What the bar shows beside the text and filters `f`, read now. */
   const told = (f) => ({ placeholder: val(o.placeholder) || "", hint: val(o.hint) || null, sort: o.sort ? sortLabel() : null, keyName: keyNameOf(f), sides: sides() });
+  /** The bar's Filters button while it is on the page: the sheet gives it the focus back. */
+  const badge = () => {
+    const b = el.querySelector(".filters-btn");
+    return b && b.isConnected ? b : null;
+  };
   /** The refreshes waiting for the newest answer to be drawn. */
   const waiting = [];
   const drawn = () => {
@@ -603,7 +463,7 @@ export function narrowedView(o) {
       case "sort-menu":
         return sortMenu(el.querySelector(".sort-btn"));
       case "filters":
-        return openFilters(o.key);
+        return openFilters(o.key, { opener: badge(), home: badge });
       case "clear":
         store.f[o.key] = clearChip(filtersOf(o.key), effect.id);
         persist();
@@ -611,9 +471,8 @@ export function narrowedView(o) {
       case "toast":
         return toast(failure("search", effect.error));
       case "answer":
-        lastResolved = effect.resolved;
-        lastSides = effect.sides;
-        if (draft && sheetOpen()) paintFilters(); // the wheel previews the cursor's keys live
+        resolvedOf.set(o.key, { resolved: effect.resolved, sides: effect.sides });
+        openNow(o.key)?.tell({ type: "resolved", resolved: effect.resolved, sides: effect.sides }); // the wheel previews the cursor's keys live
         try {
           o.render(effect.answer, effect.ctx);
         } catch (error) {

@@ -115,9 +115,6 @@ const workbench = await import("../static/js/workbench.js");
 const { placeholderTrack, trackTitle } = await import("../static/js/logic.js");
 const { emptyHint } = await import("../static/js/relativeLogic.js");
 core.init();
-// As app.js: narrow.js's filter sheet is given the fields it wires.
-for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
-doc.body.append(doc.el("button", { "data-close-filters": "" }), doc.el("div", { id: "fsheet" }));
 narrow.init();
 lists.init();
 player.init();
@@ -610,6 +607,58 @@ test("a relative filter asks with the cursor's neighbours, and asks again, debou
   } finally {
     g.setTimeout = kept;
   }
+});
+
+test("the library pane's Filters button opens the sheet with the key from the cursor: Show results asks with the cursor's neighbours, and the sheet opened again marks the keys they resolved to (#262 S5.3b)", async () => {
+  // The keys failed at init (no answer then): opening the sheet asks for them again.
+  const keys = [{ musical: "A minor", camelot: "8A", open_key: "1m", note: "A", mode: "min" }, { musical: "E minor", camelot: "9A", open_key: "2m", note: "E", mode: "min" }];
+  node.answers["GET /api/keys?v=wheel"] = { status: 200, body: keys };
+  node.answers["GET /api/keys?v=wheel&reach=" + encodeURIComponent("8A+-1")] = { status: 200, body: keys.map((k) => ({ ...k, included: true })) };
+  const path = "/api/library/match?" + narrow.matchQuery({ ...narrow.filtersOf("workbench-lib"), kmode: "cursor", steps: 1 }, "", [B]); // the cursor at the end: B's line before it
+  node.answers["GET " + path] = { status: 200, body: { tracks: [C], resolved: { bpm: null, key: "8A+-1", dropped: [] } } };
+  core.emit("tracks"); // narrow.js forgets the answers it kept: an earlier test asked the same
+  await drawn();
+  const sheet = () => doc.querySelector("#overlays #fsheet");
+  const inSheet = (selector: string) => sheet()!.querySelectorAll(selector);
+  const open = async () => {
+    const badge = libPane().querySelector(".filters-btn")!;
+    badge.focus();
+    badge.click();
+    await drawn();
+    return badge;
+  };
+  await open();
+  inSheet("#f-kmode button").find((b) => b.textContent === "From cursor")!.click();
+  await drawn();
+  const wheel = inSheet("#f-keys button");
+  const fromCursor = [wheel.map((b) => b.textContent), wheel.every((b) => b.hasAttribute("disabled"))];
+  sheet()!.querySelector("#f-apply")!.click();
+  await drawn();
+  assertEquals([fromCursor, store.f["workbench-lib"], node.sent.some((s) => s.path === path), libRows()], [
+    [["A minor", "E minor"], true],
+    { ...narrow.filtersOf("workbench-lib"), kmode: "cursor", steps: 1, stepsBumped: true },
+    true,
+    [["2", C]],
+  ]);
+  const badge = await open();
+  const marked = (attr: string) => inSheet("#f-keys button").filter((b) => b.getAttribute(attr) === "true").map((b) => b.textContent);
+  assertEquals([marked("data-centre"), marked("data-included")], [["A minor"], ["A minor", "E minor"]]);
+  key("Escape");
+  await drawn();
+  assertEquals([sheet(), doc.activeElement === badge], [null, true]);
+});
+
+test("the playlist pane's Filters button opens the sheet for its own filters, with no Fixed or From cursor (#262 S5.3b)", async () => {
+  const badge = plPane().querySelector(".filters-btn")!;
+  badge.focus();
+  badge.click();
+  await drawn();
+  const sheet = doc.querySelector("#overlays #fsheet")!;
+  const modes = sheet.querySelectorAll("#f-kmode, #f-bmode").length;
+  sheet.querySelectorAll("#f-mark button").find((b) => b.textContent === "Liked")!.click();
+  sheet.querySelector("#f-apply")!.click();
+  await drawn();
+  assertEquals([modes, (store.f["workbench-pl"] as { mark: string }).mark, (store.f["workbench-lib"] as { mark?: string }).mark, doc.activeElement === badge], [0, "liked", undefined, true]);
 });
 
 test("a relative key filter that leaves nothing says so in its own words", async () => {

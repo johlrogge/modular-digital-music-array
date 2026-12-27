@@ -35,9 +35,6 @@ g.ResizeObserver = class {
 
 const view = doc.el("section", { id: "view" });
 doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
-// As app.js: narrow.js's filter sheet is given the fields it wires.
-for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
-doc.body.append(doc.el("button", { "data-close-filters": "" }), doc.el("div", { id: "fsheet" }));
 const app = doc.el("script", { type: "module" });
 app.src = import.meta.resolve("../static/js/app.js");
 const pageQuery = doc.querySelector.bind(doc);

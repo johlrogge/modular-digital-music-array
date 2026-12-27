@@ -5,7 +5,8 @@
 import { FakeElement } from "./ui/dom.ts";
 import { Browser, type El } from "./fakeBrowser.ts";
 import { assertEquals } from "./fakeNode.ts";
-import { type Ask, type Effect, type Entry, escape, INIT, type MenuAsk, overlaysLayer, type State, update } from "../static/js/overlays.ts";
+import { type Action, type Ask, type Effect, type Entry, escape, INIT, type MenuAsk, overlaysLayer, type SheetAsk, type State, update } from "../static/js/overlays.ts";
+import { viewsOf } from "../static/js/ui/view.ts";
 import { handFrames } from "./handFrames.ts";
 
 function layer() {
@@ -501,9 +502,9 @@ Deno.test("update: choosing returns the anchor, focus, onClose and the item as e
         ? (e.anchor === anchor ? "anchor " : "?") + (e.on ? "on" : "off")
         : e.type === "focus"
         ? (e.back === back ? "focus back" : "?")
-        : e.fn === onClose
+        : e.type === "call" && e.fn === onClose
         ? "onClose"
-        : e.fn === fn
+        : e.type === "call" && e.fn === fn
         ? "item"
         : "?"
     );
@@ -564,4 +565,65 @@ Deno.test("escape: closes the menu first, then the top confirm", () => {
   const both = opened(asked(INIT, ASK).state, MENU).state;
   assertEquals(escape(both), { type: "menuClosed", id: 1 });
   assertEquals(escape(update(both, escape(both)!).state), { type: "answered", id: 0, yes: false });
+});
+
+/* ------------------------------------------------------------ a sheet (#262 S5.3b) */
+
+/** A counter sheet: "add" counts, "done" closes with the count as its effect; it opens asking "hello". */
+const BACK = { opener: null, home: null };
+const COUNTER: SheetAsk<number, string, string> = {
+  init: { state: 0, effects: ["hello"] },
+  update: (n, msg) => (msg === "add" ? { state: n + 1, effects: [] } : msg === "done" ? { state: null, effects: ["count " + n] } : { state: n, effects: [] }),
+  view: (n, lift) => [viewsOf<Action>()("p", { on: { click: lift("add") } } as never, String(n))],
+  run: () => {},
+  back: BACK,
+};
+const kinds = (effects: readonly Effect[]) => effects.map((e) => (e.type === "sheet" ? "sheet " + e.effect : e.type));
+
+Deno.test("update: a sheet opens with the next id and runs its first effects; a message updates it; a null state closes it, the focus back before its effects", () => {
+  const open = update(INIT, { type: "sheetOpened", sheet: COUNTER });
+  assertEquals([open.state.sheet!.id, open.state.sheet!.state, kinds(open.effects)], [0, 0, ["sheet hello"]]);
+  const added = update(open.state, { type: "sheetTold", id: 0, msg: "add" });
+  assertEquals([added.state.sheet!.state, added.effects], [1, []]);
+  const done = update(added.state, { type: "sheetTold", id: 0, msg: "done" });
+  assertEquals([done.state.sheet, kinds(done.effects)], [null, ["focus", "sheet count 1"]]);
+  // A stale message, for a sheet closed or never opened, does nothing.
+  assertEquals(update(done.state, { type: "sheetTold", id: 0, msg: "add" }).state === done.state, true);
+});
+
+Deno.test("update: a sheet opened while a menu is open takes its place; Esc closes the sheet with no effect of its own", () => {
+  const menu = opened(INIT, MENU).state;
+  const open = update(menu, { type: "sheetOpened", sheet: COUNTER });
+  assertEquals([open.state.menu, open.state.sheet!.id], [null, 1]);
+  const closed = update(open.state, escape(open.state)!);
+  assertEquals([closed.state.sheet, kinds(closed.effects)], [null, ["focus"]]);
+});
+
+Deno.test("escape: closes the menu first, then the top confirm, then the sheet", () => {
+  const sheeted = update(INIT, { type: "sheetOpened", sheet: COUNTER }).state;
+  const all = opened(update(sheeted, { type: "asked", ask: ASK }).state, MENU).state;
+  const order: string[] = [];
+  let s = all;
+  for (let a = escape(s); a; a = escape(s)) {
+    order.push(a.type);
+    s = update(s, a).state;
+  }
+  assertEquals(order, ["menuClosed", "answered", "sheetClosed"]);
+});
+
+Deno.test("sheet: drawn under a confirm as a modal, its messages lifted to the layer; told after it closed, nothing", () => {
+  const { root, shim, draw, ask } = layer();
+  const sheet = shim.sheet(COUNTER);
+  draw();
+  ask("over");
+  const p = () => root.all("p").find((e) => e.parent instanceof FakeElement && e.parent.getAttribute("data-layer-sheet") !== null);
+  assertEquals([root.children[0] instanceof FakeElement && root.children[0].getAttribute("data-layer-sheet"), p()!.text, sheet.isOpen()], ["", "0", true]);
+  sheet.tell("add");
+  draw();
+  assertEquals(p()!.text, "1");
+  sheet.tell("done");
+  draw();
+  sheet.tell("add");
+  draw();
+  assertEquals([p(), sheet.isOpen()], [undefined, false]);
 });

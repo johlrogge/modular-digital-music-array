@@ -886,6 +886,43 @@ export function keyReach(note, mode, steps, shape, jump) {
 }
 
 /**
+ * The one format of a stored key filter: "<note> <mode>" ("A# min"), the note and mode of a /api/keys entry.
+ * @param {string} note
+ * @param {string} mode
+ */
+export const keyFilter = (note, mode) => note + " " + mode;
+
+/**
+ * The note and mode of a stored key filter (keyFilter's format).
+ * @param {string} s
+ */
+export const parseKeyFilter = (s) => {
+  const [note, mode] = s.split(" ");
+  return { note, mode };
+};
+
+/**
+ * The key query of filters `f`: their key and its reach.
+ * @param {Filters} f
+ */
+export const filterReach = (f) => {
+  const { note, mode } = parseKeyFilter(f.key);
+  return keyReach(note, mode, f.steps, f.shape, f.jump);
+};
+
+/**
+ * A view's filters with every one off. bc, bt, bu: the tempo filter, a centre BPM and a tolerance around it
+ * in "bpm" or "%". steps: how far round the key wheel mixes well (0 = the key alone), shape "straight" | "any"
+ * (any path; only means something from 2 steps), jump: also the power jump (seven steps up). braw: an old
+ * open-ended tempo range kept as the string it was sent as, until it is replaced. bmode, kmode: "fixed", or
+ * "cursor" (the workbench library only): the tempo's centre / the key's centre keys come from the neighbours
+ * of the playlist cursor, and bc / key are not used (ADR-062). side: "both" | "before" | "after", which
+ * neighbour of the cursor the relative filters read (#214). stepsBumped: switching the key to the cursor
+ * raised steps from 0 to 1; switching back undoes it.
+ */
+export const emptyFilters = () => ({ bmode: "fixed", kmode: "fixed", side: "both", stepsBumped: false, bc: "", bt: BPM_DEFAULT_TOLERANCE, bu: "bpm", braw: "", emin: "", emax: "", key: "", steps: 0, shape: "straight", jump: false, added: "any", mark: "", unanalysed: false });
+
+/**
  * How far a key filter reaches, for a chip: "±2 · any path · +jump" ("±1", "+jump"); "" for the key
  * alone. The shape only means something from 2 steps. One wording for a fixed key and a relative one.
  * @param {number} steps
