@@ -272,6 +272,11 @@ test("filters ask again and say which albums show; a sort, which a grid doesn't 
   assertEquals([changes, node.sent.length, names()], [0, 0, ["Green"]]);
 });
 
+test("Home's search link (#/library/tracks?focus) puts the focus in the bar's field once its frames are drawn, with no timer", async () => {
+  await go("#/library/tracks?focus");
+  assertEquals([input().getAttribute("placeholder"), doc.activeElement === input()], ["Filter 4 tracks", true]);
+});
+
 test("a narrowing that matches nothing says so in the grid's place, and a failure says why", async () => {
   await searched("gridnothing", {
     status: 200,

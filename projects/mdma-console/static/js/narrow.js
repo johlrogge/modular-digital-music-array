@@ -551,7 +551,9 @@ function sortMenu(anchor) {
  * the view. refresh({ bar: true }) draws the bar anew too (badge, chips, text, placeholder); without it
  * the bar is left alone (a field being typed in). { keep: true } tells render this is the same query with
  * new data, so keep rows and scroll. refresh returns a promise that resolves once the newest refresh has
- * drawn (or the view is gone). The controller also refreshes by itself when its key's filters change
+ * drawn (or the view is gone); a render that throws is reported (core.js reportFault), and the refreshes
+ * wait for the next draw that succeeds. focus() puts the focus in the field once the bar is drawn: in the
+ * page's frame queue, after the bar's first draw. The controller also refreshes by itself when its key's filters change
  * ("filters") and, with o.sort, on "sort".
  */
 export function narrowedView(o) {
@@ -586,7 +588,8 @@ export function narrowedView(o) {
         const { n, text, f, qs, ctx } = effect;
         new Promise((resolve) => resolve(o.fetch(text, f)))
           .then(answerOf, (error) => ({ kind: "failed", error }))
-          .then((answer) => at.gone() || act({ type: "answered", n, answer, ctx, qs, sides: sides() }));
+          .then((answer) => at.gone() || act({ type: "answered", n, answer, ctx, qs, sides: sides() }))
+          .catch(reportFault); // never an unhandled rejection: what the answer's way threw is said
         return;
       }
       case "keep-text":
@@ -613,9 +616,11 @@ export function narrowedView(o) {
         if (draft && sheetOpen()) paintFilters(); // the wheel previews the cursor's keys live
         try {
           o.render(effect.answer, effect.ctx);
-        } finally {
-          drawn();
+        } catch (error) {
+          // Not drawn: the refreshes keep waiting for a draw that succeeds (or the stop).
+          return reportFault(error);
         }
+        drawn();
     }
   }
 
@@ -631,5 +636,15 @@ export function narrowedView(o) {
   root.onStop(on("filters", (key) => key === o.key && refresh({ bar: true })));
   if (o.sort) root.onStop(on("sort", () => refresh({ bar: true })));
 
-  return { el, refresh, refreshSoon, focus: () => el.querySelector("input")?.focus(), dispose: root.stop };
+  /** The field gets the focus after the bar's draws queued before it (pageFrames keeps their order); a bar with no field is a fault. */
+  function focus() {
+    pageFrames.draw(() => {
+      if (gone) return;
+      const input = el.querySelector("input");
+      if (!input) return reportFault(new Error("the narrowing bar of " + o.key + " has no field to focus"));
+      input.focus();
+    });
+  }
+
+  return { el, refresh, refreshSoon, focus, dispose: root.stop };
 }

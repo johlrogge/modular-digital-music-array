@@ -385,7 +385,7 @@ export function viewLibrary(
   ], world.doc);
 
   view.refresh({ bar: true });
-  if (query.focus) setTimeout(view.focus, 60);
+  if (query.focus) view.focus();
 
   // The Tracks tab's pane hears the catalogue, the player, the marks and the notation itself (rowPane.ts). A
   // grid is told each answer: a new catalogue asks the bar again, and so does a playlists event. No player.

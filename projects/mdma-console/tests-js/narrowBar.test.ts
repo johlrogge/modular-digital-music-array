@@ -328,6 +328,63 @@ test("a failed search is drawn as failed and toasted once for its query; another
   assertEquals([first !== "", again, said() !== "", rendered.map((r) => r.state.kind)], [true, "", true, ["failed", "failed", "failed"]]);
 });
 
+test("a query that fails, then answers, then fails again is toasted both times", async () => {
+  const { view, asks } = mounted();
+  const said = () => doc.querySelector("#toast-msg")!.textContent;
+  store.nb.t = "flaky";
+  const toasts: string[] = [];
+  for (const fails of [true, false, true]) {
+    doc.querySelector("#toast-msg")!.textContent = "";
+    view.refresh({ bar: true });
+    const ask = asks.at(-1)!;
+    if (fails) ask.fail(new TypeError("offline"));
+    else ask.answer(new Set(["sha256:a"]));
+    await drawn();
+    toasts.push(said());
+  }
+  assertEquals(toasts.map((t) => t !== ""), [true, false, true]);
+});
+
+test("a render that throws is reported, not left unhandled, and the refresh waits for the next draw that succeeds", async () => {
+  let throws = true;
+  const errors: unknown[] = [];
+  const realError = console.error;
+  console.error = (e: unknown) => void errors.push(e);
+  try {
+    const { view, asks, rendered } = mounted({
+      render: (state: Render["state"], ctx: Render["ctx"]) => {
+        if (throws) throw new Error("render broke");
+        rendered.push({ state, ctx });
+      },
+    });
+    let first = false;
+    view.refresh({ bar: true }).then(() => (first = true));
+    asks[0]!.answer(null);
+    await drawn();
+    const reported = [errors.map(String), doc.querySelector("#toast-msg")!.textContent, first];
+    throws = false;
+    let second = false;
+    view.refresh().then(() => (second = true));
+    asks[1]!.answer(null);
+    await drawn();
+    assertEquals(
+      [reported, [first, second, rendered.length]],
+      [[["Error: render broke"], "Something went wrong; the page may be out of date.", false], [true, true, 1]],
+    );
+  } finally {
+    console.error = realError;
+  }
+});
+
+test("focus() asked before the bar is drawn puts the focus in the field after its first draw", async () => {
+  const { view } = mounted();
+  view.refresh({ bar: true });
+  view.focus();
+  assertEquals(doc.activeElement, null);
+  await drawn();
+  assertEquals(doc.activeElement === field(), true);
+});
+
 test("Esc in the field lets go of it, keeps its words and stops the browser clearing them; another key is left alone", async () => {
   const { view } = mounted();
   view.refresh({ bar: true });
