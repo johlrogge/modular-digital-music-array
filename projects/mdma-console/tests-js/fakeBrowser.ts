@@ -337,6 +337,18 @@ function recordingObserver(doc: Browser) {
   };
 }
 
+/**
+ * A custom property's computed value, as a browser inherits it: set on `e` (style.setProperty), else on the nearest
+ * element above it that sets it, else "" (no style sheet is read here).
+ */
+function inherited(e: El, name: string): string {
+  for (let at: FakeElement | null = e; at; at = at.parent) {
+    const value = at.style.getPropertyValue(name);
+    if (value) return value;
+  }
+  return "";
+}
+
 /** Makes `doc` the page's document, with the window, frames, timers (never run) and watchers it needs. */
 export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } = {}): void {
   const g = globalThis as Record<string, unknown>;
@@ -345,8 +357,7 @@ export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } 
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
   g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};
-  // Nothing is styled, so no custom property has a value (the editor's view falls back to its own colours).
-  g.getComputedStyle = (e: El) => Object.assign(Object.create(e.computedStyle), { getPropertyValue: () => "" });
+  g.getComputedStyle = (e: El) => Object.assign(Object.create(e.computedStyle), { getPropertyValue: (name: string) => inherited(e, name) });
   g.setTimeout = () => 0;
   g.clearTimeout = () => {};
   g.MutationObserver = opts.mutations === "recorded" ? recordingObserver(doc) : class {

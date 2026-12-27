@@ -81,8 +81,8 @@ function historyButton(name, iconId, stack, run, busy) {
 /**
  * The preview deck: under the panes, kept in view at the bottom above the player bar, it says what is
  * being previewed and holds its timeline (timeline.js). It shows whatever the node previews, also a track
- * whose rows narrowing hides, and is hidden while nothing is. The timeline is drawn again only when the
- * preview moves to another track: it runs its playhead on player.js's clock. While the deck shows, the
+ * whose rows narrowing hides, and is hidden while nothing is. It is painted on every player and tracks
+ * event, but the timeline is drawn again only when it is out of date (timeline.js timeline). While the deck shows, the
  * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). `stop()` when the
  * page goes.
  */
@@ -93,25 +93,25 @@ function previewDeck() {
   const html = document.documentElement;
   const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => html.style.setProperty("--wb-deck-h", el.offsetHeight + "px"));
   if (ro) ro.observe(el);
-  let drawn = null; // the hash whose timeline is in the slot
+  let shown = null; // the hash previewed when last painted
   const previewed = () => (store.player.preview ? store.player.now : null);
-  const trackOf = (hash) => store.tracks.get(hash) || placeholderTrack(hash);
-  const paintHead = () => {
-    if (!drawn) return;
-    const t = trackOf(drawn);
-    head.textContent = "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "");
-  };
   const paint = () => {
     const now = previewed();
-    if (now === drawn) return;
-    drawn = now;
-    el.hidden = !now;
-    html.classList.toggle("wb-decked", !!now);
-    if (!now) return slot.replaceChildren(); // no timeline left for the preview keys to find
-    paintHead();
-    timeline(slot, trackOf(now));
+    if (now !== shown) {
+      shown = now;
+      el.hidden = !now;
+      html.classList.toggle("wb-decked", !!now);
+      if (!now) slot.replaceChildren(); // no timeline left for the preview keys to find
+    }
+    if (!now) return;
+    const t = store.tracks.get(now) || placeholderTrack(now); // the catalogue may not be loaded yet
+    const said = "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "");
+    if (head.textContent !== said) head.textContent = said;
+    // Drawn again only for another track, a spectrum the track has got since (a reload of the catalogue), or a fetch
+    // that failed; otherwise it stays as drawn, its playhead on player.js's clock.
+    timeline(slot, t);
   };
-  const offs = [on("player", paint), on("tracks", paintHead)];
+  const offs = [on("player", paint), on("tracks", paint)];
   paint();
   const stop = () => {
     offs.forEach((off) => off());

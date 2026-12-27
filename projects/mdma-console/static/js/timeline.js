@@ -199,12 +199,15 @@ function draw(el, data, hash, spec) {
 
 /**
  * Fetch the timeline of track `t` and its spectrum (see spectrumOf) and give both to `draw(data, spec)`;
- * when the timeline cannot be fetched, `el` says so instead. The one load path of every view of a track.
+ * when the timeline cannot be fetched, `el` says so instead and is marked `data-failed`. The one load path of every view of a track.
  */
 export function withTimeline(t, el, draw) {
   Promise.all([timelineOf(t.hash), spectrumOf(t)]).then(
     ([data, spec]) => draw(data, spec),
-    () => el.replaceChildren(h("span", { class: "kicker", text: "Timeline unavailable" })),
+    () => {
+      el.setAttribute("data-failed", "");
+      el.replaceChildren(h("span", { class: "kicker", text: "Timeline unavailable" }));
+    },
   );
 }
 
@@ -217,9 +220,18 @@ export function releaseTimeline(hash) {
   else timelines.delete(hash);
 }
 
-/** Draw the timeline of track `t` (the one being previewed) in `el`, in place of what `el` held. */
+/**
+ * Draw the timeline of track `t` (the one being previewed) in `el`, in place of what `el` held, unless `el` holds
+ * it already, drawn or on its way. Drawn anew: another track, a spectrum_url the drawn one lacked (the catalogue
+ * was read again: a placeholder track before it loaded, a spectrum computed since), or a fetch that failed.
+ */
 export function timeline(el, t) {
+  const url = t.spectrum_url || null;
+  const old = $(".tl", el);
+  if (old && old._of === t.hash && old._url === url && !old.hasAttribute("data-failed")) return;
   const tl = h("div", { class: "tl", "aria-busy": "true" });
+  tl._of = t.hash;
+  tl._url = url;
   el.replaceChildren(tl);
   withTimeline(t, tl, (data, spec) => draw(tl, data, t.hash, spec));
 }

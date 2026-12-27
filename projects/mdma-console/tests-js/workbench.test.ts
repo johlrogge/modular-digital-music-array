@@ -1,22 +1,70 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The playlist workbench (workbench.js) on an in-memory page (fakeBrowser.ts) behind a faked node, through
-// the page's own wiring: the router, player events, the bars' answers and keys. #274 S4.1: the preview deck,
-// one per workbench, holds the timeline (timeline.js) of whatever the node previews; no row holds one.
+// the page's own wiring: the router, player and position events, the bars' answers, clicks and keys. #274 S4.1:
+// the preview deck, one per workbench, holds the timeline (timeline.js) of whatever the node previews; no row
+// holds one.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import type { ApiTimeline, ApiTrack } from "../types/api.d.ts";
 
+const g = globalThis as Record<string, unknown>;
+// The browser's storage, in memory: the step size and the waveform profile are kept there, and nothing
+// is left behind between runs.
+const kept = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, String(v)), removeItem: (k: string) => void kept.delete(k) },
+});
+
 const doc = new Browser();
 install(doc);
+g.setInterval = () => 0; // player.js's progress tick: a position event draws it here
+g.innerWidth = 1280;
+// The observers of a size: told when the test says (`resized`).
+const resizers: { target: unknown; seen: () => void }[] = [];
+g.ResizeObserver = class {
+  #seen: () => void;
+  constructor(seen: () => void) {
+    this.#seen = seen;
+  }
+  observe(target: unknown) {
+    resizers.push({ target, seen: this.#seen });
+  }
+  disconnect() {
+    for (let i = resizers.length - 1; i >= 0; i--) if (resizers[i]!.seen === this.#seen) resizers.splice(i, 1);
+  }
+};
+const resized = (target: El) => resizers.filter((r) => r.target === target).forEach((r) => r.seen());
+// The window's listeners (the editor takes its keys there, in the capture phase, before any other).
+const onWindow: { type: string; listener: (e: unknown) => void }[] = [];
+Object.assign(g.window as object, {
+  addEventListener: (type: string, listener: (e: unknown) => void) => void onWindow.push({ type, listener }),
+  removeEventListener: (type: string, listener: (e: unknown) => void) => {
+    const at = onWindow.findIndex((l) => l.type === type && l.listener === listener);
+    if (at >= 0) onWindow.splice(at, 1);
+  },
+});
+/** A key as the window hears it first. */
+function windowKey(key: string): void {
+  const e = { key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false, target: doc.activeElement, defaultPrevented: false, preventDefault() {
+    this.defaultPrevented = true;
+  }, stopPropagation() {} };
+  for (const l of [...onWindow]) if (l.type === "keydown") l.listener(e);
+}
+
 const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
   doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
 );
+// What player.js draws into: the bar and the full player.
+for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-title", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
+  doc.body.append(doc.el(id === "p-artist" ? "a" : "div", { id }));
+}
 let hash = "#/settings";
-(globalThis as Record<string, unknown>).location = {
+g.location = {
   get hash() {
     return hash;
   },
@@ -28,31 +76,44 @@ let hash = "#/settings";
 const A = "sha256:a", B = "sha256:b", C = "sha256:c";
 const PLAYLIST = "Set";
 const timelinePath = (h: string) => "GET /api/tracks/" + encodeURIComponent(h) + "/timeline";
-/** A timeline with a grid (bars every 2 s, phrases every 16 s) and hot cue 1 at 30 s. */
-const TIMELINE: ApiTimeline = {
-  duration_ms: 240_000,
-  cues: [{ at_ms: 30_000, kind: "hot", label: null, index: 0 }],
-  grid: { bars_ms: [0, 2_000, 4_000], phrases_ms: [0, 16_000, 32_000], beats_ms: [0, 500, 1_000] } as ApiTimeline["grid"],
-};
+/** Every 2 s a bar, every 16 s a phrase, over 240 s. */
+const GRID = {
+  bars_ms: Array.from({ length: 120 }, (_, i) => i * 2_000),
+  phrases_ms: Array.from({ length: 15 }, (_, i) => i * 16_000),
+  beats_ms: Array.from({ length: 480 }, (_, i) => i * 500),
+} as unknown as ApiTimeline["grid"];
+/** Hot cues on pads 1 to 7 (index 0 to 6), every 10 s from 30 s; pad 8 has none. */
+const HOT = Array.from({ length: 7 }, (_, i) => ({ at_ms: 30_000 + i * 10_000, kind: "hot" as const, label: null, index: i }));
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID };
+const SPECTRUM_A = "/api/tracks/" + encodeURIComponent(A) + "/spectrum";
+const SPECTRUM_B = "/api/tracks/" + encodeURIComponent(B) + "/spectrum";
+const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
+const profile = (id: string, name: string) => ({ id, name, builtin: true, normalise: "partition", silence_floor: 0, zoom_headroom: 1, bands: [], weights: [] });
+const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), profile("blue", "Blue")] };
 const node = fakeNode({
   ["GET /api/playlists/" + PLAYLIST]: { status: 200, body: { version: "v1", entries: [{ status: "Track", hash: A }, { status: "Track", hash: B }] } },
   [timelinePath(A)]: { status: 200, body: TIMELINE },
   [timelinePath(B)]: { status: 200, body: { ...TIMELINE, cues: [] } },
   [timelinePath(C)]: { status: 200, body: TIMELINE },
+  ["GET " + SPECTRUM_A + "/meta"]: { status: 200, body: META },
+  ["GET " + SPECTRUM_B + "/meta"]: { status: 200, body: META },
+  ["GET /api/waveform/profiles"]: { status: 200, body: PROFILES },
 });
 
 const core = await import("../static/js/core.js");
 const lists = await import("../static/js/lists.js");
 const narrow = await import("../static/js/narrow.js");
+const player = await import("../static/js/player.js");
 const timeline = await import("../static/js/timeline.js");
 const workbench = await import("../static/js/workbench.js");
-const { placeholderTrack } = await import("../static/js/logic.js");
+const { placeholderTrack, trackTitle } = await import("../static/js/logic.js");
 core.init();
 // As app.js: narrow.js's filter sheet is given the fields it wires.
 for (const id of ["f-emin", "f-emax", "f-bc", "f-bt", "f-jump", "f-scrim", "f-reset", "f-apply"]) doc.body.append(doc.el("input", { id }));
 doc.body.append(doc.el("button", { "data-close-filters": "" }));
 narrow.init();
 lists.init();
+player.init();
 timeline.init();
 workbench.init();
 core.route("settings", (root: El) => root.append(doc.el("h1")));
@@ -64,8 +125,13 @@ const store = core.store as unknown as {
   player: Record<string, unknown>;
 };
 
-const track = (h: string, title: string, artist: string): ApiTrack => ({ ...placeholderTrack(h), title, artist });
-const TRACKS = [track(A, "Alpha", "Ann"), track(B, "Bravo", "Bob"), track(C, "Charlie", "Cid")];
+const track = (h: string, title: string, artist: string, spectrum_url: string | null = null): ApiTrack => ({ ...placeholderTrack(h), title, artist, spectrum_url });
+const TRACKS = [track(A, "Alpha", "Ann", SPECTRUM_A), track(B, "Bravo", "Bob"), track(C, "Charlie", "Cid")];
+
+function catalogue(tracks: ApiTrack[]): void {
+  store.tracks = new Map(tracks.map((t) => [t.hash, t]));
+  store.order = tracks.map((t) => t.hash);
+}
 
 /** What the page has to do settled, and its frames drawn. */
 async function drawn(): Promise<void> {
@@ -80,22 +146,35 @@ async function go(to: string): Promise<void> {
   core.renderRoute();
   await drawn();
 }
+const openWorkbench = () => go("#/playlist/" + PLAYLIST + "/edit");
 
 /** The node says it plays `now`, as a preview when `preview`; the player answers a seek the same way. */
 async function playing(now: string | null, preview = true): Promise<void> {
-  const player = { state: now ? "playing" : "idle", now, queue: [], output: "running", preview: now && preview ? { held: null } : null };
-  node.answers["POST /api/seek"] = { status: 200, body: player };
-  Object.assign(store.player, player);
+  const answer = { state: now ? "playing" : "idle", now, queue: [], output: "running", preview: now && preview ? { held: null } : null };
+  node.answers["POST /api/seek"] = { status: 200, body: answer };
+  Object.assign(store.player, answer);
   core.emit("player");
   await drawn();
 }
 
+/** The node says where the playing track is, as its event stream does. */
+function at(h: string, ms: number): void {
+  core.handleServerEvent({ type: "PositionUpdate", hash: h, position_ms: ms, duration_ms: 240_000 });
+}
+
+const html = doc.documentElement;
 const deck = () => viewRoot.querySelector(".wb-deck")!;
+const deckHead = () => deck().querySelector(".wb-deck-head")!.textContent;
 const timelines = () => viewRoot.querySelectorAll(".tl");
+const tl = () => timelines()[0]!;
+const pins = () => tl().querySelectorAll(".tl-pin").length;
 /** The tracks of the rows of both panes that hold a timeline. */
 const rowsWithTimeline = () => viewRoot.querySelectorAll("ul.trows li[data-at]").filter((li) => li.querySelector(".tl")).map((li) => li.querySelector(".trow")!.dataset.mid);
 const seeks = () => node.posts().filter((s) => s.path === "/api/seek").map((s) => s.body);
 const key = (k: string, held: Record<string, boolean> = {}) => doc.press(k, held);
+const toastText = () => doc.body.querySelector("#toast-msg")!.textContent;
+const computeButton = () => tl().querySelectorAll(".tl-wf-row button").find((b) => b.textContent === "Compute waveform") ?? null;
+const picker = () => tl().querySelector("select.tl-profile");
 
 /** Each test opens the workbench of PLAYLIST with nothing narrowed and nothing playing. */
 function test(name: string, fn: () => void | Promise<void>): void {
@@ -105,51 +184,51 @@ function test(name: string, fn: () => void | Promise<void>): void {
       store.nb[k] = "";
       store.f[k] = {};
     }
-    store.tracks = new Map(TRACKS.map((t) => [t.hash, t]));
-    store.order = TRACKS.map((t) => t.hash);
+    catalogue(TRACKS);
     await playing(null);
     await go("#/settings");
-    await go("#/playlist/" + PLAYLIST + "/edit");
+    await openWorkbench();
     node.sent.splice(0);
     doc.activeElement = null;
     await fn();
   });
 }
 
+/* ------------------------------------------------------------ the deck */
+
 test("nothing previewing: the deck is hidden and holds no timeline", () => {
-  assertEquals([deck().hidden, timelines().length], [true, 0]);
+  assertEquals([deck().hidden, timelines().length, html.classList.contains("wb-decked")], [true, 0, false]);
 });
 
 test("a preview shows one timeline, in the deck, named after the track, and none in a row", async () => {
   await playing(A);
   assertEquals(
-    [deck().hidden, timelines().length, deck().contains(timelines()[0]!), deck().querySelector(".wb-deck-head")!.textContent, rowsWithTimeline()],
+    [deck().hidden, timelines().length, deck().contains(tl()), deckHead(), rowsWithTimeline()],
     [false, 1, true, "Previewing “Alpha” · Ann", []],
   );
-  assertEquals([timelines()[0]!.querySelectorAll(".tl-pin").length, timelines()[0]!.hasAttribute("aria-busy")], [1, false]);
+  assertEquals([pins(), tl().hasAttribute("aria-busy")], [7, false]);
 });
 
 test("a preview already on when the workbench opens is in the deck", async () => {
   await go("#/settings");
   await playing(A);
-  await go("#/playlist/" + PLAYLIST + "/edit");
-  assertEquals([deck().hidden, timelines().length, timelines()[0]!.isConnected, timelines()[0]!.querySelectorAll(".tl-pin").length], [false, 1, true, 1]);
+  await openWorkbench();
+  assertEquals([deck().hidden, timelines().length, tl().isConnected, pins()], [false, 1, true, 7]);
 });
 
-test("a player event for the same preview leaves the timeline as it was drawn", async () => {
+test("a player or tracks event for the same preview leaves the timeline as it was drawn", async () => {
   await playing(A);
-  const tl = timelines()[0];
+  const was = tl();
   await playing(A);
-  assertEquals(timelines()[0] === tl, true);
+  core.emit("tracks");
+  await drawn();
+  assertEquals([tl() === was, node.sent.filter((s) => s.path.endsWith("/timeline")).length], [true, 1]);
 });
 
 test("the deck follows the preview to another track", async () => {
   await playing(A);
   await playing(B);
-  assertEquals(
-    [timelines().length, deck().querySelector(".wb-deck-head")!.textContent, timelines()[0]!.querySelectorAll(".tl-pin").length],
-    [1, "Previewing “Bravo” · Bob", 0],
-  );
+  assertEquals([timelines().length, deckHead(), pins()], [1, "Previewing “Bravo” · Bob", 0]);
 });
 
 test("the deck hides when the preview ends, and plain playback shows none", async () => {
@@ -168,31 +247,96 @@ test("the deck shows the preview when narrowing hides the track's rows", async (
     await drawn();
   }
   await playing(A);
-  assertEquals(
-    [viewRoot.querySelectorAll('.trow[data-mid="' + A + '"]').length, deck().hidden, timelines().length],
-    [0, false, 1],
-  );
+  assertEquals([viewRoot.querySelectorAll('.trow[data-mid="' + A + '"]').length, deck().hidden, timelines().length], [0, false, 1]);
 });
 
-test("the timeline keys seek the previewed track: beats, bars, phrases and hot cues", async () => {
+test("while the deck shows the page keeps rows clear of it: the class, and the deck's height", async () => {
   await playing(A);
-  // One at a time: a seek sent while another is out replaces the one waiting (core.js lane).
-  for (const [k, held] of [["ArrowRight", {}], ["ArrowLeft", {}], ["ArrowRight", { shiftKey: true }], ["PageDown", {}], ["1", {}]] as const) {
+  deck().offsetHeight = 180;
+  resized(deck());
+  const showing = [html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h")];
+  await playing(null);
+  assertEquals([showing, html.classList.contains("wb-decked")], [[true, "180px"], false]);
+});
+
+test("leaving the workbench during a preview takes the deck's class and height off the page", async () => {
+  await playing(A);
+  const gone = deck();
+  gone.offsetHeight = 180;
+  resized(gone);
+  await go("#/settings");
+  assertEquals([html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h"), resizers.some((r) => r.target === gone)], [false, "", false]);
+});
+
+/* ------------------------------------------------------------ drawn again when out of date */
+
+test("a preview before the catalogue loads is drawn again with the track once it has", async () => {
+  catalogue([]);
+  await go("#/settings");
+  await playing(A);
+  await openWorkbench();
+  const before = [deckHead(), computeButton() !== null, picker()];
+  catalogue(TRACKS);
+  core.emit("tracks");
+  await drawn();
+  assertEquals(before, ["Previewing “" + trackTitle(placeholderTrack(A)) + "”", true, null]);
+  assertEquals([deckHead(), computeButton(), picker() !== null, timelines().length], ["Previewing “Alpha” · Ann", null, true, 1]);
+});
+
+test("a spectrum computed elsewhere shows once the catalogue says so", async () => {
+  await playing(B);
+  const before = computeButton() !== null;
+  catalogue([TRACKS[0]!, track(B, "Bravo", "Bob", SPECTRUM_B), TRACKS[2]!]);
+  core.emit("tracks");
+  await drawn();
+  assertEquals([before, computeButton(), picker() !== null], [true, null, true]);
+});
+
+test("a timeline that failed to load is asked for again at the next player event, and then takes the keys", async () => {
+  const kept = node.answers[timelinePath(C)]!;
+  node.answers[timelinePath(C)] = "offline";
+  await playing(C);
+  const failed = [tl().textContent, key("ArrowRight").defaultPrevented];
+  node.answers[timelinePath(C)] = kept;
+  await playing(C);
+  assertEquals([failed, pins(), key("ArrowRight").defaultPrevented], [["Timeline unavailable", false], 7, true]);
+  await drawn();
+  assertEquals(seeks(), [{ by_beats: 8, hash: C }]);
+});
+
+/* ------------------------------------------------------------ the timeline's keys and controls */
+
+test("the timeline keys seek the previewed track: beats, bars and phrases both ways", async () => {
+  await playing(A);
+  // From 21 s, told before each key: a seek makes the clock forget where it was. One key at a time: a seek
+  // sent while another is out replaces the one waiting (core.js lane).
+  for (const [k, held] of [["ArrowRight", {}], ["ArrowLeft", {}], ["ArrowRight", { shiftKey: true }], ["ArrowLeft", { shiftKey: true }], ["PageDown", {}], ["PageUp", {}]] as const) {
+    at(A, 21_000);
     assertEquals(key(k, held).defaultPrevented, true);
     await drawn();
   }
   assertEquals(seeks(), [
     { by_beats: 8, hash: A },
     { by_beats: -8, hash: A },
-    { to_ms: 2_000, placement: "free", hash: A },
+    { to_ms: 22_000, placement: "free", hash: A },
+    { to_ms: 20_000, placement: "free", hash: A },
+    { to_ms: 32_000, placement: "free", hash: A },
     { to_ms: 16_000, placement: "free", hash: A },
-    { to_ms: 30_000, placement: "free", hash: A },
   ]);
+});
+
+test("1 to 7 jump to their hot cues; 8, with none, says so and seeks nothing", async () => {
+  await playing(A);
+  for (const k of ["1", "2", "3", "4", "5", "6", "7", "8"]) {
+    assertEquals(key(k).defaultPrevented, true);
+    await drawn();
+  }
+  assertEquals([seeks().map((s) => (s as { to_ms: number }).to_ms), toastText()], [[30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000], "No hot cue 8"]);
 });
 
 test("the step keys change the step size the timeline shows", async () => {
   await playing(A);
-  const pressed = () => timelines()[0]!.querySelectorAll("[data-n]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.n);
+  const pressed = () => tl().querySelectorAll("[data-n]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.n);
   key(".");
   const up = pressed();
   key(",");
@@ -205,26 +349,70 @@ test("without a preview the timeline keys do nothing", async () => {
   assertEquals([e.defaultPrevented, seeks()], [false, []]);
 });
 
+test("a click on the overview seeks there on the beat, and with Alt exactly there", async () => {
+  await playing(B);
+  const bar = tl().querySelector(".tl-bar")!;
+  bar.rect = { x: 0, y: 0, width: 200, height: 56 };
+  doc.dispatch(bar, "click", { clientX: 50, altKey: false });
+  await drawn();
+  doc.dispatch(bar, "click", { clientX: 150, altKey: true });
+  await drawn();
+  assertEquals(seeks(), [{ to_ms: 60_000, placement: "snap", hash: B }, { to_ms: 180_000, placement: "free", hash: B }]);
+});
+
+test("Compute waveform asks the node, and the deck says it is queued", async () => {
+  node.answers["POST /api/tracks/" + encodeURIComponent(B) + "/waveform"] = { status: 200, body: { status: "queued" } };
+  await playing(B);
+  computeButton()!.click();
+  await drawn();
+  assertEquals(
+    [node.posts().map((s) => s.path), tl().querySelector(".tl-wf-row")!.textContent, computeButton()],
+    [["/api/tracks/" + encodeURIComponent(B) + "/waveform"], "Queued", null],
+  );
+});
+
+test("a profile picked is kept, and the timeline drawn again shows it", async () => {
+  await playing(A);
+  const select = picker()!;
+  const chosen = () => picker()!.querySelectorAll("option").filter((o) => o.hasAttribute("selected")).map((o) => o.getAttribute("value"));
+  const before = chosen();
+  select.value = "blue";
+  doc.dispatch(select, "change");
+  timeline.releaseTimeline(A); // drawn again, as when the editor closes
+  await drawn();
+  assertEquals([before, kept.get("mdma-waveform-profile"), chosen()], [["rgb"], "blue", ["blue"]]);
+  kept.delete("mdma-waveform-profile");
+});
+
 test("the focused timeline control keeps the focus when the deck draws the timeline again", async () => {
   await playing(A);
-  timelines()[0]!.querySelector('[data-beats="1"]')!.focus();
+  tl().querySelector('[data-beats="1"]')!.focus();
   doc.activeElement = null; // the redraw takes the old control, and the focus with it
-  timeline.releaseTimeline(A); // what the editor does when it closes on the previewed track
+  timeline.releaseTimeline(A);
   await drawn();
   const now = doc.activeElement as El | null;
   assertEquals([now?.dataset.beats, deck().contains(now)], ["1", true]);
 });
 
-test("E on a row opens the beat grid editor, and closing it draws the deck's timeline again", async () => {
+/* ------------------------------------------------------------ the editor */
+
+test("E on a row opens the beat grid editor; a hot cue set there is in the deck once it closes", async () => {
   await playing(A);
-  const before = timelines()[0]!.querySelector(".tl-bar");
-  const row = viewRoot.querySelector('[data-pane="pl"] .trow[data-mid="' + A + '"]')!;
-  row.focus();
+  const cue = { at_ms: 0, kind: "hot", label: null, index: 7 };
+  node.answers["POST /api/tracks/" + encodeURIComponent(A) + "/cue"] = { status: 200, body: { grid: GRID, cues: [...HOT, cue] } };
+  viewRoot.querySelector('[data-pane="pl"] .trow[data-mid="' + A + '"]')!.focus();
   key("e");
   await drawn();
   const editor = doc.body.querySelector(".editor");
-  assertEquals([editor !== null, editor?.getAttribute("aria-label")], [true, "Beat grid editor: Alpha"]);
+  assertEquals([editor?.getAttribute("aria-label"), pins()], ["Beat grid editor: Alpha", 7]);
+  windowKey("m");
+  windowKey("h"); // hot cue H (pad 8) on the cursor's beat
+  await drawn();
+  assertEquals(node.posts().map((s) => [s.path, (s.body as { slot: number }).slot]), [["/api/tracks/" + encodeURIComponent(A) + "/cue", 7]]);
   editor!.querySelector(".ed-head .btn")!.click();
   await drawn();
-  assertEquals([doc.body.querySelector(".editor"), timelines().length, timelines()[0]!.querySelector(".tl-bar") === before], [null, 1, false]);
+  assertEquals([doc.body.querySelector(".editor"), timelines().length, pins()], [null, 1, 8]);
+  key("8");
+  await drawn();
+  assertEquals(seeks(), [{ to_ms: 0, placement: "free", hash: A }]);
 });
