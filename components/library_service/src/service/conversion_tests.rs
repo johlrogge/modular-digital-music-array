@@ -2242,10 +2242,12 @@ fn a_change_of_the_setting_reaches_only_the_jobs_not_yet_started() {
 }
 
 /// A settings file that does not parse is never taken as the default: the library says so, and
-/// a lossless job waits for it (the file stays in the inbox); a job that needs no setting runs.
+/// a lossless job waits for it (the file stays in the inbox) and notes why; a job that needs no
+/// setting runs, and notes no settings error it does not have.
 #[test]
 fn a_broken_settings_file_is_reported_and_holds_only_the_lossless_jobs() {
-    let rig = Rig::unset(config(), IdentityLaneConfig::for_tests());
+    let heard = Heard::new(Verdict::Idle);
+    let rig = &heard.rig;
     let settings = rig.metadata.path().join("settings");
     std::fs::create_dir_all(&settings).unwrap();
     std::fs::write(settings.join("ingest.json"), "not json").unwrap();
@@ -2260,6 +2262,26 @@ fn a_broken_settings_file_is_reported_and_holds_only_the_lossless_jobs() {
         other => panic!("{other:?}"),
     }
 
+    let unreadable = |notes: &[WorkerNote]| {
+        notes
+            .iter()
+            .filter_map(|n| match n {
+                WorkerNote::SettingsUnreadable { file, error } => {
+                    Some((file.clone(), error.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A FLAC needs no setting: stored, and nothing noted about the settings.
+    rig.put_flac("b.flac", 4);
+    let notes = heard.run(heard.job("b.flac"));
+    assert_eq!(unreadable(&notes), Vec::new());
+    assert!(done_hash(rig, "b.flac").is_some());
+    assert_eq!(rig.service.tracks_count(), 1);
+
+    // An AIFF does: it waits, says why, and is still in the inbox.
     let source = rig.put("a.aiff", &tagged_aiff());
     match rig
         .service
@@ -2268,13 +2290,11 @@ fn a_broken_settings_file_is_reported_and_holds_only_the_lossless_jobs() {
         JobEnd::Retry(error) => assert!(error.contains("ingest settings"), "{error}"),
         other => panic!("{other:?}"),
     }
+    let noted = unreadable(&heard.notes.lock().unwrap());
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, source);
+    assert!(noted[0].1.contains("ingest settings"), "{noted:?}");
     assert!(source.exists());
-    assert_eq!(rig.service.tracks_count(), 0);
-
-    let flac = rig.put_flac("b.flac", 4);
-    assert!(matches!(
-        rig.service
-            .convert_job(&Job::new(flac, Some(client()), Vec::new())),
-        JobEnd::Stored { .. }
-    ));
+    assert_eq!(rig.service.tracks_count(), 1);
+    assert_eq!(heard.encodes(), Vec::<String>::new());
 }

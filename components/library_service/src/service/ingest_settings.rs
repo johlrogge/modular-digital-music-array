@@ -93,18 +93,20 @@ impl LibraryService {
         IngestSettingsFile::under(&self.metadata_dir)
     }
 
-    /// The node's ingest settings; an unreadable file is logged here, once per read.
+    /// The node's ingest settings. Whoever needs them logs a file that cannot be read: the
+    /// request below, the worker only for a job that needs them.
     pub(super) fn ingest_settings(&self) -> Result<IngestSettings, IngestSettingsError> {
-        self.ingest_settings_file().read().inspect_err(|e| {
-            tracing::error!(error = %e, "The ingest settings cannot be read");
-        })
+        self.ingest_settings_file().read()
     }
 
     /// `GetIngestSettings`.
     pub(super) fn get_ingest_settings(&self) -> LibraryResponse {
         match self.ingest_settings() {
             Ok(settings) => LibraryResponse::IngestSettings(settings),
-            Err(e) => LibraryResponse::Error(e.into()),
+            Err(e) => {
+                tracing::error!(error = %e, "The ingest settings cannot be read");
+                LibraryResponse::Error(e.into())
+            }
         }
     }
 

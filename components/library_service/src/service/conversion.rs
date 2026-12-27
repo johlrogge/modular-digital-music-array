@@ -667,6 +667,9 @@ pub(super) enum WorkerNote {
         format: AudioFormat,
         took: Duration,
     },
+    /// A lossless file's job needed the node's ingest settings and they cannot be read: it waits
+    /// for them (retried). Never noted for a job that does not need them.
+    SettingsUnreadable { file: PathBuf, error: String },
 }
 
 impl WorkerNote {
@@ -730,6 +733,11 @@ impl WorkerNote {
                 format = ?format,
                 store_ms = took.as_millis(),
                 "Ingest stored as uploaded"
+            ),
+            WorkerNote::SettingsUnreadable { file, error } => tracing::error!(
+                file = %file.display(),
+                %error,
+                "The ingest settings cannot be read; the job waits for them"
             ),
         }
     }
@@ -996,10 +1004,6 @@ impl LibraryService {
     /// Run one job to its end, on the calling thread, through its own ACID client
     /// (the request thread uses the service's).
     pub(super) fn convert_job(&self, job: &Job) -> JobEnd {
-        // The node's choice as it is when the job starts (ADR-074): a change after it is the
-        // next job's. Needed only for a lossless file, so an unreadable file fails only those.
-        let settings = self.ingest_settings();
-
         // The whole-file read of the ingest: the request did not do it.
         let validated = match crate::pipeline::InboxFile::new(job.path.clone())
             .classify()
@@ -1009,6 +1013,13 @@ impl LibraryService {
             Err(IngestError::FileNotFound(_)) => return JobEnd::SourceGone,
             Err(e) => return end_for_error(e.into()),
         };
+        // How the node stores a lossless file, as it is when the job starts (ADR-074): a change
+        // after it is the next job's. Read only for a lossless file: no other job needs it, nor
+        // waits or logs for a settings file that cannot be read.
+        let lossless_storage = validated
+            .format
+            .stores_as_flac()
+            .then(|| self.ingest_settings().map(|s| s.lossless_storage));
         let client = match AcidClient::connect(&self.acid_socket) {
             Ok(c) => c,
             Err(e) => return end_for_error(e.into()),
@@ -1028,12 +1039,18 @@ impl LibraryService {
         // The one decision (ADR-074): a lossless file (AIFF, WAV) is encoded only when the
         // node says FLAC, and then stored as it is only when the encoder refuses it. Anything
         // else (FLAC, MP3, M4A, or a lossless file the node keeps as uploaded) is stored as it is.
-        let lossless = validated.format.stores_as_flac();
-        let encode = lossless
-            && match &settings {
-                Ok(settings) => settings.lossless_storage == LosslessStorage::Flac,
-                Err(e) => return JobEnd::Retry(e.to_string()),
-            };
+        let lossless = lossless_storage.is_some();
+        let encode = match lossless_storage {
+            None | Some(Ok(LosslessStorage::AsUploaded)) => false,
+            Some(Ok(LosslessStorage::Flac)) => true,
+            Some(Err(e)) => {
+                self.note(WorkerNote::SettingsUnreadable {
+                    file: job.path.clone(),
+                    error: e.to_string(),
+                });
+                return JobEnd::Retry(e.to_string());
+            }
+        };
         if !encode {
             let format = validated.format;
             let started = Instant::now();

@@ -37,5 +37,5 @@ ADR-037's encoder, its checks and decisions 2–9 are unchanged whenever a conve
 
 - AIFF and WAV blobs become common rather than the exception. CDJ export gets cheaper (an AIFF is only re-muxed, a FLAC needs a decode), and the library takes more space: 2 TB holds about 29,000 16-bit AIFF tracks.
 - `EncodedFrom` is written only when a conversion runs, as before. No new fact.
-- AIFF-C and refused files behave as before.
+- Under `Flac`, AIFF-C and refused files behave as before: stored as uploaded, with the `StoredAsAiff` warning naming the refusal. Under `AsUploaded` no encode is tried, so an AIFF-C is stored as uploaded like any lossless file, with no warning.
 - A node that wants today's behaviour sets "compressed to FLAC" once.
