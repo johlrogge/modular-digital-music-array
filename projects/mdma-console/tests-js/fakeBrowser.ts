@@ -123,6 +123,14 @@ export class El extends FakeElement {
   }
   /** How far the box is scrolled sideways, which a test sets: 0 for a new box, as in a browser. */
   scrollLeft = 0;
+  /** How often a field was asked to report its validity (askText.ts asks before it sends). */
+  validityReports = 0;
+  /** As a browser checks a text field: a `pattern` must match the whole value; an empty value passes. */
+  reportValidity(): boolean {
+    this.validityReports++;
+    const pattern = this.getAttribute("pattern");
+    return !pattern || this.value === "" || new RegExp("^(?:" + pattern + ")$", "u").test(this.value);
+  }
   get hidden(): boolean {
     return this.getAttribute("hidden") !== null;
   }

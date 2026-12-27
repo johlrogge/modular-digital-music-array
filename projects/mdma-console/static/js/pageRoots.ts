@@ -126,6 +126,12 @@ export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDo
   return () => runAll(stops.splice(0));
 }
 
+/** `part` on a host of the class `cls`: a box the page's CSS lays out (a settings page's width, a bar's row). */
+export const classed = (cls: string, part: Part): Part => (host) => {
+  host.setAttribute("class", cls);
+  return part(host);
+};
+
 /** A part of an element made elsewhere, `el` (a bar's root host, a DOM ask's slot, a pane), in its host, stopped by `stop`. */
 export const domPart = (el: HostElement | HTMLElement, stop?: () => void): Part => (host) => {
   host.insertBefore(el as HostElement, null);

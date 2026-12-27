@@ -421,6 +421,40 @@ test("on the Playlists tab the name of a new playlist being typed survives a pla
   ], [true, "Road trip", ["Late"]]);
 });
 
+test("the new-playlist bar is a root: New playlist says whether the name's field is open, the field sits in the bar's row, and Esc gives the focus back", async () => {
+  await go("#/library/playlists");
+  const bar = viewRoot.querySelector(".newpl-bar")!;
+  const opener = () => bar.querySelectorAll("button").find((b) => b.textContent === "New playlist")!;
+  const before = [opener().getAttribute("aria-expanded"), bar.querySelector('a[href="#/bin"]')!.getAttribute("class")];
+  opener().click();
+  doc.animate();
+  doc.body.querySelectorAll('#overlays [role="menuitem"]').find((b) => b.textContent.includes("Empty playlist"))!.click();
+  await drawn();
+  const field = bar.querySelector("input.newpl")!;
+  const open = [opener().getAttribute("aria-expanded"), doc.activeElement === field, field.getAttribute("pattern")];
+  doc.press("Escape");
+  await drawn();
+  assertEquals([before, open, bar.querySelector("input.newpl"), opener().getAttribute("aria-expanded"), doc.activeElement === opener()], [
+    ["false", "btn ghost"],
+    ["true", true, "[A-Za-z0-9_\\-]+"],
+    null,
+    "false",
+    true,
+  ]);
+});
+
+test("leaving the Playlists tab with the name's field open closes it", async () => {
+  await go("#/library/playlists");
+  viewRoot.querySelectorAll(".newpl-bar button").find((b) => b.textContent === "New playlist")!.click();
+  doc.animate();
+  doc.body.querySelectorAll('#overlays [role="menuitem"]').find((b) => b.textContent.includes("Empty playlist"))!.click();
+  await drawn();
+  const field = viewRoot.querySelector("input.newpl")!;
+  field.type("Half");
+  await go("#/library/albums");
+  assertEquals([field.parent, viewRoot.querySelector("input.newpl")], [null, null]);
+});
+
 Deno.test("libraryShown works an answer out once: the counts while narrowed, a grid tab's cards, its note; the Tracks tab unnarrowed asks no work", () => {
   const library = {
     tracks: TRACKS,

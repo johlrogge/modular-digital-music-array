@@ -32,7 +32,7 @@ import { paddedCount, plural } from "./format.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
-import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
+import { debounce, requestGuard, sequence } from "./flow.js";
 import { overlaysLayer } from "./overlays.js";
 import { pageFrames } from "./pageFrames.js";
 import { init as initToast, toast } from "./toast.js";
@@ -249,71 +249,6 @@ export function confirmDlg(title, text, ok, fn, opts = {}) {
     no: opts.onCancel || null,
     back: opener ? { opener, home: homeOf(opener) } : null,
   });
-}
-
-/** The pattern a playlist name has, and the field's hint for it. */
-export const NAME_PATTERN = "[A-Za-z0-9_\\-]+";
-export const NAME_HINT = "Letters, digits, _ and - only";
-
-/** Ask for a playlist name: askText with a name's pattern. */
-export const askName = (slot, opener, cfg) => askText(slot, opener, { pattern: NAME_PATTERN, hint: NAME_HINT, ...cfg });
-
-/**
- * Ask for a text with an input in `slot` (no browser prompt); `opener` is the button that asked
- * (it shows aria-expanded and gets the focus back on Esc). Enter calls `submit(text)`, which
- * resolves true to close the input or false to keep it open (it reports its own failures); Esc, or
- * leaving the field empty, cancels. A text the field's pattern refuses is reported by the field.
- * cfg: { label (aria-label), placeholder, submit, pattern (none: any text), hint (the field's title),
- * value (a text to start with, selected: typing replaces it), expanded(open) (says whether the field is
- * open: by default on the opener's aria-expanded; a root that draws its opener draws it from its state) }.
- */
-export function askText(slot, opener, { label, placeholder, submit, pattern, hint, value, expanded = (on) => opener.setAttribute("aria-expanded", String(on)) }) {
-  const open = slot.querySelector("input");
-  if (open) {
-    open.focus();
-    return;
-  }
-  const sending = exclusive();
-  const close = (refocus) => {
-    slot.replaceChildren();
-    expanded(false);
-    if (refocus) opener.focus();
-  };
-  const input = h("input", {
-    class: "newpl",
-    type: "text",
-    placeholder,
-    title: hint,
-    pattern,
-    value,
-    "aria-label": label,
-    autocomplete: "off",
-    spellcheck: "false",
-  });
-  async function send() {
-    const name = input.value.trim();
-    if (!name || sending.busy() || !input.reportValidity()) return;
-    await sending.run(async () => {
-      if (await submit(name)) close(false);
-    });
-  }
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      send();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      close(true);
-    }
-  });
-  input.addEventListener("blur", () => {
-    if (!sending.busy() && !input.value) close(false);
-  });
-  slot.replaceChildren(input);
-  expanded(true);
-  input.focus();
-  input.select();
 }
 
 /* ============================================================ action menu */

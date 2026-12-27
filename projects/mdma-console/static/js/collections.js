@@ -24,8 +24,8 @@ export const LIBRARY_LINK = { href: "#/library", text: "Back to Library" };
 export { SETTINGS_LINK, backLink, pageHead }; // defined in links.js and lists.js; the pages keep importing them from here
 
 /**
- * A collection page drawn into `root`: its head (collectionHead.ts HeadSpec `o.head`), then `o.slot` when
- * the page has one (a DOM element for core.js askText, which can't sit inside a root until #262 S5.8), then
+ * A collection page drawn into `root`: its head (collectionHead.ts HeadSpec `o.head`), then `o.ask` when
+ * the page has one (the slot of its asks, askText.ts askSlot), then
  * the pane (narrowedRows options `o.pane`). `o.side` is the page's side when the head starts (a playlist's;
  * null for an album or an artist). Returns the router's cleanup (`stop`), the head's root (`head()`, which
  * the page gives its side as it changes), and the pane's `reread` (the page has new rows).
@@ -47,7 +47,7 @@ export function collectionPage(root, o) {
     reread: pane.reread,
     stop: mountPage(root, [
       headPart(o.head, world, () => ({ shown: pane.told() && shownOf(pane.told()), side: o.side ?? null }), (r) => (head = r)),
-      ...(o.slot ? [domPart(o.slot)] : []),
+      ...(o.ask ? [o.ask] : []),
       domPart(pane.el, () => pane.dispose()),
     ], world.doc),
   };

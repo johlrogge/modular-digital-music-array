@@ -59,7 +59,7 @@ export interface HeadState {
   readonly deleting: boolean;
   /** The Bandcamp badge discloses the pending items. */
   readonly pendingOpen: boolean;
-  /** The field "Link to Bandcamp…" asks in is open (core.js askText says so). */
+  /** The field "Link to Bandcamp…" asks in is open (askText.ts says so). */
   readonly asking: boolean;
   /** The covers that failed to load. */
   readonly broken: readonly string[];
@@ -315,7 +315,7 @@ export const playlistActions = (name: string) => (s: HeadState): View<HeadAction
     ]
     : side.link === null
     ? [
-      // Whether its field is open is told by core.js askText (`asking`), so a redraw draws what is true.
+      // Whether its field is open is told by askText.ts (`asking`), so a redraw draws what is true.
       v(
         "button",
         {

@@ -1,7 +1,7 @@
 // The library on utsikt (ADR-073, #262 S5.2): `#/library/:tab`, a page of parts. The head (a root: the title
 // and the links to Recordings, Marked and Manage), narrow.js's bar (a root in its own host, narrowBar.ts), the tabs (a root:
 // Tracks / Albums / Artists / Playlists, with their counts while narrowed), on the Playlists tab the
-// new-playlist bar (DOM while its name field is core.js askText's, #262 S5.8), and the region: the Tracks
+// new-playlist bar (a root, and the slot its name is asked in: askText.ts), and the region: the Tracks
 // tab's pane (rowPane.ts, libraryTracks.ts: the bulk bar is drawn in its root, rowsAbove.ts) or a grid of
 // cards (a root). Each answer of the bar is worked out once (libraryShown) and handed to the tabs and the
 // grid. The grid follows the bar's answers, so a new catalogue (asked again, and the bar left alone while it
@@ -12,11 +12,11 @@ import type { Step } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
-import { domPart, mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
-import { h, icon, plural, reportFault } from "./core.js";
+import { classed, domPart, mountPage, mountRoot, type Part, type Root, type RootWorld } from "./pageRoots.js";
+import { askSlot } from "./askText.js";
+import { plural, reportFault } from "./core.js";
 import { onView } from "./router.js";
 import { groupAlbums, groupArtists, playlistsByName, visiblePlaylists } from "./logic.js";
-import { btn } from "./lists.js";
 import { type AnswerCtx, catalogueRefresh, type Note, rowPane } from "./rowPane.js";
 import { filterCount, LIBRARY_KEY, matchLibrary, narrowedView } from "./narrow.js";
 import { narrowOf } from "./trackListView.js";
@@ -34,6 +34,7 @@ import {
   cardUpdate,
   type Library,
   libraryNow,
+  iconButton,
   linkButton,
   note,
   playCard,
@@ -259,19 +260,32 @@ function headPart(world: RootWorld): Part {
     ).stop;
 }
 
-/** The new-playlist bar: New playlist (its name asked for in the bar, core.js askText) and the Bin. Drawn once: what is typed survives every redraw. */
-function newPlaylistBar(): HTMLElement {
-  const ask = h("div");
-  const opener = btn("plus", "New playlist", {
-    "aria-expanded": "false",
-    onclick: () => askNewPlaylist(ask, opener),
-  });
-  // A link that looks like a button (listViews.ts linkButton), until this bar is a root (#262 S5.8).
-  return h("div", { class: "newpl-bar" }, [
-    opener,
-    h("a", { class: "btn ghost", href: "#/bin" }, [icon("trash", "sm"), "Bin"]),
-    ask,
-  ]);
+type BarAction = { readonly type: "new" } | { readonly type: "asking"; readonly open: boolean };
+
+/**
+ * The new-playlist bar: New playlist and the Bin (a root, whether the name's field is open as its state),
+ * and the slot the name is asked for in (askText.ts), in one row. What is typed survives every redraw.
+ */
+function newPlaylistBar(world: RootWorld): Part {
+  let slot: HostElement | null = null;
+  const buttons: Part = (host) =>
+    mountRoot<boolean, BarAction, "new">(
+      host,
+      {
+        init: { state: false, effects: [] },
+        update: (asking, a) => (a.type === "new" ? { state: asking, effects: ["new"] } : { state: a.open, effects: [] }),
+        view: (asking) => [
+          iconButton<BarAction>("plus", "New playlist", "", { type: "new" }, { expanded: asking }),
+          linkButton<BarAction>("#/bin", "trash", "Bin"),
+        ],
+      },
+      world,
+      (_new, act) => {
+        const opener = (host as unknown as ParentNode).querySelector("button")!;
+        askNewPlaylist(slot, opener, (open: boolean) => act({ type: "asking", open }));
+      },
+    ).stop;
+  return classed("newpl-bar", (bar) => mountPage(bar, [buttons, askSlot((s) => (slot = s))], world.doc));
 }
 
 /** The library at `#/library/:tab`; the router calls what it returns when the page is left. */
@@ -357,17 +371,14 @@ export function viewLibrary(
     return r.stop;
   };
   const region: Part = tracksPane
-    ? domPart(
-      h("div", { class: "section lib-region" }, [tracksPane.el]),
-      tracksPane.dispose,
-    )
+    ? classed("section lib-region", domPart(tracksPane.el, tracksPane.dispose))
     : gridPart;
 
   const stop = mountPage(root as unknown as HostElement, [
     headPart(world),
     domPart(view.el, view.dispose),
     tabsPart,
-    ...(tab === "playlists" ? [domPart(newPlaylistBar())] : []),
+    ...(tab === "playlists" ? [newPlaylistBar(world)] : []),
     region,
   ], world.doc);
 

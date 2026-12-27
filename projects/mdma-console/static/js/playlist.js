@@ -9,7 +9,8 @@
 // (workbench.js), which uses the server's edit routes (ADR-027 §9). A playlist linked to Bandcamp
 // shows a badge and a Sync button (ADR-032): the sync is a job the page starts and polls, and its
 // toast offers Undo, and a menu next to it unlinks; an unlinked one offers "Link to Bandcamp…".
-import { h, store, api, call, enc, plural, playlistHref, loadPlaylists, ofPlaylist, setOf, askName, askText, openMenu, closeMenu, revertPlaylist } from "./core.js";
+import { store, api, call, enc, plural, playlistHref, loadPlaylists, ofPlaylist, setOf, openMenu, closeMenu, revertPlaylist } from "./core.js";
+import { askName, askSlot, askText } from "./askText.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { playlistRows, albumCovers } from "./logic.js";
@@ -290,8 +291,8 @@ async function linkAndSync(name, source) {
 
 /**
  * The page's head's effects (collectionHead.ts PageEffect): Sync, the Bandcamp options menu, the link menu
- * (its "Paste a URL…" asks in `slot`, a DOM part after the head, as core.js askText is DOM until #262
- * S5.8), and Delete. `act`: { linked(link), unlinked() }, which the page gives its head.
+ * (its "Paste a URL…" asks in the page's ask slot, `slot()`, a part after the head: askText.ts), and
+ * Delete. `act`: { linked(link), unlinked() }, which the page gives its head.
  */
 const runPage = (name, slot, act) => (effect, back, host) => {
   /** The head's button a menu opens at, found by its `data-act`. */
@@ -309,7 +310,7 @@ const runPage = (name, slot, act) => (effect, back, host) => {
       return;
     case "link-to": {
       const at = opener();
-      const paste = [null, "Paste a URL…", () => askLink(slot, at, name, act.linked, (open) => back({ type: "asking", open }))];
+      const paste = [null, "Paste a URL…", () => askLink(slot(), at, name, act.linked, (open) => back({ type: "asking", open }))];
       pickBandcamp(at, { head: "Link to Bandcamp", extra: paste }, (playlist) => linkNow(name, playlist.source, act.linked));
       return;
     }
@@ -328,11 +329,12 @@ const playlistStats = (all) => {
 /**
  * Offer the two ways to a new playlist in a menu at `opener`, the button that asked: an empty one,
  * or one from the Bandcamp playlists that are not linked yet. Both ask for the name with an input
- * in `slot` (no browser prompt); the opener shows aria-expanded and gets the focus back on Esc.
+ * in `slot` (no browser prompt, askText.ts); the opener gets the focus back on Esc, and `expanded(open)`
+ * hears whether the field is open (by default the opener's aria-expanded says it).
  */
-export function askNewPlaylist(slot, opener) {
-  const empty = () => askEmptyPlaylist(slot, opener);
-  const fromBandcamp = () => pickBandcamp(opener, { head: "New playlist from Bandcamp", unlinkedOnly: true }, (playlist) => askBandcampName(slot, opener, playlist));
+export function askNewPlaylist(slot, opener, expanded) {
+  const empty = () => askEmptyPlaylist(slot, opener, expanded);
+  const fromBandcamp = () => pickBandcamp(opener, { head: "New playlist from Bandcamp", unlinkedOnly: true }, (playlist) => askBandcampName(slot, opener, playlist, expanded));
   openMenu(opener, [["plus", "Empty playlist…", empty], ["cloud", "From Bandcamp…", fromBandcamp]], ["New playlist"]);
 }
 
@@ -350,8 +352,9 @@ async function createPlaylist(name) {
 }
 
 /** Ask for the name of an empty playlist. Enter creates it and opens it in the workbench; Esc, or leaving the field empty, cancels. A name the field's pattern refuses is reported by the field; any other refusal shows as a toast with the server's message, and the input stays. */
-function askEmptyPlaylist(slot, opener) {
+function askEmptyPlaylist(slot, opener, expanded) {
   askName(slot, opener, {
+    expanded,
     label: "New playlist name",
     placeholder: "New playlist name",
     submit: async (name) => {
@@ -363,8 +366,9 @@ function askEmptyPlaylist(slot, opener) {
 }
 
 /** Ask for the local name of the Bandcamp `playlist`, proposed by the server (`playlist.name`, its naming rule). Enter creates the playlist, links it and starts the sync; the input stays for a name that is taken. */
-function askBandcampName(slot, opener, playlist) {
+function askBandcampName(slot, opener, playlist, expanded) {
   askName(slot, opener, {
+    expanded,
     label: "Name of the new playlist",
     placeholder: "Name of the new playlist",
     value: playlist.name,
@@ -394,10 +398,11 @@ function viewPlaylist(root, params) {
     side = { ...side, ...patch };
     if (!life.gone) page.head()?.dispatch({ type: "side", side });
   };
-  const slot = h("div");
+  /** The ask slot's host, once the page has made it. */
+  let slot = null;
   const page = collectionPage(root, {
     side,
-    slot,
+    ask: askSlot((host) => (slot = host)),
     head: {
       back: { href: "#/library/playlists", text: "Library" },
       label: "Playlist",
@@ -411,7 +416,7 @@ function viewPlaylist(root, params) {
       // Narrowed rows always carry a hash (setOf checks): an unavailable line has none, so no
       // search matches it. The playlist route cannot queue a subset, so the shown rows go as hashes.
       queueSet: (rows, narrowed) => (narrowed ? setOf(rows) : ofPlaylist(name)),
-      run: runPage(name, slot, { linked: (link) => tellHead({ link }), unlinked: () => tellHead({ link: null }) }),
+      run: runPage(name, () => slot, { linked: (link) => tellHead({ link }), unlinked: () => tellHead({ link: null }) }),
     },
     pane: {
       key: "playlist",
