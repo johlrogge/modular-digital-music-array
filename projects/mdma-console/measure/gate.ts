@@ -23,6 +23,10 @@
 // - The served catalogue (`serveTracks`): while it is on, GET /api/tracks is answered from the
 //   node's real answer and a function the harness gives (the library's made-up catalogue,
 //   libraryPlan.ts syntheticCatalogue): only the browser sees it, nothing is written on the node.
+// - A served answer (`serveGet`): a GET of one path answered by the gate itself with the JSON the
+//   harness gives (the workbench's made-up playlist, workbenchPlan.ts servedPlaylist). It never reaches
+//   the node, so the node holds nothing for it, and it is never held: it stands for no server event,
+//   and the draw that asked for it is what a sample times.
 
 /** One sample of a draw: how long, whether the harness's `drew` held at its end, whether the region changed, and whether a frame callback asked for since its start ran. */
 export interface Drawn {
@@ -68,6 +72,8 @@ export interface Gate {
   calm(): Promise<void>;
   /** Answer GET /api/tracks with `serve(the node's answer)` from now on; null: the node's answer as it is. */
   serveTracks(serve: ((real: unknown[]) => unknown[]) | null): void;
+  /** Answer every GET of `path` with `body` from now on, here, never asking the node; null: the node answers again. */
+  serveGet(path: string, body: unknown): void;
   /** How many server events `match` holds were handed to the console since the gate was installed (after the gate let them through). */
   heard(match: (ev: Heard) => boolean): number;
 }
@@ -100,6 +106,7 @@ export function installGate(): void {
   let inflight = 0;
   const sentUrls: string[] = [];
   let serving: ((real: unknown[]) => unknown[]) | null = null;
+  const served = new Map<string, string>();
   const heard: Heard[] = [];
   const open = (url: string) => (held && !(pass !== null && url.includes(pass)) ? new Promise<void>((r) => waiting.push(r)) : Promise.resolve());
   const raf0 = w.requestAnimationFrame.bind(w);
@@ -110,6 +117,8 @@ export function installGate(): void {
   let armed: { path: string; watch: () => Watch; what: string; done: (o: Outcome) => void } | null = null;
   // The path of a URL as the console asks for it ("/api/tracks", or a full URL): no origin, no query.
   const pathOf = (url: string) => url.replace(/^[a-z]+:\/\/[^/]+/i, "").split(/[?#]/)[0];
+  const methodOf = (args: Any[]) => String((args[1] && args[1].method) || (args[0] instanceof Request ? args[0].method : "GET")).toUpperCase();
+  const json = (text: string) => new Response(text, { status: 200, headers: { "content-type": "application/json" } });
 
   const gate: Gate = {
     hold: (except) => {
@@ -208,6 +217,7 @@ export function installGate(): void {
       if (quiet < 2) throw new Error("the page never went quiet: " + inflight + " request(s) still in flight");
     },
     serveTracks: (serve) => void (serving = serve),
+    serveGet: (path, body) => void (body === null ? served.delete(path) : served.set(path, JSON.stringify(body))),
     heard: (match) => heard.filter(match).length,
   };
   w.__gate = gate;
@@ -238,11 +248,10 @@ export function installGate(): void {
   // The node's answer, or for GET /api/tracks while a catalogue is served, that answer made into it.
   const answer = async (url: string, args: Any[]) => {
     const res = await fetch0(...args);
-    const method = String((args[1] && args[1].method) || (args[0] instanceof Request ? args[0].method : "GET")).toUpperCase();
     const serve = serving;
-    if (!serve || method !== "GET" || pathOf(url) !== TRACKS || !res.ok) return res;
+    if (!serve || methodOf(args) !== "GET" || pathOf(url) !== TRACKS || !res.ok) return res;
     const real = JSON.parse(await res.text());
-    return new Response(JSON.stringify(serve(real)), { status: 200, headers: { "content-type": "application/json" } });
+    return json(JSON.stringify(serve(real)));
   };
   const gated = async (url: string, args: Any[]) => {
     inflight++;
@@ -267,6 +276,8 @@ export function installGate(): void {
   w.fetch = async (...args: Any[]) => {
     const url = String(args[0] instanceof Request ? args[0].url : args[0]);
     sentUrls.push(url);
+    const own = methodOf(args) === "GET" ? served.get(pathOf(url)) : undefined;
+    if (own !== undefined) return json(own);
     const mine = armed !== null && url.includes(armed.path) ? armed.path : null;
     if (mine) gate.hold(mine);
     let res: Any;

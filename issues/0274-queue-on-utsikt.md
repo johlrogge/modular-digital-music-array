@@ -279,3 +279,15 @@ The library's Tracks tab, Marked, and the album, artist and playlist pages draw 
 ## S3.4 on stage2 (2026-12-26, develop e7e02e2c, console asset 0a6f681d, cpu 1)
 
 The library harness after the Tracks tab moved onto the shared pane (`target/measure/library-utsikt-2026-12-26T20-07-14-100Z.json`): p95 within 3 ms of 804ed1d8 everywhere, first draw at 10,000 rows 83 → 49 ms. The deep no-change median at 10,000 rose 9 → 18 ms (p95 unchanged at 19). The four pages were not drawn by hand yet. The harness runs have written 552 mark facts on stage2 in all, each put back.
+
+## S4 workbench harness built (2026-12-27, `feature/measure-workbench`, not merged)
+
+`just console-measure-workbench <node> <label> [cpu]` measures the playlist workbench; `just console-measure-workbench-compare <a.json> <b.json>` pairs series by catalogue (length and kind), playlist length and scenario. Read-only (Joakim, Ludwig 1312): nothing is written on the node.
+- **Route and rows:** `#/playlist/mdma-measure-workbench/edit`, samples watching `#view`. Rows `#view [data-pane="lib"|"pl"] ul.trows li[data-at] .trow[data-mid]`:
+  - today's DOM: workbench.js's `section.wb-pane[data-pane]` around trackList.js `narrowedTracks` → lists.js `pagedList` rows (the bar's pane tabs carry `data-pane` too, on buttons that hold no list);
+  - S4.2/S4.3's utsikt panes (the design's section 5): the same sections around rowPane.ts `narrowedRows`, with trackRow.ts's `li[data-at]` and `.trow[data-mid]`.
+- **Data, labelled synthetic in the JSON:** the gate answers the playlist's GET itself (gate.ts `serveGet`, new): the node is never asked for it, and the answer is never held, since it stands for no server event. Playlists of 60 and 1,000 lines over the node's tracks in turn, so every line has its track in every catalogue. Catalogues: the node's own, then 1,000 and 10,000 made-up rows, the library harness's (`lengths`, `syntheticCatalogue`). Six steps at 967 tracks.
+- **Scenarios, 3 warm-ups and 20 samples each, every sample from a fresh top** (the workbench mounted anew at the top of the page): first draw (the playlist's load included), no-change (a `player` event), library scroll (one viewport), library End (on the focused first library row), cursor step (ArrowDown on the focused first playlist line). Scroll and End are judged against the budget alone, as the library's. A scroll that moves nothing fails, and so does a step that leaves the focus on its line; before a step's samples, the run checks that the playlist pane draws the served lines at their places.
+- **Refusals:** production by name or address (check-host.sh's `PRODUCTION_NAMES`), with no override; a playing node or a preview. `productionRefusal` now takes the harness's reason.
+- **Tests:** the plan, the served playlist, the gate's served answer and the pairing (`measureWorkbench.test.ts`); the probe on today's real workbench.js in the fake page behind a fake node, its selectors against the DOM panes, and the node sent only reads (`measureWorkbenchProbe.test.ts`); the run with a stubbed page (`measureWorkbenchRun.test.ts`).
+- **Next:** devops takes the `dom` baseline on stage2 before S4.2 merges.
