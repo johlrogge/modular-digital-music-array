@@ -28,10 +28,10 @@
 // one page where a plain click previews. A click on a row
 // (either pane) previews its track; a click on the previewing row pauses or resumes it; Back, B or
 // the toast's Back action ends it. What a preview holds and goes back to is the node's (ADR-031),
-// and so is which track is the preview: every row of it shows as previewing. The previewing row
-// expands into a timeline (timeline.js): seek, cues, bar lines and beat steps.
-import { $, $$, h, icon, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
-import { isPreviewOf, trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
+// and so is which track is the preview: every row of it shows as previewing. The preview deck under
+// the panes holds its timeline (timeline.js): seek, cues, bar lines and beat steps.
+import { $, $$, h, icon, on, route, store, playlistHref, plural, toast, catalogue, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
+import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, followFocus, escapeCursor, markerFor, gapOf, clampCursor, stepCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
 import { addKeys, emptyNote, focusedRow, markBusy, pressOnly, rowAt, rowOwnsKey, rowStep, setRove } from "./lists.js";
 import { exclusive } from "./flow.js";
@@ -76,6 +76,50 @@ function historyButton(name, iconId, stack, run, busy) {
     label.textContent = name + (stack.length ? " · " + stack.length : "");
   };
   return { el, paint };
+}
+
+/**
+ * The preview deck: under the panes, kept in view at the bottom above the player bar, it says what is
+ * being previewed and holds its timeline (timeline.js). It shows whatever the node previews, also a track
+ * whose rows narrowing hides, and is hidden while nothing is. It is painted on every player and tracks
+ * event, but the timeline is drawn again only when it is out of date (timeline.js timeline). While the deck shows, the
+ * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). `stop()` when the
+ * page goes.
+ */
+function previewDeck() {
+  const head = h("div", { class: "kicker wb-deck-head" });
+  const slot = h("div");
+  const el = h("section", { class: "wb-deck", "aria-label": "Preview", hidden: true }, [head, slot]);
+  const html = document.documentElement;
+  const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => html.style.setProperty("--wb-deck-h", el.offsetHeight + "px"));
+  if (ro) ro.observe(el);
+  let shown = null; // the hash previewed when last painted
+  const previewed = () => (store.player.preview ? store.player.now : null);
+  const paint = () => {
+    const now = previewed();
+    if (now !== shown) {
+      shown = now;
+      el.hidden = !now;
+      html.classList.toggle("wb-decked", !!now);
+      if (!now) slot.replaceChildren(); // no timeline left for the preview keys to find
+    }
+    if (!now) return;
+    const t = store.tracks.get(now) || placeholderTrack(now); // the catalogue may not be loaded yet
+    const said = "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "");
+    if (head.textContent !== said) head.textContent = said;
+    // Drawn again only for another track, a spectrum the track has got since (a reload of the catalogue), or a fetch
+    // that failed; otherwise it stays as drawn, its playhead on player.js's clock.
+    timeline(slot, t);
+  };
+  const offs = [on("player", paint), on("tracks", paint)];
+  paint();
+  const stop = () => {
+    offs.forEach((off) => off());
+    if (ro) ro.disconnect();
+    html.classList.remove("wb-decked");
+    html.style.removeProperty("--wb-deck-h");
+  };
+  return { el, stop };
 }
 
 function viewWorkbench(root, params) {
@@ -145,10 +189,6 @@ function viewWorkbench(root, params) {
   // A row is previewing when the node says its track is the preview: every row of that track, in
   // both panes, whoever started the preview and however the page got here.
   const previewRow = { previews: true };
-  /** A row that is previewing gets the timeline under it. */
-  const withTimeline = (li, row, t) => {
-    if (isPreviewOf(t.hash, store.player)) timeline(li, t);
-  };
 
   const undoBtn = historyButton("Undo", "left", undo, () => undoIt(), sending.busy);
   const redoBtn = historyButton("Redo", "right", redo, () => redoIt(), sending.busy);
@@ -355,7 +395,6 @@ function viewWorkbench(root, params) {
       filtersHint: (state, { text, f }) => emptyHint(f, state.data && state.data.resolved, text),
       row: {
         ...previewRow,
-        decorate: withTimeline,
         sub: "artist",
         quick: { label: "Add", run: addTrack }, // swipe right
         end: (t) => [tool("plus", "Add " + quoted(t), () => addTrack(t))],
@@ -376,10 +415,7 @@ function viewWorkbench(root, params) {
         reorder,
         end: (t) => [tool("trash", "Remove " + quoted(t) + " (Del)", () => remove(t))],
         extra: (t) => [["trash", "Remove from playlist (Del)", () => remove(t)]],
-        decorate: (li, row, t) => {
-          editable(li, row, t);
-          withTimeline(li, row, t);
-        },
+        decorate: editable,
       },
       empty: { missing: () => (store.order.length ? ["Empty playlist", "Add songs from the library."] : NO_MUSIC), none: NONE },
       onChange: ({ all, narrowed }) => {
@@ -415,7 +451,10 @@ function viewWorkbench(root, params) {
       );
     }
     paintHistory();
-    return [h("div", { class: "wb-bar" }, [tabs, undoBtn.el, redoBtn.el]), wb];
+    // Made with the parts it is appended with: its timeline is drawn a promise later, on the page.
+    const deck = previewDeck();
+    life.onEnd(deck.stop);
+    return [h("div", { class: "wb-bar" }, [tabs, undoBtn.el, redoBtn.el]), wb, deck.el];
   }
 
   root.appendChild(backLink(playlistHref(name), "Playlist"));
