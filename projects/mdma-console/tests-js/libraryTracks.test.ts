@@ -167,7 +167,7 @@ test("a player event changes no node but the rows of what stopped and started pl
 test("a search narrows the rows to the server's answer in the sort, with the bulk bar over them and the tabs' counts", async () => {
   await searched("narrows", { status: 200, body: { tracks: [A, B], playlists: [] } });
   assertEquals(
-    [rows(), bulk()!.querySelector(".kicker")!.textContent, viewRoot.querySelector(".seg button .n")!.textContent],
+    [rows(), bulk()!.querySelector(".kicker")!.textContent, viewRoot.querySelector(".seg a .n")!.textContent],
     [[["1", B], ["3", A]], "2 tracks match", "2"],
   );
   await cleared();

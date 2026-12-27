@@ -431,9 +431,7 @@ export function albumTile<A extends Tagged>(a: Album, acts: CoverActs<A>): View<
 }
 
 /** What a segmented control may have beside its items. */
-export interface SegmentedOptions<Id extends string> {
-  /** Each item's count after its text (`.n`: the library's tabs while narrowed). */
-  readonly counts?: Readonly<Record<Id, number>> | null;
+export interface SegmentedOptions {
   /** The group's id (the filters sheet's groups). */
   readonly id?: string;
   /** Every button disabled (the sheet's shapes below 2 steps). */
@@ -449,7 +447,7 @@ export function segmentedView<A extends Tagged, Id extends string>(
   items: readonly (readonly [Id, string])[],
   current: Id,
   pick: (id: Id) => A,
-  { counts = null, id: groupId, disabled = false }: SegmentedOptions<Id> = {},
+  { id: groupId, disabled = false }: SegmentedOptions = {},
 ): View<A> {
   const v = viewsOf<A>();
   return v(
@@ -462,7 +460,30 @@ export function segmentedView<A extends Tagged, Id extends string>(
         "aria-pressed": id === current ? "true" : "false",
         ...(disabled ? { disabled: "disabled" as const } : {}),
         on: { click: pick(id) },
-      }, text, counts ? v("span", { class: "n" }, String(counts[id])) : null)
+      }, text)
+    ),
+  );
+}
+
+/**
+ * A segmented control whose items go to a page: a group of links labelled `label`, one per item ([id, text])
+ * to `href(id)`, the one whose id is `current` the `aria-current` page, each with its count after its text
+ * (`.n`: the library's tabs while narrowed) while there are `counts`. The browser follows them, so a link
+ * opens in a new tab as any other.
+ */
+export function segmentedLinks<A extends Tagged, Id extends string>(
+  label: string,
+  items: readonly (readonly [Id, string])[],
+  current: Id,
+  href: (id: Id) => string,
+  counts: Readonly<Record<Id, number>> | null = null,
+): View<A> {
+  const v = viewsOf<A>();
+  return v(
+    "div",
+    { class: "seg", role: "group", "aria-label": label },
+    items.map(([id, text]) =>
+      v("a", { key: id, href: href(id), ...(id === current ? { "aria-current": "page" as const } : {}) }, text, counts ? v("span", { class: "n" }, String(counts[id])) : null)
     ),
   );
 }
