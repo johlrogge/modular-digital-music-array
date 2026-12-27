@@ -1,7 +1,8 @@
-// Copied from utsikt v0.25.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.26.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
+import { type Frames, frames } from "./frame.js";
 import { closed, keyed, type Opened, type Overlay, traits } from "./overlay.js";
 import {
   type Autoscroll,
@@ -87,7 +88,7 @@ export interface HostDocument extends HostTarget {
   getElementById(id: string): { inert: boolean } | null;
   /** Without them, the browser's ResizeObserver and IntersectionObserver. */
   readonly observers?: HostObservers;
-  /** Runs the callback before the next repaint; without it, requestAnimationFrame. */
+  /** The clock of a renderer's own `frames`; without it, requestAnimationFrame. */
   frame?(callback: () => void): void;
   /** Without it, the browser's window. */
   readonly viewport?: HostViewport;
@@ -168,6 +169,8 @@ type Open<A extends Tagged> = Opened<HostNode, MountedElement<A>>;
 export interface Options {
   /** The ids of elements outside the root that are inert while a modal is open. */
   readonly outside?: readonly string[];
+  /** The page's frame queue, for the app's `schedule` too; without it, its own. */
+  readonly frames?: Frames;
 }
 
 /** Returns a function that makes the children of `root` match the views it is given. */
@@ -205,6 +208,9 @@ export function renderer<A extends Tagged>(
   let draws = 0;
   // The events that a node's own listener turned into an action.
   const handled = new WeakSet<Event>();
+  // Whether this draw wrote, created, moved or removed a node: only then may the page's
+  // layout have changed, and the watchers of the viewport are measured.
+  let wrote = false;
   // A click outside the top menu closes it, judged when the click begins, so that a
   // page that stops the click can't keep the menu open. The close comes after the
   // action of the element of the page that hears the click, as a toggle needs, and at
@@ -289,8 +295,7 @@ export function renderer<A extends Tagged>(
   // While an element has `autoscroll`, the pointer's last position, captured or not,
   // and one frame loop; with none, the loop ends at its next frame.
   const scrolling = new Map<MountedElement<A>, Autoscroll<A>>();
-  const frame = doc.frame?.bind(doc) ??
-    ((callback: () => void) => void requestAnimationFrame(callback));
+  const frame = (options.frames ?? frames(doc.frame?.bind(doc))).next;
   let pointerY: number | null = null;
   let requested = false;
   const onPointermove = (e: Event) =>
@@ -312,16 +317,20 @@ export function renderer<A extends Tagged>(
     }
   }
   // An action may draw away, or change, an element that comes later in the frame.
+  // A page it scrolled is measured in the same frame, so the step is drawn before paint.
   function scrollFrame(): void {
     requested = false;
+    let paged = false;
     for (const mounted of [...scrolling.keys()]) {
       const view = scrolling.get(mounted);
       if (!view || pointerY === null) continue;
       const scroller = scrollers[view.scrolls ?? "self"](mounted.node);
       const by = scrollBy(scroller, view.edge, pointerY);
       const action = by === 0 ? null : view.scrolled(by);
+      if (by !== 0 && view.scrolls === "page") paged = true;
       if (action) dispatch(action);
     }
+    if (paged) measure();
     scrolls();
   }
   // The elements whose view has `viewport`, all measured in the frame after a draw, a
@@ -358,6 +367,7 @@ export function renderer<A extends Tagged>(
     if (on) viewing.set(mounted, null);
     else viewing.delete(mounted);
     hear(viewing.size > 0);
+    if (on) tell();
   }
   function tell(): void {
     if (due || viewing.size === 0) return;
@@ -366,7 +376,11 @@ export function renderer<A extends Tagged>(
   }
   // An action may draw away an element that comes later in the frame, or add one: the
   // map's iteration skips the one and tells the other in this frame.
+  // A frame that a page autoscroll measured already measures nothing more.
   function viewFrame(): void {
+    if (due) measure();
+  }
+  function measure(): void {
     due = false;
     for (const [mounted, last] of viewing) {
       const place = {
@@ -379,13 +393,35 @@ export function renderer<A extends Tagged>(
       if (action) dispatch(action);
     }
   }
+  // The elements whose event gave an action, such as a field the user typed in. The
+  // next draw gives each the attributes it was last drawn with, so that a row that
+  // `memo` skips, or the same views drawn again, still shows the state.
+  const acted = new Set<MountedElement<A>>();
+  function restore(): void {
+    for (const { node, attrs } of acted) {
+      for (const name of Object.keys(attrs)) {
+        if (writeAttr(node, name, attrs[name])) wrote = true;
+      }
+    }
+    acted.clear();
+  }
+  // The views of the last draw that was done, which the same views skip, as `memo` does.
+  let done: readonly View<A>[] | null = null;
   return (views) => {
+    wrote = false;
+    if (views === done) {
+      restore();
+      if (wrote) tell();
+      return;
+    }
+    done = null;
     const draw = ++draws;
     trail = [];
     lost = null;
     opened = [];
     asking = [];
     patchChildren(top, views);
+    restore();
     first = false;
     const { kept, dropped } = closed(
       stack,
@@ -394,10 +430,12 @@ export function renderer<A extends Tagged>(
     stack = kept;
     listen(stack.length > 0);
     scrolls();
-    tell();
+    if (wrote) tell();
     moveFocus(draw, dropped);
     // After the focus, so that a missing id leaves the modal with it.
     inert(trapping() !== undefined);
+    // A blur during the focus may have drawn newer views.
+    if (draws === draw) done = views;
   };
 
   // One move of the focus per draw, since each move gives the element it leaves a blur,
@@ -417,18 +455,23 @@ export function renderer<A extends Tagged>(
   function focusAsked(
     { node, select }: { node: HostElement; select: boolean },
   ): boolean {
-    if (!root.contains(node)) return false;
-    node.focus({ preventScroll: true });
-    if (doc.activeElement !== node) return false;
+    if (!root.contains(node) || !focusOn(node)) return false;
     node.scrollIntoView({ block: "nearest" });
+    tell();
     if (select) node.select?.();
     return true;
   }
 
   function focusOpener({ opener }: Open<A>): boolean {
-    if (!opener || !root.contains(opener)) return false;
-    (opener as HostElement).focus();
-    return doc.activeElement === opener;
+    return opener !== null && root.contains(opener) &&
+      focusOn(opener as HostElement);
+  }
+
+  // The focus that the renderer moves on its own doesn't scroll: the user stays where
+  // they are, and an overlay is drawn where it shows. Tab inside a modal scrolls, as Tab does.
+  function focusOn(node: HostElement): boolean {
+    node.focus({ preventScroll: true });
+    return doc.activeElement === node;
   }
 
   function onKeydown(event: Event): void {
@@ -488,10 +531,9 @@ export function renderer<A extends Tagged>(
     if (!("children" in mounted)) return false;
     const { node } = mounted;
     const tabbable = node.getAttribute("tabindex") !== "-1";
-    const self = () => (node.focus(), doc.activeElement === node);
-    if (order === "tab" && tabbable && self()) return true;
+    if (order === "tab" && tabbable && focusOn(node)) return true;
     if (mounted.children.some((child) => focusIn(child, order))) return true;
-    return order === "script" && !tabbable && self();
+    return order === "script" && !tabbable && focusOn(node);
   }
 
   function emptyElement(
@@ -527,8 +569,9 @@ export function renderer<A extends Tagged>(
   function patch(mounted: Mounted<A>, view: View<A>, created: boolean): void {
     if (typeof view === "string") {
       const { node } = mounted as MountedText;
-      if (node.data !== view) node.data = view;
-      return;
+      if (node.data === view) return;
+      node.data = view;
+      return void (wrote = true);
     }
     const element = mounted as MountedElement<A>;
     const { memo } = view;
@@ -585,7 +628,7 @@ export function renderer<A extends Tagged>(
     // still knows of all the attributes the node may have.
     mounted.attrs = { ...mounted.attrs, ...attrs };
     for (const name of Object.keys(mounted.attrs)) {
-      writeAttr(mounted.node, name, attrs[name]);
+      if (writeAttr(mounted.node, name, attrs[name])) wrote = true;
     }
     mounted.attrs = attrs;
   }
@@ -603,6 +646,7 @@ export function renderer<A extends Tagged>(
       const wanted = style[name]?.trim() ?? "";
       if (node.getPropertyValue(name) === wanted) continue;
       node.setProperty(name, wanted);
+      wrote = true;
       if (node.getPropertyValue(name) !== wanted) {
         throw new Error(`style: the browser refused ${name}: ${wanted}`);
       }
@@ -632,6 +676,7 @@ export function renderer<A extends Tagged>(
         } finally {
           if (action) {
             handled.add(event);
+            acted.add(mounted);
             dispatch(action);
           }
           closeOutside(event);
@@ -668,6 +713,7 @@ export function renderer<A extends Tagged>(
         lost = [...trail, { parent, before: at - 1, after: at }];
       }
       parent.node.removeChild(child.node);
+      wrote = true;
       if ("children" in child) elements(child).forEach(forget);
     }
     place(parent.node, children.map((child) => child.node));
@@ -687,7 +733,10 @@ export function renderer<A extends Tagged>(
     for (const node of nodes.toReversed()) {
       const inPlace = parent.contains(node) && node.nextSibling === next;
       const focused = active !== null && node.contains(active);
-      if (!inPlace && !focused) parent.insertBefore(node, next);
+      if (!inPlace && !focused) {
+        parent.insertBefore(node, next);
+        wrote = true;
+      }
       next = node;
     }
   }
@@ -770,25 +819,27 @@ function elements<A extends Tagged>(
 }
 
 // Compares with the node, not with the previous view: what the user typed is on the node
-// only, and writing an equal value could move the cursor.
+// only, and writing an equal value could move the cursor. Tells whether it wrote.
 function writeAttr(
   node: HostElement,
   name: string,
   value: string | number | undefined,
-): void {
+): boolean {
   // A value left out is cleared, the one value a file field takes.
   if (name === "value") {
     const field = node as HostElement & { value: string };
     const wanted = String(value ?? "");
-    if (field.value !== wanted) field.value = wanted;
-    return;
+    if (field.value === wanted) return false;
+    field.value = wanted;
+    return true;
   }
   const wanted = value === undefined || isOff(name, value)
     ? null
     : String(value);
-  if (node.getAttribute(name) === wanted) return;
+  if (node.getAttribute(name) === wanted) return false;
   if (wanted === null) node.removeAttribute(name);
   else node.setAttribute(name, wanted);
+  return true;
 }
 
 function isOff(name: string, value: string | number): boolean {

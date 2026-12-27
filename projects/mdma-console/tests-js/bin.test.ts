@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { type Answer, assertEquals, clock, fakeNode, markup, settle } from "./fakeNode.ts";
 import { type Action, binPage, initial, type State, update } from "../static/js/bin.ts";
+import { handFrames } from "./handFrames.ts";
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const refused = (status: number, body: unknown = { error: "no" }): Answer => ({ status, body });
@@ -70,7 +71,7 @@ function page() {
   const time = clock();
   const leave = binPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     say: (text) => said.push(text),
     report: (error) => reported.push(error),
     confirm: (title, text, ok, yes) => asked.push({ title, text, ok, yes }),

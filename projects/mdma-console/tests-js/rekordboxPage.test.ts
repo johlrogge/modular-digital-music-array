@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { assertEquals, settle } from "./fakeNode.ts";
 import { rekordboxPage } from "../static/js/rekordbox.ts";
+import { handFrames } from "./handFrames.ts";
 
 const IMPORT_DRY = "mdma rekordbox import --enrich --all-playlists --dry-run --report ~/Desktop/mdma-unmatched.tsv ~/rekordbox.xml";
 const IMPORT = "mdma rekordbox import --enrich --all-playlists --report ~/Desktop/mdma-unmatched.tsv ~/rekordbox.xml";
@@ -28,7 +29,7 @@ function page({ hostname = "mdma-stage2.local", copies = true, copy = () => Prom
   const reported: unknown[] = [];
   rekordboxPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     say: (text) => said.push(text),
     report: (error) => reported.push(error),
     copy: (text) => (copied.push(text), copy(text)),

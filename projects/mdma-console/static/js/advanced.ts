@@ -3,6 +3,8 @@
 // one view; the loop is there for the draw and for `report`, like every page on utsikt.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
+import { pageFrames } from "./pageFrames.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { reportFault } from "./core.js";
 import { settingsPage } from "./lists.js";
@@ -38,8 +40,8 @@ export function view(_state: State): View<Action>[] {
 /** What the page runs against; tests supply their own. */
 export interface World {
   readonly doc: HostDocument;
-  /** Calls a draw later. */
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   /** Gets what a view or draw threw. */
   readonly report: (error: unknown) => void;
 }
@@ -47,8 +49,8 @@ export interface World {
 /** Runs the page on `body`. */
 export function advancedPage(body: HostElement, world: World): void {
   start({ init, update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch),
-    schedule: world.schedule,
+    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
+    schedule: world.frames.draw,
     report: world.report,
     run() {},
   });
@@ -58,7 +60,7 @@ export function advancedPage(body: HostElement, world: World): void {
 export function viewAdvanced(root: HTMLElement): void {
   advancedPage(settingsPage(root, "Advanced", []), {
     doc: document,
-    schedule: (draw) => requestAnimationFrame(draw),
+    frames: pageFrames,
     report: reportFault,
   });
 }

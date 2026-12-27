@@ -9,6 +9,7 @@ import { editFrom, previewAction, trackMenu } from "./lists.js";
 import { setSort } from "./narrow.js";
 import { parseWidths, widthsKey } from "./trackListLogic.js";
 import { browserStorage } from "./storage.js";
+import { pageFrames } from "./pageFrames.js";
 
 const QUICK_RUN = { now: actions.playNow, next: actions.queueNext, last: actions.queueLast };
 
@@ -40,7 +41,7 @@ export function remPx() {
 /** What every root needs from the page. */
 export const world = () => ({
   doc: document,
-  schedule: (draw) => requestAnimationFrame(draw),
+  frames: pageFrames,
   report: reportFault,
   confirm: confirmDlg,
   node: rootNode,

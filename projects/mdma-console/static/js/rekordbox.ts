@@ -4,6 +4,8 @@
 // are effects, as data (copying.ts), and `rekordboxPage` runs them.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
+import { pageFrames } from "./pageFrames.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { reportFault, toast } from "./core.js";
 import { copyText } from "./clipboard.js";
@@ -105,8 +107,8 @@ export function view({ node }: State): View<Action>[] {
 /** What the page needs from around it, so that tests can supply it. */
 export interface World extends Copier {
   readonly doc: HostDocument;
-  /** Calls a draw later. */
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   /** Gets what an update, view or draw threw. */
   readonly report: (error: unknown) => void;
   /** The host name the page was opened by. */
@@ -119,8 +121,8 @@ export interface World extends Copier {
  */
 export function rekordboxPage(body: HostElement, world: World): void {
   start({ init: init(world.hostname), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch),
-    schedule: world.schedule,
+    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
+    schedule: world.frames.draw,
     report: world.report,
     run: (effect, dispatch) => runCopy(effect, dispatch, world),
   });
@@ -130,7 +132,7 @@ export function rekordboxPage(body: HostElement, world: World): void {
 export function viewRekordbox(root: HTMLElement): void {
   rekordboxPage(settingsPage(root, "Rekordbox", []), {
     doc: document,
-    schedule: (draw) => requestAnimationFrame(draw),
+    frames: pageFrames,
     say: toast,
     report: reportFault,
     copy: copyText,

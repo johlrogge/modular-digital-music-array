@@ -13,6 +13,7 @@
 
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
 import { type View, viewsOf } from "./ui/view.js";
 
 /** What a closing overlay can give the focus to. */
@@ -280,8 +281,8 @@ export interface World {
   readonly doc: HostDocument;
   /** The page's body: the focus on it is lost. */
   readonly body: unknown;
-  /** Calls a draw later. */
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   /** Gets what an update, view or draw threw. */
   readonly report: (error: unknown) => void;
   /** Calls `changed` after each change of the page's elements, until the function it returns is called. */
@@ -312,8 +313,8 @@ export function overlaysLayer(root: HostElement, world: World): Overlays {
     },
     view,
   }, {
-    mount: (dispatch) => renderer(root, world.doc, dispatch),
-    schedule: world.schedule,
+    mount: (dispatch) => renderer(root, world.doc, dispatch, { frames: world.frames }),
+    schedule: world.frames.draw,
     report: world.report,
     run(effect) {
       switch (effect.type) {

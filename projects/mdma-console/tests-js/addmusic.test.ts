@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { type Answer, assertEquals, clock, fakeNode, markup, settle } from "./fakeNode.ts";
 import { type Action, addMusicPage, init, type State, update } from "../static/js/addmusic.ts";
+import { handFrames } from "./handFrames.ts";
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const INBOX = "GET /api/inbox";
@@ -39,7 +40,7 @@ function page({ sayThrows = false } = {}) {
   const time = clock();
   const leave = addMusicPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     say: (text) => {
       if (sayThrows) throw new Error("toast broke");
       said.push(text);

@@ -217,6 +217,9 @@ export class El extends FakeElement {
   }
 }
 
+/** How many frames in a row a page that settles may ask for (Browser.animate). */
+const SETTLES_IN = 100;
+
 export class Browser extends FakeDocument {
   readonly body: El = new El(this, "body");
   /** The root element: its font size is a browser's default, 16px, unless a test says otherwise (a larger text size). */
@@ -245,9 +248,20 @@ export class Browser extends FakeDocument {
   querySelectorAll(selector: string): El[] {
     return this.body.querySelectorAll(selector);
   }
-  /** Runs the animation frames asked for, and those they ask for. */
+  /**
+   * Runs the animation frames asked for, and those they ask for, until the page asks for none. A page
+   * that asks for a frame in every frame, as a drag held at an edge autoscrolls, never settles: that is
+   * said, never run for ever; such a test runs one frame at a time (`step`).
+   */
   animate(): void {
-    while (this.animations.length) this.animations.splice(0).forEach((f) => f());
+    for (let frames = 0; this.animations.length; frames++) {
+      if (frames === SETTLES_IN) throw new Error("the page asked for a frame in each of " + SETTLES_IN + " frames: step it a frame at a time");
+      this.step();
+    }
+  }
+  /** Runs the animation frames asked for until now: one frame of the page's. */
+  step(): void {
+    this.animations.splice(0).forEach((f) => f());
   }
   /** Tells the page watchers that the page changed, then runs the frames. */
   mutated(): void {

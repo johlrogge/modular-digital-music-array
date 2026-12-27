@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { assertEquals } from "./fakeNode.ts";
 import { applyTheme, type State, type Theme, themePage, update } from "../static/js/theme.ts";
+import { handFrames } from "./handFrames.ts";
 
 function page(current: Theme = "dark") {
   const doc = new FakeDocument();
@@ -16,7 +17,7 @@ function page(current: Theme = "dark") {
   const reported: unknown[] = [];
   themePage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     report: (error) => reported.push(error),
     current,
     apply: (theme) => applied.push(theme),

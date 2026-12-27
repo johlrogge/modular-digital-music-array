@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { type Answer, assertEquals, clock, fakeNode, markup, settle } from "./fakeNode.ts";
 import { type Action, bandcampPage, init, type State, update } from "../static/js/bandcamp.ts";
+import { handFrames } from "./handFrames.ts";
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const SIGNED_IN = {
@@ -33,7 +34,7 @@ function page() {
   const time = clock();
   const leave = bandcampPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     say: (text) => said.push(text),
     report: (error) => reported.push(error),
     env: time.env,

@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { type Answer, assertEquals, fakeNode, markup, settle } from "./fakeNode.ts";
 import { aboutPage, type Action, init, type State, update } from "../static/js/about.ts";
+import { handFrames } from "./handFrames.ts";
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const SIGNED_IN = ok({
@@ -27,7 +28,7 @@ function page(broken: Promise<string[]> = Promise.resolve([])) {
   const reported: unknown[] = [];
   const leave = aboutPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     report: (error) => reported.push(error),
     node: "mdma-stage2",
     version: "0.67.1",
