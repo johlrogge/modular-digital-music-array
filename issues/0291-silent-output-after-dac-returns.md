@@ -1,6 +1,6 @@
 ---
 status: open
-roadmap: playback
+roadmap: reliability
 ---
 
 # The player stays on the silent output after the DAC comes back
