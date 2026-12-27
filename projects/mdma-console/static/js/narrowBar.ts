@@ -282,7 +282,7 @@ function bar(s: Shown): Element<Action, "div"> {
           "aria-label": s.placeholder,
           // Esc lets go of the field so row keys like j/k work next. Its default is stopped: Chromium would
           // clear a search field's text, un-narrowing the list.
-          keys: "own",
+          owns: ["keydown"],
           on: {
             input: (e) => ({ type: "typed", text: e.currentTarget.value }),
             keydown: (e) => (e.key === "Escape" ? { type: "escape" } : null),

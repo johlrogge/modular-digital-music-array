@@ -664,7 +664,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
       tabindex: r.tabStop ? "0" : "-1",
       focus: r.focusAsk === null ? undefined : { when: r.focusAsk },
       role: "button",
-      keys: "own",
+      owns: ["keydown"],
       "aria-keyshortcuts": keys,
       ...(c.previews ? { "data-previews": "" } : { "aria-haspopup": "menu" as const }),
       "aria-label": rowLabel({ title: r.title, artist: r.artist, previews: c.previews, previewing: r.preview.previewing, playing: r.playing }),
@@ -723,7 +723,7 @@ function unavailableContent({ r, c }: Drawn<UnavailableIn>): ViewOf<RowAct, "div
     ? {
       tabindex: r.tabStop ? "0" as const : "-1" as const,
       focus: r.focusAsk === null ? undefined : { when: r.focusAsk },
-      keys: "own" as const,
+      owns: ["keydown" as const],
       ...(deletes ? { "aria-keyshortcuts": ROW_KEYS + " " + DELETE_KEYS } : {}),
       on: {
         keydown: (event: KeyboardEvent): RowAct | null => {
