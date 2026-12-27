@@ -530,7 +530,7 @@ See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
 
 ## What's new in 0.68
 
-**Use "Update all" on the node** and run `mdma self-update` for the CLI. The console now needs Chrome 125, Safari 26 or Firefox 148 or later.
+**Use "Update all" on the node** and run `mdma self-update` for the CLI. The console now needs Chrome 129, Safari 26 or Firefox 148 or later.
 
 - **Lossless uploads are stored as uploaded by default (ADR-074):** an AIFF or WAV is listed and playable in about a second. Settings > Add music > "Store lossless files" switches to "compressed to FLAC"; FLAC files already stored are unchanged.
 - **The console's pages run on utsikt:** every page but Recordings and the editor's timeline. Up next gains drag to reorder and swipe from anywhere in a row, and its edits resolve tracks 1000 at a time.

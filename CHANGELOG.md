@@ -8,7 +8,7 @@ All notable changes to MDMA are documented here.
 
 ### Upgrade note
 
-Use "Update all" on the node so the library, gateway and console are on 0.68.0 together: Up next edits use a new library request and fail on an older library. Update the CLI with `mdma self-update`. The console now needs a browser with CSS anchor positioning: Chrome 125, Safari 26 or Firefox 148 or later. Lossless uploads are now stored as uploaded by default. To keep converting them to FLAC, set Settings > Add music > "Store lossless files" to "compressed to FLAC" once.
+Use "Update all" on the node so the library, gateway and console are on 0.68.0 together: Up next edits use a new library request and fail on an older library. Update the CLI with `mdma self-update`. The console now needs a browser with CSS anchor positioning: Chrome 129, Safari 26 or Firefox 148 or later. Lossless uploads are now stored as uploaded by default. To keep converting them to FLAC, set Settings > Add music > "Store lossless files" to "compressed to FLAC" once.
 
 ### Added
 
@@ -24,8 +24,7 @@ Use "Update all" on the node so the library, gateway and console are on 0.68.0 t
 ### Fixed
 
 - Error statuses and retry advice in the console follow the cause: a service the gateway can't reach for now is told apart from a fault in it.
-- Menus follow a redrawn row and a tall menu opens on the side with more room; stacked confirms keep their own way back.
-- The Up next panel redraws when the key notation changes; Bandcamp keeps the known username through an outage.
+- A tall menu opens on the side with more room.
 
 ---
 
