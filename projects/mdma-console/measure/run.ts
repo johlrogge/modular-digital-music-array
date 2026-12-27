@@ -3,7 +3,7 @@
 // address from the ssh config, address.ts); the page through a `Driver` (upnext.ts drives the
 // console's page in headless Chromium; the tests drive a stub). Files, the log and Ctrl-C come in through `Env`, so the whole run is tested in memory.
 import type { Drawn, EditAnswer } from "./probe.ts";
-import { type Clock, getJson, judged, message, postJson, type Sampled, within } from "./runKit.ts";
+import { bounded, type Calls, type Clock, getJson, message, postJson, type SampleRule, type Sampled, sampled, within } from "./runKit.ts";
 import {
   altMoves,
   fill,
@@ -86,21 +86,18 @@ export interface Env {
 
 export { type Clock, realClock, within } from "./runKit.ts";
 
-/** The driver, each call bounded by the timeout and cut off by Ctrl-C. */
-function bounded(env: Env, d: Driver): Driver {
-  const b = <T>(what: string, p: () => Promise<T>) => within(p(), what, env.callTimeoutMs, env.clock, env.signal);
-  return {
-    ready: (q, c) => b("waiting for the page", () => d.ready(q, c)),
-    show: (t) => b("showing " + PLANS[t].name, () => d.show(t)),
-    edit: (e, n) => b("an edit", () => d.edit(e, n)),
-    timedEdit: (e, n) => b("a timed edit", () => d.timedEdit(e, n)),
-    altMove: (at, key) => b("an Alt-move", () => d.altMove(at, key)),
-    firstDraw: () => b("a first draw", () => d.firstDraw()),
-    noChange: () => b("a no-change redraw", () => d.noChange()),
-    calm: () => b("waiting for the page to go quiet", () => d.calm()),
-    drawnRows: () => b("reading the drawn rows", () => d.drawnRows()),
-  };
-}
+/** What each driver call is, as a timeout names it. */
+const CALLS: Calls<Driver> = {
+  ready: "waiting for the page",
+  show: (t) => "showing " + PLANS[t].name,
+  edit: "an edit",
+  timedEdit: "a timed edit",
+  altMove: "an Alt-move",
+  firstDraw: "a first draw",
+  noChange: "a no-change redraw",
+  calm: "waiting for the page to go quiet",
+  drawnRows: "reading the drawn rows",
+};
 
 const player = (env: Reached) => getJson<PlayerAnswer>(env, "/api/player");
 
@@ -138,7 +135,7 @@ async function measureReached(env: Reached): Promise<Result | null> {
   try {
     // A browser that never opens is the caller's to close (upnext.ts closes the one it started on every exit).
     browser = await within(env.open(env.origin), "opening the console's page", env.callTimeoutMs, env.clock, env.signal);
-    const page = bounded(env, browser.driver);
+    const page = bounded(env, browser.driver, CALLS);
     asset = await page.ready(saved.length, catalogue.length);
     env.log("console asset " + asset + ", catalogue " + catalogue.length + " tracks");
     sayNotApplicable(env);
@@ -182,11 +179,15 @@ async function through(known: Known, edit: Edit, what: string, go: () => Promise
 }
 
 /**
- * The sample's time, or a throw naming it (runKit.ts judged): a call that changed nothing in its
+ * What a target's scenario's samples must show (runKit.ts judged): a call that changed nothing in its
  * target where the plan says it must (PLANS[target].mayStayUnchanged) holds no draw of it.
  */
-const sampled = (s: Sampled, target: Target, scenario: Scenario, name: string): number =>
-  judged(s, { name: PLANS[target].name, rows: "Up next", mayStayUnchanged: PLANS[target].mayStayUnchanged.includes(scenario), mayDrawNothing: false }, name);
+const rule = (target: Target, scenario: Scenario): SampleRule => ({
+  name: PLANS[target].name,
+  rows: "Up next",
+  mayStayUnchanged: PLANS[target].mayStayUnchanged.includes(scenario),
+  mayDrawNothing: false,
+});
 
 /** Say once, before the first length, which scenarios a target leaves out and why. */
 function sayNotApplicable(env: Env): void {
@@ -217,13 +218,7 @@ async function measureLength(env: Reached, page: Driver, known: Known, catalogue
     if (note) env.log("  " + target + ": " + note);
     await page.calm();
     const run = async (scenario: Scenario, once: (r: number) => Promise<Sampled>) => {
-      const ms: number[] = [];
-      for (let r = 0; r < total; r++) {
-        if (env.signal.aborted) throw new Error("interrupted");
-        const v = sampled(await once(r), target, scenario, sampleName(target, scenario, r, env.warmups, env.runs));
-        if (r >= env.warmups) ms.push(v);
-        await page.calm();
-      }
+      const { ms } = await sampled(env, () => page.calm(), rule(target, scenario), (r) => sampleName(target, scenario, r, env.warmups, env.runs), once);
       series.push({ target, rows: n, scenario, ms });
       env.log("  " + target + " " + scenario + " done");
     };

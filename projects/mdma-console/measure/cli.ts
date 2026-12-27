@@ -1,8 +1,11 @@
 /// <reference lib="deno.ns" />
 // What every console measurement's command line (#274: upnext.ts, library.ts) shares: Ctrl-C, the
 // browsers it started, the output directory, the page's load and the options.
+import { connect } from "./address.ts";
 import { launch, type Page } from "./cdp.ts";
 import { installGate } from "./gate.ts";
+import { productionNames } from "./refusals.ts";
+import { type ReadOnlyEnv, realClock } from "./runKit.ts";
 
 export const say = (s: string): void => console.error(s);
 
@@ -99,6 +102,69 @@ export function option(argv: string[], name: string, fallback: number): number {
 export function label(s: string): string {
   if (!/^[A-Za-z0-9._-]+$/.test(s)) throw new Error("the label is a file name part: letters, digits, '.', '_' and '-'");
   return s;
+}
+
+/** What a read-only harness's command line gives `readOnlyMain` (workbench.ts, grids.ts). */
+export interface ReadOnlyCli<D, R> {
+  /** The harness's file, as its usage names it ("grids.ts"). */
+  file: string;
+  /** The longest one page call or request to the node may take. */
+  callTimeoutMs: number;
+  warmups: number;
+  runs: number;
+  /** The console's page at `origin` in `page`, driven through the harness's probe. */
+  driver(page: Page, origin: string, cpuThrottle: number): Promise<D>;
+  run(env: ReadOnlyEnv<D>): Promise<R | null>;
+  table(r: R): string;
+  compare(a: R, b: R): string;
+}
+
+/** check-host.sh, where the production names are defined. */
+export const CHECK_HOST = new URL("../../../scripts/deploy/check-host.sh", import.meta.url);
+
+/**
+ * A read-only harness from the command line: `measure <node> <address> <label> <outDir> [--runs N]
+ * [--cpu-throttle X]` runs it in a session (the production names read from check-host.sh, the one
+ * place they are defined) and prints its table; `compare <a.json> <b.json>` prints two results side by side.
+ */
+export async function readOnlyMain<D, R>(h: ReadOnlyCli<D, R>, argv: string[]): Promise<void> {
+  const [cmd, ...rest] = argv;
+  if (cmd === "measure" && rest.length >= 4) {
+    const [node, address, name, outDir] = rest;
+    const runs = option(rest, "--runs", h.runs);
+    const cpuThrottle = option(rest, "--cpu-throttle", 1);
+    const names = productionNames(await Deno.readTextFile(CHECK_HOST));
+    await session(outDir, "closing the browser (nothing on the node to put back)", async (s) => {
+      const result = await h.run({
+        node,
+        address,
+        productionNames: names,
+        connect: () => connect(node, address),
+        label: label(name),
+        cpuThrottle,
+        runs,
+        warmups: h.warmups,
+        stamp: s.stamp,
+        signal: s.signal,
+        callTimeoutMs: h.callTimeoutMs,
+        clock: realClock,
+        log: s.log,
+        save: s.save,
+        open: async (origin) => {
+          const browser = await s.browser();
+          return { driver: await h.driver(browser.page, origin, cpuThrottle), close: browser.close };
+        },
+      });
+      if (result) console.log(h.table(result));
+    });
+    return;
+  }
+  if (cmd === "compare" && rest.length === 2) {
+    const [a, b] = await Promise.all(rest.map(async (f) => JSON.parse(await Deno.readTextFile(f)) as R));
+    console.log(h.compare(a, b));
+    return;
+  }
+  throw new Error("usage: " + h.file + " measure <node> <address> <label> <outDir> [--runs N] [--cpu-throttle X] | compare <a.json> <b.json>");
 }
 
 /** Run `main` with the process's arguments, saying its error and exiting 1 if it throws. */

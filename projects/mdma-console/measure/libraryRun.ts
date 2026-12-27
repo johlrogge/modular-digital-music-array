@@ -25,7 +25,7 @@ import {
   SYNTHETIC_NOTE,
 } from "./libraryPlan.ts";
 import { type PlayerAnswer, playbackRefusals, productionRefusal } from "./refusals.ts";
-import { type Clock, getJson, judged, message, postJson, type Sampled, within } from "./runKit.ts";
+import { bounded, type Calls, type Clock, getJson, message, postJson, type Sampled, sampled, within } from "./runKit.ts";
 
 /** The console's page, as the run uses it (libraryProbe.ts). */
 export interface LibraryDriver {
@@ -88,28 +88,25 @@ interface Marked {
   unsure: { hash: Hash; on: boolean; cutOff: boolean } | null;
 }
 
-/** The driver, each call bounded by the timeout and cut off by Ctrl-C. */
-function bounded(env: LibraryEnv, d: LibraryDriver): LibraryDriver {
-  const b = <T>(what: string, p: () => Promise<T>) => within(p(), what, env.callTimeoutMs, env.clock, env.signal);
-  return {
-    ready: (n) => b("waiting for the page", () => d.ready(n)),
-    catalogue: (rows) => b("loading the catalogue", () => d.catalogue(rows)),
-    show: () => b("showing the library", () => d.show()),
-    firstDraw: () => b("a first draw", () => d.firstDraw()),
-    noChange: () => b("a no-change redraw", () => d.noChange()),
-    mark: (hash, on, timed) => b(on ? "a mark" : "an unmark", () => d.mark(hash, on, timed)),
-    settle: (hash, on) => b("settling the mark", () => d.settle(hash, on)),
-    sortNow: () => b("reading the sort", () => d.sortNow()),
-    setSort: (s) => b("putting the sort back", () => d.setSort(s)),
-    sort: () => b("a sort", () => d.sort()),
-    top: () => b("going to the top", () => d.top()),
-    scroll: () => b("a scroll", () => d.scroll()),
-    end: () => b("an End", () => d.end()),
-    deep: (row) => b("scrolling to row " + row, () => d.deep(row)),
-    calm: () => b("waiting for the page to go quiet", () => d.calm()),
-    drawnRows: () => b("reading the drawn rows", () => d.drawnRows()),
-  };
-}
+/** What each driver call is, as a timeout names it. */
+const CALLS: Calls<LibraryDriver> = {
+  ready: "waiting for the page",
+  catalogue: "loading the catalogue",
+  show: "showing the library",
+  firstDraw: "a first draw",
+  noChange: "a no-change redraw",
+  mark: (_hash, on) => (on ? "a mark" : "an unmark"),
+  settle: "settling the mark",
+  sortNow: "reading the sort",
+  setSort: "putting the sort back",
+  sort: "a sort",
+  top: "going to the top",
+  scroll: "a scroll",
+  end: "an End",
+  deep: (row) => "scrolling to row " + row,
+  calm: "waiting for the page to go quiet",
+  drawnRows: "reading the drawn rows",
+};
 
 /** Why production is refused (refusals.ts productionRefusal). */
 const PRODUCTION_WHY = "the library measurement writes mark facts for good, so it runs only on a test node such as mdma-stage2.local";
@@ -141,7 +138,7 @@ export async function measureLibrary(env: LibraryEnv): Promise<LibraryResult | n
   let browser: { driver: LibraryDriver; close(): Promise<void> } | null = null;
   try {
     browser = await within(env.open(at.origin), "opening the console's page", env.callTimeoutMs, env.clock, env.signal);
-    const page = bounded(env, browser.driver);
+    const page = bounded(env, browser.driver, CALLS);
     asset = await page.ready(real.length);
     env.log("console asset " + asset + ", catalogue " + real.length + " tracks");
     for (const len of steps) {
@@ -243,13 +240,7 @@ async function measureLength(env: Reached, page: LibraryDriver, real: ApiTrack[]
   await page.top();
   const total = env.warmups + env.runs;
   const run = async (scenario: Scenario, once: (r: number) => Promise<Sampled>) => {
-    const ms: number[] = [];
-    for (let r = 0; r < total; r++) {
-      if (env.signal.aborted) throw new Error("interrupted");
-      const v = judged(await once(r), rule(scenario), sampleName(scenario, r, env.warmups, env.runs));
-      if (r >= env.warmups) ms.push(v);
-      await page.calm();
-    }
+    const { ms } = await sampled(env, () => page.calm(), rule(scenario), (r) => sampleName(scenario, r, env.warmups, env.runs), once);
     series.push({ target: "library", rows: len.rows, catalogue: len.catalogue, scenario, ms });
     env.log("  library " + scenario + " done");
   };
