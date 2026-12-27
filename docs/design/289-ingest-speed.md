@@ -188,3 +188,15 @@ Five altered copies of stage2's own AIFF-sourced tracks (16/44.1, 382–415 s, 7
 | batch 4 | 13820 | 818 | 1342 | 2065 | 883 | 308 | 205 | 5201 |
 
 About 5.1–5.6 s per track, as expected (the design's 8–11 s before was an estimate, not a measurement on this branch). The largest part is the claxon check's PcmHash of the FLAC (about 2.1 s). 48.8–56 °C, `get_throttled=0x0`, schedutil at 2.4 GHz. Not measured: the run while playing (`-j2`, xruns), which needs Joakim to start playback, and an upload over wifi. The test tracks were moved to the bin and purged; the library is back to 969 tracks.
+
+## Measured while playing (2026-12-27, stage2, Joakim approved starting playback, Ludwig 1475)
+
+Budget `full -j2` at both points on every file, asks 0 ms, verified on the first attempt. Three altered copies (89–108 MB):
+
+| file | queue wait | hash_source | encode | pcm_hash_flac | rebuild | took |
+|---|---|---|---|---|---|---|
+| 101 MB, alone | 2 | 1183 | 2815 | 2997 | 1113 | 8328 |
+| 108 MB, pair | 2 | 1286 | 2882 | 3105 | 1107 | 8686 |
+| 89 MB, pair | 7866 | 1020 | 2473 | 2604 | 1021 | 7326 |
+
+Per MB about 1.3–1.4× the idle `-j3` time; 49–55 °C, never throttled. **The dropout check is not valid:** stage2's iFi DAC was absent, so the player ran on the Silent output and no PipeWire stream existed (and `pw-top`/`wpctl` aren't readable as admin). Decoding ran, nothing in the logs, but an xrun test needs the DAC connected and PipeWire's counters readable (as `_pipewire` or with sudo). The player was put back paused on the same track at 2:40, queue unchanged; the test tracks were purged.
