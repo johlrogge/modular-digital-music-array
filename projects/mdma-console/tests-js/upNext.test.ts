@@ -8,6 +8,7 @@ import { Browser } from "./fakeBrowser.ts";
 import { renderer } from "../static/js/ui/reconcile.ts";
 import { swipeBegan, swipeEnd, swipeMoved, swipeShown, takesSwipe } from "../static/js/trackRow.ts";
 import type { ApiTrack } from "../types/api.d.ts";
+import { handFrames } from "./handFrames.ts";
 
 const A = "sha256:a", B = "sha256:b", C = "sha256:c";
 const track = (hash: string, more: Partial<ApiTrack> = {}): ApiTrack => ({
@@ -367,7 +368,7 @@ Deno.test("a menu that fails to open is reported, and its row is not left open",
   };
   upNextPanel(box as unknown as HTMLElement, synced([A, B]), {}, {
     doc,
-    schedule: (draw) => frames.push(draw),
+    frames: handFrames(doc, (draw) => frames.push(draw)),
     report: (error) => reports.push(error),
     confirm: () => {},
     node: { edit: () => Promise.resolve(), queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: fails },
@@ -397,7 +398,7 @@ function mounted(queue: string[], rem = REM) {
   let draws = 0;
   const dispatch = upNextPanel(box as unknown as HTMLElement, synced(queue), {}, {
     doc,
-    schedule: (draw) => frames.push(() => (draws++, draw())),
+    frames: handFrames(doc, (draw) => frames.push(() => (draws++, draw()))),
     report: (error) => {
       throw error;
     },
@@ -668,7 +669,7 @@ function viewMounted(queue: string[]) {
   const kept: [string, string][] = [];
   const root = upNextView(box as unknown as HTMLElement, synced(queue), {}, {
     doc,
-    schedule: (draw) => frames.push(draw),
+    frames: handFrames(doc, (draw) => frames.push(draw)),
     report: (error) => {
       throw error;
     },

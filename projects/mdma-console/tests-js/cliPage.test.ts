@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { assertEquals, settle } from "./fakeNode.ts";
 import { cliPage } from "../static/js/cli.ts";
+import { handFrames } from "./handFrames.ts";
 
 const MAC = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 const LINUX = "Mozilla/5.0 (X11; Linux x86_64; rv:120.0) Gecko/20100101 Firefox/120.0";
@@ -33,7 +34,7 @@ function page({ ua, version = "0.55.0", copies = true }: Given) {
   const reported: unknown[] = [];
   cliPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     say: (text) => said.push(text),
     report: (error) => reported.push(error),
     copy: (text) => (copied.push(text), Promise.resolve(copies)),

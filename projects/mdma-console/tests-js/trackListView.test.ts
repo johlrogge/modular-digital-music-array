@@ -6,6 +6,8 @@
 // unavailable lines. Recently played on its page is queueView.test.ts; its own root, recentlyPlayed.test.ts.
 import { assertEquals } from "./fakeNode.ts";
 import { Browser } from "./fakeBrowser.ts";
+import { handFrames } from "./handFrames.ts";
+import { frames } from "../static/js/ui/frame.ts";
 import { type ListAction, type ListEffect, listInitial, type ListItem, type ListKind, type ListState, listUpdate, listView, mountList, runListEffect } from "../static/js/trackListView.ts";
 import type { ApiTrack } from "../types/api.d.ts";
 
@@ -129,7 +131,7 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
   const reports: string[] = [];
   const world = {
     doc,
-    schedule: () => {},
+    frames: handFrames(doc, () => {}),
     report: (e: unknown) => reports.push((e as Error).message),
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },
@@ -142,18 +144,14 @@ Deno.test("an owner's effect that reaches the list's runner is a fault, said, ne
   assertEquals(reports, ["track list history: its owner took no 'moved' effect", "track list history: its owner took no 'quick' effect"]);
 });
 
-Deno.test("a list in the page that moves by less than draws other rows draws nothing, and asks for no frame to measure it again", () => {
-  // The view's entrance (app.css `.view`'s fade: translateY(4px) over .24 s) moves the list under the
-  // window by a fraction of a pixel each frame. Each draw is followed by a frame that measures the list
-  // (utsikt's watch.viewport): were a told place that draws the same rows drawn again, every frame of
-  // the fade would draw, measure and draw again (#274: a first draw ~250 ms long, whatever the length).
+/** A list of `n` rows in the page, on a document whose frames run when the test says, with the page's one frame queue. */
+function inPage(n: number) {
   const doc = new Browser();
   const box = doc.el("div");
   doc.body.append(box);
-  const draws: (() => void)[] = [];
   const world = {
     doc,
-    schedule: (draw: () => void) => void draws.push(draw),
+    frames: frames((f) => doc.frame(f)),
     report: (e: unknown) => {
       throw e;
     },
@@ -162,32 +160,43 @@ Deno.test("a list in the page that moves by less than draws other rows draws not
     remPx: () => 16,
     sort: () => {},
   };
-  const flush = () => draws.splice(0).forEach((draw) => draw());
-  const many: ListItem[] = Array.from({ length: 1000 }, (_, i) => (i % 2 ? A : B));
+  const many: ListItem[] = Array.from({ length: n }, (_, i) => (i % 2 ? A : B));
   const app = { init: { state: listInitial(source(many), {}, PLAYED, 16), effects: [] }, update: listUpdate, view: (s: ListState) => [listView<ListAction>(s)] };
   doc.viewport.resize(600);
   mountList<ListState, ListAction, ListEffect>(box as unknown as HTMLElement, app, world, (effect) => effect);
-  flush();
+  doc.tick(); // the first draw
   const ul = box.querySelector("ul.trows")!;
-  ul.rect = { x: 0, y: 254, width: 1000, height: 60_000 };
+  ul.rect = { x: 0, y: 254, width: 1000, height: n * 60 };
+  doc.tick(); // what the window shows of the list, told and drawn in that frame
   const ats = () => box.querySelectorAll("li[data-at]").map((li) => Number(li.dataset.at));
-  const frame = () => {
-    doc.tick();
-    flush();
-  };
-  frame(); // what the window shows of the list, told: the rows it shows (and the overscan) drawn
+  return { doc, ul, ats };
+}
+
+Deno.test("a list in the page that moves by less than draws other rows draws nothing, and asks for no frame to measure it again", () => {
+  // The view's entrance (app.css `.view`'s fade: translateY(4px) over .24 s) moves the list under the
+  // window by a fraction of a pixel each frame. Each draw that changes something is followed by a frame
+  // that measures the list (utsikt's watch.viewport): were a told place that draws the same rows drawn
+  // again, every frame of the fade would draw, measure and draw again (#274: a first draw ~250 ms long,
+  // whatever the length). utsikt (v0.26.0) measures nothing after a draw of the same state.
+  const { doc, ul, ats } = inPage(1000);
   const told = ats();
   const queued: number[] = [];
   for (let i = 0; i < 5; i++) {
     ul.rect = { ...ul.rect, y: ul.rect.y - 0.2 };
-    frame();
+    doc.tick();
     queued.push(doc.frames.length);
   }
-  const still = ats();
-  // A scroll that shows other rows draws them: 2,746 px down, less the overscan's four rows of 60 px.
+  assertEquals([told.at(-1), queued, ats()], [13, [0, 0, 0, 0, 0], told]);
+});
+
+Deno.test("a scroll that shows other rows draws them in the frame that measured it", () => {
+  // One frame queue for the page (utsikt's ui/frame.ts): the action a measure gives is drawn at that
+  // frame's end, before the browser paints, never a frame later with the old rows shown.
+  const { doc, ats } = inPage(1000);
+  // 2,746 px down, less the overscan's four rows of 60 px.
   doc.viewport.scroll(3000);
-  frame();
-  assertEquals([told.at(-1), queued, still, ats()[0]], [13, [0, 0, 0, 0, 0], told, 41]);
+  doc.tick();
+  assertEquals(ats()[0], 41);
 });
 
 Deno.test("a draw that throws partway is tried again by the next action, even one that keeps the state", () => {
@@ -198,7 +207,7 @@ Deno.test("a draw that throws partway is tried again by the next action, even on
   const reports: string[] = [];
   const world = {
     doc,
-    schedule: (draw: () => void) => draw(),
+    frames: { next: (f: () => void) => doc.frame(f), draw: (draw: () => void) => draw() },
     report: (e: unknown) => void reports.push((e as Error).message),
     node: { queue: () => Promise.resolve(), mark: () => {}, preview: () => {}, editor: () => {}, menu: () => {} },
     storage: { get: () => null, set: () => {} },

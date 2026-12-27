@@ -6,6 +6,7 @@ import { FakeElement } from "./ui/dom.ts";
 import { Browser, type El } from "./fakeBrowser.ts";
 import { assertEquals } from "./fakeNode.ts";
 import { type Ask, type Effect, type Entry, escape, INIT, type MenuAsk, overlaysLayer, type State, update } from "../static/js/overlays.ts";
+import { handFrames } from "./handFrames.ts";
 
 function layer() {
   const doc = new Browser();
@@ -25,7 +26,7 @@ function layer() {
     return () => void watchers.delete(changed);
   };
   const changed = () => [...watchers].forEach((w) => w());
-  const shim = overlaysLayer(root, { doc, body: doc.body, schedule: (d) => draws.push(d), report: (e) => reported.push(e), watch });
+  const shim = overlaysLayer(root, { doc, body: doc.body, frames: handFrames(doc, (d) => draws.push(d)), report: (e) => reported.push(e), watch });
   const draw = () => draws.splice(0).forEach((d) => d());
   // The page behind: the opener's own Esc handler, and one on the document as the player's.
   opener.addEventListener("keydown", (e) => log.push("page heard " + (e as KeyboardEvent).key));

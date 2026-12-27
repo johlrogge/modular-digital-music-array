@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { type Answer, assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import { type Action, speakersPage, type Speaker, type State, update } from "../static/js/speakers.ts";
+import { handFrames } from "./handFrames.ts";
 
 const OUTPUTS = [
   { name: "alsa_a", description: "Headphones" },
@@ -25,7 +26,7 @@ function page() {
   const draws: (() => void)[] = [];
   const said: string[] = [];
   const reported: unknown[] = [];
-  speakersPage(body, doc, (draw) => draws.push(draw), (text) => said.push(text), (error) => reported.push(error));
+  speakersPage(body, doc, handFrames(doc, (draw) => draws.push(draw)), (text) => said.push(text), (error) => reported.push(error));
   const draw = () => draws.splice(0).forEach((d) => d());
   /** What the loop caught being thrown, as text. A page that works reports nothing. */
   const reports = () => reported.map(String);

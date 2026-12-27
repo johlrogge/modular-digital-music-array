@@ -46,6 +46,7 @@
 // holds the pointer; the row whose menu is open, the menu's anchor; and the swiped row, which holds the finger.
 import { type Dispatch, start, type Step } from "./ui/app.js";
 import { type HostDocument, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
 import { type Tagged, type View, viewsOf } from "./ui/view.js";
 import { type Window, windowed } from "./ui/windowed.js";
 import { plural } from "./format.js";
@@ -927,7 +928,8 @@ export interface RowNode {
 /** What a list's root needs from around it, so that tests can supply it. */
 export interface ListWorld {
   readonly doc: HostDocument;
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   readonly report: (error: unknown) => void;
   readonly node: RowNode;
   /** Where the columns' widths are kept (storage.js's browserStorage). */
@@ -1037,21 +1039,22 @@ export function mountList<S extends ListState, A extends Tagged, E>(
   let gone = false;
   let drawn: Drawn | null = null;
   let draw: ((views: View<A>[]) => void) | null = null;
-  // utsikt draws after every action, and measures a list in the page in the frame after every draw. An
-  // action whose update keeps the state, such as a place told that draws the same rows, draws nothing:
-  // else a list that moves under the window (the view's entrance fade) is drawn and measured each frame.
-  const dispatch = start<S, A, E, S>({ init: app.init, update: app.update, view: (s) => s }, {
+  // An action whose update keeps the state, such as a place told that draws the same rows, gives the
+  // same screen, which utsikt draws as nothing and measures nothing after (v0.26.0): else a list that
+  // moves under the window (the view's entrance fade) would be drawn and measured each frame.
+  const view = (s: S) => ({ state: s, views: app.view(s) });
+  const dispatch = start<S, A, E, ReturnType<typeof view>>({ init: app.init, update: app.update, view }, {
     mount: (dispatch) => {
-      const d = renderer(box, world.doc, (action: A) => gone || dispatch(action));
+      const d = renderer(box, world.doc, (action: A) => gone || dispatch(action), { frames: world.frames });
       draw = d;
-      return (s) => {
-        // Drawn only once the draw ended: one that threw is tried again by the next action (ui/app.ts).
-        if (gone || s === drawn) return;
-        d(app.view(s));
-        drawn = s;
+      return (screen) => {
+        if (gone) return;
+        d(screen.views);
+        // Drawn only once the draw ended: one that threw is drawn again by the next action (ui/app.ts).
+        drawn = screen.state;
       };
     },
-    schedule: world.schedule,
+    schedule: world.frames.draw,
     report: world.report,
     run(effect, dispatch) {
       const act = (action: A) => gone || dispatch(action);

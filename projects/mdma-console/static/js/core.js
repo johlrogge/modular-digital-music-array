@@ -35,6 +35,7 @@ import { callOr } from "./calls.js";
 import { pref, browserStorage } from "./storage.js";
 import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
 import { overlaysLayer } from "./overlays.js";
+import { pageFrames } from "./pageFrames.js";
 
 /* ============================================================ store + events */
 
@@ -398,7 +399,7 @@ export function init() {
   overlays = overlaysLayer($("#overlays"), {
     doc: document,
     body: document.body,
-    schedule: (draw) => requestAnimationFrame(draw),
+    frames: pageFrames,
     report: reportFault,
     watch: (changed) => {
       const seen = new MutationObserver(changed);

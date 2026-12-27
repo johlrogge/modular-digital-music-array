@@ -264,11 +264,11 @@ test("a drag held near the window's bottom scrolls the page, and the row lands u
     const handle = rowAt(0).closest("li")!.querySelector(".handle")!;
     const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
     handle.pointer("pointerdown", mouse(30));
-    doc.animate(); // the drag is drawn: the view autoscrolls the page, and hears where the pointer goes
+    // A drag autoscrolls in every frame while it lasts: the page never settles, so it runs a frame at a time.
+    doc.step(); // the drag is drawn: the view autoscrolls the page, and hears where the pointer goes
     handle.pointer("pointermove", mouse(179)); // 149px alone is 2.48 rows of 60px: A would land after C, not D
-    doc.animate();
-    doc.tick();
-    doc.animate();
+    doc.step();
+    doc.step();
     const scrolled = page.scrollY;
     handle.pointer("pointerup", mouse(179));
     await settle();
@@ -286,7 +286,7 @@ test("leaving the page mid-drag leaves no gesture listening on the document, and
   const listening = () => doc.listeners.length + doc.capturing.length;
   const idle = listening();
   handle.pointer("pointerdown", { pointerId: 9, clientX: 10, clientY: 30 });
-  doc.animate();
+  doc.step(); // a drag autoscrolls in every frame while it lasts: the page never settles
   const dragging = rowAt(0).closest("li")!.classList.contains("dragging");
   const box = qview();
   go("#/settings");
@@ -446,12 +446,10 @@ test("a drag held at the window's bottom scrolls the page across rows not drawn,
     const handle = li.querySelector(".handle")!;
     const mouse = (y: number) => ({ pointerId: 9, clientX: 10, clientY: y });
     handle.pointer("pointerdown", mouse(30));
-    doc.animate();
+    // A drag autoscrolls in every frame while it lasts: the page never settles, so it runs a frame at a time.
+    doc.step();
     handle.pointer("pointermove", mouse(599));
-    for (let i = 0; i < 100; i++) {
-      doc.tick();
-      doc.animate();
-    }
+    for (let i = 0; i < 100; i++) doc.step();
     const scrolled = doc.viewport.scrollY;
     const during = [runsIn(qview())[0], runsIn(qview()).at(-1)![0] > 20, rowAt(0).closest("li") === li, li.classList.contains("dragging"), handle.captured];
     handle.pointer("pointerup", mouse(599));

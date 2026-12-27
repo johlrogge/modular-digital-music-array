@@ -6,6 +6,7 @@ import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { assertEquals } from "./fakeNode.ts";
 import type { KeyNotation } from "../static/js/core.js";
 import { keyNotationPage, type State, update } from "../static/js/keyNotation.ts";
+import { handFrames } from "./handFrames.ts";
 
 function page(current: KeyNotation = "camelot") {
   const doc = new FakeDocument();
@@ -16,7 +17,7 @@ function page(current: KeyNotation = "camelot") {
   const reported: unknown[] = [];
   keyNotationPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     report: (error) => reported.push(error),
     current,
     store: (notation) => stored.push(notation),

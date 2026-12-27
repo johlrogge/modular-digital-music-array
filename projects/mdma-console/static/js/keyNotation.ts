@@ -2,6 +2,8 @@
 // is an effect, as data; `keyNotationPage` runs it.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
+import { pageFrames } from "./pageFrames.js";
 import type { View } from "./ui/view.js";
 import { getKeyNotation, h, KEY_NOTATIONS, type KeyNotation, reportFault, setKeyNotation } from "./core.js";
 import { SETTINGS_LINK } from "./links.js";
@@ -31,8 +33,8 @@ export function view(state: State): View<Action>[] {
 /** What the page runs against; tests supply their own. */
 export interface World {
   readonly doc: HostDocument;
-  /** Calls a draw later. */
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   /** Gets what an update, view or draw threw. */
   readonly report: (error: unknown) => void;
   /** The notation chosen when the page opens. */
@@ -44,8 +46,8 @@ export interface World {
 /** Runs the page on `body`. */
 export function keyNotationPage(body: HostElement, world: World): void {
   start({ init: { state: { current: world.current }, effects: [] }, update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch),
-    schedule: world.schedule,
+    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
+    schedule: world.frames.draw,
     report: world.report,
     run(effect) {
       switch (effect.type) {
@@ -64,7 +66,7 @@ export function viewKeyNotation(root: HTMLElement): void {
   root.appendChild(body);
   keyNotationPage(body, {
     doc: document,
-    schedule: (draw) => requestAnimationFrame(draw),
+    frames: pageFrames,
     report: reportFault,
     current: getKeyNotation(),
     store: setKeyNotation,

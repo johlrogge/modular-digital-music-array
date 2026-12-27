@@ -7,6 +7,7 @@ import { assertEquals } from "./fakeNode.ts";
 import { Browser } from "./fakeBrowser.ts";
 import { type Pages, type Play, recentlyPlayed, type Source } from "../static/js/recentlyPlayed.ts";
 import { placeholderTrack } from "../static/js/logic.js";
+import { handFrames } from "./handFrames.ts";
 
 const A = "sha256:a", B = "sha256:b";
 const NOW = 60 * 60_000;
@@ -32,7 +33,7 @@ function mounted(first: Source) {
   const loads: string[] = [];
   const root = recentlyPlayed(box as unknown as HTMLElement, first, {}, {
     doc,
-    schedule: (draw) => frames.push(draw),
+    frames: handFrames(doc, (draw) => frames.push(draw)),
     report: (error) => {
       throw error;
     },

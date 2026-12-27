@@ -3,6 +3,8 @@
 // reads are effects, as data, and `aboutPage` runs them.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
+import { pageFrames } from "./pageFrames.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, appInfo, reportFault } from "./core.js";
 import type { Failure } from "./errors.js";
@@ -73,8 +75,8 @@ export function view({ node, version, bandcamp, broken }: State): View<Action>[]
 /** What the page needs from around it, so that tests can supply it. */
 export interface World {
   readonly doc: HostDocument;
-  /** Calls a draw later. */
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   /** Gets what an update, view or draw threw, and a failed read of the extensions. */
   readonly report: (error: unknown) => void;
   readonly node: string;
@@ -90,8 +92,8 @@ export interface World {
 export function aboutPage(body: HostElement, world: World): () => void {
   let gone = false;
   start({ init: init(world.node, world.version), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action)),
-    schedule: world.schedule,
+    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action), { frames: world.frames }),
+    schedule: world.frames.draw,
     report: world.report,
     run(effect, dispatch) {
       const act = (action: Action) => gone || dispatch(action);
@@ -118,7 +120,7 @@ export function viewAbout(root: HTMLElement): () => void {
   const { node, version } = appInfo();
   return aboutPage(settingsPage(root, "About", []), {
     doc: document,
-    schedule: (draw) => requestAnimationFrame(draw),
+    frames: pageFrames,
     report: reportFault,
     node,
     version,

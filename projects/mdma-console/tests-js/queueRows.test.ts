@@ -628,10 +628,11 @@ test("a drag on a row's handle shows where it lands, and letting go moves it the
     queued([A, B, C]);
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
-    doc.animate();
+    // A drag autoscrolls in every frame while it lasts: the page never settles, so it runs a frame at a time.
+    doc.step();
     assertEquals([handle.captured, marks()], [9, ["dragging drop", "", ""]]); // where it began, it lands on itself: no line
     handle.pointer("pointermove", mouse(160)); // 130px down: two 60px rows, to the nearest
-    doc.animate();
+    doc.step();
     assertEquals(marks(), ["dragging", "", "drop"]);
     handle.pointer("pointerup", mouse(160));
     await settle();
@@ -647,7 +648,8 @@ test("Esc cancels a drag: nothing moves, and the pointer's letting go does nothi
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
     handle.pointer("pointermove", mouse(160));
-    doc.animate();
+    // A drag autoscrolls in every frame while it lasts: the page never settles, so it runs a frame at a time.
+    doc.step();
     doc.press("Escape");
     doc.animate();
     assertEquals(marks(), ["", "", ""]);
@@ -726,11 +728,11 @@ test("near the bottom of the panel's list a drag scrolls the list, and the row l
     Object.assign(scroller, { rect: { x: 0, y: 0, width: 300, height: 180 }, scrollHeight: 1000, clientHeight: 180 });
     const handle = handleAt(0);
     handle.pointer("pointerdown", mouse(30));
-    doc.animate(); // the drag is drawn: the list now autoscrolls, and hears where the pointer goes
+    // A drag autoscrolls in every frame while it lasts: the page never settles, so it runs a frame at a time.
+    doc.step(); // the drag is drawn: the list now autoscrolls, and hears where the pointer goes
     handle.pointer("pointermove", mouse(179)); // 149px alone is 2.48 rows of 60px: it would land after C, not D
-    doc.animate();
-    doc.tick();
-    doc.animate();
+    doc.step();
+    doc.step();
     const scrolled = scroller.scrollTop as number;
     handle.pointer("pointerup", mouse(179));
     await settle();

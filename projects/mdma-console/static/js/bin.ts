@@ -10,6 +10,8 @@
 // `restoreRequest` for the Undo of a playlist deleted from its page.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
+import { pageFrames } from "./pageFrames.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, confirmDlg, enc, loadPlaylists, NAME_HINT, NAME_PATTERN, reportFault, route, toast } from "./core.js";
 import { type Failure, isGone, reason } from "./errors.js";
@@ -499,8 +501,8 @@ export function view(state: State): View<Action>[] {
 /** What the page needs from around it, so that tests can supply it. */
 export interface World {
   readonly doc: HostDocument;
-  /** Calls a draw later. */
-  readonly schedule: (draw: () => void) => void;
+  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
+  readonly frames: Frames;
   /** A toast. */
   readonly say: (text: string) => void;
   /** Gets what an update, view or draw threw. */
@@ -583,8 +585,8 @@ export function binPage(body: HostElement, world: World): () => void {
   const stops: (() => void)[] = [];
   const now = world.now ?? Date.now;
   start({ init: initial(), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action)),
-    schedule: world.schedule,
+    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action), { frames: world.frames }),
+    schedule: world.frames.draw,
     report: world.report,
     run(effect, dispatch) {
       const act = (action: Action) => gone || dispatch(action);
@@ -742,8 +744,8 @@ export function binPage(body: HostElement, world: World): () => void {
           world.say(effect.text);
           break;
         case "refocus":
-          // Scheduled after the draw that start() scheduled before running the effects.
-          world.schedule(() => {
+          // Queued after the draw that start() queued before running the effects.
+          world.frames.draw(() => {
             const active = world.doc.activeElement;
             if (!gone && (active === null || active === world.page)) world.heading.focus();
           });
@@ -764,7 +766,7 @@ function viewBin(root: HTMLElement): () => void {
   root.append(body);
   return binPage(body, {
     doc: document,
-    schedule: (draw) => requestAnimationFrame(draw),
+    frames: pageFrames,
     say: toast,
     report: reportFault,
     confirm: confirmDlg,

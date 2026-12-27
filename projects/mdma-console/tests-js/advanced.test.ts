@@ -5,6 +5,7 @@
 import { FakeDocument } from "./ui/dom.ts";
 import { assertEquals, markup } from "./fakeNode.ts";
 import { advancedPage } from "../static/js/advanced.ts";
+import { handFrames } from "./handFrames.ts";
 
 function page() {
   const doc = new FakeDocument();
@@ -14,7 +15,7 @@ function page() {
   const reported: unknown[] = [];
   advancedPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     report: (error) => reported.push(error),
   });
   const draw = () => draws.splice(0).forEach((d) => d());

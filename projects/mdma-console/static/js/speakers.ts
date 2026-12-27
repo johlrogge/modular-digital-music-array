@@ -2,6 +2,8 @@
 // are effects, as data; `speakersPage` runs them.
 import { start, type Step } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Frames } from "./ui/frame.js";
+import { pageFrames } from "./pageFrames.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
@@ -120,19 +122,19 @@ async function load(): Promise<Action> {
 }
 
 /**
- * Runs the page on `body`. `schedule` calls a draw later, `say` shows a toast, `report` gets what an
- * update, view or draw threw. It exists so tests can supply the document, schedule, toast and report.
+ * Runs the page on `body`. `frames` is the page's frame queue (pageFrames.ts), `say` shows a toast, `report`
+ * gets what an update, view or draw threw. It exists so tests can supply the document, frames, toast and report.
  */
 export function speakersPage(
   body: HostElement,
   doc: HostDocument,
-  schedule: (draw: () => void) => void,
+  frames: Frames,
   say: (text: string) => void,
   report: (error: unknown) => void,
 ): void {
   start({ init: LOAD, update, view }, {
-    mount: (dispatch) => renderer(body, doc, dispatch),
-    schedule,
+    mount: (dispatch) => renderer(body, doc, dispatch, { frames }),
+    schedule: frames.draw,
     report,
     run(effect, dispatch) {
       switch (effect.type) {
@@ -161,5 +163,5 @@ export function speakersPage(
 export function viewSpeakers(root: HTMLElement): void {
   const body = h("div", { class: "section" });
   settingsPage(root, "Speakers", [body]);
-  speakersPage(body, document, (draw) => requestAnimationFrame(draw), toast, reportFault);
+  speakersPage(body, document, pageFrames, toast, reportFault);
 }

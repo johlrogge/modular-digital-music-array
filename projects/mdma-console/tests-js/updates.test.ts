@@ -5,6 +5,7 @@
 import { FakeDocument, type FakeElement } from "./ui/dom.ts";
 import { type Answer, assertEquals, clock, fakeNode, settle } from "./fakeNode.ts";
 import { type Action, init, type State, update, updatesPage } from "../static/js/updates.ts";
+import { handFrames } from "./handFrames.ts";
 
 const PACKAGES = [
   { name: "mdma-console", version: "0.60.0_1", update_version: "0.61.0_1" },
@@ -41,7 +42,7 @@ function page(version = "0.60.0") {
   const time = clock();
   const leave = updatesPage(body, {
     doc,
-    schedule: (draw) => draws.push(draw),
+    frames: handFrames(doc, (draw) => draws.push(draw)),
     say: (text) => said.push(text),
     report: (error) => reported.push(error),
     confirm: (yes) => asked.push(yes),
