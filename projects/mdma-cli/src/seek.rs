@@ -205,7 +205,7 @@ mod tests {
     fn playing(position_ms: u64) -> TransportStatus {
         TransportStatus::Loaded {
             transport: Transport::Playing,
-            now: ContentHash::new(A),
+            now: mdma_client::PlayRef::Track(ContentHash::new(A).try_into().unwrap()),
             position_ms: Some(PositionMs::new(position_ms)),
             duration_ms: Some(PositionMs::new(240_000)),
             preview: None,

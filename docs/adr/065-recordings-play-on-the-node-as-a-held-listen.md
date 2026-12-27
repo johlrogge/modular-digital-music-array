@@ -63,6 +63,8 @@ One shared type, `PlayRef::{Track(CanonicalHash), Recording(RecordingId)}`, in p
 - `StreamTrackInfo` gains `#[serde(default)] recording: Option<RecordingId>`, with `content_hash` set to `None`.
 - Older clients fail to parse only while a recording is audible. Upgrade node and CLI together, as now.
 
+> Amended (build plan #237): `ResponseData::NowPlaying` carries `Option<PlayRef>`. The console's `ApiPlayer.now` passes the PlayRef through unchanged, and its `recording` field carries the recordings row while one is audible. A recording is playable only when it is Active or Binned and every part is stored with a known duration: `RecordingInfo::playable()`, the one rule for the node and the browser. mdma-audio clears its part preload on any track `Load`.
+
 ## Alternatives considered
 
 - **A library track for the recording (option iii).** Rejected per ADR-038.

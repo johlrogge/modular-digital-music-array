@@ -16,7 +16,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
-use library_ipc_client::{PartInfo, RecordingId, RecordingInfo, RecordingState};
+use library_ipc_client::{NotPlayable, PartInfo, RecordingId, RecordingInfo};
 use recordings_facts::TakeLayout;
 use serde::Serialize;
 use std::sync::Arc;
@@ -26,15 +26,15 @@ use std::sync::Arc;
 struct ListenPart {
     /// Where the browser gets it: `/api/recordings/<id>/parts/<n>`.
     url: String,
-    /// How long the library says it is; null when it does not know.
-    duration_ms: Option<u64>,
+    /// How long the library says it is (always known: `RecordingInfo::playable`).
+    duration_ms: u64,
 }
 
-/// What `listen` answers: the parts in order, and their sum when every one is known.
+/// What `listen` answers: the parts in order, and their sum.
 #[derive(Debug, Serialize)]
 struct ListenAnswer {
     parts: Vec<ListenPart>,
-    duration_ms: Option<u64>,
+    duration_ms: u64,
 }
 
 /// The recording `id` as the library has it, or the response that says why not.
@@ -47,24 +47,28 @@ async fn recording_info(state: &Arc<AppState>, id: RecordingId) -> Result<Record
     }
 }
 
-/// Whether the audio of `info` is on the node to be heard: active and binned recordings still hold
-/// their takes; a purged one (or a state this console does not know) does not.
+/// Whether the audio of `info` is still on the node (`RecordingState::holds_audio`), or the
+/// response that says it is not, in the words of [`NotPlayable::Gone`].
 #[allow(clippy::result_large_err)]
 fn audio_is_kept(info: &RecordingInfo) -> Result<(), Response> {
-    match info.state {
-        RecordingState::Active | RecordingState::Binned => Ok(()),
-        _ => Err(fail(
-            StatusCode::NOT_FOUND,
-            "the audio of that recording is no longer on the node".to_string(),
-        )),
+    if info.state.holds_audio() {
+        Ok(())
+    } else {
+        Err(not_playable(NotPlayable::Gone))
     }
+}
+
+/// The 404 that says why a recording cannot be heard.
+fn not_playable(why: NotPlayable) -> Response {
+    fail(StatusCode::NOT_FOUND, why.to_string())
 }
 
 /// `GET /api/recordings/:id/listen`: the parts to play in order.
 ///
 /// - 400: not a recording id;
-/// - 404: no such recording, no parts, a part whose take is not stored, or the audio was purged.
-///   Playing only some parts would mislead, so one missing part is no listening at all.
+/// - 404: no such recording, or one that cannot be heard (`RecordingInfo::playable`: no parts, a
+///   part whose take is not stored or whose length is unknown, or the audio was purged). Playing
+///   only some parts would mislead, so one missing part is no listening at all.
 pub async fn listen(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     let recording = match parse_recording_id(&id) {
         Ok(recording) => recording,
@@ -74,16 +78,11 @@ pub async fn listen(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
         Ok(info) => info,
         Err(response) => return response,
     };
-    if let Err(response) = audio_is_kept(&info) {
-        return response;
-    }
-    if info.parts.is_empty() || info.parts.iter().any(|part| part.stored.is_none()) {
-        return fail(
-            StatusCode::NOT_FOUND,
-            "the audio of that recording is not on the node".to_string(),
-        );
-    }
-    let parts: Vec<ListenPart> = info
+    let plan = match info.playable() {
+        Ok(plan) => plan,
+        Err(why) => return not_playable(why),
+    };
+    let parts: Vec<ListenPart> = plan
         .parts
         .iter()
         .enumerate()
@@ -92,7 +91,7 @@ pub async fn listen(State(state): State<Arc<AppState>>, Path(id): Path<String>) 
             duration_ms: part.duration_ms,
         })
         .collect();
-    let duration_ms = parts.iter().map(|p| p.duration_ms).sum::<Option<u64>>();
+    let duration_ms = parts.iter().map(|p| p.duration_ms).sum();
     Json(ListenAnswer { parts, duration_ms }).into_response()
 }
 
@@ -248,18 +247,22 @@ mod tests {
         );
     }
 
+    /// A part of unknown length cannot be joined into one clock, so the recording is not heard at
+    /// all, here as on the node (`RecordingInfo::playable`, the one rule).
     #[tokio::test]
-    async fn listen_has_no_total_when_a_duration_is_unknown() {
+    async fn a_recording_with_a_part_of_unknown_length_is_not_listenable() {
         let (music, gw) = setup(serde_json::json!({
             "parts": [
                 {"take": hash("ab"), "duration_ms": 1000, "stored": "flac"},
                 {"take": hash("cd"), "duration_ms": null, "stored": "wav"},
             ],
         }));
-        let body = body_json(send_get(app(&gw, music.path()), &listen_path(), None).await).await;
-        assert_eq!(body["duration_ms"], serde_json::Value::Null);
-        assert_eq!(body["parts"][0]["duration_ms"], 1000);
-        assert_eq!(body["parts"][1]["duration_ms"], serde_json::Value::Null);
+        let res = send_get(app(&gw, music.path()), &listen_path(), None).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            body_json(res).await["error"],
+            "the length of a part of that recording is not known"
+        );
     }
 
     #[tokio::test]

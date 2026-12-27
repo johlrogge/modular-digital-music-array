@@ -29,8 +29,8 @@ use mdma_client::{
     seek_to, skip_beats, LibraryBackend, NodeError, Placement, PlaybackBackend, SeekError,
 };
 use media_protocol::{
-    Click, ContentHash, Deck, OutputHealth, PositionMs, PreviewStatus, QueuePlace, ResponseData,
-    Transport, TransportStatus, UpNext,
+    Click, ContentHash, Deck, OutputHealth, PlayRef, PositionMs, PreviewStatus, QueuePlace,
+    ResponseData, Transport, TransportStatus, UpNext,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -82,8 +82,9 @@ impl From<PreviewStatus> for ApiPreview {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiPlayer {
     pub state: PlayerState,
-    /// Hash of the audible track (the preview, while one runs), or null when idle.
-    pub now: Option<String>,
+    /// What is audible (the preview, while one runs), or null when idle: a track is its bare
+    /// hash, a recording `{"recording": "<uuid>"}` (ADR-065 §4).
+    pub now: Option<PlayRef>,
     /// Hashes in Up next, next track first.
     pub queue: Vec<String>,
     /// Audio output health (`absent|starting|running|stalled`), or null when the node cannot
@@ -127,7 +128,7 @@ fn output_of(client: &GatewayClient) -> Option<OutputHealth> {
 
 /// The loaded track. An answer that is not a `NowPlaying` is an error, never "idle": the idle
 /// guard must not pass on a reply it does not understand.
-fn now_of(client: &GatewayClient) -> Result<Option<ContentHash>, PlaybackFailure> {
+fn now_of(client: &GatewayClient) -> Result<Option<PlayRef>, PlaybackFailure> {
     match send(client, &Command::NowPlaying)? {
         Some(ResponseData::NowPlaying(now)) => Ok(now),
         other => Err(PlaybackFailure::Unexpected(format!(
@@ -203,7 +204,7 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
             preview,
         } => ApiPlayer {
             state: transport.into(),
-            now: Some(now.as_str().to_owned()),
+            now: Some(now),
             queue,
             output,
             muted,
@@ -819,11 +820,42 @@ mod tests {
         keys
     }
 
+    fn full_a() -> PlayRef {
+        PlayRef::Track(
+            CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", "a".repeat(64))))
+                .unwrap(),
+        )
+    }
+
+    /// Golden: `now` of a track is its bare hash, as before recordings could play; of a
+    /// recording, the object naming it, passed through as playback said it (ADR-065 §4).
+    #[test]
+    fn now_is_the_bare_hash_of_a_track_and_names_a_recording() {
+        let player = |now| ApiPlayer {
+            state: PlayerState::Playing,
+            now: Some(now),
+            queue: vec![],
+            output: None,
+            muted: None,
+            position_ms: None,
+            duration_ms: None,
+            preview: None,
+        };
+        let json = serde_json::to_value(player(full_a())).unwrap();
+        assert_eq!(json["now"], json!(format!("sha256:{}", "a".repeat(64))));
+        let recording = PlayRef::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let json = serde_json::to_value(player(recording)).unwrap();
+        assert_eq!(
+            json["now"],
+            json!({"recording": "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9"})
+        );
+    }
+
     #[test]
     fn player_json_has_exactly_the_documented_keys() {
         let p = ApiPlayer {
             state: PlayerState::Paused,
-            now: Some("sha256:a".into()),
+            now: Some(full_a()),
             queue: vec!["sha256:b".into()],
             output: Some(OutputHealth::Running),
             muted: Some(true),
@@ -899,6 +931,11 @@ mod tests {
         ContentHash::new(s)
     }
 
+    /// The track `s` (a full hash) as what is audible.
+    fn item(s: &str) -> PlayRef {
+        PlayRef::Track(CanonicalHash::try_from(hash(s)).unwrap())
+    }
+
     // ---- handlers, against a fake gateway ----
 
     use crate::test_support::{
@@ -960,7 +997,7 @@ mod tests {
     fn loaded(now: &str, transport: Transport, preview: Option<PreviewStatus>) -> TransportStatus {
         TransportStatus::Loaded {
             transport,
-            now: hash(now),
+            now: item(now),
             position_ms: Some(PositionMs::new(1_000)),
             duration_ms: Some(PositionMs::new(200_000)),
             preview,
@@ -989,7 +1026,7 @@ mod tests {
             GatewayRequest::Playback { request } if fails(request) => playback_err("boom"),
             GatewayRequest::Playback {
                 request: Command::NowPlaying,
-            } => playback_ok(Some(ResponseData::NowPlaying(now.map(hash)))),
+            } => playback_ok(Some(ResponseData::NowPlaying(now.map(item)))),
             GatewayRequest::Playback {
                 request: Command::GetTransport { .. },
             } => playback_ok(Some(ResponseData::Transport(
@@ -1869,7 +1906,7 @@ mod tests {
     async fn a_position_the_source_cannot_say_is_null() {
         let gw = transport_script(TransportStatus::Loaded {
             transport: Transport::Playing,
-            now: hash(A),
+            now: item(A),
             position_ms: None,
             duration_ms: None,
             preview: None,
@@ -2158,7 +2195,7 @@ mod tests {
                 request: Command::Seek { position_ms, .. },
             } if playing => playback_ok(Some(ResponseData::Transport(TransportStatus::Loaded {
                 transport: Transport::Playing,
-                now: hash(A),
+                now: item(A),
                 position_ms: Some(*position_ms),
                 duration_ms: Some(PositionMs::new(200_000)),
                 preview: None,

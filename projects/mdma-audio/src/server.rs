@@ -1,7 +1,9 @@
-use library_ipc_client::LibraryClient;
-use music_primitives::ContentHash;
-use playback_engine::{PlaybackEngine, TrackId};
+use crate::part_plan::PartPlan;
+use library_ipc_client::{LibraryClient, RecordingInfo};
+use music_primitives::{ContentHash, RecordingId};
+use playback_engine::{EngineStatus, PlaybackEngine, TrackId};
 use playback_primitives::{AudioSinkInfo, Click, PositionMs, RateConversion};
+use recordings_facts::TakeLayout;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use stream_source_protocol::{
@@ -72,6 +74,107 @@ struct ResolvedTrack {
     meta: LoadedTrack,
 }
 
+/// What is loaded: tracks, whose metadata is in `Server::tracks`, or one recording played as
+/// one item (ADR-065 §2).
+enum Loaded {
+    Track,
+    Recording(LoadedRecording),
+}
+
+/// A recording loaded as one item: the files and the clock of its parts, and which engine track
+/// plays which part. Its parts own the engine's preload slot while it is loaded.
+struct LoadedRecording {
+    id: RecordingId,
+    title: Option<String>,
+    artist: Option<String>,
+    plan: PartPlan,
+    /// The take file of each part, in chain order.
+    paths: Vec<PathBuf>,
+    /// The part each live engine track plays.
+    part_of: HashMap<TrackId, usize>,
+    /// The part last seen audible, so that a change is logged once.
+    audible_part: usize,
+    /// A part that could not be preloaded: it is not tried again until the part before it
+    /// ends, when it is loaded at once (or the recording ends there).
+    unpreloadable: Option<usize>,
+    /// Where on the global clock the recording ended because a part could not be loaded once
+    /// the one before it ended. The engine holds nothing then, so `Loaded` reports the
+    /// recording `Finished` there, and playback goes back instead of waiting for ever.
+    ended_at: Option<u64>,
+}
+
+impl LoadedRecording {
+    /// The recording `info` names, with its parts under `music_dir`; why not when it cannot be
+    /// heard (`RecordingInfo::playable`, in the listen route's words).
+    fn from_info(info: &RecordingInfo, music_dir: &std::path::Path) -> Result<Self, String> {
+        let playable = info.playable().map_err(|why| why.to_string())?;
+        let layout = TakeLayout::under_music(music_dir);
+        let paths = playable
+            .parts
+            .iter()
+            .map(|part| layout.take(&part.take, part.stored))
+            .collect();
+        let plan = PartPlan::new(&playable);
+        Ok(Self {
+            id: playable.id,
+            title: info.metadata.title.as_ref().map(ToString::to_string),
+            artist: info.metadata.artist.as_ref().map(ToString::to_string),
+            plan,
+            paths,
+            part_of: HashMap::new(),
+            audible_part: 0,
+            unpreloadable: None,
+            ended_at: None,
+        })
+    }
+
+    /// The part engine track `id` plays, as last known when it is not one of them.
+    fn part(&self, id: Option<TrackId>) -> usize {
+        id.and_then(|id| self.part_of.get(&id))
+            .copied()
+            .unwrap_or(self.audible_part)
+    }
+
+    /// What `Loaded` says of the recording: the global clock, and `Finished` only after the
+    /// last part, or where it ended because a part could not be loaded.
+    fn info(&self, status: &EngineStatus, play_state: LoadedState) -> Option<StreamTrackInfo> {
+        let (state, position_ms) = match self.ended_at {
+            Some(at) => (StreamPlaybackState::Finished, Some(at)),
+            None => {
+                status.audible?;
+                let part = self.part(status.audible);
+                let last = self.plan.next(part).is_none();
+                (
+                    stream_state(status.finished && last, play_state),
+                    status.position_ms.map(|p| self.plan.global(part, p)),
+                )
+            }
+        };
+        Some(StreamTrackInfo {
+            state,
+            content_hash: None,
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: None,
+            position_ms,
+            duration_ms: Some(self.plan.total()),
+            preloaded: None,
+            recording: Some(self.id),
+        })
+    }
+}
+
+/// The protocol's state of what is loaded.
+fn stream_state(finished: bool, play_state: LoadedState) -> StreamPlaybackState {
+    if finished {
+        StreamPlaybackState::Finished
+    } else if play_state == LoadedState::Playing {
+        StreamPlaybackState::Playing
+    } else {
+        StreamPlaybackState::Paused
+    }
+}
+
 /// Drop metadata for ids the engine no longer owns. The engine is the single
 /// owner of track lifetime: a track can be live while neither audible nor
 /// reported as next (around a commit), so liveness is the only safe criterion.
@@ -100,15 +203,8 @@ fn build_loaded_info(
     duration_ms: Option<u64>,
 ) -> Option<StreamTrackInfo> {
     let current = tracks.get(&audible?)?;
-    let state = if finished {
-        StreamPlaybackState::Finished
-    } else if play_state == LoadedState::Playing {
-        StreamPlaybackState::Playing
-    } else {
-        StreamPlaybackState::Paused
-    };
     Some(StreamTrackInfo {
-        state,
+        state: stream_state(finished, play_state),
         content_hash: Some(current.content_hash.clone()),
         title: current.title.clone(),
         artist: current.artist.clone(),
@@ -118,6 +214,7 @@ fn build_loaded_info(
         preloaded: preloaded
             .and_then(|id| tracks.get(&id))
             .map(|t| t.content_hash.clone()),
+        recording: None,
     })
 }
 
@@ -128,6 +225,7 @@ pub struct Server {
     music_dir: PathBuf,
     tracks: HashMap<TrackId, LoadedTrack>,
     play_state: LoadedState,
+    loaded: Loaded,
 }
 
 impl Server {
@@ -144,6 +242,7 @@ impl Server {
             music_dir,
             tracks: HashMap::new(),
             play_state: LoadedState::Paused,
+            loaded: Loaded::Track,
         }
     }
 
@@ -196,18 +295,34 @@ impl Server {
         }
     }
 
+    /// Answer `command`, then move a loaded recording on to its next part
+    /// ([`Self::advance_recording`]); `Loaded` (polled every 200 ms) moves it on
+    /// first, so that what it says is up to date.
     async fn handle_command(&mut self, command: StreamCommand) -> StreamResponse {
+        if command == StreamCommand::Loaded {
+            self.advance_recording().await;
+            return self.handle_loaded();
+        }
+        let response = self.handle_change(command).await;
+        self.advance_recording().await;
+        response
+    }
+
+    async fn handle_change(&mut self, command: StreamCommand) -> StreamResponse {
         match command {
             StreamCommand::Load {
                 content_hash,
                 click,
             } => self.handle_load(content_hash, click).await,
+            StreamCommand::LoadRecording { recording } => {
+                self.handle_load_recording(recording).await
+            }
             StreamCommand::Preload { content_hash } => self.handle_preload(content_hash),
             StreamCommand::ClearPreload => self.handle_clear_preload(),
             StreamCommand::Play => self.handle_play(),
             StreamCommand::Pause => self.handle_pause(),
             StreamCommand::Stop => self.handle_stop(),
-            StreamCommand::Seek { position_ms } => self.handle_seek(position_ms),
+            StreamCommand::Seek { position_ms } => self.handle_seek(position_ms).await,
             StreamCommand::Loaded => self.handle_loaded(),
             StreamCommand::ListOutputs => self.handle_list_outputs(),
             StreamCommand::SetOutput { device_name } => self.handle_set_output(device_name),
@@ -217,12 +332,16 @@ impl Server {
         }
     }
 
-    /// Look up a track in the library and compute its full path.
-    fn resolve_path(&self, content_hash: &ContentHash) -> Result<ResolvedTrack, String> {
-        let client = LibraryClient::connect(&self.library_socket).map_err(|e| {
+    fn library(&self) -> Result<LibraryClient, String> {
+        LibraryClient::connect(&self.library_socket).map_err(|e| {
             warn!("Failed to connect to library: {}", e);
             format!("Failed to connect to library: {}", e)
-        })?;
+        })
+    }
+
+    /// Look up a track in the library and compute its full path.
+    fn resolve_path(&self, content_hash: &ContentHash) -> Result<ResolvedTrack, String> {
+        let client = self.library()?;
 
         let track_info = client.get_track(content_hash).map_err(|e| {
             warn!("Failed to get track {}: {}", content_hash.as_str(), e);
@@ -256,6 +375,24 @@ impl Server {
             Ok(r) => r,
             Err(message) => return StreamResponse::Error { message },
         };
+        self.load_resolved(resolved, click).await
+    }
+
+    /// Load a resolved track. A recording that was loaded is left first: its
+    /// part preload is cleared, or the engine would switch on its own into the
+    /// recording's next part when this track ends (going back to a held track).
+    async fn load_resolved(
+        &mut self,
+        resolved: ResolvedTrack,
+        click: Option<Click>,
+    ) -> StreamResponse {
+        if let Loaded::Recording(recording) = std::mem::replace(&mut self.loaded, Loaded::Track) {
+            info!(
+                "Leaving recording {}: clearing its part preload",
+                recording.id
+            );
+            self.engine.clear_preload();
+        }
         info!("Loading track from {:?}", resolved.path);
 
         // If the hash is the preloaded track the engine reuses it (same id).
@@ -275,7 +412,143 @@ impl Server {
         StreamResponse::Ok
     }
 
+    /// Load recording `id` as one item, paused at its start, if it can be heard.
+    async fn handle_load_recording(&mut self, id: RecordingId) -> StreamResponse {
+        let recording = self.library().and_then(|client| {
+            let info = client.get_recording(&id).map_err(|e| {
+                warn!("Failed to get recording {}: {}", id, e);
+                format!("Recording not found: {}", e)
+            })?;
+            LoadedRecording::from_info(&info, &self.music_dir)
+        });
+        match recording {
+            Ok(recording) => self.start_recording(recording).await,
+            Err(message) => {
+                warn!("Cannot play recording {}: {}", id, message);
+                StreamResponse::Error { message }
+            }
+        }
+    }
+
+    /// Load the first part of `recording`, paused; its next part is preloaded
+    /// once it is audible ([`Self::advance_recording`]).
+    async fn start_recording(&mut self, mut recording: LoadedRecording) -> StreamResponse {
+        info!(
+            "Loading recording {} part 0/{} from {:?}",
+            recording.id,
+            recording.plan.parts(),
+            recording.paths[0]
+        );
+        if let Err(e) = self.engine.load_track(&recording.paths[0], None).await {
+            warn!("Failed to load part 0 of recording {}: {}", recording.id, e);
+            return StreamResponse::Error {
+                message: format!("Failed to load the recording: {}", e),
+            };
+        }
+        self.play_state = LoadedState::Paused;
+        self.prune();
+        if let Some(id) = self.engine.audible_track_id() {
+            recording.part_of.insert(id, 0);
+        }
+        self.loaded = Loaded::Recording(recording);
+        StreamResponse::Ok
+    }
+
+    /// Keep a loaded recording going: log a part that became audible, preload
+    /// the next part while one plays, and load the next part at once if the
+    /// one before ended without it (which is logged as a warning: the join was
+    /// not gapless). Nothing for a track.
+    async fn advance_recording(&mut self) {
+        let Self {
+            engine,
+            loaded,
+            play_state,
+            ..
+        } = self;
+        let Loaded::Recording(recording) = loaded else {
+            return;
+        };
+        engine.reconcile();
+        recording.part_of.retain(|id, _| engine.is_live(*id));
+        let status = engine.status();
+        let Some(audible) = status.audible else {
+            return;
+        };
+        let Some(&part) = recording.part_of.get(&audible) else {
+            warn!(
+                "Recording {}: the audible track {} is none of its parts",
+                recording.id, audible
+            );
+            return;
+        };
+        if part != recording.audible_part {
+            recording.audible_part = part;
+            info!(
+                "Recording {} part {} audible at {} ms",
+                recording.id,
+                part,
+                recording.plan.global(part, status.position_ms.unwrap_or(0))
+            );
+        }
+        let Some(next) = recording.plan.next(part) else {
+            return;
+        };
+        if status.finished {
+            warn!(
+                "Recording {}: part {} finished before part {} was preloaded; loading it now",
+                recording.id, part, next
+            );
+            let loaded_next = engine.load_track(&recording.paths[next], None).await;
+            let played = match loaded_next {
+                Ok(()) if *play_state == LoadedState::Playing => engine.play(),
+                other => other,
+            };
+            match (played, engine.audible_track_id()) {
+                (Ok(()), Some(id)) => {
+                    recording.part_of.insert(id, next);
+                    recording.audible_part = next;
+                    info!(
+                        "Recording {} part {} audible at {} ms",
+                        recording.id,
+                        next,
+                        recording.plan.global(next, 0)
+                    );
+                }
+                (result, _) => {
+                    let at = recording.plan.global(next, 0);
+                    tracing::error!(
+                        "Recording {}: part {} could not be loaded ({:?}); it ends here, at {} ms",
+                        recording.id,
+                        next,
+                        result.err(),
+                        at
+                    );
+                    recording.ended_at = Some(at);
+                }
+            }
+        } else if status.next.is_none() && recording.unpreloadable != Some(next) {
+            info!("Preloading part {} of recording {}", next, recording.id);
+            match engine.preload_track(&recording.paths[next]) {
+                Ok(id) => {
+                    recording.part_of.insert(id, next);
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to preload part {} of recording {}: {}",
+                        next, recording.id, e
+                    );
+                    recording.unpreloadable = Some(next);
+                }
+            }
+        }
+    }
+
     fn handle_preload(&mut self, content_hash: ContentHash) -> StreamResponse {
+        if matches!(self.loaded, Loaded::Recording(_)) {
+            return StreamResponse::Error {
+                message: "a recording is loaded: its parts hold the preload".to_string(),
+            };
+        }
         // `next` is the committed (promoted) track if there is one; asking
         // for that same track again is a no-op.
         let already_preloaded = self
@@ -308,7 +581,11 @@ impl Server {
         }
     }
 
+    /// The part preload of a recording is the recording's own: left alone.
     fn handle_clear_preload(&mut self) -> StreamResponse {
+        if matches!(self.loaded, Loaded::Recording(_)) {
+            return StreamResponse::Ok;
+        }
         self.engine.clear_preload();
         self.prune();
         StreamResponse::Ok
@@ -358,38 +635,90 @@ impl Server {
             // any preload.
             self.play_state = LoadedState::Paused;
         }
+        self.loaded = Loaded::Track;
         self.prune();
         StreamResponse::Ok
     }
 
     /// Seek the audible track. The engine leaves the track stopped, so a
     /// track that was playing is resumed: the play state stays as it was.
-    /// The engine also dropped any preload; the queue manager re-issues it.
-    fn handle_seek(&mut self, position: PositionMs) -> StreamResponse {
+    /// The engine also dropped any preload; the queue manager re-issues it
+    /// (for a recording, its next part is preloaded again).
+    ///
+    /// A recording's `position` is on its global clock: it is found in a
+    /// part, which is loaded if it is not the audible one.
+    async fn handle_seek(&mut self, position: PositionMs) -> StreamResponse {
         let Some(before) = self.engine.audible_track_id() else {
             return StreamResponse::Error {
                 message: "nothing loaded".to_string(),
             };
         };
+        let position = match self.seek_into_recording(before, position).await {
+            Ok(position) => position,
+            Err(message) => return StreamResponse::Error { message },
+        };
+        // A seek into another part of a recording loaded it under a new id.
+        let before = self.engine.audible_track_id();
         if let Err(e) = self.engine.seek_ms(position) {
             warn!("Seek failed: {}", e);
             return StreamResponse::Error {
                 message: format!("Seek failed: {}", e),
             };
         }
-        self.carry_meta(Some(before));
+        self.carry_meta(before);
         match self.resume() {
             Ok(()) => StreamResponse::Ok,
             Err(message) => StreamResponse::Error { message },
         }
     }
 
+    /// Where to seek in the audible file for `position`: a track's own; for
+    /// a recording, the offset into the part it falls in, after loading that
+    /// part if another is audible (`before` is the audible id). The part the
+    /// seek lands in is the audible part from then on.
+    async fn seek_into_recording(
+        &mut self,
+        before: TrackId,
+        position: PositionMs,
+    ) -> Result<PositionMs, String> {
+        let Loaded::Recording(recording) = &mut self.loaded else {
+            return Ok(position);
+        };
+        let (part, offset) = recording.plan.locate(position.as_millis());
+        if recording.part(Some(before)) != part {
+            info!(
+                "Seeking recording {} into part {}/{}",
+                recording.id,
+                part,
+                recording.plan.parts()
+            );
+            self.engine
+                .load_track(&recording.paths[part], None)
+                .await
+                .map_err(|e| {
+                    warn!("Failed to load part {} for a seek: {}", part, e);
+                    format!("Seek failed: {}", e)
+                })?;
+            if let Some(id) = self.engine.audible_track_id() {
+                recording.part_of.insert(id, part);
+            }
+        }
+        recording.audible_part = part;
+        Ok(PositionMs::new(offset))
+    }
+
     /// Bring the metadata along after the engine restarted the audible track
     /// (`before` is its id, if there was one): a seek or an output switch
-    /// gives it a new id, and `Loaded` would report nothing without it.
+    /// gives it a new id, and `Loaded` would report nothing without it. A
+    /// recording's part goes along the same way.
     fn carry_meta(&mut self, before: Option<TrackId>) {
         if let (Some(before), Some(after)) = (before, self.engine.audible_track_id()) {
             carry_meta(&mut self.tracks, before, after);
+            if let Loaded::Recording(recording) = &mut self.loaded {
+                if let Some(part) = recording.part_of.remove(&before) {
+                    recording.part_of.insert(after, part);
+                }
+            }
         }
         self.prune();
     }
@@ -423,8 +752,8 @@ impl Server {
 
         // One observation for every field.
         let status = self.engine.status();
-        StreamResponse::Loaded {
-            info: build_loaded_info(
+        let info = match &self.loaded {
+            Loaded::Track => build_loaded_info(
                 &self.tracks,
                 status.audible,
                 status.next,
@@ -433,6 +762,10 @@ impl Server {
                 status.position_ms,
                 status.duration_ms,
             ),
+            Loaded::Recording(recording) => recording.info(&status, self.play_state),
+        };
+        StreamResponse::Loaded {
+            info,
             output: Some(status.output),
             muted: Some(status.muted),
         }
@@ -1177,5 +1510,604 @@ mod tests {
         assert!(matches!(response, StreamResponse::Error { .. }));
         let response = server.handle_message(br#"{"cmd":"ping"}"#).await;
         assert!(matches!(response, StreamResponse::Pong));
+    }
+
+    // -------------------------------------------------------------------------
+    // A recording as one item (ADR-065 §2), on the real engine without output
+    // -------------------------------------------------------------------------
+
+    use library_ipc_client::{
+        CanonicalHash, LibraryRequest, LibraryResponse, PartInfo, ProtocolError, RecordingMetadata,
+        RecordingState, StoredAs,
+    };
+
+    fn rec_id() -> RecordingId {
+        "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap()
+    }
+
+    fn take(byte: &str) -> CanonicalHash {
+        CanonicalHash::try_from(ContentHash::new(format!("sha256:{}", byte.repeat(32)))).unwrap()
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../components/audio_decoder/benches/test_data")
+            .join(name);
+        assert!(path.exists(), "fixture missing: {}", path.display());
+        path
+    }
+
+    fn recording_of(parts: Vec<PartInfo>) -> RecordingInfo {
+        RecordingInfo {
+            id: rec_id(),
+            recorded: None,
+            origin: None,
+            parts,
+            duration_ms: None,
+            continuation_missing: false,
+            metadata: RecordingMetadata::default(),
+            measurements: None,
+            state: RecordingState::Active,
+        }
+    }
+
+    fn part(byte: &str, stored: Option<StoredAs>, duration_ms: u64) -> PartInfo {
+        PartInfo {
+            take: take(byte),
+            original_name: None,
+            duration_ms: Some(duration_ms),
+            stored,
+            stored_bytes: None,
+            format: None,
+            pcm_hash: None,
+        }
+    }
+
+    /// A library at `address` that knows `recording` and nothing else.
+    fn fake_library(address: &str, recording: RecordingInfo) {
+        let socket = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        socket.listen(address).unwrap();
+        std::thread::spawn(move || {
+            while let Ok(msg) = socket.recv() {
+                let response = match serde_json::from_slice::<LibraryRequest>(&msg) {
+                    Ok(LibraryRequest::GetRecording { id }) if id == recording.id => {
+                        LibraryResponse::Recording {
+                            recording: recording.clone(),
+                        }
+                    }
+                    Ok(LibraryRequest::GetRecording { id }) => {
+                        LibraryResponse::Error(ProtocolError::RecordingNotFound { id })
+                    }
+                    _ => LibraryResponse::Error(ProtocolError::Internal {
+                        message: "not in this fake".to_string(),
+                    }),
+                };
+                if socket
+                    .send(serde_json::to_vec(&response).unwrap().as_slice())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// A server whose music dir (a `TempDir`) holds a two-part recording: two
+    /// takes, each a copy of the 5 s fixture, stored as FLAC, with the length
+    /// the engine reads from them. Returns it with that length.
+    struct RecordingNode {
+        server: TestServer,
+        part_ms: u64,
+        _music: tempfile::TempDir,
+    }
+
+    fn node_with_a_two_part_recording() -> RecordingNode {
+        node_with_takes(&["ab", "cd"])
+    }
+
+    /// [`node_with_a_two_part_recording`] whose music dir holds only the takes `copied`.
+    fn node_with_takes(copied: &[&str]) -> RecordingNode {
+        let music = tempfile::tempdir().unwrap();
+        let layout = TakeLayout::under_music(music.path());
+        std::fs::create_dir_all(layout.takes()).unwrap();
+        for byte in copied {
+            std::fs::copy(
+                fixture("short.flac"),
+                layout.take(&take(byte), StoredAs::Flac),
+            )
+            .unwrap();
+        }
+        let mut server = make_server();
+        server.music_dir = music.path().to_path_buf();
+        let part_ms = part_length(&mut server, &layout.take(&take("ab"), StoredAs::Flac));
+        fake_library(
+            &server.library_socket.clone(),
+            recording_of(vec![
+                part("ab", Some(StoredAs::Flac), part_ms),
+                part("cd", Some(StoredAs::Flac), part_ms),
+            ]),
+        );
+        RecordingNode {
+            server,
+            part_ms,
+            _music: music,
+        }
+    }
+
+    /// How long the engine says the file at `path` is (the library's length of a take is that).
+    fn part_length(server: &mut Server, path: &std::path::Path) -> u64 {
+        futures_block_on(server.engine.load_track(path, None)).expect("load the fixture");
+        let length = server.engine.status().duration_ms.expect("a length");
+        server.engine.unload_track().unwrap();
+        assert!(length > 1_000, "{length}");
+        length
+    }
+
+    /// The tests are already on a runtime; the engine's load does not await anything that needs one.
+    fn futures_block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(future))
+    }
+
+    async fn ok(server: &mut Server, command: StreamCommand) {
+        let response = server.handle_command(command).await;
+        assert!(matches!(response, StreamResponse::Ok), "{response:?}");
+    }
+
+    fn seek(ms: u64) -> StreamCommand {
+        StreamCommand::Seek {
+            position_ms: PositionMs::new(ms),
+        }
+    }
+
+    async fn loaded_info(server: &mut Server) -> StreamTrackInfo {
+        match server.handle_command(StreamCommand::Loaded).await {
+            StreamResponse::Loaded {
+                info: Some(info), ..
+            } => info,
+            other => panic!("Loaded lost the recording: {other:?}"),
+        }
+    }
+
+    /// Consume samples as the output would, asking `Loaded` (as playback's poll
+    /// does) after each block, until `done`; every answer on the way, in order.
+    async fn poll_until(
+        server: &mut Server,
+        what: &str,
+        done: impl Fn(&StreamTrackInfo) -> bool,
+    ) -> Vec<StreamTrackInfo> {
+        let mut seen = Vec::new();
+        for _ in 0..playback_engine::PULL_LIMIT {
+            server
+                .engine
+                .pull_for_test(playback_engine::PULL_BLOCK_SAMPLES);
+            let info = loaded_info(server).await;
+            let reached = done(&info);
+            seen.push(info);
+            if reached {
+                return seen;
+            }
+        }
+        panic!("never reached {what}");
+    }
+
+    fn the_part_of(server: &Server, id: Option<TrackId>) -> Option<usize> {
+        let Loaded::Recording(recording) = &server.loaded else {
+            panic!("no recording is loaded");
+        };
+        id.and_then(|id| recording.part_of.get(&id).copied())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_loads_paused_at_its_start_as_one_item_with_its_next_part_preloaded() {
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_a_two_part_recording();
+
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+
+        let info = loaded_info(&mut server).await;
+        assert_eq!(info.recording, Some(rec_id()));
+        assert_eq!(info.content_hash, None);
+        assert_eq!(info.preloaded, None, "a part is not a track to switch to");
+        assert_eq!(info.state, StreamPlaybackState::Paused);
+        assert_eq!(info.position_ms, Some(0));
+        assert_eq!(info.duration_ms, Some(2 * part_ms));
+        assert_eq!(
+            the_part_of(&server, server.engine.next_track_id()),
+            Some(1),
+            "part 1 is preloaded once part 0 is audible"
+        );
+    }
+
+    /// The join is the engine's gapless switch to the preloaded part (the same
+    /// engine track, not a load after the end), and the clock keeps rising
+    /// across it without a `Finished`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_parts_join_gaplessly_on_one_rising_clock() {
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+        ok(&mut server, seek(part_ms - 300)).await;
+        let preloaded = server
+            .engine
+            .next_track_id()
+            .expect("part 1 preloaded again after the seek");
+        assert_eq!(the_part_of(&server, Some(preloaded)), Some(1));
+
+        let before = loaded_info(&mut server).await;
+
+        // The engine alone, with nothing to load the next part late: it must
+        // switch to the preloaded part by itself, and never finish part 0.
+        server
+            .engine
+            .pull_until_for_test("the switch to part 1", |status| {
+                assert!(
+                    !status.finished,
+                    "part 0 finished: the join was not gapless"
+                );
+                status.audible == Some(preloaded)
+            });
+        let mut seen = vec![before];
+        seen.extend(
+            poll_until(&mut server, "300 ms into part 1", |i| {
+                i.position_ms.is_some_and(|p| p >= part_ms + 300)
+            })
+            .await,
+        );
+
+        assert_eq!(server.engine.audible_track_id(), Some(preloaded));
+        let positions: Vec<u64> = seen.iter().filter_map(|i| i.position_ms).collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] <= w[1]),
+            "the clock never runs back: {positions:?}"
+        );
+        assert!(positions.first().is_some_and(|p| *p < part_ms));
+        assert!(seen
+            .iter()
+            .all(|i| i.state == StreamPlaybackState::Playing && i.recording == Some(rec_id())));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_seek_into_the_second_part_lands_there_and_back_into_the_first() {
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+
+        ok(&mut server, seek(part_ms + 1_000)).await;
+
+        let info = loaded_info(&mut server).await;
+        assert_eq!(info.position_ms, Some(part_ms + 1_000));
+        assert_eq!(
+            the_part_of(&server, server.engine.audible_track_id()),
+            Some(1)
+        );
+        assert_eq!(
+            server.engine.next_track_id(),
+            None,
+            "nothing follows the last part"
+        );
+        let info = poll_until(&mut server, "it to play on", |i| {
+            i.position_ms.is_some_and(|p| p >= part_ms + 1_500)
+        })
+        .await;
+        assert_eq!(info.last().unwrap().state, StreamPlaybackState::Playing);
+
+        ok(&mut server, seek(1_000)).await;
+
+        let info = loaded_info(&mut server).await;
+        assert_eq!(info.position_ms, Some(1_000));
+        assert_eq!(
+            the_part_of(&server, server.engine.audible_track_id()),
+            Some(0)
+        );
+        assert_eq!(the_part_of(&server, server.engine.next_track_id()), Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finished_comes_once_and_only_after_the_last_part() {
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+        ok(&mut server, seek(part_ms - 300)).await;
+
+        let mut seen = poll_until(&mut server, "the end", |i| {
+            i.state == StreamPlaybackState::Finished
+        })
+        .await;
+        for _ in 0..3 {
+            seen.push(loaded_info(&mut server).await);
+        }
+
+        let finished_from = seen
+            .iter()
+            .position(|i| i.state == StreamPlaybackState::Finished)
+            .unwrap();
+        assert!(
+            seen[finished_from..]
+                .iter()
+                .all(|i| i.state == StreamPlaybackState::Finished),
+            "it stays finished"
+        );
+        assert!(
+            seen[..finished_from]
+                .iter()
+                .any(|i| i.position_ms.is_some_and(|p| p > part_ms)),
+            "it played into part 1 before it finished"
+        );
+        assert_eq!(
+            the_part_of(&server, server.engine.audible_track_id()),
+            Some(1)
+        );
+        // Where it says it finished is the engine's: without an output, it counts as drained
+        // as soon as the last samples are mixed, a ring's length before they would be heard.
+    }
+
+    /// A part that ends before its next was preloaded (here the preload is
+    /// dropped behind the server's back) is followed by the next part at once,
+    /// and the recording is not over.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_that_ends_without_its_next_preloaded_is_followed_at_once() {
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+        ok(&mut server, seek(part_ms - 300)).await;
+        server.engine.clear_preload();
+        server
+            .engine
+            .pull_until_for_test("part 0 to end", |status| status.finished);
+
+        let info = loaded_info(&mut server).await;
+
+        assert_eq!(info.state, StreamPlaybackState::Playing);
+        assert_eq!(info.position_ms, Some(part_ms));
+        assert_eq!(
+            the_part_of(&server, server.engine.audible_track_id()),
+            Some(1)
+        );
+        let info = poll_until(&mut server, "part 1 to play", |i| {
+            i.position_ms.is_some_and(|p| p >= part_ms + 300)
+        })
+        .await;
+        assert_eq!(info.last().unwrap().state, StreamPlaybackState::Playing);
+    }
+
+    /// The hazard: going back to the held track must not leave the recording's
+    /// next part preloaded, or the engine would play it when the track ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_track_loaded_after_a_recording_has_no_part_to_play_next() {
+        let RecordingNode {
+            mut server, _music, ..
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        assert!(server.engine.next_track_id().is_some(), "part 1 preloaded");
+
+        let response = server
+            .load_resolved(
+                ResolvedTrack {
+                    path: fixture("medium.flac"),
+                    meta: track("a"),
+                },
+                None,
+            )
+            .await;
+        assert!(matches!(response, StreamResponse::Ok), "{response:?}");
+        server.advance_recording().await;
+
+        assert_eq!(server.engine.next_track_id(), None);
+        let info = loaded_info(&mut server).await;
+        assert_eq!(info.content_hash, Some(ContentHash::new("a")));
+        assert_eq!(info.recording, None);
+        assert_eq!(info.preloaded, None);
+        assert_eq!(
+            server.engine.next_track_id(),
+            None,
+            "still none after a poll"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn while_a_recording_plays_preload_is_refused_and_clear_preload_keeps_its_part() {
+        let RecordingNode {
+            mut server, _music, ..
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        let next = server.engine.next_track_id();
+
+        let response = server
+            .handle_command(StreamCommand::Preload {
+                content_hash: ContentHash::new("a"),
+            })
+            .await;
+        assert!(
+            matches!(response, StreamResponse::Error { .. }),
+            "{response:?}"
+        );
+        ok(&mut server, StreamCommand::ClearPreload).await;
+
+        assert_eq!(server.engine.next_track_id(), next);
+        assert!(next.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_that_cannot_be_heard_is_refused_with_why_and_nothing_changes() {
+        let mut server = make_server();
+        fake_library(
+            &server.library_socket.clone(),
+            recording_of(vec![
+                part("ab", Some(StoredAs::Flac), 1_000),
+                part("cd", None, 1_000),
+            ]),
+        );
+
+        let response = server
+            .handle_command(StreamCommand::LoadRecording {
+                recording: rec_id(),
+            })
+            .await;
+
+        let StreamResponse::Error { message } = response else {
+            panic!("expected a refusal, got {response:?}");
+        };
+        assert_eq!(message, "the audio of that recording is not on the node");
+        assert!(matches!(server.loaded, Loaded::Track));
+        assert!(matches!(
+            server.handle_command(StreamCommand::Loaded).await,
+            StreamResponse::Loaded { info: None, .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_leaves_the_recording() {
+        let RecordingNode {
+            mut server, _music, ..
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+
+        ok(&mut server, StreamCommand::Stop).await;
+
+        assert!(matches!(server.loaded, Loaded::Track));
+        assert_eq!(server.engine.next_track_id(), None);
+    }
+
+    /// What a tracing subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The second take is gone from the store: once part 0 ends, the
+    /// recording ends there, says so once, and `Loaded` reports it finished
+    /// (playback then goes back) although the engine holds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_part_whose_take_is_gone_ends_the_recording_where_it_begins() {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music,
+        } = node_with_takes(&["ab"]);
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+        ok(&mut server, seek(part_ms - 300)).await;
+        assert_eq!(
+            server.engine.next_track_id(),
+            None,
+            "part 1 cannot be preloaded"
+        );
+        server
+            .engine
+            .pull_until_for_test("part 0 to end", |status| status.finished);
+
+        let mut seen = vec![loaded_info(&mut server).await];
+        for _ in 0..3 {
+            seen.push(loaded_info(&mut server).await);
+        }
+
+        assert_eq!(server.engine.audible_track_id(), None);
+        for info in &seen {
+            assert_eq!(info.state, StreamPlaybackState::Finished);
+            assert_eq!(info.recording, Some(rec_id()));
+            assert_eq!(info.position_ms, Some(part_ms));
+            assert_eq!(info.duration_ms, Some(2 * part_ms));
+        }
+        let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logs.matches("part 1 could not be loaded").count(),
+            1,
+            "{logs}"
+        );
+        assert_eq!(
+            logs.matches("Failed to preload part 1").count(),
+            1,
+            "a part that cannot be preloaded is not tried at every poll: {logs}"
+        );
     }
 }

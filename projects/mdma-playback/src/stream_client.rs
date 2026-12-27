@@ -1,4 +1,4 @@
-use media_protocol::ContentHash;
+use media_protocol::{ContentHash, RecordingId};
 use nng_transport::{ExchangeError, ReqSlot};
 use playback_primitives::PositionMs;
 use std::time::Duration;
@@ -112,6 +112,12 @@ impl StreamClient {
             content_hash,
             click,
         })
+    }
+
+    /// Load `recording` as one item, paused at its start (ADR-065 §2). A
+    /// recording the source cannot play is its refusal, in its own words.
+    pub fn load_recording(&self, recording: RecordingId) -> Result<(), ServerError> {
+        self.expect_ok(&StreamCommand::LoadRecording { recording })
     }
 
     pub fn preload(&self, content_hash: ContentHash) -> Result<(), ServerError> {

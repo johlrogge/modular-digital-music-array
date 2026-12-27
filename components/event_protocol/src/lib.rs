@@ -1,5 +1,5 @@
 use acid_protocol::LogName;
-use playback_primitives::{ContentHash, Deck, OutputHealth, SessionId};
+use playback_primitives::{ContentHash, Deck, OutputHealth, PlayRef, SessionId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 
@@ -77,21 +77,24 @@ pub enum PlaybackEvent {
         #[serde(default = "Deck::legacy")]
         deck: Deck,
     },
+    /// `hash` is what is audible: a track, or a recording held as a listen.
     TrackPaused {
-        hash: ContentHash,
+        hash: PlayRef,
         #[serde(default = "Deck::legacy")]
         deck: Deck,
     },
+    /// `hash` is what is audible: a track, or a recording held as a listen.
     TrackResumed {
-        hash: ContentHash,
+        hash: PlayRef,
         #[serde(default = "Deck::legacy")]
         deck: Deck,
     },
     QueueChanged {
         length: usize,
     },
+    /// `hash` is what is audible: a track, or a recording held as a listen.
     PositionUpdate {
-        hash: ContentHash,
+        hash: PlayRef,
         position_ms: u64,
         duration_ms: u64,
         #[serde(default = "Deck::legacy")]
@@ -116,8 +119,9 @@ pub enum PlaybackEvent {
     /// `hash` is now previewed, over `back_to` (the track held to return to,
     /// `None` when nothing was playing). A preview is not a play: no
     /// `TrackStarted` follows, and `PositionUpdate` names `hash` while it plays.
+    /// A recording played as a held listen is a preview of it (ADR-065).
     PreviewStarted {
-        hash: ContentHash,
+        hash: PlayRef,
         back_to: Option<ContentHash>,
         #[serde(default = "Deck::legacy")]
         deck: Deck,
@@ -125,7 +129,7 @@ pub enum PlaybackEvent {
     /// The preview of `hash` is over, by itself or on request. `resumed` is the
     /// track that is audible again (`None`: nothing, playback is idle).
     PreviewEnded {
-        hash: ContentHash,
+        hash: PlayRef,
         resumed: Option<ContentHash>,
         #[serde(default = "Deck::legacy")]
         deck: Deck,
@@ -350,6 +354,21 @@ mod tests {
         ContentHash::new(s)
     }
 
+    /// The track whose full hash is `letter` 64 times, as what is audible.
+    fn p(letter: &str) -> PlayRef {
+        PlayRef::Track(
+            playback_primitives::CanonicalHash::try_from(ContentHash::new(format!(
+                "sha256:{}",
+                letter.repeat(64)
+            )))
+            .unwrap(),
+        )
+    }
+
+    fn rec() -> PlayRef {
+        PlayRef::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap())
+    }
+
     /// One of each variant, deck-scoped ones on deck B.
     fn every_event() -> Vec<PlaybackEvent> {
         let deck = Deck::B;
@@ -357,21 +376,21 @@ mod tests {
             PlaybackEvent::TrackStarted { hash: h("a"), deck },
             PlaybackEvent::TrackEnded { hash: h("a"), deck },
             PlaybackEvent::TrackStopped { hash: h("a"), deck },
-            PlaybackEvent::TrackPaused { hash: h("a"), deck },
-            PlaybackEvent::TrackResumed { hash: h("a"), deck },
+            PlaybackEvent::TrackPaused { hash: p("a"), deck },
+            PlaybackEvent::TrackResumed { hash: p("a"), deck },
             PlaybackEvent::PositionUpdate {
-                hash: h("a"),
+                hash: p("a"),
                 position_ms: 1,
                 duration_ms: 2,
                 deck,
             },
             PlaybackEvent::PreviewStarted {
-                hash: h("a"),
+                hash: p("a"),
                 back_to: None,
                 deck,
             },
             PlaybackEvent::PreviewEnded {
-                hash: h("a"),
+                hash: p("a"),
                 resumed: None,
                 deck,
             },
@@ -423,25 +442,126 @@ mod tests {
     #[case(r#"{"type":"TrackStarted","hash":"a"}"#, PlaybackEvent::TrackStarted { hash: h("a"), deck: Deck::A })]
     #[case(r#"{"type":"TrackEnded","hash":"a"}"#, PlaybackEvent::TrackEnded { hash: h("a"), deck: Deck::A })]
     #[case(r#"{"type":"TrackStopped","hash":"a"}"#, PlaybackEvent::TrackStopped { hash: h("a"), deck: Deck::A })]
-    #[case(r#"{"type":"TrackPaused","hash":"a"}"#, PlaybackEvent::TrackPaused { hash: h("a"), deck: Deck::A })]
-    #[case(r#"{"type":"TrackResumed","hash":"a"}"#, PlaybackEvent::TrackResumed { hash: h("a"), deck: Deck::A })]
     #[case(
-        r#"{"type":"PositionUpdate","hash":"a","position_ms":1,"duration_ms":2}"#,
-        PlaybackEvent::PositionUpdate { hash: h("a"), position_ms: 1, duration_ms: 2, deck: Deck::A }
+        r#"{"type":"TrackPaused","hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        PlaybackEvent::TrackPaused { hash: p("a"), deck: Deck::A }
     )]
     #[case(
-        r#"{"type":"PreviewStarted","hash":"a","back_to":null}"#,
-        PlaybackEvent::PreviewStarted { hash: h("a"), back_to: None, deck: Deck::A }
+        r#"{"type":"TrackResumed","hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        PlaybackEvent::TrackResumed { hash: p("a"), deck: Deck::A }
     )]
     #[case(
-        r#"{"type":"PreviewEnded","hash":"a","resumed":null}"#,
-        PlaybackEvent::PreviewEnded { hash: h("a"), resumed: None, deck: Deck::A }
+        r#"{"type":"PositionUpdate","hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","position_ms":1,"duration_ms":2}"#,
+        PlaybackEvent::PositionUpdate { hash: p("a"), position_ms: 1, duration_ms: 2, deck: Deck::A }
+    )]
+    #[case(
+        r#"{"type":"PreviewStarted","hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","back_to":null}"#,
+        PlaybackEvent::PreviewStarted { hash: p("a"), back_to: None, deck: Deck::A }
+    )]
+    #[case(
+        r#"{"type":"PreviewEnded","hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resumed":null}"#,
+        PlaybackEvent::PreviewEnded { hash: p("a"), resumed: None, deck: Deck::A }
     )]
     fn legacy_event_without_deck_is_deck_a(#[case] json: &str, #[case] expected: PlaybackEvent) {
         assert_eq!(
             serde_json::from_str::<PlaybackEvent>(json).unwrap(),
             expected
         );
+    }
+
+    /// Golden: every event that now carries a `PlayRef` is, for a track, byte
+    /// for byte what it was before recordings could play.
+    #[test]
+    fn every_event_of_a_track_is_byte_for_byte_what_it_was() {
+        let a = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let json = |event: PlaybackEvent| serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json(PlaybackEvent::TrackResumed {
+                hash: p("a"),
+                deck: Deck::A,
+            }),
+            format!(r#"{{"type":"TrackResumed","hash":"{a}","deck":"A"}}"#)
+        );
+        assert_eq!(
+            json(PlaybackEvent::PositionUpdate {
+                hash: p("a"),
+                position_ms: 12_345,
+                duration_ms: 240_000,
+                deck: Deck::B,
+            }),
+            format!(
+                r#"{{"type":"PositionUpdate","hash":"{a}","position_ms":12345,"duration_ms":240000,"deck":"B"}}"#
+            )
+        );
+        assert_eq!(
+            json(PlaybackEvent::PreviewStarted {
+                hash: p("a"),
+                back_to: Some(h("sha256:held")),
+                deck: Deck::A,
+            }),
+            format!(
+                r#"{{"type":"PreviewStarted","hash":"{a}","back_to":"sha256:held","deck":"A"}}"#
+            )
+        );
+        assert_eq!(
+            json(PlaybackEvent::PreviewEnded {
+                hash: p("a"),
+                resumed: None,
+                deck: Deck::A,
+            }),
+            format!(r#"{{"type":"PreviewEnded","hash":"{a}","resumed":null,"deck":"A"}}"#)
+        );
+    }
+
+    /// Golden: the audible item of a track is its bare hash; of a recording,
+    /// the object naming it.
+    #[test]
+    fn the_audible_item_is_a_bare_hash_for_a_track_and_names_a_recording() {
+        let paused = |hash| {
+            serde_json::to_string(&PlaybackEvent::TrackPaused {
+                hash,
+                deck: Deck::A,
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            paused(p("a")),
+            format!(r#"{{"type":"TrackPaused","hash":"{}","deck":"A"}}"#, p("a"))
+        );
+        assert_eq!(
+            paused(rec()),
+            r#"{"type":"TrackPaused","hash":{"recording":"1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9"},"deck":"A"}"#
+        );
+        let ended = PlaybackEvent::PreviewEnded {
+            hash: rec(),
+            resumed: Some(h("sha256:held")),
+            deck: Deck::A,
+        };
+        assert_eq!(
+            serde_json::to_string(&ended).unwrap(),
+            r#"{"type":"PreviewEnded","hash":{"recording":"1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9"},"resumed":"sha256:held","deck":"A"}"#
+        );
+        for event in [
+            ended,
+            PlaybackEvent::PreviewStarted {
+                hash: rec(),
+                back_to: None,
+                deck: Deck::B,
+            },
+            PlaybackEvent::PositionUpdate {
+                hash: rec(),
+                position_ms: 61_000,
+                duration_ms: 3_600_000,
+                deck: Deck::A,
+            },
+            PlaybackEvent::TrackResumed {
+                hash: rec(),
+                deck: Deck::A,
+            },
+        ] {
+            let (_, decoded) = from_topic_message(&to_topic_message(&event)).unwrap();
+            assert_eq!(decoded, event);
+        }
     }
 
     #[test]
@@ -518,7 +638,7 @@ mod tests {
             OldPlaybackEvent::TrackStarted { hash: h("a") }
         );
         let position = serde_json::to_string(&PlaybackEvent::PositionUpdate {
-            hash: h("a"),
+            hash: p("a"),
             position_ms: 1,
             duration_ms: 2,
             deck: Deck::B,
@@ -527,7 +647,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<OldPlaybackEvent>(&position).unwrap(),
             OldPlaybackEvent::PositionUpdate {
-                hash: h("a"),
+                hash: h(&p("a").to_string()),
                 position_ms: 1,
                 duration_ms: 2
             }
@@ -537,7 +657,7 @@ mod tests {
     #[test]
     fn topics_do_not_depend_on_the_deck() {
         for deck in Deck::ALL {
-            let bytes = to_topic_message(&PlaybackEvent::TrackPaused { hash: h("a"), deck });
+            let bytes = to_topic_message(&PlaybackEvent::TrackPaused { hash: p("a"), deck });
             assert!(bytes.starts_with(TOPIC_TRACK_PAUSED.as_bytes()));
             assert_eq!(bytes[TOPIC_TRACK_PAUSED.len()], 0);
         }
@@ -569,11 +689,11 @@ mod tests {
         TOPIC_TRACK_STOPPED
     )]
     #[case(
-        PlaybackEvent::TrackPaused { hash: ContentHash::new("sha256:abc123"), deck: Deck::B },
+        PlaybackEvent::TrackPaused { hash: p("a"), deck: Deck::B },
         TOPIC_TRACK_PAUSED
     )]
     #[case(
-        PlaybackEvent::TrackResumed { hash: ContentHash::new("sha256:abc123"), deck: Deck::B },
+        PlaybackEvent::TrackResumed { hash: p("a"), deck: Deck::B },
         TOPIC_TRACK_RESUMED
     )]
     #[case(
@@ -581,7 +701,7 @@ mod tests {
         TOPIC_QUEUE_CHANGED
     )]
     #[case(
-        PlaybackEvent::PositionUpdate { hash: ContentHash::new("sha256:abc123"), position_ms: 12_345, duration_ms: 240_000, deck: Deck::B },
+        PlaybackEvent::PositionUpdate { hash: p("a"), position_ms: 12_345, duration_ms: 240_000, deck: Deck::B },
         TOPIC_POSITION_UPDATE
     )]
     #[case(
@@ -597,19 +717,19 @@ mod tests {
         TOPIC_OUTPUT
     )]
     #[case(
-        PlaybackEvent::PreviewStarted { hash: ContentHash::new("sha256:abc123"), back_to: Some(ContentHash::new("sha256:def456")), deck: Deck::B },
+        PlaybackEvent::PreviewStarted { hash: p("a"), back_to: Some(ContentHash::new("sha256:def456")), deck: Deck::B },
         TOPIC_PREVIEW_STARTED
     )]
     #[case(
-        PlaybackEvent::PreviewStarted { hash: ContentHash::new("sha256:abc123"), back_to: None, deck: Deck::B },
+        PlaybackEvent::PreviewStarted { hash: p("a"), back_to: None, deck: Deck::B },
         TOPIC_PREVIEW_STARTED
     )]
     #[case(
-        PlaybackEvent::PreviewEnded { hash: ContentHash::new("sha256:abc123"), resumed: Some(ContentHash::new("sha256:def456")), deck: Deck::B },
+        PlaybackEvent::PreviewEnded { hash: p("a"), resumed: Some(ContentHash::new("sha256:def456")), deck: Deck::B },
         TOPIC_PREVIEW_ENDED
     )]
     #[case(
-        PlaybackEvent::PreviewEnded { hash: ContentHash::new("sha256:abc123"), resumed: None, deck: Deck::B },
+        PlaybackEvent::PreviewEnded { hash: p("a"), resumed: None, deck: Deck::B },
         TOPIC_PREVIEW_ENDED
     )]
     fn roundtrip(#[case] event: PlaybackEvent, #[case] expected_topic: &str) {

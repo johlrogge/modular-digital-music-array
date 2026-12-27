@@ -6279,6 +6279,7 @@ dependencies = [
  "playback-engine",
  "playback-primitives",
  "pretty_assertions",
+ "recordings-facts",
  "serde_json",
  "service",
  "stream-source-protocol",
