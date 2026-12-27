@@ -707,6 +707,7 @@ button.bc-badge{cursor:pointer}
 @media (min-width:1024px){:root{--deck-bottom:var(--bar-h)}}
 .wb-deck{position:sticky;bottom:var(--deck-bottom);z-index:30;margin-top:var(--s-4);padding:var(--s-2) var(--s-3) var(--s-3);border-radius:var(--r-sm);background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent-strong),var(--shadow-2)}
 .wb-deck[hidden]{display:none}
+.wb-deck-at{display:contents}
 .wb-deck-head{color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* A row the focus goes to is scrolled clear of the deck and the bars under it. */
 html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0px) + var(--s-2))}

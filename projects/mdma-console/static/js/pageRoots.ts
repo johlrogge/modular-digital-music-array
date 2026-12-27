@@ -107,8 +107,8 @@ function runAll(calls: readonly (() => void)[]): void {
   if (errors.length) throw errors[0];
 }
 
-/** A part of a page: it runs on the empty host it is given, and returns how to stop it, if it stops. */
-export type Part = (host: HostElement) => (() => void) | void;
+/** A part of a page: it runs on the empty host it is given, and returns how to stop it, if it stops. Its host is a `div` unless it names a `tag` (`classed`). */
+export type Part = ((host: HostElement) => (() => void) | void) & { readonly tag?: string };
 
 /**
  * Makes one empty host per part at the end of `view`, in order, runs each part on its own, and returns
@@ -118,7 +118,7 @@ export type Part = (host: HostElement) => (() => void) | void;
 export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDocument): () => void {
   const stops: (() => void)[] = [];
   for (const part of parts) {
-    const host = doc.createElementNS(view.namespaceURI, "div");
+    const host = doc.createElementNS(view.namespaceURI, part.tag ?? "div");
     view.insertBefore(host, null);
     const stop = part(host);
     if (stop) stops.push(stop);
@@ -126,11 +126,16 @@ export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDo
   return () => runAll(stops.splice(0));
 }
 
-/** `part` on a host of the class `cls`: a box the page's CSS lays out (a settings page's width, a bar's row). */
-export const classed = (cls: string, part: Part): Part => (host) => {
-  host.setAttribute("class", cls);
-  return part(host);
-};
+/**
+ * `part` on a host of the class `cls`: a box the page's CSS lays out (a settings page's width, a bar's row).
+ * `tag` and `attrs`: the host's tag, when not a `div`, and its other attributes (the workbench's panes).
+ */
+export const classed = (cls: string, part: Part, { tag, attrs = {} }: { tag?: string; attrs?: Readonly<Record<string, string>> } = {}): Part =>
+  Object.assign((host: HostElement) => {
+    host.setAttribute("class", cls);
+    for (const [name, value] of Object.entries(attrs)) host.setAttribute(name, value);
+    return part(host);
+  }, tag ? { tag } : {});
 
 /** A part of an element made elsewhere, `el` (a bar's root host, a DOM ask's slot, a pane), in its host, stopped by `stop`. */
 export const domPart = (el: HostElement | HTMLElement, stop?: () => void): Part => (host) => {

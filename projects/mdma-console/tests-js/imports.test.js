@@ -54,6 +54,7 @@ const MODULES = {
   editor: () => import("../static/js/editor.js"),
   timeline: () => import("../static/js/timeline.js"),
   workbench: () => import("../static/js/workbench.js"),
+  workbenchFrame: () => import("../static/js/workbenchFrame.js"),
   about: () => import("../static/js/about.js"),
   addmusic: () => import("../static/js/addmusic.js"),
   bandcamp: () => import("../static/js/bandcamp.js"),

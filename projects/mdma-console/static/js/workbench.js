@@ -35,14 +35,18 @@
 //
 // Both panes are roots of the track list model (#274 S4.2, S4.3): rowPane.ts narrowedRows, owned by
 // workbenchRows.ts, whose adds, removes, moves and cursor moves reach `playlist` here (WorkbenchWorld).
+// The frame around them is a stack of roots too (#262 S5.9, workbenchFrame.ts): the head, the note while
+// loading, the bar and each pane's head, told what the pane shows (its `onChange`), the history and the cursor.
 import { h, on, store, playlistHref, plural, loadPlaylists, editPlaylist, revertPlaylist } from "./core.js";
-import { icon } from "./dom.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { trackTitle, placeholderTrack, editOutcome, insertedCount, addedAndSkipped } from "./logic.js";
 import { endCursor, gapOf, clampCursor, advance, insertOps, insertedVisible, travelHistory, cursorStatus } from "./cursorLogic.js";
-import { backLink, emptyNote, markBusy, pressOnly } from "./domPage.js";
 import { exclusive } from "./flow.js";
+import { pageWorld } from "./pageFrames.js";
+import { classed, domPart, mountPage, mountRoot } from "./pageRoots.js";
+import { fixedPart } from "./pageHead.js";
+import { barView, frameInitial, frameUpdate, headViews, libHeadViews, noteViews, plHeadView } from "./workbenchFrame.js";
 import { narrowedRows } from "./rowPane.js";
 import { LIB_KIND, PL_KIND, libraryMount, playlistMount } from "./workbenchRows.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
@@ -56,17 +60,6 @@ import { timeline } from "./timeline.js";
 const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
 const quoted = (t) => "“" + trackTitle(t) + "”";
-
-/** A button for a history stack: "Undo · 3", disabled while the stack is empty or a request is out. */
-function historyButton(name, iconId, stack, run, busy) {
-  const label = h("span");
-  const el = h("button", { class: "btn", onclick: run }, [icon(iconId, "sm"), label]);
-  const paint = () => {
-    el.disabled = stack.length === 0 || busy();
-    label.textContent = name + (stack.length ? " · " + stack.length : "");
-  };
-  return { el, paint };
-}
 
 /**
  * The preview deck: under the panes, kept in view at the bottom above the player bar, it says what is
@@ -116,18 +109,18 @@ function viewWorkbench(root, params) {
   const name = params.name;
   const undo = [];
   const redo = [];
-  const wb = h("div", { class: "wb", "data-show": "lib", "aria-busy": "false" });
   let snap = null; // { version, entries }: the last answer of the server
-  const busyMark = markBusy(wb);
-  const sending = exclusive((on) => {
-    busyMark(on);
-    paintHistory();
-  });
+  const world = pageWorld();
+  // The frame's roots (workbenchFrame.ts), once the playlist has loaded: the bar and the playlist pane's head,
+  // told the same actions; `tell` before they are mounted is dropped, as they start from what is now.
+  /** @type {import("./pageRoots.ts").Root<import("./workbenchFrame.ts").FrameAction>[]} */
+  const frame = [];
+  const tell = (a) => frame.forEach((r) => r.dispatch(a));
+  const sending = exclusive((on) => tell({ type: "busy", on }));
   const life = lifetime();
   let libPane = null;
   let plPane = null;
   let cursor = endCursor(); // nothing selected: the end, so adding appends
-  const status = h("div", { class: "kicker wb-cursor", role: "status", "aria-live": "polite" });
 
   /** The track of a playlist entry, or null for an unavailable line. */
   const trackOf = (entry) => (entry.status === "Track" ? store.tracks.get(entry.hash) || placeholderTrack(entry.hash) : null);
@@ -139,9 +132,7 @@ function viewWorkbench(root, params) {
    * step before the first track, Esc, a conflict. The playlist pane draws the marker.
    */
   function sayCursor(announce = false) {
-    if (!snap) return;
-    status.setAttribute("aria-live", announce ? "polite" : "off");
-    status.textContent = cursorStatus(cursor, snap.entries, titleOf);
+    if (snap) tell({ type: "status", text: cursorStatus(cursor, snap.entries, titleOf), announce });
   }
   /** The cursor is `next`: said, drawn by the playlist pane, and the library asks again if its neighbours are others. */
   const setCursor = (next, announce = false) => {
@@ -164,12 +155,7 @@ function viewWorkbench(root, params) {
     if (libPane && snap && shouldRequery(filtersOf(LIB_KEY), snap.entries, gap(), askedNear)) libPane.refreshSoon({ keep: true });
   }
 
-  const undoBtn = historyButton("Undo", "left", undo, () => undoIt(), sending.busy);
-  const redoBtn = historyButton("Redo", "right", redo, () => redoIt(), sending.busy);
-  const paintHistory = () => {
-    undoBtn.paint();
-    redoBtn.paint();
-  };
+  const paintHistory = () => tell({ type: "history", undo: undo.length, redo: redo.length });
 
   /** The position of the playlist line that has the focus (the row, or a button in it), or null. */
   const focusedAt = () => {
@@ -218,6 +204,7 @@ function viewWorkbench(root, params) {
         const current = conflictCurrent(e);
         if (current) {
           undo.length = redo.length = 0;
+          paintHistory();
           show(current);
           sayCursor(true);
           toast("This playlist changed elsewhere", retry, "Try again");
@@ -297,11 +284,28 @@ function viewWorkbench(root, params) {
   /** What the panes' roots reach here (workbenchRows.ts WorkbenchWorld). */
   const playlist = { add: addTrack, remove, move, cursor: setCursor };
 
-  // Reordering needs the whole playlist in view: the pane turns it off while narrowed, and this says why.
-  const hint = h("div", { class: "idle-note", text: "Clear the filter to reorder", hidden: true });
-  const count = h("span", { class: "kicker" });
-  const tabCount = h("span", { class: "n" });
+  /** What the pane shows, as the frame takes it: the playlist's count, and whether it is narrowed (no reordering then). */
+  const shownOf = ({ all, narrowed }) => ({ count: all.length, narrowed });
 
+  /** The box of the panes, which shows one of them below 1024px, and is aria-busy while a request is out. */
+  let panes = null;
+  /** A part drawing the frame's state with `view`, starting from what is now; `run` runs its effects. */
+  const framePart = (view, run = () => {}) => (host) => {
+    const told = plPane.told();
+    const now = { ...(told ? shownOf(told) : {}), undo: undo.length, redo: redo.length, busy: sending.busy(), status: cursorStatus(cursor, snap.entries, titleOf) };
+    const r = mountRoot(host, { init: { state: frameInitial(now), effects: [] }, update: frameUpdate, view }, world, run);
+    frame.push(r);
+    return r.stop;
+  };
+  /** The bar's effects: the pane shown and the busy mark on the panes' box, Undo, Redo. */
+  const runs = {
+    show: (e) => panes.setAttribute("data-show", e.pane),
+    busy: (e) => panes.setAttribute("aria-busy", String(e.on)),
+    undo: () => undoIt(),
+    redo: () => redoIt(),
+  };
+
+  /** The page's parts once the playlist has loaded: the bar, the panes (each its head, then its list), the preview deck. */
   function build() {
     libPane = narrowedRows({
       key: LIB_KEY,
@@ -322,61 +326,55 @@ function viewWorkbench(root, params) {
       kind: PL_KIND,
       rows: { order: "own", tracks: () => rowsOf(snap.entries) },
       empty: { missing: () => (store.order.length ? ["Empty playlist", "Add songs from the library."] : NO_MUSIC), none: NONE },
-      onChange: ({ all, narrowed }) => {
-        count.textContent = tabCount.textContent = String(all.length);
-        hint.hidden = !narrowed;
+      onChange: (told) => {
+        tell({ type: "shown", ...shownOf(told) });
         sayCursor(); // a catalogue loaded since names the line the cursor is after
       },
       mount: playlistMount(playlist, () => cursor),
     });
-
-    wb.append(
-      h("section", { class: "wb-pane", "data-pane": "lib" }, [h("h2", { text: "Library" }), libPane.el]),
-      h("section", { class: "wb-pane", "data-pane": "pl" }, [h("h2", {}, ["In the playlist", count]), status, hint, plPane.el]),
-    );
-    sayCursor();
-    // Below 1024px one pane shows at a time.
-    const tabs = h("div", { class: "seg", role: "group", "aria-label": "Pane" });
-    for (const [id, label, n] of [["lib", "Library"], ["pl", "Playlist", tabCount]]) {
-      tabs.appendChild(
-        h(
-          "button",
-          {
-            "data-pane": id,
-            "aria-pressed": String(id === "lib"),
-            onclick: () => {
-              wb.dataset.show = id;
-              pressOnly([...tabs.children], (b) => b.dataset.pane === id);
-            },
-          },
-          [label, n],
-        ),
-      );
-    }
-    paintHistory();
-    // Made with the parts it is appended with: its timeline is drawn a promise later, on the page.
+    // Made with the parts it is mounted with: its timeline is drawn a promise later, on the page.
     const deck = previewDeck();
-    life.onEnd(deck.stop);
-    return [h("div", { class: "wb-bar" }, [tabs, undoBtn.el, redoBtn.el]), wb, deck.el];
+    const pane = (id, head, list) => classed("wb-pane", (host) => mountPage(host, [head, domPart(list.el, list.dispose)], world.doc), { tag: "section", attrs: { "data-pane": id } });
+    return [
+      framePart(barView, (e) => runs[e.type](e)),
+      classed(
+        "wb",
+        (host) => {
+          panes = host;
+          return mountPage(host, [pane("lib", fixedPart(libHeadViews(), world), libPane), pane("pl", framePart(plHeadView), plPane)], world.doc);
+        },
+        { attrs: { "data-show": "lib", "aria-busy": "false" } },
+      ),
+      classed("wb-deck-at", domPart(deck.el, deck.stop)), // its own box is none: the deck sticks within the frame
+    ];
   }
 
-  root.appendChild(backLink(playlistHref(name), "Playlist"));
-  root.appendChild(h("div", { class: "wb-head" }, [h("span", { class: "kicker", text: "Editing playlist" }), h("h1", { text: name })]));
-  root.appendChild(h("div", { class: "kicker wb-tip", text: "Click a track to preview · click again to pause · Back returns to what was playing" }));
-  const body = h("div", {}, [emptyNote(...notes(name).loading())]);
-  root.appendChild(body);
+  /** @type {import("./pageRoots.ts").Root<{ type: "note"; note: import("./rowPane.ts").Note | null }> | null} */
+  let note = null;
+  /** @type {import("./ui/reconcile.ts").HostElement | null} */
+  let body = null;
+  const noteApp = {
+    init: { state: notes(name).loading(), effects: [] },
+    update: (_s, a) => ({ state: a.note, effects: [] }),
+    view: noteViews,
+  };
+  life.onEnd(
+    mountPage(root, [
+      fixedPart(headViews({ href: playlistHref(name), text: "Playlist" }, name), world),
+      (host) => {
+        note = mountRoot(host, noteApp, world, () => {});
+        return note.stop;
+      },
+      (host) => void (body = host),
+    ], world.doc),
+  );
   load(name).then((state) => {
     if (life.gone) return;
-    body.innerHTML = "";
-    if (state.status !== "ready") {
-      body.appendChild(emptyNote(...notes(name, state)[state.status]()));
-      return;
-    }
+    note.dispatch({ type: "note", note: state.status === "ready" ? null : notes(name, state)[state.status]() });
+    if (state.status !== "ready") return;
     snap = state;
-    for (const part of build()) body.appendChild(part);
+    life.onEnd(mountPage(body, build(), world.doc));
   });
-
-  life.onEnd(() => [libPane, plPane].forEach((pane) => pane && pane.dispose()));
   return life.end;
 }
 

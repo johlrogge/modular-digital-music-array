@@ -8,7 +8,7 @@
 // of it too: its order, reorder, Remove (Delete on every line), the insertion cursor's cases (ADR-062 §2),
 // the focus after each edit, Undo and Redo, and a 409.
 import { Browser, type El, install } from "./fakeBrowser.ts";
-import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
+import { assertEquals, fakeNode, markup, settle } from "./fakeNode.ts";
 import type { ApiTimeline, ApiTrack } from "../types/api.d.ts";
 
 const g = globalThis as Record<string, unknown>;
@@ -96,6 +96,9 @@ const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), p
 const PLAYLIST_GET = "GET /api/playlists/" + PLAYLIST;
 /** The playlist as each test opens it: A, then B. */
 const OPENED = { status: 200, body: { version: "v1", entries: [{ status: "Track", hash: A }, { status: "Track", hash: B }] } };
+const HELD_GET = "GET /api/playlists/Held";
+const SLOW_GET = "GET /api/playlists/Slow";
+const SLOW_EDIT = "POST /api/playlists/Slow/edit";
 const node = fakeNode({
   [PLAYLIST_GET]: OPENED,
   [timelinePath(A)]: { status: 200, body: TIMELINE },
@@ -104,7 +107,10 @@ const node = fakeNode({
   ["GET " + SPECTRUM_A + "/meta"]: { status: 200, body: META },
   ["GET " + SPECTRUM_B + "/meta"]: { status: 200, body: META },
   ["GET /api/waveform/profiles"]: { status: 200, body: PROFILES },
-});
+  // The frame's tests (#262 S5.9): a playlist that loads only when released, and one whose edits wait.
+  [HELD_GET]: OPENED,
+  [SLOW_GET]: OPENED,
+}, [HELD_GET, SLOW_EDIT]);
 
 const core = await import("../static/js/core.js");
 const layer = await import("../static/js/overlays.ts");
@@ -1074,4 +1080,107 @@ test("a playlist changed elsewhere (a 409) is drawn as it is now, empties Undo a
   act.click();
   await drawn();
   assertEquals(edits(), [{ version: "v3", ops: [{ op: "Insert", at: 2, hashes: [C], duplicates: "Skip" }] }]);
+});
+
+/* ------------------------------------------------------------ the frame (#262 S5.9) */
+
+const { frameInitial, frameUpdate } = await import("../static/js/workbenchFrame.ts");
+const note = () => viewRoot.querySelector(".empty")?.textContent ?? null;
+const panesBox = () => viewRoot.querySelector(".wb")!;
+const tab = (id: string) => viewRoot.querySelector('.wb-bar button[data-pane="' + id + '"]')!;
+/** The page's parts in order: the head, the note's host, the frame's (the bar, the panes, the deck). */
+const parts = () => viewRoot.children.map((c) => markup(c as El));
+
+test("the head: the way back to the playlist, the title and the tip; under it the bar, the panes each under its head, and the deck", () => {
+  const back = viewRoot.querySelector("a.back")!;
+  assertEquals([back.getAttribute("href"), back.textContent, back.querySelector("use")!.getAttribute("href")], ["#/playlist/" + PLAYLIST, "Playlist", "#i-left"]);
+  assertEquals([viewRoot.querySelector(".wb-head")!.textContent, note()], ["Editing playlist" + PLAYLIST, null]);
+  const [head, noteHost, frame] = parts();
+  assertEquals([head, noteHost], ["div(a.back(svg.i.sm(use)) div.wb-head(span.kicker h1) div.kicker.wb-tip)", "div"]);
+  assertEquals(frame!.startsWith("div(div(div.wb-bar(div.seg[group](button button(span.n)) button.btn(svg.i.sm(use)) button.btn(svg.i.sm(use)))) div.wb(section.wb-pane(div(h2) div("), true);
+  assertEquals(frame!.includes("section.wb-pane(div(h2(span.kicker) div.kicker.wb-cursor[status] div.idle-note) div("), true);
+  assertEquals([panesBox().getAttribute("data-show"), panesBox().getAttribute("aria-busy")], ["lib", "false"]);
+});
+
+test("while the playlist loads the page says so under the head; once loaded the note goes and the panes show", async () => {
+  await go("#/playlist/Held/edit");
+  const loading = [note(), viewRoot.querySelector(".wb-head h1")!.textContent, viewRoot.querySelector(".wb"), viewRoot.querySelector("a.back")!.getAttribute("href")];
+  node.release(HELD_GET);
+  await drawn();
+  assertEquals(loading, ["Loading playlistOne moment.", "Held", null, "#/playlist/Held"]);
+  assertEquals([note(), viewRoot.querySelectorAll("section.wb-pane").map((s) => s.getAttribute("data-pane")), plRows()], [null, ["lib", "pl"], [["0", A], ["1", B]]]);
+});
+
+test("a playlist that can't be loaded says why, with the way to the library, and no frame; one the node doesn't have says so", async () => {
+  node.answers[PLAYLIST_GET] = "offline";
+  await go("#/settings");
+  await openWorkbench();
+  const failed = [note()!.startsWith("Couldn't load this playlist"), viewRoot.querySelector(".empty a.link")!.getAttribute("href"), viewRoot.querySelector(".wb"), viewRoot.querySelector(".wb-bar")];
+  node.answers[PLAYLIST_GET] = { status: 404, body: { error: "not found" } };
+  await go("#/settings");
+  await openWorkbench();
+  assertEquals([failed, note()!.startsWith("Playlist not found"), viewRoot.querySelector(".wb")], [[true, "#/library", null, null], true, null]);
+});
+
+test("a playlist answered after the page was left draws nothing", async () => {
+  await go("#/playlist/Held/edit");
+  await go("#/settings");
+  node.release(HELD_GET);
+  await drawn();
+  assertEquals([viewRoot.querySelector(".wb"), viewRoot.querySelector(".empty"), viewRoot.querySelector("a.back")], [null, null, null]);
+});
+
+test("while a request is out the panes are marked busy and Undo and Redo are held; the answer lets go of both", async () => {
+  await go("#/playlist/Slow/edit");
+  node.answers[SLOW_EDIT] = { status: 200, body: { snapshot: { version: "v2", entries: [line(A), line(B), line(C)] }, previous: { version: "v1", entries: [line(A), line(B)] }, skipped: [] } };
+  const addOne = async (h: string) => {
+    libRow(h).querySelector('[data-col="actions"] button')!.click();
+    await drawn();
+  };
+  await addOne(C);
+  const first = [panesBox().getAttribute("aria-busy"), historyButtons()];
+  node.release(SLOW_EDIT);
+  await drawn();
+  const answered = [panesBox().getAttribute("aria-busy"), historyButtons()];
+  await addOne(C);
+  const second = [panesBox().getAttribute("aria-busy"), historyButtons()];
+  historyButtonEl("Undo").click(); // held: nothing is sent
+  await addOne(A); // dropped while one is out
+  node.release(SLOW_EDIT);
+  await drawn();
+  assertEquals([first, answered, second], [["true", [["Undo", true], ["Redo", true]]], ["false", [["Undo · 1", false], ["Redo", true]]], ["true", [["Undo · 1", true], ["Redo", true]]]]);
+  assertEquals([panesBox().getAttribute("aria-busy"), historyButtons()[0], node.posts().map((s) => s.path)], ["false", ["Undo · 2", false], ["/api/playlists/Slow/edit", "/api/playlists/Slow/edit"]]);
+});
+
+test("the playlist pane's head follows the pane's answer: the count after an edit, here and on its tab, and the hint while narrowed", async () => {
+  appliesTo([line(A), line(B)], [line(A), line(B), line(C)]);
+  libRow(C).querySelector('[data-col="actions"] button')!.click();
+  await drawn();
+  const counted = [plPane().querySelector("h2 .kicker")!.textContent, tab("pl").querySelector(".n")!.textContent];
+  await searched("workbench-pl", "charlie only", [C]);
+  const hint = plPane().querySelector(".idle-note")!;
+  assertEquals([counted, plPane().querySelector("h2 .kicker")!.textContent, hint.hidden, plRows()], [["3", "3"], "3", false, [["2", C]]]);
+});
+
+test("the pane tabs show one pane at a time: the box says which, and the tab pressed is the one shown", async () => {
+  tab("pl").click();
+  await drawn();
+  const pl = [panesBox().getAttribute("data-show"), tab("lib").getAttribute("aria-pressed"), tab("pl").getAttribute("aria-pressed")];
+  tab("lib").click();
+  await drawn();
+  assertEquals([pl, panesBox().getAttribute("data-show"), tab("lib").getAttribute("aria-pressed")], [["pl", "false", "true"], "lib", "true"]);
+});
+
+Deno.test("the frame's update: a tab shows its pane once, Undo and Redo only with a stack and no request out, the told parts kept by reference when the same", () => {
+  const s = frameInitial({ undo: 1 });
+  assertEquals([frameUpdate(s, { type: "show", pane: "pl" }).effects, frameUpdate(s, { type: "show", pane: "lib" }).state === s], [[{ type: "show", pane: "pl" }], true]);
+  assertEquals([frameUpdate(s, { type: "undo" }).effects, frameUpdate(s, { type: "redo" }).effects, frameUpdate({ ...s, busy: true }, { type: "undo" }).effects], [[{ type: "undo" }], [], []]);
+  assertEquals([frameUpdate(s, { type: "busy", on: true }).effects, frameUpdate(s, { type: "busy", on: false }).state === s], [[{ type: "busy", on: true }], true]);
+  const kept = [
+    frameUpdate(s, { type: "history", undo: 1, redo: 0 }),
+    frameUpdate(s, { type: "shown", count: 0, narrowed: false }),
+    frameUpdate(s, { type: "status", text: "", announce: false }),
+  ];
+  assertEquals(kept.map((step) => step.state === s), [true, true, true]);
+  assertEquals(frameUpdate(s, { type: "status", text: "Adding at the end", announce: true }).state, { ...s, status: "Adding at the end", announce: true });
 });
