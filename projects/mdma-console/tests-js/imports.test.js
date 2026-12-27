@@ -11,6 +11,7 @@ function assertEquals(actual, expected) {
 const MODULES = {
   core: () => import("../static/js/core.js"),
   router: () => import("../static/js/router.js"),
+  toast: () => import("../static/js/toast.ts"),
   logic: () => import("../static/js/logic.js"),
   format: () => import("../static/js/format.js"),
   routeMatch: () => import("../static/js/routeMatch.js"),

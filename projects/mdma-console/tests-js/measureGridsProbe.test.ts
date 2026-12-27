@@ -34,7 +34,7 @@ g.ResizeObserver = class {
 };
 
 const view = doc.el("section", { id: "view" });
-doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
+doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
 const app = doc.el("script", { type: "module" });
 app.src = import.meta.resolve("../static/js/app.js");
 const pageQuery = doc.querySelector.bind(doc);

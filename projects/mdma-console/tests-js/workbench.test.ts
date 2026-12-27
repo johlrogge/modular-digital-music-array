@@ -60,7 +60,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 // What player.js draws into: the bar and the full player.
 for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-title", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
@@ -1070,8 +1070,7 @@ test("a playlist changed elsewhere (a 409) is drawn as it is now, empties Undo a
   ]);
   node.sent.splice(0);
   appliesTo([line(B), line(A)], [line(B), line(A), line(C)]);
-  // core.js toast takes its action as the `onclick` property, which the fake page doesn't dispatch to.
-  (act as unknown as { onclick: () => void }).onclick();
+  act.click();
   await drawn();
   assertEquals(edits(), [{ version: "v3", ops: [{ op: "Insert", at: 2, hashes: [C], duplicates: "Skip" }] }]);
 });

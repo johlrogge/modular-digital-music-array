@@ -14,7 +14,7 @@ const clearButton = doc.el("button", { class: "btn ghost", "data-clear": "" });
 doc.body.append(
   doc.el("aside", { class: "side" }, clearButton, panel),
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 
 // Imported once the page is there, and wired as app.js wires it.
@@ -71,7 +71,11 @@ function test(name: string, fn: () => void | Promise<void>): void {
 /** The row of the panel at queue index `at`. */
 const rowAt = (at: number) => panel.querySelector('li[data-at="' + at + '"] .trow') as El | null;
 const active = () => doc.activeElement as El | null;
-const toastText = () => doc.querySelector("#toast-msg")!.textContent;
+/** What the toast says, drawn in its frame (toast.ts). */
+const toastText = () => {
+  doc.animate();
+  return doc.querySelector("#toast-msg")!.textContent;
+};
 
 /** The node answers each edit with `answer`; restored after `fn`. */
 async function withNode(answer: Answer, fn: (node: ReturnType<typeof fakeNode>) => Promise<void> | void): Promise<void> {

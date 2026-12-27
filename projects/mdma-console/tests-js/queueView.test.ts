@@ -13,7 +13,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 // The address bar: the router reads it; a test moves it and draws the route, as a hashchange does.
 let hash = "#/queue";
@@ -68,7 +68,11 @@ const rowAt = (at: number) => qview().querySelector('li[data-at="' + at + '"] .t
 const menuButton = (at: number) => rowAt(at).querySelector('button[aria-haspopup="menu"]')!;
 const clearButton = () => viewRoot.querySelector(".topbar button")!;
 const edits = () => node.posts().filter((s) => s.path === "/api/queue/edit").map((s) => s.body);
-const toastText = () => doc.querySelector("#toast-msg")!.textContent;
+/** What the toast says, drawn in its frame (toast.ts). */
+const toastText = () => {
+  doc.animate();
+  return doc.querySelector("#toast-msg")!.textContent;
+};
 
 /**
  * The view's search: `text` typed into its bar, the server answering with `matched`. narrow.js keeps an

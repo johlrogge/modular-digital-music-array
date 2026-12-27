@@ -15,7 +15,7 @@ const viewRoot = doc.el("section", { id: "view" });
 doc.body.append(
   viewRoot,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 let hash = "#/settings";
 (globalThis as Record<string, unknown>).location = {

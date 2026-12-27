@@ -1,7 +1,10 @@
 // Preview is in every track menu, with one key, P (ADR-031 A6). Every list built with trackRow
 // (library, album, artist, search, playlists, the workbench, Up next) gets its menu from
-// trackMenuItems, so one menu is every menu. fetch is stubbed; nothing here needs a DOM.
+// trackMenuItems, so one menu is every menu. fetch is stubbed; the toast after an answer is drawn on an
+// in-memory page.
+import { Browser, install } from "./fakeBrowser.ts";
 import { actions, store } from "../static/js/core.js";
+import { init as initToast } from "../static/js/toast.js";
 import { isPreviewOf } from "../static/js/logic.js";
 import { trackMenuItems, previewAction, PREVIEW_KEY, ROW_ACTION_KEYS } from "../static/js/lists.js";
 
@@ -9,6 +12,11 @@ function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
   if (a !== e) throw new Error("expected " + e + ", got " + a);
 }
+
+const doc = new Browser();
+install(doc);
+doc.body.append(doc.el("div", { id: "toast" }));
+initToast();
 
 const track = (hash) => ({ hash, title: "T " + hash, artist: "A", album: "B", key: null });
 
@@ -23,9 +31,6 @@ async function requests(player, fn) {
   store.player = { ...store.player, ...player };
   try {
     await fn();
-  } catch (e) {
-    // The toast after the answer needs a page; anything else is a real failure.
-    if (!(e instanceof ReferenceError)) throw e;
   } finally {
     [globalThis.fetch, store.player] = saved;
   }

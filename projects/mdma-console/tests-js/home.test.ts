@@ -23,7 +23,7 @@ const g = globalThis as Any;
 const doc = new Browser();
 install(doc);
 const view = doc.el("section", { id: "view" });
-doc.body.append(view, doc.el("div", { id: "app", "data-node": "mdma-stage2" }), doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
+doc.body.append(view, doc.el("div", { id: "app", "data-node": "mdma-stage2" }), doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
 let hash = "#/home";
 g.location = { get hash() { return hash; }, set hash(h: string) { hash = h; } };
 

@@ -9,7 +9,8 @@
 // like the theme. While previewing and no text field has the focus: Left / Right step n beats,
 // Shift+Left / Shift+Right go to the previous / next bar start and PageUp / PageDown to the previous /
 // next phrase start (both logic.js markTarget; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
-import { $, $$, api, cachedPromise, call, enc, h, loadCatalogue, on, plural, store, toast, typing } from "./core.js";
+import { $, $$, api, cachedPromise, call, enc, h, loadCatalogue, on, plural, store, typing } from "./core.js";
+import { toast } from "./toast.js";
 import { clockText, fmtMs } from "./format.js";
 import { noModifiers } from "./keys.js";
 import { NO_GRID, hotCueMs, isPreviewOf, markTarget, stepKeyDir } from "./logic.js";

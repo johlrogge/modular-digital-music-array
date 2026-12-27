@@ -90,7 +90,7 @@ doc.body.append(
   scrim,
   player,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 // The probe finds the console's modules where the page's app.js came from: here, the same files the test imports.
 const app = doc.el("script", { type: "module" });

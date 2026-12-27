@@ -35,6 +35,7 @@ import { pref, browserStorage } from "./storage.js";
 import { debounce, exclusive, requestGuard, sequence } from "./flow.js";
 import { overlaysLayer } from "./overlays.js";
 import { pageFrames } from "./pageFrames.js";
+import { init as initToast, toast } from "./toast.js";
 
 /* ============================================================ store + events */
 
@@ -216,34 +217,7 @@ export const goToItems = (track) => [
   ...(track.artist ? [["user", "Go to artist", () => (location.hash = artistHref(track.artist))]] : []),
 ];
 
-/* ============================================================ toast + confirm */
-
-let toastTimer;
-
-/**
- * Show a message; with `act` a button runs it and dismisses the toast. The button says `label`
- * ("Undo" unless told otherwise). `act` may also be a list of [label, fn] for several buttons.
- * `opts.warn`: shown as a warning (something was left undone).
- */
-export function toast(msg, act, label = "Undo", opts = {}) {
-  const acts = Array.isArray(act) ? act : act ? [[label, act]] : [];
-  const t = $("#toast");
-  t.classList.toggle("warn", !!opts.warn);
-  $("#toast-msg").textContent = msg;
-  t.querySelectorAll(".extra").forEach((b) => b.remove());
-  const buttons = [$("#toast-act"), ...acts.slice(1).map(() => t.appendChild(h("button", { class: "extra" })))];
-  buttons[0].hidden = !acts.length;
-  acts.forEach(([text, fn], i) => {
-    buttons[i].textContent = text;
-    buttons[i].onclick = () => {
-      t.classList.remove("on");
-      fn();
-    };
-  });
-  t.classList.add("on");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove("on"), acts.length ? 6000 : 2600);
-}
+/* ============================================================ faults + confirm */
 
 /** What a page on utsikt does with what its loop threw: log it and say the page may be out of date. */
 export function reportFault(error) {
@@ -395,14 +369,15 @@ export const openSheet = (sheet) => overlays.sheet(sheet);
 /* ============================================================ init */
 
 /**
- * Read the key notation and start the overlay layer (the confirms and the menu). app.js calls it
+ * Read the key notation and start the toast and the overlay layer (the confirms and the menu). app.js calls it
  * first, before every feature module's init(): the layer's capture-phase Esc handler must be the
  * first one registered, so that Esc closes the topmost overlay (the menu, then the top confirm, then
  * the sheet) and the player behind it stays.
  */
 export function init() {
   keyNotation = keyNotationPref.read();
-  overlays = overlaysLayer($("#overlays"), {
+  initToast();
+  overlays =overlaysLayer($("#overlays"), {
     doc: document,
     body: document.body,
     frames: pageFrames,

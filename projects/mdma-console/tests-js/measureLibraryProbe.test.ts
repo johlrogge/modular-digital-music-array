@@ -49,7 +49,7 @@ g.KeyboardEvent = class {
 };
 
 const view = doc.el("section", { id: "view" });
-doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
+doc.body.append(view, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
 const app = doc.el("script", { type: "module" });
 app.src = import.meta.resolve("../static/js/app.js");
 const pageQuery = doc.querySelector.bind(doc);
@@ -68,6 +68,7 @@ const { placeholderTrack } = await import("../static/js/logic.js");
 const HASHES = ["sha256:a", "sha256:b", "sha256:c", "sha256:d"];
 const TRACKS = HASHES.map((h, i) => ({ ...placeholderTrack(h), title: "Song " + h.slice(-1), artist: "Artist", added: "2026-12-0" + (i + 1) + "T00:00:00Z", marks: [] as string[] }));
 
+core.init();
 lists.init();
 /**
  * A windowed list's stand-in (utsikt's, static/js/ui/windowed.ts): `rows` rows of ROW_PX each, the

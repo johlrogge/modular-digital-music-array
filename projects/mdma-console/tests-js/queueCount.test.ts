@@ -13,7 +13,7 @@ const pill = doc.el("span", { class: "pill", "data-qcount": "", hidden: "" });
 doc.body.append(
   pill,
   doc.el("div", { id: "overlays" }),
-  doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })),
+  doc.el("div", { id: "toast" }),
 );
 
 // Imported once the page is there, and wired as app.js wires it.

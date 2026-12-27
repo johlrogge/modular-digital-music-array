@@ -18,7 +18,7 @@ import type { ApiTrack } from "../types/api.d.ts";
 
 const doc = new Browser();
 install(doc);
-doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }, doc.el("span", { id: "toast-msg" }), doc.el("button", { id: "toast-act" })));
+doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
 
 const core = await import("../static/js/core.js");
 const { PAGE_KEYS, ROW_KEYS } = await import("../static/js/lists.js");
