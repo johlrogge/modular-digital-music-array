@@ -4,6 +4,31 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.68.0] — 2026-12-27
+
+### Upgrade note
+
+Use "Update all" on the node so the library, gateway and console are on 0.68.0 together: Up next edits use a new library request and fail on an older library. Update the CLI with `mdma self-update`. The console now needs a browser with CSS anchor positioning: Chrome 125, Safari 26 or Firefox 148 or later. Lossless uploads are now stored as uploaded by default. To keep converting them to FLAC, set Settings > Add music > "Store lossless files" to "compressed to FLAC" once.
+
+### Added
+
+- **Choose how lossless uploads are stored (ADR-074).** Settings > Add music has "Store lossless files: as uploaded / compressed to FLAC". The default is "as uploaded", so an AIFF or WAV is listed and playable in about a second instead of waiting for its conversion and everything queued before it. FLAC files already stored are unchanged.
+- **Up next: drag to reorder** in the panel, swipe from anywhere in a row (buttons too), and a drag near the window's edge scrolls the page.
+
+### Changed
+
+- **The console's pages run on utsikt (ADR-068, ADR-072).** Home, the library grids and Tracks tab, the narrowing bar and filters sheet, Marked and collection pages, the workbench's library and playlist panes, Up next, the Bin, Find duplicates, menus, confirm dialogs and every Settings page. Library tabs are links to their pages. Recordings and the editor's timeline are not converted yet.
+- **Faster ingest (#289).** While nothing plays, the conversion uses every core but one; while a deck, preview or capture runs it stays at most two. The library logs each ingest's phases (queue wait, hashes, encode, checks, budget).
+- **Faster Up next edits.** An edit resolves its tracks 1000 at a time instead of asking the library once per row.
+
+### Fixed
+
+- Error statuses and retry advice in the console follow the cause: a service the gateway can't reach for now is told apart from a fault in it.
+- Menus follow a redrawn row and a tall menu opens on the side with more room; stacked confirms keep their own way back.
+- The Up next panel redraws when the key notation changes; Bandcamp keeps the known username through an outage.
+
+---
+
 ## [0.67.1] — 2026-12-21
 
 ### Upgrade note
