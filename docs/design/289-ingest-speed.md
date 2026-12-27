@@ -160,3 +160,43 @@ Every step today runs on one thread. Parallel paths exist for steps 4 and 9–11
 - **Paused counts as idle.** A DJ paused between tracks gets full-speed ingest. This is already decided in `playback_probe`; confirm it suits ingest too.
 - **What to ask the beta tester.** It is the deciding evidence for the other ~50 s.
 - **`-8` versus a lower level** (ADR-037 decision 2), if the encode still dominates after B.
+
+---
+
+### As built (briefs A and B, feature/ingest-speed)
+
+- **One phase recorder.** `lossless_encoder::PhaseRecorder` (`components/lossless_encoder/src/phase_recorder.rs`) is take_store's `PhaseClock`, moved: it times each phase on a `retry::Clock`, overlapping phases each from their own start, and keeps the budget at both points (`budget_at(BudgetPoint)`). take_store maps its phases to `PhaseTiming` with the bytes as before (`timings_of`); its tests are unchanged in what they check. `CpuBudget` displays as `quiet -j1` or `full -j<n>`.
+- **The worker's notes.** `convert_job` calls `encode_observed` with a recorder on the wall clock. The worker notes a `WorkerNote` (`conversion.rs`), logged as one INFO line each:
+  - `Ingest job started file=… queued_ms=… attempt=…`: the wait since the job was queued (`Job.queued_at`, set by `Job::new`; retry waits included), and which try;
+  - `Ingest encode file=… outcome=verified|refused|environment error encode_budget=… checks_budget=… phases=read_source=…ms hash_source=…ms …`, also for a refusal (the phases it got to, `not asked` for a budget never asked);
+  - `encode_budget_ms=… checks_budget_ms=…` on the encode line: what each ask for the budget took. The asks are in no phase (the observer's `asking` comes just before each, `PhaseRecorder::budget_took` times it). An unreachable playback service costs about 2 s per ask, about 4 s per file, and the ingest is then Quiet anyway; these fields show it (reviewer's finding);
+  - the existing end lines gained `took_ms`, the job's time from start to end.
+  Tests see the notes through a test hook rather than a captured subscriber: tracing's per-callsite interest cache made a captured `with_default` subscriber miss lines when other tests' worker threads hit the same callsites (it failed 2 runs in 7).
+- **The budget.** `LibraryService` gives the conversion encoder the identity lane's `Arc<dyn PlaybackVerdicts>` (`ConversionConfig::paced_by`, from `IdentityLaneConfig::verdicts`). The mapping is the library's own, `ingest_budget` in `conversion.rs` (Joakim, Ludwig 1472): Idle is `CpuBudget::full()` (cores−1), Playing is Full with at most 2 threads, Unreachable is Quiet. `Verdict::budget` is unchanged (mdma-usb keeps quiet while playing). Asked by the encoder at its two points only; one job at a time.
+- **Departures from the design.** Playing gets `-j2`, not Quiet (Ludwig 1472). The worker's tests run with the lane's `FixedVerdict::Idle`, so every conversion test now encodes with a full budget.
+
+## Measured on stage2 (2026-12-27, develop b026bad8, idle)
+
+Five altered copies of stage2's own AIFF-sourced tracks (16/44.1, 382–415 s, 70–75 MB), ingested through the node's own `mdma upload` on the Pi (loopback; this machine's `mdma` can't resolve `.local`). Every job: budget `full -j3` at both points, the asks 0 ms, verified on the first attempt. Phases in ms:
+
+| file | queue wait | hash_source | encode | pcm_hash_flac | rebuild | hash_rebuilt | hash_flac | took |
+|---|---|---|---|---|---|---|---|---|
+| single | 2 | 820 | 1304 | 2080 | 796 | 311 | 226 | 5256 |
+| batch 1 | 2 | 857 | 1544 | 2118 | 855 | 322 | 212 | 5561 |
+| batch 2 | 4894 | 827 | 1318 | 2089 | 788 | 309 | 192 | 5188 |
+| batch 3 | 9423 | 804 | 1329 | 2030 | 844 | 301 | 190 | 5100 |
+| batch 4 | 13820 | 818 | 1342 | 2065 | 883 | 308 | 205 | 5201 |
+
+About 5.1–5.6 s per track, as expected (the design's 8–11 s before was an estimate, not a measurement on this branch). The largest part is the claxon check's PcmHash of the FLAC (about 2.1 s). 48.8–56 °C, `get_throttled=0x0`, schedutil at 2.4 GHz. Not measured: the run while playing (`-j2`, xruns), which needs Joakim to start playback, and an upload over wifi. The test tracks were moved to the bin and purged; the library is back to 969 tracks.
+
+## Measured while playing (2026-12-27, stage2, Joakim approved starting playback, Ludwig 1475)
+
+Budget `full -j2` at both points on every file, asks 0 ms, verified on the first attempt. Three altered copies (89–108 MB):
+
+| file | queue wait | hash_source | encode | pcm_hash_flac | rebuild | took |
+|---|---|---|---|---|---|---|
+| 101 MB, alone | 2 | 1183 | 2815 | 2997 | 1113 | 8328 |
+| 108 MB, pair | 2 | 1286 | 2882 | 3105 | 1107 | 8686 |
+| 89 MB, pair | 7866 | 1020 | 2473 | 2604 | 1021 | 7326 |
+
+Per MB about 1.3–1.4× the idle `-j3` time; 49–55 °C, never throttled. **The dropout check is not valid:** stage2's iFi DAC was absent, so the player ran on the Silent output and no PipeWire stream existed (and `pw-top`/`wpctl` aren't readable as admin). Decoding ran, nothing in the logs, but an xrun test needs the DAC connected and PipeWire's counters readable (as `_pipewire` or with sudo). The player was put back paused on the same track at 2:40, queue unchanged; the test tracks were purged.

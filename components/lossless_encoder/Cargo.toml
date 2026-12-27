@@ -21,11 +21,14 @@ libc = { workspace = true }
 lofty = { workspace = true }
 music-facts = { workspace = true }
 music-primitives = { workspace = true }
+# `Clock`: what the phase recorder times on
+retry = { workspace = true }
 storage_primitives = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 audio-fixtures = { workspace = true }
 pretty_assertions = { workspace = true }
+retry = { workspace = true, features = ["test-support"] }
 rstest = { workspace = true }
 tempfile = { workspace = true }

@@ -24,12 +24,18 @@
 //! cleaned up. A file in the inbox that no request asked to ingest has no sidecar and
 //! is left alone.
 
+use super::identity_lane::PlaybackVerdicts;
 use super::*;
 use crate::identity::lower_current_thread_priority;
 use crate::ipc::{ConversionState, InboxConversion};
 use crate::pipeline::{AudioFormat, ExtractedTrack, IngestError, IngestWarning, ValidatedAudio};
-use lossless_encoder::{EncodeError, Encoder, Verified};
+use lossless_encoder::{
+    BudgetPoint, CpuBudget, EncodeError, Encoder, Phase, PhaseRecorder, Verified,
+};
+use playback_probe::Verdict;
+use retry::RealClock;
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::sync::{Condvar, MutexGuard};
 use std::time::Duration;
 
@@ -78,6 +84,8 @@ struct JobContext {
 
 #[cfg(test)]
 type SourceHook = Box<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+type NoteHook = Box<dyn Fn(&WorkerNote) + Send + Sync>;
 
 /// How often, and how patiently, a conversion that failed for want of the machine
 /// is tried again.
@@ -110,6 +118,27 @@ impl RetryPolicy {
     }
 }
 
+/// The most threads an encode takes while music plays: playback and the requests need at most
+/// two cores (Joakim, Ludwig 1472), and nice 19 still gives them the CPU first.
+const THREADS_WHILE_PLAYING: NonZeroUsize = NonZeroUsize::new(2).expect("two is not zero");
+
+/// How much of the machine an ingest's encode may take, given what playback does (ADR-037
+/// amendment 2026-12-27) and `full`, every core but one ([`CpuBudget::full`]):
+/// - nothing plays (paused counts): `full`;
+/// - a deck, a preview or a capture plays: `full`, but at most two threads;
+/// - playback cannot say: quiet, as we cannot tell whether music plays.
+///
+/// The library's own mapping: `Verdict::budget` (quiet while playing) stays the import's.
+fn ingest_budget(verdict: Verdict, full: CpuBudget) -> CpuBudget {
+    match (verdict, full) {
+        (Verdict::Idle, _) => full,
+        (Verdict::Playing, CpuBudget::Full { threads }) => CpuBudget::Full {
+            threads: threads.min(THREADS_WHILE_PLAYING),
+        },
+        (Verdict::Playing, CpuBudget::Quiet) | (Verdict::Unreachable, _) => CpuBudget::Quiet,
+    }
+}
+
 /// What the conversion worker is built from. The default is the production one: the
 /// `flac` on PATH and today's ingest policy.
 pub struct ConversionConfig {
@@ -123,6 +152,9 @@ pub struct ConversionConfig {
     /// be stored (encoded, or stored as it is), so a test can hold the store open.
     #[cfg(test)]
     pub(super) before_store: Option<SourceHook>,
+    /// Test hook: told every [`WorkerNote`] as it is logged.
+    #[cfg(test)]
+    pub(super) notes: Option<NoteHook>,
 }
 
 impl Default for ConversionConfig {
@@ -134,6 +166,8 @@ impl Default for ConversionConfig {
             before_source_removal: None,
             #[cfg(test)]
             before_store: None,
+            #[cfg(test)]
+            notes: None,
         }
     }
 }
@@ -149,6 +183,15 @@ impl ConversionConfig {
         self.retry = retry;
         self
     }
+
+    /// The encoder asks `verdicts` for its budget ([`ingest_budget`]), before `flac` starts and
+    /// before the checks, never during a run. The service gives it the library's one verdict.
+    pub(super) fn paced_by(mut self, verdicts: Arc<dyn PlaybackVerdicts>) -> Self {
+        self.encoder = self
+            .encoder
+            .with_budget(move || ingest_budget(verdicts.verdict(), CpuBudget::full()));
+        self
+    }
 }
 
 /// One file to ingest: hashed and deduped, then stored (a lossless one encoded first).
@@ -159,6 +202,9 @@ pub(super) struct Job {
     facts: Vec<music_facts::OpenMusicValue>,
     /// Failures so far.
     attempt: u32,
+    /// When it was queued (by a request, or by a restart): its queue wait, retries included, is
+    /// logged when it starts.
+    queued_at: Instant,
     /// Not before this, for a job waiting to retry.
     not_before: Option<Instant>,
     last_error: Option<String>,
@@ -175,9 +221,17 @@ impl Job {
             writer,
             facts,
             attempt: 0,
+            queued_at: Instant::now(),
             not_before: None,
             last_error: None,
         }
+    }
+
+    /// Test-only: queued at `at`.
+    #[cfg(test)]
+    pub(super) fn queued_at(mut self, at: Instant) -> Self {
+        self.queued_at = at;
+        self
     }
 
     /// Not waiting to retry at `now`.
@@ -556,6 +610,126 @@ pub(super) fn wire_warnings(warnings: &[IngestWarning]) -> Vec<crate::ipc::Inges
         .collect()
 }
 
+/// How an encode ended, in the worker's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EncodeOutcome {
+    Verified,
+    Refused,
+    EnvironmentError,
+}
+
+impl EncodeOutcome {
+    fn of(encoded: &Result<Verified, EncodeError>) -> Self {
+        match encoded {
+            Ok(_) => Self::Verified,
+            Err(EncodeError::Refused(_)) => Self::Refused,
+            Err(EncodeError::Environment(_)) => Self::EnvironmentError,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Refused => "refused",
+            Self::EnvironmentError => "environment error",
+        }
+    }
+}
+
+/// What the worker logs of a job beside its end (#289): where the time of an ingest went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WorkerNote {
+    /// The worker took a job: how long it waited since it was queued (retry waits included),
+    /// and which try this is (1 for the first).
+    JobStarted {
+        file: PathBuf,
+        queued: Duration,
+        attempt: u32,
+    },
+    /// An encode ended, also in a refusal or an environment error (the time was spent): what
+    /// each phase took, and the budget at both points with what asking for it took (`None`
+    /// where it was not asked). The asks are in no phase: with playback down each waits about
+    /// 2 s for its timeouts, and the budget is then quiet anyway.
+    Encoded {
+        file: PathBuf,
+        outcome: EncodeOutcome,
+        encode_budget: Option<CpuBudget>,
+        encode_budget_took: Option<Duration>,
+        checks_budget: Option<CpuBudget>,
+        checks_budget_took: Option<Duration>,
+        phases: Vec<(Phase, Duration)>,
+    },
+}
+
+impl WorkerNote {
+    fn encoded(
+        file: &Path,
+        encoded: &Result<Verified, EncodeError>,
+        phases: &PhaseRecorder,
+    ) -> Self {
+        Self::Encoded {
+            file: file.to_path_buf(),
+            outcome: EncodeOutcome::of(encoded),
+            encode_budget: phases.budget_at(BudgetPoint::Encode),
+            encode_budget_took: phases.budget_took(BudgetPoint::Encode),
+            checks_budget: phases.budget_at(BudgetPoint::Checks),
+            checks_budget_took: phases.budget_took(BudgetPoint::Checks),
+            phases: phases.phases(),
+        }
+    }
+
+    /// One INFO line.
+    fn log(&self) {
+        match self {
+            WorkerNote::JobStarted {
+                file,
+                queued,
+                attempt,
+            } => tracing::info!(
+                file = %file.display(),
+                queued_ms = queued.as_millis(),
+                attempt,
+                "Ingest job started"
+            ),
+            WorkerNote::Encoded {
+                file,
+                outcome,
+                encode_budget,
+                encode_budget_took,
+                checks_budget,
+                checks_budget_took,
+                phases,
+            } => {
+                let budget = |b: &Option<CpuBudget>| {
+                    b.map_or_else(|| "not asked".to_string(), |b| b.to_string())
+                };
+                let took = |t: &Option<Duration>| {
+                    t.map_or_else(|| "not asked".to_string(), |t| t.as_millis().to_string())
+                };
+                tracing::info!(
+                    file = %file.display(),
+                    outcome = outcome.name(),
+                    encode_budget = %budget(encode_budget),
+                    encode_budget_ms = %took(encode_budget_took),
+                    checks_budget = %budget(checks_budget),
+                    checks_budget_ms = %took(checks_budget_took),
+                    phases = %phase_summary(phases),
+                    "Ingest encode"
+                );
+            }
+        }
+    }
+}
+
+/// `read_source=3ms hash_source=310ms ...`, in the order of [`Phase`].
+fn phase_summary(phases: &[(Phase, Duration)]) -> String {
+    phases
+        .iter()
+        .map(|(phase, took)| format!("{}={}ms", phase.name(), took.as_millis()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// How a failed store ends a job: I/O and ACID are the machine's, the rest the
 /// file's.
 fn end_for_error(error: ServiceError) -> JobEnd {
@@ -751,35 +925,55 @@ impl LibraryService {
         }
     }
 
-    fn run_conversion_job(&self, job: Job) {
+    /// Log `note`, and tell a test that listens.
+    fn note(&self, note: WorkerNote) {
+        note.log();
+        #[cfg(test)]
+        if let Some(hook) = &self.conversions.config.notes {
+            hook(&note);
+        }
+    }
+
+    pub(super) fn run_conversion_job(&self, job: Job) {
+        let path = job.path.display().to_string();
+        let started = Instant::now();
+        self.note(WorkerNote::JobStarted {
+            file: job.path.clone(),
+            queued: started.saturating_duration_since(job.queued_at),
+            attempt: job.attempt + 1,
+        });
         let ended =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.convert_job(&job)))
                 .unwrap_or_else(|_| JobEnd::Failed("the conversion worker panicked".into()));
-        let path = job.path.display().to_string();
+        let took_ms = started.elapsed().as_millis();
         match ended {
             JobEnd::Stored { hash, warnings } => {
-                tracing::info!(file = path, hash = %hash.as_str(), ?warnings, "Conversion job done");
+                tracing::info!(file = path, took_ms, hash = %hash.as_str(), ?warnings, "Conversion job done");
                 self.remove_job_context(&job.path);
                 self.conversions
                     .finish_done(job.path, hash, wire_warnings(&warnings), false);
             }
             JobEnd::Duplicate { hash } => {
-                tracing::info!(file = path, hash = %hash.as_str(), "Ingest job done: the library had the file");
+                tracing::info!(file = path, took_ms, hash = %hash.as_str(), "Ingest job done: the library had the file");
                 self.remove_job_context(&job.path);
                 self.conversions
                     .finish_done(job.path, hash, Vec::new(), true);
             }
             JobEnd::SourceGone => {
-                tracing::warn!(file = path, "Conversion job dropped: the file is gone");
+                tracing::warn!(
+                    file = path,
+                    took_ms,
+                    "Conversion job dropped: the file is gone"
+                );
                 self.remove_job_context(&job.path);
                 self.conversions.finish();
             }
             JobEnd::Retry(error) => {
-                tracing::warn!(file = path, %error, "Conversion failed; it will be tried again");
+                tracing::warn!(file = path, took_ms, %error, "Conversion failed; it will be tried again");
                 self.conversions.retry_later(job, error);
             }
             JobEnd::Failed(error) => {
-                tracing::error!(file = path, %error, "Conversion failed");
+                tracing::error!(file = path, took_ms, %error, "Conversion failed");
                 self.conversions.give_up(job, error);
             }
         }
@@ -819,12 +1013,15 @@ impl LibraryService {
             return self.store_as_it_is(&client, validated, job);
         }
 
-        match self
-            .conversions
-            .config
-            .encoder
-            .encode(&job.path, &self.staging_dir())
-        {
+        let clock = RealClock::start();
+        let phases = PhaseRecorder::new(&clock);
+        let encoded = self.conversions.config.encoder.encode_observed(
+            &job.path,
+            &self.staging_dir(),
+            &phases,
+        );
+        self.note(WorkerNote::encoded(&job.path, &encoded, &phases));
+        match encoded {
             Ok(verified) => self.store_converted(&client, job, &validated, verified),
             Err(EncodeError::Refused(refusal)) => {
                 tracing::warn!(file = %job.path.display(), %refusal, "Not converted; storing the file as it is");
@@ -957,6 +1154,43 @@ impl LibraryService {
                 "Could not check the source after its conversion; keeping it"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use rstest::rstest;
+
+    fn full(threads: usize) -> CpuBudget {
+        CpuBudget::Full {
+            threads: NonZeroUsize::new(threads).unwrap(),
+        }
+    }
+
+    #[rstest]
+    #[case::idle_takes_every_core_but_one(Verdict::Idle, full(3), full(3))]
+    #[case::playing_takes_two(Verdict::Playing, full(3), full(2))]
+    #[case::playing_on_a_small_machine_takes_what_there_is(Verdict::Playing, full(1), full(1))]
+    #[case::unreachable_is_quiet(Verdict::Unreachable, full(3), CpuBudget::Quiet)]
+    fn an_ingest_takes_the_budget_of_what_playback_does(
+        #[case] verdict: Verdict,
+        #[case] all_but_one: CpuBudget,
+        #[case] expected: CpuBudget,
+    ) {
+        assert_eq!(ingest_budget(verdict, all_but_one), expected);
+    }
+
+    #[test]
+    fn the_phase_summary_names_each_phase_in_milliseconds_in_order() {
+        assert_eq!(
+            phase_summary(&[
+                (Phase::ReadSource, Duration::from_micros(2_500)),
+                (Phase::Encode, Duration::from_millis(1_200)),
+            ]),
+            "read_source=2ms encode=1200ms"
+        );
     }
 }
 
