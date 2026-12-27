@@ -1,6 +1,6 @@
 ---
-status: open
-roadmap: reliability
+status: dropped
+why: folded into #255, whose serial-console A/B tests on a reference unit cover the cable pull (Joakim, Ludwig 1344).
 ---
 
 # Nodes hang or halt after the ethernet cable is pulled

@@ -23,9 +23,9 @@
 A single ordered queue feeds the stream. The node is a music player for the living room. For DJ work MDMA is the master of the DJ library and feeds the CDJs (VISION, MDMA Is the Master).
 
 **How it is controlled:**
-1. Now: the web console, a home listening app for casual listeners, dark by default. There is no DJ console, and the node has no screen of its own (VISION, A Console for Listening).
+1. Now: the web console, a home listening app for casual listeners, dark by default. The focus is a music player: no DJ console for now, and no screen on the node; an optional HDMI screen may come later (VISION, A Console for Listening).
 2. Next: the MDMA 101 remote as the main control; not built (Pico RP2040 with Embassy is the leading idea; ADR-023 Proposed). Design library and playback features as if it existed: a jog wheel and a small screen.
-3. Later: MIDI controller (A&H K3) for manual mixing (open: VISION has no DJ console; Joakim to decide)
+3. Later, optional: a MIDI controller (A&H K3) for manual mixing. The DJ vision stays, but the focus is the music player (Joakim, Ludwig 1344).
 
 **For DJs:** the CDJ sticks come from MDMA and the end goal is a virtual CDJ on Pro DJ Link. Every round trip keeps grids, cues and keys; lossy stays lossy. What the user made is never purged by itself (VISION).
 
@@ -524,7 +524,7 @@ scoping work.
 
 ## What to Defer {#what-to-defer}
 
-- Manual DJ mixing (MIDI, crossfader) — after queue + virtual decks proven
+- Manual DJ mixing (MIDI, an A&H K3) — an option, after the music player; the focus is the music player (Ludwig 1344)
 - The MDMA 101 remote — the main control to be (VISION); not scheduled. Design features as if it existed.
 - Gapless playback — desirable, becomes prerequisite for post-beta Party Modes. Not blocking current work.
 - Several queues at a party, an MDMA node on a microcontroller, a pure-Rust replacement for NNG — VISION, Not Now.
