@@ -381,8 +381,9 @@ function card<A extends Tagged>(of: CardRef, meta: string, art: View<A>, href: s
         type: "button",
         class: "play-fab",
         "aria-label": "Play " + of.name,
-        // The card is a link: the press plays, and is no click on the link.
-        on: { click: (event) => (event.preventDefault(), play) },
+        // The card is a link: the press plays, and is no click on the link (owning the click stops its default).
+        owns: ["click"],
+        on: { click: play },
       }, glyph<A>("play", "i fill sm")),
     ),
     v("div", { class: "t" }, of.name),
