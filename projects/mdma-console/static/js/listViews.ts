@@ -95,19 +95,21 @@ export function listRow<A extends Tagged>(cells: (View<A> | null)[], key?: strin
 
 /**
  * A button with an icon before its label: lists.js's `btn`. `cls` is added to "btn"; `aria` labels it for a screen reader;
- * `expanded` says whether the field it opens is open; `focus` gives it the focus when a draw creates it (a new `key` does).
+ * `expanded` says whether the field it opens is open; `focus` gives it the focus when a draw creates it (a new `key` does);
+ * `describedby` is the id of what says more about it.
  */
 export function iconButton<A extends Tagged>(
   icon: string,
   label: string,
   cls: string,
   click: A,
-  { held = false, aria, expanded, key, focus = false }: {
+  { held = false, aria, expanded, key, focus = false, describedby }: {
     held?: boolean;
     aria?: string;
     expanded?: boolean;
     key?: string;
     focus?: boolean;
+    describedby?: string;
   } = {},
 ): View<A> {
   const v = viewsOf<A>();
@@ -118,6 +120,7 @@ export function iconButton<A extends Tagged>(
       type: "button",
       class: cls ? "btn " + cls : "btn",
       ...(aria ? { "aria-label": aria } : {}),
+      ...(describedby ? { "aria-describedby": describedby } : {}),
       ...(expanded === undefined ? {} : { "aria-expanded": expanded ? "true" as const : "false" as const }),
       ...(focus ? { focus: "on-create" as const } : {}),
       disabled: disabledWhen(held),

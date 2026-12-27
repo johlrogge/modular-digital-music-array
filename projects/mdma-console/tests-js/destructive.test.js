@@ -1,6 +1,6 @@
-// Destructive flows: bin with Undo, and irreversible actions behind a confirm.
-// Toast, confirm and the requests are fakes, so nothing here needs a page or a timer.
-import { binWithUndo, confirmIrreversible, confirmText, refusalsFrom, restoreRefused, runRestore } from "../static/js/destructive.js";
+// Destructive flows: bin with Undo, restores, and the request of an irreversible action.
+// Toast and the requests are fakes, so nothing here needs a page or a timer.
+import { attempt, binWithUndo, confirmText, refusalsFrom, restoreRefused, runRestore } from "../static/js/destructive.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -16,15 +16,6 @@ function fakeToast() {
   toast.said = () => shown.map((s) => s.msg);
   toast.last = () => shown[shown.length - 1];
   return toast;
-}
-
-/** A confirm that is answered by hand: `accept()` runs what the dialog would. */
-function fakeConfirm() {
-  const asked = [];
-  const confirm = (title, text, ok, fn) => asked.push({ title, text, ok, fn });
-  confirm.asked = asked;
-  confirm.accept = () => asked[asked.length - 1].fn();
-  return confirm;
 }
 
 const PLAYLIST = {
@@ -141,63 +132,38 @@ Deno.test("confirmText: one wording for every irreversible delete", () => {
   same(confirmText("3 playlists"), "This permanently deletes 3 playlists. It can't be undone.");
 });
 
-Deno.test("irreversible: asks first, and a declined confirm does nothing", async () => {
-  const confirm = fakeConfirm();
-  const toast = fakeToast();
-  let performed = 0;
-  confirmIrreversible({ confirm, toast, title: "Purge “mix”?", what: "the playlist", okLabel: "Purge", failWhat: "purge", perform: async () => performed++ });
-  same(confirm.asked.length, 1);
-  same(confirm.asked[0], { title: "Purge “mix”?", text: confirmText("the playlist"), ok: "Purge", fn: confirm.asked[0].fn });
-  same(performed, 0);
-  same(toast.said(), []);
-});
-
-Deno.test("irreversible: a text of its own replaces the standard sentence", () => {
-  const confirm = fakeConfirm();
-  confirmIrreversible({ confirm, toast: fakeToast(), title: "Purge?", text: "Its audio goes for good.", okLabel: "Purge", failWhat: "purge", perform: async () => 1 });
-  same(confirm.asked[0].text, "Its audio goes for good.");
-});
-
 Deno.test("a restore no refusal explains says the same for each noun", () => {
   same(restoreRefused("track"), "The node could not restore that track right now.");
   same(restoreRefused("recording"), "The node could not restore that recording right now.");
 });
 
-Deno.test("irreversible: an accepted confirm performs and reports", async () => {
-  const confirm = fakeConfirm();
+Deno.test("attempt: performs and reports, then runs after", async () => {
   const toast = fakeToast();
   const after = [];
-  confirmIrreversible({ confirm, toast, title: "Empty?", what: "2 playlists", okLabel: "Empty bin", failWhat: "empty the bin", perform: async () => "ok", done: () => "Bin emptied", after: () => after.push("drawn") });
-  await confirm.accept();
+  await attempt({ toast, failWhat: "empty the bin", perform: async () => "ok", done: () => "Bin emptied", after: () => after.push("drawn") });
   same(toast.said(), ["Bin emptied"]);
   same(after, ["drawn"]);
 });
 
-Deno.test("irreversible: a failure says why, and after still runs", async () => {
-  const confirm = fakeConfirm();
+Deno.test("attempt: a failure says why, and after still runs", async () => {
   const toast = fakeToast();
   const after = [];
-  confirmIrreversible({ confirm, toast, title: "Empty?", what: "x", okLabel: "Empty", failWhat: "empty the bin", perform: async () => Promise.reject(apiError(0)), after: () => after.push(1) });
-  await confirm.accept();
+  await attempt({ toast, failWhat: "empty the bin", perform: async () => Promise.reject(apiError(0)), after: () => after.push(1) });
   same(toast.said(), ["Couldn't empty the bin: The node did not answer. Try again in a moment."]);
   same(after, [1]);
 });
 
-Deno.test("irreversible: an ignored failure (already gone) says nothing", async () => {
-  const confirm = fakeConfirm();
+Deno.test("attempt: an ignored failure (already gone) says nothing", async () => {
   const toast = fakeToast();
-  confirmIrreversible({ confirm, toast, title: "Purge?", what: "x", okLabel: "Purge", failWhat: "purge", ignore: (e) => e.status === 404, perform: async () => Promise.reject(apiError(404)) });
-  await confirm.accept();
+  await attempt({ toast, failWhat: "purge", ignore: (e) => e.status === 404, perform: async () => Promise.reject(apiError(404)) });
   same(toast.said(), []);
 });
 
-Deno.test("irreversible: the injected reason mapping says a refusal, else the standard failure", async () => {
+Deno.test("attempt: the injected reason mapping says a refusal, else the standard failure", async () => {
   const reasons = refusalsFrom({ purged_needs_card: (body) => "Insert the card of " + body.device_name + "." });
   const run = async (e) => {
-    const confirm = fakeConfirm();
     const toast = fakeToast();
-    confirmIrreversible({ confirm, toast, reasons, title: "Purge?", what: "x", okLabel: "Purge", failWhat: "purge", perform: async () => Promise.reject(e) });
-    await confirm.accept();
+    await attempt({ toast, reasons, failWhat: "purge", perform: async () => Promise.reject(e) });
     return toast.said();
   };
   same(await run(apiError(409, { reason: "purged_needs_card", device_name: "Tascam" })), ["Insert the card of Tascam."]);
