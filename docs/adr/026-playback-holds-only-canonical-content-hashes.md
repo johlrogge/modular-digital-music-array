@@ -111,9 +111,10 @@ The first unresolved entry fails the whole batch with its 1-based position (`Unp
 
 - 422: a refused hash (unknown, ambiguous, not canonical, not in queue, ambiguous across sets).
 - 404: a missing playlist.
-- 503: a library or playback that cannot be reached.
+- 503: a library or playback that cannot be reached (504: the console gave up waiting).
 - 502: an old node or another protocol error.
 - **Known gap:** the gateway's "service unreachable" arrives as an untyped Internal error, so it is a 502 for now. #100 tracks a typed `GatewayResponse::ServiceUnreachable`.
+- *Amended 2026-12-27 (Joakim decided, Ludwig 1307: "Try again in a moment." only where waiting can help):* the gap is closed without a wire change: the gateway builds the message in one place (`GatewayResponse::service_unreachable`), `gateway_client` reads it once into `NngClientError::ServiceUnreachable`, a transport failure, and the console answers 503.
 
 ### A8. Deploy
 

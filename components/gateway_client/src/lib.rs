@@ -5,9 +5,10 @@
 
 pub use acid_protocol::{AcidRequest, AcidResponse};
 pub use admin_ipc_protocol::{AdminRequest, AdminResponse};
+use gateway_protocol::is_service_unreachable;
 pub use gateway_protocol::{
-    is_service_unreachable, is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity,
-    RawSourceEntry, ReplyBudget, SourceEntry, SourceName, UndescribedCause, MAX_SOURCE_REPLY,
+    is_unsupported_request, GatewayRequest, GatewayResponse, NodeIdentity, RawSourceEntry,
+    ReplyBudget, SourceEntry, SourceName, UndescribedCause, MAX_SOURCE_REPLY,
 };
 pub use library_ipc_protocol::{LibraryRequest, LibraryResponse};
 pub use media_protocol::{Command, Response};
@@ -35,6 +36,17 @@ pub enum IdentifyError {
     Client(#[from] ClientError),
 }
 
+/// The error of a gateway's `Error` answer: a service it could not reach for now is a transport
+/// failure (`ServiceUnreachable`, ADR-026's known gap closed without a wire change), anything else
+/// the gateway's own error (`Service`). The one place a gateway's words are read for this.
+pub fn gateway_error(message: String) -> ClientError {
+    if is_service_unreachable(&message) {
+        ClientError::ServiceUnreachable(message)
+    } else {
+        ClientError::Service(message)
+    }
+}
+
 /// Map a gateway response to an identity result.
 fn identity_from_response(response: GatewayResponse) -> Result<NodeIdentity, IdentifyError> {
     match response {
@@ -42,7 +54,7 @@ fn identity_from_response(response: GatewayResponse) -> Result<NodeIdentity, Ide
         GatewayResponse::Error { message } if is_unsupported_request(&message) => {
             Err(IdentifyError::Unsupported(message))
         }
-        GatewayResponse::Error { message } => Err(ClientError::Service(message).into()),
+        GatewayResponse::Error { message } => Err(gateway_error(message).into()),
         _ => Err(ClientError::Service("Unexpected response type for identify".to_string()).into()),
     }
 }
@@ -69,7 +81,7 @@ fn source_response_from(response: GatewayResponse) -> Result<SourceResponse, Sou
         GatewayResponse::Source { response, .. } => serde_json::from_value(response)
             .map_err(|e| SourceRequestError::Client(ClientError::from(e))),
         GatewayResponse::SourceNotInstalled { name } => Err(SourceRequestError::NotInstalled(name)),
-        GatewayResponse::Error { message } => Err(ClientError::Service(message).into()),
+        GatewayResponse::Error { message } => Err(gateway_error(message).into()),
         _ => Err(
             ClientError::Service("Unexpected response type for source request".to_string()).into(),
         ),
@@ -98,7 +110,7 @@ fn described_from(reply: Result<GatewayResponse, ClientError>) -> Result<Describ
         Ok(GatewayResponse::Error { message }) if is_unsupported_request(&message) => {
             Ok(Described::GatewayTooOld)
         }
-        Ok(GatewayResponse::Error { message }) => Err(ClientError::Service(message)),
+        Ok(GatewayResponse::Error { message }) => Err(gateway_error(message)),
         Ok(_) => Err(ClientError::Service(
             "Unexpected response type for describe_sources".to_string(),
         )),
@@ -200,7 +212,7 @@ impl GatewayClient {
         };
         match self.request(&envelope)? {
             GatewayResponse::Library { response } => Ok(response),
-            GatewayResponse::Error { message } => Err(ClientError::Service(message)),
+            GatewayResponse::Error { message } => Err(gateway_error(message)),
             _ => Err(ClientError::Service(
                 "Unexpected response type for library request".to_string(),
             )),
@@ -218,7 +230,7 @@ impl GatewayClient {
         };
         match self.request(&envelope)? {
             GatewayResponse::Playback { response } => Ok(response),
-            GatewayResponse::Error { message } => Err(ClientError::Service(message)),
+            GatewayResponse::Error { message } => Err(gateway_error(message)),
             _ => Err(ClientError::Service(
                 "Unexpected response type for playback request".to_string(),
             )),
@@ -273,7 +285,7 @@ impl GatewayClient {
         };
         match self.request(&envelope)? {
             GatewayResponse::Acid { response } => Ok(response),
-            GatewayResponse::Error { message } => Err(ClientError::Service(message)),
+            GatewayResponse::Error { message } => Err(gateway_error(message)),
             _ => Err(ClientError::Service(
                 "Unexpected response type for acid request".to_string(),
             )),
@@ -291,7 +303,7 @@ impl GatewayClient {
         };
         match self.request(&envelope)? {
             GatewayResponse::Admin { response } => Ok(response),
-            GatewayResponse::Error { message } => Err(ClientError::Service(message)),
+            GatewayResponse::Error { message } => Err(gateway_error(message)),
             _ => Err(ClientError::Service(
                 "Unexpected response type for admin request".to_string(),
             )),
@@ -329,7 +341,7 @@ impl GatewayClient {
     pub fn list_sources(&self) -> Result<Vec<SourceName>, ClientError> {
         match self.request(&GatewayRequest::ListSources)? {
             GatewayResponse::Sources { names } => Ok(names),
-            GatewayResponse::Error { message } => Err(ClientError::Service(message)),
+            GatewayResponse::Error { message } => Err(gateway_error(message)),
             _ => Err(ClientError::Service(
                 "Unexpected response type for list_sources".to_string(),
             )),
@@ -377,6 +389,46 @@ mod tests {
         assert!(matches!(
             identity_from_response(response),
             Err(IdentifyError::Unsupported(_))
+        ));
+    }
+
+    /// A service the gateway could not reach is a transport failure, wherever the answer is read;
+    /// the gateway's other errors stay its own, in its words.
+    #[test]
+    fn a_service_the_gateway_cannot_reach_is_a_transport_failure_in_its_words() {
+        let unreachable =
+            || match GatewayResponse::service_unreachable("library", "send failed: Closed") {
+                GatewayResponse::Error { message } => message,
+                other => panic!("{other:?}"),
+            };
+        match gateway_error(unreachable()) {
+            ClientError::ServiceUnreachable(m) => assert_eq!(m, unreachable()),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(gateway_error(unreachable()).to_string(), unreachable());
+        assert!(matches!(
+            gateway_error("library response parse error: x".into()),
+            ClientError::Service(_)
+        ));
+        assert!(matches!(
+            identity_from_response(GatewayResponse::Error {
+                message: unreachable()
+            }),
+            Err(IdentifyError::Client(ClientError::ServiceUnreachable(_)))
+        ));
+        assert!(matches!(
+            source_response_from(GatewayResponse::Error {
+                message: unreachable()
+            }),
+            Err(SourceRequestError::Client(ClientError::ServiceUnreachable(
+                _
+            )))
+        ));
+        assert!(matches!(
+            described_from(Ok(GatewayResponse::Error {
+                message: unreachable()
+            })),
+            Err(ClientError::ServiceUnreachable(_))
         ));
     }
 

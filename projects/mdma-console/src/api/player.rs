@@ -11,8 +11,8 @@
 use super::library::playlist_name;
 use super::{
     error_reply, gw, library, library_backend, library_failed, parse_hashes, playback_failed,
-    playback_failure_status, playback_failure_text, queue_entries, resolve_for_playback,
-    resolve_for_queue_replace, respond, send, PlaybackFailure, Reply,
+    playback_failure_status, playback_failure_text, queue_entries, refusal_reply,
+    resolve_for_playback, resolve_for_queue_replace, respond, send, PlaybackFailure, Reply,
 };
 use crate::play_now::{queue_insert_command, require_idle, start_command, Busy};
 use crate::AppState;
@@ -466,8 +466,18 @@ pub async fn seek(State(state): State<Arc<AppState>>, Json(req): Json<SeekReques
     )
 }
 
+/// The console's own refusal of a start: something is already loaded. Typed, so a page tells it
+/// by its `reason` from a refusal in playback's words (also a 409).
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(tag = "error", rename_all = "snake_case")]
+enum StartRefusal {
+    #[error("busy")]
+    Busy,
+}
+
+/// 409 `{error: "busy", reason: "busy"}` ([`StartRefusal::Busy`]).
 fn busy_reply() -> Reply {
-    error_reply(StatusCode::CONFLICT, "busy")
+    refusal_reply(StatusCode::CONFLICT, &StartRefusal::Busy)
 }
 
 /// The full hashes of the tracks a queue request names: never empty, so no queue action can run
@@ -1192,7 +1202,10 @@ mod tests {
         let gw = playback_script(Some(X), &[A], never);
         let res = send_post_json(test_app_with(gw.addr()), "/api/start", &json!({})).await;
         assert_eq!(res.status(), StatusCode::CONFLICT);
-        assert_eq!(body_json(res).await, json!({"error": "busy"}));
+        assert_eq!(
+            body_json(res).await,
+            json!({"error": "busy", "reason": "busy"})
+        );
         assert_eq!(described(&gw), ["now"]);
     }
 
@@ -1271,7 +1284,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_pause_answer_is_503() {
+    async fn an_unreadable_pause_answer_is_502() {
         let gw = FakeGateway::start_unreadable_when(
             |req| {
                 matches!(
@@ -1284,7 +1297,7 @@ mod tests {
             |_| playback_ok(None),
         );
         let res = send_post_json(test_app_with(gw.addr()), "/api/pause", &json!({})).await;
-        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
@@ -1404,13 +1417,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_library_answer_is_503_on_an_api_route_and_nothing_is_sent() {
+    async fn an_unreadable_library_answer_is_502_on_an_api_route_and_nothing_is_sent() {
         let gw = FakeGateway::start_unreadable_when(
             |req| matches!(req, GatewayRequest::Library { .. }),
             |_| playback_ok(None),
         );
         let res = queue_call(&gw, "next", json!([SHORT_A])).await;
-        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
         assert!(gw.commands().is_empty());
     }
 
@@ -1655,7 +1668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_edit_with_an_unreadable_queue_read_is_503_and_sends_nothing() {
+    async fn queue_edit_with_an_unreadable_queue_read_is_502_and_sends_nothing() {
         let gw = FakeGateway::start_unreadable_when(
             |req| {
                 matches!(
@@ -1673,7 +1686,7 @@ mod tests {
             &json!({"expect": [A], "queue": [B]}),
         )
         .await;
-        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
         // Only the read that could not be understood.
         assert_eq!(described(&gw), ["list"]);
     }
@@ -2059,7 +2072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_preview_answer_that_cannot_be_read_is_503() {
+    async fn a_preview_answer_that_cannot_be_read_is_502() {
         let gw = FakeGateway::start_unreadable_when(
             |req| {
                 matches!(
@@ -2077,7 +2090,7 @@ mod tests {
             },
         );
         let res = preview_call(&gw, json!({"hash": A})).await;
-        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
@@ -2659,13 +2672,15 @@ mod tests {
         }
         assert!(refusing.commands().is_empty());
 
-        let unreadable = FakeGateway::start_unreadable_when(
-            |req| matches!(req, GatewayRequest::Library { .. }),
-            |_| playback_ok(None),
-        );
-        let res = queue_playlist(&unreadable, "set", "replace").await;
+        let down = FakeGateway::start(|req| match req {
+            GatewayRequest::Library { .. } => {
+                GatewayResponse::service_unreachable("library", "send failed: Closed")
+            }
+            _ => playback_ok(None),
+        });
+        let res = queue_playlist(&down, "set", "replace").await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(unreadable.commands().is_empty());
+        assert!(down.commands().is_empty());
     }
 
     #[tokio::test]

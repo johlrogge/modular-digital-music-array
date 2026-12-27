@@ -713,7 +713,7 @@ export const setOf = (tracks) => {
 /**
  * Run a queue mutation. Returns the body of a 2xx answer, or null after toasting the failure; `stale` is the
  * toast for the console's own 409s (an Up next that changed, which carries the queue as it is now, and a
- * start while something plays, "busy"). A 409 in playback's words is its refusal, told in them.
+ * start while something plays, reason "busy"). A 409 in playback's words is its refusal, told in them.
  */
 async function queueCall(path, body, stale = "Up next changed, try again") {
   try {
@@ -721,7 +721,7 @@ async function queueCall(path, body, stale = "Up next changed, try again") {
   } catch (e) {
     const b = e instanceof ApiError ? e.body : null;
     if (b && Array.isArray(b.queue)) applyQueue(b.queue);
-    if (isConflict(e) && b && (Array.isArray(b.queue) || b.error === "busy")) {
+    if (isConflict(e) && b && (Array.isArray(b.queue) || b.reason === "busy")) {
       toast(stale);
     } else {
       toast(failure("change Up next", e));

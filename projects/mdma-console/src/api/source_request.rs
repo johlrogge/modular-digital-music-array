@@ -103,24 +103,17 @@ fn not_allowed(request: &SourceRequest, capability: Option<Capability>) -> Respo
     )
 }
 
-/// The kind of a source request that failed in transit, read from its status
-/// (`source_request_failure_status`, the one policy by cause), except that a source that was there
-/// when it was looked up and has gone since is the no-source answer (503), not a 404: can't answer
-/// for now is `unavailable`, a refusal `conflict`, a lasting fault `failed`.
+/// The kind of a source request that failed in transit: the gateway's
+/// ([`super::transport_kind`]), except that a source that was there when it was looked up and has
+/// gone since is the no-source answer (503 `unavailable`), not a 404.
 fn transport_kind(error: &SourceRequestError) -> RefusalKind {
     match error {
         SourceRequestError::NotInstalled(_) => RefusalKind::Unavailable,
-        SourceRequestError::Client(_) => match source_request_failure_status(error) {
-            StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {
-                RefusalKind::Unavailable
-            }
-            StatusCode::CONFLICT => RefusalKind::Conflict,
-            _ => RefusalKind::Failed,
-        },
+        SourceRequestError::Client(e) => super::transport_kind(e),
     }
 }
 
-/// The refusal for a source request that failed in transit, with the status of
+/// The refusal for a source request that failed in transit: its kind, with the status of
 /// `source_request_failure_status` (504 for a console that gave up waiting, which no kind says).
 fn transport_failure(error: &SourceRequestError, capability: Capability) -> Response {
     let kind = transport_kind(error);
@@ -754,13 +747,26 @@ mod tests {
                 "unavailable",
                 Some("5"),
             ),
-            // An answer that cannot be read: 503, which says when to ask again.
+            // An answer that cannot be read: a lasting fault, 502.
             (
                 failing(
                     GatewayResponse::Error {
                         message: String::new(),
                     },
                     true,
+                ),
+                502,
+                "failed",
+                None,
+            ),
+            // A source the gateway cannot reach for now: 503, which says when to ask again.
+            (
+                failing(
+                    GatewayResponse::service_unreachable(
+                        "source 'devices'",
+                        "recv failed: Timed out",
+                    ),
+                    false,
                 ),
                 503,
                 "unavailable",
@@ -806,13 +812,16 @@ mod tests {
         );
     }
 
-    /// Every way the gateway can fail in transit has the status `source_request_failure_status`
-    /// gives it, and the kind of that status's class; only a vanished source differs (404 there,
-    /// 503 here).
+    /// Every way the gateway can fail in transit has the kind of its cause and the status
+    /// `source_request_failure_status` gives it; can't answer for now says when to ask again
+    /// (`Retry-After: 5`). Only a vanished source differs (404 there, 503 here).
     #[tokio::test]
-    async fn a_transport_failure_has_the_status_of_its_cause_and_the_kind_of_its_class() {
+    async fn a_transport_failure_has_the_kind_and_the_status_of_its_cause() {
         use gateway_client::ClientError as E;
-        let unreachable = "devices service unreachable: recv failed: Timed out";
+        let timed_out = |cause| nng_transport::ConnectionError::Dial {
+            address: "tcp://node:5555".into(),
+            cause,
+        };
         let cases = [
             (
                 E::Service("gateway said no".into()),
@@ -820,7 +829,9 @@ mod tests {
                 RefusalKind::Failed,
             ),
             (
-                E::Service(unreachable.into()),
+                gateway_client::gateway_error(
+                    "source 'devices' service unreachable: recv failed: Timed out".into(),
+                ),
                 503,
                 RefusalKind::Unavailable,
             ),
@@ -834,12 +845,17 @@ mod tests {
                 504,
                 RefusalKind::Unavailable,
             ),
+            (
+                E::Connection(timed_out(nng::Error::TimedOut)),
+                504,
+                RefusalKind::Unavailable,
+            ),
             (E::Nng(nng::Error::TimedOut), 504, RefusalKind::Unavailable),
             (E::Nng(nng::Error::Closed), 503, RefusalKind::Unavailable),
             (
                 E::Serialization(serde_json::from_str::<u8>("x").unwrap_err()),
-                503,
-                RefusalKind::Unavailable,
+                502,
+                RefusalKind::Failed,
             ),
         ];
         for (error, status, kind) in cases {
@@ -852,6 +868,12 @@ mod tests {
             assert_eq!(transport_kind(&error), kind, "{error}");
             let response = transport_failure(&error, Capability::Devices);
             assert_eq!(response.status().as_u16(), status, "{error}");
+            let retry_after = response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap().to_string());
+            let expected = (kind == RefusalKind::Unavailable).then(|| "5".to_string());
+            assert_eq!(retry_after, expected, "{error}");
             assert_eq!(body_json(response).await["kind"], json!(kind), "{error}");
         }
         let vanished = SourceRequestError::NotInstalled(crate::test_support::source_name("usb"));
