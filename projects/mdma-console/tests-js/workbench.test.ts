@@ -63,8 +63,8 @@ doc.body.append(
   doc.el("div", { id: "toast" }),
 );
 // What player.js draws into: the bar and the full player.
-for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-title", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
-  doc.body.append(doc.el(id === "p-artist" ? "a" : "div", { id }));
+for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-sub", "bar-title", "bar-warn", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
+  doc.body.append(doc.el(id === "p-artist" || id === "bar-warn" ? "a" : "div", { id }));
 }
 let hash = "#/settings";
 g.location = {
