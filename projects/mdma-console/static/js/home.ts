@@ -1,5 +1,5 @@
 // Home, on utsikt (ADR-073, #262 S5.1): a page of three parts. The head (the greeting and the node), the
-// plugins' "On this node" group (navUi.js's DOM, in a host of its own until S5.7), and the home root: the
+// plugins' "On this node" group (navUi.ts's root, S5.7), and the home root: the
 // search link, the quick tiles, the playlists and the recently added albums. The root follows the
 // catalogue and the playlists, never the player: a card's play button is always one (D7), so a track
 // change draws nothing, and the rows keep their scroll and the focus. A card's play gives a reference;
@@ -8,7 +8,7 @@ import type { Step } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { pageFrames } from "./pageFrames.js";
-import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
+import { mountPage, mountRoot, type Part, type RootWorld } from "./pageRoots.js";
 import { appInfo, on, reportFault } from "./core.js";
 import { greeting, untilNextHour } from "./format.js";
 import { recentAlbums } from "./logic.js";
@@ -99,8 +99,8 @@ export interface World extends RootWorld {
   readonly library: () => Library;
   /** Hears "tracks" or "playlists" (core.js `on`) until the function it returns is called. */
   readonly listen: (event: "tracks" | "playlists", heard: () => void) => () => void;
-  /** The plugins' "On this node" group (navUi.js mountHomeNav): its element, and how to let it go. */
-  readonly nav: () => { readonly el: HostElement; readonly unmount: () => void };
+  /** The plugins' "On this node" group (navUi.ts mountHomeNav), a part of its own. */
+  readonly nav: Part;
 }
 
 /** What the head hears: the hour now, at its turn. Its state is the hour the greeting is drawn for. */
@@ -128,15 +128,6 @@ function headPart(world: World) {
   };
 }
 
-/** The plugins' group: navUi.js's DOM in its own host, which no root draws. */
-function navPart(world: World) {
-  return (host: HostElement) => {
-    const nav = world.nav();
-    host.insertBefore(nav.el, null);
-    return nav.unmount;
-  };
-}
-
 /** The home root: it follows the catalogue and the playlists; a play reads the tracks when it runs. */
 function homePart(world: World) {
   return (host: HostElement) => {
@@ -150,7 +141,7 @@ function homePart(world: World) {
 
 /** Home on `view`, until the returned function is called. */
 export function homePage(view: HostElement, world: World): () => void {
-  return mountPage(view, [headPart(world), navPart(world), homePart(world)], world.doc);
+  return mountPage(view, [headPart(world), world.nav, homePart(world)], world.doc);
 }
 
 /** Home at #/home, and for an address no route has; the router calls what it returns when the page is left. */
