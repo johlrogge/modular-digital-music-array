@@ -331,3 +331,13 @@ The workbench's playlist pane (`wb-pl`) is a root of the track list model too: r
 - **Lines:** code +502 −266 (workbench.js +58 −162, 481 → 377 lines; workbenchRows.ts +179 −12; trackListView.ts +116 −15; rowPane.ts +78 −36), tests +671 −33.
 - **Budget:** JS measured 194313 B, within 190 KiB (194560 B); CSS 15323 B of 15 KiB. Neither raised.
 - **For devops on stage2, by hand:** at 390, 800 and 1280 px: the playlist pane's numbers and an unavailable line (it takes Tab, shows Remove, and Delete removes it); the marker line visible above and below rows (it is drawn inside the row now); click a line, Up on the first line (marker above it, "Adding before the first track" read out), Down, Esc (the focus leaves, "Adding at the end"); Alt+Up/Down and a drag on the handle, the focus following; filter the playlist: the hint, handles off, no moves in the menu; Remove by button, Delete, Backspace and the menu, the focus on the next line; an add from the library lands at the marker and the inserted line is where Tab enters the playlist; Undo and Redo put the marker back; a swipe right on a phone queues last. Then `just console-measure-workbench mdma-stage2.local utsikt` against the S4.2 run above.
+
+## S4.3 measured on stage2 (2026-12-27, develop 4af12d4d, console asset 3bf60665, cpu 1, dev machine idle)
+
+`target/measure/workbench-utsikt-2026-12-27T13-07-32-870Z.json`; both panes on utsikt. p95 in ms, DOM baseline → now, over 967, 1,000 and 10,000 tracks and 60- and 1,000-line playlists:
+
+| first draw | player event (no-change) | library scroll | library End | cursor step |
+|---|---|---|---|---|
+| 107–195 → 65–70 | 110–145 → 6.3–8.2 | 1–3 → 18–20 | 49–80 → 42–50 | 7–9 → 10–10.4 |
+
+A player event is now one frame at every size, and first draw is flat at about 60 ms. The cursor step costs about 3 ms more than the DOM pane did (still under one frame); scroll now draws (the DOM pane drew nothing until its next page).
