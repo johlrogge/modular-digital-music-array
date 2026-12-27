@@ -1,12 +1,12 @@
 // Settings > System > Command line, on utsikt (ADR-068): install mdma and mdma-tui on the computer the
 // browser runs on. A state, a pure update, a pure view. The copy and its toast are effects, as data
 // (copying.ts); `cliPage` runs them.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { appInfo, h, reportFault, toast } from "./core.js";
+import { appInfo, reportFault, toast } from "./core.js";
 import { copyText } from "./clipboard.js";
 import { type Copier, type CopyAction, copyEffects, type CopyEffect, runCopy } from "./copying.js";
 import { settingsPage } from "./lists.js";
@@ -102,34 +102,21 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World extends Given, Copier {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
+export interface World extends Given, Copier, RootWorld {}
+
+/** Runs the page on `body`, until the returned function is called. */
+export function cliPage(body: HostElement, world: World): () => void {
+  return mountRoot(body, { init: init(world), update, view }, world, (effect, act) => runCopy(effect, act, world)).stop;
 }
 
 /**
- * Runs the page on `body`. Nothing is returned to clean up: after leaving, a copy still toasts how it
- * went.
+ * The page at #/settings/cli. The platform is read from the browser once, as the page's input. Its root
+ * is not stopped when the page is left: a copy still toasts how it went.
  */
-export function cliPage(body: HostElement, world: World): void {
-  start({ init: init(world), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run: (effect, dispatch) => runCopy(effect, dispatch, world),
-  });
-}
-
-/** The page at #/settings/cli. The platform is read from the browser once, as the page's input. */
 export function viewCli(root: HTMLElement): void {
   const { node, version } = appInfo();
   const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const body = h("div");
-  settingsPage(root, "Command line", [body]);
-  cliPage(body, {
+  mountPage(settingsPage(root, "Command line", []), [(body) => void cliPage(body, {
     doc: document,
     frames: pageFrames,
     say: toast,
@@ -138,5 +125,5 @@ export function viewCli(root: HTMLElement): void {
     version,
     node,
     ua: nav.userAgentData?.platform || navigator.userAgent,
-  });
+  })], document);
 }

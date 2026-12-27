@@ -1,9 +1,10 @@
 // Settings > Speakers, on utsikt (ADR-068): a state, a pure update, a pure view. Fetching and the toast
 // are effects, as data; `speakersPage` runs them.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
+import { type Step } from "./ui/app.js";
+import { type HostDocument, type HostElement } from "./ui/reconcile.js";
 import { type Frames } from "./ui/frame.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountRoot } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, h, reportFault, toast } from "./core.js";
 import { type Failure, failure, reason } from "./errors.js";
@@ -122,8 +123,9 @@ async function load(): Promise<Action> {
 }
 
 /**
- * Runs the page on `body`. `frames` is the page's frame queue (pageFrames.ts), `say` shows a toast, `report`
- * gets what an update, view or draw threw. It exists so tests can supply the document, frames, toast and report.
+ * Runs the page on `body`, until the returned function is called. `frames` is the page's frame queue
+ * (pageFrames.ts), `say` shows a toast, `report` gets what an update, view or draw threw. It exists so tests
+ * can supply the document, frames, toast and report.
  */
 export function speakersPage(
   body: HostElement,
@@ -131,33 +133,28 @@ export function speakersPage(
   frames: Frames,
   say: (text: string) => void,
   report: (error: unknown) => void,
-): void {
-  start({ init: LOAD, update, view }, {
-    mount: (dispatch) => renderer(body, doc, dispatch, { frames }),
-    schedule: frames.draw,
-    report,
-    run(effect, dispatch) {
-      switch (effect.type) {
-        case "load":
-          load().then(dispatch, (e) => dispatch({ type: "loadFailed", why: reason(e) }));
-          break;
-        case "switch": {
-          api("/player/audio-output", { body: { device_name: effect.speaker.name } }).then(
-            () => dispatch({ type: "switched" }),
-            (error) => dispatch({ type: "refused", error }),
-          );
-          break;
-        }
-        case "say":
-          say(effect.text);
-          break;
+): () => void {
+  return mountRoot(body, { init: LOAD, update, view }, { doc, frames, report }, (effect, act) => {
+    switch (effect.type) {
+      case "load":
+        load().then(act, (e) => act({ type: "loadFailed", why: reason(e) }));
+        break;
+      case "switch": {
+        api("/player/audio-output", { body: { device_name: effect.speaker.name } }).then(
+          () => act({ type: "switched" }),
+          (error) => act({ type: "refused", error }),
+        );
+        break;
       }
-    },
-  });
+      case "say":
+        say(effect.text);
+        break;
+    }
+  }).stop;
 }
 
 /**
- * The page at #/settings/speakers. Nothing is returned to clean up: after leaving, a late answer only
+ * The page at #/settings/speakers. Its root is not stopped when the page is left: a late answer only
  * changes nodes that are no longer shown, and a switch still toasts its outcome.
  */
 export function viewSpeakers(root: HTMLElement): void {

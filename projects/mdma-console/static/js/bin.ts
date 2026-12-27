@@ -8,10 +8,10 @@
 // node's sources do not include one, it says "Not running" and has nothing to empty; a list that fails
 // to read is a failure like any other kind's, and it blocks Empty bin. playlist.js uses
 // `restoreRequest` for the Undo of a playlist deleted from its page.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountPage, mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, confirmDlg, enc, loadPlaylists, NAME_HINT, NAME_PATTERN, reportFault, route, toast } from "./core.js";
 import { type Failure, isGone, reason } from "./errors.js";
@@ -499,14 +499,9 @@ export function view(state: State): View<Action>[] {
 /* ------------------------------------------------------------ the effects */
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
+export interface World extends RootWorld {
   /** A toast. */
   readonly say: (text: string) => void;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
   /** Asks `title` with `text`, and calls `yes` on `ok`: core.js's confirmDlg. */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown) => unknown;
   /** Reads the catalogue and the playlists again, after a track came out of the bin or went. */
@@ -581,180 +576,173 @@ function purging(kind: Kind, row: BinnedTrack | BinnedPlaylist | ApiRecording) {
  * and an answer or a confirm that comes later does nothing.
  */
 export function binPage(body: HostElement, world: World): () => void {
-  let gone = false;
   const stops: (() => void)[] = [];
   const now = world.now ?? Date.now;
-  start({ init: initial(), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action), { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect, dispatch) {
-      const act = (action: Action) => gone || dispatch(action);
-      const fail = (error: unknown) => world.report(error);
-      switch (effect.type) {
-        case "load": {
-          const { kind, at } = effect;
-          LOADS[kind]().then(
-            (list) =>
-              act(
-                Array.isArray(list)
-                  ? { type: "read", kind, at, list, now: now() }
-                  // never read as an empty bin: Empty bin would count it as nothing
-                  : { type: "readFailed", kind, at, why: NOT_A_LIST, absent: null },
-              ),
-            (error) => act({ type: "readFailed", kind, at, why: reason(error as Failure), absent: kind === "recordings" ? recordingsAbsent(error) : null }),
-          ).catch(fail);
-          break;
-        }
-        case "confirm": {
-          const { yes } = effect;
-          world.confirm(effect.title, effect.text, effect.ok, () => act(yes));
-          break;
-        }
-        case "restoreTrack": {
-          const { row } = effect;
-          const id = row.hash;
-          (async () => {
-            const out = await runRestore(() => api(trackAt(id, "restore"), { method: "POST" }), { reasons: TRACK_REFUSALS, own: TRACK_OWN });
-            if (out.kind !== "restored") {
-              world.say(out.kind === "taken" ? restoreRefused("track") : out.text);
-              return act({ type: "acted", kind: "tracks", id, reload: false });
+  const root = mountRoot(body, { init: initial(), update, view }, world, (effect, act, life) => {
+    const fail = (error: unknown) => world.report(error);
+    switch (effect.type) {
+      case "load": {
+        const { kind, at } = effect;
+        LOADS[kind]().then(
+          (list) =>
+            act(
+              Array.isArray(list)
+                ? { type: "read", kind, at, list, now: now() }
+                // never read as an empty bin: Empty bin would count it as nothing
+                : { type: "readFailed", kind, at, why: NOT_A_LIST, absent: null },
+            ),
+          (error) => act({ type: "readFailed", kind, at, why: reason(error as Failure), absent: kind === "recordings" ? recordingsAbsent(error) : null }),
+        ).catch(fail);
+        break;
+      }
+      case "confirm": {
+        const { yes } = effect;
+        world.confirm(effect.title, effect.text, effect.ok, () => act(yes));
+        break;
+      }
+      case "restoreTrack": {
+        const { row } = effect;
+        const id = row.hash;
+        (async () => {
+          const out = await runRestore(() => api(trackAt(id, "restore"), { method: "POST" }), { reasons: TRACK_REFUSALS, own: TRACK_OWN });
+          if (out.kind !== "restored") {
+            world.say(out.kind === "taken" ? restoreRefused("track") : out.text);
+            return act({ type: "acted", kind: "tracks", id, reload: false });
+          }
+          world.say("Restored “" + trackLabel(row) + "”");
+          try {
+            await world.library();
+          } finally {
+            act({ type: "acted", kind: "tracks", id, reload: true });
+          }
+        })().catch(fail);
+        break;
+      }
+      case "restorePlaylist": {
+        const { row } = effect;
+        (async () => {
+          const out = await runRestore(() => restoreCall(row.id), { own: PLAYLIST_RESTORE_OWN });
+          if (out.kind === "taken") {
+            world.say(taken(row.name));
+            return act({ type: "taken", id: row.id });
+          }
+          if (out.kind !== "restored") {
+            world.say(out.text);
+            return act({ type: "acted", kind: "playlists", id: row.id, reload: false });
+          }
+          world.say("Restored “" + out.value.name + "”");
+          try {
+            await world.playlists();
+          } finally {
+            act({ type: "acted", kind: "playlists", id: row.id, reload: true });
+          }
+        })().catch(fail);
+        break;
+      }
+      case "restoreAs": {
+        const { id, name } = effect;
+        (async () => {
+          const out = await runRestore(() => restoreCall(id, name), { own: PLAYLIST_RESTORE_OWN });
+          if (out.kind !== "restored") {
+            world.say(out.kind === "taken" ? taken(name) : out.text);
+            return act({ type: "askAnswered", id, restored: false });
+          }
+          world.say("Restored as “" + out.value.name + "”");
+          try {
+            await world.playlists();
+          } finally {
+            act({ type: "askAnswered", id, restored: true });
+          }
+        })().catch(fail);
+        break;
+      }
+      case "restoreRecording": {
+        const { row } = effect;
+        const { id } = row;
+        (async () => {
+          const out = await runRestore(() => api(RECORDINGS + "/" + enc(id) + "/restore", { method: "POST" }), {
+            reasons: BIN_REFUSALS,
+            own: RECORDING_RESTORE_OWN,
+          });
+          if (out.kind !== "restored") {
+            world.say(out.kind === "taken" ? RESTORE_REFUSED : out.text);
+            return act({ type: "acted", kind: "recordings", id, reload: false });
+          }
+          const answer = out.value as RestoreAnswer;
+          const restored = () => {
+            world.say("Restored “" + titleOf(answer) + "”");
+            act({ type: "acted", kind: "recordings", id, reload: true });
+          };
+          if (!answer.restoring) return restored();
+          // The audio is copied back from the card: the row says how the import goes, and is held while it runs.
+          const first = importView(answer.import);
+          act({ type: "restoring", id, text: first.text, running: first.kind === "progress" });
+          if (first.kind !== "progress") return;
+          const url = answer.import_url;
+          if (!url) {
+            world.say(NO_JOB_URL);
+            return act({ type: "restoring", id, text: first.text, running: false });
+          }
+          const follower = followJobView({
+            fetch: () => api(url),
+            read: importView,
+            what: "restore",
+            show: (view: { kind: string; text: string }) => act({ type: "restoring", id, text: view.text, running: view.kind === "progress" }),
+            onDone: restored,
+            env: world.env ?? null,
+          });
+          stops.push(follower.stop);
+        })().catch(fail);
+        break;
+      }
+      case "purge": {
+        const { kind, row } = effect;
+        const id = idOf(kind, row);
+        attempt({
+          toast: world.say,
+          failWhat: "purge",
+          ...purging(kind, row),
+          after: async () => {
+            try {
+              // A purged track is unavailable in the playlists that name it.
+              if (kind === "tracks") await world.playlists();
+            } finally {
+              act({ type: "acted", kind, id, reload: true });
             }
-            world.say("Restored “" + trackLabel(row) + "”");
+          },
+        }).catch(fail);
+        break;
+      }
+      case "empty":
+        attempt({
+          toast: world.say,
+          perform: async () => emptySummary(await emptyKinds([...effect.kinds], EMPTY)),
+          done: (summary: { text: string }) => summary.text,
+          failWhat: "empty the bin",
+          after: async () => {
             try {
               await world.library();
             } finally {
-              act({ type: "acted", kind: "tracks", id, reload: true });
+              // whatever the reload did, the button comes back and the sections are read again
+              act({ type: "emptied" });
             }
-          })().catch(fail);
-          break;
-        }
-        case "restorePlaylist": {
-          const { row } = effect;
-          (async () => {
-            const out = await runRestore(() => restoreCall(row.id), { own: PLAYLIST_RESTORE_OWN });
-            if (out.kind === "taken") {
-              world.say(taken(row.name));
-              return act({ type: "taken", id: row.id });
-            }
-            if (out.kind !== "restored") {
-              world.say(out.text);
-              return act({ type: "acted", kind: "playlists", id: row.id, reload: false });
-            }
-            world.say("Restored “" + out.value.name + "”");
-            try {
-              await world.playlists();
-            } finally {
-              act({ type: "acted", kind: "playlists", id: row.id, reload: true });
-            }
-          })().catch(fail);
-          break;
-        }
-        case "restoreAs": {
-          const { id, name } = effect;
-          (async () => {
-            const out = await runRestore(() => restoreCall(id, name), { own: PLAYLIST_RESTORE_OWN });
-            if (out.kind !== "restored") {
-              world.say(out.kind === "taken" ? taken(name) : out.text);
-              return act({ type: "askAnswered", id, restored: false });
-            }
-            world.say("Restored as “" + out.value.name + "”");
-            try {
-              await world.playlists();
-            } finally {
-              act({ type: "askAnswered", id, restored: true });
-            }
-          })().catch(fail);
-          break;
-        }
-        case "restoreRecording": {
-          const { row } = effect;
-          const { id } = row;
-          (async () => {
-            const out = await runRestore(() => api(RECORDINGS + "/" + enc(id) + "/restore", { method: "POST" }), {
-              reasons: BIN_REFUSALS,
-              own: RECORDING_RESTORE_OWN,
-            });
-            if (out.kind !== "restored") {
-              world.say(out.kind === "taken" ? RESTORE_REFUSED : out.text);
-              return act({ type: "acted", kind: "recordings", id, reload: false });
-            }
-            const answer = out.value as RestoreAnswer;
-            const restored = () => {
-              world.say("Restored “" + titleOf(answer) + "”");
-              act({ type: "acted", kind: "recordings", id, reload: true });
-            };
-            if (!answer.restoring) return restored();
-            // The audio is copied back from the card: the row says how the import goes, and is held while it runs.
-            const first = importView(answer.import);
-            act({ type: "restoring", id, text: first.text, running: first.kind === "progress" });
-            if (first.kind !== "progress") return;
-            const url = answer.import_url;
-            if (!url) {
-              world.say(NO_JOB_URL);
-              return act({ type: "restoring", id, text: first.text, running: false });
-            }
-            const follower = followJobView({
-              fetch: () => api(url),
-              read: importView,
-              what: "restore",
-              show: (view: { kind: string; text: string }) => act({ type: "restoring", id, text: view.text, running: view.kind === "progress" }),
-              onDone: restored,
-              env: world.env ?? null,
-            });
-            stops.push(follower.stop);
-          })().catch(fail);
-          break;
-        }
-        case "purge": {
-          const { kind, row } = effect;
-          const id = idOf(kind, row);
-          attempt({
-            toast: world.say,
-            failWhat: "purge",
-            ...purging(kind, row),
-            after: async () => {
-              try {
-                // A purged track is unavailable in the playlists that name it.
-                if (kind === "tracks") await world.playlists();
-              } finally {
-                act({ type: "acted", kind, id, reload: true });
-              }
-            },
-          }).catch(fail);
-          break;
-        }
-        case "empty":
-          attempt({
-            toast: world.say,
-            perform: async () => emptySummary(await emptyKinds([...effect.kinds], EMPTY)),
-            done: (summary: { text: string }) => summary.text,
-            failWhat: "empty the bin",
-            after: async () => {
-              try {
-                await world.library();
-              } finally {
-                // whatever the reload did, the button comes back and the sections are read again
-                act({ type: "emptied" });
-              }
-            },
-          }).catch(fail);
-          break;
-        case "say":
-          world.say(effect.text);
-          break;
-        case "refocus":
-          // Queued after the draw that start() queued before running the effects.
-          world.frames.draw(() => {
-            const active = world.doc.activeElement;
-            if (!gone && (active === null || active === world.page)) world.heading.focus();
-          });
-          break;
-      }
-    },
+          },
+        }).catch(fail);
+        break;
+      case "say":
+        world.say(effect.text);
+        break;
+      case "refocus":
+        // Queued after the draw that start() queued before running the effects.
+        world.frames.draw(() => {
+          const active = world.doc.activeElement;
+          if (!life.gone() && (active === null || active === world.page)) world.heading.focus();
+        });
+        break;
+    }
   });
   return () => {
-    gone = true;
+    root.stop();
     stops.splice(0).forEach((stop) => stop());
   };
 }
@@ -762,9 +750,7 @@ export function binPage(body: HostElement, world: World): () => void {
 /** The Bin page; the router calls what it returns when the page is left. */
 function viewBin(root: HTMLElement): () => void {
   const heading = pageHead(root, { href: "#/library", text: "Library" }, "Bin").querySelector("h1")!;
-  const body = document.createElement("div");
-  root.append(body);
-  return binPage(body, {
+  return mountPage(root, [(body) => binPage(body, {
     doc: document,
     frames: pageFrames,
     say: toast,
@@ -774,7 +760,7 @@ function viewBin(root: HTMLElement): () => void {
     playlists: loadPlaylists,
     heading,
     page: document.body,
-  });
+  })], document);
 }
 
 /** Register the Bin page. app.js calls it. */

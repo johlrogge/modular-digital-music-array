@@ -2,10 +2,10 @@
 // convert, ingest one or all, and remove a file behind a confirm. A state, a pure update, a pure view.
 // The poll, the uploads, the requests, the confirm and the toasts are effects, as data; `addMusicPage`
 // runs them.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { api, confirmDlg, reportFault, toast } from "./core.js";
 import { type Failure, reason } from "./errors.js";
@@ -279,14 +279,9 @@ export function view(state: State): View<Action>[] {
 }
 
 /** What the page needs from around it, so that tests can supply it. */
-export interface World {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
+export interface World extends RootWorld {
   /** A toast. */
   readonly say: (text: string) => void;
-  /** Gets what an update, view or draw threw. */
-  readonly report: (error: unknown) => void;
   /** Asks `title` with `text`, and calls `yes` on `ok`: core.js's confirmDlg. */
   readonly confirm: (title: string, text: string, ok: string, yes: () => unknown) => unknown;
   /** Timers for the polling; the browser's when not given. */
@@ -323,80 +318,73 @@ async function upload(files: File[], maxBytes: number | null, act: (action: Acti
  * or a confirm that comes later does nothing.
  */
 export function addMusicPage(body: HostElement, world: World): () => void {
-  let gone = false;
   let poller: ReturnType<typeof createPoller> | null = null;
-  start({ init: init(), update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, (action) => gone || dispatch(action), { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run(effect, dispatch) {
-      const act = (action: Action) => gone || dispatch(action);
-      /** Ingest or remove `path`, said with a toast; the list is read again after. */
-      const onFile = (path: string, route: string, what: string, done: Done) => ({
-        toast: world.say,
-        perform: () => api(route, { body: { path } }),
-        failWhat: what + " " + path,
-        done,
-        after: () => act({ type: "acted", path }),
-      });
-      switch (effect.type) {
-        case "watch":
-          // Polls only while a conversion runs and the tab shows; quiet, retrying up to MAX_FAILS.
-          poller = createPoller({
-            fetch: () => api("/api/inbox"),
-            onResult: (data: InboxView) => {
-              act({ type: "read", data });
-              return isConverting(data); // false: the poll rests
-            },
-            onGiveUp: (error: Failure) => act({ type: "readFailed", why: reason(error) }),
-            intervalMs: POLL_MS,
-            maxFails: MAX_FAILS,
-            pauseWhenHidden: true,
-            env: world.env ?? null,
-          });
-          poller.start();
-          poller.poke({ failFast: true });
-          break;
-        case "load":
-          poller?.poke({ failFast: true });
-          break;
-        case "look":
-          poller?.poke();
-          break;
-        case "upload":
-          upload(effect.files, effect.maxBytes, act).catch(world.report);
-          break;
-        case "ingest":
-          attempt(onFile(effect.path, "/api/inbox/ingest", "ingest", ingestedOne)).catch(world.report);
-          break;
-        case "confirmRemove": {
-          const { path } = effect;
-          world.confirm("Remove " + path + "?", confirmText("the file from the inbox"), "Remove", () =>
-            act({ type: "removeConfirmed", path }));
-          break;
-        }
-        case "remove": {
-          const { path } = effect;
-          attempt(onFile(path, "/api/inbox/delete", "remove", () => "Removed " + path)).catch(world.report);
-          break;
-        }
-        case "ingestAll":
-          attempt({
-            toast: world.say,
-            perform: () => api("/ingest-all", { method: "POST" }),
-            failWhat: "ingest",
-            done: ingestSummary,
-            after: () => act({ type: "ingestedAll" }),
-          }).catch(world.report);
-          break;
-        case "say":
-          world.say(effect.text);
-          break;
+  const root = mountRoot(body, { init: init(), update, view }, world, (effect, act) => {
+    /** Ingest or remove `path`, said with a toast; the list is read again after. */
+    const onFile = (path: string, route: string, what: string, done: Done) => ({
+      toast: world.say,
+      perform: () => api(route, { body: { path } }),
+      failWhat: what + " " + path,
+      done,
+      after: () => act({ type: "acted", path }),
+    });
+    switch (effect.type) {
+      case "watch":
+        // Polls only while a conversion runs and the tab shows; quiet, retrying up to MAX_FAILS.
+        poller = createPoller({
+          fetch: () => api("/api/inbox"),
+          onResult: (data: InboxView) => {
+            act({ type: "read", data });
+            return isConverting(data); // false: the poll rests
+          },
+          onGiveUp: (error: Failure) => act({ type: "readFailed", why: reason(error) }),
+          intervalMs: POLL_MS,
+          maxFails: MAX_FAILS,
+          pauseWhenHidden: true,
+          env: world.env ?? null,
+        });
+        poller.start();
+        poller.poke({ failFast: true });
+        break;
+      case "load":
+        poller?.poke({ failFast: true });
+        break;
+      case "look":
+        poller?.poke();
+        break;
+      case "upload":
+        upload(effect.files, effect.maxBytes, act).catch(world.report);
+        break;
+      case "ingest":
+        attempt(onFile(effect.path, "/api/inbox/ingest", "ingest", ingestedOne)).catch(world.report);
+        break;
+      case "confirmRemove": {
+        const { path } = effect;
+        world.confirm("Remove " + path + "?", confirmText("the file from the inbox"), "Remove", () =>
+          act({ type: "removeConfirmed", path }));
+        break;
       }
-    },
+      case "remove": {
+        const { path } = effect;
+        attempt(onFile(path, "/api/inbox/delete", "remove", () => "Removed " + path)).catch(world.report);
+        break;
+      }
+      case "ingestAll":
+        attempt({
+          toast: world.say,
+          perform: () => api("/ingest-all", { method: "POST" }),
+          failWhat: "ingest",
+          done: ingestSummary,
+          after: () => act({ type: "ingestedAll" }),
+        }).catch(world.report);
+        break;
+      case "say":
+        world.say(effect.text);
+        break;
+    }
   });
   return () => {
-    gone = true;
+    root.stop();
     poller?.stop();
   };
 }

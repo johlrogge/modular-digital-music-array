@@ -1,10 +1,10 @@
 // Settings > Advanced, on utsikt (ADR-068): a note and a link to the page of its own (/admin) where service
 // mode and reboot live, which comes back here. Nothing on this page changes: no action, no effect, the
 // one view; the loop is there for the draw and for `report`, like every page on utsikt.
-import { start, type Step } from "./ui/app.js";
-import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
-import { type Frames } from "./ui/frame.js";
+import { type Step } from "./ui/app.js";
+import { type HostElement } from "./ui/reconcile.js";
 import { pageFrames } from "./pageFrames.js";
+import { mountRoot, type RootWorld } from "./pageRoots.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { reportFault } from "./core.js";
 import { settingsPage } from "./lists.js";
@@ -38,27 +38,16 @@ export function view(_state: State): View<Action>[] {
 }
 
 /** What the page runs against; tests supply their own. */
-export interface World {
-  readonly doc: HostDocument;
-  /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
-  readonly frames: Frames;
-  /** Gets what a view or draw threw. */
-  readonly report: (error: unknown) => void;
+export type World = RootWorld;
+
+/** Runs the page on `body`, until the returned function is called. */
+export function advancedPage(body: HostElement, world: World): () => void {
+  return mountRoot(body, { init, update, view }, world, () => {}).stop;
 }
 
-/** Runs the page on `body`. */
-export function advancedPage(body: HostElement, world: World): void {
-  start({ init, update, view }, {
-    mount: (dispatch) => renderer(body, world.doc, dispatch, { frames: world.frames }),
-    schedule: world.frames.draw,
-    report: world.report,
-    run() {},
-  });
-}
-
-/** The page at #/settings/advanced. */
-export function viewAdvanced(root: HTMLElement): void {
-  advancedPage(settingsPage(root, "Advanced", []), {
+/** The page at #/settings/advanced; the router calls what it returns when the page is left. */
+export function viewAdvanced(root: HTMLElement): () => void {
+  return advancedPage(settingsPage(root, "Advanced", []), {
     doc: document,
     frames: pageFrames,
     report: reportFault,

@@ -517,6 +517,40 @@ test("Up next and Recently played are windowed on one page, each by what the win
   });
 });
 
+// #262 S5.0, the suspected stale window: utsikt measures a `watch.viewport` only after its own root's draw,
+// a scroll or a resize (ui/reconcile.ts), never after a sibling root's. So when a Clear shrinks Up next
+// above Recently played, the page lays Recently played out higher, but its window stays on the rows it
+// showed until the next scroll. The fake page lays nothing out: the test moves the lists' boxes by hand, as
+// a browser would after the Clear. This pins the fault as it is; it is utsikt's ask 1 (#262's design §6),
+// and when utsikt measures after any root's draw on the frame queue, `afterClear` becomes `followed`.
+test("known fault (utsikt ask 1): a Clear moves Recently played up under its window, which follows only at the next scroll", async () => {
+  const many = Array.from({ length: 2000 }, (_, i) => ({ hash: [A, B, C, D][i % 4]!, at_ms: 5000 - i }));
+  node.answers[HISTORY] = { status: 200, body: { plays: many, next: null } };
+  go("#/settings");
+  go("#/queue");
+  await settle();
+  doc.animate();
+  await inWindow(600, (scroll) => {
+    queued(Array.from({ length: 1000 }, (_, i) => [A, B, C, D][i % 4]!));
+    // Up next's 1,000 rows of 60px from 100; Recently played's 2,000 from 60,200.
+    qview().querySelector("ul.trows")!.rect = { x: 0, y: 100, width: 300, height: 60000 };
+    history().querySelector("ul.trows")!.rect = { x: 0, y: 60200, width: 300, height: 120000 };
+    scroll(60200 + 30000); // Recently played's 500th row at the top
+    const before = runsIn(history());
+    // The Clear: Up next has no rows, and the page lays Recently played out right under it, 60,000px
+    // higher. The page is still long enough, so the browser keeps its scroll: no scroll event.
+    qview().querySelector("ul.trows")!.rect = { x: 0, y: 100, width: 300, height: 0 };
+    history().querySelector("ul.trows")!.rect = { x: 0, y: 200, width: 300, height: 120000 };
+    queued([]);
+    doc.tick();
+    doc.animate();
+    const afterClear = runsIn(history());
+    scroll(60200 + 30000 + 1); // the next scroll, of one pixel: row 1,500 at the top, and a 1,514th row in view
+    const followed = runsIn(history());
+    assertEquals([before, afterClear, followed], [[[496, 513]], [[496, 513]], [[1496, 1514]]]);
+  });
+});
+
 /* ------------------------------------------------------------ Recently played on utsikt (#274 S3.1) */
 
 /** Recently played's rows: [index, track, when played] of each. */
