@@ -97,3 +97,19 @@ A new ADR rather than another amendment to ADR-037, whose title and decision 1 (
 - **The disk-use threshold** for showing the saving (for example 80 %), and whether the note shows only on Add music.
 - **Does `mdma upload` get a per-run override**, or does the node setting alone decide?
 - **Whether slice 3 (building ADR-051) is wanted now** or waits until a node is tight.
+
+## Measured on stage2 (2026-12-27, develop 7d03cad7)
+
+The gateway had to be redeployed too: it decodes library requests with the shared protocol, so an old gateway answers "unknown variant `GetIngestSettings`" (a release ships all packages together). With no settings file the node answers `as_uploaded`; the first PUT writes `/metadata/settings/ingest.json`.
+
+A batch of 5 altered AIFF copies (128, 128, 62, 62, 56 MB) via the node's `mdma upload`, "as uploaded": every job logged `Ingest stored as uploaded`, none an encode.
+
+| file | size | queue wait | store_ms | took_ms | job start to listed |
+|---|---|---|---|---|---|
+| 1 | 128 MB | 2 | 627 | 1225 | ~600 |
+| 2 | 128 MB | 28 | 593 | 1163 | ~570 |
+| 3 | 62 MB | 603 | 535 | 816 | ~280 |
+| 4 | 62 MB | 848 | 292 | 560 | ~270 |
+| 5 | 56 MB | 865 | 277 | 530 | ~250 |
+
+All 5 listed about 4 s after the first job started (about 26 s for 5 with FLAC; queue waits under 1 s against up to 13.8 s). Two blobs checked byte for byte against the uploads. The identity lane then gave each a PcmHash and a waveform, one every 5–7 s, the last about 27 s after the batch. With the setting on FLAC, one more (56 MB) encoded and verified as before in 4.2 s. The setting is back on "as uploaded"; the test tracks were purged.
