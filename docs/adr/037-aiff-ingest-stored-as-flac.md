@@ -7,7 +7,7 @@ Accepted, 2026-11-20 (Joakim decided). Implemented on develop (merged 2026-11-21
 - **Builds on:** ADR-003 (ContentHash entity key), ADR-004 (redeploy together), ADR-010 (AudioHash), ADR-012 (PcmHash), ADR-013 (duplicate merges).
 - **Related:** ADR-034 (POPM rating stays in the `aiff` block until mapped), ADR-036 (waveforms).
 
-## Amendment, 2026-12-27 (Proposed): the ingest worker's encoder takes its CpuBudget from the playback verdict (#289)
+## Amendment, 2026-12-27 (Accepted, Joakim, Ludwig 1469, 1472): the ingest worker's encoder takes its CpuBudget from the playback verdict (#289)
 
 Decision 7 keeps nice 19 and the idle IO class. As in ADR-039 §5.7 and ADR-051 §3, the encoder asks the library's one playback verdict, the identity lane's (`ProbedPlayback`), and maps it to a budget in one place (`ingest_budget` in `library_service`; `Verdict::budget`, which the import uses, is unchanged):
 
@@ -17,7 +17,7 @@ Decision 7 keeps nice 19 and the idle IO class. As in ADR-039 §5.7 and ADR-051 
 
 It asks before `flac` starts and before the checks start, never during a run. One job at a time stays. An unreachable playback service costs about 2 s per ask (the probe's 500 ms timeout, and one retry on a fresh socket), about 4 s per file, and the ingest is then Quiet anyway. The worker logs one line when a job starts (its queue wait and attempt) and one per encode (each phase, and the budget at both points with what asking for it took, `encode_budget_ms` and `checks_budget_ms`).
 
-Measured on stage2: <before/after from the phase log, idle and while playing, with xruns while playing at -j2>.
+Measured on stage2 (`docs/design/289-ingest-speed.md`): idle at `-j3`, 5.1–5.6 s per 70–75 MB AIFF (the design's estimate before was 8–11 s at `-j1`); while playing to the iFi DAC at `-j2`, 5.0–7.2 s per 61–87 MB, with PipeWire's xrun counter at 0 at baseline, with one ingest and with two at once, and the stream's busy time at most 27 µs of an 11.6 ms quantum. Never throttled (at most 55 °C).
 
 ## Amendment, 2026-12-19: every new file is stored by the background worker (#241)
 
