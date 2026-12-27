@@ -113,7 +113,7 @@ Deno.test("the rail lists the playlists by name, each with one cover (never a mo
 
 Deno.test("the playlist the address shows is marked, on its page and in its workbench, and the mark follows the address alone", () => {
   const r = rail([pl("Mix", ["a"]), pl("Calm", ["c"])], "#/playlist/Mix/edit");
-  const marked = () => tiles(r.host).map((a) => a.getAttribute("data-current"));
+  const marked = () => tiles(r.host).map((a) => [a.getAttribute("aria-current"), a.getAttribute("data-current")]);
   const first = marked();
   const before = tiles(r.host);
   const changed: unknown[] = [];
@@ -121,10 +121,9 @@ Deno.test("the playlist the address shows is marked, on its page and in its work
   r.go("#/playlist/Calm");
   const moved = marked();
   r.go("#/library/albums");
-  assertEquals([first, moved, marked()], [[null, "true"], ["true", null], [
-    null,
-    null,
-  ]]);
+  const none = [null, null];
+  const page = ["page", null];
+  assertEquals([first, moved, marked()], [[none, page], [page, none], [none, none]]);
   assertEquals([
     tiles(r.host).every((a, i) => a === before[i]),
     changed.every((n) => before.includes(n as El)),

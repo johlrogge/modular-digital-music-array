@@ -409,8 +409,8 @@ export function playlistCard<A extends Tagged>(pl: ApiPlaylist, library: Library
 
 /**
  * A link to a playlist's page: its art and its name (the Home quick tiles, the rail). `mosaic: false` is for
- * tiles too small for four covers (the rail): one cover. `current`: the address shows this playlist; the
- * rail marks it with `data-current`, as utsikt's `a` takes no aria-current.
+ * tiles too small for four covers (the rail): one cover. `current`: the address shows this playlist, and the
+ * tile is its `aria-current` page.
  */
 export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library, acts: CoverActs<A>, { mosaic = true, current = false } = {}): View<A> {
   const v = viewsOf<A>();
@@ -418,7 +418,7 @@ export function playlistTile<A extends Tagged>(pl: ApiPlaylist, library: Library
   const covers = mosaic ? albumCovers(tracks) : [coverOf(tracks)];
   return v(
     "a",
-    { key: "playlist:" + pl.name, href: playlistHref(pl.name), ...(current ? { "data-current": "true" } : {}) },
+    { key: "playlist:" + pl.name, href: playlistHref(pl.name), ...(current ? { "aria-current": "page" as const } : {}) },
     sleeveOf(pl.name, coversOf(covers, acts)),
     v("span", { class: "pl-name" }, pl.name),
   );
