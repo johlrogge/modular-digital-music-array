@@ -207,8 +207,9 @@ in
     echo ""
 
     # Build mdma-cli and mdma-tui, expose via target/debug on PATH
-    # Skip in CI — the build is wasted work there (~30s)
-    if [ -z "''${CI:-}" ]; then
+    # Skip in CI — the build is wasted work there (~30s) — and on JS-only
+    # branches, which build no Rust (MDMA_NO_CLI_BUILD=1, CLAUDE.md)
+    if [ -z "''${CI:-}" ] && [ -z "''${MDMA_NO_CLI_BUILD:-}" ]; then
       cargo polylith cargo --profile dev build -q --bin mdma 2>/dev/null \
         && cargo polylith cargo --profile dev build -q --bin mdma-tui 2>/dev/null \
         && export PATH="$MDMA_PROJECT_ROOT/target/debug:$PATH" \
