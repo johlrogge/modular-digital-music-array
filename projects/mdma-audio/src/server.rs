@@ -386,25 +386,20 @@ impl Server {
         resolved: ResolvedTrack,
         click: Option<Click>,
     ) -> StreamResponse {
-        let left = std::mem::replace(&mut self.loaded, Loaded::Track);
-        if let Loaded::Recording(recording) = &left {
-            info!(
-                "Leaving recording {}: clearing its part preload",
-                recording.id
-            );
-            self.engine.clear_preload();
-        }
         info!("Loading track from {:?}", resolved.path);
 
         // If the hash is the preloaded track the engine reuses it (same id).
         if let Err(e) = self.engine.load_track(&resolved.path, click).await {
+            // The engine refused it and plays on (#294), and so does what was
+            // loaded: a recording keeps its part preload and its gapless join.
             warn!("Failed to load track: {}", e);
-            // The engine refused it and plays on (#294): so does what was loaded. A
-            // recording preloads its next part again at the next poll.
-            self.loaded = left;
             return StreamResponse::Error {
                 message: format!("Failed to load track: {}", e),
             };
+        }
+        if let Loaded::Recording(recording) = std::mem::replace(&mut self.loaded, Loaded::Track) {
+            info!("Left recording {}: clearing its part preload", recording.id);
+            self.engine.clear_preload();
         }
 
         self.play_state = LoadedState::Paused;
@@ -2012,8 +2007,8 @@ mod tests {
         assert_eq!(info.state, StreamPlaybackState::Playing);
     }
 
-    /// A refused track leaves a playing recording loaded: it keeps its parts
-    /// and goes on into the next one.
+    /// A refused track leaves a playing recording loaded: it keeps its parts,
+    /// its next part stays preloaded, and it goes on into it gaplessly.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_load_whose_file_is_gone_leaves_the_recording_playing() {
         let RecordingNode {
@@ -2030,6 +2025,9 @@ mod tests {
         .await;
         ok(&mut server, StreamCommand::Play).await;
         ok(&mut server, seek(part_ms - 300)).await;
+        loaded_info(&mut server).await;
+        let next = server.engine.next_track_id();
+        assert_eq!(the_part_of(&server, next), Some(1), "part 1 is preloaded");
 
         let response = server
             .load_resolved(
@@ -2044,6 +2042,11 @@ mod tests {
         assert!(
             matches!(response, StreamResponse::Error { .. }),
             "{response:?}"
+        );
+        assert_eq!(
+            server.engine.next_track_id(),
+            next,
+            "part 1 stays preloaded"
         );
         let seen = poll_until(&mut server, "part 1 to play", |i| {
             i.position_ms.is_some_and(|p| p >= part_ms + 300)
