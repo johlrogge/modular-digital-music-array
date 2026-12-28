@@ -20,14 +20,15 @@ const SPEC = { meta: { version: 1 }, url: "/spectra/a", profiles: PROFILES };
 const CUES: ApiCue[] = [{ at_ms: 30_000, kind: "hot", label: null, index: 0 }, { at_ms: 60_000, kind: "memory", label: null, index: null }] as unknown as ApiCue[];
 
 /** A strip on the page, its renders answered when the test says. */
-function strip(spec: object = SPEC, ratio = 2) {
+function strip(spec: object = SPEC, ratio = 2, scrolls = false) {
   doc.viewport.devicePixelRatio = ratio;
   const time = clock();
   const asked: { url: string; profile: string; w: number; h: number; answer: (surface: string | Error) => void }[] = [];
   const picked: [number, boolean][] = [];
   const failed: unknown[] = [];
+  const scrolled: number[] = [];
   const ov = overview(
-    { phrases_ms: [0, 120_000], cues: CUES, span: () => 240_000, spec, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e) },
+    { phrases_ms: [0, 120_000], cues: CUES, span: () => 240_000, spec, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
     {
       doc,
       frames: frames((f) => doc.frame(f)),
@@ -46,7 +47,7 @@ function strip(spec: object = SPEC, ratio = 2) {
   doc.tick();
   const bar = () => (ov.el as unknown as El).querySelector(".tl-bar")!;
   const canvas = () => bar().querySelector("canvas")!;
-  return { ov, time, asked, picked, failed, bar, canvas };
+  return { ov, time, asked, picked, failed, scrolled, bar, canvas };
 }
 
 /** The canvas's record since the last call: each backing size set, call and property set. */
@@ -198,4 +199,36 @@ Deno.test("the strip's update: the same tick keeps the state, the played part ma
   const head = stripUpdate(s2, { type: "at", head: 0.5, played: 0, window: null }).state;
   assertEquals([head.picture === s2.picture, stripUpdate(head, { type: "at", head: 0.5, played: 0, window: null }).state === head, stripUpdate(head, { type: "at", head: 0.5, played: 0.5, window: null }).state.picture!.played], [true, true, 0.5]);
   assertEquals(stripUpdate(stripInitial(null), { type: "sized", size: { width: 100, height: 50 } }).effects, []);
+});
+
+const wheel = (deltaY: number, more: object = {}) => ({ deltaX: 0, deltaY, deltaMode: 0, ctrlKey: false, ...more });
+
+Deno.test("the wheel over the strip scrolls along it at the strip's scale, adding up from where it got to, within the track", async () => {
+  const { ov, bar, scrolled } = strip(SPEC, 2, true);
+  bar().rect = { x: 10, y: 0, width: 200, height: 56 };
+  const taken = [doc.dispatch(bar(), "wheel", wheel(50)).defaultPrevented, doc.dispatch(bar(), "wheel", wheel(0, { deltaX: 50 })).defaultPrevented];
+  await settle();
+  ov.paint({ head: 0.1, played: 0 }); // the editor moved the cursor (a key): the next scroll starts there
+  doc.tick();
+  doc.dispatch(bar(), "wheel", wheel(-1, { deltaMode: 1 })); // a line is 16 px
+  doc.dispatch(bar(), "wheel", wheel(-500));
+  await settle();
+  assertEquals([taken, scrolled.map(Math.round)], [[true, true], [60_000, 120_000, 4_800, 0]]);
+});
+
+Deno.test("Ctrl+wheel over the strip is left to the editor's pinch, and a strip nobody scrolls (the preview deck) leaves the wheel to the page", async () => {
+  const mine = strip(SPEC, 2, true);
+  mine.bar().rect = { x: 0, y: 0, width: 200, height: 56 };
+  const pinch = doc.dispatch(mine.bar(), "wheel", wheel(50, { ctrlKey: true })).defaultPrevented;
+  const deck = strip();
+  deck.bar().rect = { x: 0, y: 0, width: 200, height: 56 };
+  const page = doc.dispatch(deck.bar(), "wheel", wheel(50)).defaultPrevented;
+  await settle();
+  assertEquals([pinch, page, mine.scrolled, deck.scrolled], [false, false, [], []]);
+});
+
+Deno.test("the strip's update: a wheel moves the head by its px over the width and asks to scroll there; no width, no scroll", () => {
+  const out = stripUpdate({ ...stripInitial(RGB), head: 0.5 }, { type: "wheel", px: -50, width: 200 });
+  assertEquals([out.state.head, out.effects], [0.25, [{ type: "scroll", frac: 0.25 }]]);
+  assertEquals(stripUpdate(stripInitial(RGB), { type: "wheel", px: 50, width: 0 }).effects, []);
 });

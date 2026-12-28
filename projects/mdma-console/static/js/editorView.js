@@ -125,7 +125,7 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
     if (!size || !r.width || !span()) return step({ type: "cancel" });
     step({ type: "click", ms: msAt(((e.clientX - r.left) / r.width) * size.width, winOf(), size.width, span()) });
   });
-  // Ctrl+wheel is the browser's zoom: left alone.
+  // Ctrl+wheel (a trackpad pinch) is the editor's zoom (editor.js, on the whole editor): left to bubble there.
   el.addEventListener(
     "wheel",
     (e) => {

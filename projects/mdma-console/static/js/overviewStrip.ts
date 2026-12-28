@@ -2,7 +2,8 @@
 // (ADR-068 §2, #262 S5.9): the waveform when the track has a spectrum, else a plain bar, with phrase lines, cue
 // markers (coloured and lettered like the scrolling view's) and a head (the playhead of a preview, the cursor of
 // the editor), and the visible window when one is given. Never beats or bars: those belong to a zoomed-in view.
-// The preview deck's timeline (timeline.js) and the editor (editor.js) both use it.
+// The preview deck's timeline (timeline.js) and the editor (editor.js) both use it. In the editor the wheel scrolls
+// it too (`onScroll`, at the strip's scale); the deck's strip leaves the wheel to the page.
 //
 // The waveform is rendered off screen (waveform.js prepareSurface, which caches tiles and surfaces) when the
 // canvas gets a size, a new size that has settled for RESIZE_MS, or another profile; the surface comes back as
@@ -18,6 +19,7 @@ import { debounce } from "./flow.js";
 import type { Env } from "./poll.js";
 import { prepareSurface } from "./waveform.js";
 import { chosenProfile, CUE_COLOUR, cueText, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
+import { wheelPx } from "./editorLogic.js";
 // The spectrum's hold is overview.js's, shared with the editor's zoomed view (holdStrip, until S2).
 import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
@@ -59,12 +61,16 @@ export type StripAction =
   | { readonly type: "sized"; readonly size: Size }
   | { readonly type: "profile"; readonly profile: Profile }
   | { readonly type: "rendered"; readonly asked: number; readonly surface: CanvasImageSource; readonly w: number; readonly h: number }
-  | { readonly type: "pick"; readonly frac: number; readonly alt: boolean };
+  | { readonly type: "pick"; readonly frac: number; readonly alt: boolean }
+  /** The wheel scrolled `px` CSS px (editorLogic wheelPx) over a bar `width` px wide. */
+  | { readonly type: "wheel"; readonly px: number; readonly width: number };
 
 export type StripEffect =
   /** Render the waveform at `size` (CSS px) with `profile`; `settle` waits for a resize to settle first. */
   | { readonly type: "render"; readonly asked: number; readonly size: Size; readonly profile: Profile; readonly settle: boolean }
-  | { readonly type: "pick"; readonly frac: number; readonly alt: boolean };
+  | { readonly type: "pick"; readonly frac: number; readonly alt: boolean }
+  /** Scroll to `frac` along the strip. */
+  | { readonly type: "scroll"; readonly frac: number };
 
 export const stripInitial = (profile: Profile | null): StripState => ({ head: 0, played: 0, window: null, profile, size: null, asked: 0, picture: null });
 
@@ -93,6 +99,12 @@ export function stripUpdate(s: StripState, a: StripAction): Step<StripState, Str
       return { state: { ...s, picture: { surface: a.surface, w: a.w, h: a.h, played: s.played } }, effects: [] };
     case "pick":
       return { state: s, effects: [{ type: "pick", frac: a.frac, alt: a.alt }] };
+    case "wheel": {
+      // The head moves at once, so events that come before the next paint add up from where the last one went.
+      if (!(a.width > 0)) return { state: s, effects: [] };
+      const head = fracOf(s.head + a.px / a.width, 1);
+      return { state: { ...s, head }, effects: [{ type: "scroll", frac: head }] };
+    }
   }
 }
 
@@ -172,6 +184,11 @@ export interface StripOptions {
   readonly onPick: (frac: number, e: { altKey: boolean }) => void;
   /** A tile failed to load. */
   readonly onFail: (e: unknown) => void;
+  /**
+   * The wheel or trackpad scrolled the strip to `ms`, at the strip's scale (its width is the track). Without it the strip leaves
+   * the wheel to the page: the preview deck's strip must not seek what plays while the page scrolls.
+   */
+  readonly onScroll?: (ms: number) => void;
 }
 
 /**
@@ -207,10 +224,17 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
       (err) => !stopped && o.onFail(err),
     );
   };
+  const onWheel = (e: WheelEvent) => {
+    const width = el.querySelector(".tl-bar")?.getBoundingClientRect().width ?? 0;
+    if (e.ctrlKey || stopped || !root || !width || !o.span()) return;
+    e.preventDefault();
+    root.dispatch({ type: "wheel", px: wheelPx(e, width), width });
+  };
   const run = (e: StripEffect, act: (a: StripAction) => void) => {
     if (e.type === "pick") {
       if (o.span()) o.onPick(e.frac, { altKey: e.alt });
-    } else if (e.settle) later(e, act);
+    } else if (e.type === "scroll") o.onScroll?.(e.frac * o.span());
+    else if (e.settle) later(e, act);
     else renderNow(e, act);
   };
   return {
@@ -218,6 +242,8 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
     start() {
       release = holdSpectrum(meta ? meta.url! : null); // other tracks' spectra do not evict it while it is on screen
       root = mountRoot(el, { init: { state: stripInitial(profile), effects: [] }, update: stripUpdate, view: stripView(marks, draw) }, world, run);
+      // utsikt's views take no wheel, so the strip hears it on its own element. Ctrl+wheel (a pinch) is left to bubble: the editor zooms with it.
+      if (o.onScroll) el.addEventListener("wheel", onWheel, { passive: false });
     },
     paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null) {
       const window = visible && { from: fracOf(visible.from_ms, o.span()), to: fracOf(visible.to_ms, o.span()) };

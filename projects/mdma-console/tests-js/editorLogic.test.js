@@ -3,7 +3,7 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
-import { DRAG_PX, NO_GRAB, NO_WHEEL, dragTarget, grabStep, isDrag, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
+import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelPx, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
 
 function eq(actual, expected) {
@@ -139,6 +139,38 @@ Deno.test("wheel: a vertical or horizontal delta moves the cursor by its pixels 
   eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 16, 1000, 60000), 11600);
   eq(wheelTarget({ ...WHEEL, deltaX: -50 }, 10000, 16, 1000, 60000), 9200);
   eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 4, 1000, 60000), 10400); // zoomed in, the same swipe goes less far
+});
+
+Deno.test("zoom: more than one step at a time stays within the steps", () => {
+  eq([zoomBy(16, 2), zoomBy(16, -2), zoomBy(16, 5), zoomBy(16, -5), zoomBy(16, 0)], [4, 64, 4, 64, 16]);
+});
+
+Deno.test("wheelPx: the larger axis in css px, a line 16 px and a page the width", () => {
+  eq([wheelPx({ ...WHEEL, deltaY: -30, deltaX: 10 }, 500), wheelPx({ ...WHEEL, deltaX: 2, deltaMode: 1 }, 500), wheelPx({ ...WHEEL, deltaY: 1, deltaMode: 2 }, 500)], [-30, 32, 500]);
+});
+
+/** Feed pinch events (Ctrl+wheel deltas, or "idle") to pinchStep, keeping its state; the zoom steps of each. */
+function pinching(events) {
+  let state = NO_PINCH;
+  return events.map((event) => {
+    const out = pinchStep(state, event === "idle" ? { type: "idle" } : { type: "wheel", deltaY: event, deltaMode: 0, widthPx: 1000 });
+    state = out.state;
+    return out.steps;
+  });
+}
+
+Deno.test("pinch: spreading (Ctrl+wheel up) zooms in a step per PINCH_STEP_PX, pinching zooms out; small deltas add up", () => {
+  eq(PINCH_STEP_PX, 70);
+  eq(pinching([-30, -30, -30, -30, -30]), [0, 0, 1, 0, 1]);
+  eq(pinching([40, 40]), [0, -1]);
+  eq(pinching([-300]), [4]); // one big delta is several steps
+});
+
+Deno.test("pinch: turning back starts over, and so does a pause (idle); a mouse's Ctrl+wheel notch is a step", () => {
+  eq(pinching([-60, 20, 60]), [0, 0, -1]); // the 60 towards zooming in is dropped when it turns back
+  eq(pinching([-60, "idle", -60]), [0, 0, 0]);
+  eq(pinching([100, 100]), [-1, -1]);
+  eq(pinchStep(NO_PINCH, { type: "wheel", deltaY: -5, deltaMode: 1, widthPx: 1000 }).steps, 1); // lines count 16 px
 });
 
 Deno.test("wheel: the larger axis wins, so a diagonal swipe does not add up", () => {

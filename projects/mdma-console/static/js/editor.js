@@ -3,7 +3,7 @@
 // (phrases and cues, never beats or bars; it marks the window of the zoomed view) and under it the scrolling
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it, or under the playhead while a preview plays: the view is then centred on the playhead, which is
-// the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in editorView.js, which owns the input to the zoomed view); + and - zoom (4 to 64 s, remembered per device).
+// the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in editorView.js, which owns the input to the zoomed view); + and -, and a trackpad pinch (Ctrl+wheel) anywhere in the editor, zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
 // It edits the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid)
 // and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route), memory cues (mm) and deletes yours (dd on the beat, dm its memory cue, dA to dH a hot cue anywhere; the cues route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
@@ -19,10 +19,10 @@
 import { actions, api, call, enc, h, on, store } from "./core.js";
 import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, NO_PINCH, WHEEL_IDLE_MS, pinchStep, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
-import { latest } from "./flow.js";
+import { debounce, latest } from "./flow.js";
 import { clockText } from "./format.js";
 import { isPreviewOf, motionTarget, trackTitle } from "./logic.js";
 import { colourLegend, phrasesOf, profilePicker, waveformRow } from "./overview.js";
@@ -230,17 +230,31 @@ export function openEditor(track, returnFocus) {
       })
       .catch(() => {});
   };
+  /** Zoom `steps` in (out when negative): + and -, and a pinch. */
+  const zoom = (steps) => {
+    zoomSec = zoomBy(zoomSec, steps);
+    zoomPref.write(String(zoomSec));
+    zoomNote.textContent = zoomSec + " s";
+    repaint();
+  };
+  // A trackpad pinch (Ctrl+wheel) anywhere in the editor zooms its view, not the page (editorLogic pinchStep); outside it the browser zooms.
+  let pinch = NO_PINCH;
+  const pinchIdle = debounce(() => (pinch = pinchStep(pinch, { type: "idle" }).state), WHEEL_IDLE_MS);
+  const onPinch = (e) => {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    const out = pinchStep(pinch, { type: "wheel", deltaY: e.deltaY, deltaMode: e.deltaMode, widthPx: el.clientWidth });
+    pinch = out.state;
+    pinchIdle();
+    if (out.steps) zoom(out.steps);
+  };
   /** Do what the keys decided. Motions and jumps need the timeline; a key before it has loaded does nothing. A held key repeats a move but toasts a miss once. */
   const run = (effect, repeat) => {
     if (effect === "leave") {
       close(true);
       holdEscape();
-    } else if (effect === "zoom-in" || effect === "zoom-out") {
-      zoomSec = zoomBy(zoomSec, effect === "zoom-in" ? 1 : -1);
-      zoomPref.write(String(zoomSec));
-      zoomNote.textContent = zoomSec + " s";
-      repaint();
-    } else if (!loaded) return;
+    } else if (effect === "zoom-in" || effect === "zoom-out") zoom(effect === "zoom-in" ? 1 : -1);
+    else if (!loaded) return;
     else if (effect === "preview") togglePreview();
     else if (effect === "click") toggleMetronome();
     else if (effect.grid || effect.cue || effect.cueEdit) editGrid(effect);
@@ -280,6 +294,7 @@ export function openEditor(track, returnFocus) {
     if (previewDecision({ mine, previewing: previewing(), paused: paused(), pending: spacing }, "close") === "stop") stopPreview(); // leaving ends only a preview the editor started
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("hashchange", onPage);
+    pinchIdle.cancel();
     for (const view of [ov, sv]) if (view) view.stop();
     for (const [n, inert] of prior) n.inert = inert;
     el.remove();
@@ -289,6 +304,7 @@ export function openEditor(track, returnFocus) {
   // On window, in the capture phase: before every document handler, core's Esc included.
   window.addEventListener("keydown", onKey, true);
   window.addEventListener("hashchange", onPage);
+  el.addEventListener("wheel", onPinch, { passive: false });
   for (const [n] of prior) n.inert = true;
   document.body.appendChild(el);
   el.focus();
@@ -314,8 +330,9 @@ export function openEditor(track, returnFocus) {
       cues: data.cues,
       span,
       spec,
-      title: "Click to move the cursor",
+      title: "Click or scroll to move the cursor",
       onPick: (frac) => jump(frac * span()),
+      onScroll: moveTo,
       onFail,
     });
     sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec, viewMs }, onPick: jump, onScrub: moveTo, onFail });

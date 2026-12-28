@@ -134,10 +134,10 @@ export const NO_LINES = /** @type {GridLines} */ ({ beats_ms: [], bars_ms: [], p
 export const gridLines = (data) => data.grid || NO_LINES;
 
 /**
- * The zoom one step in (`dir` 1, fewer seconds) or out (-1, more), kept within ZOOMS. A zoom that is not a step
+ * The zoom `dir` steps in (positive, fewer seconds) or out (negative, more), kept within ZOOMS. A zoom that is not a step
  * counts as the nearest one.
  * @param {number} zoom
- * @param {1 | -1} dir
+ * @param {number} dir a whole number of steps: 1 or -1 for + and -, more for a wide pinch
  */
 export function zoomBy(zoom, dir) {
   const nearest = ZOOMS.reduce((best, z) => (Math.abs(z - zoom) < Math.abs(best - zoom) ? z : best));
@@ -174,9 +174,42 @@ export function wheelStep(state, event) {
  * `WHEEL_LINE_PX` and a page delta the view's width. No snapping: it is a scroll, not a beat step.
  * @param {{ deltaX: number, deltaY: number, deltaMode: number }} wheel @param {number} cursorMs @param {number} zoomSec @param {number} widthPx @param {number} durationMs
  */
-export function wheelTarget({ deltaX, deltaY, deltaMode }, cursorMs, zoomSec, widthPx, durationMs) {
+export const wheelTarget = (wheel, cursorMs, zoomSec, widthPx, durationMs) => scrubTarget(cursorMs, wheelPx(wheel, widthPx), zoomSec, widthPx, durationMs);
+
+/**
+ * How far (css px) a wheel or trackpad event scrolls something `widthPx` wide: the larger axis (a diagonal swipe does not add up),
+ * a line delta `WHEEL_LINE_PX` and a page delta the width. The one reading of a wheel's deltas: the zoomed view, the overview strip and a pinch.
+ * @param {{ deltaX: number, deltaY: number, deltaMode: number }} wheel @param {number} widthPx
+ */
+export function wheelPx({ deltaX, deltaY, deltaMode }, widthPx) {
   const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
-  return scrubTarget(cursorMs, delta * (deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? widthPx : 1), zoomSec, widthPx, durationMs);
+  return delta * (deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? widthPx : 1);
+}
+
+/**
+ * How far (css px of Ctrl+wheel) a pinch goes for one zoom step. A trackpad pinch arrives as a Ctrl+wheel whose deltaY is about
+ * -100 ln(scale) in Chromium, so a doubling (one step of ZOOMS) is about 70; a mouse's Ctrl+wheel notch (about 100) is one step.
+ */
+export const PINCH_STEP_PX = 70;
+
+/** No pinch going on. @type {{ px: number }} */
+export const NO_PINCH = { px: 0 };
+
+/**
+ * A trackpad pinch (or Ctrl+wheel) inside the editor as a reducer: the zoom steps it makes (`steps`, positive in, negative out, 0 none).
+ * Spreading the fingers (deltaY below 0) zooms in. Small deltas add up to PINCH_STEP_PX a step; turning back drops what was
+ * gathered the other way, and "idle" (the wheel quiet for WHEEL_IDLE_MS) ends the gesture.
+ * @param {{ px: number }} state
+ * @param {{ type: "wheel", deltaY: number, deltaMode: number, widthPx: number } | { type: "idle" }} event
+ * @returns {{ state: { px: number }, steps: number }}
+ */
+export function pinchStep(state, event) {
+  if (event.type === "idle") return { state: NO_PINCH, steps: 0 };
+  const inward = -wheelPx({ deltaX: 0, deltaY: event.deltaY, deltaMode: event.deltaMode }, event.widthPx);
+  if (!inward) return { state, steps: 0 };
+  const px = (Math.sign(inward) === Math.sign(state.px) ? state.px : 0) + inward;
+  const steps = Math.trunc(px / PINCH_STEP_PX);
+  return { state: { px: px - steps * PINCH_STEP_PX }, steps };
 }
 
 /**
