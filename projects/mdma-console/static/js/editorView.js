@@ -16,8 +16,9 @@ import { devicePx, paintScroll } from "./waveformDraw.js";
  * Build the view of a timeline body `data` and its `spec` ({ meta, url, profiles } or { meta: null } or { error }).
  * `span()` is the one duration (ms); `view` is { cursorMs, zoomSec, viewMs } to begin with (viewMs: the centre of the view); `onPick(ms)` is called for a
  * click (a track time within the track); `onScrub(ms)` for every step of a drag (where the cursor goes); `onFail(e)` when a page fails to load. Returns { el, start, paint, setProfile, stop }:
- * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec, playheadMs }) whenever one
- * changes (playheadMs: the preview's position, null or absent when none runs; its colour is --ed-playhead).
+ * put `el` on the page, call start() (it needs the size), then paint({ cursorMs, zoomSec, playheadMs, viewMs, selection }) whenever one
+ * changes (playheadMs: the preview's position, null or absent when none runs; its colour is --ed-playhead; selection: the span
+ * { fromMs, toMs } selected, null or absent when none; its colour is --ed-selection).
  */
 export function scrollView({ data, spec, span, profile: chosen, view: first, onPick, onScrub, onFail }) {
   const meta = spec.meta || null;
@@ -30,6 +31,7 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
   let cursor = ""; // the css colour of the editor's cursor, read once the view is on the page
   let playhead = ""; // and of the preview's playhead
   let beatOne = ""; // and of the beat 1 marker
+  let selection = ""; // and of the selection's band
   let ready = new Map(); // page key -> surface: the pages of the window and their neighbours, and no others
   let asked = new Set(); // page keys out for a surface
   let stopped = false;
@@ -60,13 +62,13 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
 
   const draw = () => {
     if (!size) return;
-    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: shown().playheadMs, cursorMs: shown().cursorMs });
+    const now = sceneOf({ win: winOf(), widthPx: size.width, dpr: size.dpr, durationMs: span() || 0, grid, cues: data.cues, playheadMs: shown().playheadMs, cursorMs: shown().cursorMs, selection: view.selection });
     const visible = new Map(now.pages.map((p) => [keyOf(p), p]));
     const near = new Map([...visible, ...neighbourPages(now.pages, span() || 0).map((p) => [keyOf(p), p])]);
     ready = new Map([...ready].filter(([key]) => near.has(key))); // the pages scrolled past are the cache's, not ours
     asked = new Set([...asked].filter((key) => near.has(key)));
     const pages = [...visible].filter(([key]) => ready.has(key)).map(([key, p]) => ({ surface: ready.get(key), x: p.x }));
-    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, cursorX: now.cursor ? now.cursor.x : null, head: now.head && { x: now.head.x, colour: playhead }, beatOne: now.beatOne && { x: now.beatOne.x, colour: beatOne }, pages, lines: now.lines, cues: now.cues });
+    paintScroll(canvas.getContext("2d"), { width: size.width, height: size.height, dpr: size.dpr, cursor, cursorX: now.cursor ? now.cursor.x : null, head: now.head && { x: now.head.x, colour: playhead }, beatOne: now.beatOne && { x: now.beatOne.x, colour: beatOne }, selection: now.selection && { ...now.selection, colour: selection }, pages, lines: now.lines, cues: now.cues });
     if (!meta) return;
     const wanted = pages.length === visible.size ? near : visible; // the neighbours once what is in view is there
     for (const [key, p] of wanted) if (!ready.has(key) && !asked.has(key)) ask(p, key);
@@ -149,6 +151,7 @@ export function scrollView({ data, spec, span, profile: chosen, view: first, onP
       cursor = colour("--ed-cursor", "#00e5ff");
       playhead = colour("--ed-playhead", "#ff9100");
       beatOne = colour("--ed-beat-one", "#c06bff");
+      selection = colour("--ed-selection", "rgba(0,229,255,0.22)");
       resize();
     },
     paint(next) {

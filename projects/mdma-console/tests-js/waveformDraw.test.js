@@ -183,6 +183,21 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
   ]);
 });
 
+Deno.test("paintScroll: a selection is a band in its colour over the waveform, under the lines, snapped to whole px; none without one", () => {
+  const ctx = fakeCtx();
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, selection: { x: 20.4, endX: 80.6, colour: "#00ffff33" }, pages: [{ surface: "P0", x: 0 }], lines: [{ x: 50, kind: "beat" }], cues: [] });
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 200, 100],
+    ["drawImage", 0, 0],
+    ["fillRect", "#00ffff33", 20, 0, 61, 100],
+    ["fillRect", LINE_STYLE.beat.colour, 50, 0, 1, 100],
+    ["fillRect", "#123456", 99, 0, 2, 100],
+  ]);
+  const plain = fakeCtx();
+  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, selection: null, pages: [], lines: [], cues: [] });
+  eq(plain.ops.length, 2);
+});
+
 Deno.test("lineLeft: a line is snapped by its centre, within half a pixel of its place, and a whole x keeps its old edge", () => {
   const centre = (x, w) => lineLeft(x, w) + w / 2;
   for (let x = 100; x < 101; x += 0.07) for (const w of [1, 2, 3, 4]) eq(Math.abs(centre(x, w) - x) <= 0.5, true);

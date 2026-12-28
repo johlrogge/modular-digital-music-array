@@ -132,7 +132,7 @@ Deno.test("'a to 'h jump to the hot cue, capitals too; '' jumps back", () => {
     same(press("'" + l.toUpperCase()).last, { jump: l.toUpperCase() });
   }
   same(press("''").last, { jump: "back" });
-  same(press("'").state, { count: "", pending: "'", help: false, grid: null });
+  same(press("'").state, { count: "", pending: "'", help: false, grid: null, selection: null });
   same(pendingText(press("'").state), "'");
 });
 
@@ -159,7 +159,7 @@ Deno.test("ma to mh set the hot cue, capitals too; m is a pending prefix like '"
     same(press("m" + l).last, { cue: l.toUpperCase() });
     same(press("m" + l.toUpperCase()).last, { cue: l.toUpperCase() });
   }
-  same(press("m").state, { count: "", pending: "m", help: false, grid: null });
+  same(press("m").state, { count: "", pending: "m", help: false, grid: null, selection: null });
   same(press("m").last, "consumed");
   same(pendingText(press("m").state), "m");
   same(press("ma").state, initialKeys());
@@ -194,7 +194,7 @@ Deno.test("mm sets a memory cue on the cursor's beat; a held key does nothing", 
 
 Deno.test("d is a pending prefix like m: dd deletes your cues on the beat, dm your memory cue, dA to dH that hot cue", () => {
   same(press("d").last, "consumed");
-  same(press("d").state, { count: "", pending: "d", help: false, grid: null });
+  same(press("d").state, { count: "", pending: "d", help: false, grid: null, selection: null });
   same(pendingText(press("d").state), "d");
   same(press("dd").last, { cueEdit: "delete", target: "beat" });
   same(press("dm").last, { cueEdit: "delete", target: "memory" });
@@ -393,6 +393,45 @@ Deno.test("Ctrl, Alt and Meta keys are not the editor's", () => {
   for (const mods of [{ ctrl: true }, { alt: true }, { meta: true }]) same([mods, press([k("j", mods)]).last], [mods, "none"]);
 });
 
+/** A key pressed with the cursor's beat at `beat` ms (editorLogic beatAt; null without a grid). */
+const at = (key, beat) => ({ key, beat });
+
+Deno.test("v starts a selection at the cursor's beat; moves leave it set (the cursor's beat is its other end); v again starts a new one there", () => {
+  let out = press([at("v", 2000)]);
+  same([out.last, out.state.selection], ["select", { anchorMs: 2000 }]);
+  out = press([at("k", 2500), at("K", 4500), at("J", 2500), at("j", 2000), at("j", 1500)], out.state);
+  same([out.effects.map((e) => e.move), out.state.selection], [["beat", "bar", "bar", "beat", "beat"], { anchorMs: 2000 }]);
+  out = press(["4", at("k", 1500), at("'", 3500), at("a", 3500)], out.state); // counts and jumps extend it too
+  same([out.effects[1], out.effects[3], out.state.selection], [{ move: "beat", dir: 1, n: 4 }, { jump: "A" }, { anchorMs: 2000 }]);
+  same(press([at("v", 1000)], out.state).state.selection, { anchorMs: 1000 });
+  same(press([at("v", 2000), at("T", 2000), at("l", 2000)]).state.selection, { anchorMs: 2000 }); // a grid edit keeps it
+});
+
+Deno.test("without a grid there is no beat to select from: v is refused and nothing is selected", () => {
+  const out = press(["3", at("v", null)]);
+  same([out.last, out.state], [{ refuse: "No beat grid to select on" }, initialKeys()]);
+});
+
+Deno.test("Esc leaves a selection, after a count or prefix and before grid mode, the help and the editor", () => {
+  const esc = k("Escape");
+  let out = press(["?", "T", at("v", 2000), "3", esc]);
+  same([out.last, out.state.selection, out.state.count], ["consumed", { anchorMs: 2000 }, ""]);
+  out = press(["m", esc], out.state);
+  same([out.last, out.state.selection, out.state.pending], ["consumed", { anchorMs: 2000 }, null]);
+  out = press([esc], out.state);
+  same([out.last, out.state.selection, out.state.grid, out.state.help], ["select", null, "sticky", true]);
+  same(press([esc, esc, esc], out.state).effects, ["consumed", "help", "leave"]);
+  same(press([at("v", 2000), k("v", { repeat: true })]).last, "consumed"); // a held v starts nothing new
+});
+
+Deno.test("the keymap has v, says Esc leaves a selection, and has no <n>o", () => {
+  const row = KEYMAP.find((r) => r.keys[0] === "v");
+  same([row.effect, row.group, row.short], ["select", "Cues", "select"]);
+  same(/selection/.test(KEYMAP.find((r) => r.keys[0] === "Esc").text), true);
+  same(KEYMAP.some((r) => r.keys.includes("o")), false);
+  same(flat(keymapOf(initialKeys())).includes("Cues:v"), true);
+});
+
 Deno.test("AltGr symbols are typed characters: ' and ? work, [ ] { } \\ | ~ and backtick do nothing", () => {
   const altGr = { ctrlKey: true, altKey: true, getModifierState: () => true };
   same(editorKey(initialKeys(), keyOf({ key: "?", ...altGr })).effect, "help");
@@ -412,7 +451,7 @@ Deno.test("every key of the keymap, pressed, gives the effect of its row; none i
   for (const row of KEYMAP.filter((r) => r.effect)) {
     for (const key of row.keys) {
       same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
-      const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key });
+      const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key, beat: 0 });
       const prefix = { mark: "'", cue: "m", delete: "d" }[row.effect]; // a prefix key waits for its letter
       const expected = prefix ?? (typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 });
       same([key, prefix ? out.state.pending : out.effect], [key, expected]);

@@ -141,11 +141,12 @@ const BEAT_ONE_PX = 4; // css px: the width of the beat 1 marker, wider than any
  * background, the waveform pages (`surface` at `x`), the beat, bar and phrase lines, the cue markers (hot cues
  * with their letter), beat 1 `beatOne` (its own wide line in its own colour, over the grid lines) when it is in
  * the window, the preview playhead `head` when there is one and the cursor, in the colour `cursor`, at `cursorX` (null: out of the window, not drawn).
+ * The selection (`selection`, from `x` to `endX`) is a band in its own (translucent) colour over the waveform and under the lines.
  * `width` and `height` are device pixels, `dpr` the ratio the css sizes (line widths, markers) scale by; every `x` is in device pixels.
  * @param {any} ctx a 2D context
- * @param {{ width: number, height: number, dpr: number, cursor: string, cursorX: number | null, head?: { x: number, colour: string } | null, beatOne?: { x: number, colour: string } | null, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string }[] }} frame
+ * @param {{ width: number, height: number, dpr: number, cursor: string, cursorX: number | null, head?: { x: number, colour: string } | null, beatOne?: { x: number, colour: string } | null, selection?: { x: number, endX: number, colour: string } | null, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string }[] }} frame
  */
-export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = null, beatOne = null, pages, lines, cues }) {
+export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = null, beatOne = null, selection = null, pages, lines, cues }) {
   const px = (/** @type {number} */ css) => Math.max(1, Math.round(css * dpr));
   /** A full-height line `cssWidth` wide centred on `x`. @param {number} x @param {string} colour @param {number} cssWidth */
   const stripe = (x, colour, cssWidth) => {
@@ -156,6 +157,12 @@ export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = n
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
   for (const { surface, x } of pages) ctx.drawImage(surface, x, 0);
+  /** A full-height band from `x` to `endX`, its edges on whole px. @param {number} x @param {number} endX @param {string} colour */
+  const band = (x, endX, colour) => {
+    ctx.fillStyle = colour;
+    ctx.fillRect(Math.round(x), 0, Math.round(endX) - Math.round(x), height);
+  };
+  if (selection) band(selection.x, selection.endX, selection.colour);
   for (const { x, kind } of lines) stripe(x, LINE_STYLE[kind].colour, LINE_STYLE[kind].width);
   if (beatOne) stripe(beatOne.x, beatOne.colour, BEAT_ONE_PX);
   const box = px(MARKER_PX);

@@ -4,7 +4,9 @@
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it, or under the playhead while a preview plays: the view is then centred on the playhead, which is
 // the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in editorView.js, which owns the input to the zoomed view); + and -, and a trackpad pinch (Ctrl+wheel) anywhere in the editor, zoom (4 to 64 s, remembered per device).
-// The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it.
+// The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it. v starts a selection at the
+// cursor's beat that every move extends (the key state holds it until Esc; editorLogic selectedSpan says what shows): a band
+// in both views, and its beats in the status line.
 // It edits the beat grid (grid mode, T or t: h and l shift it 1 ms, b and p set the bar and phrase start at the cursor, R reverts it; editGrid)
 // and sets hot cues (ma to mh, on the cursor's beat; the same editGrid path, to the node's cue route), memory cues (mm) and deletes yours (dd on the beat, dm its memory cue, dA to dH a hot cue anywhere; the cues route). Opening it and moving the cursor never touch playback; only Space does (and c, the metronome, which
 // restarts a preview that plays, with or without a click along the grid): it starts the
@@ -19,7 +21,7 @@
 import { actions, api, call, enc, h, on, store } from "./core.js";
 import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
-import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, NO_PINCH, WHEEL_IDLE_MS, pinchStep, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
+import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, NO_PINCH, WHEEL_IDLE_MS, beatAt, pinchStep, selectedSpan, selectionAnchor, selectionText, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
 import { scrollView } from "./editorView.js";
 import { debounce, latest } from "./flow.js";
@@ -125,7 +127,7 @@ export function openEditor(track, returnFocus) {
   const open = round(); // true until the editor closes (a round() starts a new one)
   const time = h("span", { class: "ed-time num" });
   const zoomNote = h("span", { class: "ed-time num", title: "Visible: + zooms in, - zooms out", text: zoomSec + " s" });
-  const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key" });
+  const status = h("span", { class: "ed-time num", title: "A count or ' waiting for its key, and the selection (v)" });
   const clickNote = h("span", { class: "ed-time num", title: "c: the metronome, a click on every beat and a higher one on each bar's first, while listening", text: "click off" });
   const readout = h("span", { class: "ed-time num", title: "Bar.beat at the cursor, the grid's tempo and where it came from" });
   const help = h("dl", { class: "ed-help", hidden: true }, KEYMAP.flatMap((r) => [h("dt", { text: r.label ?? r.keys.join(" ") }), h("dd", { text: r.text })]));
@@ -230,6 +232,11 @@ export function openEditor(track, returnFocus) {
       })
       .catch(() => {});
   };
+  /** The status line: grid mode and a half-typed command (pendingText), then the selection. */
+  const showStatus = () => {
+    const selection = loaded && loaded.grid && selectedSpan(keys.selection, loaded.grid, cursorMs);
+    status.textContent = [pendingText(keys), selection && selectionText(selection, loaded.grid)].filter(Boolean).join(" · ");
+  };
   /** Zoom `steps` in (out when negative): + and -, and a pinch. */
   const zoom = (steps) => {
     zoomSec = zoomBy(zoomSec, steps);
@@ -255,6 +262,8 @@ export function openEditor(track, returnFocus) {
       holdEscape();
     } else if (effect === "zoom-in" || effect === "zoom-out") zoom(effect === "zoom-in" ? 1 : -1);
     else if (!loaded) return;
+    else if (effect === "select") repaint();
+    else if (effect.refuse) toast(effect.refuse);
     else if (effect === "preview") togglePreview();
     else if (effect === "click") toggleMetronome();
     else if (effect.grid || effect.cue || effect.cueEdit) editGrid(effect);
@@ -274,9 +283,9 @@ export function openEditor(track, returnFocus) {
     if (route === "pass") return;
     e.stopPropagation();
     if (route === "browser") return;
-    const out = editorKey(keys, keyOf(e));
+    const out = editorKey(keys, { ...keyOf(e), beat: loaded && beatAt(loaded.grid, cursorMs) });
     keys = out.state;
-    status.textContent = pendingText(keys);
+    showStatus();
     help.hidden = !keys.help;
     drawKeymap();
     if (out.effect === "none") return; // not ours: its default stays
@@ -313,15 +322,18 @@ export function openEditor(track, returnFocus) {
   const show = (data, spec) => {
     for (const view of [ov, sv]) if (view) view.stop();
     loaded = data;
+    keys = { ...keys, selection: selectionAnchor(keys.selection, data.grid) }; // a grid edit moved the beats under the anchor
     loadedSpec = spec;
     const span = () => spanMs(spec.meta || null, data.duration_ms);
     const onFail = (e) => show(data, { error: e });
     paintScroll = () => {
-      ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(windowOf({ viewMs, zoomSec }), span()));
-      sv.paint({ cursorMs, zoomSec, playheadMs: head, viewMs });
+      const selection = selectedSpan(keys.selection, data.grid, cursorMs);
+      ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(windowOf({ viewMs, zoomSec }), span()), selection && { from_ms: selection.fromMs, to_ms: selection.toMs });
+      sv.paint({ cursorMs, zoomSec, playheadMs: head, viewMs, selection });
     };
     repaint = () => {
       paintScroll();
+      showStatus();
       time.textContent = clockText(cursorMs, span());
       readout.textContent = gridReadout(data, cursorMs);
     };

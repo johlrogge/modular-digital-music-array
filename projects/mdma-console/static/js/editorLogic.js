@@ -431,6 +431,9 @@ export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
 /** The exact x (see scrollOf) of a time that is in the window, else null (also for no time). @param {number | null | undefined} ms @param {Window} win @param {{ at: (ms: number) => number }} scroll */
 const placed = (ms, win, scroll) => (typeof ms === "number" && ms >= win.fromMs && ms <= win.toMs ? { x: scroll.at(ms) } : null);
 
+/** The exact x and end x (see scrollOf) of a span that reaches into the window, cut to it; else null. @param {number} fromMs @param {number} toMs @param {Window} win @param {{ at: (ms: number) => number }} scroll */
+const spanPlaced = (fromMs, toMs, win, scroll) => (toMs >= win.fromMs && fromMs <= win.toMs ? { x: scroll.at(Math.max(fromMs, win.fromMs)), endX: scroll.at(Math.min(toMs, win.toMs)) } : null);
+
 /**
  * Where the cursor is in the grid, as "bar.beat" (bar 1 beat 1 is the grid's beat 1): the beat it is in, counted
  * from the node's own lines (`beats_ms`; `first_beat_number` is the musical number of the first of them counted
@@ -445,6 +448,56 @@ export function barBeat(cursorMs, { beats_ms: beats, first_beat_number: first, b
   if (first === null || !beats.length) return null;
   const beat = beats.filter((ms) => ms <= cursorMs).length - 1 + first;
   return Math.floor(beat / perBar) + 1 + "." + ((((beat % perBar) + perBar) % perBar) + 1);
+}
+
+/**
+ * The cursor's beat: the beat (ms) of the grid shown nearest `ms`, as the node places a cue (`nearest_beat_index`). Null
+ * without a grid or beats. What a selection's ends are, and what v anchors.
+ * @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms"> | null} grid @param {number} ms
+ * @returns {number | null}
+ */
+export function beatAt(grid, ms) {
+  const beats = grid ? grid.beats_ms : [];
+  let best = null;
+  for (const b of beats) if (best === null || Math.abs(b - ms) < Math.abs(best - ms)) best = b;
+  return best;
+}
+
+/**
+ * A selection's span: from its anchor beat to the cursor's beat, either way round (both ms, as beatAt gives them).
+ * @param {number} anchorMs @param {number} beatMs
+ * @returns {{ fromMs: number, toMs: number }}
+ */
+export const selectionSpan = (anchorMs, beatMs) => ({ fromMs: Math.min(anchorMs, beatMs), toMs: Math.max(anchorMs, beatMs) });
+
+/**
+ * The span shown for a selection with the cursor at `cursorMs`: its anchor to the cursor's beat (beatAt); null without a selection or a grid.
+ * @param {{ anchorMs: number } | null} selection @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms"> | null} grid @param {number} cursorMs
+ */
+export function selectedSpan(selection, grid, cursorMs) {
+  const beat = selection && beatAt(grid, cursorMs);
+  return beat === null ? null : selectionSpan(/** @type {{ anchorMs: number }} */ (selection).anchorMs, beat);
+}
+
+/**
+ * What the status line says of a selection: its beats (the grid's beats from its start up to its end), and its bars when
+ * they are whole: "SEL 16 beats (4 bars)".
+ * @param {{ fromMs: number, toMs: number }} span @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms" | "beats_per_bar">} grid
+ */
+export function selectionText({ fromMs, toMs }, grid) {
+  const n = grid.beats_ms.filter((b) => b >= fromMs && b < toMs).length;
+  const bars = n / grid.beats_per_bar;
+  return `SEL ${n} beat${n === 1 ? "" : "s"}` + (n && Number.isInteger(bars) ? ` (${bars} bar${bars === 1 ? "" : "s"})` : "");
+}
+
+/**
+ * The selection once a grid edit has drawn another grid: its anchor on the nearest beat of the grid shown (a nudge moved the beats
+ * under it), none when there is no grid left to select on.
+ * @param {{ anchorMs: number } | null} selection @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms"> | null} grid
+ */
+export function selectionAnchor(selection, grid) {
+  const anchorMs = selection && beatAt(grid, selection.anchorMs);
+  return anchorMs === null ? null : { anchorMs };
 }
 
 /** What the grid's `source` says in the readout. @type {Record<import("../../types/api.d.ts").ApiGridSource, string>} */
@@ -545,14 +598,16 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
  * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window;
  * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one), and the cursor (`cursor`, from the
- * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead).
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null }} view
+ * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead), and
+ * the selection (`selection`, a span { fromMs, toMs }, as `{ x, endX }` cut to the window; null when none or out of it).
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null, selection?: { fromMs: number, toMs: number } | null }} view
  */
-export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null }) {
+export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null, selection = null }) {
   const scroll = scrollOf(win, widthPx); // the one rounding of the scroll; every x below is relative to it and exact (paintScroll snaps each by its centre)
   return {
     head: placed(head, win, scroll),
     cursor: placed(cursorMs, win, scroll),
+    selection: selection && spanPlaced(selection.fromMs, selection.toMs, win, scroll),
     beatOne: placed(grid.beat_one_ms, win, scroll),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),

@@ -176,6 +176,16 @@ Deno.test("a visible window is drawn while one is given", () => {
   assertEquals([shown, bar().querySelector(".tl-win")], [["25%", "25%"], null]);
 });
 
+Deno.test("the editor's selection is a span along the strip while one is given, under the window and the head", () => {
+  const { ov, bar } = strip();
+  ov.paint({ head: 0.5, played: 0 }, { from_ms: 60_000, to_ms: 120_000 }, { from_ms: 120_000, to_ms: 60_000 }); // either way round
+  doc.tick();
+  const shown = bar().querySelectorAll("i").slice(-3).map((i) => [i.getAttribute("class"), i.style.getPropertyValue("--at"), i.style.getPropertyValue("--w")]);
+  ov.paint({ head: 0.5, played: 0 }, null, null);
+  doc.tick();
+  assertEquals([shown, bar().querySelector(".tl-sel")], [[["tl-sel", "25%", "25%"], ["tl-win", "25%", "25%"], ["tl-head", "50%", ""]], null]);
+});
+
 Deno.test("a tile that fails is told; stopped, the strip draws nothing, a late render paints nothing, and a settling resize asks nothing", async () => {
   const { ov, asked, canvas, failed, time } = strip(SPEC, 1);
   await sized(canvas(), 100, 50);

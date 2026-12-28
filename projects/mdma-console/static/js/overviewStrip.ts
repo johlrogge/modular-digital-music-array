@@ -46,6 +46,8 @@ export interface StripState {
   readonly head: number;
   readonly played: number;
   readonly window: { readonly from: number; readonly to: number } | null;
+  /** The editor's selection, 0..1, or null. */
+  readonly selection: { readonly from: number; readonly to: number } | null;
   /** The profile drawn, null without a waveform. */
   readonly profile: Profile | null;
   /** The canvas's size in CSS px, once observed. */
@@ -57,7 +59,7 @@ export interface StripState {
 }
 
 export type StripAction =
-  | { readonly type: "at"; readonly head: number; readonly played: number; readonly window: StripState["window"] }
+  | { readonly type: "at"; readonly head: number; readonly played: number; readonly window: StripState["window"]; readonly selection?: StripState["selection"] }
   | { readonly type: "sized"; readonly size: Size }
   | { readonly type: "profile"; readonly profile: Profile }
   | { readonly type: "rendered"; readonly asked: number; readonly surface: CanvasImageSource; readonly w: number; readonly h: number }
@@ -72,7 +74,7 @@ export type StripEffect =
   /** Scroll to `frac` along the strip. */
   | { readonly type: "scroll"; readonly frac: number };
 
-export const stripInitial = (profile: Profile | null): StripState => ({ head: 0, played: 0, window: null, profile, size: null, asked: 0, picture: null });
+export const stripInitial = (profile: Profile | null): StripState => ({ head: 0, played: 0, window: null, selection: null, profile, size: null, asked: 0, picture: null });
 
 /** Ask for a render of the waveform at the state's size, when it has one and a waveform. */
 function render(s: StripState, settle: boolean): Step<StripState, StripEffect> {
@@ -81,13 +83,18 @@ function render(s: StripState, settle: boolean): Step<StripState, StripEffect> {
   return { state: { ...s, asked }, effects: [{ type: "render", asked, size: s.size, profile: s.profile, settle }] };
 }
 
+type Span = { readonly from: number; readonly to: number } | null;
+/** The span `next`, as the same object as `was` when it is equal: an unchanged tick changes no state. */
+const sameSpan = (next: Span, was: Span): Span => (next && was && next.from === was.from && next.to === was.to ? was : next);
+
 export function stripUpdate(s: StripState, a: StripAction): Step<StripState, StripEffect> {
   switch (a.type) {
     case "at": {
-      const window = a.window && s.window && a.window.from === s.window.from && a.window.to === s.window.to ? s.window : a.window;
-      if (a.head === s.head && a.played === s.played && window === s.window) return { state: s, effects: [] };
+      const window = sameSpan(a.window, s.window);
+      const selection = sameSpan(a.selection ?? null, s.selection);
+      if (a.head === s.head && a.played === s.played && window === s.window && selection === s.selection) return { state: s, effects: [] };
       const picture = s.picture && s.picture.played !== a.played ? { ...s.picture, played: a.played } : s.picture;
-      return { state: { ...s, head: a.head, played: a.played, window, picture }, effects: [] };
+      return { state: { ...s, head: a.head, played: a.played, window, selection, picture }, effects: [] };
     }
     case "sized":
       if (s.size && a.size.width === s.size.width && a.size.height === s.size.height) return { state: s, effects: [] };
@@ -157,6 +164,7 @@ export const stripView = (marks: StripMarks, draw: PictureDraw) => (s: StripStat
     marks.cues.map((c) =>
       v("i", { class: "tl-cue tl-cue-" + (c.kind === "hot" ? "top" : "bottom"), "aria-hidden": "true", "data-text": c.text, style: { "--at": pct(c.at), "--cue": CUE_COLOUR[c.kind as keyof typeof CUE_COLOUR] ?? "" } })
     ),
+    s.selection ? v("i", { class: "tl-sel", "aria-hidden": "true", style: { "--at": pct(s.selection.from), "--w": pct(s.selection.to - s.selection.from) } }) : null,
     s.window ? v("i", { class: "tl-win", "aria-hidden": "true", style: { "--at": pct(s.window.from), "--w": pct(s.window.to - s.window.from) } }) : null,
     v("i", { class: "tl-head", "aria-hidden": "true", style: { "--at": pct(s.head) } }),
   ),
@@ -193,9 +201,9 @@ export interface StripOptions {
 
 /**
  * Build the strip. Returns { el, start, paint, setProfile, profile, stop }: put `el` on the page, then call
- * start(), and paint({ head, played }, visible) on every tick: `head` is where the head line goes and `played`
- * how much of the strip is dimmed (a playhead passes both; a cursor only the head), both 0..1; `visible` is
- * { from_ms, to_ms } or omitted.
+ * start(), and paint({ head, played }, visible, selected) on every tick: `head` is where the head line goes and `played`
+ * how much of the strip is dimmed (a playhead passes both; a cursor only the head), both 0..1; `visible` (the zoomed
+ * view's window) and `selected` (the editor's selection, either way round) are { from_ms, to_ms } or omitted.
  */
 export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const el = h("div") as HTMLElement;
@@ -245,9 +253,9 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
       // utsikt's views take no wheel, so the strip hears it on its own element. Ctrl+wheel (a pinch) is left to bubble: the editor zooms with it.
       if (o.onScroll) el.addEventListener("wheel", onWheel, { passive: false });
     },
-    paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null) {
-      const window = visible && { from: fracOf(visible.from_ms, o.span()), to: fracOf(visible.to_ms, o.span()) };
-      root?.dispatch({ type: "at", head, played, window });
+    paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null, selected: { from_ms: number; to_ms: number } | null = null) {
+      const frac = (span: { from_ms: number; to_ms: number } | null) => span && { from: fracOf(Math.min(span.from_ms, span.to_ms), o.span()), to: fracOf(Math.max(span.from_ms, span.to_ms), o.span()) };
+      root?.dispatch({ type: "at", head, played, window: frac(visible), selection: frac(selected) });
     },
     setProfile(p: Profile) {
       profile = p;

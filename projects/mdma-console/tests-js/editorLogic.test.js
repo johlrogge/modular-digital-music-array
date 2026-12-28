@@ -3,6 +3,7 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
+import { beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelPx, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
 
@@ -450,6 +451,38 @@ Deno.test("scene: the pages, lines and cues of a cursor, placed in device px, wi
   eq(scene.lines, [{ x: 500, kind: "phrase" }, { x: 750, kind: "beat" }, { x: 1000, kind: "beat" }, { x: 1250, kind: "beat" }, { x: 1500, kind: "bar" }]);
   eq(scene.cues, [{ x: 1000, kind: "hot", text: "B" }, { x: 1250, kind: "memory", text: "" }]); // the cue at 30 s is out of the window
   eq(scene.head, null); // no preview
+});
+
+Deno.test("scene: a selection is a span placed like the lines, cut to the window; none, or one out of the window, is null", () => {
+  const view = (selection) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 50000, grid: NO_LINES, cues: [], selection }).selection;
+  eq(view({ fromMs: 600, toMs: 2100 }), { x: 750, endX: 1500 });
+  eq(view({ fromMs: 2100, toMs: 9000 }), { x: 1500, endX: 2000 }); // runs on past the window's end (3.1 s)
+  eq(view({ fromMs: -5000, toMs: 9000 }), { x: 0, endX: 2000 });
+  eq([view({ fromMs: 4000, toMs: 9000 }), view(null), view(undefined)], [null, null, null]);
+});
+
+const BEATS = { beats_ms: [100, 600, 1100, 1600, 2100], bars_ms: [100], phrases_ms: [100], beats_per_bar: 4 };
+
+Deno.test("beatAt: the cursor's beat is the nearest beat, as the node places a cue; none without a grid or beats", () => {
+  eq([beatAt(BEATS, 0), beatAt(BEATS, 349), beatAt(BEATS, 351), beatAt(BEATS, 1100), beatAt(BEATS, 9000)], [100, 100, 600, 1100, 2100]);
+  eq([beatAt(null, 500), beatAt({ ...BEATS, beats_ms: [] }, 500)], [null, null]);
+});
+
+Deno.test("a selection spans its anchor beat to the cursor's beat, either way round", () => {
+  eq([selectionSpan(600, 2100), selectionSpan(2100, 600), selectionSpan(600, 600)], [{ fromMs: 600, toMs: 2100 }, { fromMs: 600, toMs: 2100 }, { fromMs: 600, toMs: 600 }]);
+});
+
+Deno.test("selectedSpan: what shows of a selection is its anchor to the beat nearest the cursor; none without a selection or a grid", () => {
+  eq([selectedSpan({ anchorMs: 1600 }, BEATS, 640), selectedSpan({ anchorMs: 600 }, BEATS, 2000), selectedSpan(null, BEATS, 640), selectedSpan({ anchorMs: 600 }, null, 640)], [{ fromMs: 600, toMs: 1600 }, { fromMs: 600, toMs: 2100 }, null, null]);
+});
+
+Deno.test("selectionText: the status says how many beats are selected, and the bars when they are whole", () => {
+  eq([selectionText({ fromMs: 600, toMs: 1100 }, BEATS), selectionText({ fromMs: 100, toMs: 2100 }, BEATS), selectionText({ fromMs: 600, toMs: 600 }, BEATS), selectionText({ fromMs: 100, toMs: 1600 }, BEATS)], ["SEL 1 beat", "SEL 4 beats (1 bar)", "SEL 0 beats", "SEL 3 beats"]);
+  eq(selectionText({ fromMs: 100, toMs: 4100 }, { ...BEATS, beats_ms: [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100], beats_per_bar: 4 }), "SEL 8 beats (2 bars)");
+});
+
+Deno.test("selectionAnchor: after a grid edit the anchor is on the nearest beat of the grid shown; without a grid there is no selection", () => {
+  eq([selectionAnchor({ anchorMs: 590 }, BEATS), selectionAnchor({ anchorMs: 600 }, BEATS), selectionAnchor({ anchorMs: 600 }, null), selectionAnchor(null, BEATS)], [{ anchorMs: 600 }, { anchorMs: 600 }, null, null]);
 });
 
 Deno.test("scene: the preview playhead is placed like a line when it is in the window, else not at all", () => {
