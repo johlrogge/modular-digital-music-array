@@ -205,13 +205,17 @@ impl TryFrom<SeenCue> for CueInfo {
     }
 }
 
-/// The cues the browser shows, as the node compares them; a 422 for one that is not a cue the
-/// timeline gave.
+/// The cues the browser shows, as the node compares them; a 422 `stale_page` for one that is
+/// not a cue the timeline gives (a loop without its end: a page opened before loops).
 fn seen_cues(seen: Vec<SeenCue>) -> Result<Vec<CueInfo>, Reply> {
     seen.into_iter()
         .map(CueInfo::try_from)
         .collect::<Result<_, _>>()
-        .map_err(|message| super::error_reply(StatusCode::UNPROCESSABLE_ENTITY, message))
+        .map_err(|message| {
+            let (status, mut body) = super::error_reply(StatusCode::UNPROCESSABLE_ENTITY, message);
+            body["reason"] = "stale_page".into();
+            (status, body)
+        })
 }
 
 /// The body of `POST /api/tracks/{hash}/cue`. Each edit says where the cursor is (`at_ms`; the
@@ -288,7 +292,7 @@ impl CueBody {
 /// Replies as the grid edit does: 200 `{grid, cues}` (what shows now); 409 `{error, reason:
 /// "cue_changed", grid, cues}` when `seen` is not what shows (nothing was written); 422 `{error,
 /// reason: "no_grid"}` for a track with no grid, `"no_cue_here"` for a delete that names no cue
-/// of the user's, `"empty_loop"` for a loop whose ends are one beat, and a 422 for a seen loop
+/// of the user's, `"empty_loop"` for a loop whose ends are one beat, and `"stale_page"` for a seen loop
 /// without its end; 404 for a track the library does not know; otherwise the library
 /// failure's status.
 pub async fn cue(
@@ -687,8 +691,9 @@ mod tests {
         );
     }
 
-    /// A loop the browser shows must say where it ends (the node compares it); one that does not,
-    /// or ends before it starts, is a 422 and nothing reaches the node, for a cue edit and an undo.
+    /// A loop the browser shows must say where it ends (the node compares it); one that does not
+    /// (a page opened before loops), or ends before it starts, is a 422 `stale_page` the page
+    /// words, and nothing reaches the node, for a cue edit and an undo.
     #[tokio::test]
     async fn a_seen_loop_without_its_end_is_a_422() {
         let (gw, sent) = library(Some(grid_at(100)), user_cue_set());
@@ -696,10 +701,15 @@ mod tests {
             json!([{"at_ms": 900, "kind": "loop", "label": null, "index": null}]),
             json!([{"at_ms": 900, "kind": "loop", "label": null, "index": null, "end_ms": 800}]),
         ] {
-            let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100, "seen": seen})).await;
-            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{seen}");
-            let res = post(&gw, "sha256:aa", json!({"op": "undo", "seen": seen})).await;
-            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{seen}");
+            for res in [
+                post_cue(&gw, json!({"op": "memory", "at_ms": 3100, "seen": seen})).await,
+                post(&gw, "sha256:aa", json!({"op": "undo", "seen": seen})).await,
+            ] {
+                assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{seen}");
+                let reply = body_json(res).await;
+                assert_eq!(reply["reason"], "stale_page", "{seen}");
+                assert!(reply["error"].is_string(), "{seen}");
+            }
         }
         assert!(sent.lock().unwrap().is_empty());
     }

@@ -259,8 +259,10 @@ fn hot_slot(cue: &IndexedCue) -> Option<music_facts::HotSlot> {
 /// holds one: a later assertion replaces an earlier one in the same slot.
 ///
 /// A loop (`loop_beats`) is a `CueKind::Loop` as long as its beats are on `grid`, so it
-/// follows them through every grid edit (#250); its start is clamped like any cue's and its
-/// length kept (ADR-059 §3). A hot loop keeps its slot as its index, a memory loop has none.
+/// follows them through every grid edit (#250). Its start is clamped at 0 ms like any cue's,
+/// and its end stays on its end beat: the length runs from the clamped start to the end beat
+/// (none left when the whole loop lies before the track). A hot loop keeps its slot as its
+/// index, a memory loop has none.
 fn user_cues_on(
     provenance: &[(MusicValue, music_facts::FactSource)],
     grid: &music_primitives::BeatGrid,
@@ -282,10 +284,11 @@ fn user_cues_on(
             continue;
         }
         let start = i64::from(*beat);
+        let at = ms(start).max(0);
         let (kind, index) = match loop_beats {
             None => (kind.clone(), *index),
             Some(n) => {
-                let length = ms(start + i64::from(n.get())) - ms(start);
+                let length = ms(start + i64::from(n.get())) - at;
                 (
                     music_facts::CueKind::Loop {
                         length_ms: u32::try_from(length.max(0)).unwrap_or(u32::MAX),
@@ -295,7 +298,7 @@ fn user_cues_on(
             }
         };
         let cue = IndexedCue {
-            position_ms: u32::try_from(ms(start).max(0)).unwrap_or(u32::MAX),
+            position_ms: u32::try_from(at).unwrap_or(u32::MAX),
             kind,
             label: label.clone(),
             index,
@@ -5671,6 +5674,45 @@ mod tests {
             track.plan_user_cue(loop_edit(None, 3_100), 3_100, vec![]),
             Err(ProtocolError::CueChanged { .. })
         ));
+    }
+
+    /// A loop's length is a `u16` of beats: one beat more is refused, nothing written.
+    #[test]
+    fn a_loop_longer_than_u16_max_beats_is_refused() {
+        let track = reloaded(&hot_cue_log()); // beat 0 at 100 ms, 500 ms a beat
+        let beat_ms = |n: u32| 100 + n * 500;
+        assert!(matches!(
+            track.plan_user_cue(
+                loop_edit(None, beat_ms(u32::from(u16::MAX) + 1)),
+                100,
+                track.shown_cues()
+            ),
+            Err(ProtocolError::InvalidFact { .. })
+        ));
+        let longest = track
+            .plan_user_cue(
+                loop_edit(None, beat_ms(u32::from(u16::MAX))),
+                100,
+                track.shown_cues(),
+            )
+            .unwrap();
+        assert!(matches!(
+            longest.assert.as_slice(),
+            [MusicValue::CueOnBeat { loop_beats: Some(n), .. }] if n.get() == u16::MAX
+        ));
+    }
+
+    /// A grid edit that puts a loop's start before the track clamps the start at 0 ms and keeps
+    /// its end on its end beat; a loop wholly before the track has no length left.
+    #[test]
+    fn a_loop_whose_start_moves_before_the_track_keeps_its_end_beat() {
+        let mut log = hot_cue_log();
+        edit_cues(&mut log, loop_edit(None, 2_600), 600).unwrap(); // beats 1 to 5
+        let mut early = log.clone();
+        edit_to(&mut early, -900); // beat 1 at -400 ms, beat 5 at 1 600 ms
+        assert_eq!(shown_of(&early).last(), Some(&looped(0, 1_600, None)));
+        edit_to(&mut log, -2_900); // beat 5 at -400 ms too
+        assert_eq!(shown_of(&log).last(), Some(&looped(0, 0, None)));
     }
 
     /// A loop is on beats (ADR-067 §3): a nudge moves it whole, a tempo edit changes its

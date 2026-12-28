@@ -565,6 +565,7 @@ export function gridRefusal(e, effect) {
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",
     empty_loop: EMPTY_LOOP,
+    stale_page: "Reload the page: it was opened before loops",
   };
   return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
 }

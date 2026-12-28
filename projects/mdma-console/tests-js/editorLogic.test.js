@@ -628,6 +628,8 @@ Deno.test("a loop's words: what it is called, and why it was refused (a selectio
   eq([gridRefusal({ body: { reason: "empty_loop" } }, { cueEdit: "memory", loop }), gridRefusal({ body: { reason: "empty_loop" } }, { cue: "C", loop })], [EMPTY_LOOP, EMPTY_LOOP]);
   eq(EMPTY_LOOP, "A loop needs at least one beat");
   eq(gridRefusal({ body: { reason: "no_grid" } }, { cue: "C", loop }), "No beat grid to set a cue on");
+  // A page from before loops echoes a loop without its end: the node refuses it as stale.
+  for (const effect of [{ cueEdit: "memory" }, { grid: "undo" }]) eq(gridRefusal({ body: { reason: "stale_page" } }, effect), "Reload the page: it was opened before loops");
 });
 
 Deno.test("loops: a memory loop (no pad) is visited by H and L like a memory cue; a hot loop (a pad) is jumped to by its letter and says it", () => {
