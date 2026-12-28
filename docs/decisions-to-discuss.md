@@ -13,3 +13,5 @@ Joakim (Ludwig 1484): go with the recommended options overnight; discuss these a
 5. **#237 hand check for you:** on stage2's Recordings page, press the new Play on a recording, unmuted: it should sound from the node, the bar says "Playing recording · Back to <track>", and at its end your track comes back. Devops checked everything but the browser and the sound.
 
 6. **Your stage2 queue:** 19 entries, the same first ones as before tonight's tests, but "Whale vs. Elephant - Lighthouse" (7b7a203e8575) is in it twice in a row. The tests' restores only used `queue next` for the current track, and the counts matched each time, so I think it was there before; I can't prove it. Worth a glance.
+
+7. **Recordings on utsikt (#262 S5.6) is on stage2.** Changes you'll see: Preset and Level are rows of buttons (utsikt has no `select` yet; an ask to utsikt is drafted in docs/design/262-log.md), the cover is a labelled file field, and the edit form stays open after setting a cover. "Play on this device" is gone (#237 slice 3): listen-along plays recordings now. Worth a look: edit a title, set a cover, export with progress, Play on the node.
