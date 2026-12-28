@@ -135,3 +135,9 @@ Deployed playback, audio, gateway, console and the CLI. 15 recordings, 29 parts,
 - `/api/player` answers `"now":{"recording":"…"}` (no `recording` row until slice 2).
 
 Notes for later: "Preloading part 1" is logged three times for one recording (after the load, after it completes, and after a seek); harmless, maybe a repeat open. A playback restart drops the current track (the queue survives), and an audio restart loses the speaker (#291).
+
+## Slice 2 on stage2 (2026-12-28, develop 984b44b7)
+
+Console deployed. `POST /api/preview {"recording":"3447b40a…"}` answered 200 with `now: {"recording":…}`, the recordings row, `recording_error: null` and `preview.back_to` the held track; the console logged "PreviewRecording sent". A seek to near the end through `/api/seek` with the recording as the expected item ended the preview ("Preview finished"), and the held track came back as it was (paused). The refusals answered 400 (both; a recording with `from_ms`), 422 (a malformed id) and 404 (an unknown id), and nothing reached playback. Not checked by devops: the browser (the Play button, the bar's text) and the sound, which need Joakim's hands (the node is muted).
+
+Note: an empty body answers 400 "no hashes given"; "give a hash or a recording" would say it better.
