@@ -79,9 +79,22 @@ const advised = (words, e) => (!isDown(e) ? words : (/[.!?]$/.test(words) ? word
  * didn't answer or can't for now (503, 504), never after a refusal or a fault that lasts (500, 502).
  * @param {Failure | null | undefined} e
  */
-export function reason(e) {
+export const reason = (e) => advised(classWords(e), e);
+
+/** Why a request failed by the wording of its class first, without the advice. @param {Failure | null | undefined} e */
+function classWords(e) {
   const kind = classify(e);
-  return advised(WORDING[kind] || nodeSaid(e) || FALLBACK[kind] || (e && e.message) || "Something went wrong.", e);
+  return WORDING[kind] || nodeSaid(e) || FALLBACK[kind] || (e && e.message) || "Something went wrong.";
+}
+
+/**
+ * What the node said about the failure in its own words, else the wording of its class (never the client's
+ * "offline"), without the advice to try again: for a caller that tries again by itself.
+ * @param {Failure | null | undefined} e
+ */
+export function plainNodeWords(e) {
+  const said = isNetwork(e) ? null : nodeSaid(e);
+  return said || classWords(e);
 }
 
 /**
@@ -89,10 +102,7 @@ export function reason(e) {
  * "offline"), with the advice to try again as `reason` gives it.
  * @param {Failure | null | undefined} e
  */
-export function nodeWords(e) {
-  const said = isNetwork(e) ? null : nodeSaid(e);
-  return said ? advised(said, e) : reason(e);
-}
+export const nodeWords = (e) => advised(plainNodeWords(e), e);
 
 /**
  * The parsed body of an answer's `text`: "" is null, JSON is parsed. Text that is no JSON is the body

@@ -224,7 +224,7 @@ Deno.test("a listen answer that never comes is given up after LISTEN_TIMEOUT_MS:
   assertEquals(giveUp.length, 1);
   giveUp[0].fn();
   await settle();
-  assertEquals(note.textContent, "Couldn't load that recording: the node took too long to answer (trying again)");
+  assertEquals(note.textContent, "The node did not answer. (trying again)");
   answers.set("GET " + listenOf(id), twoParts(id));
   await tick({ recording: id }, 12_000);
   assertEquals([asked.length, note.textContent, holding(partOf(id, 0)).length], [2, "", 1]);

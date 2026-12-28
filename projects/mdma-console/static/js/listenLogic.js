@@ -37,6 +37,7 @@
 //     listen answer, asked for once (resolve) before it can load. A recording the listen route refuses
 //     is refused in the route's words.
 import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync, isRecordingRef } from "./logic.js";
+import { isNetwork, nodeSaid, plainNodeWords } from "./errors.js";
 
 /**
  * @typedef {import("./logic.js").NodeClock} NodeClock
@@ -365,21 +366,23 @@ export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, r
 export const resolved = (f, item, answer) => (f.resolving === item ? { ...f, resolving: null, trouble: null, source: { item, parts: answer.parts } } : f);
 
 /**
- * Asking for recording `item`'s listen answer failed with `status` (0: no answer) and the node's words
- * (`words`: null when it said none). A 404 is a recording that can't be heard: refused, in the route's
+ * Asking for recording `item`'s listen answer failed with `e` (core.js's ApiError: status 0 when no
+ * answer came, or it was given up). A 404 is a recording that can't be heard: refused, in the route's
  * own words. Anything passing is asked again at the next update (one try per store event), and the
- * toggle says why it is not heard meanwhile (`trouble`), never an empty note.
+ * toggle says why it is not heard meanwhile (`trouble`), never an empty note: the node's words, else
+ * the console's for a lost connection (errors.js) or the HTTP status (errorText).
  * @param {Follower} f
  * @param {string} item
- * @param {{ status: number, words: string | null }} failed
+ * @param {import("./errors.js").Failure} e
  * @returns {Follower}
  */
-export function unresolved(f, item, { status, words }) {
+export function unresolved(f, item, e) {
   if (f.resolving !== item) return f;
   const asked = { ...f, resolving: null };
-  if (status === 404) return refuse(asked, item, words || errorText({ status, recording: true }));
-  const why = words || (status ? "HTTP " + status : "the node did not answer");
-  return { ...asked, trouble: { item, notice: CANT_LOAD_RECORDING + ": " + why + " (trying again)" } };
+  const said = isNetwork(e) ? null : nodeSaid(e);
+  if (e.status === 404) return refuse(asked, item, said || errorText({ status: 404, recording: true }));
+  const why = said ? CANT_LOAD_RECORDING + ": " + said : isNetwork(e) ? plainNodeWords(e) : errorText({ status: e.status, recording: true });
+  return { ...asked, trouble: { item, notice: why + " (trying again)" } };
 }
 
 /* ------------------------------------------------------------ one follower per browser */

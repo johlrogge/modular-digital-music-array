@@ -868,7 +868,7 @@ Deno.test("a recording: an answer the follower no longer waits for (it started o
   const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
   const over = restart(asked);
   eq(resolved(over, REC, ANSWER), over);
-  eq(unresolved(over, REC, { status: 404, words: "gone" }), over);
+  eq(unresolved(over, REC, { status: 404, body: { error: "gone" } }), over);
 });
 
 Deno.test("a recording: the element follows the node's global position, across the join of two parts, with no seek", () => {
@@ -898,12 +898,12 @@ Deno.test("a recording: the node goes back to the track: the element loads the t
 Deno.test("a recording the listen route refuses: its own words, not tried again until the node plays another", () => {
   const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
   const words = "the audio of that recording is not on the node";
-  const f = unresolved(asked, REC, { status: 404, words });
+  const f = unresolved(asked, REC, { status: 404, body: { error: words } });
   eq([f.resolving, f.refused], [null, { item: REC, notice: words }]);
   eq(view("on", f, recording()).note, words);
   eq(tick(f, recording(60_000), element(0, { item: null, paused: true }), T + 1000).action, { type: "none" });
   // A 404 without words says what it is about: a recording, never "that track's file".
-  eq(unresolved(asked, REC, { status: 404, words: null }).refused.notice, "That recording's file is gone from the node");
+  eq(unresolved(asked, REC, { status: 404, body: null }).refused.notice, "That recording's file is gone from the node");
   // The node goes back to the track: that plays.
   eq(tick(f, node(42_000), element(0, { item: null, paused: true }), T + 2000).action.type, "load");
 });
@@ -911,7 +911,7 @@ Deno.test("a recording the listen route refuses: its own words, not tried again 
 Deno.test("a recording whose listen answer failed in passing is asked for again at the next update", () => {
   const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
   for (const status of [0, 503, 500]) {
-    const f = unresolved(asked, REC, { status, words: "the library: timed out" });
+    const f = unresolved(asked, REC, { status, body: { error: "the library: timed out" } });
     eq([f.resolving, f.refused], [null, null]);
     eq(tick(f, recording(60_000), element(0, { item: null, paused: true }), T + 1000).action.type, "resolve");
   }
@@ -919,10 +919,11 @@ Deno.test("a recording whose listen answer failed in passing is asked for again 
 
 Deno.test("a recording whose listen answer fails in passing says why beside the toggle while it lasts, and the note goes once the answer comes", () => {
   const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
-  const timedOut = unresolved(asked, REC, { status: 503, words: "the library: timed out" });
+  const timedOut = unresolved(asked, REC, { status: 503, body: { error: "the library: timed out" } });
   eq(view("on", timedOut, recording()).note, CANT_LOAD_RECORDING + ": the library: timed out (trying again)");
-  eq(view("on", unresolved(asked, REC, { status: 0, words: null }), recording()).note, "Couldn't load that recording: the node did not answer (trying again)");
-  eq(view("on", unresolved(asked, REC, { status: 502, words: null }), recording()).note, "Couldn't load that recording: HTTP 502 (trying again)");
+  // No words of the node's: the console's wording of a lost connection (errors.js), or errorText's of the status.
+  eq(view("on", unresolved(asked, REC, { status: 0, body: { error: "offline" } }), recording()).note, "The node did not answer. (trying again)");
+  eq(view("on", unresolved(asked, REC, { status: 502, body: null }), recording()).note, "Couldn't load that recording (HTTP 502) (trying again)");
   // Only about that recording: the node back on the track shows no note.
   eq(view("on", timedOut, node()).note, "");
   // Asked again (one try per store event), and this time it answers: the note goes.

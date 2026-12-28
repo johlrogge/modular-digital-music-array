@@ -15,7 +15,6 @@
 // Importing it does nothing; init() wires the page.
 import { api, on, store } from "./core.js";
 import { $$ } from "./dom.js";
-import { isNetwork, nodeSaid } from "./errors.js";
 import { gaplessChain } from "./gaplessChain.js";
 import { isRecordingRef } from "./logic.js";
 import { browserStorage, pref } from "./storage.js";
@@ -110,8 +109,7 @@ async function resolve(a) {
   try {
     answer = await api(listenOf(a.recording), { signal: give.signal });
   } catch (e) {
-    const words = give.signal.aborted ? "the node took too long to answer" : isNetwork(e) ? null : nodeSaid(e);
-    follower = unresolved(follower, a.item, { status: e && typeof e.status === "number" ? e.status : 0, words });
+    follower = unresolved(follower, a.item, e); // given up: a network failure, as no answer
     return draw();
   } finally {
     clearTimeout(timer);
