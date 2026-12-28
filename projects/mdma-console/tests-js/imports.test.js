@@ -149,7 +149,9 @@ const MAKING = /createElement(?:NS)?|\b(?:inner|outer)HTML\b|insertAdjacentHTML|
 
 /** The functions, by file, that may make an element or write markup (`what`, as MAKING reports it), and why. */
 const MAKERS = [
-  { file: "pageRoots.ts", fn: "emptyHost", what: "createElementNS", why: "the one place a root's host is made, or the box of a part made elsewhere (mountPage's hosts too)" },
+  { file: "pageRoots.ts", fn: "emptyHost", what: "createElement", why: "the one place a root's host is made, or the box of a part made elsewhere: an HTML one" },
+  { file: "pageRoots.ts", fn: "emptyHost", what: "createElementNS", why: "the same, in its parent's namespace (mountPage's hosts, the deck's timeline)" },
+  { file: "pageRoots.ts", fn: "MakingDocument", what: "createElement", why: "a type, not code: the document emptyHost makes its HTML hosts in" },
   { file: "host.js", fn: "h", what: "createElement", why: "host v1's h: the DOM a plugin builds through its host (ADR-049)" },
   { file: "clipboard.js", fn: "copyText", what: "createElement", why: "the copy fallback's textarea, off screen and removed at once" },
   { file: "dom.js", fn: "icon", what: "createElementNS", why: "the sprite icons of the template-painted shell (#287)" },
@@ -161,8 +163,8 @@ const MAKERS = [
 /** What core.js must not export: the DOM builder and the pieces that moved to their own modules (#262 S5.8, S5.10). */
 const NOT_IN_CORE = ["h", "fill", "icon", "toast", "askText", "route"];
 
-/** A top-level declaration at column 0: its name, "default" for an `export default` without one. */
-const DECLARED = /^(?:export\s+)?(default\s+)?(?:async\s+)?(?:function\b\*?\s*(\w*)|class\s+(\w+)|(?:const|let|var)\s+(\w+))?/;
+/** A top-level declaration at column 0 (a function, class, const, type or interface): its name, "default" for an `export default` without one. */
+const DECLARED = /^(?:export\s+)?(default\s+)?(?:async\s+)?(?:function\b\*?\s*(\w*)|class\s+(\w+)|(?:const|let|var|type|interface)\s+(\w+))?/;
 
 /**
  * Each place in `src` (file `file`) that makes an element or writes markup: `what` it uses, in `fn`, the
@@ -287,6 +289,11 @@ Deno.test("the check names a maker by where it is: a class, an export default, m
     { file: "art.js", fn: "icon", what: "createElementNS", why: "w" },
   ];
   assertEquals([unlisted(found, listed).length, stale(found, listed).map((m) => m.fn)], [7, ["setCover", "icon"]]);
+});
+
+Deno.test("the check names a type or an interface that mentions a maker by its own name, never the function before it", () => {
+  const src = "export function emptyHost() {\n  return 1;\n}\nexport type Doc = { createElement(tag: string): El };\ninterface Made {\n  make: Document[\"createElement\"];\n}";
+  assertEquals(makersIn("pageRoots.ts", src).map((f) => f.fn), ["Doc", "Made"]);
 });
 
 Deno.test("an entry allows only what it names: a listed function that starts writing markup is caught", () => {
