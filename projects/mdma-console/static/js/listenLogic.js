@@ -7,7 +7,7 @@
 //
 // One step, reconcile(), compares what the node plays (the player snapshot, through the follower's own
 // node clock from logic.js) with what the element does, and answers ONE action:
-// load | seek | play | pause | none.
+// load | join | seek | play | pause | none.
 //
 //   - Nothing to follow (the node is idle, paused, or its position not
 //     advancing): pause, don't guess.
@@ -36,6 +36,10 @@
 //   - An item is its parts (gaplessChain.js): a track is its file; a recording's parts come from its
 //     listen answer, asked for once (resolve) before it can load. A recording the listen route refuses
 //     is refused in the route's words.
+//   - The next track (#295, ADR-064 S3): in the last NEXT_WINDOW_MS of a track, queue[0] is offered to
+//     the chain (nextOf), which loads it ahead and starts it at the track's end. When the node switches
+//     to the track the chain follows into, that is a join (no load, no request to time); anything else
+//     is the normal load.
 import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync, isRecordingRef } from "./logic.js";
 import { isNetwork, nodeSaid, plainNodeWords } from "./errors.js";
 
@@ -50,8 +54,10 @@ import { isNetwork, nodeSaid, plainNodeWords } from "./errors.js";
  *   offline?: boolean,
  *   output?: string | null,
  *   position?: Position | null,
+ *   queue?: string[],
+ *   preview?: unknown,
  * }} Snapshot
- * @typedef {{ item: string | null, ms: number, paused: boolean, ended: boolean, waiting: boolean }} Observation
+ * @typedef {{ item: string | null, ms: number, paused: boolean, ended: boolean, waiting: boolean, next?: string | null }} Observation `next`: the item the chain follows into (gaplessChain's `following`)
  * @typedef {{ item: string, notice: string }} Refusal
  * @typedef {import("./gaplessChain.js").Part} Part
  * @typedef {{ item: string, parts: Part[] }} Source a recording's parts, as its listen answer gave them
@@ -72,6 +78,7 @@ import { isNetwork, nodeSaid, plainNodeWords } from "./errors.js";
  *   claimed: { at: number, tab: string } | null,
  * }} Follower
  * @typedef {{ type: "load", item: string, parts: Part[], atMs: number, play: boolean }
+ *   | { type: "join", item: string, parts: Part[], atMs: number, play: boolean }
  *   | { type: "resolve", item: string, recording: string }
  *   | { type: "seek", atMs: number }
  *   | { type: "play", atMs: number | null }
@@ -116,6 +123,8 @@ export const BACKOFF_MS = 10000;
 export const LISTEN_TIMEOUT_MS = 10000;
 /** A request with no `playing` after this long (ms) no longer holds the drift rule back. */
 export const REQUEST_TIMEOUT_MS = 5000;
+/** How long (ms) before the node's track ends the track queued next is loaded ahead (ADR-064 S3). */
+export const NEXT_WINDOW_MS = 20000;
 
 /** The address the element plays: the file as stored (format=original is the route's default). @param {string} hash */
 export const sourceOf = (hash) => "/export/" + encodeURIComponent(hash);
@@ -134,6 +143,27 @@ export function partsOf(player, source) {
   if (!player.now) return null;
   if (isRecordingRef(player.ref)) return source && source.item === player.now ? source.parts : null;
   return [{ url: sourceOf(player.now), duration_ms: null }];
+}
+
+/**
+ * The track the node plays after this one, for the chain to load ahead and start at its end: queue[0],
+ * in the last NEXT_WINDOW_MS of a track by the node's clock, else null. Not while a preview or a
+ * recording plays (the node goes back to the held track then, not on), not with the length unknown,
+ * and not for the same track again (the node does not switch items then: it starts it over).
+ * @param {Snapshot} player
+ * @param {NodeClock} clock the follower's
+ * @param {number} now
+ * @returns {import("./gaplessChain.js").Next | null}
+ */
+export function nextOf(player, clock, now) {
+  const next = player.queue && player.queue[0];
+  const pos = player.position;
+  if (player.state === "idle" || !player.now || !next || next === player.now || player.preview || isRecordingRef(player.ref)) return null;
+  if (!pos || pos.hash !== player.now || pos.duration_ms == null || clock.hash !== player.now) return null;
+  const at = clockMs(clock, now);
+  if (at === null || pos.duration_ms - at > NEXT_WINDOW_MS) return null;
+  const parts = /** @type {Part[]} */ (partsOf({ now: next, ref: next }, null));
+  return { key: next, part: parts[0], at: pos.duration_ms };
 }
 
 /** Nothing measured, nothing requested, no position known. @returns {Follower} */
@@ -260,6 +290,13 @@ export function decide({ follower: f, seen }, element, player, now) {
 
   if (element.item !== item) {
     const parts = partsOf(player, f.source);
+    const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
+    // The track the chain follows into (it starts it at the track's end by itself): until the node's
+    // position on it comes, the chain plays on; then it is joined, without a reload or a request to time.
+    if (parts && element.next === item && !f.blocked) {
+      if (nodeMs === null) return { follower: f, action: NONE };
+      return { follower: { ...fresh, requestedAt: null }, action: { type: "join", item, parts, atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing } };
+    }
     // A recording's parts are asked for once, as soon as it is audible (also before its position, or a
     // press, comes); the element stops meanwhile. A passing failure asks again at the next update.
     if (!parts) {
@@ -268,7 +305,6 @@ export function decide({ follower: f, seen }, element, player, now) {
     }
     // Where the new item is not known yet (its position has not come): the old one must not play on.
     if (nodeMs === null) return { follower: f, action: stopped(element) };
-    const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
     // A browser that refused: nothing is loaded until the press, which loads and plays inside the gesture.
     if (f.blocked) return { follower: f, action: stopped(element) };
     return {

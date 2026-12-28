@@ -342,3 +342,118 @@ Deno.test("chain: playing and seeked are passed on from the playing element only
   chain.volume = 0.4;
   same([made[0].volume, made[1].volume, chain.volume], [0.4, 0.4, 0.4]);
 });
+
+/* ------------------------------------------------------------ the next track (#295) */
+
+// Listen along offers the chain the track the node plays next (listenLogic's nextOf, in the last
+// NEXT_WINDOW_MS of the track); the chain loads it into the spare, starts it where the track ends, and
+// plays on into it at the node's switch (join), without a reload.
+const A = { url: "/export/a", duration_ms: null };
+const B = { url: "/export/b", duration_ms: null };
+const C = { url: "/export/c", duration_ms: null };
+const AT = 300_000; // the node's length of track A
+const after = (key, part) => ({ key, part, at: AT });
+
+/** A plays at 280 s (20 s left), with metadata, playing. */
+function playingA() {
+  const r = rig();
+  r.chain.load([A], 280_000);
+  r.made[0].meta();
+  r.chain.play();
+  return r;
+}
+
+Deno.test("chain: the next track is loaded into the spare as soon as it is offered, and its start is timed at the track's end", () => {
+  const { chain, made, clock } = playingA();
+  chain.follow(after("b", B));
+  same([made[1].getAttribute("src"), made[1].paused, chain.following], [B.url, true, "b"]);
+  same(clock.pending(), [20_000 - HANDOFF_LEAD_MS]);
+  // Offered again on the next step: nothing is loaded twice.
+  made[1].meta();
+  chain.follow(after("b", B));
+  same([made[1].readyState, made[1].getAttribute("src")], [4, B.url]);
+});
+
+Deno.test("chain: the track's end starts the next one, and the node's switch is joined without a reload", () => {
+  const { chain, made, clock } = playingA();
+  chain.follow(after("b", B));
+  made[1].meta();
+  clock.advance(20_000 - HANDOFF_LEAD_MS);
+  same([made[1].paused, made[1].plays, chain.src, chain.ms], [false, 1, B.url, AT]);
+  made[1].at(0.4);
+  // The node switched to B: the chain is B's now, at B's own position, the same element playing on.
+  chain.join([B], 400 + 150);
+  same([chain.src, made[1].plays, made[1].currentTime, chain.ms, chain.following], [B.url, 1, 0.4, 400, null]);
+  // A's tail plays out and is let go of; B is unbounded again, nothing more to load.
+  made[0].end();
+  same([made[0].getAttribute("src"), chain.paused, clock.pending()], [null, false, []]);
+});
+
+Deno.test("chain: a switch before the track ends (Skip, or a browser behind) moves to the spare at the node's position and stops the rest of the track", () => {
+  const { chain, made, clock } = playingA();
+  chain.follow(after("b", B));
+  made[1].meta();
+  made[0].at(290);
+  chain.join([B], 600);
+  same([chain.src, made[1].paused, made[1].plays, made[1].currentTime], [B.url, false, 1, 0.6]);
+  same([made[0].getAttribute("src"), made[0].paused, clock.pending(), chain.ms], [null, true, [], 600]);
+});
+
+Deno.test("chain: a switch while paused moves to the spare, paused", () => {
+  const { chain, made } = playingA();
+  chain.follow(after("b", B));
+  made[1].meta();
+  chain.pause();
+  chain.join([B], 0);
+  same([chain.src, chain.paused, made[1].plays], [B.url, true, 0]);
+});
+
+Deno.test("chain: another next track replaces the one in the spare; none lets it go and A is unbounded again", () => {
+  const { chain, made, clock } = playingA();
+  chain.follow(after("b", B));
+  chain.follow(after("c", C));
+  same([made[1].getAttribute("src"), chain.following, clock.pending()], [C.url, "c", [20_000 - HANDOFF_LEAD_MS]]);
+  chain.follow(null);
+  same([made[1].getAttribute("src"), chain.following, clock.pending()], [null, null, []]);
+  made[0].end();
+  same(chain.ended, true);
+});
+
+Deno.test("chain: a load of another item drops the next track, and a join with nothing followed is a load", () => {
+  const { chain, made } = playingA();
+  chain.follow(after("b", B));
+  chain.load([C], 5_000);
+  same([chain.src, made[1].getAttribute("src"), chain.following], [C.url, null, null]);
+  chain.join([B], 1_000);
+  made[0].meta();
+  same([chain.src, made[0].currentTime, made[1].getAttribute("src")], [B.url, 1, null]);
+});
+
+Deno.test("chain: once the next track plays, another offer is not taken: the node's switch decides", () => {
+  const { chain, made, clock } = playingA();
+  chain.follow(after("b", B));
+  clock.advance(20_000);
+  chain.follow(after("c", C));
+  chain.follow(null);
+  same([chain.src, chain.following, made[1].paused], [B.url, "b", false]);
+});
+
+Deno.test("chain: a next track that failed to load ahead is loaded at the track's end", () => {
+  const { chain, made } = playingA();
+  chain.follow(after("b", B));
+  made[1].fire("error");
+  same(made[1].getAttribute("src"), null);
+  made[0].end();
+  same([chain.src, chain.paused, chain.ms], [B.url, false, AT]);
+});
+
+Deno.test("chain: a recording's parts are untouched by the next track: it comes after the last part", () => {
+  const { chain, made } = rig();
+  chain.load(PARTS, 0);
+  made[0].meta();
+  chain.play();
+  made[0].at(50); // part 1 goes into the spare, as without a next track
+  same(made[1].getAttribute("src"), PARTS[1].url);
+  chain.follow({ key: "b", part: B, at: 100_000 });
+  same([made[1].getAttribute("src"), chain.following], [PARTS[1].url, "b"]);
+});

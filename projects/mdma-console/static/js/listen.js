@@ -1,7 +1,8 @@
 // Listen along on this device (ADR-064): the node always plays; this browser can ALSO play what the node
 // plays, following its transport. Everything it decides is in listenLogic.js (reconcile, with its own
 // instance of the node clock of logic.js); this file owns the gapless chain the item plays through
-// (gaplessChain.js: a track is one part, a recording the parts of its listen answer, asked for here),
+// (gaplessChain.js: a track is one part, a recording the parts of its listen answer, asked for here;
+// near a track's end the chain is offered the track queued next, listenLogic's nextOf),
 // the "Listen on this device" toggles (player bar and full player), the local volume, and remembers
 // on/off per device (localStorage). It never sends a playback command.
 //
@@ -19,7 +20,7 @@ import { gaplessChain } from "./gaplessChain.js";
 import { isRecordingRef } from "./logic.js";
 import { browserStorage, pref } from "./storage.js";
 import {
-  watch, decide, started, blocked, refuse, resolved, unresolved, initial, view, failure, formatOf, sounds, listenOf, LISTEN_TIMEOUT_MS,
+  watch, decide, nextOf, started, blocked, refuse, resolved, unresolved, initial, view, failure, formatOf, sounds, listenOf, LISTEN_TIMEOUT_MS,
   onPress, onHear, onLeave, onRestore, MEDIA_ERR_NETWORK,
 } from "./listenLogic.js";
 
@@ -53,6 +54,7 @@ const observe = () => ({
   paused: chain.paused,
   ended: chain.ended,
   waiting: !chain.paused && chain.readyState < HAVE_FUTURE_DATA,
+  next: chain.following,
 });
 
 /**
@@ -69,6 +71,8 @@ function step(tick = false) {
       const r = decide(watched, observe(), store.player, t);
       follower = r.follower;
       apply(r.action);
+      // The track queued next, loaded ahead while the chain holds what the node plays (#295).
+      chain.follow(item === store.player.now ? nextOf(store.player, follower.clock, t) : null);
     }
   }
   draw();
@@ -84,6 +88,12 @@ function apply(a) {
       // A new source replaces the old one by itself (the element drops its decoder and buffer).
       item = a.item;
       chain.load(a.parts, a.atMs);
+      if (a.play) play();
+      return;
+    case "join":
+      // The node switched to the track the chain follows into: it plays on, no reload.
+      item = a.item;
+      chain.join(a.parts, a.atMs);
       if (a.play) play();
       return;
     case "seek":

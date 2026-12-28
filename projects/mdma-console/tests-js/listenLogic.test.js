@@ -16,6 +16,8 @@ import {
   sourceOf,
   listenOf,
   partsOf,
+  nextOf,
+  NEXT_WINDOW_MS,
   failure,
   errorText,
   formatOf,
@@ -955,4 +957,52 @@ Deno.test("a part of a recording that is gone says recording, a track's file say
   eq(errorText({ status: 404, recording: true }), "That recording's file is gone from the node");
   eq(errorText({ code: MEDIA_ERR_NETWORK, recording: true }), "Lost the connection while loading that recording");
   eq(failure({ code: MEDIA_ERR_SRC_NOT_SUPPORTED, reached: true, status: 404 }), { refuse: "That track's file is gone from the node" });
+});
+
+/* ------------------------------------------------------------ the next track (#295, ADR-064 S3) */
+
+const LENGTH = 300_000; // A's length, as the node says it
+/** The node plays A at `ms` of LENGTH, with B then PV queued. */
+const ending = (ms, over = {}) => node(ms, { position: { hash: A, position_ms: ms, duration_ms: LENGTH }, queue: [B, PV], ...over });
+/** The follower's clock: A at `ms` at time T. */
+const clockOn = (ms, running = true) => clockTick(nodeClock(), pos(ms), T, running);
+const offerB = { key: B, part: { url: "/export/sha256%3Abb", duration_ms: null }, at: LENGTH };
+
+Deno.test("next track: queue[0] is offered in the last NEXT_WINDOW_MS of the track, by the node's clock, as one part from where the track ends", () => {
+  eq(NEXT_WINDOW_MS, 20_000);
+  eq(nextOf(ending(279_000), clockOn(279_000), T), null);
+  eq(nextOf(ending(279_000), clockOn(279_000), T + 1000), offerB); // the clock runs on into the window
+  eq(nextOf(ending(299_000), clockOn(299_000), T), offerB);
+  eq(nextOf(ending(290_000, { state: "paused" }), clockOn(290_000, false), T + 5000), offerB); // paused in the window: kept
+});
+
+Deno.test("next track: none for a preview or a recording (the node goes back, not on), an empty queue, an unknown length, the same track again, idle, or another item's clock", () => {
+  const at = (over) => nextOf(ending(290_000, over), clockOn(290_000), T);
+  eq(at({ preview: { back_to: PV, back_at_ms: 1000 } }), null);
+  eq(nextOf(recording(80_000, { queue: [B] }), clockTick(nodeClock(), pos(80_000, REC), T, true), T), null);
+  eq(at({ queue: [] }), null);
+  eq(at({ queue: undefined }), null);
+  eq(at({ position: { hash: A, position_ms: 290_000, duration_ms: null } }), null);
+  eq(at({ queue: [A, B] }), null);
+  eq(at({ state: "idle" }), null);
+  eq(nextOf(ending(290_000), clockTick(nodeClock(), pos(290_000, PV), T, true), T), null);
+});
+
+Deno.test("next track: the node switched to the track the chain follows into: a join, no load, and no request to time", () => {
+  const onB = node(400, { now: B, position: pos(400, B) });
+  const r = tick(following({}, 299_000), onB, element(299_900, { next: B }), T + 1000);
+  eq(r.action, { type: "join", item: B, parts: track(B), atMs: 400 + L, play: true });
+  eq([r.follower.requestedAt, r.follower.drifts, r.follower.refused], [null, [], null]);
+  // Paused on the node: joined where it stands, paused.
+  const paused = tick(following({}, 299_000), node(400, { now: B, state: "paused", position: pos(400, B) }), element(299_900, { next: B, paused: true }), T + 1000);
+  eq(paused.action, { type: "join", item: B, parts: track(B), atMs: 400, play: false });
+});
+
+Deno.test("next track: before the switch's position comes, the chain plays on (it starts the next track at the end by itself)", () => {
+  eq(look(following({}, 299_000), node(0, { now: B, position: null }), element(299_900, { next: B })).action, { type: "none" });
+});
+
+Deno.test("next track: the node went somewhere else than the track followed: the normal load", () => {
+  const onPV = node(30_000, { now: PV, position: pos(30_000, PV) });
+  eq(tick(following({}, 290_000), onPV, element(290_500, { next: B }), T + 500).action, { type: "load", item: PV, parts: track(PV), atMs: 30_000 + L, play: true });
 });
