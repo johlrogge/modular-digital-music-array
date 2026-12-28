@@ -54,3 +54,7 @@ ADR-059 §7 already compares imports by bar phase, accepting that a beat 1 moved
 - `seen` echoes each cue's `end_ms` too.
 - A hot loop answers `kind: "loop"` with its `index`; a memory loop `kind: "loop"` with `index: null`.
 - `at_ms`/`to_ms` are the selection's start and end beat times (nearest beats).
+
+## Open: an utsikt ask
+
+utsikt views take no wheel event, so the overview strip (`overviewStrip.ts`) listens for the wheel on its own element. An ask to utsikt is due for a non-passive `wheel` event (a handler that may call `preventDefault`): S2 needs it for the zoomed view's scrolling and the pinch zoom.

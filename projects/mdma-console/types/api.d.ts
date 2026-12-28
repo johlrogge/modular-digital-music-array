@@ -79,13 +79,28 @@ export interface ApiWaveformRequest {
   status: "queued" | "complete";
 }
 
-/** One cue of GET /api/tracks/{hash}/timeline (timeline.rs ApiCue). Hot cues have a pad `index` counted from 0 (0 = A). */
+/**
+ * One cue of GET /api/tracks/{hash}/timeline and of a cue edit's answer (timeline.rs ApiCue). Hot cues have a pad `index`
+ * counted from 0 (0 = A). A loop always has `end_ms` (where it ends, after `at_ms`); a loop with an `index` is a hot loop in
+ * that pad, one without is a memory loop (rekordbox's imported loops among them). Point cues have no `end_ms`.
+ */
 export interface ApiCue {
   at_ms: number;
   kind: "memory" | "hot" | "loop";
   label: string | null;
   index: number | null;
+  end_ms?: number;
 }
+
+/**
+ * The body of POST /api/tracks/{hash}/cue (grid.rs; editorLogic editRequest). `at_ms` is where the cue goes (the node takes the
+ * nearest beat); with `to_ms` a memory or hot op saves a loop from `at_ms` to `to_ms` instead of a point cue (refused 422
+ * `{error, reason: "empty_loop"}` when both are on one beat). `seen` echoes the cues shown (409 `cue_changed` when they no longer are).
+ */
+export type ApiCueEdit =
+  | { op: "memory"; at_ms: number; to_ms?: number; seen: ApiCue[] }
+  | { op: "hot"; slot: number; at_ms: number; to_ms?: number; seen: ApiCue[] }
+  | { op: "delete"; target: "beat" | "memory" | { hot: number }; at_ms: number; seen: ApiCue[] };
 
 /** Where a beat grid came from (timeline.rs ApiGridSource). */
 export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";

@@ -119,12 +119,27 @@ export const LINE_STYLE = {
 };
 /** Per kind of cue: the marker's colour; a hot cue's marker sits at the top with its letter, the others at the bottom. */
 export const CUE_COLOUR = { hot: "#ffb020", memory: "#ff4d4d", loop: "#3ddc97" };
+/** The band of a loop, from its start to its end: CUE_COLOUR.loop at a quarter opacity (#rrggbbaa). The overview's band (.tl-loop) is painted with it too. */
+export const LOOP_FILL = CUE_COLOUR.loop + "40";
 
 /** The letter of a hot cue pad (index 0 is A, up to H); null for anything else. @param {number | null | undefined} index */
 export const hotCueLetter = (index) => (typeof index === "number" && Number.isInteger(index) && index >= 0 && index < 8 ? String.fromCharCode(65 + index) : null);
 
-/** What a cue's marker says: a hot cue its letter (a dot when it has no pad), a loop "L", a memory cue nothing. Beside CUE_COLOUR: the overview and the scrolling view mark a cue the same way. @param {import("../../types/api.d.ts").ApiCue} cue */
-export const cueText = (cue) => (cue.kind === "hot" ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
+/** Whether a cue is a hot loop: a loop with a pad (one without is a memory loop). It holds its pad like a hot cue. @param {{ kind: string, index: number | null | undefined }} cue */
+export const isHotLoop = (cue) => cue.kind === "loop" && hotCueLetter(cue.index) !== null;
+
+/**
+ * Whether a cue is a loop with its end (`end_ms`; null and absent alike are none): what draws as a span from `at_ms` to `end_ms`.
+ * @param {{ end_ms?: number | null }} cue
+ * @returns {cue is { end_ms: number }}
+ */
+export const isLoop = (cue) => typeof cue.end_ms === "number";
+
+/** What a cue's marker says: a hot cue its letter (a dot when it has no pad), a hot loop its letter, a memory loop "L", a memory cue nothing. Beside CUE_COLOUR: the overview and the scrolling view mark a cue the same way. @param {Pick<import("../../types/api.d.ts").ApiCue, "kind" | "index">} cue */
+export const cueText = (cue) => (cue.kind === "hot" || isHotLoop(cue) ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
+
+/** Whether a cue's marker sits at the top, where the pads are: a hot cue and a hot loop (a loop with a pad). The rest sit at the bottom. @param {Pick<import("../../types/api.d.ts").ApiCue, "kind" | "index">} cue */
+export const cueOnTop = (cue) => cue.kind === "hot" || isHotLoop(cue);
 /**
  * The left edge (device px) of a line `w` px wide whose true centre is at `x` (not rounded). Every line, whatever its
  * width, is snapped by its centre, so the centre never strays more than half a pixel from where it belongs and lines
@@ -141,11 +156,13 @@ const BEAT_ONE_PX = 4; // css px: the width of the beat 1 marker, wider than any
  * background, the waveform pages (`surface` at `x`), the beat, bar and phrase lines, the cue markers (hot cues
  * with their letter), beat 1 `beatOne` (its own wide line in its own colour, over the grid lines) when it is in
  * the window, the preview playhead `head` when there is one and the cursor, in the colour `cursor`, at `cursorX` (null: out of the window, not drawn).
+ * The selection (`selection`, from `x` to `endX`) is a band in its own (translucent) colour over the waveform and under the lines, and so
+ * is a loop (a cue with a `span`), in LOOP_FILL. A cue's marker is at the top when `top` (a hot cue or loop), else at the bottom.
  * `width` and `height` are device pixels, `dpr` the ratio the css sizes (line widths, markers) scale by; every `x` is in device pixels.
  * @param {any} ctx a 2D context
- * @param {{ width: number, height: number, dpr: number, cursor: string, cursorX: number | null, head?: { x: number, colour: string } | null, beatOne?: { x: number, colour: string } | null, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string }[] }} frame
+ * @param {{ width: number, height: number, dpr: number, cursor: string, cursorX: number | null, head?: { x: number, colour: string } | null, beatOne?: { x: number, colour: string } | null, selection?: { x: number, endX: number, colour: string } | null, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string, top?: boolean, span?: { x: number, endX: number } }[] }} frame
  */
-export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = null, beatOne = null, pages, lines, cues }) {
+export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = null, beatOne = null, selection = null, pages, lines, cues }) {
   const px = (/** @type {number} */ css) => Math.max(1, Math.round(css * dpr));
   /** A full-height line `cssWidth` wide centred on `x`. @param {number} x @param {string} colour @param {number} cssWidth */
   const stripe = (x, colour, cssWidth) => {
@@ -156,14 +173,21 @@ export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = n
   ctx.fillStyle = BG;
   ctx.fillRect(0, 0, width, height);
   for (const { surface, x } of pages) ctx.drawImage(surface, x, 0);
+  /** A full-height band from `x` to `endX`, its edges on whole px. @param {number} x @param {number} endX @param {string} colour */
+  const band = (x, endX, colour) => {
+    ctx.fillStyle = colour;
+    ctx.fillRect(Math.round(x), 0, Math.round(endX) - Math.round(x), height);
+  };
+  for (const { span } of cues) if (span) band(span.x, span.endX, LOOP_FILL);
+  if (selection) band(selection.x, selection.endX, selection.colour);
   for (const { x, kind } of lines) stripe(x, LINE_STYLE[kind].colour, LINE_STYLE[kind].width);
   if (beatOne) stripe(beatOne.x, beatOne.colour, BEAT_ONE_PX);
   const box = px(MARKER_PX);
   ctx.font = px(11) + "px sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  for (const { x, kind, text } of cues) {
-    const top = kind === "hot" ? 0 : height - box;
+  for (const { x, kind, text, top: onTop } of cues) {
+    const top = onTop ? 0 : height - box;
     ctx.fillStyle = CUE_COLOUR[kind];
     const left = lineLeft(x, px(1)); // the cue's own line is snapped like every line; its marker hangs from the line's left edge
     ctx.fillRect(left, 0, px(1), height);
