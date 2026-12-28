@@ -1,6 +1,6 @@
 # #250 slice 3: rekordbox's phrase analysis on the timeline (Ludwig 1702)
 
-Designed by the architect on 2026-12-28. Nothing is built yet. Joakim put it into v0.69.0.
+Designed by the architect on 2026-12-28. **Not built: Joakim dropped it (Ludwig 1713).** "I don't care about rekordbox phrase analysis. I want our beats to line up with rekordbox's. Maybe it is just that we need to pad where we start 32 beat counts from. We have planned to mark the first beat in the first phrase before, and we have planned to push the tail when the next phrase starts a few beats off (typically after a drop or intro)." For the user's own sections he chose MDMA's blocks, section starts plus every 16 bars inside a section, and jumps that follow those lines. That is designed separately; the rekordbox design below is kept for the record.
 
 ## What rekordbox stores
 - A `PSSI` tag in each track's `.EXT` file on the stick. The XML carries nothing, so this is stick-only.
