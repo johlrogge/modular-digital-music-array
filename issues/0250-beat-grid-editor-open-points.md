@@ -1,5 +1,5 @@
 ---
-status: doing
+status: open
 roadmap: grid-editor
 ---
 
@@ -30,3 +30,5 @@ Later (own issues): playing loops on the node (needs engine looping); compaction
 After the release: slices 3 (structure), 4 (cues from structure, export flags), 5 (metronome).
 Dropped: the ×2 and ÷2 buttons ("it is rare").
 Open: whether grid comparison must include absolute bar phase (asked, Ludwig, explained after 1503). Nothing else is needed (part 8: "no").
+
+Where it stands (2026-12-28): L0, L1 (loops and selection) and the L2 bar-phase report are in develop. Waiting for Joakim's hand checks of L0 and the loops on stage2, and for a bar-phase run on the JOHLYROGER stick (MDMA_TEST's export had one track); then the release, then #262 S2.
