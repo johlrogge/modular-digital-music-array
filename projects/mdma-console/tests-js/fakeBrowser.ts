@@ -234,10 +234,6 @@ export class El extends FakeElement {
   remove(): void {
     this.parent?.removeChild(this);
   }
-  removeEventListener(type: string, listener: (event: Event) => void): void {
-    const at = this.listeners.findIndex((l) => l.type === type && l.listener === listener);
-    if (at >= 0) this.listeners.splice(at, 1);
-  }
   hasAttribute(name: string): boolean {
     return this.getAttribute(name) !== null;
   }

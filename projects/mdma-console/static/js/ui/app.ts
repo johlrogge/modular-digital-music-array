@@ -1,4 +1,4 @@
-// Copied from utsikt v0.30.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.31.0. Change it there, not here. To update, read UPDATING.md there.
 // The app loop: actions go through a pure `update`, effects are data that `run` performs,
 // and drawing is batched by `schedule`. `stop` draws the host's empty screen, which
 // releases all that the renderer holds, and drops every later action and draw.
