@@ -2824,30 +2824,40 @@ mod tests {
     /// user's, and a revert shows the imported ones again; each refuses what is not there.
     #[test]
     fn an_adoption_and_its_revert_are_planned_by_the_projection() {
-        use stainless_facts::Operation::Assert;
         let imported = library_ipc_protocol::CueInfo {
             position_ms: 1_137,
             kind: music_facts::CueKind::Hot,
             label: Some("Drop".into()),
             index: Some(1),
         };
-        let svc = service_from_facts(
-            "adopt",
-            &[
-                (GRID_TRACK, MusicValue::BeatGrid(grid_at(100)), Assert),
-                (
-                    GRID_TRACK,
-                    MusicValue::MemoryCue {
-                        position_ms: 1_137,
-                        kind: music_facts::CueKind::Hot,
-                        label: Some("Drop".into()),
-                        index: Some(1),
-                    },
-                    Assert,
-                ),
-            ],
-        );
+        let cue = MusicValue::MemoryCue {
+            position_ms: 1_137,
+            kind: music_facts::CueKind::Hot,
+            label: Some("Drop".into()),
+            index: Some(1),
+        };
         let hash = || ContentHash::new(GRID_TRACK);
+        let claim = |svc: &LibraryService, source| {
+            let wrote = svc.handle_request(LibraryRequest::WriteFact {
+                hash: hash(),
+                fact: cue.clone().into(),
+                source: Some(source),
+                layer: library_ipc_protocol::LayerName::Library,
+            });
+            assert!(matches!(wrote, LibraryResponse::FactWritten), "{wrote:?}");
+        };
+        // A cue that is not rekordbox's is not adopted: the adoption could not say from where.
+        let svc = service_with_grid_track(true);
+        claim(&svc, FactSource::new("script", "1", "Unknown"));
+        assert!(matches!(
+            svc.handle_request(LibraryRequest::AdoptCues {
+                hash: hash(),
+                seen: vec![imported.clone()],
+            }),
+            LibraryResponse::Error(ProtocolError::NotRekordbox)
+        ));
+        let svc = service_with_grid_track(true);
+        claim(&svc, library_ipc_protocol::rekordbox_source("1"));
         let answer = |resp| match resp {
             LibraryResponse::UserGridSet {
                 cues, cue_owner, ..

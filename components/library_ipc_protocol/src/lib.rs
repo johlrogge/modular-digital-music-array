@@ -709,6 +709,12 @@ pub enum ProtocolError {
     #[error("there are no imported cues to adopt")]
     NothingToAdopt,
 
+    /// An `AdoptCues` of cues that are not all claimed by rekordbox (an older import, a script):
+    /// only rekordbox's cues are adopted, so the adoption can say where they came from. Nothing
+    /// was written.
+    #[error("only rekordbox's cues can be adopted, and some of these are another source's")]
+    NotRekordbox,
+
     /// A `RevertCues` of a track whose cues were not adopted. Nothing was written.
     #[error("the cues were not adopted, so there is nothing to revert")]
     NotAdopted,
@@ -1597,7 +1603,8 @@ pub enum LibraryRequest {
     /// written with them as the user's, in one batch: one state of the editor history. While the
     /// marker is live only the user's cues show, so nothing moves and a cue deleted later stays
     /// gone. `seen` is compared as for `EditUserCue` (`CueChanged`). Refused with `NoGrid` on a
-    /// track with no grid, `NothingToAdopt` when every cue that shows is the user's already.
+    /// track with no grid, `NothingToAdopt` when every cue that shows is the user's already,
+    /// `NotRekordbox` when a cue to adopt is not claimed by rekordbox (the marker names it).
     /// Answered with `LibraryResponse::UserGridSet`.
     AdoptCues {
         hash: ContentHash,
@@ -1605,10 +1612,10 @@ pub enum LibraryRequest {
         seen: Vec<CueInfo>,
     },
 
-    /// Go back to the imported cues (#250 C4): retract the `CuesAdopted` marker and every user
-    /// cue claim written in or after the adoption, in one batch, so the source's cues show
-    /// again; cues the user set before the adoption stay. `seen` is compared as for
-    /// `EditUserCue` (`CueChanged`). Refused with `NotAdopted` when no adoption is live.
+    /// Go back to the imported cues (#250 C4): the user's cues return to the editor state just
+    /// before the adoption and the `CuesAdopted` marker is retracted, so the source's cues show
+    /// again; the grid stays. `seen` is compared as for `EditUserCue` (`CueChanged`). Refused
+    /// with `NotAdopted` when no adoption is live.
     /// Answered with `LibraryResponse::UserGridSet`.
     RevertCues {
         hash: ContentHash,

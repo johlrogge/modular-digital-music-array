@@ -630,6 +630,7 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::NothingToUndo
             | ProtocolError::NothingToRedo
             | ProtocolError::NothingToAdopt
+            | ProtocolError::NotRekordbox
             | ProtocolError::NotAdopted,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(

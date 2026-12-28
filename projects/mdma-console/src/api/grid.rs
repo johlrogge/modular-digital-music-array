@@ -316,7 +316,8 @@ impl CueBody {
 /// shows (nothing was written); 422 `{error, reason: "no_grid"}` for a track with no grid,
 /// `"no_cue_here"` for a delete that names no cue of the user's, `"empty_loop"` for a loop whose
 /// ends are one beat, `"nothing_to_adopt"` for an adoption of cues that are all yours already,
-/// `"not_adopted"` for a revert of cues that were not adopted, and `"stale_page"` for a seen loop
+/// `"not_rekordbox"` for one of cues that are not all rekordbox's, `"not_adopted"` for a revert
+/// of cues that were not adopted, and `"stale_page"` for a seen loop
 /// without its end; 404 for a track the library does not know; otherwise the library
 /// failure's status.
 pub async fn cue(
@@ -498,6 +499,7 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
             with_reason("nothing_to_adopt", None)
         }
         ClientError::Protocol(ProtocolError::NotAdopted) => with_reason("not_adopted", None),
+        ClientError::Protocol(ProtocolError::NotRekordbox) => with_reason("not_rekordbox", None),
         _ => track_path_failed(error),
     }
 }
@@ -977,6 +979,7 @@ mod tests {
         }
         for (refusal, op, reason) in [
             (ProtocolError::NothingToAdopt, "adopt", "nothing_to_adopt"),
+            (ProtocolError::NotRekordbox, "adopt", "not_rekordbox"),
             (ProtocolError::NoGrid, "adopt", "no_grid"),
             (ProtocolError::NotAdopted, "revert", "not_adopted"),
         ] {

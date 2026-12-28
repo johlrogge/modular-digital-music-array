@@ -456,7 +456,7 @@ impl LibraryBackend {
     /// Make the cues that show the user's own (#250 C4), if `seen` is the cues shown now: they
     /// show as before, as the user's. Answers like [`set_user_grid`](Self::set_user_grid); stale
     /// cues are `ProtocolError::CueChanged`, a track with no grid `NoGrid`, one whose cues are
-    /// all the user's already `NothingToAdopt`.
+    /// all the user's already `NothingToAdopt`, cues not all rekordbox's `NotRekordbox`.
     pub fn adopt_cues(
         &self,
         hash: &ContentHash,

@@ -89,9 +89,19 @@ pub fn resolve_cues(
     provenance: &[(MusicValue, music_facts::FactSource)],
     shown: Option<&music_facts::BeatGrid>,
 ) -> Vec<IndexedCue> {
-    let Some(shown) = shown else {
-        return cues.to_vec();
-    };
+    resolve_claimed_cues(cues, provenance, shown)
+        .into_iter()
+        .map(|(cue, _)| cue)
+        .collect()
+}
+
+/// [`resolve_cues`], each cue with its claimant: the source of the first live assertion of it
+/// (none for a cue with no live assertion).
+fn resolve_claimed_cues<'a>(
+    cues: &[IndexedCue],
+    provenance: &'a [(MusicValue, music_facts::FactSource)],
+    shown: Option<&music_facts::BeatGrid>,
+) -> Vec<(IndexedCue, Option<&'a music_facts::FactSource>)> {
     let mut grids: Vec<(&music_facts::FactSource, &music_facts::BeatGrid)> = Vec::new();
     let mut claimants: Vec<(IndexedCue, &music_facts::FactSource)> = Vec::new();
     for (value, source) in provenance {
@@ -113,17 +123,24 @@ pub fn resolve_cues(
     }
     cues.iter()
         .map(|cue| {
-            let claimant_grid = claimants
+            let claimant = claimants
                 .iter()
                 .find(|(c, _)| c == cue)
-                .and_then(|(_, source)| grids.iter().find(|(s, _)| s.same_source(source)))
+                .map(|(_, source)| *source);
+            let claimant_grid = claimant
+                .and_then(|source| grids.iter().find(|(s, _)| s.same_source(source)))
                 .map(|(_, grid)| *grid);
-            IndexedCue {
-                position_ms: claimant_grid.map_or(cue.position_ms, |g| {
-                    g.resolve_cue_ms(shown, cue.position_ms)
-                }),
-                ..cue.clone()
-            }
+            let position_ms = match (claimant_grid, shown) {
+                (Some(g), Some(shown)) => g.resolve_cue_ms(shown, cue.position_ms),
+                _ => cue.position_ms,
+            };
+            (
+                IndexedCue {
+                    position_ms,
+                    ..cue.clone()
+                },
+                claimant,
+            )
         })
         .collect()
 }
@@ -144,20 +161,30 @@ pub fn show_cues(
         .collect()
 }
 
-/// [`show_cues`], each cue with whose it is: `true` for the user's own. In one order, by time and
-/// then by kind, slot and label, so the same cues show the same way whoever claims them: an
-/// adoption, which makes the same cues the user's, changes nothing that is shown or exported.
-fn show_owned_cues(
+/// Who a cue that shows is by: the user, or the source that claimed it (none for a cue with no
+/// live assertion).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ShownBy<'a> {
+    User,
+    Claimant(Option<&'a music_facts::FactSource>),
+}
+
+/// [`show_cues`], each cue with whose it is. In one order, by time and then by kind, slot and
+/// label, so the same cues show the same way whoever claims them: an adoption, which makes the
+/// same cues the user's, changes nothing that is shown or exported. The same cue claimed twice
+/// (the user's `mm` on a beat where rekordbox has the same unlabelled memory cue) shows once, as
+/// the user's.
+fn show_owned_cues<'a>(
     cues: &[IndexedCue],
-    provenance: &[(MusicValue, music_facts::FactSource)],
+    provenance: &'a [(MusicValue, music_facts::FactSource)],
     shown: Option<&music_facts::BeatGrid>,
-) -> Vec<(IndexedCue, bool)> {
-    let mut owned: Vec<(IndexedCue, bool)> = if live_adoption(provenance).is_some() {
+) -> Vec<(IndexedCue, ShownBy<'a>)> {
+    let mut owned: Vec<(IndexedCue, ShownBy<'a>)> = if live_adoption(provenance).is_some() {
         Vec::new()
     } else {
-        resolve_cues(cues, provenance, shown)
+        resolve_claimed_cues(cues, provenance, shown)
             .into_iter()
-            .map(|cue| (cue, false))
+            .map(|(cue, claimant)| (cue, ShownBy::Claimant(claimant)))
             .collect()
     };
     if let Some(grid) = shown.and_then(|g| g.grid()) {
@@ -165,9 +192,17 @@ fn show_owned_cues(
         owned.retain(|(c, _)| {
             hot_slot(c).is_none_or(|slot| !user.iter().any(|u| hot_slot(u) == Some(slot)))
         });
-        owned.extend(user.into_iter().map(|cue| (cue, true)));
+        owned.extend(user.into_iter().map(|cue| (cue, ShownBy::User)));
     }
     owned.sort_by(|(a, _), (b, _)| cue_order(a).cmp(&cue_order(b)));
+    // Equal cues sort next to each other (the order covers every field of a cue).
+    owned.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same && later.1 == ShownBy::User {
+            kept.1 = ShownBy::User;
+        }
+        same
+    });
     owned
 }
 
@@ -188,27 +223,55 @@ fn cue_order(cue: &IndexedCue) -> (u32, u8, u32, Option<u8>, Option<&str>) {
     )
 }
 
-/// The adoption that is live among the assertions (#250 C4): the user's latest `CuesAdopted`.
-/// While one is live only the user's cues show.
+/// The user's live adoption markers among the assertions (#250 C4), oldest first, each once: the
+/// one predicate of "the user's live `CuesAdopted`" (a marker of another source adopts nothing).
+fn user_adoptions(
+    provenance: &[(MusicValue, music_facts::FactSource)],
+) -> Vec<music_facts::CuesAdoption> {
+    unique(provenance.iter().filter_map(|(value, source)| match value {
+        MusicValue::CuesAdopted(adoption) if library_ipc_protocol::is_user_source(source) => {
+            Some(*adoption)
+        }
+        _ => None,
+    }))
+}
+
+/// The adoption that is live (#250 C4): the user's latest `CuesAdopted`. While one is live only
+/// the user's cues show.
 fn live_adoption(
     provenance: &[(MusicValue, music_facts::FactSource)],
 ) -> Option<music_facts::CuesAdoption> {
-    provenance
-        .iter()
-        .rev()
-        .find_map(|(value, source)| match value {
-            MusicValue::CuesAdopted(adoption) if library_ipc_protocol::is_user_source(source) => {
-                Some(*adoption)
-            }
-            _ => None,
-        })
+    user_adoptions(provenance).pop()
+}
+
+/// The origin an adoption names for cues of `source`: none for a source that is not rekordbox's
+/// (only rekordbox's cues are adopted, #250 C4).
+fn cue_origin(source: &music_facts::FactSource) -> Option<music_facts::CueOrigin> {
+    (library_ipc_protocol::GridBy::of(source) == library_ipc_protocol::GridBy::Rekordbox)
+        .then_some(music_facts::CueOrigin::Rekordbox)
 }
 
 /// The user's `CueOnBeat` that keeps `cue` exactly where it shows on `grid` (#250 C4): on the
 /// beat nearest it, with the offset from that beat, and a loop for the beats to the one nearest
 /// its end (at least one) with the offset that keeps its exact end. A hot cue or loop keeps its
 /// slot, a memory cue or loop has none, and the label goes with it. What an adoption writes.
-fn adopted_cue(grid: &music_primitives::BeatGrid, cue: &IndexedCue) -> MusicValue {
+///
+/// A hot cue or loop of a slot another copy already holds (two rekordbox copies of the track that
+/// claim one slot) is `slotless`: it is adopted as a memory cue or loop, as the CDJ export already
+/// writes it (`pioneer_export`'s `map_cues`), since a user's slot holds one cue.
+fn adopted_cue(grid: &music_primitives::BeatGrid, cue: &IndexedCue, slotless: bool) -> MusicValue {
+    if slotless {
+        let kind = match cue.kind {
+            music_facts::CueKind::Hot => music_facts::CueKind::Memory,
+            ref other => other.clone(),
+        };
+        let cue = IndexedCue {
+            kind,
+            index: None,
+            ..cue.clone()
+        };
+        return adopted_cue(grid, &cue, false);
+    }
     let beat = nearest_beat_index(grid, cue.position_ms);
     let at = i64::from(cue.position_ms);
     let offset = at.saturating_sub(grid.beat_ms(i64::from(beat)));
@@ -818,7 +881,7 @@ impl IndexedTrackInfo {
             };
         }
         let shown = show_owned_cues(&self.memory_cues, &self.provenance, self.beat_grid.as_ref());
-        if shown.iter().any(|(_, users)| !users) {
+        if shown.iter().any(|(_, by)| *by != ShownBy::User) {
             CueOwner::Imported
         } else {
             CueOwner::Yours { adopted: None }
@@ -827,13 +890,18 @@ impl IndexedTrackInfo {
 
     /// What an `AdoptCues` writes (#250 C4): every cue that shows and is not the user's, as the
     /// user's `CueOnBeat` that shows it exactly where it is ([`adopted_cue`]), and the marker
-    /// that hides the others' cues from now on, written first, all in one batch (one state of the
-    /// editor history; a revert takes what was written from the marker on). `at` stamps the
-    /// marker (the projection reads no clock).
+    /// that hides the others' cues from now on, all in one batch (one state of the editor
+    /// history). `at` stamps the marker (the projection reads no clock), and `from` is the
+    /// cues' claimant.
+    ///
+    /// A copy that equals a live cue of the user's is not written (the cue shows once already,
+    /// as the user's). A second cue of one hot slot (two rekordbox copies of the track claim it)
+    /// is adopted without its slot, as a memory cue or loop: the CDJ export writes it so already.
     ///
     /// Refused, with nothing written: `NoGrid` for a track with no grid (a cue sits on a beat of
     /// it), `CueChanged` when `seen` is not the cues shown now, `NothingToAdopt` when every cue
-    /// that shows is the user's already (adopted before, or never imported).
+    /// that shows is the user's already (adopted before, or never imported), `NotRekordbox`
+    /// when a cue to adopt is not claimed by rekordbox.
     pub fn plan_cue_adoption(
         &self,
         seen: Vec<library_ipc_protocol::CueInfo>,
@@ -841,29 +909,47 @@ impl IndexedTrackInfo {
     ) -> Result<UserEdit, ProtocolError> {
         let grid = self.shown_lattice()?;
         self.expect_seen(&seen)?;
-        let copies = unique(
-            show_owned_cues(&self.memory_cues, &self.provenance, self.beat_grid.as_ref())
-                .into_iter()
-                .filter(|(_, users)| !users)
-                .map(|(cue, _)| adopted_cue(&grid, &cue)),
-        );
-        if copies.is_empty() {
-            return Err(ProtocolError::NothingToAdopt);
+        let shown = show_owned_cues(&self.memory_cues, &self.provenance, self.beat_grid.as_ref());
+        let mut slots: Vec<music_facts::HotSlot> = shown
+            .iter()
+            .filter(|(_, by)| *by == ShownBy::User)
+            .filter_map(|(cue, _)| hot_slot(cue))
+            .collect();
+        let live = self.live_user_cues(|_, _, _| true);
+        let mut origins: Vec<Option<music_facts::CueOrigin>> = Vec::new();
+        let mut copies: Vec<MusicValue> = Vec::new();
+        for (cue, by) in &shown {
+            let ShownBy::Claimant(claimant) = by else {
+                continue;
+            };
+            origins.push(claimant.and_then(cue_origin));
+            let slotless = hot_slot(cue).is_some_and(|slot| slots.contains(&slot));
+            slots.extend(hot_slot(cue));
+            let copy = adopted_cue(&grid, cue, slotless);
+            if !live.contains(&copy) {
+                push_unique(&mut copies, copy);
+            }
         }
-        let marker = MusicValue::CuesAdopted(music_facts::CuesAdoption {
-            from: music_facts::CueOrigin::Rekordbox,
-            at,
-        });
+        let from = match origins.split_first() {
+            None => return Err(ProtocolError::NothingToAdopt),
+            Some((first, rest)) if rest.iter().all(|o| o == first) => {
+                first.ok_or(ProtocolError::NotRekordbox)?
+            }
+            Some(_) => return Err(ProtocolError::NotRekordbox),
+        };
+        let marker = MusicValue::CuesAdopted(music_facts::CuesAdoption { from, at });
         Ok(UserEdit {
             assert: std::iter::once(marker).chain(copies).collect(),
             ..UserEdit::default()
         })
     }
 
-    /// What a `RevertCues` writes (#250 C4): the retract of the user's live adoption markers and
-    /// of every user cue claim written in or after the adoption (from the first live marker on,
-    /// in log order), in one batch, so the imported cues show again; a cue the user set before
-    /// the adoption stays. One state of the editor history, so `u` takes it back.
+    /// What a `RevertCues` writes (#250 C4): the user's cues go back to what the editor held just
+    /// before the adoption (the state of the history before the first one the live marker is
+    /// in), and the marker goes, so the imported cues show again; the grid stays as it is. The
+    /// adopted copies and every cue edit since go; a cue of the user's from before the adoption
+    /// that was deleted since comes back. Written as any history step's cues are (asserts, then
+    /// retracts), so it is one state of the history unless it must put a cue back as well.
     ///
     /// Refused, with nothing written: `CueChanged` when `seen` is not the cues shown now,
     /// `NotAdopted` when no adoption is live.
@@ -872,24 +958,49 @@ impl IndexedTrackInfo {
         seen: Vec<library_ipc_protocol::CueInfo>,
     ) -> Result<UserEdit, ProtocolError> {
         self.expect_seen(&seen)?;
-        let is_marker = |(value, source): &(MusicValue, music_facts::FactSource)| {
-            matches!(value, MusicValue::CuesAdopted(_))
-                && library_ipc_protocol::is_user_source(source)
-        };
-        let from = self
-            .provenance
+        let adoption = live_adoption(&self.provenance).ok_or(ProtocolError::NotAdopted)?;
+        let first = self
+            .editor_states
             .iter()
-            .position(is_marker)
-            .ok_or(ProtocolError::NotAdopted)?;
-        let markers = self.provenance.iter().filter(|e| is_marker(e));
-        let since = self.provenance[from..].iter().filter(|(value, source)| {
-            matches!(value, MusicValue::CueOnBeat { .. })
-                && library_ipc_protocol::is_user_source(source)
+            .position(|s| s.editor.adopted == Some(adoption))
+            .ok_or_else(|| ProtocolError::Internal {
+                message: "the editor history holds no state of the live adoption".to_owned(),
+            })?;
+        let before = first.checked_sub(1).map_or_else(UserEditor::default, |i| {
+            self.editor_states[i].editor.clone()
         });
-        Ok(UserEdit {
-            retract: unique(markers.chain(since).map(|(value, _)| value.clone())),
-            ..UserEdit::default()
-        })
+        let mut edit = UserEdit::default();
+        self.cue_write(&mut edit, &before.cues, None);
+        Ok(edit)
+    }
+
+    /// Add to `edit` what leads the user's cues and adoption to `cues` and `adopted`, the cues of
+    /// an editor state: the marker and the cues the state holds that are not live are asserted
+    /// (the marker first), the live ones it does not hold retracted (a hidden older cue shows
+    /// again once the one over it is retracted).
+    fn cue_write(
+        &self,
+        edit: &mut UserEdit,
+        cues: &[MusicValue],
+        adopted: Option<music_facts::CuesAdoption>,
+    ) {
+        let live_adopted = user_adoptions(&self.provenance);
+        edit.assert.extend(
+            adopted
+                .filter(|m| !live_adopted.contains(m))
+                .map(MusicValue::CuesAdopted),
+        );
+        edit.retract.extend(
+            live_adopted
+                .into_iter()
+                .filter(|m| adopted != Some(*m))
+                .map(MusicValue::CuesAdopted),
+        );
+        let live = self.live_user_cues(|_, _, _| true);
+        edit.assert
+            .extend(cues.iter().filter(|c| !live.contains(c)).cloned());
+        edit.retract
+            .extend(live.into_iter().filter(|c| !cues.contains(c)));
     }
 
     /// What a `SetUserGrid` does to this track (ADR-059 §5): the one decision both library
@@ -1035,25 +1146,7 @@ impl IndexedTrackInfo {
             adopted,
         } = target.ok_or(nothing)?;
         let mut edit = self.grid_write(grid)?;
-        // The adoption first, then the cues: a revert takes what was written from it on.
-        let adopted = adopted.map(MusicValue::CuesAdopted);
-        let live_adopted = self.live_user_markers();
-        edit.assert.extend(
-            adopted
-                .iter()
-                .filter(|m| !live_adopted.contains(m))
-                .cloned(),
-        );
-        edit.retract.extend(
-            live_adopted
-                .into_iter()
-                .filter(|m| adopted.as_ref() != Some(m)),
-        );
-        let live = self.live_user_cues(|_, _, _| true);
-        edit.assert
-            .extend(cues.iter().filter(|c| !live.contains(c)).cloned());
-        edit.retract
-            .extend(live.into_iter().filter(|c| !cues.contains(c)));
+        self.cue_write(&mut edit, &cues, adopted);
         // The step is marked only when it writes something: there is no state to mark otherwise.
         // `at` (the caller's clock) makes two steps of one kind two facts.
         let mark =
@@ -1294,19 +1387,6 @@ impl IndexedTrackInfo {
             }
         }
         live
-    }
-
-    /// The distinct `CuesAdopted` markers the user has live, as stored (what a retract names).
-    fn live_user_markers(&self) -> Vec<MusicValue> {
-        unique(
-            self.provenance
-                .iter()
-                .filter(|(value, source)| {
-                    matches!(value, MusicValue::CuesAdopted(_))
-                        && library_ipc_protocol::is_user_source(source)
-                })
-                .map(|(value, _)| value.clone()),
-        )
     }
 
     /// What the user's editing holds now ([`UserEditor`]): the user grid that shows (as
@@ -9152,7 +9232,7 @@ mod tests {
                 from: music_facts::CueOrigin::Rekordbox,
                 at: adoption_at(),
             })),
-            "the marker first: a revert takes what was written from it on"
+            "the marker, then the copies"
         );
         assert!(plan.retract.is_empty() && plan.mark.is_none());
         let beats = std::num::NonZeroU16::new;
@@ -9333,6 +9413,148 @@ mod tests {
             track.plan_cue_adoption(track.shown_cues(), adoption_at()),
             Err(ProtocolError::NoGrid)
         ),);
+    }
+
+    /// Push a rekordbox claim of `value` onto `log`, stamped after it.
+    fn rekordbox_claims(log: &mut Vec<MusicFact>, value: MusicValue) {
+        let at = last_stamp(log) + chrono::Duration::seconds(1);
+        log.push(Fact::new(
+            ContentHash::new("sha256:aabbcc"),
+            value,
+            at,
+            rekordbox(),
+            Operation::Assert,
+        ));
+    }
+
+    fn rekordbox_memory_cue(position_ms: u32) -> MusicValue {
+        MusicValue::MemoryCue {
+            position_ms,
+            kind: music_facts::CueKind::Memory,
+            label: None,
+            index: None,
+        }
+    }
+
+    /// The user's `mm` and rekordbox's unlabelled memory cue on the same beat are one cue that
+    /// shows once, as the user's. The adoption writes no copy of it, so a revert leaves the
+    /// user's own cue alone: the cues are the same before the adoption, after it and after the
+    /// revert.
+    #[test]
+    fn a_cue_equal_to_one_of_the_users_shows_once_and_survives_an_adoption_and_its_revert() {
+        let mut log = rekordbox_cues_log(plain_grid(100));
+        rekordbox_claims(&mut log, rekordbox_memory_cue(7_100)); // the user's mm is on beat 14
+        let before = shown_of(&log);
+        assert_eq!(before.iter().filter(|c| c.position_ms == 7_100).count(), 1);
+        assert_eq!(before.len(), 6);
+        adopt(&mut log).unwrap();
+        assert_eq!(shown_of(&log), before);
+        revert(&mut log).unwrap();
+        assert_eq!(shown_of(&log), before);
+        assert_eq!(
+            reloaded(&log).user_cues_on_beat(),
+            1,
+            "the user's own mm is still theirs"
+        );
+    }
+
+    /// Two rekordbox copies of a track can claim one hot slot, and both show. A user's slot holds
+    /// one cue, so the adoption keeps the earlier one in the slot and the later one as a memory
+    /// cue, which is how the CDJ export writes it already: nothing moves.
+    #[test]
+    fn a_second_cue_of_one_hot_slot_is_adopted_as_a_memory_cue() {
+        let mut log = track_with_grids_log(&[(100, false)]);
+        rekordbox_claims(&mut log, hot_cue_at(1_100, 0));
+        rekordbox_claims(&mut log, hot_cue_at(2_100, 0));
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0), hot(2_100, 0)]);
+        adopt(&mut log).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0), memory(2_100)]);
+        revert(&mut log).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0), hot(2_100, 0)]);
+    }
+
+    /// A revert goes back to the editor state before the adoption, not to a place in the log: a
+    /// cue the user set before the adoption and deleted after it comes back.
+    #[test]
+    fn a_revert_brings_back_a_cue_of_the_users_deleted_after_the_adoption() {
+        let mut log = rekordbox_cues_log(plain_grid(100));
+        let imported = shown_of(&log);
+        adopt(&mut log).unwrap();
+        edit_cues(
+            &mut log,
+            delete_of(library_ipc_protocol::DeleteTarget::OnBeat),
+            7_100,
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded(&log).user_cues_on_beat(),
+            5,
+            "the user's mm is gone"
+        );
+        edit_to(&mut log, 130);
+        revert(&mut log).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(track.user_cues_on_beat(), 1, "and back");
+        assert_eq!(
+            track.beat_grid.map(|g| g.first_beat_ms),
+            Some(130),
+            "the grid stays as it is"
+        );
+        assert_eq!(
+            track
+                .shown_cues()
+                .iter()
+                .find(|c| c.kind == music_facts::CueKind::Memory && c.label.is_none()),
+            Some(&memory(7_130)),
+            "the user's mm follows its beat"
+        );
+        edit_to(&mut log, 100);
+        assert_eq!(shown_of(&log), imported);
+    }
+
+    /// A cue of the user's from before the adoption, deleted after it and put back by `u`, is
+    /// written again later in the log: it is still the state before the adoption, so a revert
+    /// keeps it.
+    #[test]
+    fn a_revert_keeps_a_cue_of_the_users_deleted_and_undone_after_the_adoption() {
+        let mut log = rekordbox_cues_log(plain_grid(100));
+        let imported = shown_of(&log);
+        adopt(&mut log).unwrap();
+        edit_cues(
+            &mut log,
+            delete_of(library_ipc_protocol::DeleteTarget::OnBeat),
+            7_100,
+        )
+        .unwrap();
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(reloaded(&log).user_cues_on_beat(), 6);
+        revert(&mut log).unwrap();
+        assert_eq!(shown_of(&log), imported);
+        assert_eq!(reloaded(&log).user_cues_on_beat(), 1);
+    }
+
+    /// Only rekordbox's cues are adopted, so the adoption says where they came from: a cue of
+    /// another source (an older import, a script) among them refuses it, and nothing is written.
+    #[test]
+    fn an_adoption_of_cues_that_are_not_all_rekordboxs_is_refused() {
+        for with_rekordbox in [false, true] {
+            let mut log = track_with_grids_log(&[(100, false)]);
+            if with_rekordbox {
+                rekordbox_claims(&mut log, hot_cue_at(1_100, 0));
+            }
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                rekordbox_memory_cue(2_100),
+                20,
+                &src("script", "1"),
+            ));
+            let track = reloaded(&log);
+            assert_eq!(track.cue_owner(), library_ipc_protocol::CueOwner::Imported);
+            assert!(matches!(
+                track.plan_cue_adoption(track.shown_cues(), adoption_at()),
+                Err(ProtocolError::NotRekordbox)
+            ));
+        }
     }
 
     /// A marker of another source than the user's adopts nothing: it is no adoption of theirs.
