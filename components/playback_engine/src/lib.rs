@@ -1239,26 +1239,46 @@ impl PlaybackEngine {
         self.discard_buffered_audio()
     }
 
-    /// Open `path`, (re)create the output if its rate differs, and register
-    /// the new track as the mixer's current track. Drops all previous tracks
-    /// and any preload first. With `seek_to` (interleaved sample index at the
-    /// source rate) the track starts there. With `click` it ticks along that grid for as long as it
-    /// is this track (the click is the track's own, [`TrackEntry::click`]).
-    fn start_fresh(
+    /// Open and probe `path` (from `seek_to`, see [`open_track`]) before
+    /// anything is stopped. A file that cannot be opened is refused here,
+    /// logged with why, and the audible track plays on untouched (#294).
+    fn open_or_refuse(
         &mut self,
         path: &Path,
+        seek_to: Option<usize>,
+    ) -> Result<OpenedTrack, PlaybackError> {
+        let sink = self.sink_rates();
+        open_track(path, &sink, seek_to, self.mix.drive()).inspect_err(|e| {
+            tracing::warn!(
+                "Load of {:?} refused, nothing dropped and the audible track plays on: {}",
+                path,
+                e
+            );
+        })
+    }
+
+    /// Switch to `opened` (the track at `path`, opened by
+    /// [`Self::open_or_refuse`]): drop all previous tracks and any preload,
+    /// (re)create the output if its rate differs, and register the new track
+    /// as the mixer's current track. With `seek_to` (interleaved sample index
+    /// at the source rate, as it was opened) the track starts there. With
+    /// `click` it ticks along that grid for as long as it is this track (the
+    /// click is the track's own, [`TrackEntry::click`]).
+    fn switch_to(
+        &mut self,
+        path: &Path,
+        opened: OpenedTrack,
         seek_to: Option<usize>,
         click: Option<Click>,
     ) -> Result<(), PlaybackError> {
         self.drop_everything()?;
 
-        let sink = self.sink_rates();
         let OpenedTrack {
             track,
             consumer,
             format,
             plan,
-        } = open_track(path, &sink, seek_to, self.mix.drive())?;
+        } = opened;
 
         self.ensure_output(plan.rate)?;
 
@@ -1304,6 +1324,10 @@ impl PlaybackEngine {
     /// filled buffer is reused (instant skip). The track starts paused;
     /// `play()` unpauses.
     ///
+    /// The new file is opened and probed first: one that cannot be opened
+    /// (missing, unreadable, no audio) is an error, and the audible track and
+    /// any preload are left exactly as they were, still playing.
+    ///
     /// With `click` the track ticks along that grid while it plays (the editor's metronome).
     /// The click belongs to the track: it survives a seek or an output switch of this track and
     /// nothing else (a preloaded track that takes over is plain). A track with a click is always
@@ -1316,6 +1340,15 @@ impl PlaybackEngine {
         tracing::info!("Starting track load");
         self.reconcile();
 
+        // The preload is open already; anything else is opened before the
+        // audible track is touched.
+        let preloaded = click.is_none() && self.preloaded_path() == Some(path);
+        let opened = if preloaded {
+            None
+        } else {
+            Some(self.open_or_refuse(path, None)?)
+        };
+
         // A newly loaded track starts stopped; `play()` unpauses.
         self.shared.paused.store(true, Ordering::Release);
         if let Some(id) = self.audible_track_id() {
@@ -1325,14 +1358,25 @@ impl PlaybackEngine {
             }
         }
 
-        if click.is_none() && self.try_cut_to_preload(path)? {
+        if preloaded && self.try_cut_to_preload(path)? {
             tracing::info!("Loaded preloaded track {:?}", path);
             return Ok(());
         }
 
-        self.start_fresh(path, None, click)?;
+        // A preload that could not be cut to is opened afresh.
+        let opened = match opened {
+            Some(opened) => opened,
+            None => self.open_or_refuse(path, None)?,
+        };
+        self.switch_to(path, opened, None, click)?;
         tracing::info!("Loaded track from {:?}", path);
         Ok(())
+    }
+
+    /// The file of the preload, if there is one.
+    fn preloaded_path(&self) -> Option<&Path> {
+        let id = self.preload.as_ref()?.id;
+        self.tracks.get(&id).map(|e| e.path.as_path())
     }
 
     /// Make the preloaded track current if `path` is that track. `Ok(false)`
@@ -1671,7 +1715,8 @@ impl PlaybackEngine {
                 PlaybackError::NoTrackLoaded
             })?;
         tracing::info!("Seeking to position {}", position);
-        self.start_fresh(&path, Some(position), click)
+        let opened = self.open_or_refuse(&path, Some(position))?;
+        self.switch_to(&path, opened, Some(position), click)
     }
 
     /// [`seek`](Self::seek) by time: converts `position` to an interleaved
@@ -1939,6 +1984,149 @@ mod tests {
         engine.pull_until_for_test("the track to finish", |s| s.finished);
     }
 
+    /// #294: a load the engine cannot open leaves the audible track playing.
+    mod refused_load {
+        use super::*;
+
+        /// A file that is there but no audio.
+        fn not_audio(dir: &tempfile::TempDir) -> PathBuf {
+            let path = dir.path().join("not-audio.flac");
+            std::fs::write(&path, b"this is no flac").expect("write the file");
+            path
+        }
+
+        /// The 30 s fixture, playing, with the 5 s one preloaded after it.
+        fn playing_with_a_preload() -> PlaybackEngine {
+            let mut engine = headless_engine_playing_medium();
+            engine
+                .preload_track(&fixture("short.flac"))
+                .expect("preload");
+            engine
+        }
+
+        fn refuses(path: &Path) {
+            let mut engine = playing_with_a_preload();
+            engine.pull_until_for_test("the track to play", |s| {
+                s.position_ms.is_some_and(|p| p >= 1_000)
+            });
+            let before = engine.status();
+
+            let result = block_on(engine.load_track(path, None));
+
+            assert!(result.is_err(), "the load is refused, got {result:?}");
+            let after = engine.status();
+            assert_eq!(after.audible, before.audible, "the same track");
+            assert_eq!(after.next, before.next, "the preload is kept");
+            assert!(!after.paused, "still playing");
+            assert_eq!(after.position_ms, before.position_ms, "not restarted");
+            assert!(engine.is_live(before.audible.expect("an audible track")));
+            let at = before.position_ms.expect("a position");
+            engine.pull_until_for_test("the position to rise", |s| {
+                s.position_ms.is_some_and(|p| p >= at + 1_000)
+            });
+            assert_eq!(engine.status().audible, before.audible);
+        }
+
+        #[test]
+        fn a_missing_file_is_refused_and_the_track_plays_on() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            refuses(&dir.path().join("gone.flac"));
+        }
+
+        #[test]
+        fn a_file_that_is_no_audio_is_refused_and_the_track_plays_on() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            refuses(&not_audio(&dir));
+        }
+
+        /// Not a sample is lost: what is heard across the refused load is what
+        /// the track plays without one.
+        #[test]
+        fn a_refused_load_leaves_no_gap() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut refused = headless_engine_playing_medium();
+            let (rate, mut heard) = pull_seconds(&mut refused, 1.0);
+            block_on(refused.load_track(&dir.path().join("gone.flac"), None))
+                .expect_err("the load is refused");
+            heard.extend(pull_seconds(&mut refused, 1.0).1);
+
+            let mut plain = headless_engine_playing_medium();
+            let (plain_rate, expected) = pull_seconds(&mut plain, 2.0);
+
+            assert_eq!(rate, plain_rate);
+            assert!(heard == expected, "the refused load cut the audio");
+        }
+
+        #[test]
+        fn a_refused_load_says_which_file_and_why() {
+            let captured = Captured::default();
+            let writer = captured.clone();
+            let _logs = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let gone = dir.path().join("gone.flac");
+            let mut engine = headless_engine_playing_medium();
+
+            block_on(engine.load_track(&gone, None)).expect_err("the load is refused");
+
+            let logs = captured.text();
+            let line = logs
+                .lines()
+                .find(|l| l.contains("WARN") && l.contains("refused"))
+                .unwrap_or_else(|| panic!("no refusal logged: {logs}"));
+            assert!(line.contains("gone.flac"), "{line}");
+        }
+
+        /// A good load still cuts to the new track, paused at its start.
+        #[test]
+        fn a_good_load_still_switches() {
+            let mut engine = playing_with_a_preload();
+            engine.pull_until_for_test("the track to play", |s| {
+                s.position_ms.is_some_and(|p| p >= 1_000)
+            });
+            let old = engine.status().audible.expect("an audible track");
+
+            block_on(engine.load_track(&fixture("long.flac"), None)).expect("load");
+
+            let status = engine.status();
+            assert_ne!(status.audible, Some(old));
+            assert_eq!(status.position_ms, Some(0));
+            assert_eq!(status.next, None, "the preload is dropped");
+            assert!(status.paused);
+            engine.reconcile();
+            assert!(!engine.is_live(old), "the old track is dropped");
+            engine.play().expect("play");
+            engine.pull_until_for_test("the new track to play", |s| {
+                s.position_ms.is_some_and(|p| p >= 500)
+            });
+        }
+
+        /// A tracing writer that keeps what was logged.
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl Captured {
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+    }
+
     fn headless_engine() -> PlaybackEngine {
         PlaybackEngine::new_headless_with_config(AudioOutputConfig::default())
     }
@@ -1953,11 +2141,11 @@ mod tests {
         let wanted = (f64::from(rate) * seconds) as usize * 2;
         let mut samples = Vec::new();
         while samples.len() < wanted {
-            let got = engine.pull_samples_for_test(PULL_BLOCK_SAMPLES);
+            // Never more than wanted: what is left stays in the ring for the next pull.
+            let got = engine.pull_samples_for_test(PULL_BLOCK_SAMPLES.min(wanted - samples.len()));
             assert!(!got.is_empty(), "the track stopped after {}", samples.len());
             samples.extend(got);
         }
-        samples.truncate(wanted);
         (rate, samples)
     }
 
