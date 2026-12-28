@@ -154,6 +154,8 @@ export type EdEffect =
   | { readonly type: "resume" }
   | { readonly type: "back" }
   | { readonly type: "toast"; readonly text: string }
+  /** Like the editor's track, or unlike it (ml), as the page's m does. */
+  | { readonly type: "like" }
   /** Keep the zoom (seconds visible) on this device. */
   | { readonly type: "zoom"; readonly sec: number }
   /** A pinch moved: it goes idle WHEEL_IDLE_MS after the last. */
@@ -290,6 +292,8 @@ const zoomed = (s: EdState, steps: number): Step<EdState, EdEffect> => {
 function keyed(s: EdState, effect: KeyEffect, repeat: boolean): Step<EdState, EdEffect> {
   if (effect === "leave") return leave(s, true, true);
   if (effect === "zoom-in" || effect === "zoom-out") return zoomed(s, effect === "zoom-in" ? 1 : -1);
+  if (effect === "like") return { state: s, effects: [{ type: "like" }] }; // the track's, with or without its timeline
+  if (typeof effect === "object" && effect.refuse) return { state: s, effects: [{ type: "toast", text: effect.refuse }] }; // said with or without the timeline: never dropped
   const r = readyOf(s);
   if (!r || typeof effect !== "object" && effect !== "preview" && effect !== "click") return none(s); // select, help, consumed: the state says it
   if (effect === "preview") return space(s, r);
@@ -299,7 +303,6 @@ function keyed(s: EdState, effect: KeyEffect, repeat: boolean): Step<EdState, Ed
     const clicked = { ...s, click: out.click };
     return out.restart ? start(clicked, r, false) : none(clicked);
   }
-  if (effect.refuse) return { state: s, effects: [{ type: "toast", text: effect.refuse }] };
   if (effect.grid || effect.cue || effect.cueEdit) {
     const edit = { effect, at: r.cursorMs };
     return s.edits.inFlight ? none({ ...s, edits: { ...s.edits, queued: [...s.edits.queued, edit] } }) : send(s, r, edit, []);

@@ -12,7 +12,7 @@
 // Leaving ends only a preview the editor started. Opened by the E key on a focused row and the track menu (lists.js).
 import type { Dispatch } from "./ui/app.js";
 import type { HostElement } from "./ui/reconcile.js";
-import { actions, api, call, enc, on, store } from "./core.js";
+import { actions, api, call, enc, marksOf, on, store } from "./core.js";
 import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
 import { DEFAULT_ZOOM, gridRefusal, playheadMs, WHEEL_IDLE_MS, ZOOMS } from "./editorLogic.js";
@@ -181,6 +181,9 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
         return void actions.back();
       case "toast":
         return toast(e.text);
+      case "like":
+        // The page's like (core.js actions.flip, as player.js's m), on the editor's track, from the marks the catalogue holds.
+        return void actions.flip(hash, title, marksOf(hash));
       case "zoom":
         return zoomPref.write(String(e.sec));
       case "pinchIdle":

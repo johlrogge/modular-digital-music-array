@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm).
+Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm). Amended 2026-12-28 (§9: hot cue slots are capitals after every prefix, and `ml` likes; Joakim decided, Ludwig 1688).
 
 - **Priority:** above every open issue (#221 rekordbox export date in the plan, #222 console extension JS tests in the baseline, #223 USB copy inbox-name error, #224 stick drop reads as cancelled, #225 same-named stick playlists). ROADMAP Priority 20 M4 and the structure half of M9, moved first.
 - **Builds on:** ADR-054 (spectrum and display profiles), ADR-063 (per-source claims), ADR-057 (rekordbox stick import), ADR-031 (preview hold and seek), ADR-040 (JS views, Rust view models), ADR-045 (CDJ stick export), ADR-056 (tests in memory).
@@ -112,10 +112,11 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 
 - **Moving: an inside-out ruler on the home row**, left key = earlier. j/k beat back/forward, J/K bar, h/l phrase back/forward, H/L previous/next memory cue.
 - **Counts** are digits (`16k` = 16 beats). A count starts with 1–9.
-- **Hot cues as vim marks with CDJ letters.** `ma`–`mh` set hot cue A–H, `'a`–`'h` jump (uppercase accepted), `''` jumps back to where the cursor was before the last jump or pause (one place back for both), `ml` likes.
-- **Listening.** Space starts the preview at the cursor, pauses it in place (the cursor moves to where it paused, so `b`, `p` and `ma`–`mh` act there) and resumes it. Keydown only; no hold behaviour.
+- **Hot cues as vim marks with CDJ letters.** `mA`–`mH` set hot cue A–H, `'A`–`'H` jump, `''` jumps back to where the cursor was before the last jump or pause (one place back for both), `ml` likes (or unlikes) the track, as the page's `m` does.
+- **Slots are capitals after every prefix** (2026-12-28, Joakim, Ludwig 1688). A hot cue or hot loop slot is always a capital: `mA`–`mH` set, `'A`–`'H` jump, `dA`–`dH` delete. Lower case after `m`, `'` and `d` is never a slot: it is `mm`, `ml`, `''`, `dd` and `dm`; any other lower-case slot letter (`ma`, `'a`, `da`) does nothing and says "Hot cues are A-H". It replaces the earlier `ma`–`mh` and `'a`–`'h` (uppercase accepted).
+- **Listening.** Space starts the preview at the cursor, pauses it in place (the cursor moves to where it paused, so `b`, `p` and `mA`–`mH` act there) and resumes it. Keydown only; no hold behaviour.
 - **Structure.** `r` + letter names a block: i Intro, u Buildup, k Breakdown, d Drop, m Main, b Break, o Outro. `<` / `>` pull or push the block tail one bar (counts work).
-- **Deleting: `d` is a prefix, like `m`.** `dd` deletes every cue of yours on the cursor's beat, `dm` your memory cue (or loop) there, `dA`–`dH` your hot cue A–H wherever it is, as `'a` jumps to it from anywhere (capitals only; lower case after `d` is `dd` and `dm`, and any other key cancels the prefix, as after `m`). Esc cancels the prefix; a count before `d` is ignored. Imported rekordbox cues are never deleted (C4); one your hot cue hid shows again. Nothing of yours to delete is a refusal ("No hot cue A of yours"). Any delete is one undo step.
+- **Deleting: `d` is a prefix, like `m`.** `dd` deletes every cue of yours on the cursor's beat, `dm` your memory cue (or loop) there, `dA`–`dH` your hot cue A–H wherever it is, as `'A` jumps to it from anywhere (capitals only; lower case after `d` is `dd` and `dm`, and any other key cancels the prefix, as after `m`). Esc cancels the prefix; a count before `d` is ignored. Imported rekordbox cues are never deleted (C4); one your hot cue hid shows again. Nothing of yours to delete is a refusal ("No hot cue A of yours"). Any delete is one undo step.
 - **Other.** u/U undo/redo, +/- zoom, `?` help.
 - **Grid mode.** `t` is grid mode for one action, `T` until Esc. In it: b = this beat is a bar start, p = phrase start, h/l nudge phase 1 ms (H/L 10 ms; counts multiply, `5L` = 50 ms). +/- double/halve, c metronome. j/k/J/K still move. The half-beat shift (and its node op) was removed: you fine-tune in ms, not beats.
 - **Keyboard rule.** No frequent action on `[ ] { } \ | ~` or backtick (inaccessible on Swedish/Nordic layouts). Match on `e.key`, and do not drop symbols typed with Alt/Option.
@@ -143,7 +144,7 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 | 3 | Structure. | 2, cdj-media phrase reading |
 | 4 | Cues, patterns and export flags. | 2, 3; CDJ memory-cue limit measured |
 | 5 | Metronome. Moved into slice 1 by ADR-059. | — |
-| C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
+| C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat, amended 2026-12-28 to `mA` to `mH`, capitals only, §9; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
 | C2 | `mm` sets a memory cue on the cursor's beat (the cursor is the semi cue point; with a loop set, `mm` will make a memory loop later) and the `d` prefix deletes your cues (`dd` on the beat, `dm` its memory cue, `dA`–`dH` a hot cue anywhere, §9); imported cues stay (C4). `EditUserCue`, ADR-059 §3. **Done.** | C1 |
 | C3a | `u` and `U` undo and redo cue edits as well as grid edits, in one editor history, one ACID batch per state (ADR-059 §6). `StepUserGrid` gains `seen`, the cues the client shows, compared like `expect` (`CueChanged`, 409); the facts are unchanged. **Done, pending merge.** | C2 |
 | C3b | Loops (`<n>o`; `ml` stays "like", §9). | C3a |

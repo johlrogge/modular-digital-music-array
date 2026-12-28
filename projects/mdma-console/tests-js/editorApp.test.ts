@@ -54,6 +54,17 @@ Deno.test("before the timeline is in, a move is taken and does nothing; Esc stil
   assertEquals(run(state, key("Shift")).types, []); // not the editor's: its default stays
 });
 
+Deno.test("ml likes the editor's track, loaded or not; ma sets nothing and says the slots are A-H", () => {
+  const taken = (out: ReturnType<typeof run>) => out.last.filter((e) => e.type !== "foot");
+  assertEquals(taken(run(loaded(), ...keys("ml"))), [{ type: "taken" }, { type: "like" }]);
+  assertEquals(taken(run(edInitial("sha256:a", "Alpha", 16, IDLE).state, ...keys("ml"))), [{ type: "taken" }, { type: "like" }]);
+  const refused = run(loaded(), ...keys("ma"));
+  assertEquals([refused.types.includes("send"), taken(refused)], [false, [{ type: "taken" }, { type: "toast", text: "Hot cues are A-H" }]]);
+  assertEquals(run(loaded(), ...keys("mA")).types.includes("send"), true);
+  // Before the timeline is in, a refusal is still said, never dropped.
+  assertEquals(taken(run(edInitial("sha256:a", "Alpha", 16, IDLE).state, ...keys("ma"))), [{ type: "taken" }, { type: "toast", text: "Hot cues are A-H" }]);
+});
+
 Deno.test("a move goes to the line and paints; without a preview of its own it seeks nothing", () => {
   const { s, types } = run(loaded(), key("K"));
   assertEquals([cursor(s), types], [2_000, ["taken", "paint"]]);
@@ -84,7 +95,7 @@ Deno.test("a grid edit heard while the editor's preview plays with the click on 
   const ours = run(clicking, { type: "started", ok: true, space: false }).s;
   const nudged = run(ours, ...keys("Tl"), { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [] } } });
   assertEquals([ours.click, ours.preview.own, nudged.last.find((e) => e.type === "start")], [true, "ours", { type: "start", fromMs: 0, click: true, space: false }]);
-  const cued = run(ours, ...keys("ma"), { type: "sent", sent: { ok: true, value: { grid: grid(), cues: [] } } });
+  const cued = run(ours, ...keys("mA"), { type: "sent", sent: { ok: true, value: { grid: grid(), cues: [] } } });
   assertEquals(cued.types.includes("start"), false);
 });
 

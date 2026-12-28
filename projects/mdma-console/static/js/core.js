@@ -702,6 +702,8 @@ export const actions = {
   mark: (hash, subject, mark = LIKED) => setMark("mark", hash, subject, mark),
   /** Take `mark` off the track. Toast says "Unliked “X”", with Undo when it changed. */
   unmark: (hash, subject, mark = LIKED) => setMark("unmark", hash, subject, mark),
+  /** Mark the track, or take the mark off when `marks` have it: the marks the caller acts on, what it painted, or the store where it paints none (the editor's ml). */
+  flip: (hash, subject, marks, mark = LIKED) => (marks.includes(mark) ? actions.unmark : actions.mark)(hash, subject, mark),
   /** Set the energy of the catalogue tracks to `level` 1..10, or clear it with null. Toast says "Energy of <subject> set to N", with Undo when it changed. */
   setEnergy,
   /** Pause what plays (the preview, while one runs). The caller says pause or resume from the state it showed. */
