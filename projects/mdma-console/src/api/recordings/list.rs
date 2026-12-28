@@ -17,9 +17,10 @@ use recordings_view::RecordingRow;
 use source_protocol::SourceResponse;
 use std::sync::Arc;
 
-/// A recording as the console sends it: the shared row, and where the browser gets its cover.
+/// A recording as the console sends it: the shared row, and where the browser gets its cover. The
+/// one builder of the row, for the lists, the writes' answers and the player's `recording`.
 #[derive(Debug, serde::Serialize)]
-pub(super) struct ApiRecording {
+pub(crate) struct ApiRecording {
     #[serde(flatten)]
     row: RecordingRow,
     /// `/covers/<hex>` when the recording states a cover, else null.

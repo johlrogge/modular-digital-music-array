@@ -13,6 +13,7 @@ import { openMenu } from "./overlays.js";
 import { pageWorld } from "./pageFrames.js";
 import { startMarks } from "./playerMarks.js";
 import { noModifiers } from "./keys.js";
+import { audibleRecording } from "./recordingsLogic.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -73,10 +74,28 @@ function previewLabel(pv) {
   return { sub: "Back to " + held + " · " + fmtMs(pv.back_at_ms), back: "Back to " + held };
 }
 
+/**
+ * What the bar and the player show while a recording plays on the node (a held listen, ADR-065):
+ * recordingsLogic's audibleRecording, its sleeve, and "Playing recording · Back to <held> · m:ss"
+ * under the title. Null unless a recording is audible.
+ */
+function recordingView(p, pv) {
+  const rec = audibleRecording(p);
+  if (!rec) return null;
+  return {
+    title: rec.title,
+    artist: rec.artist,
+    says: rec.says,
+    sub: [rec.says, pv && pv.sub].filter(Boolean).join(" · "),
+    sleeve: { hash: p.now, title: rec.title, cover_url: rec.cover_url },
+  };
+}
+
 function render() {
   const p = store.player;
   const idle = isIdle(p);
   const pv = p.preview && previewLabel(p.preview);
+  const rec = recordingView(p, pv);
   $("#app").classList.toggle("paused", p.state !== "playing");
   const b = bar();
   if (idle && !p.queue.length) {
@@ -98,10 +117,12 @@ function render() {
     title = "Ready to play";
     sub = barTrack ? [trackTitle(barTrack), barTrack.artist].filter(Boolean).join(" · ") : "";
   } else {
-    title = track ? trackTitle(track) : "Now playing";
-    sub = p.offline ? "Reconnecting…" : outputDown(p) ? "No audio output" : pv ? pv.sub : track ? track.artist || "" : "";
+    title = rec ? rec.title : track ? trackTitle(track) : "Now playing";
+    sub = p.offline ? "Reconnecting…" : outputDown(p) ? "No audio output" : rec ? rec.sub : pv ? pv.sub : track ? track.artist || "" : "";
+    if (rec) barTrack = rec.sleeve;
   }
-  $("#bar-kick").hidden = !pv;
+  // "Previewing" over a track; a recording says what it is in the line under its title.
+  $("#bar-kick").hidden = !pv || !!rec;
   $("#bar-title").textContent = title || "";
   // The output warning is the template's link, shown in place of the line under the title.
   const warning = idle ? null : outputWarning(p);
@@ -114,7 +135,18 @@ function render() {
   $("#bar-sub").textContent = warning ? "" : sub || "";
   paintArt($("#bar-art"), barTrack);
 
-  if (!idle) {
+  if (!idle && rec) {
+    $("#p-title").textContent = rec.title;
+    const a = $("#p-artist");
+    a.textContent = rec.artist;
+    a.setAttribute("href", "#/recordings");
+    const dur = durationMs();
+    $("#p-meta").textContent = dur ? fmtMs(dur, "round") : "";
+    $("#p-kick").textContent = rec.says;
+    $("#p-from").textContent = pv ? pv.sub : "";
+    paintArt($("#p-art"), rec.sleeve);
+    $("#p-tint").style.backgroundImage = artBg(rec.title);
+  } else if (!idle) {
     $("#p-title").textContent = track ? trackTitle(track) : "Now playing";
     const a = $("#p-artist");
     a.textContent = track ? track.artist || "" : "";
@@ -232,12 +264,12 @@ const online = async (send) => {
 };
 
 /**
- * Seek the track `hash` (default: what the bar shows playing) to `ms`, `placement` "snap" (the node
- * moves it to the nearest beat) or "free" (exactly there). It moves nothing if another track is
- * audible by the time it arrives. The one seek of the console: the local clock forgets its position
- * (the next one legitimately jumps).
+ * Seek the track `hash` (default: what the bar shows playing, a track or a recording, as the node
+ * named it: store.player.ref) to `ms`, `placement` "snap" (the node moves it to the nearest beat) or
+ * "free" (exactly there). It moves nothing if another item is audible by the time it arrives. The
+ * one seek of the console: the local clock forgets its position (the next one legitimately jumps).
  */
-export function seekTo(ms, { placement = "free", hash = store.player.now } = {}) {
+export function seekTo(ms, { placement = "free", hash = store.player.ref } = {}) {
   clock = clockForget(clock);
   return actions.seek({ to_ms: Math.round(ms), placement, hash });
 }
@@ -249,7 +281,7 @@ export function seekBeats(beats, hash) {
 }
 
 /** Seek to the fraction `frac` (0..1) of the audible track, snapped to the beat unless `free`. */
-export function seekAt(frac, free, hash = store.player.now, dur = durationMs()) {
+export function seekAt(frac, free, hash = store.player.ref, dur = durationMs()) {
   return dur ? seekTo(frac * dur, { placement: free ? "free" : "snap", hash }) : Promise.resolve();
 }
 

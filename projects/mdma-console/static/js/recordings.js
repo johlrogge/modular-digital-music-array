@@ -2,7 +2,7 @@
 // artist, genre, description, cover), Export (pick a preset, follow the render, download) and Delete
 // (into the bin, with Undo); the Bin page (bin.ts) restores and purges. Everything it decides or says is in
 // recordingsLogic.js; this file only draws and calls the node.
-import { cachedPromise, h, api, call, enc } from "./core.js";
+import { actions, cachedPromise, h, api, call, enc } from "./core.js";
 import { fill, icon } from "./dom.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
@@ -52,6 +52,12 @@ const MAX_FAILS = 5;
 
 /** A recording's address under the recordings routes. */
 const at = (id, sub) => BASE + "/" + enc(id) + (sub ? "/" + sub : "");
+
+/**
+ * The row's Play: the recording plays on the node (the mixer) as a held listen, over what plays, with
+ * Back to it (ADR-065). Playing it in this browser is "Play locally", beside it.
+ */
+export const playOnNode = (rec) => btn("play", "Play", { onclick: () => actions.playRecording(rec.id, titleOf(rec)) });
 
 /** The cover and the lines every recording row starts with. */
 function rowHead(rec, sub) {
@@ -324,6 +330,7 @@ function viewRecordings(root) {
     const el = h("div", { class: "bin-row rec-row" }, [
       ...rowHead(rec, subLine(rec)),
       h("div", { class: "btn-row" }, [
+        playOnNode(rec),
         listenBtn,
         btn("wrench", "Edit", { onclick: () => editPanel(panel, rec, (saved) => replace(el, saved)) }),
         btn("download", "Export", { onclick: () => exportPanel(panel, rec) }),

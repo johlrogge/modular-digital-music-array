@@ -6,6 +6,7 @@ import { failure } from "./errors.js";
 import { refusalsFrom, restoreRefused } from "./destructive.js";
 import { formatDuration, plural } from "./format.js";
 import { followJob } from "./poll.js";
+import { isRecordingRef } from "./logic.js";
 
 /**
  * @typedef {import("../../types/api.d.ts").ApiRecording} ApiRecording
@@ -170,6 +171,22 @@ export function importView(view) {
  * @param {Pick<ApiRecording, "title">} row
  */
 export const titleOf = (row) => row.title || "Untitled recording";
+
+/**
+ * The recording that plays on the node, as the bar, the full player and Now playing show it: its
+ * title, artist and cover, and what it is ("Playing recording"). When the node could not read its row
+ * (`recording_error`) that is said in place of what it is, never hidden. Null unless a recording is
+ * audible.
+ * @param {Pick<import("../../types/api.d.ts").StorePlayer, "state" | "ref" | "recording" | "recording_error"> | null | undefined} player
+ * @returns {{ title: string, artist: string, cover_url: string | null, says: string } | null}
+ */
+export function audibleRecording(player) {
+  if (!player || player.state === "idle" || !isRecordingRef(player.ref)) return null;
+  const row = player.recording;
+  if (row) return { title: titleOf(row), artist: row.artist || "", cover_url: row.cover_url, says: "Playing recording" };
+  const why = player.recording_error || "the node did not say";
+  return { title: "Recording", artist: "", cover_url: null, says: "Playing recording (details unavailable: " + why + ")" };
+}
 
 /**
  * "2 parts", and when it has parts, the shape of them: "1 part · FLAC · 1.4 GB".

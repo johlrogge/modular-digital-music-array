@@ -12,8 +12,8 @@
 //              One refresh can fire both player and queue; each fires at most once per refresh.
 //   position   on every PositionUpdate from the server (about once a second while playing), and on
 //              every player answer that says where the track is (a refresh, a seek, a preview).
-//              detail and store.player.position are { hash, position_ms, duration_ms };
-//              position is reset to null whenever player.now changes.
+//              detail and store.player.position are { hash, position_ms, duration_ms }, `hash` the
+//              item's key as player.now has it; position is reset to null whenever player.now changes.
 //   marks      when a track's marks (store.tracks.get(hash).marks) or energy changed after a mark or
 //              energy action, or the macro marks (store.macros) were loaded. Views redraw hearts and chips in place.
 //   filters    when store.f[key] was changed by the narrowing UI (emitted by narrow.js).
@@ -27,7 +27,7 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
+import { LIKED, itemKey, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
 import { plural } from "./format.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
@@ -45,7 +45,7 @@ export const store = {
   tracks: new Map(), // hash -> Track (see logic.js for the shape)
   order: [], // hashes, catalogue order
   playlists: [], // [{ name, hashes: [full hash, file order, duplicates kept], unavailable: count of lines without a track }]
-  player: { state: "idle", now: null, queue: [], offline: false, position: null, output: null, muted: null, preview: null }, // muted: the node renders silence (ADR-064), null when it cannot say; // state: idle|playing|paused; output: absent|starting|running|stalled|null (unknown); preview: null, or while `now` is a preview { back_to: hash|null, back_at_ms, back_transport } (all null when it goes back to nothing)
+  player: { state: "idle", now: null, ref: null, recording: null, recording_error: null, queue: [], offline: false, position: null, output: null, muted: null, preview: null }, // now: what is audible as logic.js itemKey (a track's hash, "recording:<uuid>"); ref: the node's raw value of it (for a seek); recording: the recordings row while one is audible, else null; recording_error: the library's words when that row could not be read; muted: the node renders silence (ADR-064), null when it cannot say; // state: idle|playing|paused; output: absent|starting|running|stalled|null (unknown); preview: null, or while `now` is a preview { back_to: hash|null, back_at_ms, back_transport } (all null when it goes back to nothing)
   nb: {}, // per-view narrowing text, keyed by view key
   f: {}, // per-view filters keyed by view key (like nb); absent means none. Read with narrow.js filtersOf(key). Sticky for the session
   ni: {}, // per-view instance (album or artist name) the narrowing state in nb/f belongs to; see narrow.js claimNarrowing
@@ -285,24 +285,31 @@ export function applyQueue(queue) {
   emit("queue");
 }
 
-const samePreview = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
-/** Apply a GET /api/player body: { state, now, queue, output, position_ms, duration_ms, preview }. Fires player, position and/or queue, see the header. */
+/** Apply a GET /api/player body: { state, now, queue, output, position_ms, duration_ms, preview, recording }. `now` is kept as its itemKey, the raw value as `ref`. Fires player, position and/or queue, see the header. */
 export function applyPlayer(body) {
   const p = store.player;
+  const now = itemKey(body.now);
   const out = body.output ?? null;
   const muted = body.muted ?? null;
   const preview = body.preview ?? null;
-  const changed = p.state !== body.state || p.now !== body.now || p.output !== out || p.muted !== muted || !samePreview(p.preview, preview);
-  if (p.now !== body.now) p.position = null;
+  const recording = body.recording ?? null;
+  const recordingError = body.recording_error ?? null;
+  const changed =
+    p.state !== body.state || p.now !== now || p.output !== out || p.muted !== muted || !sameJson(p.preview, preview) || !sameJson(p.recording, recording) || p.recording_error !== recordingError;
+  if (p.now !== now) p.position = null;
   p.state = body.state;
-  p.now = body.now;
+  p.now = now;
+  p.ref = body.now ?? null;
+  p.recording = recording;
+  p.recording_error = recordingError;
   p.output = out;
   p.muted = muted;
   p.preview = preview;
   if (changed) emit("player");
   if (body.position_ms != null) {
-    p.position = { hash: body.now, position_ms: body.position_ms, duration_ms: body.duration_ms };
+    p.position = { hash: now, position_ms: body.position_ms, duration_ms: body.duration_ms };
     emit("position", p.position);
   }
   applyQueue(body.queue || []);
@@ -349,7 +356,7 @@ const loadCatalogueSoon = debounce(loadCatalogue, 2000);
 export function handleServerEvent(ev) {
   const type = ev && ev.type;
   if (type === "PositionUpdate") {
-    store.player.position = { hash: ev.hash, position_ms: ev.position_ms, duration_ms: ev.duration_ms };
+    store.player.position = { hash: itemKey(ev.hash), position_ms: ev.position_ms, duration_ms: ev.duration_ms };
     emit("position", store.player.position);
   } else if (type === "MuteChanged") {
     const muted = ev.muted ?? null;
@@ -725,6 +732,12 @@ export const actions = {
       when: "control",
       done: () => toast("Previewing “" + subject + "”", actions.back, "Back"),
     }),
+  /** Play the recording `id` (titled `title`) on the node at once, over what plays, holding that to go back to as a preview does (ADR-065). Toast says "Playing recording “X”" with a Back action. Not a play, not a queue change. */
+  playRecording: (id, title) =>
+    playerAction("/api/preview", { recording: id }, "play the recording", {
+      when: "control",
+      done: () => toast("Playing recording “" + title + "”", actions.back, "Back"),
+    }),
   /** End the preview and go back to what it held (stop, when it held nothing). Toast says where it went. */
   back: () =>
     playerAction("/api/preview/back", {}, "go back", {
@@ -733,11 +746,12 @@ export const actions = {
     }),
   /**
    * Move the audible track: { to_ms, placement: "snap"|"free", hash? } or { by_beats, hash? }. The
-   * node snaps to the beat or places freely as asked. With `hash` it refuses (409) unless that
-   * track is the audible one, so a seek meant for a preview that just ended moves nothing. It is also
-   * checked when its turn comes: one for a track that is no longer audible is not sent at all.
+   * node snaps to the beat or places freely as asked. With `hash` (the item as the node names it: a
+   * track's hash, or store.player.ref for a recording) it refuses (409) unless that item is the
+   * audible one, so a seek meant for a preview that just ended moves nothing. It is also checked when
+   * its turn comes: one for an item that is no longer audible is not sent at all.
    */
-  seek: (body) => playerAction("/api/seek", body, "seek", { when: "seek", still: () => !body.hash || store.player.now === body.hash }),
+  seek: (body) => playerAction("/api/seek", body, "seek", { when: "seek", still: () => !body.hash || store.player.now === itemKey(body.hash) }),
 };
 
 /** How many event subscriptions exist: for tests that importing subscribes to nothing (router.js counts the routes). */

@@ -101,6 +101,7 @@ function test(name: string, fn: () => void | Promise<void>): void {
     (core.store.player as { state: string; now: string | null }).state = "idle";
     (core.store.player as { now: string | null }).now = null;
     (core.store.player as { queue: string[] }).queue = [];
+    Object.assign(core.store.player, { ref: null, recording: null, recording_error: null });
     node.answers[HISTORY] = plays;
     go("#/settings");
     go("#/queue");
@@ -124,6 +125,29 @@ test("Now playing shows what plays, above the count", () => {
   core.emit("player");
   doc.animate();
   assertEquals([qview().querySelector(".qnow .t")!.textContent, qview().querySelectorAll(".q-label").map((l) => l.textContent)], ["Song c", ["Now playing", "Next · 1 song"]]);
+});
+
+test("Now playing names a recording as the bar does, never as an unknown track", () => {
+  queued([A]);
+  const recording = { id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", title: "Friday night", artist: "DJ Roger", cover_url: null };
+  Object.assign(core.store.player, { state: "playing", now: "recording:" + recording.id, ref: { recording: recording.id }, recording, recording_error: null });
+  core.emit("player");
+  doc.animate();
+  const shown = () => [qview().querySelector(".qnow .t")!.textContent, qview().querySelector(".qnow .m")!.textContent];
+  const named = shown();
+  // Untitled, it is named as the recordings page names it; unread, it says why.
+  Object.assign(core.store.player, { recording: { ...recording, title: null } });
+  core.emit("player");
+  doc.animate();
+  const untitled = shown();
+  Object.assign(core.store.player, { recording: null, recording_error: "the library: timed out" });
+  core.emit("player");
+  doc.animate();
+  assertEquals([named, untitled, shown()], [
+    ["Friday night", "Playing recording"],
+    ["Untitled recording", "Playing recording"],
+    ["Recording", "Playing recording (details unavailable: the library: timed out)"],
+  ]);
 });
 
 test("the topbar's Clear clears the live Up next at once with 5 songs or fewer", async () => {

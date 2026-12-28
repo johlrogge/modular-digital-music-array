@@ -42,7 +42,7 @@ import {
 import { COLUMNS, techLine } from "./trackListLogic.js";
 import { lockAxis, shouldCommit } from "./swipeLogic.js";
 import { isIdle, LIKED, likeView, markLabel, trackTitle } from "./logic.js";
-import type { ApiPlayer, ApiTrack } from "../../types/api.d.ts";
+import type { ApiTrack, StorePlayer } from "../../types/api.d.ts";
 
 /** A row's identity in its list: the track's hash and which copy of it, `hash#nth` (a list may hold a track twice; trackListView.ts rowKeys). */
 export type RowKey = string;
@@ -366,7 +366,7 @@ export interface Tool {
 }
 
 /** The player as the console keeps it: the node's, with the preview it is in, if any. */
-export type RowPlayer = ApiPlayer & { readonly preview?: unknown };
+export type RowPlayer = StorePlayer & { readonly preview?: unknown };
 
 /** What the list knows of a row that the track doesn't say. */
 export interface RowHow {
