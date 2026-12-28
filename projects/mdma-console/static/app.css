@@ -192,21 +192,39 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .icon-btn.mute[aria-pressed="true"]{color:var(--accent-strong)}
 .npbar .mini-progress{position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--line);border-radius:2px;overflow:hidden}
 .npbar .mini-progress i{display:block;height:100%;background:var(--progress);width:0}
-.npbar .desk{display:none}
-.npbar .mob{display:flex;align-items:center}
+/* One set of controls at every width (app.html): the title on the left, the transport, the speaker and the
+   other icons on the right. From 600 px the transport is centred between two alike tracks (#299); under it
+   the title takes the room (Joakim, Ludwig 1554), and Like and Listen, then Previous, then the cover give
+   way, never the speaker (#298); each is in the full player too. Wide adds the seek and Up next and paints
+   play as the accent; narrow has the mini progress instead. The widths: playerBar.test.ts. */
+.npbar .now{display:flex;align-items:center;gap:var(--s-3);min-width:0}
+.npbar .center,.npbar .right,.npbar .transport{display:flex;align-items:center;gap:0}
+.npbar .right{justify-content:flex-end}
 .app.offline .npbar .ctl{opacity:.35;pointer-events:none}
 @media (min-width:1024px){
   .npbar{left:0;right:0;bottom:0;border-radius:0;border:0;border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(220px,1fr) minmax(320px,560px) minmax(220px,1fr);padding:0 var(--s-5);gap:var(--s-5);cursor:default;box-shadow:none}
-  .npbar .now{display:flex;align-items:center;gap:var(--s-3);min-width:0;cursor:pointer}
+  .npbar .now{cursor:pointer}
   .npbar .art{width:56px}
   .npbar .t{font-size:var(--fs-md)}
   .npbar .m{font-size:var(--fs-sm)}
-  .npbar .mini-progress,.npbar .mob{display:none}
-  .npbar .desk{display:flex}
-  .npbar .center{flex-direction:column;align-items:center;gap:2px}
-  .npbar .right{justify-content:flex-end;align-items:center;gap:var(--s-1)}
+  .npbar .mini-progress{display:none}
+  .npbar .center{flex-direction:column;gap:2px}
+  .npbar .transport{gap:var(--s-2)}
+  .npbar .right{gap:var(--s-1)}
+  .npbar .transport svg.i.fill{width:20px;height:20px}
+  .npbar .pp,.npbar .pp:hover{background:var(--accent);color:var(--accent-ink)}
+  .npbar .pp:hover{transform:scale(1.05)}
 }
-@media (max-width:1023px){ .npbar .now{display:flex;align-items:center;gap:var(--s-3);flex:1;min-width:0} }
+@media (max-width:1023px){
+  .npbar,.npbar[hidden]{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr)}
+  .npbar .seek,.npbar [data-open-queue]{display:none}
+}
+@media (max-width:599px){
+  .npbar,.npbar[hidden]{grid-template-columns:minmax(0,1fr) auto auto}
+  .npbar .right [data-like-now],.npbar .right .listen-btn{display:none}
+}
+@media (max-width:399px){ .npbar [data-prev]{display:none} }
+@media (max-width:359px){ .npbar .art{display:none} }
 
 /* Listen along on this device (listen.js): the headphones toggle in the bar and the full player. Cyan when
    on, like everything that sounds in this browser rather than on the node. Usable offline too (to stop it). */
@@ -221,8 +239,6 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .npbar .listen-note[hidden]{display:none}
 .player .listen-note{font-size:var(--fs-xs);color:var(--text-2);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .transport{display:flex;align-items:center;gap:var(--s-2)}
-.pp-big{width:44px;height:44px;border-radius:var(--r-sm);background:var(--accent);color:var(--accent-ink);display:grid;place-items:center}
-.pp-big:hover{transform:scale(1.05)}
 .seek{display:flex;align-items:center;gap:var(--s-2);width:100%;font-size:var(--fs-xs);color:var(--text-3)}
 .seek span{min-width:40px;text-align:center}
 input[type=range].slider{-webkit-appearance:none;appearance:none;flex:1;height:20px;background:transparent;cursor:pointer;--p:0%}
