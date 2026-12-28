@@ -129,14 +129,14 @@ test("Now playing shows what plays, above the count", () => {
 
 test("Now playing names a recording as the bar does, never as an unknown track", () => {
   queued([A]);
-  const recording = { id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", title: "Friday night", artist: "DJ Roger", cover_url: null };
+  const recording = { id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", name: "Friday night", title: "Friday night", artist: "DJ Roger", cover_url: null };
   Object.assign(core.store.player, { state: "playing", now: "recording:" + recording.id, ref: { recording: recording.id }, recording, recording_error: null });
   core.emit("player");
   doc.animate();
   const shown = () => [qview().querySelector(".qnow .t")!.textContent, qview().querySelector(".qnow .m")!.textContent];
   const named = shown();
   // Untitled, it is named as the recordings page names it; unread, it says why.
-  Object.assign(core.store.player, { recording: { ...recording, title: null } });
+  Object.assign(core.store.player, { recording: { ...recording, name: "2026-03-14", title: null } });
   core.emit("player");
   doc.animate();
   const untitled = shown();
@@ -145,7 +145,7 @@ test("Now playing names a recording as the bar does, never as an unknown track",
   doc.animate();
   assertEquals([named, untitled, shown()], [
     ["Friday night", "Playing recording"],
-    ["Untitled recording", "Playing recording"],
+    ["2026-03-14", "Playing recording"],
     ["Recording", "Playing recording (details unavailable: the library: timed out)"],
   ]);
 });

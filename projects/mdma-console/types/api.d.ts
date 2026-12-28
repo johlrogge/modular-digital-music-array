@@ -350,6 +350,8 @@ export interface RecordingRow {
  * GET /api/recordings and GET /api/recordings/bin, and the answer of the writes below.
  */
 export type ApiRecording = RecordingRow & {
+  /** What the user calls it, by the CLI's and the TUI's rule (recordings_view recording_name): its title, else its date, else the start of its id. */
+  name: string;
   /** "/covers/<hex>" when the recording states a cover, else null. */
   cover_url: string | null;
 };

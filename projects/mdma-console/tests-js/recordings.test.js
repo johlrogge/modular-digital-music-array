@@ -92,7 +92,7 @@ Deno.test("what is shown after an answer is what the answer lists", () => {
 const apiError = (status, body) => Object.assign(new Error("api"), { status, body });
 const preset = (key) => ({ key, label: key.toUpperCase(), format: {}, normalize: "peak:-1" });
 const part = { name: "a.flac", duration: "1:02:06", format: "FLAC", size: "1.4 GB" };
-const row = (o = {}) => ({ id: "abc", short_id: "ab", title: "Set", artist: "DJ", genre: null, description: null, recorded: "2026-03-14 23:11 (recorder clock)", length: "2h04m", parts: [part], device: "DR-40X", cut_short: false, state: "active", cover_url: null, ...o });
+const row = (o = {}) => ({ id: "abc", short_id: "ab", name: "Set", title: "Set", artist: "DJ", genre: null, description: null, recorded: "2026-03-14 23:11 (recorder clock)", length: "2h04m", parts: [part], device: "DR-40X", cut_short: false, state: "active", cover_url: null, ...o });
 const render = (o = {}) => ({ state: "running", phase: null, percent: null, eta_seconds: null, text: null, finished: null, failed: null, download_name: null, preset: "share", normalize: "peak:-1", status_url: "/s", download_url: null, ...o });
 const importing = (o = {}) => ({ state: "running", restoring: true, phase: null, percent: null, takes_done: null, takes_total: null, bytes_done: null, bytes_total: null, eta_seconds: null, text: null, finished: null, stopped: null, failed: null, failures: [], ...o });
 
@@ -195,7 +195,9 @@ Deno.test("lost jobs are explained by why and what", () => {
 });
 
 Deno.test("rows: title, parts and the line under the title", () => {
-  same(titleOf(row({ title: null })), "Untitled recording");
+  // The name is the console's answer (the CLI's and the TUI's rule), never a rule of the page's.
+  same(titleOf(row({ title: null, name: "2026-03-14" })), "2026-03-14");
+  same(titleOf(row({ title: "Set", name: "ab" })), "ab");
   same(titleOf(row()), "Set");
   same(partsText(row()), "1 part · FLAC · 1.4 GB");
   same(partsText(row({ parts: [part, part] })), "2 parts");

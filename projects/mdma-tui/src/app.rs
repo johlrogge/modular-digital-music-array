@@ -858,7 +858,8 @@ mod tests {
         use crate::events::AppEvent;
         use crate::test_support::{Services, NODE_RECORDING};
         let world = World::new(Some(catalog()));
-        let _services = Services::start(&world);
+        let services = Services::start(&world);
+        services.hold_recording();
         let pane = || -> Box<dyn Pane> { Box::new(StubPane::new("Pane", 0)) };
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = App::new(pane(), pane(), world.link(), Some(rx), ColorMode::TrueColor);
@@ -874,6 +875,45 @@ mod tests {
         let shown = render_text(&app);
         assert!(shown.contains("Node DJ  —  Node Recording"), "{shown}");
         assert!(!shown.contains(NODE_RECORDING), "{shown}");
+    }
+
+    /// When the listen ends, the bar shows the track it held again: the end makes the TUI ask the
+    /// node what is audible, and the node says the track.
+    #[test]
+    fn the_held_track_is_shown_again_when_the_listen_ends() {
+        use crate::events::AppEvent;
+        use crate::test_support::{node_hash, Services, NODE_RECORDING};
+        let world = World::new(Some(catalog()));
+        let services = Services::start(&world);
+        let pane = || -> Box<dyn Pane> { Box::new(StubPane::new("Pane", 0)) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(pane(), pane(), world.link(), Some(rx), ColorMode::TrueColor);
+        let recording = || PlayRef::Recording(NODE_RECORDING.parse().unwrap());
+        let deck = app.now_playing.deck();
+
+        services.hold_recording();
+        tx.send(AppEvent::Playback(PlaybackEvent::PreviewStarted {
+            hash: recording(),
+            back_to: Some(node_hash()),
+            deck,
+        }))
+        .unwrap();
+        app.drain_events();
+        let during = render_text(&app);
+
+        services.play_track();
+        tx.send(AppEvent::Playback(PlaybackEvent::PreviewEnded {
+            hash: recording(),
+            resumed: Some(node_hash()),
+            deck,
+        }))
+        .unwrap();
+        app.drain_events();
+        let after = render_text(&app);
+
+        assert!(during.contains("Node DJ  —  Node Recording"), "{during}");
+        assert!(after.contains("Node Artist  —  Node Title"), "{after}");
+        assert!(!after.contains("Node Recording"), "{after}");
     }
 
     #[test]
