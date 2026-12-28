@@ -1,6 +1,6 @@
 // @ts-check
 // Listen along on this device (ADR-064), as pure rules (ADR-040 section 4). No page, no network, no timers;
-// listen.js owns the one <audio> element and the toggle.
+// listen.js owns the gapless chain (gaplessChain.js) the item plays through, and the toggle.
 //
 // The node always plays. Listening along makes THIS browser play the same item too, following the node's
 // transport: it never sends a playback command, never touches a deck, the queue or the play facts.
@@ -33,7 +33,10 @@
 //     BACKOFF_MS, keep playing.
 //   - A late position tick of the previous track is no position at all (as player.js does).
 //   - A file that is gone, or a format this browser can't decode, is not tried again for that item.
-import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } from "./logic.js";
+//   - An item is its parts (gaplessChain.js): a track is its file; a recording's parts come from its
+//     listen answer, asked for once (resolve) before it can load. A recording the listen route refuses
+//     is refused in the route's words.
+import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync, isRecordingRef } from "./logic.js";
 
 /**
  * @typedef {import("./logic.js").NodeClock} NodeClock
@@ -42,12 +45,15 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
  * @typedef {{
  *   state: string,
  *   now: string | null,
+ *   ref?: import("../../types/api.d.ts").PlayRef | null,
  *   offline?: boolean,
  *   output?: string | null,
  *   position?: Position | null,
  * }} Snapshot
  * @typedef {{ item: string | null, ms: number, paused: boolean, ended: boolean, waiting: boolean }} Observation
  * @typedef {{ item: string, notice: string }} Refusal
+ * @typedef {import("./gaplessChain.js").Part} Part
+ * @typedef {{ item: string, parts: Part[] }} Source a recording's parts, as its listen answer gave them
  * @typedef {{
  *   clock: NodeClock,
  *   samples: Sample[],
@@ -58,10 +64,13 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync } fr
  *   struggling: boolean,
  *   requestedAt: number | null,
  *   refused: Refusal | null,
+ *   source: Source | null,
+ *   resolving: string | null,
  *   blocked: boolean,
  *   claimed: { at: number, tab: string } | null,
  * }} Follower
- * @typedef {{ type: "load", item: string, src: string, atMs: number, play: boolean }
+ * @typedef {{ type: "load", item: string, parts: Part[], atMs: number, play: boolean }
+ *   | { type: "resolve", item: string, recording: string }
  *   | { type: "seek", atMs: number }
  *   | { type: "play", atMs: number | null }
  *   | { type: "pause" }
@@ -74,7 +83,6 @@ export const LISTEN_HERE = "Listen on this device";
 export const LISTENING_HERE = "Listening on this device";
 /** The notes beside the toggle. */
 export const CANT_KEEP_UP = "Can't keep up";
-export const HELD_BY_RECORDING = "Paused: a recording is playing here";
 export const TAP_TO_LISTEN = "Tap to start listening here";
 export const PLAYING_ELSEWHERE = "Playing in another tab";
 
@@ -106,8 +114,21 @@ export const REQUEST_TIMEOUT_MS = 5000;
 /** The address the element plays: the file as stored (format=original is the route's default). @param {string} hash */
 export const sourceOf = (hash) => "/export/" + encodeURIComponent(hash);
 
-/** The parts an item plays, in order. A track is one part; a recording's parts come in a later slice. @param {string} item */
-export const partsOf = (item) => [sourceOf(item)];
+/** The address of a recording's listen answer (GET /api/recordings/:id/listen). @param {string} recording */
+export const listenOf = (recording) => "/api/recordings/" + encodeURIComponent(recording) + "/listen";
+
+/**
+ * The parts the audible item plays, in order: a track is one part, its file (length unknown until its
+ * metadata); a recording is the parts of its listen answer, null until that came.
+ * @param {Pick<Snapshot, "now" | "ref">} player
+ * @param {Source | null} source
+ * @returns {Part[] | null}
+ */
+export function partsOf(player, source) {
+  if (!player.now) return null;
+  if (isRecordingRef(player.ref)) return source && source.item === player.now ? source.parts : null;
+  return [{ url: sourceOf(player.now), duration_ms: null }];
+}
 
 /** Nothing measured, nothing requested, no position known. @returns {Follower} */
 export const initial = () => ({
@@ -120,6 +141,8 @@ export const initial = () => ({
   struggling: false,
   requestedAt: null,
   refused: null,
+  source: null,
+  resolving: null,
   blocked: false,
   claimed: null,
 });
@@ -229,6 +252,13 @@ export function decide({ follower: f, seen }, element, player, now) {
   const ahead = (/** @type {number} */ ms) => Math.round(ms + f.lead);
 
   if (element.item !== item) {
+    const parts = partsOf(player, f.source);
+    // A recording's parts are asked for once, as soon as it is audible (also before its position, or a
+    // press, comes); the element stops meanwhile. A passing failure asks again at the next update.
+    if (!parts) {
+      if (f.resolving === item || !isRecordingRef(player.ref)) return { follower: f, action: stopped(element) };
+      return { follower: { ...f, resolving: item }, action: { type: "resolve", item, recording: player.ref.recording } };
+    }
     // Where the new item is not known yet (its position has not come): the old one must not play on.
     if (nodeMs === null) return { follower: f, action: stopped(element) };
     const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
@@ -236,7 +266,7 @@ export function decide({ follower: f, seen }, element, player, now) {
     if (f.blocked) return { follower: f, action: stopped(element) };
     return {
       follower: { ...fresh, requestedAt: playing ? now : null },
-      action: { type: "load", item, src: partsOf(item)[0], atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing },
+      action: { type: "load", item, parts, atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing },
     };
   }
 
@@ -318,6 +348,31 @@ export const unblocked = (f) => ({ ...f, blocked: false });
  */
 export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, requestedAt: null });
 
+/**
+ * The listen answer of recording `item` came: its parts are known, the next step loads them. An answer
+ * for a request this follower no longer waits for (it started over) changes nothing.
+ * @param {Follower} f
+ * @param {string} item
+ * @param {import("../../types/api.d.ts").ListenAnswer} answer
+ * @returns {Follower}
+ */
+export const resolved = (f, item, answer) => (f.resolving === item ? { ...f, resolving: null, source: { item, parts: answer.parts } } : f);
+
+/**
+ * Asking for recording `item`'s listen answer failed with `status` (0: no answer) and the node's words.
+ * A 404 is a recording that can't be heard: refused, in the route's own words. Anything passing is
+ * asked again at the next update.
+ * @param {Follower} f
+ * @param {string} item
+ * @param {{ status: number, words: string | null }} failed
+ * @returns {Follower}
+ */
+export function unresolved(f, item, { status, words }) {
+  if (f.resolving !== item) return f;
+  const asked = { ...f, resolving: null };
+  return status === 404 ? refuse(asked, item, words || errorText({ status, recording: true })) : asked;
+}
+
 /* ------------------------------------------------------------ one follower per browser */
 
 // The toggle is ONE switch per browser, shown the same in every tab. Every tab of the origin shares the
@@ -325,7 +380,6 @@ export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, r
 //   off        listening along is off
 //   waiting    restored from a saved on, never claimed: "Tap to start listening here"
 //   on         this tab listens (it claimed); `blocked` only means the browser refused to play: a press retries
-//   held       this tab listens, but a recording plays here
 //   elsewhere  another tab listens: shown pressed, "Playing in another tab"
 // Only a press claims the stream; loading a page never does. Every transition returns the whole next
 // state and the messages to say: { mode, follower, say }; listen.js only applies the side effects.
@@ -335,12 +389,10 @@ export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, r
 //   waiting     on, says claim             elsewhere    off        waiting     -
 //   on          off, says off              elsewhere*   off*       waiting*    answers claim
 //   on, refused on (unblocked), says claim elsewhere*   off*       waiting*    answers claim
-//   held        off, says off              elsewhere*   off*       waiting*    answers claim
 //   elsewhere   off, says off              elsewhere    off        waiting     -
 //   (* only when the message is newer than this tab's own claim, ordered by (at, tab); older is ignored)
 //   pagehide: the tab that sounds says left; every tab goes where a reload would put it (restore).
 //   restore:  a saved on is waiting, anything else is off; it says query, and a tab that sounds answers claim.
-//   hold/free (a recording takes the device, and lets it go): on <-> held, nothing else changes.
 // Every tab keeps the node's clock (watch, on every event); only the tab that listens acts (decide).
 /** What a tab says: it starts sounding, turns off, leaves, or (just loaded) asks who sounds. */
 export const LISTEN_CLAIM = "claim";
@@ -349,14 +401,14 @@ export const LISTEN_LEFT = "left";
 export const LISTEN_QUERY = "query";
 
 /**
- * @typedef {"off" | "waiting" | "on" | "held" | "elsewhere"} Mode
+ * @typedef {"off" | "waiting" | "on" | "elsewhere"} Mode
  * @typedef {{ tab: string, at: number }} Env this page's id (random, one per page) and the time (ms)
  * @typedef {{ kind: string, tab: string, at: number }} Message
  * @typedef {{ mode: Mode, follower: Follower, say: Message[] }} Next
  */
 
-/** Whether this tab is the one that listens: it claimed (playing, or refused by the browser), or a recording holds it. @param {Mode} mode */
-export const sounds = (mode) => mode === "on" || mode === "held";
+/** Whether this tab is the one that listens: it claimed (playing, or refused by the browser). @param {Mode} mode */
+export const sounds = (mode) => mode === "on";
 
 /** @param {string} kind @param {Env} env @returns {Message} */
 const message = (kind, env) => ({ kind, tab: env.tab, at: env.at });
@@ -424,30 +476,10 @@ export function onLeave(mode, f, env) {
   return { ...back, say: sounds(mode) ? [message(LISTEN_LEFT, env)] : [] };
 }
 
-/** The follower starts over (the element is let go of) but keeps its claim: the tab still listens. @param {Follower} f */
-const holding = (f) => ({ ...restart(f), claimed: f.claimed });
-
-/**
- * A recording took the device: a tab that plays holds (it still listens, silently); any other is unchanged.
- * @param {Mode} mode
- * @param {Follower} f
- * @returns {Next}
- */
-export const onHold = (mode, f) => (mode === "on" ? { mode: "held", follower: holding(f), say: [] } : { mode, follower: f, say: [] });
-
-/**
- * The device is free again: a held tab plays on, from where the node is; any other is unchanged.
- * @param {Mode} mode
- * @param {Follower} f
- * @returns {Next}
- */
-export const onFree = (mode, f) => ({ mode: mode === "held" ? "on" : mode, follower: f, say: [] });
-
 /**
  * What the toggle shows: pressed or not, its tooltip, and the note beside it ("" for none). Its
  * accessible name is always LISTEN_HERE; pressed says whether it is on, the note describes it.
- * `mode`: off; waiting (a saved on, tap to start); on (following); held (a recording plays on this
- * device); elsewhere (another tab listens).
+ * `mode`: off; waiting (a saved on, tap to start); on (following); elsewhere (another tab listens).
  * @param {Mode} mode
  * @param {Follower} f
  * @param {Snapshot} p
@@ -457,7 +489,6 @@ export function view(mode, f, p) {
   let note = "";
   if (mode === "elsewhere") note = PLAYING_ELSEWHERE;
   else if (mode === "waiting") note = TAP_TO_LISTEN;
-  else if (mode === "held") note = HELD_BY_RECORDING;
   else if (f.refused && f.refused.item === p.now) note = f.refused.notice;
   else if (f.blocked) note = TAP_TO_LISTEN;
   else if (f.struggling) note = CANT_KEEP_UP;
@@ -477,12 +508,12 @@ export const MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
  * file (a HEAD): `reached` whether it answered, `status` its failing status (null when ok) and `format`
  * the file's. Refuse the item (not tried again until the node plays another) only when the file is gone
  * (404) or this browser can't decode it; anything passing (a lost connection, a 503, no answer, an
- * abort) is tried again at the next update.
- * @param {{ code: number | null, reached: boolean, status?: number | null, format?: string | null }} f
+ * abort) is tried again at the next update. `recording` says the item is a recording (its words).
+ * @param {{ code: number | null, reached: boolean, status?: number | null, format?: string | null, recording?: boolean }} f
  * @returns {{ refuse: string } | { retry: true }}
  */
-export function failure({ code, reached, status = null, format = null }) {
-  if (status === 404) return { refuse: errorText({ status }) };
+export function failure({ code, reached, status = null, format = null, recording = false }) {
+  if (status === 404) return { refuse: errorText({ status, recording }) };
   if (!reached || (status && status >= 400) || code === MEDIA_ERR_NETWORK) return { retry: true };
   if (code === MEDIA_ERR_DECODE || code === MEDIA_ERR_SRC_NOT_SUPPORTED) return { refuse: errorText({ format }) };
   return { retry: true };
@@ -490,13 +521,15 @@ export function failure({ code, reached, status = null, format = null }) {
 
 /**
  * The note for a failure. A known HTTP failure of the file says that; a network error says the
- * connection; anything else is the device refusing the format, named when it is known.
- * @param {{ format?: string | null, status?: number | null, code?: number | null }} f
+ * connection; anything else is the device refusing the format, named when it is known. A recording
+ * (`recording`) is named as one.
+ * @param {{ format?: string | null, status?: number | null, code?: number | null, recording?: boolean }} f
  */
-export function errorText({ format, status, code }) {
-  if (status === 404) return "That track's file is gone from the node";
-  if (status && status >= 400) return "Couldn't load that track (HTTP " + status + ")";
-  if (code === MEDIA_ERR_NETWORK) return "Lost the connection while loading that track";
+export function errorText({ format, status, code, recording = false }) {
+  const that = recording ? "recording" : "track";
+  if (status === 404) return "That " + that + "'s file is gone from the node";
+  if (status && status >= 400) return "Couldn't load that " + that + " (HTTP " + status + ")";
+  if (code === MEDIA_ERR_NETWORK) return "Lost the connection while loading that " + that;
   return "This device can't play this file" + (format ? " (" + format + ")" : "");
 }
 

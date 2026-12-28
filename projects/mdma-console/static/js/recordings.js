@@ -8,12 +8,10 @@ import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { failure } from "./errors.js";
 import { binWithUndo } from "./destructive.js";
-import { latest } from "./flow.js";
 import { followJob, lifetime } from "./poll.js";
 import { art } from "./art.js";
 import { btn, topbar, emptyNote, failedNote, loadInto, sectionHead, titleCell } from "./domPage.js";
 import { mountPanels } from "./extensionsUi.js";
-import { claimLocal, releaseLocal } from "./localSound.js";
 import {
   LIST_POLL_MS,
   pendingRow,
@@ -34,17 +32,8 @@ import {
   titleOf,
   subLine,
   partLines,
-  partLengths,
-  locate,
-  globalPosition,
-  progressText,
-  nextPart,
-  preloadPart,
-  handoffDelay,
   metadataPlan,
   clearedText,
-  PLAY_LOCALLY,
-  ON_THIS_DEVICE,
 } from "./recordingsLogic.js";
 
 const BASE = "/api/recordings";
@@ -55,7 +44,7 @@ const at = (id, sub) => BASE + "/" + enc(id) + (sub ? "/" + sub : "");
 
 /**
  * The row's Play: the recording plays on the node (the mixer) as a held listen, over what plays, with
- * Back to it (ADR-065). Playing it in this browser is "Play locally", beside it.
+ * Back to it (ADR-065). To hear it on this device too, listen along (listen.js) follows the node.
  */
 export const playOnNode = (rec) => btn("play", "Play", { onclick: () => actions.playRecording(rec.id, titleOf(rec)) });
 
@@ -73,7 +62,7 @@ function viewRecordings(root) {
   const bin = h("a", { class: "btn ghost", href: "#/bin", style: "text-decoration:none" }, [icon("trash", "sm"), "Bin"]);
   // The captures that have ended and are not recordings yet (the node is still saving them): rows of
   // their own above the list, so that asking again every few seconds does not redraw the list (and
-  // close the player or an open edit). Watched for as long as any are listed, however long the save
+  // close an open edit). Watched for as long as any are listed, however long the save
   // takes; when one has gone it became a recording, and the list is read again.
   const saving = h("div", { class: "list" });
   let shown = new Set(); // the sessions drawn as pending, and the one that has just ended
@@ -113,7 +102,7 @@ function viewRecordings(root) {
   const listing = loadInto(body, {
     life,
     load: () => api(BASE),
-    // Try again goes through draw: it also stops the followed exports and the local player
+    // Try again goes through draw: it also stops the followed exports
     failed: (e) => failedNote("Couldn't load the recordings", e, draw),
     render: (list) => {
       return list.length ? [sectionHead("Recordings", { count: list.length }), h("div", { class: "list" }, list.map(row))] : [emptyNote(...NO_RECORDINGS)];
@@ -122,200 +111,11 @@ function viewRecordings(root) {
 
   function draw() {
     stops.splice(0).forEach((stop) => stop());
-    if (stopPlaying) stopPlaying(); // its row is about to be drawn again
     return listing.reload();
   }
 
   /** The row `rec` becomes (an answer of a write): drawn in place of `el`. */
-  const replace = (el, rec) => {
-    if (stopPlaying) stopPlaying();
-    el.replaceWith(row(rec));
-  };
-
-  let stopPlaying = null; // closes the player that is open; one recording plays at a time
-  const newestPress = latest(); // the newest press of a Play locally button: an older one still waiting for its answer gives way
-  life.onEnd(() => stopPlaying && stopPlaying());
-
-  /**
-   * Play `rec` locally (in this browser, on this device) in `slot`: its parts one after the other, one
-   * seek bar over all of them, in an "On this device" strip. A second press on the same button closes
-   * the player. One sound on this device at a time (localSound.js): starting it pauses listening
-   * along (listen.js), which carries on when it stops; turning listening along on stops it.
-   *
-   * Two audio elements take turns: while one plays a part, the other holds the next part, loaded
-   * ahead. A timer starts it a few ms before the part ends (the `ended` event is the fallback for
-   * a background tab, where timers are slowed), and then the two swap roles. Two elements, not a
-   * playlist on one, because setting `src` always drops the decoder and the buffered data; that
-   * is the gap. It is the best an <audio> element can do (a few ms), short of decoding the
-   * recording into the Web Audio API, which a multi-gigabyte FLAC rules out.
-   */
-  async function listen(rec, slot, button) {
-    const mine = newestPress();
-    if (slot.childNodes.length > 0) {
-      // A second press closes it, and the device is free again (listening along carries on).
-      if (stopPlaying) stopPlaying();
-      return;
-    }
-    // Hold the device while the answer comes: claimed BEFORE the old recording stops, so listening along
-    // does not come back in between. Turning listening along on meanwhile drops this press.
-    let settled = false;
-    const waitStop = () => {
-      if (!settled && mine()) newestPress();
-    };
-    claimLocal(waitStop);
-    if (stopPlaying) stopPlaying(); // the device is held: its release changes nothing
-    let answer;
-    try {
-      answer = await api(at(rec.id, "listen"));
-    } catch (e) {
-      if (mine()) toast(failure("play the recording", e));
-      releaseLocal(waitStop);
-      return;
-    }
-    // Another press came while we waited, the page went, or this row was drawn again.
-    if (!mine() || life.gone || !slot.isConnected) {
-      releaseLocal(waitStop);
-      return;
-    }
-    settled = true;
-    if (stopPlaying) stopPlaying();
-    const lengths = partLengths(answer.parts);
-    const count = lengths.length;
-    let index = 0; // the part `audio` holds
-    let pending = 0; // ms to seek to once the part's metadata is in
-    let loaded = null; // the part `spare` holds, if any
-    let timer = 0;
-    let audio = player();
-    let spare = player();
-    function player() {
-      const a = new Audio();
-      a.preload = "auto";
-      return a;
-    }
-    const seek = h("input", { class: "slider", type: "range", min: 0, max: 0, step: 1, value: 0, "aria-label": "Seek on this device" });
-    const time = h("span", { role: "timer" });
-    const toggle = h("button", { class: "icon-btn ls-pp" });
-    const position = () => globalPosition(lengths, index, audio.currentTime * 1000);
-    const draw = () => {
-      const now = position();
-      const total = lengths.reduce((a, b) => a + b, 0);
-      seek.max = total;
-      seek.value = now;
-      seek.style.setProperty("--p", (total ? Math.round((now / total) * 1000) / 10 : 0) + "%");
-      time.textContent = progressText(lengths, now);
-      fill(toggle, icon(audio.paused ? "play" : "pause", "fill sm"));
-      toggle.setAttribute("aria-label", audio.paused ? "Play" : "Pause");
-    };
-    const empty = (a) => {
-      a.pause();
-      a.removeAttribute("src");
-      a.load();
-    };
-    const remaining = () => lengths[index] - audio.currentTime * 1000;
-    /** Load part `part` into the playing element, from `offset` ms; the spare is loaded again. */
-    const load = (part, offset) => {
-      clearTimeout(timer);
-      index = part;
-      pending = offset;
-      empty(spare); // also ends a tail that is still playing out
-      loaded = null;
-      audio.src = answer.parts[part].url;
-    };
-    /** Keep the spare loaded with the part that follows, once the end is near; time its start. */
-    const prepare = () => {
-      // A spare still playing out the tail of the part before is not free to load.
-      const free = spare.ended || !spare.getAttribute("src");
-      const part = free ? preloadPart(count, index, loaded, remaining()) : null;
-      if (part !== null) {
-        spare.src = answer.parts[part].url;
-        loaded = part;
-      }
-      clearTimeout(timer);
-      if (loaded === index + 1 && !audio.paused) timer = setTimeout(next, handoffDelay(remaining()));
-    };
-    /**
-     * The end of the part: the spare takes over where it is loaded, else the element loads the next one.
-     * The spare starts HANDOFF_LEAD_MS early, so the join overlaps by up to that; the outgoing element
-     * plays out its tail and is emptied on its own `ended`. Nothing is cut.
-     */
-    function next() {
-      clearTimeout(timer);
-      const to = nextPart(count, index);
-      if (to === null) {
-        // The end of the recording: back to the start, paused.
-        load(0, 0);
-        return draw();
-      }
-      if (loaded === to) {
-        const done = audio;
-        audio = spare;
-        spare = done;
-        index = to;
-        loaded = null;
-        audio.play().catch(() => {});
-      } else {
-        load(to, 0);
-        audio.play().catch(() => {});
-      }
-      draw();
-    }
-    // Both elements are listened to; only what the playing one says counts.
-    const playing = (e) => e.target === audio;
-    for (const a of [audio, spare]) {
-      a.addEventListener("loadedmetadata", (e) => {
-        const part = playing(e) ? index : loaded;
-        if (part !== null && Number.isFinite(a.duration)) lengths[part] = Math.round(a.duration * 1000);
-        if (playing(e)) {
-          if (pending) a.currentTime = pending / 1000;
-          pending = 0;
-        }
-        draw();
-      });
-      a.addEventListener("timeupdate", (e) => {
-        if (!playing(e)) return;
-        draw();
-        prepare();
-      });
-      a.addEventListener("play", (e) => playing(e) && (draw(), prepare()));
-      a.addEventListener("pause", (e) => playing(e) && (clearTimeout(timer), draw()));
-      a.addEventListener("ended", (e) => (playing(e) ? next() : empty(a)));
-      a.addEventListener("error", (e) => playing(e) && audio.getAttribute("src") && toast("Couldn't play that recording"));
-    }
-    seek.oninput = () => {
-      const where = locate(lengths, Number(seek.value));
-      if (where.index === index && audio.readyState > 0) audio.currentTime = where.offset / 1000;
-      else load(where.index, where.offset);
-    };
-    toggle.onclick = () => (audio.paused ? audio.play().catch(() => {}) : audio.pause());
-    const stop = () => {
-      clearTimeout(timer);
-      empty(audio);
-      empty(spare);
-      slot.replaceChildren();
-      fill(button, icon("headphones", "sm"), PLAY_LOCALLY);
-      if (stopPlaying === stop) stopPlaying = null;
-      releaseLocal(stop);
-    };
-    stopPlaying = stop;
-    claimLocal(stop); // takes over from waitStop; listening along stays paused until this stops
-    fill(button, icon("close", "sm"), "Close");
-    const close = h("button", { class: "icon-btn ls-close", "aria-label": "Stop playing on this device", title: "Stop playing on this device", onclick: stop }, [icon("close", "sm")]);
-    slot.replaceChildren(
-      h("div", { class: "local-strip inline", role: "region", "aria-label": "Playing on this device" }, [
-        localHead([h("div", { class: "t", text: titleOf(rec) })]),
-        toggle,
-        h("div", { class: "seek num ls-seek" }, [seek, time]),
-        close,
-      ]),
-    );
-    load(0, 0);
-    draw();
-    audio.play().catch(() => {});
-  }
-
-  /** The head of the "On this device" strip: the headphones and the kicker, over `kids` (the title). */
-  const localHead = (kids) =>
-    h("div", { class: "ls-head" }, [icon("headphones", "ls-icon"), h("div", { class: "info" }, [h("div", { class: "k", text: ON_THIS_DEVICE }), ...kids])]);
+  const replace = (el, rec) => el.replaceWith(row(rec));
 
   /** The row of a capture that is being saved: what it is, no buttons. */
   function pendingView(pending) {
@@ -325,18 +125,14 @@ function viewRecordings(root) {
 
   function row(rec) {
     const panel = h("div", { class: "rec-panel" });
-    const player = h("div", { class: "rec-player" });
-    const listenBtn = btn("headphones", PLAY_LOCALLY, { onclick: () => listen(rec, player, listenBtn) });
     const el = h("div", { class: "bin-row rec-row" }, [
       ...rowHead(rec, subLine(rec)),
       h("div", { class: "btn-row" }, [
         playOnNode(rec),
-        listenBtn,
         btn("wrench", "Edit", { onclick: () => editPanel(panel, rec, (saved) => replace(el, saved)) }),
         btn("download", "Export", { onclick: () => exportPanel(panel, rec) }),
         btn("trash", "Delete", { class: "danger", onclick: () => remove(rec) }),
       ]),
-      player,
       panel,
     ]);
     return el;
