@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent } from "../static/js/logic.js";
+import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent, itemKey, isPreviewOf } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey, recentAlbums, cardTracks, playlistTracksIn } from "../static/js/logic.js";
 
 import { fill } from "../static/js/dom.js";
@@ -19,6 +19,20 @@ Deno.test("ownedLogEvent: an event with no log or the library log is the catalog
   eq(ownedLogEvent({ type: "FactsAsserted" }), true);
   eq(ownedLogEvent({ type: "FactsAsserted", log: "library" }), true);
   eq(ownedLogEvent({ type: "FactsAsserted", log: "recordings" }), false);
+});
+
+Deno.test("itemKey: a track is its hash, a recording 'recording:<uuid>', nothing stays null", () => {
+  const hash = "sha256:" + "a".repeat(64);
+  const uuid = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+  eq(itemKey(hash), hash);
+  eq(itemKey({ recording: uuid }), "recording:" + uuid);
+  eq(itemKey(null), null);
+  eq(itemKey(undefined), null);
+  // One key per item, so the comparisons on store.player.now keep working: the same recording is equal,
+  // and a recording is never a track (not even one whose hash were the uuid).
+  eq(itemKey({ recording: uuid }) === itemKey({ recording: uuid }), true);
+  eq(itemKey({ recording: uuid }) === itemKey(uuid), false);
+  eq(isPreviewOf(hash, { now: itemKey({ recording: uuid }), preview: { back_to: hash } }), false);
 });
 
 Deno.test("shown: null, undefined and false are dropped; 0 and the empty string stay", () => {

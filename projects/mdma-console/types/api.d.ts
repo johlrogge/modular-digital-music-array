@@ -123,10 +123,21 @@ export interface ApiTimeline {
   grid: ApiGrid | null;
 }
 
-/** GET /api/player (player.rs). `output` is null when the node cannot say. */
+/**
+ * What is audible (playback_primitives PlayRef, ADR-065 §4): a track is its bare full hash, a
+ * recording `{ recording: "<uuid>" }`. The console keys both with logic.js `itemKey`.
+ */
+export type PlayRef = string | { recording: string };
+
+/**
+ * GET /api/player (player.rs). `output` is null when the node cannot say. The store keeps `now` as
+ * its `itemKey` (a string) and the raw value as `ref`.
+ */
 export interface ApiPlayer {
   state: "idle" | "playing" | "paused";
-  now: string | null;
+  now: PlayRef | null;
+  /** The recordings row (as GET /api/recordings has it) while a recording is audible, else null. */
+  recording?: ApiRecording | null;
   queue: string[];
   output: "absent" | "starting" | "running" | "stalled" | null;
   /** The node renders silence (ADR-064); null from a node that cannot say. Absent from old consoles' fakes. */
@@ -134,6 +145,9 @@ export interface ApiPlayer {
   /** True while the browser has lost the node (set by the console, not the server). */
   offline?: boolean;
 }
+
+/** The player as core.js keeps it (store.player): `now` as its itemKey, the node's raw value as `ref`. */
+export type StorePlayer = Omit<ApiPlayer, "now"> & { now: string | null; ref?: PlayRef | null };
 
 /** An inbox file of GET /api/inbox (system.rs InboxFileView). */
 export interface InboxFileView {
@@ -343,9 +357,10 @@ export type ApiRecording = RecordingRow & {
  * is a Range-served take (GET /api/recordings/:id/parts/:n). 404 when the audio is not on the node.
  */
 export interface ListenAnswer {
-  parts: { url: string; duration_ms: number | null }[];
-  /** The sum of the parts; null unless every one is known. */
-  duration_ms: number | null;
+  /** Every length is known: a recording with a part of unknown length is a 404 (RecordingInfo::playable). */
+  parts: { url: string; duration_ms: number }[];
+  /** The sum of the parts. */
+  duration_ms: number;
 }
 
 /**

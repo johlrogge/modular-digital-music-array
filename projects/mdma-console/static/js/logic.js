@@ -12,7 +12,7 @@ import { insertOps } from "./cursorLogic.js";
 import { noModifiers, typedKey } from "./keys.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
-/** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
+/** @typedef {import("../../types/api.d.ts").StorePlayer} Player */
 /** @typedef {import("../../types/api.d.ts").InboxFileView} InboxFile */
 /** @typedef {import("../../types/api.d.ts").InboxView} InboxView */
 /** @typedef {import("../../types/api.d.ts").ApiPlaylist} Playlist */
@@ -66,6 +66,19 @@ export function initials(name) {
  */
 export function trackTitle(t) {
   return (t && t.title) || "Unknown track";
+}
+
+/**
+ * The one string key of what is audible, made where the node's `now` and a PositionUpdate's `hash`
+ * enter the store: a track is its hash, as before; a recording (`{ recording: uuid }`, ADR-065 §4)
+ * is "recording:<uuid>", as playback names it. So every `===` on `store.player.now` keeps
+ * working, and a recording never equals a track. Null (nothing audible) stays null.
+ * @param {import("../../types/api.d.ts").PlayRef | null | undefined} ref
+ * @returns {string | null}
+ */
+export function itemKey(ref) {
+  if (ref == null) return null;
+  return typeof ref === "string" ? ref : "recording:" + ref.recording;
 }
 
 /**

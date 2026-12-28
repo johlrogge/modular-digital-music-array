@@ -10,7 +10,7 @@ mod listen;
 mod metadata;
 mod render;
 #[cfg(test)]
-mod test_data;
+pub(crate) mod test_data;
 
 pub use binning::{bin_recording, empty as empty_bin, import_status, purge, restore};
 pub use cover::{put_cover, put_recording_cover, COVER_MAX_BYTES};
@@ -29,7 +29,7 @@ use axum::{
 };
 use gateway_client::{SourceRequest, SourceResponse};
 use library_ipc_client::RecordingId;
-use list::ApiRecording;
+pub(crate) use list::ApiRecording;
 use recordings_protocol::{RecordingsRequest, RecordingsResponse, RenderError, RenderStatus};
 use serde::Serialize;
 use source_protocol::Capability;

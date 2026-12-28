@@ -9,8 +9,9 @@
 //! which the protocol routes to deck A and which carries no `deck` field yet (ADR-017 phase 1).
 
 use super::library::playlist_name;
+use super::recordings::ApiRecording;
 use super::{
-    error_reply, gw, library, library_backend, library_failed, parse_hashes, playback_failed,
+    error_reply, fail, gw, library, library_backend, library_failed, parse_hashes, playback_failed,
     playback_failure_status, playback_failure_text, queue_entries, refusal_reply,
     resolve_for_playback, resolve_for_queue_replace, respond, send, PlaybackFailure, Reply,
 };
@@ -23,7 +24,8 @@ use axum::{
 };
 use gateway_client::{Command, GatewayClient, LibraryRequest};
 use library_ipc_client::{
-    entries_for_playback, interpret_playlist_entries, CanonicalHash, PlayableEntries, PlaylistName,
+    entries_for_playback, interpret_playlist_entries, CanonicalHash, ClientError, PlayableEntries,
+    PlaylistName, RecordingId,
 };
 use mdma_client::{
     seek_to, skip_beats, LibraryBackend, NodeError, Placement, PlaybackBackend, SeekError,
@@ -79,7 +81,7 @@ impl From<PreviewStatus> for ApiPreview {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ApiPlayer {
     pub state: PlayerState,
     /// What is audible (the preview, while one runs), or null when idle: a track is its bare
@@ -99,6 +101,9 @@ pub struct ApiPlayer {
     pub duration_ms: Option<u64>,
     /// Null unless the audible track is a preview.
     pub preview: Option<ApiPreview>,
+    /// The recordings row (as `GET /api/recordings` has it) while a recording is audible, else
+    /// null: what the bar names it by.
+    pub recording: Option<ApiRecording>,
 }
 
 /// What one read of the player found.
@@ -107,6 +112,21 @@ struct Snapshot {
     queue: Vec<ContentHash>,
     output: Option<OutputHealth>,
     muted: Option<bool>,
+    /// The audible recording's row; `None` unless one is audible.
+    recording: Option<ApiRecording>,
+}
+
+/// Why the player could not be read: playback's answer, or the library's about the audible
+/// recording.
+enum ReadFailure {
+    Playback(PlaybackFailure),
+    Library(ClientError),
+}
+
+impl From<PlaybackFailure> for ReadFailure {
+    fn from(failure: PlaybackFailure) -> Self {
+        ReadFailure::Playback(failure)
+    }
 }
 
 /// Whether the node is muted. Never fails, as [`output_of`]: an old node reads as unknown.
@@ -185,6 +205,7 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
     let queue = strings(&snapshot.queue);
     let output = snapshot.output;
     let muted = snapshot.muted;
+    let recording = snapshot.recording;
     match snapshot.transport {
         TransportStatus::Idle => ApiPlayer {
             state: PlayerState::Idle,
@@ -195,6 +216,7 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
             position_ms: None,
             duration_ms: None,
             preview: None,
+            recording: None,
         },
         TransportStatus::Loaded {
             transport,
@@ -211,28 +233,51 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
             position_ms: position_ms.map(|p| p.as_millis()),
             duration_ms: duration_ms.map(|p| p.as_millis()),
             preview: preview.map(ApiPreview::from),
+            recording,
         },
     }
 }
 
-fn snapshot(client: &GatewayClient) -> Result<Snapshot, PlaybackFailure> {
+/// The row of the recording `transport` says is audible, read from the library; `None` without
+/// asking it when a track is audible or nothing is. A library that cannot answer is an error,
+/// never a player without the row.
+fn audible_recording(
+    client: &GatewayClient,
+    transport: &TransportStatus,
+) -> Result<Option<ApiRecording>, ClientError> {
+    match transport {
+        TransportStatus::Loaded {
+            now: PlayRef::Recording(id),
+            ..
+        } => LibraryBackend::Gateway(client.clone())
+            .get_recording(id)
+            .map(|info| Some(ApiRecording::from(&info))),
+        _ => Ok(None),
+    }
+}
+
+fn snapshot(client: &GatewayClient) -> Result<Snapshot, ReadFailure> {
+    let transport = transport_of(client)?;
+    let recording = audible_recording(client, &transport).map_err(ReadFailure::Library)?;
     Ok(Snapshot {
-        transport: transport_of(client)?,
+        transport,
         queue: queue_of(client)?,
         output: output_of(client),
         muted: muted_of(client),
+        recording,
     })
 }
 
 /// The reply of `GET /api/player`: `{state, now, queue, output, muted, position_ms,
-/// duration_ms, preview}`, the one answer every transport route ends with.
+/// duration_ms, preview, recording}`, the one answer every transport route ends with.
 fn player_reply(client: &GatewayClient) -> Reply {
     match snapshot(client) {
         Ok(snap) => (
             StatusCode::OK,
             serde_json::to_value(api_player(snap)).unwrap_or_default(),
         ),
-        Err(failure) => playback_failed(&failure),
+        Err(ReadFailure::Playback(failure)) => playback_failed(&failure),
+        Err(ReadFailure::Library(error)) => library_failed(&error),
     }
 }
 
@@ -282,12 +327,47 @@ pub async fn mute(State(state): State<Arc<AppState>>, Json(req): Json<MuteReques
 
 #[derive(Debug, Deserialize)]
 pub struct PreviewRequest {
+    /// The track to preview; exactly one of `hash` and `recording`.
     hash: Option<String>,
+    /// The recording to play as a held listen (ADR-065); exactly one of `hash` and `recording`.
+    recording: Option<RecordingId>,
     /// Where the preview starts (ms into the track); absent, at the start.
     from_ms: Option<u64>,
     /// Tick along the track's beat grid (the editor's metronome); absent, no click.
     #[serde(default)]
     click: bool,
+}
+
+/// What a preview plays: a track (from where, with a click or not) or a recording.
+enum PreviewTarget {
+    Track {
+        hashes: Vec<ContentHash>,
+        from_ms: Option<PositionMs>,
+        click: bool,
+    },
+    Recording(RecordingId),
+}
+
+impl PreviewRequest {
+    /// What the request asks to preview, or the 400 that says why it is not one thing: neither or
+    /// both of `hash` and `recording`, or a recording with a start or a click (it plays from its
+    /// start and has no grid; never silently dropped).
+    #[allow(clippy::result_large_err)]
+    fn target(self) -> Result<PreviewTarget, Response> {
+        let bad = |message: &str| fail(StatusCode::BAD_REQUEST, message.to_string());
+        match (self.hash, self.recording) {
+            (Some(_), Some(_)) => Err(bad("give a hash or a recording, not both")),
+            (None, Some(_)) if self.from_ms.is_some() || self.click => {
+                Err(bad("a recording plays from its start, without a click"))
+            }
+            (None, Some(recording)) => Ok(PreviewTarget::Recording(recording)),
+            (hash, None) => Ok(PreviewTarget::Track {
+                hashes: parse_hashes(hash.into_iter().collect())?,
+                from_ms: self.from_ms.map(PositionMs::new),
+                click: self.click,
+            }),
+        }
+    }
 }
 
 /// The click of `hash`'s beat grid, read from the library. A track without a usable grid has
@@ -309,49 +389,92 @@ fn click_of(state: &AppState, hash: &ContentHash) -> Result<Click, Reply> {
         })
 }
 
-/// `POST /api/preview {hash, from_ms?, click?}`: play the track at once on deck A (from `from_ms`, a seek
-/// before any audio; absent, from the start), holding what is audible to go
-/// back to (ADR-031), and answer like `GET /api/player`. The hash is resolved like every hash
-/// bound for playback. With `click: true` the preview ticks along the track's beat grid, which
-/// is read from the library here (playback never learns about grids).
-/// Replies: 400 without a hash, 422 for a hash the library does not know or, with a click, a
-/// track without a beat grid (nothing is sent), 409
-/// with playback's words when it refuses (for example when the source does not say where the
-/// playing track is), 502/503 per [`playback_failure_status`].
+/// Preview the track `hashes` names (resolved like every hash bound for playback), from
+/// `from_ms`, with its grid's click when `want_click`, and answer like `GET /api/player`.
+fn preview_track(
+    state: &AppState,
+    client: &GatewayClient,
+    hashes: &[ContentHash],
+    from_ms: Option<PositionMs>,
+    want_click: bool,
+) -> Reply {
+    let hash: ContentHash = match resolve_for_playback(state, hashes) {
+        Ok(mut resolved) => resolved.remove(0).into(),
+        Err(reply) => return reply,
+    };
+    let click = if want_click {
+        match click_of(state, &hash) {
+            Ok(click) => Some(click),
+            Err(reply) => return reply,
+        }
+    } else {
+        None
+    };
+    let command = Command::Preview {
+        deck: Deck::A,
+        hash,
+        from_ms,
+        click,
+    };
+    then_player(client, &command)
+}
+
+/// Play the recording `id` as a held listen, and answer like `GET /api/player`. It is checked
+/// first by the one rule of what can be heard (`RecordingInfo::playable`): one that cannot is a
+/// 404 in the words `GET /api/recordings/:id/listen` uses, and nothing is sent.
+fn preview_recording(client: &GatewayClient, id: RecordingId) -> Reply {
+    let info = match LibraryBackend::Gateway(client.clone()).get_recording(&id) {
+        Ok(info) => info,
+        Err(error) => return library_failed(&error),
+    };
+    if let Err(why) = info.playable() {
+        return error_reply(StatusCode::NOT_FOUND, why.to_string());
+    }
+    let command = Command::PreviewRecording {
+        deck: Deck::A,
+        recording: id,
+    };
+    match send(client, &command) {
+        Ok(_) => {
+            tracing::info!(recording = %id, "PreviewRecording sent");
+            player_reply(client)
+        }
+        Err(failure) => playback_failed(&failure),
+    }
+}
+
+/// `POST /api/preview {hash, from_ms?, click?}` or `{recording}`: play the track or the recording
+/// at once on deck A, holding what is audible to go back to (ADR-031, ADR-065), and answer like
+/// `GET /api/player`.
+///
+/// A track starts at `from_ms` (a seek before any audio; absent, from the start); its hash is
+/// resolved like every hash bound for playback. With `click: true` the preview ticks along the
+/// track's beat grid, which is read from the library here (playback never learns about grids).
+/// A recording plays from its start, its parts joined by the node.
+///
+/// Replies: 400 without exactly one of `hash` and `recording`, or for a recording with a start
+/// or a click; 422 for a hash the library does not know or, with a click, a track without a
+/// beat grid; 404 for a recording the library does not know or that cannot be heard (nothing is
+/// sent); 409 with playback's words when it refuses (for example when the source does not say
+/// where the playing track is, or refuses the recording); 502/503 per
+/// [`playback_failure_status`].
 pub async fn preview(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PreviewRequest>,
 ) -> Response {
-    let hashes = match parse_hashes(req.hash.into_iter().collect()) {
-        Ok(h) => h,
+    let target = match req.target() {
+        Ok(target) => target,
         Err(response) => return response,
     };
-    let from_ms = req.from_ms.map(PositionMs::new);
-    let want_click = req.click;
     let resolver = Arc::clone(&state);
     respond(
-        gw(&state, move |client| {
-            match resolve_for_playback(&resolver, &hashes) {
-                Ok(mut resolved) => {
-                    let hash: ContentHash = resolved.remove(0).into();
-                    let click = if want_click {
-                        match click_of(&resolver, &hash) {
-                            Ok(click) => Some(click),
-                            Err(reply) => return reply,
-                        }
-                    } else {
-                        None
-                    };
-                    let command = Command::Preview {
-                        deck: Deck::A,
-                        hash,
-                        from_ms,
-                        click,
-                    };
-                    then_player(client, &command)
-                }
-                Err(reply) => reply,
-            }
+        gw(&state, move |client| match target {
+            PreviewTarget::Track {
+                hashes,
+                from_ms,
+                click,
+            } => preview_track(&resolver, client, &hashes, from_ms, click),
+            PreviewTarget::Recording(id) => preview_recording(client, id),
         })
         .await,
     )
@@ -386,21 +509,23 @@ impl From<SeekPlacement> for Placement {
 pub struct SeekTo {
     to_ms: u64,
     placement: SeekPlacement,
-    /// The track the browser means (ADR-031 amendment A3); see [`SeekRequest`].
-    hash: Option<String>,
+    /// The item the browser means (ADR-031 amendment A3): a track's full hash or
+    /// `{"recording": "<uuid>"}`; see [`SeekRequest`].
+    hash: Option<PlayRef>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeekBy {
     by_beats: i32,
-    /// The track the browser means; see [`SeekRequest`].
-    hash: Option<String>,
+    /// The item the browser means; see [`SeekRequest`].
+    hash: Option<PlayRef>,
 }
 
 /// Where to seek: to a time (placed as asked), or by beats (negative goes back). Either form may
-/// name the track it means (`hash`): when another track is audible by then (a preview ended and
-/// the held track came back) nothing moves and the answer is 409.
+/// name the item it means (`hash`, a track or a recording as `now` names it): when another is
+/// audible by then (a preview ended and the held track came back) nothing moves and the answer
+/// is 409.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum SeekRequest {
@@ -422,12 +547,13 @@ fn seek_failed(error: SeekError) -> Reply {
 }
 
 /// `POST /api/seek {to_ms, placement: "snap"|"free", hash?}` or `{by_beats, hash?}`: move the
-/// audible track of deck A (the preview, while one runs) and answer like `GET /api/player`.
+/// audible track or recording of deck A (the preview, while one runs) and answer like `GET /api/player`.
 /// Snapping and beat steps are mdma_client's rules (`seek_to`, `skip_beats`); playing stays
 /// playing and paused stays paused.
-/// Replies: 409 when nothing is loaded, when `hash` names another track than the audible one
+/// Replies: 409 when nothing is loaded, when `hash` names another item than the audible one
 /// (nothing is sent), or when playback refuses, 422 for a beat step on a track with
-/// no beat grid or a body that is neither form, 502/503 per the library's and playback's policy.
+/// no beat grid (or on a recording), a body that is neither form or a `hash` that is no full hash
+/// or recording, 502/503 per the library's and playback's policy.
 pub async fn seek(State(state): State<Arc<AppState>>, Json(req): Json<SeekRequest>) -> Response {
     let gateway = state.gateway.clone();
     respond(
@@ -448,15 +574,11 @@ pub async fn seek(State(state): State<Arc<AppState>>, Json(req): Json<SeekReques
                     Deck::A,
                     PositionMs::new(to_ms),
                     placement.into(),
-                    hash.map(ContentHash::new).as_ref(),
+                    hash.as_ref(),
                 ),
-                SeekRequest::By(SeekBy { by_beats, hash }) => skip_beats(
-                    &playback,
-                    library,
-                    Deck::A,
-                    by_beats,
-                    hash.map(ContentHash::new).as_ref(),
-                ),
+                SeekRequest::By(SeekBy { by_beats, hash }) => {
+                    skip_beats(&playback, library, Deck::A, by_beats, hash.as_ref())
+                }
             };
             match moved {
                 Ok(_) => player_reply(client),
@@ -840,6 +962,7 @@ mod tests {
             position_ms: None,
             duration_ms: None,
             preview: None,
+            recording: None,
         };
         let json = serde_json::to_value(player(full_a())).unwrap();
         assert_eq!(json["now"], json!(format!("sha256:{}", "a".repeat(64))));
@@ -866,6 +989,7 @@ mod tests {
                 back_at_ms: Some(151_000),
                 back_transport: Some(PlayerState::Playing),
             }),
+            recording: None,
         };
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -878,6 +1002,7 @@ mod tests {
                 "position_ms",
                 "preview",
                 "queue",
+                "recording",
                 "state"
             ]
         );
@@ -914,6 +1039,7 @@ mod tests {
             position_ms: None,
             duration_ms: None,
             preview: None,
+            recording: None,
         };
         let json = serde_json::to_value(&p).unwrap();
         assert!(json["now"].is_null());
@@ -1292,7 +1418,7 @@ mod tests {
             body_json(res).await,
             json!({
                 "state": "playing", "now": X, "queue": [A], "output": null, "muted": null,
-                "position_ms": 1000, "duration_ms": 200_000, "preview": null
+                "position_ms": 1000, "duration_ms": 200_000, "preview": null, "recording": null
             })
         );
         assert!(gw
@@ -1830,7 +1956,7 @@ mod tests {
             body_json(res).await,
             json!({
                 "state": "playing", "now": X, "queue": [A], "output": null, "muted": null,
-                "position_ms": 1000, "duration_ms": 200_000, "preview": null
+                "position_ms": 1000, "duration_ms": 200_000, "preview": null, "recording": null
             })
         );
 
@@ -1840,7 +1966,7 @@ mod tests {
             body_json(res).await,
             json!({
                 "state": "idle", "now": null, "queue": [], "output": null, "muted": null,
-                "position_ms": null, "duration_ms": null, "preview": null
+                "position_ms": null, "duration_ms": null, "preview": null, "recording": null
             })
         );
     }
@@ -2141,6 +2267,224 @@ mod tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    // ---- a recording, as a held listen (ADR-065) ----
+
+    use crate::api::recordings::test_data::{recording, recording_id};
+    use library_ipc_client::{ProtocolError, RecordingInfo};
+
+    /// Recording 7 as the audible item, held over `B` at 151 s.
+    fn recording_loaded() -> TransportStatus {
+        TransportStatus::Loaded {
+            transport: Transport::Playing,
+            now: PlayRef::Recording(recording_id(7)),
+            position_ms: Some(PositionMs::new(61_000)),
+            duration_ms: Some(PositionMs::new(3_726_000)),
+            preview: Some(PreviewStatus {
+                back_to: Some(Held {
+                    hash: hash(B),
+                    at: PositionMs::new(151_000),
+                    transport: Transport::Playing,
+                }),
+            }),
+        }
+    }
+
+    /// A node whose library has recording 7 as `found` says, whose playback answers a
+    /// `PreviewRecording` with `preview` and whose transport is `transport`.
+    fn recording_script(
+        found: Result<RecordingInfo, ProtocolError>,
+        preview: fn() -> GatewayResponse,
+        transport: TransportStatus,
+    ) -> FakeGateway {
+        FakeGateway::start(move |req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::GetRecording { .. },
+            } => library_ok(match &found {
+                Ok(info) => LibraryResponse::Recording {
+                    recording: info.clone(),
+                },
+                Err(e) => LibraryResponse::Error(e.clone()),
+            }),
+            GatewayRequest::Playback {
+                request: Command::PreviewRecording { .. },
+            } => preview(),
+            GatewayRequest::Playback {
+                request: Command::GetTransport { .. },
+            } => playback_ok(Some(ResponseData::Transport(transport.clone()))),
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => playback_ok(Some(ResponseData::Queue(vec![hash(C)]))),
+            GatewayRequest::Playback { .. } => playback_ok(None),
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        })
+    }
+
+    /// Recording 7, titled "Friday night", one stored part of known length.
+    fn friday() -> RecordingInfo {
+        recording(7, json!({"metadata": {"title": "Friday night"}}))
+    }
+
+    fn accepted() -> GatewayResponse {
+        playback_ok(None)
+    }
+
+    /// The `PreviewRecording` commands the node received.
+    fn recording_previews(gw: &FakeGateway) -> Vec<Command> {
+        gw.commands()
+            .into_iter()
+            .filter(|c| matches!(c, Command::PreviewRecording { .. }))
+            .collect()
+    }
+
+    fn library_asked(gw: &FakeGateway) -> bool {
+        gw.requests()
+            .iter()
+            .any(|r| matches!(r, GatewayRequest::Library { .. }))
+    }
+
+    #[tokio::test]
+    async fn previewing_a_recording_sends_preview_recording_on_deck_a_and_answers_with_its_row() {
+        let gw = recording_script(Ok(friday()), accepted, recording_loaded());
+        let res = preview_call(&gw, json!({"recording": recording_id(7)})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["now"], json!({"recording": recording_id(7)}));
+        assert_eq!(body["recording"]["id"], json!(recording_id(7)));
+        assert_eq!(body["recording"]["title"], "Friday night");
+        assert_eq!(body["recording"]["length"], "1h02m");
+        assert!(body["recording"].get("cover_url").is_some(), "{body}");
+        assert_eq!(body["preview"]["back_to"], B);
+        assert_eq!(body["queue"], json!([C]));
+        let sent = recording_previews(&gw);
+        assert!(
+            matches!(&sent[..], [Command::PreviewRecording { deck: Deck::A, recording }] if *recording == recording_id(7)),
+            "{sent:?}"
+        );
+        assert!(previews(&gw).is_empty(), "no track preview");
+    }
+
+    #[tokio::test]
+    async fn a_preview_names_exactly_one_of_a_hash_and_a_recording_else_400_and_nothing_is_asked() {
+        let gw = recording_script(Ok(friday()), accepted, recording_loaded());
+        let id = recording_id(7);
+        for body in [
+            json!({}),
+            json!({"hash": null, "recording": null}),
+            json!({"hash": A, "recording": id}),
+            json!({"recording": id, "from_ms": 1000}),
+            json!({"recording": id, "click": true}),
+        ] {
+            let res = preview_call(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert!(body_json(res).await["error"].is_string(), "{body}");
+        }
+        assert!(gw.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recording_id_that_is_not_one_is_refused_and_nothing_is_asked() {
+        let gw = recording_script(Ok(friday()), accepted, recording_loaded());
+        for id in [json!("nope"), json!(7), json!({"recording": "x"})] {
+            let res = preview_call(&gw, json!({ "recording": id })).await;
+            assert!(res.status().is_client_error(), "{id}: {}", res.status());
+        }
+        assert!(gw.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recording_that_cannot_be_heard_is_404_in_listens_words_and_nothing_is_sent() {
+        for (extra, words) in [
+            (
+                json!({"state": "purged"}),
+                "the audio of that recording is no longer on the node",
+            ),
+            (
+                json!({"parts": [{"take": format!("sha256:{}", "ab".repeat(32)), "duration_ms": 1000}]}),
+                "the audio of that recording is not on the node",
+            ),
+            (
+                json!({"parts": [{"take": format!("sha256:{}", "ab".repeat(32)), "duration_ms": null, "stored": "flac"}]}),
+                "the length of a part of that recording is not known",
+            ),
+        ] {
+            let gw = recording_script(Ok(recording(7, extra)), accepted, recording_loaded());
+            let res = preview_call(&gw, json!({"recording": recording_id(7)})).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{words}");
+            assert_eq!(body_json(res).await["error"], words);
+            assert!(gw.commands().is_empty(), "{words}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recording_the_library_does_not_know_is_404_and_nothing_is_sent() {
+        let gw = recording_script(
+            Err(ProtocolError::RecordingNotFound {
+                id: recording_id(7),
+            }),
+            accepted,
+            recording_loaded(),
+        );
+        let res = preview_call(&gw, json!({"recording": recording_id(7)})).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(gw.commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recording_playback_refuses_is_409_with_its_words_never_a_player() {
+        let gw = recording_script(
+            Ok(friday()),
+            || playback_err("Cannot preview: the source refused the recording"),
+            loaded(B, Transport::Playing, None),
+        );
+        let res = preview_call(&gw, json!({"recording": recording_id(7)})).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            body_json(res).await,
+            json!({"error": "Cannot preview: the source refused the recording"})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_player_carries_the_recordings_row_while_one_is_audible() {
+        let gw = recording_script(Ok(friday()), accepted, recording_loaded());
+        let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["now"], json!({"recording": recording_id(7)}));
+        assert_eq!(body["recording"]["title"], "Friday night");
+        assert_eq!(body["position_ms"], 61_000);
+        assert_eq!(body["duration_ms"], 3_726_000);
+    }
+
+    #[tokio::test]
+    async fn the_player_has_no_row_and_asks_the_library_nothing_while_a_track_or_nothing_plays() {
+        for transport in [loaded(A, Transport::Playing, None), TransportStatus::Idle] {
+            let gw = recording_script(Ok(friday()), accepted, transport);
+            let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert!(body_json(res).await["recording"].is_null());
+            assert!(!library_asked(&gw));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_player_whose_recording_the_library_cannot_read_is_an_error_never_a_200() {
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Playback {
+                request: Command::GetTransport { .. },
+            } => playback_ok(Some(ResponseData::Transport(recording_loaded()))),
+            GatewayRequest::Library { .. } => GatewayResponse::Error {
+                message: "library unavailable".into(),
+            },
+            _ => playback_ok(None),
+        });
+        let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+        assert!(body_json(res).await["error"].is_string());
+    }
+
     // ---- back ----
 
     #[tokio::test]
@@ -2327,6 +2671,65 @@ mod tests {
             assert_eq!(res.status(), StatusCode::OK, "{body}");
         }
         assert_eq!(seeks(&gw), [1230, 1100, 1600]);
+    }
+
+    /// A node on which recording 7 plays (held over `B`); `Seek` answers the transport.
+    fn recording_seek_script() -> FakeGateway {
+        FakeGateway::start(|req| match req {
+            GatewayRequest::Playback {
+                request: Command::GetTransport { .. },
+            }
+            | GatewayRequest::Playback {
+                request: Command::Seek { .. },
+            } => playback_ok(Some(ResponseData::Transport(recording_loaded()))),
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => playback_ok(Some(ResponseData::Queue(vec![]))),
+            GatewayRequest::Library {
+                request: LibraryRequest::GetRecording { .. },
+            } => library_ok(LibraryResponse::Recording {
+                recording: friday(),
+            }),
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn a_seek_that_names_the_audible_recording_proceeds() {
+        let gw = recording_seek_script();
+        let res = seek_call(
+            &gw,
+            json!({"to_ms": 120_000, "placement": "free", "hash": {"recording": recording_id(7)}}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(seeks(&gw), [120_000]);
+    }
+
+    #[tokio::test]
+    async fn a_seek_that_names_the_held_track_while_a_recording_plays_is_409_and_seeks_nothing() {
+        let gw = recording_seek_script();
+        let other = "2b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+        for body in [
+            json!({"to_ms": 120_000, "placement": "free", "hash": B}),
+            json!({"to_ms": 120_000, "placement": "free", "hash": {"recording": other}}),
+        ] {
+            let res = seek_call(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::CONFLICT, "{body}");
+        }
+        assert!(seeks(&gw).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seek_naming_something_that_is_no_item_is_422_and_sends_nothing() {
+        let gw = recording_seek_script();
+        for hash in [json!("sha256:aaaa"), json!({"recording": "x"}), json!(7)] {
+            let res = seek_call(&gw, json!({"to_ms": 1, "placement": "free", "hash": hash})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{hash}");
+        }
+        assert!(gw.requests().is_empty());
     }
 
     #[tokio::test]

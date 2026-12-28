@@ -81,18 +81,14 @@ impl Audible {
     }
 }
 
-/// Whether what is audible is the track the caller meant: `Ok` when no track was named or it is
-/// the one named, [`SeekError::TrackChanged`] when another is audible, and
-/// [`SeekError::NothingLoaded`] when a track was named and nothing is loaded.
-fn is_expected(transport: &TransportStatus, expect: Option<&ContentHash>) -> Result<(), SeekError> {
+/// Whether what is audible is the item (a track or a recording) the caller meant: `Ok` when none
+/// was named or it is the one named, [`SeekError::TrackChanged`] when another is audible, and
+/// [`SeekError::NothingLoaded`] when one was named and nothing is loaded.
+fn is_expected(transport: &TransportStatus, expect: Option<&PlayRef>) -> Result<(), SeekError> {
     match (transport, expect) {
         (_, None) => Ok(()),
         (TransportStatus::Idle, Some(_)) => Err(SeekError::NothingLoaded),
-        (TransportStatus::Loaded { now, .. }, Some(expected))
-            if now.track().is_some_and(|hash| hash == expected) =>
-        {
-            Ok(())
-        }
+        (TransportStatus::Loaded { now, .. }, Some(expected)) if now == expected => Ok(()),
         (TransportStatus::Loaded { .. }, Some(_)) => Err(SeekError::TrackChanged),
     }
 }
@@ -105,13 +101,13 @@ fn grid_of(track: &TrackInfo) -> Option<BeatGrid> {
 /// What is playing on `deck`, with its grid: the opening of every operation
 /// that needs the grid. The library is connected to only here, so an
 /// operation that does not need the grid never needs the library. When `expect`
-/// names a track, another one being audible is refused before the library is
+/// names an item, another one being audible is refused before the library is
 /// asked.
 fn audible_with_grid(
     playback: &PlaybackBackend,
     library: impl FnOnce() -> Result<LibraryBackend, NodeError>,
     deck: Deck,
-    expect: Option<&ContentHash>,
+    expect: Option<&PlayRef>,
 ) -> Result<Audible, SeekError> {
     let transport = playback.get_transport(deck)?;
     is_expected(&transport, expect)?;
@@ -143,15 +139,15 @@ fn placed(ms: PositionMs, placement: Placement, grid: Option<BeatGrid>) -> Posit
 /// Move the audible track of `deck` by `beats` beats (negative goes back):
 /// read where it is, read its grid, snap, step, clamp, seek. Answers where it
 /// went. Playing stays playing and paused stays paused. With `expect` the step
-/// is refused ([`SeekError::TrackChanged`]) unless that track is the audible
-/// one, so a step meant for a track that just stopped being audible moves
-/// nothing.
+/// is refused ([`SeekError::TrackChanged`]) unless that item (a track or a
+/// recording) is the audible one, so a step meant for one that just stopped
+/// being audible moves nothing.
 pub fn skip_beats(
     playback: &PlaybackBackend,
     library: impl FnOnce() -> Result<LibraryBackend, NodeError>,
     deck: Deck,
     beats: i32,
-    expect: Option<&ContentHash>,
+    expect: Option<&PlayRef>,
 ) -> Result<TransportStatus, SeekError> {
     let target = skip_target(&audible_with_grid(playback, library, deck, expect)?, beats)?;
     Ok(playback.seek(deck, target)?)
@@ -161,7 +157,7 @@ pub fn skip_beats(
 /// goes to the nearest beat when the track has a grid (without one, where
 /// asked); with `Placement::Free` it goes where asked and the library is never
 /// connected to. With `expect` the seek is refused ([`SeekError::TrackChanged`])
-/// unless that track is the audible one (the transport is read for that, as for
+/// unless that item (a track or a recording) is the audible one (the transport is read for that, as for
 /// a snap). Answers where the track went.
 pub fn seek_to(
     playback: &PlaybackBackend,
@@ -169,7 +165,7 @@ pub fn seek_to(
     deck: Deck,
     ms: PositionMs,
     placement: Placement,
-    expect: Option<&ContentHash>,
+    expect: Option<&PlayRef>,
 ) -> Result<TransportStatus, SeekError> {
     let target = match placement {
         Placement::Free => {
@@ -321,14 +317,19 @@ mod tests {
 
     #[test]
     fn another_track_than_the_one_named_is_refused() {
-        let err = is_expected(&loaded(Some(0), Some(1)), Some(&ContentHash::new("b"))).unwrap_err();
+        let b = PlayRef::Track(
+            ContentHash::new(format!("sha256:{}", "b".repeat(64)))
+                .try_into()
+                .unwrap(),
+        );
+        let err = is_expected(&loaded(Some(0), Some(1)), Some(&b)).unwrap_err();
         assert!(matches!(err, SeekError::TrackChanged), "{err}");
     }
 
     #[test]
     fn the_track_named_is_expected() {
         let status = loaded(Some(0), Some(1));
-        assert!(is_expected(&status, Some(&a())).is_ok());
+        assert!(is_expected(&status, Some(&track_a())).is_ok());
     }
 
     #[test]
@@ -343,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_track_named_while_nothing_is_loaded_is_nothing_loaded() {
-        let err = is_expected(&TransportStatus::Idle, Some(&ContentHash::new("a"))).unwrap_err();
+        let err = is_expected(&TransportStatus::Idle, Some(&track_a())).unwrap_err();
         assert!(matches!(err, SeekError::NothingLoaded), "{err}");
     }
 
@@ -364,7 +365,20 @@ mod tests {
     #[test]
     fn a_track_named_while_a_recording_plays_has_changed() {
         let status = loaded_with(recording(), Some(0), Some(1));
-        let err = is_expected(&status, Some(&a())).unwrap_err();
+        let err = is_expected(&status, Some(&track_a())).unwrap_err();
+        assert!(matches!(err, SeekError::TrackChanged), "{err}");
+    }
+
+    /// A seek meant for the recording that plays proceeds; one meant for another recording, or
+    /// for the track it holds, moves nothing.
+    #[test]
+    fn the_recording_named_is_expected_and_another_one_has_changed() {
+        let status = loaded_with(recording(), Some(0), Some(1));
+        assert!(is_expected(&status, Some(&recording())).is_ok());
+        let other = PlayRef::Recording("2b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let err = is_expected(&status, Some(&other)).unwrap_err();
+        assert!(matches!(err, SeekError::TrackChanged), "{err}");
+        let err = is_expected(&loaded(Some(0), Some(1)), Some(&recording())).unwrap_err();
         assert!(matches!(err, SeekError::TrackChanged), "{err}");
     }
 
