@@ -5,7 +5,7 @@
 // later action and draw. What mountRoot adds is what the root's effects started outside utsikt (a poll, a
 // job followed): `onStop` hands it over, and the root's stop releases it, even when utsikt's stop
 // throws. `mountPage` makes one empty host per part of a page, in order, and stops them all when the route
-// leaves.
+// leaves. `emptyHost` is the one place the console makes an element to host a root or a part made elsewhere.
 import { type App, type Dispatch, start } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type Frames } from "./ui/frame.js";
@@ -107,6 +107,24 @@ function runAll(calls: readonly (() => void)[]): void {
   if (errors.length) throw errors[0];
 }
 
+const XHTML = "http://www.w3.org/1999/xhtml";
+
+/** What emptyHost makes: its tag, attributes and namespace. */
+type Made = { readonly tag?: string | undefined; readonly attrs?: Readonly<Record<string, string>>; readonly ns?: string | null };
+
+/**
+ * An empty element, not yet on the page: the host of a root, or the box of a part made elsewhere (a bar's
+ * root host, a plugin's panel slot, a dialog). The one place the console makes one (#262 S5.10): a `div`
+ * unless `tag` says, with `attrs`, in the namespace `ns` (HTML's unless the parent's says otherwise).
+ */
+export function emptyHost(doc: Document, made?: Made): HTMLElement;
+export function emptyHost(doc: HostDocument, made?: Made): HostElement;
+export function emptyHost(doc: HostDocument, { tag = "div", attrs = {}, ns = XHTML }: Made = {}): HostElement {
+  const host = doc.createElementNS(ns, tag);
+  for (const [name, value] of Object.entries(attrs)) host.setAttribute(name, value);
+  return host;
+}
+
 /** A part of a page: it runs on the empty host it is given, and returns how to stop it, if it stops. Its host is a `div` unless it names a `tag` (`classed`). */
 export type Part = ((host: HostElement) => (() => void) | void) & { readonly tag?: string };
 
@@ -118,7 +136,7 @@ export type Part = ((host: HostElement) => (() => void) | void) & { readonly tag
 export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDocument): () => void {
   const stops: (() => void)[] = [];
   for (const part of parts) {
-    const host = doc.createElementNS(view.namespaceURI, part.tag ?? "div");
+    const host = emptyHost(doc, { tag: part.tag, ns: view.namespaceURI });
     view.insertBefore(host, null);
     const stop = part(host);
     if (stop) stops.push(stop);

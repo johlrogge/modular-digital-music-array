@@ -135,3 +135,76 @@ Deno.test("importing every module subscribes to no event and registers no route"
   const { routeRegistrations } = await MODULES.router();
   assertEquals({ ...registrations(), ...routeRegistrations() }, { listeners: 0, routes: 0, fallback: false });
 });
+
+// ============================================================ who makes elements (#262 S5.10, ADR-073)
+// A page is a stack of utsikt roots: utsikt (ui/) makes their elements. Outside it only these functions make
+// one, each for its reason. A new maker goes on this list with its why, or becomes a view or a host.
+
+/** The functions, by file, that may make an element, and why. */
+const MAKERS = [
+  { file: "pageRoots.ts", fn: "emptyHost", why: "the one place a root's host is made, or the box of a part made elsewhere (mountPage's hosts too)" },
+  { file: "host.js", fn: "h", why: "host v1's h: the DOM a plugin builds through its host (ADR-049)" },
+  { file: "clipboard.js", fn: "copyText", why: "the copy fallback's textarea, off screen and removed at once" },
+  { file: "dom.js", fn: "icon", why: "the sprite icons of the template-painted shell (#287)" },
+  { file: "art.js", fn: "setCover", why: "the cover img of the template-painted shell's player (#287)" },
+  { file: "overview.js", fn: "makeSurface", why: "an offscreen canvas a waveform tile is painted on, never put on the page" },
+];
+
+/** What core.js must not export: the DOM builder and the pieces that moved to their own modules (#262 S5.8, S5.10). */
+const NOT_IN_CORE = ["h", "fill", "icon", "toast", "askText", "route"];
+
+/** Each place in `src` (file `file`) that makes an element, as the top-level function or const it is in ("" at the top). */
+function makersIn(file, src) {
+  const code = src.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " ")).replace(/^\s*\/\/.*$/gm, "");
+  const lines = code.split("\n");
+  const found = [];
+  let fn = "";
+  for (const line of lines) {
+    const top = /^(?:export\s+)?(?:async\s+)?(?:function\*?\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=)/.exec(line);
+    if (top) fn = top[1] ?? top[2];
+    for (const _ of line.matchAll(/\bcreateElement(?:NS)?\s*\(/g)) found.push({ file, fn });
+  }
+  return found;
+}
+
+/** The places among `found` that the allow-list `makers` does not name. */
+const unlisted = (found, makers) => found.filter((f) => !makers.some((m) => m.file === f.file && m.fn === f.fn));
+
+/** Every console script's own source (not utsikt's copies in ui/), by file name. */
+function consoleSources() {
+  const dir = new URL("../static/js/", import.meta.url);
+  return [...Deno.readDirSync(dir)]
+    .filter((e) => e.isFile && /\.(js|ts)$/.test(e.name) && !e.name.endsWith(".d.ts"))
+    .map((e) => [e.name, Deno.readTextFileSync(new URL(e.name, dir))]);
+}
+
+Deno.test("no console module makes an element but the listed makers", () => {
+  const found = consoleSources().flatMap(([file, src]) => makersIn(file, src));
+  assertEquals(unlisted(found, MAKERS), []);
+});
+
+Deno.test("every listed maker still makes an element and says why: the list holds no stale entry", () => {
+  const found = consoleSources().flatMap(([file, src]) => makersIn(file, src));
+  assertEquals(MAKERS.filter((m) => !m.why || !found.some((f) => f.file === m.file && f.fn === m.fn)), []);
+});
+
+Deno.test("the check finds a new maker by its function, in either call, and skips comments", () => {
+  const src = [
+    "// document.createElement(\"p\") in a comment",
+    "/** createElementNS(\"x\") in a doc comment */",
+    "export function icon(id) {",
+    "  return document.createElementNS(SVG, \"svg\");",
+    "}",
+    "export const row = (doc) => {",
+    "  const li = doc.createElement(\"li\");",
+    "  return li;",
+    "};",
+  ].join("\n");
+  const found = makersIn("dom.js", src);
+  assertEquals([found, unlisted(found, MAKERS)], [[{ file: "dom.js", fn: "icon" }, { file: "dom.js", fn: "row" }], [{ file: "dom.js", fn: "row" }]]);
+});
+
+Deno.test("core.js exports none of the DOM builder, the toast, the asks or the router", async () => {
+  const core = await MODULES.core();
+  assertEquals(NOT_IN_CORE.filter((name) => name in core), []);
+});

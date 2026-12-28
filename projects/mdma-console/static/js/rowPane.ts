@@ -45,7 +45,8 @@ import {
   narrowOf,
   shownItems,
 } from "./trackListView.js";
-import { h, store } from "./core.js";
+import { store } from "./core.js";
+import { emptyHost } from "./pageRoots.js";
 import { onView } from "./router.js";
 import { sortKeyOf, sortTracks } from "./logic.js";
 import { matchSet, narrowedView } from "./narrow.js";
@@ -349,7 +350,7 @@ export function rowPane<T extends PaneTrack, X>(o: PaneOptions<T> & Partial<Owne
 function paneOf<T extends PaneTrack, X>(o: PaneOptions<T>, mount: PaneMount<X>, view: () => Bar): Pane<T, X> {
   if ((o.kind.order.kind === "sorted") !== (o.rows.order === "sorted")) throw new Error("track list " + o.kind.listId + ": its kind's order is not its rows'");
   const rows = o.rows;
-  const box = h("div");
+  const box = emptyHost(document);
   let root: PaneRoot<X> | null = null;
   /** The page's tracks as last read, in the order drawn (own order), and the items. */
   let own: readonly T[] = [];
@@ -487,7 +488,8 @@ function narrowedOf<T extends PaneTrack, X>(o: NarrowedOptions<T>, mount: PaneMo
     relative: o.relative,
     render: pane.answer,
   });
-  const el = h("div", {}, [view.el, pane.el]);
+  const el = emptyHost(document);
+  el.append(view.el, pane.el);
   view.refresh({ bar: true });
   return {
     el,

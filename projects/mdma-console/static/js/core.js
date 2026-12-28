@@ -1,4 +1,4 @@
-// Core: store, events, DOM helpers, toast/confirm, API client, sync, queue actions.
+// Core: store, events, key notation, faults, API client, sync, queue actions. No view code: pages are utsikt roots (#262).
 // Feature modules (player, queue, lists, narrow, views, collections, settings) only use what is
 // exported here; each registers its own routes in its init(), which app.js calls. Importing a
 // module does nothing (no DOM, fetch, storage, timers, subscriptions or routes).
@@ -27,7 +27,7 @@
 // Non-2xx rejects with ApiError (status 0 means the network failed, 409 means busy or stale).
 // Every /api/queue/* mutation returns the resulting { queue: [hash] }; pass it to applyQueue().
 
-import { LIKED, itemKey, markLabel, ownedLogEvent, shown, trackTitle } from "./logic.js";
+import { LIKED, itemKey, markLabel, ownedLogEvent, trackTitle } from "./logic.js";
 import { plural } from "./format.js";
 import { failure, isConflict, isDown, nodeWords, answerOf } from "./errors.js";
 import { callOr } from "./calls.js";
@@ -67,31 +67,6 @@ export function on(evt, fn) {
 
 export function emit(evt, detail) {
   for (const fn of Array.from(listeners.get(evt) || [])) fn(detail);
-}
-
-/* ============================================================ DOM */
-
-// What the shell's template painters use is dom.js's. `h` stays here until host v1's own (#262 S5.10).
-
-/**
- * Create an element. attrs: text, html (trusted only), on<event> handlers, else attributes.
- * kids: nodes or text. Only null, undefined and false are skipped; everything else (numbers,
- * zero, empty strings) is rendered through String().
- */
-export function h(tag, attrs, kids) {
-  const e = document.createElement(tag);
-  if (attrs) {
-    for (const k in attrs) {
-      const v = attrs[k];
-      if (v == null || v === false) continue;
-      if (k === "text") e.textContent = v;
-      else if (k === "html") e.innerHTML = v;
-      else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
-      else e.setAttribute(k, v);
-    }
-  }
-  for (const c of shown(kids)) e.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
-  return e;
 }
 
 /* ------------------------------------------------------------ key notation */

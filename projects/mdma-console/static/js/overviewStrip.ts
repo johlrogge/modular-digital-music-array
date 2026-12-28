@@ -14,7 +14,7 @@
 import type { Step } from "./ui/app.js";
 import { paint, type Size, type View, viewsOf } from "./ui/view.js";
 import { pageWorld } from "./pageFrames.js";
-import { h } from "./core.js";
+import { emptyHost } from "./pageRoots.js";
 import { prepareSurface } from "./waveform.js";
 import { CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
@@ -237,7 +237,7 @@ const marksOf = (phrases_ms: readonly number[], cues: readonly ApiCue[], span: n
  * view's window) is { from_ms, to_ms } or omitted, and `selected` (the editor's selection, editorLogic selectionSpan) { fromMs, toMs } or omitted.
  */
 export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
-  const el = h("div") as HTMLElement;
+  const el = emptyHost(world.doc) as unknown as HTMLElement;
   const meta = o.spec.meta ? o.spec : null;
   let profile: Profile | null = meta ? o.profile : null;
   const frame: StripFrame = { title: o.title, waveform: !!meta, scrolls: !!o.onScroll && o.span() > 0 };

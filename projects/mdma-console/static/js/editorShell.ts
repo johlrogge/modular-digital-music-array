@@ -26,7 +26,7 @@ import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
 import { loadTimeline, releaseTimeline, storeTimeline } from "./timeline.js";
 import { profileOf, showProfile, spanOf } from "./waveformParts.js";
-import { classed, mountPage, mountRoot, type Root } from "./pageRoots.js";
+import { classed, emptyHost, mountPage, mountRoot, type Root } from "./pageRoots.js";
 import { pageWorld } from "./pageFrames.js";
 import { type EdAction, type EdEffect, edInitial, edUpdate, edView, type FootAction, type FootEffect, footUpdate, footView, type PlayerNow, type Ready, type Sent } from "./editorApp.js";
 import type { ApiTrack } from "../../types/api.d.ts";
@@ -75,8 +75,8 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
   const { hash } = track;
   const title = trackTitle(track);
   const world = pageWorld();
-  const host = document.createElement("div");
-  for (const [k, v] of Object.entries({ class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" })) host.setAttribute(k, v);
+  const attrs = { class: "editor", role: "dialog", "aria-modal": "true", "aria-label": "Beat grid editor: " + title, tabindex: "-1" };
+  const host = emptyHost(world.doc, { attrs }) as unknown as HTMLElement;
 
   let app: Root<EdAction> | null = null;
   let foot: Root<FootAction> | null = null;

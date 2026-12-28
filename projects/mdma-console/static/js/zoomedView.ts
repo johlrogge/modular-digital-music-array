@@ -14,7 +14,7 @@
 import type { Step } from "./ui/app.js";
 import { paint, type Size, type View, viewsOf } from "./ui/view.js";
 import { pageWorld } from "./pageFrames.js";
-import { h } from "./core.js";
+import { emptyHost } from "./pageRoots.js";
 import { debounce } from "./flow.js";
 import { gridLines, grabStep, msAt, NO_GRAB, NO_WHEEL, neighbourPages, sceneOf, WHEEL_IDLE_MS, wheelStep, windowOf } from "./editorLogic.js";
 import { makeSurface } from "./overview.js";
@@ -321,7 +321,7 @@ export interface ZoomOptions {
  * with another grid or cues.
  */
 export function zoomedView(o: ZoomOptions, world: ZoomWorld = browserZoom()) {
-  const el = h("div", { class: "ed-scroll", title: "Click to move the cursor, drag to scrub" }) as HTMLElement;
+  const el = emptyHost(world.doc, { attrs: { class: "ed-scroll", title: "Click to move the cursor, drag to scrub" } }) as unknown as HTMLElement;
   const url = o.spec.meta ? o.spec.url ?? null : null;
   const root = waveformRoot<ZoomState, ZoomAction, ZoomEffect>(el, world, url);
   const { ratio } = root;

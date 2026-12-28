@@ -183,7 +183,7 @@ export class El extends FakeElement {
   #changed(): void {
     (this.doc as Browser).changed(this);
   }
-  /** As in a browser, the value is kept as text (core.js h() sets numbers). */
+  /** As in a browser, the value is kept as text (host.js h() sets numbers). */
   override setAttribute(name: string, value: string): void {
     super.setAttribute(name, String(value));
     this.#changed();

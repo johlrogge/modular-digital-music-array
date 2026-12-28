@@ -1,6 +1,5 @@
 // Album art: a generated "white label" sleeve, with the real cover layered on top when there is one.
 import { fnv, initials } from "./logic.js";
-import { h } from "./core.js";
 
 /** CSS background for a name's placeholder sleeve (colours come from theme tokens). */
 export function artBg(name) {
@@ -42,12 +41,10 @@ export function setCover(el, url) {
   const old = el.querySelector("img");
   if (old) old.remove();
   if (!url) return;
-  el.appendChild(coverImg(url, false));
-}
-
-/** A cover <img> that removes itself if it fails to load, so the placeholder shows. */
-function coverImg(url, lazy) {
-  const img = h("img", { src: url, alt: "", loading: lazy ? "lazy" : null });
+  // The shell is template-painted (#287): its cover is the one element made here, not a view.
+  const img = document.createElement("img");
+  img.src = url;
+  img.alt = "";
   img.onerror = () => img.remove();
-  return img;
+  el.appendChild(img);
 }
