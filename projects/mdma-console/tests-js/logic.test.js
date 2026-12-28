@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent, itemKey, isRecordingRef, isPreviewOf } from "../static/js/logic.js";
+import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, previousAction, PREVIOUS_RESTARTS_AFTER_MS, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent, itemKey, isRecordingRef, isPreviewOf } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey, recentAlbums, cardTracks, playlistTracksIn } from "../static/js/logic.js";
 
 import { fill } from "../static/js/dom.js";
@@ -157,6 +157,10 @@ Deno.test("mute button: named Mute, pressed while muted, the crossed speaker and
   eq(JSON.stringify(on), JSON.stringify({ icon: "speaker", label: "Mute", title: "Mute speaker", pressed: false, disabled: false }));
   const off = muteButton({ state: "playing", now: "x", queue: [], output: "running", muted: true });
   eq(JSON.stringify(off), JSON.stringify({ icon: "speaker-off", label: "Mute", title: "Unmute speaker", pressed: true, disabled: false }));
+});
+
+Deno.test("previous: more than 3 s in goes back to the start; at 3 s or before, to the previous track", () => {
+  eq(JSON.stringify([0, 2999, PREVIOUS_RESTARTS_AFTER_MS, 3001, 200000].map(previousAction)), JSON.stringify(["previous", "previous", "previous", "restart", "restart"]));
 });
 
 Deno.test("output warning: a down output links to the speakers; offline, idle or a running output does not", () => {

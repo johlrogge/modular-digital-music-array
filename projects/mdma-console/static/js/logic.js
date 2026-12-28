@@ -132,6 +132,19 @@ export function speakerRows(outputs, config) {
   return (Array.isArray(outputs) ? outputs : []).map((s) => ({ name: s.name, label: s.description || s.name, current: cur !== null && s.name === cur }));
 }
 
+/** Past this far into what is audible, Previous goes back to its start (Joakim, Ludwig 1554). */
+export const PREVIOUS_RESTARTS_AFTER_MS = 3000;
+
+/**
+ * What Previous does `posMs` into the audible track or recording: "restart" (seek to 0:00) once more
+ * than PREVIOUS_RESTARTS_AFTER_MS in, else "previous" (the track before it).
+ * @param {number} posMs
+ * @returns {"restart" | "previous"}
+ */
+export function previousAction(posMs) {
+  return posMs > PREVIOUS_RESTARTS_AFTER_MS ? "restart" : "previous";
+}
+
 /**
  * The player bar's speaker button, which mutes and unmutes the node (ADR-064): the node keeps
  * playing on its speaker, with its clock and plays unchanged, and renders silence.
