@@ -72,6 +72,17 @@ Deno.test("the strip: the bar with its canvas, phrase lines and cue markers plac
   ]);
 });
 
+Deno.test("other marks (an edit in the editor) move the phrase lines and cues over the same canvas, rendering nothing again (#262 S2c)", async () => {
+  const { ov, asked, bar, canvas } = strip();
+  await sized(canvas(), 200, 56);
+  const was = canvas();
+  ov.setMarks([60_000], [{ at_ms: 120_000, kind: "hot", label: null, index: 1 }] as unknown as ApiCue[]);
+  doc.tick();
+  const marks = bar().querySelectorAll("i").map((i) => [i.getAttribute("class"), i.style.getPropertyValue("--at"), i.getAttribute("data-text")]);
+  assertEquals([canvas() === was, asked.length], [true, 1]);
+  assertEquals(marks, [["tl-phrase", "25%", null], ["tl-cue tl-cue-top", "50%", "B"], ["tl-head", "0%", null]]);
+});
+
 Deno.test("the canvas paints the surface rendered at its size in device pixels, with the played part dimmed", async () => {
   const { ov, asked, canvas } = strip();
   const before = asked.length;

@@ -1,7 +1,7 @@
 // @ts-check
 // The beat grid editor's scrolling view as pure rules (ADR-067 section 2, ADR-040 section 4): which window the
 // cursor shows, which zoom steps there are, which waveform pages and which lines and cues fall in the window and
-// where, and where the overview marks it. No page, no network, no timers; editor.js draws what `sceneOf` places.
+// where, and where the overview marks it. No page, no network, no timers; zoomedView.ts draws what `sceneOf` places.
 // The node says where every line and cue is (the lists of the timeline); this only chooses which to show.
 //
 // The view is centred on the cursor, or on the preview playhead while one plays (windowOf; the playhead is
@@ -264,7 +264,7 @@ export const viewWindow = (cursorMs, zoomSec) => ({ fromMs: cursorMs - zoomSec *
 
 /**
  * The window the scrolling view shows: centred on `viewMs`, the one centre of the scrolling view, the overview's box and the
- * next scroll gesture. Readers never choose between sources; the writers keep it (editor.js: a scroll, a drag, a cursor move or
+ * next scroll gesture. Readers never choose between sources; the writers keep it (editorApp.ts: a scroll, a drag, a cursor move or
  * jump sets it, and followPlayhead while a preview plays). The cursor is drawn where it is, in the window or not.
  * @param {{ viewMs: number, zoomSec: number }} view
  * @returns {Window}

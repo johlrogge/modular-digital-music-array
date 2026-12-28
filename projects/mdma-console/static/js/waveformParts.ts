@@ -1,6 +1,6 @@
 // What goes around a track's waveform, as utsikt views generic in their action (#262 S2b): the profile select, the
 // colour legend, and the note that says what is the matter with the waveform. The preview deck's timeline
-// (timeline.ts) draws them now; the editor's foot will in S2c (until then it keeps overview.js's DOM builders).
+// (timeline.ts) and the editor's foot (editorApp.ts footView, S2c) draw them.
 import type { Tagged, View } from "./ui/view.js";
 import { viewsOf } from "./ui/view.js";
 import { reason } from "./errors.js";

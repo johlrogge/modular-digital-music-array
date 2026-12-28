@@ -853,7 +853,7 @@ Deno.test("followPlayhead: only a playing preview writes the view's centre", () 
   eq(followPlayhead(30000, undefined, false), 30000);
 });
 
-/** The editor's view state: viewMs is the one centre; scrolls write it, the playhead only while it plays (editor.js does the same). */
+/** The editor's view state: viewMs is the one centre; scrolls write it, the playhead only while it plays (editorApp.ts does the same). */
 function scrolling() {
   const s = { cursorMs: 10000, viewMs: 10000, head: /** @type {number | null} */ (10000), playing: false, wheel: NO_WHEEL };
   const centre = () => s.viewMs;

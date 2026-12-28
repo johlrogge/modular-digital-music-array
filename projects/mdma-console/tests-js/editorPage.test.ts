@@ -53,7 +53,13 @@ function press(key: string, { shift = false, repeat = false, ctrl = false }: Pre
   } };
   for (const l of [...onWindow]) if (l.type === "keydown") l.listener(e);
   if (!e.stopped) doc.dispatch(doc.activeElement, "keydown", props);
+  frame();
   return e;
+}
+/** The frame a browser draws before the next key: the page's frames, then the views' draws. */
+function frame(): void {
+  doc.animate();
+  doc.tick();
 }
 /** Each key of `keys` in turn (a capital with Shift). */
 const typed = (keys: string) => [...keys].forEach((k) => press(k, { shift: k !== k.toLowerCase() }));
@@ -425,12 +431,15 @@ test("a click on the overview moves the cursor there, and '' goes back", async (
   assertEquals([clicked, time()], ["1:00 / 4:00", "0:00 / 4:00"]);
 });
 
-test("an edit keeps both views on the page: nothing is drawn anew", async () => {
+test("an edit keeps both views on the page, and the overview shows the cue it set: nothing is drawn anew (#262 S2c)", async () => {
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [{ at_ms: 0, kind: "hot", label: null, index: 0 }] } };
   const ed = await open();
   const [canvas, bar] = [ed.querySelector(".ed-canvas"), ed.querySelector(".tl-bar")];
+  const cues = () => bar!.querySelectorAll(".tl-cue").map((c) => c.getAttribute("data-text"));
+  const before = cues();
   typed("ma");
   await drawn();
-  assertEquals([!!canvas, ed.querySelector(".ed-canvas") === canvas, !!bar], [true, true, true]);
+  assertEquals([!!canvas, ed.querySelector(".ed-canvas") === canvas, !!bar, ed.querySelector(".tl-bar") === bar, before, cues()], [true, true, true, true, [], ["A"]]);
 });
 
 test("a track with a waveform shows the profile picker and the legend; a pick is kept and both follow it", async () => {
