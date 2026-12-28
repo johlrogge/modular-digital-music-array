@@ -185,7 +185,7 @@ function render() {
     paintToggle(btn, mute);
   });
   const seekOn = !p.offline && !idle;
-  $$("[data-seek]").forEach((r) => {
+  $$("[data-seek],[data-restart]").forEach((r) => {
     r.disabled = !seekOn;
   });
   renderProgress();
@@ -357,6 +357,10 @@ export function init() {
     } else if (t.hasAttribute("data-mute")) {
       e.stopPropagation();
       if (!muteButton(store.player).disabled) online(() => actions.mute(!store.player.muted));
+    } else if (t.hasAttribute("data-restart")) {
+      // Back to the start of what is audible (#300): exactly 0:00, not the nearest beat.
+      e.stopPropagation();
+      if (!isIdle(store.player)) online(() => seekTo(0));
     } else if (t.hasAttribute("data-back")) {
       e.stopPropagation();
       online(actions.back);

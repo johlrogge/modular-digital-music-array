@@ -239,3 +239,51 @@ Deno.test("the narrow bar's speaker button keeps its label, says muted when the 
   button.click();
   assertEquals([painted, button.getAttribute("aria-pressed"), muted], [["Mute", "true", false], "false", [false, true]]);
 });
+
+/* ------------------------------------------------------------ back to start (#300) */
+
+const UUID = "0b7c6c8e-2f0a-4b8e-9d1e-5a6b7c8d9e0f";
+const seeks: unknown[] = [];
+core.actions.seek = (body: unknown) => (seeks.push(body), Promise.resolve(true));
+const restart = (width: number) => shownGroups(width)[1]!.querySelectorAll("[data-restart]").filter((b) => b.checkVisibility());
+
+Deno.test("at every width the transport has a Back to start control beside play", () => {
+  playing(false);
+  assertEquals(WIDTHS.map((w) => [w, restart(w).map((b) => b.getAttribute("aria-label"))]), WIDTHS.map((w) => [w, ["Back to start"]]));
+});
+
+Deno.test("Back to start seeks the playing track to 0:00 exactly, naming it as the node does; paused too", () => {
+  seeks.splice(0);
+  playing(false);
+  restart(375)[0]!.click();
+  core.applyPlayer({ state: "paused", now: A, queue: [], output: "running", muted: false });
+  restart(1440)[0]!.click();
+  assertEquals(seeks, [{ to_ms: 0, placement: "free", hash: A }, { to_ms: 0, placement: "free", hash: A }]);
+  playing(false);
+});
+
+Deno.test("Back to start seeks a playing recording by the node's own name for it", () => {
+  seeks.splice(0);
+  core.applyPlayer({ state: "playing", now: { recording: UUID }, queue: [], output: "running", muted: false });
+  restart(375)[0]!.click();
+  assertEquals(seeks, [{ to_ms: 0, placement: "free", hash: { recording: UUID } }]);
+  playing(false);
+});
+
+Deno.test("with nothing playing, or offline, Back to start is disabled and sends nothing", () => {
+  seeks.splice(0);
+  core.applyPlayer({ state: "idle", now: null, queue: [A], output: "running", muted: false });
+  const idle = restart(375)[0]!;
+  const idleDisabled = idle.disabled;
+  idle.click();
+  playing(false);
+  const p = core.store.player as unknown as { offline: boolean };
+  p.offline = true;
+  core.emit("player");
+  const offline = restart(375)[0]!;
+  const offlineDisabled = offline.disabled;
+  offline.click();
+  p.offline = false;
+  core.emit("player");
+  assertEquals([idleDisabled, offlineDisabled, seeks, restart(375)[0]!.disabled], [true, true, [], false]);
+});
