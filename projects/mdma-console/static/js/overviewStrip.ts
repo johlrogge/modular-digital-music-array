@@ -2,7 +2,7 @@
 // (ADR-068 §2, #262 S5.9): the waveform when the track has a spectrum, else a plain bar, with phrase lines, cue
 // markers (coloured and lettered like the scrolling view's) and a head (the playhead of a preview, the cursor of
 // the editor), and the visible window when one is given. Never beats or bars: those belong to a zoomed-in view.
-// The preview deck's timeline (timeline.js) and the editor (editor.js) both use it. In the editor the wheel scrolls
+// The preview deck's timeline (timeline.ts) and the editor (editor.js) both use it. In the editor the wheel scrolls
 // it too (`onScroll`, at the strip's scale); the deck's strip leaves the wheel to the page.
 //
 // The waveform is rendered off screen (waveform.js prepareSurface, which caches tiles and surfaces) when the
@@ -15,7 +15,7 @@ import { paint, type Size, type View, viewsOf } from "./ui/view.js";
 import { pageWorld } from "./pageFrames.js";
 import { h } from "./core.js";
 import { prepareSurface } from "./waveform.js";
-import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
+import { CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
 import { makeSurface } from "./overview.js";
 // The settling, the stretch and the spectrum's hold are shared with the editor's zoomed view (zoomedView.ts).
@@ -23,7 +23,7 @@ import { settles, stretch, waveformRoot, type WaveformWorld } from "./waveformRo
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
-/** What a strip knows of the track's spectrum (timeline.js spectrumOf): its meta, address and the node's profiles, none, or an error. */
+/** What a strip knows of the track's spectrum (timeline.ts spectrumOf): its meta, address and the node's profiles, none, or an error. */
 export interface Spec {
   readonly meta?: unknown;
   readonly url?: string;
@@ -196,6 +196,8 @@ export interface StripOptions {
   /** The one duration (ms) of waveform, lines and click. */
   readonly span: () => number;
   readonly spec: Spec;
+  /** The profile drawn (its owner chooses it, waveformDraw.js chosenProfile); null without a waveform. */
+  readonly profile: Profile | null;
   readonly title: string;
   /** A click on the strip, `frac` 0..1 along it. */
   readonly onPick: (frac: number, e: { altKey: boolean }) => void;
@@ -217,7 +219,7 @@ export interface StripOptions {
 export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const el = h("div") as HTMLElement;
   const meta = o.spec.meta ? o.spec : null;
-  let profile: Profile | null = meta ? chosenProfile(meta.profiles!) : null;
+  let profile: Profile | null = meta ? o.profile : null;
   const span = o.span();
   const marks: StripMarks = {
     phrases: o.phrases_ms.map((ms) => fracOf(ms, span)),

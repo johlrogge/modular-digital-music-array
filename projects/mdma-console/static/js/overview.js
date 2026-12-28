@@ -1,11 +1,11 @@
-// What goes around a track's waveform, in DOM, for the preview timeline (timeline.js) and the editor (editor.js):
-// the profile picker, the colour legend, the row that says what is the matter with the waveform, and the rule
-// that places a marker. The strip (overviewStrip.ts, #262 S5.9) and the editor's zoomed view (zoomedView.ts, S2a)
+// What goes around a track's waveform, in DOM, for the editor (editor.js) until S2c: the profile picker, the colour
+// legend and the row that says what is the matter with the waveform (the deck's timeline draws waveformParts.ts's
+// views since #262 S2b). The strip (overviewStrip.ts, #262 S5.9) and the editor's zoomed view (zoomedView.ts, S2a)
 // are utsikt roots; they share the spectrum's hold and the settling of a resize from here.
 import { h } from "./core.js";
 import { reason } from "./errors.js";
 import { releaseSpectrum, retainSpectrum } from "./waveform.js";
-import { computeNote, fracOf, rememberProfile } from "./waveformDraw.js";
+import { computeNote, rememberProfile } from "./waveformDraw.js";
 
 export const makeSurface = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
 
@@ -27,16 +27,12 @@ export function holdSpectrum(url) {
   };
 }
 
-/** The style that puts a marker at `ms` along a strip of `span` ms: the one rule for phrase lines, cues and pins. */
-export const leftAt = (ms, span) => "left:" + fracOf(ms, span) * 100 + "%";
-
 /** The phrase starts (ms) of a timeline body: none without a grid. */
 export const phrasesOf = (data) => (data.grid ? data.grid.phrases_ms : []);
 
 /**
  * The profile picker of a track with a waveform (null without one): a select of the node's profiles with `current`
- * chosen. A choice is remembered in this browser (ADR-054 W6) and handed to `onPick(profile)`. The preview timeline
- * and the editor both use it.
+ * chosen. A choice is remembered in this browser (ADR-054 W6) and handed to `onPick(profile)`. The editor's.
  * @param {{ meta?: any, profiles?: any }} spec @param {any} current @param {(profile: any) => void} onPick
  */
 export function profilePicker(spec, current, onPick) {

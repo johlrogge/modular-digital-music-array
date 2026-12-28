@@ -2,7 +2,7 @@
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The playlist workbench (workbench.js) on an in-memory page (fakeBrowser.ts) behind a faked node, through
 // the page's own wiring: the router, player and position events, the bars' answers, clicks and keys. #274 S4.1:
-// the preview deck, one per workbench, holds the timeline (timeline.js) of whatever the node previews; no row
+// the preview deck, one per workbench, holds the timeline (timeline.ts) of whatever the node previews; no row
 // holds one. #274 S4.2: the library pane, a root of the track list model (workbenchRows.ts): preview rows,
 // Add at the insertion cursor, and the relative filters (ADR-062 §3). #274 S4.3: the playlist pane, a root
 // of it too: its order, reorder, Remove (Delete on every line), the insertion cursor's cases (ADR-062 §2),
@@ -24,21 +24,6 @@ const doc = new Browser();
 install(doc);
 g.setInterval = () => 0; // player.js's progress tick: a position event draws it here
 g.innerWidth = 1280;
-// The observers of a size: told when the test says (`resized`).
-const resizers: { target: unknown; seen: () => void }[] = [];
-g.ResizeObserver = class {
-  #seen: () => void;
-  constructor(seen: () => void) {
-    this.#seen = seen;
-  }
-  observe(target: unknown) {
-    resizers.push({ target, seen: this.#seen });
-  }
-  disconnect() {
-    for (let i = resizers.length - 1; i >= 0; i--) if (resizers[i]!.seen === this.#seen) resizers.splice(i, 1);
-  }
-};
-const resized = (target: El) => resizers.filter((r) => r.target === target).forEach((r) => r.seen());
 // The window's listeners (the editor takes its keys there, in the capture phase, before any other).
 const onWindow: { type: string; listener: (e: unknown) => void }[] = [];
 Object.assign(g.window as object, {
@@ -266,10 +251,13 @@ test("the deck shows the preview when narrowing hides the track's rows", async (
   assertEquals([viewRoot.querySelectorAll('.trow[data-mid="' + A + '"]').length, deck().hidden, timelines().length], [0, false, 1]);
 });
 
+/** The box over the whole deck (workbenchFrame.ts deckHeadViews), as utsikt's watch tells its size. */
+const deckSize = () => deck().querySelector(".wb-deck-size")!;
+
 test("while the deck shows the page keeps rows clear of it: the class, and the deck's height", async () => {
   await playing(A);
-  deck().offsetHeight = 180;
-  resized(deck());
+  doc.resize(deckSize(), { width: 600, height: 180 });
+  await drawn();
   const showing = [html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h")];
   await playing(null);
   assertEquals([showing, html.classList.contains("wb-decked")], [[true, "180px"], false]);
@@ -277,11 +265,14 @@ test("while the deck shows the page keeps rows clear of it: the class, and the d
 
 test("leaving the workbench during a preview takes the deck's class and height off the page", async () => {
   await playing(A);
-  const gone = deck();
-  gone.offsetHeight = 180;
-  resized(gone);
+  const gone = deckSize();
+  doc.resize(gone, { width: 600, height: 180 });
+  await drawn();
   await go("#/settings");
-  assertEquals([html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h"), resizers.some((r) => r.target === gone)], [false, "", false]);
+  const left = [html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h")];
+  doc.resize(gone, { width: 600, height: 240 }); // the stopped root watches it no more
+  await drawn();
+  assertEquals([left, html.style.getPropertyValue("--wb-deck-h"), doc.watching], [[false, ""], "", 0]); // no root of the page left watches a size
 });
 
 /* ------------------------------------------------------------ drawn again when out of date */
@@ -354,8 +345,10 @@ test("the step keys change the step size the timeline shows", async () => {
   await playing(A);
   const pressed = () => tl().querySelectorAll("[data-n]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.n);
   key(".");
+  await drawn();
   const up = pressed();
   key(",");
+  await drawn();
   assertEquals([up, pressed()], [["16"], ["8"]]);
 });
 
@@ -441,14 +434,15 @@ test("a profile picked is kept, and the timeline drawn again shows it", async ()
   kept.delete("mdma-waveform-profile");
 });
 
-test("the focused timeline control keeps the focus when the deck draws the timeline again", async () => {
+test("the focused timeline control keeps its node, and the focus, when the deck shows the timeline again (#262 S2b)", async () => {
   await playing(A);
-  tl().querySelector('[data-beats="1"]')!.focus();
-  doc.activeElement = null; // the redraw takes the old control, and the focus with it
-  timeline.releaseTimeline(A);
+  const step = tl().querySelector('[data-beats="1"]')!;
+  step.focus();
+  timeline.releaseTimeline(A); // the timeline kept for it is shown again, as when the editor closes
   await drawn();
-  const now = doc.activeElement as El | null;
-  assertEquals([now?.dataset.beats, deck().contains(now)], ["1", true]);
+  key(".");
+  await drawn();
+  assertEquals([doc.activeElement === step, step.isConnected, step.textContent], [true, true, "+16"]);
 });
 
 /* ------------------------------------------------------------ the editor */

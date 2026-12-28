@@ -279,6 +279,7 @@ function previous() {
  * named it: store.player.ref) to `ms`, `placement` "snap" (the node moves it to the nearest beat) or
  * "free" (exactly there). It moves nothing if another item is audible by the time it arrives. The
  * one seek of the console: the local clock forgets its position (the next one legitimately jumps).
+ * @param {number} ms @param {{ placement?: "free" | "snap", hash?: import("../../types/api.d.ts").PlayRef | null }} [opts]
  */
 export function seekTo(ms, { placement = "free", hash = store.player.ref } = {}) {
   clock = clockForget(clock);
@@ -291,7 +292,10 @@ export function seekBeats(beats, hash) {
   return actions.seek({ by_beats: beats, hash });
 }
 
-/** Seek to the fraction `frac` (0..1) of the audible track, snapped to the beat unless `free`. */
+/**
+ * Seek to the fraction `frac` (0..1) of the audible track, snapped to the beat unless `free`.
+ * @param {number} frac @param {boolean} free @param {import("../../types/api.d.ts").PlayRef | null} [hash] @param {number} [dur]
+ */
 export function seekAt(frac, free, hash = store.player.ref, dur = durationMs()) {
   return dur ? seekTo(frac * dur, { placement: free ? "free" : "snap", hash }) : Promise.resolve();
 }

@@ -8,7 +8,7 @@
 // A preview list (ListKind.previews, the workbench's panes) previews where another list opens: a click on
 // a row, P, and Shift+Up/Down, which previews the next track row and takes the focus there (`preview-step`).
 // Space on one of its rows is the page's play/pause (player.js reads `data-previews`), and PageUp and
-// PageDown are the preview timeline's (timeline.js), never a page of rows. A list may draw one tool button
+// PageDown are the preview timeline's (timeline.ts), never a page of rows. A list may draw one tool button
 // first in each row's actions cell (ListKind.tool: the library pane's Add, the playlist pane's Remove); a
 // click on it is the owner's `tool` effect, and so is Delete or Backspace when the tool takes it (Tool.key).
 // A tool on lines (Tool.lines) is drawn on the unavailable lines too, which then take the focus.

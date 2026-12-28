@@ -29,7 +29,7 @@ function strip(spec: object = SPEC, ratio = 2, scrolls = false, cues: ApiCue[] =
   const failed: unknown[] = [];
   const scrolled: number[] = [];
   const ov = overview(
-    { phrases_ms: [0, 120_000], cues, span: () => 240_000, spec, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
+    { phrases_ms: [0, 120_000], cues, span: () => 240_000, spec, profile: RGB, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
     {
       doc,
       frames: frames((f) => doc.frame(f)),

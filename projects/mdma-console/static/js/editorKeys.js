@@ -1,6 +1,6 @@
 // Who gets a key while the editor is open, and what the editor does with it (ADR-067 section 9). Nothing here
 // touches the page. The editor listens in the capture phase only while it is open and asks keyRoute about every
-// keydown, so no page handler (player.js, rowWorld.js's bare page keys, timeline.js) sees a key. Two questions are kept apart:
+// keydown, so no page handler (player.js, rowWorld.js's bare page keys, timeline.ts) sees a key. Two questions are kept apart:
 // whether a key reaches the page (never, while the editor is open) and whether its default action is taken
 // (only for a key the editor acts on: it calls preventDefault, notably for ', which would open Firefox's
 // quick find). Tab, a control's Enter and Space, and the browser's own shortcuts keep their defaults. Match on

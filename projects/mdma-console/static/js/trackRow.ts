@@ -649,7 +649,7 @@ function rowContent({ r, c }: Drawn): ViewOf<RowAct, "div"> {
   const open: RowAct = { type: "row-open", key, anchor: c.compact ? "row" : "more" };
   const press: RowAct = c.previews ? { type: "row-preview", key } : open;
   const reorders = !!c.reorder && c.reorder.enabled;
-  // A preview row leaves PageUp and PageDown to the preview timeline (timeline.js), which takes them from
+  // A preview row leaves PageUp and PageDown to the preview timeline (timeline.ts), which takes them from
   // the document while a preview is on, and to the browser's scroll while none is.
   const deletes = c.tool?.key === "Delete";
   const keys = ROW_KEYS + (c.previews ? "" : " " + PAGE_KEYS) + " " + ROW_ACTION_KEYS + (reorders ? " " + REORDER_KEYS : "") + (deletes ? " " + DELETE_KEYS : "");

@@ -88,8 +88,32 @@ export function wbHeadViews(back: NoteLink, name: string): View<never>[] {
   ];
 }
 
-/** The preview deck's head: what is previewed ("" while nothing is: the deck is hidden then). */
-export const deckHeadViews = (said: string): View<never>[] => [viewsOf<never>()("div", { class: "kicker wb-deck-head" }, said)];
+/** The preview deck's head: what is previewed ("" while nothing is: the deck is hidden then), and the deck's height in CSS px. */
+export interface DeckState {
+  readonly said: string;
+  readonly height: number | null;
+}
+
+export type DeckAction = { readonly type: "said"; readonly said: string } | { readonly type: "sized"; readonly height: number };
+
+/** The page keeps a focused row clear of the deck by its height (`--wb-deck-h`). */
+export type DeckEffect = { readonly type: "height"; readonly px: number };
+
+export const deckInitial: DeckState = { said: "", height: null };
+
+export function deckUpdate(s: DeckState, a: DeckAction): Step<DeckState, DeckEffect> {
+  if (a.type === "said") return a.said === s.said ? { state: s, effects: [] } : { state: { ...s, said: a.said }, effects: [] };
+  return a.height === s.height ? { state: s, effects: [] } : { state: { ...s, height: a.height }, effects: [{ type: "height", px: a.height }] };
+}
+
+/**
+ * The deck's head, and a box over the whole deck (the CSS lays it over the section, which no root draws) whose size
+ * tells the deck's height.
+ */
+export const deckHeadViews = (s: DeckState): View<DeckAction>[] => [
+  viewsOf<DeckAction>()("div", { class: "kicker wb-deck-head" }, s.said),
+  viewsOf<DeckAction>()("div", { class: "wb-deck-size", "aria-hidden": "true", watch: { resized: ({ height }) => ({ type: "sized", height }) } }),
+];
 
 /** The library pane's head. */
 export const libHeadViews = (): View<never>[] => [viewsOf<never>()("h2", {}, "Library")];

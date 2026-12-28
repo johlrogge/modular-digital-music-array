@@ -1,0 +1,395 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// The preview deck's timeline as an utsikt root (timeline.ts, #262 S2b), on an in-memory page behind a faked node:
+// the step buttons and the n buttons with the step size kept in this browser, a pin's seek, Compute waveform and
+// its rechecks on the test's clock, the profile picked and remembered, a focused step button that keeps its node
+// across the state's changes, and `tlUpdate` as data. The deck around it is workbench.test.ts's.
+import { Browser, type El, install } from "./fakeBrowser.ts";
+import { assertEquals, clock, fakeNode, settle } from "./fakeNode.ts";
+import { frames } from "../static/js/ui/frame.ts";
+import type { ApiTimeline, ApiTrack } from "../types/api.d.ts";
+
+const kept = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, String(v)), removeItem: (k: string) => void kept.delete(k) },
+});
+
+const doc = new Browser();
+install(doc);
+const g = globalThis as Record<string, unknown>;
+g.setInterval = () => 0; // player.js's progress tick
+g.innerWidth = 1280;
+doc.body.append(doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
+// What player.js draws into: the bar and the full player.
+for (const id of ["app", "bar-art", "bar-artist", "bar-kick", "bar-sub", "bar-title", "bar-warn", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "player", "scrim"]) {
+  doc.body.append(doc.el(id === "p-artist" || id === "bar-warn" ? "a" : "div", { id }));
+}
+
+const A = "sha256:a", B = "sha256:b", C = "sha256:c";
+const enc = encodeURIComponent;
+const SPECTRUM_A = "/api/tracks/" + enc(A) + "/spectrum";
+const SPECTRUM_B = "/api/tracks/" + enc(B) + "/spectrum";
+const GRID = {
+  bars_ms: Array.from({ length: 120 }, (_, i) => i * 2_000),
+  phrases_ms: Array.from({ length: 15 }, (_, i) => i * 16_000),
+  beats_ms: Array.from({ length: 480 }, (_, i) => i * 500),
+} as unknown as ApiTimeline["grid"];
+const HOT = [{ at_ms: 30_000, kind: "hot" as const, label: null, index: 0 }, { at_ms: 60_000, kind: "hot" as const, label: "Drop", index: 1 }];
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID };
+const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
+const profile = (id: string, name: string) => ({ id, name, builtin: true, normalise: "partition", silence_floor: 0, zoom_headroom: 1, bands: [], weights: [] });
+const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), profile("blue", "Blue")] };
+const WAVEFORM_B = "POST /api/tracks/" + enc(B) + "/waveform";
+const WAVEFORM_C = "POST /api/tracks/" + enc(C) + "/waveform";
+const node = fakeNode({
+  ["GET /api/tracks/" + enc(A) + "/timeline"]: { status: 200, body: TIMELINE },
+  ["GET /api/tracks/" + enc(B) + "/timeline"]: { status: 200, body: { ...TIMELINE, grid: null } },
+  ["GET " + SPECTRUM_A + "/meta"]: { status: 200, body: META },
+  ["GET /api/waveform/profiles"]: { status: 200, body: PROFILES },
+  [WAVEFORM_B]: { status: 200, body: { status: "queued" } },
+  // C has a grid and no spectrum; computing it, the node says it is done, and none is found after: nothing to say.
+  ["GET /api/tracks/" + enc(C) + "/timeline"]: { status: 200, body: TIMELINE },
+  [WAVEFORM_C]: { status: 200, body: { status: "complete" } },
+}, [WAVEFORM_B, WAVEFORM_C]);
+
+const core = await import("../static/js/core.js");
+const player = await import("../static/js/player.js");
+const timeline = await import("../static/js/timeline.ts");
+const { placeholderTrack, NO_GRID } = await import("../static/js/logic.js");
+const { RECHECK_MS } = await import("../static/js/waveformDraw.js");
+core.init();
+player.init();
+timeline.init();
+const store = core.store as unknown as { tracks: Map<string, ApiTrack>; order: string[]; player: Record<string, unknown> };
+
+const track = (h: string, spectrum_url: string | null): ApiTrack => ({ ...placeholderTrack(h), title: h, spectrum_url });
+const TRACK_A = track(A, SPECTRUM_A), TRACK_B = track(B, null), TRACK_C = track(C, null);
+
+async function drawn(): Promise<void> {
+  await settle();
+  doc.tick();
+  doc.animate();
+  doc.tick();
+}
+
+/** The node previews `now`, as the player's event says. */
+function previewing(now: string): void {
+  Object.assign(store.player, { state: "playing", now, queue: [], output: "running", preview: { held: null } });
+  node.answers["POST /api/seek"] = { status: 200, body: store.player };
+  core.emit("player");
+}
+
+/** A deck's timeline in a slot of its own, showing `t` previewed, on the test's clock. */
+async function deck(t: ApiTrack) {
+  store.tracks = new Map([[A, TRACK_A], [B, TRACK_B], [C, TRACK_C]]);
+  store.order = [A, B, C];
+  previewing(t.hash);
+  const slot = doc.el("div");
+  doc.body.append(slot);
+  const time = clock();
+  const world = { doc, frames: frames((f) => doc.frame(f)), report: (e: unknown) => { throw e; }, env: time.env };
+  const tl = timeline.deckTimeline(slot as never, world);
+  tl.show(t);
+  await drawn();
+  node.sent.splice(0);
+  const q = (sel: string) => slot.querySelector(sel);
+  const qa = (sel: string) => slot.querySelectorAll(sel);
+  return { slot, tl, time, q, qa, stop: () => (tl.stop(), slot.remove()) };
+}
+
+const seeks = () => node.posts().filter((s) => s.path === "/api/seek").map((s) => s.body);
+const toastText = () => doc.body.querySelector("#toast-msg")!.textContent;
+const pressedN = (qa: (s: string) => El[]) => qa("[data-n]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.n);
+const stepLabels = (qa: (s: string) => El[]) => qa("[data-beats]").map((b) => [b.textContent, b.getAttribute("disabled") !== null, b.getAttribute("title")]);
+
+Deno.test("the timeline: pins over the strip, then the waveform's row, then the steps, the n buttons and the time", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    const kids = (d.q(".tl-root")!.children as El[]).map((k) => k.getAttribute("class"));
+    const pins = d.qa(".tl-pin").map((p) => [p.textContent, p.style.getPropertyValue("--at"), p.getAttribute("title")]);
+    assertEquals([d.q(".tl")!.hasAttribute("aria-busy"), d.q(".tl-strip .tl-bar") !== null, kids], [false, true, ["tl-pins", "tl-wf-row", "tl-ctl"]]);
+    assertEquals(pins, [["1", "12.5%", "Jump to 1 · 0:30"], ["Drop", "25%", "Jump to Drop · 1:00"]]);
+    assertEquals(d.q(".tl-time")!.textContent, "0:00 / 4:00");
+  } finally {
+    d.stop();
+  }
+});
+
+Deno.test("the pins, the strip's lines and the time share one duration: the player's when it says one, not the timeline's", async () => {
+  core.handleServerEvent({ type: "PositionUpdate", hash: C, position_ms: 0, duration_ms: 480_000 });
+  const d = await deck(TRACK_C);
+  try {
+    const pins = d.qa(".tl-pin").map((p) => p.style.getPropertyValue("--at"));
+    const phrases = d.qa(".tl-phrase").slice(1, 2).map((i) => i.style.getPropertyValue("--at"));
+    assertEquals([pins, phrases, d.q(".tl-time")!.textContent], [["6.25%", "12.5%"], ["3.3333333333333335%"], "0:00 / 8:00"]);
+  } finally {
+    d.stop();
+  }
+});
+
+Deno.test("the step buttons step n beats of the previewed track; without a grid they are off and say why", async () => {
+  const a = await deck(TRACK_A);
+  try {
+    const labels = stepLabels(a.qa);
+    a.q('[data-beats="1"]')!.click();
+    await drawn();
+    a.q('[data-beats="-1"]')!.click();
+    await drawn();
+    assertEquals(labels, [["−8", false, "Back 8 beats (← · Shift+← for a bar · PageUp for a phrase)"], ["+8", false, "Forward 8 beats (→ · Shift+→ for a bar · PageDown for a phrase)"]]);
+    assertEquals(seeks(), [{ by_beats: 8, hash: A }, { by_beats: -8, hash: A }]);
+  } finally {
+    a.stop();
+  }
+  const b = await deck(TRACK_B);
+  try {
+    assertEquals(stepLabels(b.qa), [["−8", true, NO_GRID], ["+8", true, NO_GRID]]);
+  } finally {
+    b.stop();
+  }
+});
+
+Deno.test("an n button sets the step size, kept in this browser: the next timeline starts with it", async () => {
+  const a = await deck(TRACK_A);
+  try {
+    a.qa("[data-n]").find((b) => b.dataset.n === "32")!.click();
+    await drawn();
+    assertEquals([pressedN(a.qa), stepLabels(a.qa).map((l) => l[0]), kept.get("mdma-beat-step")], [["32"], ["−32", "+32"], "32"]);
+    a.q('[data-beats="1"]')!.click();
+    await drawn();
+    assertEquals(seeks(), [{ by_beats: 32, hash: A }]);
+  } finally {
+    a.stop();
+  }
+  const again = await deck(TRACK_A);
+  try {
+    assertEquals(pressedN(again.qa), ["32"]);
+  } finally {
+    again.stop();
+    kept.delete("mdma-beat-step");
+  }
+});
+
+Deno.test("a pin seeks exactly to its hot cue, naming the track", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    d.qa(".tl-pin")[1]!.click();
+    await drawn();
+    assertEquals(seeks(), [{ to_ms: 60_000, placement: "free", hash: A }]);
+  } finally {
+    d.stop();
+  }
+});
+
+Deno.test("the preview keys: , and . cycle n round, 1 and 2 jump to their hot cues, 3 says there is none; held, each acts once", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    for (const k of [",", ",", ",", "."]) doc.press(k);
+    await drawn();
+    const n = pressedN(d.qa);
+    doc.press("1");
+    doc.press("2", { repeat: true } as never);
+    doc.press("3");
+    await drawn();
+    assertEquals([n, seeks(), toastText()], [["1"], [{ to_ms: 30_000, placement: "free", hash: A }], "No hot cue 3"]);
+  } finally {
+    d.stop();
+    kept.delete("mdma-beat-step");
+  }
+});
+
+Deno.test("Compute waveform asks the node, held while it answers; queued, it asks for the spectrum again at each recheck, then says it is not available yet", async () => {
+  // The catalogue read again names B's spectrum; the node has none yet (404) at each recheck.
+  node.answers["GET /api/tracks"] = { status: 200, body: [TRACK_A, track(B, SPECTRUM_B)] };
+  node.answers["GET " + SPECTRUM_B + "/meta"] = { status: 404, body: { error: "none" } };
+  const d = await deck(TRACK_B);
+  try {
+    const row = () => d.q(".tl-wf-row")!.textContent;
+    const button = () => d.qa(".tl-wf-row button").find((b) => b.textContent === "Compute waveform") ?? null;
+    const before = row();
+    button()!.click();
+    await drawn();
+    const held = [button()!.getAttribute("disabled"), node.posts().map((s) => s.path)];
+    button()!.click(); // held: nothing more is sent
+    node.release(WAVEFORM_B);
+    await drawn();
+    const queued = [row(), button(), node.posts().length];
+    const metas = () => node.sent.filter((s) => s.path === SPECTRUM_B + "/meta").length;
+    const asked: number[] = [];
+    for (const ms of RECHECK_MS) {
+      await d.time.pass(ms);
+      await drawn();
+      asked.push(metas());
+    }
+    assertEquals([before, held, queued], ["No waveform yetCompute waveform", ["disabled", ["/api/tracks/" + enc(B) + "/waveform"]], ["Queued", null, 1]]);
+    assertEquals([asked, row(), d.time.waiting()], [[1, 2, 3, 4], "Not available yet", 0]);
+  } finally {
+    d.stop();
+    delete node.answers["GET /api/tracks"];
+  }
+});
+
+Deno.test("a recheck that finds the spectrum shows the strip's waveform and the picker; a stopped deck waits for none", async () => {
+  node.answers["GET /api/tracks"] = { status: 200, body: [TRACK_A, track(B, SPECTRUM_B)] };
+  node.answers["GET " + SPECTRUM_B + "/meta"] = { status: 404, body: { error: "none" } };
+  const d = await deck(TRACK_B);
+  try {
+    d.qa(".tl-wf-row button")[0]!.click();
+    node.release(WAVEFORM_B);
+    await drawn();
+    node.answers["GET " + SPECTRUM_B + "/meta"] = { status: 200, body: META };
+    await d.time.pass(RECHECK_MS[0]!);
+    await drawn();
+    assertEquals([d.q(".tl-bar")!.getAttribute("class"), d.q("select.tl-profile") !== null, d.time.waiting()], ["tl-bar wf", true, 0]);
+  } finally {
+    d.stop();
+  }
+  node.answers["GET " + SPECTRUM_B + "/meta"] = { status: 404, body: { error: "none" } };
+  const e = await deck(TRACK_B);
+  e.qa(".tl-wf-row button")[0]!.click();
+  node.release(WAVEFORM_B);
+  await drawn();
+  const waiting = e.time.waiting();
+  e.stop();
+  assertEquals([waiting, e.time.waiting()], [1, 0]);
+  delete node.answers["GET /api/tracks"];
+});
+
+Deno.test("a profile picked is remembered in this browser, the select shows it, and the next timeline starts with it", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    const chosen = () => d.q("select.tl-profile")!.value;
+    const before = chosen();
+    d.q("select.tl-profile")!.choose("blue");
+    await drawn();
+    assertEquals([before, chosen(), kept.get("mdma-waveform-profile")], ["rgb", "blue", "blue"]);
+  } finally {
+    d.stop();
+  }
+  const again = await deck(TRACK_A);
+  try {
+    assertEquals(again.q("select.tl-profile")!.value, "blue");
+  } finally {
+    again.stop();
+    kept.delete("mdma-waveform-profile");
+  }
+});
+
+Deno.test("a focused step button keeps its node and the focus while the state changes: n, the clock, the waveform's row going", async () => {
+  const d = await deck(TRACK_C);
+  try {
+    const step = d.q('[data-beats="1"]')!;
+    step.focus();
+    doc.press(".");
+    core.handleServerEvent({ type: "PositionUpdate", hash: C, position_ms: 12_000, duration_ms: 240_000 });
+    await drawn();
+    const first = [doc.activeElement === step, step.isConnected, step.textContent];
+    d.qa(".tl-wf-row button")[0]!.click();
+    node.release(WAVEFORM_C);
+    await drawn();
+    assertEquals([first, d.q(".tl-wf-row"), d.q('[data-beats="1"]') === step, doc.activeElement === step], [[true, true, "+16"], null, true, true]);
+  } finally {
+    d.stop();
+    kept.delete("mdma-beat-step");
+  }
+});
+
+Deno.test("a timeline that can't be fetched says so; shown again, it is asked for again", async () => {
+  const path = "GET /api/tracks/" + enc(A) + "/timeline";
+  node.answers[path] = "offline";
+  const d = await deck(TRACK_A);
+  try {
+    const failed = [d.q(".tl")!.textContent, d.qa(".tl-strip .tl-bar").length];
+    node.answers[path] = { status: 200, body: TIMELINE };
+    d.tl.show(TRACK_A);
+    await drawn();
+    assertEquals([failed, d.qa(".tl-pin").length, d.q(".tl")!.hasAttribute("aria-busy")], [["Timeline unavailable", 0], 2, false]);
+  } finally {
+    d.stop();
+  }
+});
+
+Deno.test("an edit stored is what the deck shows once released, and the kept timeline is a new object", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    const before = await timeline.loadTimeline(TRACK_A);
+    timeline.storeTimeline(A, { grid: GRID, cues: [...HOT, { at_ms: 90_000, kind: "hot", label: null, index: 2 }] });
+    const unreleased = d.qa(".tl-pin").length;
+    timeline.releaseTimeline(A);
+    await drawn();
+    const after = await timeline.loadTimeline(TRACK_A);
+    assertEquals([unreleased, d.qa(".tl-pin").length, before.data.cues.length, after.data.cues.length, before.data === after.data], [2, 3, 2, 3, false]);
+  } finally {
+    d.stop();
+  }
+});
+
+/* ------------------------------------------------------------ tlUpdate as data */
+
+const { tlInitial, tlUpdate, keyAction } = timeline;
+const LOADED = { data: TIMELINE, spec: { meta: null } };
+const readyState = (o: object = {}) => ({ ...tlInitial(A, null, 8).state, load: LOADED, ...o });
+
+Deno.test("tlUpdate: a load answered late is dropped; the same spectrum address asks nothing; another asks again, keeping what is shown", () => {
+  const first = tlInitial(A, null, 8);
+  const late = tlUpdate({ ...first.state, asked: 2 }, { type: "loaded", asked: 1, data: TIMELINE, spec: { meta: null }, profile: null });
+  const same = tlUpdate(readyState(), { type: "track", url: null });
+  const other = tlUpdate(readyState(), { type: "track", url: SPECTRUM_A });
+  assertEquals(first.effects, [{ type: "load", asked: 1 }]);
+  assertEquals([late.state.load, late.effects, same.effects], ["loading", [], []]);
+  assertEquals([other.state.load === LOADED, other.state.url, other.effects], [true, SPECTRUM_A, [{ type: "load", asked: 2 }]]);
+});
+
+Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from where the preview is, and . wrapping round", () => {
+  const s = readyState();
+  const key = (k: string, shift = false, repeat = false) => tlUpdate(s, keyAction({ key: k, shiftKey: shift, repeat }, 21_000)!).effects;
+  assertEquals([key("ArrowRight"), key("ArrowLeft", true), key("PageDown"), key("4")], [
+    [{ type: "beats", hash: A, by: 8 }],
+    [{ type: "seek", hash: A, ms: 20_000 }],
+    [{ type: "seek", hash: A, ms: 32_000 }],
+    [{ type: "toast", text: "No hot cue 4" }],
+  ]);
+  const top = tlUpdate(readyState({ step: 32 }), { type: "cycle", dir: 1 });
+  assertEquals([top.state.step, top.effects, keyAction({ key: "1", shiftKey: true, repeat: false }, 0), keyAction({ key: "x", shiftKey: false, repeat: false }, 0)], [1, [{ type: "step", n: 1 }], null, null]);
+  const noGrid = readyState({ load: { data: { ...TIMELINE, grid: null }, spec: { meta: null } } });
+  assertEquals([tlUpdate(noGrid, keyAction({ key: "ArrowRight", shiftKey: false, repeat: false }, 0)!).effects, tlUpdate(noGrid, keyAction({ key: "ArrowRight", shiftKey: false, repeat: true }, 0)!).effects], [[{ type: "toast", text: NO_GRID }], []]);
+});
+
+Deno.test("tlUpdate: Compute queued waits for the first recheck; one unsettled waits for the next; after the last, not available; complete asks once", () => {
+  const asking = tlUpdate(readyState(), { type: "compute" });
+  const queued = tlUpdate(asking.state, { type: "computed", state: "queued" });
+  const due = tlUpdate(queued.state, { type: "due", attempt: 0 });
+  const next = tlUpdate(queued.state, { type: "unsettled", attempt: 0 });
+  const last = tlUpdate(queued.state, { type: "unsettled", attempt: RECHECK_MS.length - 1 });
+  const failed = tlUpdate(asking.state, { type: "computed", state: null });
+  const complete = tlUpdate(asking.state, { type: "computed", state: "complete" });
+  assertEquals([asking.state.asking, asking.effects, tlUpdate(asking.state, { type: "compute" }).effects], [true, [{ type: "compute", hash: A }], []]);
+  assertEquals([queued.state.compute, queued.state.asking, queued.effects, due.effects], ["queued", false, [{ type: "wait", ms: RECHECK_MS[0], attempt: 0 }], [{ type: "refresh", hash: A, attempt: 0 }]]);
+  assertEquals([next.effects, last.state.compute, last.effects], [[{ type: "wait", ms: RECHECK_MS[1], attempt: 1 }], "unavailable", []]);
+  assertEquals([failed.state.asking, failed.state.compute, complete.effects, tlUpdate(complete.state, { type: "unsettled", attempt: null }).effects], [false, undefined, [{ type: "refresh", hash: A, attempt: null }], []]);
+});
+
+Deno.test("tlUpdate: a profile picked is an effect, an unknown or the same one is nothing; a spectrum settled shows the strip anew", () => {
+  const spec = { meta: META, url: SPECTRUM_A, profiles: PROFILES } as never;
+  const s = readyState({ load: { data: TIMELINE, spec }, profile: PROFILES.profiles[0] });
+  const blue = tlUpdate(s, { type: "profile", id: "blue" });
+  const settled = tlUpdate(readyState(), { type: "spec", spec, profile: PROFILES.profiles[0] as never });
+  assertEquals([blue.state.profile?.id, blue.effects.map((e) => e.type), tlUpdate(s, { type: "profile", id: "rgb" }).effects, tlUpdate(s, { type: "profile", id: "x" }).effects], ["blue", ["profile"], [], []]);
+  assertEquals([settled.effects.map((e) => e.type), typeof settled.state.load === "object" && settled.state.load.spec === spec], [["strip"], true]);
+});
+
+/* ------------------------------------------------------------ waveformParts.ts, the parts the editor will draw too (S2c) */
+
+const { renderer } = await import("../static/js/ui/reconcile.ts");
+const { colourLegendView, waveformNote } = await import("../static/js/waveformParts.ts");
+
+Deno.test("the colour legend: a swatch, the name and the range of each band; the note says why a waveform is unavailable, or nothing", () => {
+  const bands = [{ name: "Low", colour: "#ff0000", range: "< 265 Hz" }, { name: "High", colour: "#0000ff", range: "> 2.1 kHz" }];
+  const box = doc.el("div");
+  renderer(box as never, doc, () => {})([colourLegendView({ ...PROFILES.profiles[0]!, bands } as never), ...waveformNote({ error: { status: 0 } }, undefined, null)]);
+  const legend = box.querySelector(".ed-colours")!;
+  const cols = legend.querySelectorAll(".ed-col").map((c) => [c.textContent, c.querySelector(".ed-col-swatch")!.style.getPropertyValue("--swatch")]);
+  assertEquals([legend.getAttribute("aria-label"), cols], ["Waveform colours", [["Low < 265 Hz", "#ff0000"], ["High > 2.1 kHz", "#0000ff"]]]);
+  const alert = box.querySelector('[role="alert"]')!.textContent;
+  assertEquals([alert.startsWith("Waveform unavailable ("), waveformNote({ meta: META }, undefined, { type: "x" }), waveformNote({ meta: null }, "hidden", { type: "x" }).length], [true, [], 1]);
+});

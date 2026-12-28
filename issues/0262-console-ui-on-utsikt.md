@@ -23,3 +23,5 @@ A console page is a stack of utsikt roots (ADR-073, Proposed). Slices S5.0 (root
 Where it stands (2026-12-28): every page is on utsikt except the editor. S2 (the editor as an utsikt App) waits for #250's first usable release (D4); S5.10 (h into host.js, the structural test) waits for S2, since the editor, timeline and overview are the last hand-built DOM.
 
 2026-12-28: S2a (the zoomed view as an utsikt root, `zoomedView.ts`; editorView.js and holdStrip deleted) built on `feature/editor-zoomed-root`; hand checks on stage2 and review left. Plan: `docs/design/262-s2-editor-on-utsikt.md`.
+
+2026-12-28: S2b (the deck's timeline as an utsikt root, `timeline.ts`; the profile select, colour legend and waveform note as views in `waveformParts.ts`; the timeline seam `loadTimeline`/`storeTimeline`/`releaseTimeline`, the editor no longer changes the cached timeline; the deck's height through `watch.resized`) built on `feature/deck-timeline-root`; hand checks on stage2 and review left.
