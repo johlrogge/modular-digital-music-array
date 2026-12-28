@@ -1,5 +1,5 @@
 ---
-status: doing
+status: open
 needs: [293]
 roadmap: recordings
 ---
@@ -18,3 +18,5 @@ Beta feedback: playing a recording still plays in the browser; it should play th
 - B4: CLI and TUI.
 
 Done when: given a saved recording, pressing Play sounds from the node's speakers, the bar says "Playing recording", and when it ends the track I was on comes back. Deploys playback, audio and gateway, which stops the music.
+
+Where it stands (2026-12-28): all four slices are merged and on stage2. Waiting only for Joakim's hand check: Play on a recording on stage2 with the sound up, the bar says "Playing recording · Back to X", and the track comes back at its end.
