@@ -386,7 +386,8 @@ impl Server {
         resolved: ResolvedTrack,
         click: Option<Click>,
     ) -> StreamResponse {
-        if let Loaded::Recording(recording) = std::mem::replace(&mut self.loaded, Loaded::Track) {
+        let left = std::mem::replace(&mut self.loaded, Loaded::Track);
+        if let Loaded::Recording(recording) = &left {
             info!(
                 "Leaving recording {}: clearing its part preload",
                 recording.id
@@ -398,6 +399,9 @@ impl Server {
         // If the hash is the preloaded track the engine reuses it (same id).
         if let Err(e) = self.engine.load_track(&resolved.path, click).await {
             warn!("Failed to load track: {}", e);
+            // The engine refused it and plays on (#294): so does what was loaded. A
+            // recording preloads its next part again at the next poll.
+            self.loaded = left;
             return StreamResponse::Error {
                 message: format!("Failed to load track: {}", e),
             };
@@ -524,6 +528,15 @@ impl Server {
                         at
                     );
                     recording.ended_at = Some(at);
+                    // A refused load keeps the engine's track (#294), but this
+                    // one has played out: nothing is left to hear, and the next
+                    // poll must not try the part again.
+                    if let Err(e) = engine.unload_track() {
+                        warn!(
+                            "Recording {}: could not unload its ended part: {}",
+                            recording.id, e
+                        );
+                    }
                 }
             }
         } else if status.next.is_none() && recording.unpreloadable != Some(next) {
@@ -1957,6 +1970,89 @@ mod tests {
             None,
             "still none after a poll"
         );
+    }
+
+    /// #294: a track whose file is gone is refused, and the track that was
+    /// playing plays on as the loaded one.
+    #[tokio::test]
+    async fn a_load_whose_file_is_gone_is_refused_and_the_track_plays_on() {
+        let music = tempfile::tempdir().expect("tempdir");
+        let mut server = make_server();
+        server
+            .engine
+            .load_track(&fixture("medium.flac"), None)
+            .await
+            .expect("load the fixture");
+        let id = server.engine.audible_track_id().expect("a loaded track");
+        server.tracks.insert(id, track("a"));
+        ok(&mut server, StreamCommand::Play).await;
+        let before = pull_until_loaded(&mut server, "the track to play", |i| {
+            i.position_ms.is_some_and(|p| p >= 500)
+        });
+
+        let response = server
+            .load_resolved(
+                ResolvedTrack {
+                    path: music.path().join("gone.flac"),
+                    meta: track("b"),
+                },
+                None,
+            )
+            .await;
+
+        assert!(
+            matches!(response, StreamResponse::Error { .. }),
+            "{response:?}"
+        );
+        let at = before.position_ms.unwrap();
+        let info = pull_until_loaded(&mut server, "the track to play on", |i| {
+            i.position_ms.is_some_and(|p| p >= at + 500)
+        });
+        assert_eq!(info.content_hash, Some(ContentHash::new("a")));
+        assert_eq!(info.state, StreamPlaybackState::Playing);
+    }
+
+    /// A refused track leaves a playing recording loaded: it keeps its parts
+    /// and goes on into the next one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_load_whose_file_is_gone_leaves_the_recording_playing() {
+        let RecordingNode {
+            mut server,
+            part_ms,
+            _music: music,
+        } = node_with_a_two_part_recording();
+        ok(
+            &mut server,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        )
+        .await;
+        ok(&mut server, StreamCommand::Play).await;
+        ok(&mut server, seek(part_ms - 300)).await;
+
+        let response = server
+            .load_resolved(
+                ResolvedTrack {
+                    path: music.path().join("gone.flac"),
+                    meta: track("b"),
+                },
+                None,
+            )
+            .await;
+
+        assert!(
+            matches!(response, StreamResponse::Error { .. }),
+            "{response:?}"
+        );
+        let seen = poll_until(&mut server, "part 1 to play", |i| {
+            i.position_ms.is_some_and(|p| p >= part_ms + 300)
+        })
+        .await;
+        for info in &seen {
+            assert_eq!(info.recording, Some(rec_id()));
+            assert_eq!(info.state, StreamPlaybackState::Playing);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
