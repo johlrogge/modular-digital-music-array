@@ -208,24 +208,6 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 }
 @media (max-width:1023px){ .npbar .now{display:flex;align-items:center;gap:var(--s-3);flex:1;min-width:0} }
 
-/* A recording's Play locally: the "On this device" strip in its row (recordings.js).
-   Cyan and outlined, never the node's lime glass bar: it is this browser's sound, not the node's. */
-.local-strip{--progress:var(--local);display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--s-2);background:var(--surface);border:1px solid var(--local);border-left-width:4px;border-radius:var(--r-md);padding:4px 4px 4px 10px;min-width:0}
-.local-strip[hidden]{display:none}
-.local-strip .ls-head{display:flex;align-items:center;gap:var(--s-2);flex:1;min-width:0}
-.local-strip .ls-icon{width:22px;height:22px;flex:none;color:var(--local)}
-.local-strip .info{min-width:0}
-.local-strip .k{font:600 var(--fs-xs)/16px var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--local)}
-.local-strip .t{font-weight:600;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.local-strip .m{font-size:var(--fs-xs);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.local-strip .ls-pp{color:var(--local)}
-.local-strip .ls-seek{order:5;flex-basis:100%;padding:0 4px 2px 0}
-@media (min-width:1024px){
-  .local-strip{flex-wrap:nowrap;gap:var(--s-3)}
-  .local-strip .ls-head{flex:0 1 300px}
-  .local-strip .ls-seek{order:0;flex:1 1 320px;padding:0}
-  .local-strip.inline .ls-head{flex:0 0 auto}
-}
 /* Listen along on this device (listen.js): the headphones toggle in the bar and the full player. Cyan when
    on, like everything that sounds in this browser rather than on the node. Usable offline too (to stop it). */
 .listen-btn[aria-pressed="true"]{color:var(--local)}

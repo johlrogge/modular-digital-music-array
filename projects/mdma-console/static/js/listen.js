@@ -1,8 +1,9 @@
 // Listen along on this device (ADR-064): the node always plays; this browser can ALSO play what the node
 // plays, following its transport. Everything it decides is in listenLogic.js (reconcile, with its own
-// instance of the node clock of logic.js); this file owns the one <audio> element, the "Listen on this
-// device" toggles (player bar and full player), the local volume, and remembers on/off per device
-// (localStorage). It never sends a playback command.
+// instance of the node clock of logic.js); this file owns the gapless chain the item plays through
+// (gaplessChain.js: a track is one part, a recording the parts of its listen answer, asked for here),
+// the "Listen on this device" toggles (player bar and full player), the local volume, and remembers
+// on/off per device (localStorage). It never sends a playback command.
 //
 // One follower per browser, one switch shown the same in every tab: the tabs tell each other over a
 // BroadcastChannel. A press claims the stream (the other tabs show "Playing in another tab"); a press
@@ -11,17 +12,15 @@
 // "on" never plays by itself: it waits for a press. The transitions and their table are pure, in
 // listenLogic.js; enter() here only applies their side effects.
 //
-// A recording played locally (recordings.js) pauses listening along: one sound on this device at a
-// time (localSound.js). When the recording stops, listening along carries on.
-//
 // Importing it does nothing; init() wires the page.
-import { on, store } from "./core.js";
+import { api, on, store } from "./core.js";
 import { $$ } from "./dom.js";
-import { claimLocal, releaseLocal, onLocalFree } from "./localSound.js";
+import { gaplessChain } from "./gaplessChain.js";
+import { isRecordingRef } from "./logic.js";
 import { browserStorage, pref } from "./storage.js";
 import {
-  watch, decide, started, blocked, refuse, initial, view, failure, formatOf, sounds,
-  onPress, onHear, onLeave, onRestore, onHold, onFree, MEDIA_ERR_NETWORK,
+  watch, decide, started, blocked, refuse, resolved, unresolved, initial, view, failure, formatOf, sounds, listenOf, LISTEN_TIMEOUT_MS,
+  onPress, onHear, onLeave, onRestore, MEDIA_ERR_NETWORK,
 } from "./listenLogic.js";
 
 const MODE_KEY = "mdma.listen"; // "on" | "off": what the next page load restores
@@ -36,10 +35,9 @@ const HAVE_FUTURE_DATA = 3; // HTMLMediaElement.readyState: enough data to play 
 /** @type {import("./listenLogic.js").Mode} */
 let mode = "off";
 let follower = initial();
-/** @type {HTMLAudioElement | null} */
-let audio = null;
-let item = null; // the item the element holds
-let pendingMs = null; // where to start once the item's metadata is in
+/** @type {import("./gaplessChain.js").Chain | null} */
+let chain = null;
+let item = null; // the item the chain holds
 
 const now = () => performance.now();
 
@@ -48,13 +46,13 @@ const savedMode = pref(browserStorage, MODE_KEY, ["on", "off"], "off");
 
 /* ------------------------------------------------------------ following */
 
-/** What the element does now. It waits for data while it should play but has too little to. */
+/** What the chain does now. It waits for data while it should play but has too little to. */
 const observe = () => ({
   item,
-  ms: audio.currentTime * 1000,
-  paused: audio.paused,
-  ended: audio.ended,
-  waiting: !audio.paused && audio.readyState < HAVE_FUTURE_DATA,
+  ms: chain.ms,
+  paused: chain.paused,
+  ended: chain.ended,
+  waiting: !chain.paused && chain.readyState < HAVE_FUTURE_DATA,
 });
 
 /**
@@ -63,7 +61,7 @@ const observe = () => ({
  * what the element does. The node is observed once: watch, then decide on its result.
  */
 function step(tick = false) {
-  if (audio) {
+  if (chain) {
     const t = now();
     const watched = watch(follower, { player: store.player, now: t, tick });
     follower = watched.follower;
@@ -76,33 +74,52 @@ function step(tick = false) {
   draw();
 }
 
-/** Put the element at `ms`: now when it has metadata, else as soon as it has. */
-function placeAt(ms) {
-  if (audio.readyState === 0) pendingMs = ms;
-  else audio.currentTime = ms / 1000;
-}
-
 function apply(a) {
   switch (a.type) {
+    case "resolve":
+      // The old item must not play on while the recording's parts are asked for.
+      drop();
+      return resolve(a);
     case "load":
       // A new source replaces the old one by itself (the element drops its decoder and buffer).
       item = a.item;
-      pendingMs = a.atMs;
-      audio.src = a.src;
+      chain.load(a.parts, a.atMs);
       if (a.play) play();
       return;
     case "seek":
-      return placeAt(a.atMs);
+      return chain.seek(a.atMs);
     case "play":
-      if (a.atMs !== null) placeAt(a.atMs);
+      if (a.atMs !== null) chain.seek(a.atMs);
       return play();
     case "pause":
-      return audio.pause();
+      return chain.pause();
   }
 }
 
+/**
+ * Ask for recording `a.recording`'s parts. Once they came the next step loads them; a recording the
+ * route refuses (404) shows the route's words; anything passing says why beside the toggle and is asked
+ * again at the next update. An answer that takes longer than LISTEN_TIMEOUT_MS is given up, so a hung
+ * request never keeps the recording from being asked again.
+ */
+async function resolve(a) {
+  const give = new AbortController();
+  const timer = setTimeout(() => give.abort(), LISTEN_TIMEOUT_MS);
+  let answer;
+  try {
+    answer = await api(listenOf(a.recording), { signal: give.signal });
+  } catch (e) {
+    follower = unresolved(follower, a.item, e); // given up: a network failure, as no answer
+    return draw();
+  } finally {
+    clearTimeout(timer);
+  }
+  follower = resolved(follower, a.item, answer);
+  step();
+}
+
 function play() {
-  audio.play().catch((err) => {
+  chain.play().catch((err) => {
     // A browser that wants a gesture first: the toggle says so, and a press starts it.
     if (err && err.name === "NotAllowedError") {
       follower = blocked(follower);
@@ -111,26 +128,23 @@ function play() {
   });
 }
 
-/** Let go of the file: no more requests for it, no buffer kept. */
+/** Let go of the files: no more requests for them, no buffer kept. */
 function drop() {
   item = null;
-  pendingMs = null;
-  if (!audio) return;
-  audio.pause();
-  audio.removeAttribute("src");
-  audio.load();
+  if (chain) chain.empty();
 }
 
 /**
- * The element failed. Ask the node about the file (a HEAD of the same address: no body) unless the
+ * The part playing failed. Ask the node about its file (a HEAD of the same address: no body) unless the
  * connection was lost, then let listenLogic decide: refused (gone, or a format this browser can't
  * decode) or tried again at the next update.
  */
 async function failed() {
-  const src = audio.getAttribute("src");
+  const src = chain.src;
   if (!src || !item) return; // dropping the source is not a failure
   const forItem = item;
-  const code = audio.error ? audio.error.code : null;
+  const recording = isRecordingRef(store.player.ref) && store.player.now === forItem;
+  const code = chain.error ? chain.error.code : null;
   let reached = false;
   let status = null;
   let format = null;
@@ -145,16 +159,13 @@ async function failed() {
     }
   }
   if (forItem !== item) return;
-  const said = failure({ code, reached, status, format });
+  const said = failure({ code, reached, status, format, recording });
   if ("refuse" in said) follower = refuse(follower, forItem, said.refuse);
   else item = null; // loaded again at the node's position by the next step
   step();
 }
 
-/* ------------------------------------------------------------ on, off, held */
-
-/** A recording took the device: stop sounding, wait for it to be free (onLocalFree below). */
-const hold = () => enter(onHold(mode, follower));
+/* ------------------------------------------------------------ on and off */
 
 /** This page's id and the time, for the messages (listenLogic orders them by both). */
 const env = () => ({ tab: TAB, at: Date.now() });
@@ -164,15 +175,12 @@ const tell = (message) => channel.postMessage(message);
 
 /**
  * Take a transition of listenLogic: the side effects are all that is decided here. A tab that stops
- * playing lets go of the file; one that stops listening lets go of the device; one that starts playing
- * claims the device (a recording playing here stops). The words go out before the step, which draws,
- * and, inside a press, lets the browser play.
+ * playing lets go of the files. The words go out before the step, which draws, and, inside a press,
+ * lets the browser play.
  * @param {import("./listenLogic.js").Next} next
  */
 function enter(next) {
   if (mode === "on" && next.mode !== "on") drop();
-  if (sounds(mode) && !sounds(next.mode)) releaseLocal(hold);
-  if (mode !== "on" && next.mode === "on") claimLocal(hold);
   mode = next.mode;
   follower = next.follower;
   next.say.forEach(tell);
@@ -217,29 +225,25 @@ function probeVolume() {
   }
 }
 
-/** Build the element, wire the toggles and the volume, subscribe to the node's player. app.js calls it. */
+/** Build the chain, wire the toggles and the volume, subscribe to the node's player. app.js calls it. */
 export function init() {
-  if (audio) return;
-  audio = new Audio();
-  audio.preload = "auto";
+  if (chain) return;
+  const c = gaplessChain();
+  chain = c;
   volumeWorks = probeVolume();
   const saved = browserStorage.get(VOLUME_KEY);
   const vol = Number(saved);
-  if (volumeWorks && saved !== null && vol >= 0 && vol <= 1) audio.volume = vol;
+  if (volumeWorks && saved !== null && vol >= 0 && vol <= 1) c.volume = vol;
 
-  audio.addEventListener("loadedmetadata", () => {
-    if (pendingMs !== null) audio.currentTime = pendingMs / 1000;
-    pendingMs = null;
-  });
-  audio.addEventListener("playing", () => {
+  c.on("playing", () => {
     follower = started(follower, now());
     draw();
   });
-  audio.addEventListener("seeked", () => {
+  c.on("seeked", () => {
     // A seek within what is buffered plays on with no `playing`: it sounds once it has the data.
-    if (!audio.paused && audio.readyState >= HAVE_FUTURE_DATA) follower = started(follower, now());
+    if (!c.paused && c.readyState >= HAVE_FUTURE_DATA) follower = started(follower, now());
   });
-  audio.addEventListener("error", failed);
+  c.on("error", failed);
 
   $$("[data-listen]").forEach((b) =>
     b.addEventListener("click", (e) => {
@@ -248,19 +252,18 @@ export function init() {
     }),
   );
   $$("[data-listen-vol]").forEach((r) => {
-    r.value = String(Math.round(audio.volume * 100));
+    r.value = String(Math.round(c.volume * 100));
     r.style.setProperty("--p", r.value + "%");
     r.addEventListener("input", () => {
-      audio.volume = Number(r.value) / 100;
+      c.volume = Number(r.value) / 100;
       r.style.setProperty("--p", r.value + "%");
-      browserStorage.set(VOLUME_KEY, String(audio.volume));
+      browserStorage.set(VOLUME_KEY, String(c.volume));
     });
   });
 
   on("position", () => step(true));
   on("player", () => step()); // a resume rebases the follower's node clock here (clockSync)
   on("queue", () => step());
-  onLocalFree(() => enter(onFree(mode, follower)));
 
   channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(CHANNEL) : alone;
   channel.addEventListener("message", (e) => enter(onHear(mode, follower, e.data, env())));

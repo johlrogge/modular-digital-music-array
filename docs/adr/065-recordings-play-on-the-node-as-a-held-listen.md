@@ -88,7 +88,7 @@ One shared type, `PlayRef::{Track(CanonicalHash), Recording(RecordingId)}`, in p
   - Tests: a recording is held and returned; Play now ends it with no recording fact; Skip is refused; the queue is untouched.
   - mdma-gateway passthrough test.
 - **B2: mdma-audio.**
-  - A pure `PartPlan` (durations, `locate`, `global`, next part to preload) with unit tests. The browser's twin of `PartPlan` lives in ADR-064's `gaplessChain.js` (`partLengths`/`globalPosition`).
+  - A pure `PartPlan` (durations, `locate`, `global`, next part to preload) with unit tests. The browser's twin of `PartPlan` lives in ADR-064's `gaplessChain.js` (`lengthsOf`/`globalPosition`).
   - Resolve and refuse; advance parts on each handled command, including the 200 ms `Loaded` poll. Seek across parts; `Finished` only after the last part.
   - One real-engine test with two short fixture FLACs (needs PipeWire, the existing pattern).
 - **B3: console.**
