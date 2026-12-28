@@ -7,7 +7,7 @@
 import { Browser, type El } from "./fakeBrowser.ts";
 import { assertEquals, markup } from "./fakeNode.ts";
 import { handFrames } from "./handFrames.ts";
-import { mountPage, mountRoot, type Part } from "../static/js/pageRoots.ts";
+import { emptyHost, mountPage, mountRoot, type Part } from "../static/js/pageRoots.ts";
 import type { Step } from "../static/js/ui/app.ts";
 import { type View, viewsOf } from "../static/js/ui/view.ts";
 import type { HostElement } from "../static/js/ui/reconcile.ts";
@@ -251,4 +251,14 @@ Deno.test("mountPage with real roots: leaving draws each root empty and stops it
   dispatches.forEach((d) => d({ type: "add" }));
   draws.splice(0).forEach((d) => d());
   assertEquals([drawn, markup(view)], ["section(div(ul(li) button) div(ul(li) button))", "section(div div)"]);
+});
+
+Deno.test("emptyHost: an empty element apart from the page, with its attributes: the host of a root or of a part made elsewhere", () => {
+  const doc = new Browser();
+  const box = emptyHost(doc, { attrs: { class: "editor", role: "dialog" } }) as unknown as El;
+  const span = emptyHost(doc, { tag: "span" }) as unknown as El;
+  assertEquals(
+    [markup(box), box.namespaceURI, box.parent === null, box.children.length, markup(span)],
+    ["div.editor[dialog]", "http://www.w3.org/1999/xhtml", true, 0, "span"],
+  );
 });

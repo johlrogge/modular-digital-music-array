@@ -10,7 +10,7 @@
 // store.nb, store.f and store.sort persist in sessionStorage (so they are gone when the tab
 // closes). Changing the filters of a view emits "filters" with its key; changing the sort emits
 // "sort"; typing only asks that view's bar again.
-import { h, store, api, emit, on, keyText, reportFault } from "./core.js";
+import { store, api, emit, on, keyText, reportFault } from "./core.js";
 import { openMenu, openSheet } from "./overlays.js";
 import { toast } from "./toast.js";
 import { renderRoute } from "./router.js";
@@ -20,7 +20,7 @@ import { failure, reason } from "./errors.js";
 import { debounce } from "./flow.js";
 import { safeStorage } from "./storage.js";
 import { FILTERS_EMPTY_NOTE, searchFailedWords } from "./listViews.js";
-import { mountRoot } from "./pageRoots.js";
+import { emptyHost, mountRoot } from "./pageRoots.js";
 import { pageFrames, pageWorld } from "./pageFrames.js";
 import { answerOf, clearChip, initial, NO_SIDES, update, view } from "./narrowBar.js";
 import { init as sheetInit, update as sheetUpdate, view as sheetView } from "./filtersSheet.js";
@@ -417,7 +417,8 @@ function sortMenu(anchor) {
  */
 export function narrowedView(o) {
   if (o.instance !== undefined) claimNarrowing(o.key, o.instance);
-  const el = h("div");
+  // Untyped, as the bar's host always was: a page puts it in a browser's element, a test in a fake one.
+  const el = /** @type {any} */ (emptyHost(document));
   const val = (v) => (typeof v === "function" ? v() : v);
   const sides = () => (o.relative ? o.relative.sides() : NO_SIDES);
   /** What the bar shows beside the text and filters `f`, read now. */

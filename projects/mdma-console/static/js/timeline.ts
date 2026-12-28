@@ -26,7 +26,7 @@ import { hotCueMs, isPreviewOf, markTarget, NO_GRID, stepKeyDir } from "./logic.
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
 import { phrasesOf } from "./overview.js";
 import { overview, type Spec } from "./overviewStrip.js";
-import { classed, mountPage, mountRoot, type RootAt } from "./pageRoots.js";
+import { classed, emptyHost, mountPage, mountRoot, type RootAt } from "./pageRoots.js";
 import { pageWorld } from "./pageFrames.js";
 import { browserEnv } from "./poll.js";
 import type { WaveformWorld } from "./waveformRoot.js";
@@ -364,9 +364,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
   const env = world.env ?? browserEnv();
 
   function mount(t: ApiTrack) {
-    const tl = doc.createElementNS(slot.namespaceURI, "div");
-    tl.setAttribute("class", "tl");
-    tl.setAttribute("aria-busy", "true");
+    const tl = emptyHost(doc, { attrs: { class: "tl", "aria-busy": "true" }, ns: slot.namespaceURI });
     slot.insertBefore(tl, null);
     let stripHost: HostElement | null = null;
     let strip: ReturnType<typeof overview> | null = null;

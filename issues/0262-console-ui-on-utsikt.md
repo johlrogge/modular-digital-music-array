@@ -1,6 +1,6 @@
 ---
-status: doing
-needs: [260, 261, utsikt#12, 250]
+status: done
+needs: [260, 261, utsikt#12]
 roadmap: console-utsikt
 ---
 
@@ -27,3 +27,7 @@ Where it stands (2026-12-28): every page is on utsikt except the editor. S2 (the
 2026-12-28: S2b (the deck's timeline as an utsikt root, `timeline.ts`; the profile select, colour legend and waveform note as views in `waveformParts.ts`; the timeline seam `loadTimeline`/`storeTimeline`/`releaseTimeline`, the editor no longer changes the cached timeline; the deck's height through `watch.resized`) built on `feature/deck-timeline-root`; hand checks on stage2 and review left.
 
 2026-12-28: S2c (the beat grid editor as an utsikt App: `editorShell.ts` owns the dialog host, inert, the window's keys and focus return; `editorApp.ts` is one pure App with effects as data, driving the strip, the zoomed view and the foot; an edit no longer remounts either view; editor.js and overview.js's DOM builders deleted; `editorPage.test.ts` pins the page's behaviour) built on `feature/editor-app`; hand checks on stage2 and review left.
+
+2026-12-28: S5.10 (`h` only in host.js, host v1's for plugins; pageRoots.ts `emptyHost` the one maker of a root's host; a structural test in `tests-js/imports.test.js` with a named allow-list) built on `feature/h-in-host`; review left. The done-when, checked: no page builds its DOM with `core.js` `h()` (holds: core.js has no `h`, and the test fails on any `createElement`, markup write, clone or parser outside its listed function); `core.js` has no view code left (holds: it exports none of `h`, `fill`, `icon`, `toast`, `askText`, `route`, tested; it still toggles the template's `#app.offline` class, a shell paint, #287). The log: `docs/design/262-log.md`.
+
+Done (2026-12-28): S2a, S2b, S2c and S5.10 merged; every console page and the editor are utsikt roots, `h` lives only in host.js, and imports.test.js holds the allow-list of element makers. Two known gaps in that text scan: a `/*` inside a string hides what follows until `*/`, and the router entry allows any `innerHTML` in `renderRoute`, not only the empty clear.

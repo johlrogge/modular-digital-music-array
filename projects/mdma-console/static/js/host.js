@@ -1,8 +1,10 @@
 // @ts-check
 // The host a console extension gets (ADR-049 section 6): a frozen, versioned object made from the
 // console's own functions, so a plugin never imports a console file and a test can pass a fake.
-// Pure: fetch and every console function come in as arguments, so nothing here touches the page.
+// Pure: fetch and every console function come in as arguments, so nothing here touches the page; `h`,
+// host v1's DOM builder, makes elements only when a plugin calls it.
 import { failure, parseBody, UNREADABLE } from "./errors.js";
+import { shown } from "./logic.js";
 
 /** The host API version this console speaks. A manifest's `host_api` must equal it. */
 export const HOST_API = 1;
@@ -125,7 +127,30 @@ export function hostFailure(what, e) {
 }
 
 /**
- * @typedef {object} HostCore the console's own functions a host is made of (core.js, poll.js, format.js)
+ * Make an element: host v1's DOM builder, the one the plugins get as `host.h` (#262 S5.10: the console's
+ * pages are utsikt views and build none). attrs: `text`, on<event> handlers, else attributes; null,
+ * undefined and false are skipped. kids: nodes or text; only null, undefined and false are skipped,
+ * everything else (numbers, zero, empty strings) is rendered through String(). `doc` is the page's
+ * document unless a test gives its own.
+ * @param {string} tag
+ * @param {Record<string, any> | null} [attrs]
+ * @param {any[] | null} [kids]
+ * @param {Document} [doc]
+ */
+export function h(tag, attrs, kids, doc = document) {
+  const e = doc.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const c of shown(kids)) e.appendChild(c instanceof Node ? c : doc.createTextNode(String(c)));
+  return e;
+}
+
+/**
+ * @typedef {object} HostCore the console's own functions a host is made of (host.js's h, dom.js, core.js, poll.js, format.js)
  * @property {(...a: any[]) => any} h
  * @property {(...a: any[]) => any} fill
  * @property {(...a: any[]) => any} icon
@@ -176,7 +201,7 @@ export function createHost({ pkg, core, fetch, life }) {
     pkg,
     request: createRequest(fetch),
     /**
-     * core.js's `h`, without `html`: a plugin's text goes in as text, never as markup.
+     * `h` (above, as core.h), without `html`: a plugin's text goes in as text, never as markup.
      * @param {string} tag
      * @param {Record<string, any> | null} [attrs]
      * @param {any} [kids]
