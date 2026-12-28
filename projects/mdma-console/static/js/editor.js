@@ -3,7 +3,7 @@
 // (phrases and cues, never beats or bars; it marks the window of the zoomed view) and under it the scrolling
 // zoomed view (waveform, beat, bar and phrase lines, cues; the cursor stays in the middle and the track
 // scrolls under it, or under the playhead while a preview plays: the view is then centred on the playhead, which is
-// the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in editorView.js, which owns the input to the zoomed view); + and -, and a trackpad pinch (Ctrl+wheel) anywhere in the editor, zoom (4 to 64 s, remembered per device).
+// the predicted, smoothed position of player.js's clock (editorLogic smoothPlayhead), and the cursor is drawn where it is). A click in either moves the cursor, and so does dragging the zoomed view (grab the waveform) or the wheel or trackpad (both in zoomedView.ts, which owns the input to the zoomed view); + and -, and a trackpad pinch (Ctrl+wheel) anywhere in the editor, zoom (4 to 64 s, remembered per device).
 // The keys that move, jump and zoom are the one table KEYMAP (editorKeys.js); ? lists it. v starts a selection at the
 // cursor's beat that every move extends (the key state holds it until Esc; editorLogic selectedSpan says what shows): a band
 // in both views, and its beats in the status line.
@@ -23,7 +23,7 @@ import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
 import { DEFAULT_ZOOM, NO_GRID_FOR_CLICK, NO_PINCH, WHEEL_IDLE_MS, beatAt, pinchStep, selectedSpan, selectionAnchor, selectionText, afterPause, afterStart, changesGrid, editRequest, editShown, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, ZOOMS, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss, overviewRect, playheadMs, followPlayhead, previewDecision, smoothPlayhead, toggleClick, windowOf, zoomBy } from "./editorLogic.js";
 import { KEYMAP, editorKey, initialKeys, keyOf, keyRoute, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
-import { scrollView } from "./editorView.js";
+import { zoomedView } from "./zoomedView.js";
 import { debounce, latest } from "./flow.js";
 import { clockText } from "./format.js";
 import { isPreviewOf, motionTarget, trackTitle } from "./logic.js";
@@ -217,7 +217,7 @@ export function openEditor(track, returnFocus) {
       if (!open() || shown === undefined) return;
       loaded.grid = shown; // the cached timeline is this object: it shows the edit when the editor opens again
       loaded.cues = cues; // the cues moved with their beats (or a hot cue was set): the node resolves them, with the grid
-      show(loaded, loadedSpec);
+      show(loaded, loadedSpec, true);
       heard ||= sent.ok && changesGrid(effect); // a hot cue changes nothing a click along the grid can hear
     };
     // A failure inside one edit must not stop the chain; only the last of a burst restarts the preview.
@@ -318,9 +318,11 @@ export function openEditor(track, returnFocus) {
   document.body.appendChild(el);
   el.focus();
 
-  // Show the timeline of the track; a tile that fails to load shows again without the waveform.
-  const show = (data, spec) => {
-    for (const view of [ov, sv]) if (view) view.stop();
+  // Show the timeline of the track; a tile that fails to load shows again without the waveform. A grid edit (`edited`)
+  // keeps the zoomed view on the page and gives it the new lines (setTimeline): remade, it would flash blank.
+  const show = (data, spec, edited = false) => {
+    const kept = edited ? sv : null;
+    for (const view of [ov, kept ? null : sv]) if (view) view.stop();
     loaded = data;
     keys = { ...keys, selection: selectionAnchor(keys.selection, data.grid) }; // a grid edit moved the beats under the anchor
     loadedSpec = spec;
@@ -347,7 +349,8 @@ export function openEditor(track, returnFocus) {
       onScroll: moveTo,
       onFail,
     });
-    sv = scrollView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec, viewMs }, onPick: jump, onScrub: moveTo, onFail });
+    if (kept) kept.setTimeline(data);
+    else sv = zoomedView({ data, spec, span, profile: ov.profile(), view: { cursorMs, zoomSec, viewMs }, onPick: jump, onScrub: moveTo, onFail });
     // The profile picker and the colour legend under the waveform: a choice redraws the overview, the scrolling view and the legend.
     const colours = spec.meta ? colourLegend(ov.profile()) : null;
     const picker = profilePicker(spec, ov.profile(), (profile) => {
@@ -355,9 +358,14 @@ export function openEditor(track, returnFocus) {
       sv.setProfile(profile);
       colours.show(profile);
     });
-    body.replaceChildren(ov.el, sv.el, ...waveformRow(spec, { picker, colours: colours && colours.el }));
+    const row = waveformRow(spec, { picker, colours: colours && colours.el });
+    if (kept) {
+      for (const n of [...body.children]) if (n !== kept.el) n.remove(); // the zoomed view stays where it is
+      body.insertBefore(ov.el, kept.el);
+      body.append(...row);
+    } else body.replaceChildren(ov.el, sv.el, ...row);
     ov.start();
-    sv.start();
+    if (!kept) sv.start();
     repaint();
   };
   withTimeline(track, body, (data, spec) => open() && show(data, spec));

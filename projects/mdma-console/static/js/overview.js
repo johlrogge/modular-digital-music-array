@@ -1,10 +1,9 @@
 // What goes around a track's waveform, in DOM, for the preview timeline (timeline.js) and the editor (editor.js):
 // the profile picker, the colour legend, the row that says what is the matter with the waveform, and the rule
-// that places a marker. The strip itself is an utsikt root (overviewStrip.ts, #262 S5.9); the editor's zoomed
-// view still holds its canvas here by hand (holdStrip, until the editor is an App, S2).
+// that places a marker. The strip (overviewStrip.ts, #262 S5.9) and the editor's zoomed view (zoomedView.ts, S2a)
+// are utsikt roots; they share the spectrum's hold and the settling of a resize from here.
 import { h } from "./core.js";
 import { reason } from "./errors.js";
-import { debounce } from "./flow.js";
 import { releaseSpectrum, retainSpectrum } from "./waveform.js";
 import { computeNote, fracOf, rememberProfile } from "./waveformDraw.js";
 
@@ -14,7 +13,7 @@ export const makeSurface = (w, h) => Object.assign(document.createElement("canva
 export const RESIZE_MS = 120;
 
 /**
- * What every waveform on screen holds, the overview strip (overviewStrip.ts) and the editor's zoomed view alike: its
+ * What every waveform on screen holds, the overview strip (overviewStrip.ts) and the editor's zoomed view (zoomedView.ts) alike: its
  * spectrum `url` (when it has one) is retained, so other tracks' spectra do not evict it. Returns release(), which can
  * be called more than once.
  * @param {string | null} url
@@ -25,24 +24,6 @@ export function holdSpectrum(url) {
   return () => {
     if (held) releaseSpectrum(/** @type {string} */ (url));
     held = false;
-  };
-}
-
-/**
- * The editor's zoomed view's hold (editorView.js): its spectrum (holdSpectrum), and its size observed by hand,
- * `onResize` running once the size has settled for RESIZE_MS. The observing half stays until the editor is an App
- * (S2); the overview strip has utsikt's `watch.resized` instead. Returns release(), which lets go of both.
- * @param {{ el: Element, url: string | null, onResize: () => void }} strip
- */
-export function holdStrip({ el, url, onResize }) {
-  const release = holdSpectrum(url);
-  const settle = debounce(onResize, RESIZE_MS);
-  const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(settle);
-  if (ro) ro.observe(el);
-  return () => {
-    release();
-    settle.cancel();
-    if (ro) ro.disconnect();
   };
 }
 

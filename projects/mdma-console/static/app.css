@@ -749,13 +749,13 @@ html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0
 .ed-help dd{margin:0;color:var(--text-3)}
 .ed-overview{min-width:0}
 .ed-overview .tl-bar{height:160px}
-/* The editor's cursor is one colour: the overview's head (here) and the scrolling view's cursor (editorView.js reads this property).
+/* The editor's cursor is one colour: the overview's head (here) and the scrolling view's cursor (zoomedView.ts reads this property).
    Cue colours are one table too: waveformDraw.js CUE_COLOUR, used by the canvas and by the overview's DOM markers (--cue). */
 .editor{--ed-cursor:#00e5ff;--ed-playhead:#ff9100;--ed-beat-one:#c06bff;--ed-selection:rgba(0,229,255,.22)}
 .tl-sel{position:absolute;top:0;bottom:0;left:var(--at);width:var(--w);background:var(--ed-selection);pointer-events:none}
 .ed-overview .tl-head{background:var(--ed-cursor)}
 @media (max-width:479px){.ed-overview .tl-bar{height:120px}}
-/* The scrolling zoomed view under the overview (editorView.js): dark like the overview strip, drawn on one canvas. */
+/* The scrolling zoomed view under the overview (zoomedView.ts): dark like the overview strip, drawn on one canvas. */
 .ed-scroll{position:relative;height:240px;margin-top:var(--s-3);border-radius:var(--r-xs);background:var(--wf-bg);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer;overflow:hidden;touch-action:none;user-select:none}
 .ed-canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 @media (max-width:479px){.ed-scroll{height:180px}}
