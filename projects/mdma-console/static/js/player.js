@@ -4,7 +4,8 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning, previousAction } from "./logic.js";
+import { toast } from "./toast.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmtMs, remainingText } from "./format.js";
 import { actions, artistHref, goToItems, keyText, marksOf, on, refreshPlayer, store } from "./core.js";
@@ -185,7 +186,7 @@ function render() {
     paintToggle(btn, mute);
   });
   const seekOn = !p.offline && !idle;
-  $$("[data-seek],[data-restart]").forEach((r) => {
+  $$("[data-seek],[data-prev]").forEach((r) => {
     r.disabled = !seekOn;
   });
   renderProgress();
@@ -262,6 +263,16 @@ const online = async (send) => {
   if (store.player.offline) return;
   if ((await send()) === false) refreshPlayer();
 };
+
+/**
+ * Previous (#300): more than 3 s into what is audible, back to exactly 0:00 (not the nearest beat).
+ * Within them the track before it, which playback cannot go to yet (no command for it), so the toast
+ * says so and nothing else happens.
+ */
+function previous() {
+  if (previousAction(position().pos) === "restart") return online(() => seekTo(0));
+  toast("No previous track yet: playback can't go back a track");
+}
 
 /**
  * Seek the track `hash` (default: what the bar shows playing, a track or a recording, as the node
@@ -357,10 +368,9 @@ export function init() {
     } else if (t.hasAttribute("data-mute")) {
       e.stopPropagation();
       if (!muteButton(store.player).disabled) online(() => actions.mute(!store.player.muted));
-    } else if (t.hasAttribute("data-restart")) {
-      // Back to the start of what is audible (#300): exactly 0:00, not the nearest beat.
+    } else if (t.hasAttribute("data-prev")) {
       e.stopPropagation();
-      if (!isIdle(store.player)) online(() => seekTo(0));
+      if (!isIdle(store.player)) previous();
     } else if (t.hasAttribute("data-back")) {
       e.stopPropagation();
       online(actions.back);

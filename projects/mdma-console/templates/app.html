@@ -46,25 +46,16 @@
       <div class="art" id="bar-art"></div>
       <div class="info"><div class="k" id="bar-kick" hidden>Previewing</div><div class="t" id="bar-title"></div><div class="m" id="bar-artist"><span id="bar-sub"></span><a id="bar-warn" hidden></a></div><div class="m listen-note" id="listen-note-bar" data-listen-note role="status" hidden></div></div>
     </div>
-    <div class="mob mid ctl">
-      <button class="icon-btn" data-restart aria-label="Back to start" title="Back to start" disabled><svg class="i fill"><use href="#i-prev"/></svg></button>
-      <button class="icon-btn pp" data-pp aria-label="Pause"><svg class="i fill"><use href="#i-pause"/></svg></button>
-      <button class="icon-btn" data-next aria-label="Next song"><svg class="i fill"><use href="#i-next"/></svg></button><button class="icon-btn" data-back aria-label="Back" aria-keyshortcuts="B" hidden><svg class="i"><use href="#i-undo"/></svg></button>
-    </div>
-    <div class="mob end ctl">
-      <button class="icon-btn" data-like-now aria-label="Like" hidden><svg class="i"><use href="#i-heart"/></svg></button>
-      <button class="icon-btn mute" data-mute aria-pressed="false" aria-label="Mute" disabled><svg class="i"><use href="#i-speaker"/></svg></button>
-      <button class="icon-btn listen-btn" data-listen aria-describedby="listen-note-bar" aria-pressed="false" aria-label="Listen on this device" title="Listen on this device"><svg class="i"><use href="#i-headphones"/></svg></button>
-    </div>
-    <div class="desk center ctl">
+    <!-- One set of controls at every width; app.css lays them out (the seek, Up next and the mini progress by width). -->
+    <div class="center ctl">
       <div class="transport">
-        <button class="icon-btn" data-restart aria-label="Back to start" title="Back to start" disabled><svg class="i fill sm"><use href="#i-prev"/></svg></button>
-        <button class="pp-big pp" data-pp aria-label="Pause"><svg class="i fill sm"><use href="#i-pause"/></svg></button>
-        <button class="icon-btn" data-next aria-label="Next song"><svg class="i fill sm"><use href="#i-next"/></svg></button><button class="icon-btn" data-back aria-label="Back" aria-keyshortcuts="B" hidden><svg class="i"><use href="#i-undo"/></svg></button>
+        <button class="icon-btn" data-prev aria-label="Previous" title="Previous" disabled><svg class="i fill"><use href="#i-prev"/></svg></button>
+        <button class="icon-btn pp" data-pp aria-label="Pause"><svg class="i fill"><use href="#i-pause"/></svg></button>
+        <button class="icon-btn" data-next aria-label="Next song"><svg class="i fill"><use href="#i-next"/></svg></button><button class="icon-btn" data-back aria-label="Back" aria-keyshortcuts="B" hidden><svg class="i"><use href="#i-undo"/></svg></button>
       </div>
       <div class="seek num"><span data-el>0:00</span><input class="slider" type="range" min="0" max="1000" value="0" data-seek aria-label="Seek" disabled><span data-rem>-0:00</span></div>
     </div>
-    <div class="desk right ctl">
+    <div class="right ctl">
       <button class="icon-btn" data-like-now aria-label="Like" hidden><svg class="i"><use href="#i-heart"/></svg></button>
       <button class="icon-btn" data-open-queue aria-label="Up next"><svg class="i"><use href="#i-queue"/></svg></button>
       <button class="icon-btn mute" data-mute aria-pressed="false" aria-label="Mute" disabled><svg class="i"><use href="#i-speaker"/></svg></button>
@@ -105,7 +96,7 @@
           <div class="kicker p-seek-hint">Snaps to the beat when there is one · hold Alt to place freely</div>
         </div>
         <div class="transport ctl">
-          <button class="icon-btn" data-restart aria-label="Back to start" title="Back to start" disabled><svg class="i fill"><use href="#i-prev"/></svg></button>
+          <button class="icon-btn" data-prev aria-label="Previous" title="Previous" disabled><svg class="i fill"><use href="#i-prev"/></svg></button>
           <button class="pp-huge pp" data-pp aria-label="Pause"><svg class="i fill"><use href="#i-pause"/></svg></button>
           <button class="icon-btn" data-next aria-label="Next song"><svg class="i fill"><use href="#i-next"/></svg></button><button class="icon-btn" data-back aria-label="Back" aria-keyshortcuts="B" hidden><svg class="i"><use href="#i-undo"/></svg></button>
         </div>
