@@ -217,7 +217,7 @@ function renderMarks(track) {
 
 /** Mark the shown track with `mark`, or unmark it when the painted marks have it. */
 function flipShown(mark = LIKED) {
-  if (shown) (shown.marks.includes(mark) ? actions.unmark : actions.mark)(shown.track.hash, trackTitle(shown.track), mark);
+  if (shown) actions.flip(shown.track.hash, trackTitle(shown.track), shown.marks, mark);
 }
 
 /** Where the audible track is by the local clock, and how long it is, in ms (0 when idle or unknown). */

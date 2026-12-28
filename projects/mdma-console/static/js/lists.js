@@ -104,7 +104,7 @@ export function trackMenuItems(anchor, track, extra, submenu = {}) {
   if (extra) items.push(...extra);
   // Each item does what its label says: mark or unmark is chosen from the same `marks` the labels came from.
   const marks = marksOf(track.hash);
-  const flip = (m) => () => (marks.includes(m) ? actions.unmark : actions.mark)(track.hash, label, m);
+  const flip = (m) => () => actions.flip(track.hash, label, marks, m);
   items.push("-", ["heart", marks.includes(LIKED) ? "Unlike (M)" : "Like (M)", flip(LIKED)]);
   store.macros.forEach((m, i) => items.push(["tag", (marks.includes(m) ? "Remove " + markLabel(m) + " mark" : "Mark as " + markLabel(m)) + " (Shift+" + (i + 1) + ")", flip(m)]));
   items.push(["sliders", "Set energy ›", () => energyMenu(anchor, [track], label, submenu)]);
