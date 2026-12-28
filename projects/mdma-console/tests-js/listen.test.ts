@@ -1,11 +1,15 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// Listen along follows a recording the node plays (#237 slice 3, ADR-064 S5): listen.js asks the listen
-// route for the recording's parts and plays them through the gapless chain, at the node's position and
-// across a part join; a recording the route refuses shows the route's words, one it can't answer for now
-// says so while it lasts, and a part whose file is gone is refused. The track queued next is loaded ahead
-// in a track's last 20 s and played on into at the node's switch (#295). listen.js and core.js on an in-memory
-// page; fetch is stubbed, <audio> is a fake the test drives, and the clock and timers move when told.
+// Listen along (ADR-064) through listen.js, for tracks and recordings: what the node plays is played
+// through the gapless chain at the node's position.
+//   - Recordings (#237 slice 3, ADR-064 S5): listen.js asks the listen route for the recording's parts
+//     and plays them in step across a part join; a recording the route refuses shows the route's words,
+//     one it can't answer for now says so while it lasts, and a part whose file is gone is refused.
+//   - Tracks (#295, ADR-064 S3): the track queued next is loaded ahead in a track's last 20 s and played
+//     on into at the node's switch, without a reload; a Skip to it stops the old track at once; a queue
+//     change swaps it, and the node going elsewhere loads as before.
+// listen.js and core.js on an in-memory page; fetch is stubbed, <audio> is a fake the test drives, and
+// the clock and timers move when told.
 // Each test starts listening afresh (`start`), so each passes alone and in any order.
 import { Browser, install } from "./fakeBrowser.ts";
 import { assertEquals, settle } from "./fakeNode.ts";
@@ -181,7 +185,7 @@ Deno.test("a recording plays through the chain at the node's position, in step a
   assertEquals([first.paused, first.currentTime], [false, (58_000 + LEAD) / 1000]);
   first.at(59);
   await tick({ recording: id }, 59_000);
-  // Under 15 s left: part 1 is loaded ahead into the other element, not playing yet.
+  // Under 20 s left: part 1 is loaded ahead into the other element, not playing yet.
   const [spare] = holding(partOf(id, 1));
   assertEquals([spare.paused, first.currentTime], [true, 59]);
   // The join (a background tab's slowed timer: the part's own end): the spare takes over, no reload.
@@ -253,8 +257,8 @@ const C = "sha256:" + "c".repeat(64);
 const D = "sha256:" + "d".repeat(64);
 const LENGTH = 300_000;
 const exportOf = (hash: string) => "/export/" + encodeURIComponent(hash);
-/** The player as the node answers while track `hash` plays at `at` ms of LENGTH, `queue` up next. */
-const onTrack = (hash: string, at: number, queue: string[]) => ({
+/** The player as the node answers while track `hash` plays at `at` ms of LENGTH (null: not known yet), `queue` up next. */
+const onTrack = (hash: string, at: number | null, queue: string[]) => ({
   state: "playing", now: hash, queue, output: "running", muted: false, position_ms: at, duration_ms: LENGTH, preview: null, recording: null,
 });
 /** The element at `s` seconds, and the node's position update there, `later` ms on. */
@@ -291,6 +295,22 @@ Deno.test("the track queued next is loaded ahead in the last 20 s, starts at the
   await along(spare, C, 2.4);
   await along(spare, C, 3.4);
   assertEquals([sources.length, spare.currentTime], [loadsBefore, 3.4]);
+});
+
+Deno.test("a Skip to the track loaded ahead stops the old track at once, and the spare plays at the node's position without a reload", async () => {
+  await start(onTrack(B, 285_000, [C]), {});
+  const [track] = holding(exportOf(B));
+  track.ready();
+  await along(track, B, 286);
+  const [spare] = holding(exportOf(C));
+  spare.ready();
+  const loadsBefore = sources.length;
+  // The node is on C, its position not come yet: B stops now, not when the position comes.
+  core.applyPlayer(onTrack(C, null, []));
+  await settle();
+  assertEquals([track.paused, spare.paused, holding(exportOf(C))], [true, true, [spare]]);
+  await tick(C, 300, 300, LENGTH);
+  assertEquals([sources.length, spare.paused, spare.currentTime, holding(exportOf(B)).length], [loadsBefore, false, (300 + LEAD) / 1000, 0]);
 });
 
 Deno.test("a queue change in the window swaps what is loaded ahead; a node that goes elsewhere drops it and loads as before", async () => {

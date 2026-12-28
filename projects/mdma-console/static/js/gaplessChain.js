@@ -16,8 +16,8 @@
 // may be one (a track's file before its metadata).
 //
 // The item the node plays next (#295): `follow` offers it, as one part that starts where the node says
-// the item ends. It is played as one more part: loaded into the spare at once (the offer comes in the
-// item's last seconds) and started at the item's end. When the node switches to it, `join` makes it the
+// the item ends. It is played as one more part: loaded into the spare PRELOAD_MS before the item ends,
+// by the same rule as a part, and started at the item's end. When the node switches to it, `join` makes it the
 // chain's item without a reload: the element that already plays it plays on, or, when the node switched
 // first, the spare takes over at the node's position. Another offer, or none, drops the spare.
 //
@@ -37,8 +37,11 @@
  * @typedef {{ make: () => Element, setTimer: (fn: () => void, ms: number) => unknown, clearTimer: (id: unknown) => void }} Env
  */
 
-/** How long before a part ends the next one starts loading (ms). */
-export const PRELOAD_MS = 15000;
+/**
+ * How long before a part ends the next one starts loading (ms): the next part of a recording, and the
+ * track the node plays next (ADR-064 S3's 20 s). The one place this is said.
+ */
+export const PRELOAD_MS = 20000;
 
 /**
  * How long before a part ends the next one is started (ms): the time a start takes, so the join has
@@ -182,9 +185,7 @@ export function gaplessChain(env = browser()) {
   const prepare = () => {
     // A spare still playing out the tail of the part before is not free to load.
     const free = spare.ended || !spare.getAttribute("src");
-    // The followed item is offered only near the end: it is loaded at once, not PRELOAD_MS before.
-    const ahead = followed !== null && index === own.length - 1 && loaded !== own.length ? own.length : preloadPart(parts.length, index, loaded, remaining());
-    const part = free ? ahead : null;
+    const part = free ? preloadPart(parts.length, index, loaded, remaining()) : null;
     if (part !== null) {
       spare.src = parts[part].url;
       loaded = part;
@@ -265,7 +266,8 @@ export function gaplessChain(env = browser()) {
       loadPart(where.index, where.offset);
     },
     /**
-     * Offer the item played next, or none. It is taken (and the spare loaded with it) until it plays:
+     * Offer the item played next, or none (any time: the spare is loaded with it PRELOAD_MS before the
+     * item's end; another offer, or none, lets go of what it held). It is taken until it plays:
      * once the item's end started it, only the node's switch (`join`, or a `load` elsewhere) decides.
      * @param {Next | null} n
      */
@@ -283,6 +285,10 @@ export function gaplessChain(env = browser()) {
     /** The key of the item offered as next, null when none. */
     get following() {
       return followed ? followed.key : null;
+    },
+    /** The item offered as next plays already: the item's end started it, before the node's switch. */
+    get followingPlays() {
+      return intoFollowed();
     },
     /**
      * The node switched to the item followed (`items`, at global `atMs`): it becomes the chain's item

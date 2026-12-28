@@ -55,6 +55,7 @@ const observe = () => ({
   ended: chain.ended,
   waiting: !chain.paused && chain.readyState < HAVE_FUTURE_DATA,
   next: chain.following,
+  nextPlays: chain.followingPlays,
 });
 
 /**
@@ -71,8 +72,10 @@ function step(tick = false) {
       const r = decide(watched, observe(), store.player, t);
       follower = r.follower;
       apply(r.action);
-      // The track queued next, loaded ahead while the chain holds what the node plays (#295).
-      chain.follow(item === store.player.now ? nextOf(store.player, follower.clock, t) : null);
+      // The track queued next, offered while the chain holds what the node plays (#295). Otherwise the
+      // offer stands: the node may have switched to it (joined once its position comes), and any other
+      // item is loaded, which drops it.
+      if (item === store.player.now) chain.follow(nextOf(store.player));
     }
   }
   draw();

@@ -93,6 +93,7 @@ Reusable:
   - The part's own `error` uses `failure(..., recording)`: "That recording's file is gone from the node", never "track".
   - Deleted: the local player and "Play locally" in `recordings.js`, `localSound.js`, listenLogic's held state (`onHold`/`onFree`, "Paused: a recording is playing here"), `partLengths`, `clock` and `progressText` in `recordingsLogic.js`, and the `.local-strip` CSS.
   - Not done: ADR-064 S3's "preload `queue[0]` when less than 20 s are left" (track to track stays a reload). It was outside this brief; filed as #295.
+  - *Since #295 (feature/listen-preload-next):* the chain has one preload rule, `PRELOAD_MS`, raised from 15 s to 20 s (ADR-064 S3's figure). It applies to a recording's next part and to the track queued next alike. `listenRecording.test.ts` is now `listen.test.ts` and covers tracks too.
   - Tests: `gaplessChain.test.js` (fake elements and clock), the recording cases in `listenLogic.test.js`, `listenRecording.test.ts` (listen.js on a fake page, each test on its own: refused words; load, the join, a resync in part 1, back to the track; a 5xx and a hung answer said and retried; a part whose file is gone) and `recordingsPage.test.ts` (no local player).
   - Hand check for devops: with listen-along on in a phone browser, play a recording of at least 2 parts on the node and seek to about 20 s before part 0's end. The phone loads `/api/recordings/<id>/parts/1` ahead (DevTools network), and plays across the join in step with the speakers. An unplayable recording shows the route's words beside the toggle.
 

@@ -345,16 +345,16 @@ Deno.test("chain: playing and seeked are passed on from the playing element only
 
 /* ------------------------------------------------------------ the next track (#295) */
 
-// Listen along offers the chain the track the node plays next (listenLogic's nextOf, in the last
-// NEXT_WINDOW_MS of the track); the chain loads it into the spare, starts it where the track ends, and
-// plays on into it at the node's switch (join), without a reload.
+// Listen along offers the chain the track the node plays next (listenLogic's nextOf); the chain loads it
+// into the spare PRELOAD_MS before the track ends (the rule a recording's parts use), starts it where
+// the track ends, and plays on into it at the node's switch (join), without a reload.
 const A = { url: "/export/a", duration_ms: null };
 const B = { url: "/export/b", duration_ms: null };
 const C = { url: "/export/c", duration_ms: null };
 const AT = 300_000; // the node's length of track A
 const after = (key, part) => ({ key, part, at: AT });
 
-/** A plays at 280 s (20 s left), with metadata, playing. */
+/** A plays at 280 s (PRELOAD_MS, 20 s, left), with metadata, playing. */
 function playingA() {
   const r = rig();
   r.chain.load([A], 280_000);
@@ -363,9 +363,17 @@ function playingA() {
   return r;
 }
 
-Deno.test("chain: the next track is loaded into the spare as soon as it is offered, and its start is timed at the track's end", () => {
-  const { chain, made, clock } = playingA();
+Deno.test("chain: the next track is loaded into the spare PRELOAD_MS before the track's end, by the parts' rule, and its start is timed at the end", () => {
+  same(PRELOAD_MS, 20_000); // ADR-064 S3's 20 s, for a recording's parts too
+  const { chain, made, clock } = rig();
+  chain.load([A], 270_000);
+  made[0].meta();
+  chain.play();
   chain.follow(after("b", B));
+  same([made[1].getAttribute("src"), chain.following], [null, "b"]); // offered early: not loaded yet
+  made[0].at(279.999);
+  same(made[1].getAttribute("src"), null);
+  made[0].at(280);
   same([made[1].getAttribute("src"), made[1].paused, chain.following], [B.url, true, "b"]);
   same(clock.pending(), [20_000 - HANDOFF_LEAD_MS]);
   // Offered again on the next step: nothing is loaded twice.
@@ -378,12 +386,13 @@ Deno.test("chain: the track's end starts the next one, and the node's switch is 
   const { chain, made, clock } = playingA();
   chain.follow(after("b", B));
   made[1].meta();
+  same(chain.followingPlays, false);
   clock.advance(20_000 - HANDOFF_LEAD_MS);
-  same([made[1].paused, made[1].plays, chain.src, chain.ms], [false, 1, B.url, AT]);
+  same([made[1].paused, made[1].plays, chain.src, chain.ms, chain.followingPlays], [false, 1, B.url, AT, true]);
   made[1].at(0.4);
   // The node switched to B: the chain is B's now, at B's own position, the same element playing on.
   chain.join([B], 400 + 150);
-  same([chain.src, made[1].plays, made[1].currentTime, chain.ms, chain.following], [B.url, 1, 0.4, 400, null]);
+  same([chain.src, made[1].plays, made[1].currentTime, chain.ms, chain.following, chain.followingPlays], [B.url, 1, 0.4, 400, null, false]);
   // A's tail plays out and is let go of; B is unbounded again, nothing more to load.
   made[0].end();
   same([made[0].getAttribute("src"), chain.paused, clock.pending()], [null, false, []]);

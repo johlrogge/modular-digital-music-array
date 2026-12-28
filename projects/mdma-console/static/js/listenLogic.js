@@ -36,10 +36,10 @@
 //   - An item is its parts (gaplessChain.js): a track is its file; a recording's parts come from its
 //     listen answer, asked for once (resolve) before it can load. A recording the listen route refuses
 //     is refused in the route's words.
-//   - The next track (#295, ADR-064 S3): in the last NEXT_WINDOW_MS of a track, queue[0] is offered to
-//     the chain (nextOf), which loads it ahead and starts it at the track's end. When the node switches
-//     to the track the chain follows into, that is a join (no load, no request to time); anything else
-//     is the normal load.
+//   - The next track (#295, ADR-064 S3): queue[0] is offered to the chain (nextOf), which loads it
+//     ahead by its own preload rule and starts it at the track's end. When the node switches to the
+//     track the chain follows into, that is a join (no load, no request to time); anything else is the
+//     normal load. A switch before the chain started it (a Skip) stops the old track at once.
 import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync, isRecordingRef } from "./logic.js";
 import { isNetwork, nodeSaid, plainNodeWords } from "./errors.js";
 
@@ -57,7 +57,8 @@ import { isNetwork, nodeSaid, plainNodeWords } from "./errors.js";
  *   queue?: string[],
  *   preview?: unknown,
  * }} Snapshot
- * @typedef {{ item: string | null, ms: number, paused: boolean, ended: boolean, waiting: boolean, next?: string | null }} Observation `next`: the item the chain follows into (gaplessChain's `following`)
+ * @typedef {{ item: string | null, ms: number, paused: boolean, ended: boolean, waiting: boolean, next?: string | null, nextPlays?: boolean }} Observation
+ *   `next`: the item the chain follows into (gaplessChain's `following`); `nextPlays`: it plays already (`followingPlays`)
  * @typedef {{ item: string, notice: string }} Refusal
  * @typedef {import("./gaplessChain.js").Part} Part
  * @typedef {{ item: string, parts: Part[] }} Source a recording's parts, as its listen answer gave them
@@ -123,8 +124,6 @@ export const BACKOFF_MS = 10000;
 export const LISTEN_TIMEOUT_MS = 10000;
 /** A request with no `playing` after this long (ms) no longer holds the drift rule back. */
 export const REQUEST_TIMEOUT_MS = 5000;
-/** How long (ms) before the node's track ends the track queued next is loaded ahead (ADR-064 S3). */
-export const NEXT_WINDOW_MS = 20000;
 
 /** The address the element plays: the file as stored (format=original is the route's default). @param {string} hash */
 export const sourceOf = (hash) => "/export/" + encodeURIComponent(hash);
@@ -146,22 +145,18 @@ export function partsOf(player, source) {
 }
 
 /**
- * The track the node plays after this one, for the chain to load ahead and start at its end: queue[0],
- * in the last NEXT_WINDOW_MS of a track by the node's clock, else null. Not while a preview or a
- * recording plays (the node goes back to the held track then, not on), not with the length unknown,
- * and not for the same track again (the node does not switch items then: it starts it over).
+ * The track the node plays after this one, for the chain to load ahead (when, is the chain's preload
+ * rule) and start where this one ends: queue[0], else null. Not while a preview or a recording plays
+ * (the node goes back to the held track then, not on), not with the length unknown, and not for the
+ * same track again (the node does not switch items then: it starts it over).
  * @param {Snapshot} player
- * @param {NodeClock} clock the follower's
- * @param {number} now
  * @returns {import("./gaplessChain.js").Next | null}
  */
-export function nextOf(player, clock, now) {
+export function nextOf(player) {
   const next = player.queue && player.queue[0];
   const pos = player.position;
   if (player.state === "idle" || !player.now || !next || next === player.now || player.preview || isRecordingRef(player.ref)) return null;
-  if (!pos || pos.hash !== player.now || pos.duration_ms == null || clock.hash !== player.now) return null;
-  const at = clockMs(clock, now);
-  if (at === null || pos.duration_ms - at > NEXT_WINDOW_MS) return null;
+  if (!pos || pos.hash !== player.now || pos.duration_ms == null) return null;
   const parts = /** @type {Part[]} */ (partsOf({ now: next, ref: next }, null));
   return { key: next, part: parts[0], at: pos.duration_ms };
 }
@@ -291,10 +286,11 @@ export function decide({ follower: f, seen }, element, player, now) {
   if (element.item !== item) {
     const parts = partsOf(player, f.source);
     const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
-    // The track the chain follows into (it starts it at the track's end by itself): until the node's
-    // position on it comes, the chain plays on; then it is joined, without a reload or a request to time.
+    // The track the chain follows into: once the node's position on it comes, it is joined, without a
+    // reload or a request to time. Until then a chain that started it at the track's end plays on; one
+    // that has not (the node switched first: a Skip) stops the old track, keeping the spare.
     if (parts && element.next === item && !f.blocked) {
-      if (nodeMs === null) return { follower: f, action: NONE };
+      if (nodeMs === null) return { follower: f, action: element.nextPlays ? NONE : stopped(element) };
       return { follower: { ...fresh, requestedAt: null }, action: { type: "join", item, parts, atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing } };
     }
     // A recording's parts are asked for once, as soon as it is audible (also before its position, or a

@@ -17,7 +17,6 @@ import {
   listenOf,
   partsOf,
   nextOf,
-  NEXT_WINDOW_MS,
   failure,
   errorText,
   formatOf,
@@ -964,28 +963,24 @@ Deno.test("a part of a recording that is gone says recording, a track's file say
 const LENGTH = 300_000; // A's length, as the node says it
 /** The node plays A at `ms` of LENGTH, with B then PV queued. */
 const ending = (ms, over = {}) => node(ms, { position: { hash: A, position_ms: ms, duration_ms: LENGTH }, queue: [B, PV], ...over });
-/** The follower's clock: A at `ms` at time T. */
-const clockOn = (ms, running = true) => clockTick(nodeClock(), pos(ms), T, running);
 const offerB = { key: B, part: { url: "/export/sha256%3Abb", duration_ms: null }, at: LENGTH };
 
-Deno.test("next track: queue[0] is offered in the last NEXT_WINDOW_MS of the track, by the node's clock, as one part from where the track ends", () => {
-  eq(NEXT_WINDOW_MS, 20_000);
-  eq(nextOf(ending(279_000), clockOn(279_000), T), null);
-  eq(nextOf(ending(279_000), clockOn(279_000), T + 1000), offerB); // the clock runs on into the window
-  eq(nextOf(ending(299_000), clockOn(299_000), T), offerB);
-  eq(nextOf(ending(290_000, { state: "paused" }), clockOn(290_000, false), T + 5000), offerB); // paused in the window: kept
+Deno.test("next track: queue[0] is offered as one part from where the track ends (the chain decides when to load it)", () => {
+  eq(nextOf(ending(10_000)), offerB);
+  eq(nextOf(ending(299_000)), offerB);
+  eq(nextOf(ending(290_000, { state: "paused" })), offerB);
 });
 
-Deno.test("next track: none for a preview or a recording (the node goes back, not on), an empty queue, an unknown length, the same track again, idle, or another item's clock", () => {
-  const at = (over) => nextOf(ending(290_000, over), clockOn(290_000), T);
+Deno.test("next track: none for a preview or a recording (the node goes back, not on), an empty queue, an unknown length, the same track again, idle, or a late tick of another item", () => {
+  const at = (over) => nextOf(ending(290_000, over));
   eq(at({ preview: { back_to: PV, back_at_ms: 1000 } }), null);
-  eq(nextOf(recording(80_000, { queue: [B] }), clockTick(nodeClock(), pos(80_000, REC), T, true), T), null);
+  eq(nextOf(recording(80_000, { queue: [B] })), null);
   eq(at({ queue: [] }), null);
   eq(at({ queue: undefined }), null);
   eq(at({ position: { hash: A, position_ms: 290_000, duration_ms: null } }), null);
   eq(at({ queue: [A, B] }), null);
   eq(at({ state: "idle" }), null);
-  eq(nextOf(ending(290_000), clockTick(nodeClock(), pos(290_000, PV), T, true), T), null);
+  eq(at({ position: { hash: PV, position_ms: 290_000, duration_ms: LENGTH } }), null);
 });
 
 Deno.test("next track: the node switched to the track the chain follows into: a join, no load, and no request to time", () => {
@@ -998,8 +993,16 @@ Deno.test("next track: the node switched to the track the chain follows into: a 
   eq(paused.action, { type: "join", item: B, parts: track(B), atMs: 400, play: false });
 });
 
-Deno.test("next track: before the switch's position comes, the chain plays on (it starts the next track at the end by itself)", () => {
-  eq(look(following({}, 299_000), node(0, { now: B, position: null }), element(299_900, { next: B })).action, { type: "none" });
+Deno.test("next track: before the switch's position comes, a chain that started the next track at the end plays on", () => {
+  eq(look(following({}, 299_000), node(0, { now: B, position: null }), element(300_100, { next: B, nextPlays: true })).action, { type: "none" });
+});
+
+Deno.test("next track: a switch before the chain started it (a Skip) stops the old track at once; the spare is kept, and joined at the position", () => {
+  const skipped = node(0, { now: B, position: null });
+  eq(look(following({}, 290_000), skipped, element(290_000, { next: B, nextPlays: false })).action, { type: "pause" });
+  eq(look(following({}, 290_000), skipped, element(290_000, { next: B, nextPlays: false, paused: true })).action, { type: "none" });
+  const onB = node(300, { now: B, position: pos(300, B) });
+  eq(tick(following({}, 290_000), onB, element(290_000, { next: B, paused: true }), T + 300).action, { type: "join", item: B, parts: track(B), atMs: 300 + L, play: true });
 });
 
 Deno.test("next track: the node went somewhere else than the track followed: the normal load", () => {
