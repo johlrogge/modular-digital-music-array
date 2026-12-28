@@ -1,6 +1,6 @@
 # #250: your own phrase sections (Ludwig 1713)
 
-Designed by the architect on 2026-12-28. Nothing is built yet.
+Designed by the architect on 2026-12-28. Joakim OK'd it for v0.70.0 (Ludwig 1718), filed as #305: bars; a phrase runs until the next one starts or the track ends, so pushing a phrase's end pushes the next phrase's start, and there is no end marker; unnamed starts allowed; lines from beat 1 before the first section.
 
 ## What Joakim's words map to
 - **"Pad where we start 32 beat counts from"** is the phrase anchor fix (`250-phrase-anchor.md`, rule A): the count starts at rekordbox's bar 1, even before 0 ms. After it, beats, bars and the count start all agree with rekordbox. Nothing else is needed for that.
