@@ -119,16 +119,15 @@ Deno.test("a recording row's Play asks the node to play it, and the toast offers
     sent.push([path, init?.body ? JSON.parse(init.body) : null]);
     return Promise.resolve(new Response(JSON.stringify(playingRecording("Friday night")), { status: 200 }));
   };
-  const button = playOnNode(row("Friday night"));
+  // The row's Play button gives this (recordingsRoot.test.ts presses it on the page).
   try {
-    button.click();
+    playOnNode(row("Friday night"));
     await settle();
   } finally {
     g.fetch = fetch;
   }
   doc.animate();
-  assertEquals([button.textContent, sent, text("toast-msg"), text("toast-act"), bar()[1]], [
-    "Play",
+  assertEquals([sent, text("toast-msg"), text("toast-act"), bar()[1]], [
     [["/api/preview", { recording: UUID }]],
     "Playing recording “Friday night”",
     "Back",

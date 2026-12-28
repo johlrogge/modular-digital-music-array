@@ -39,8 +39,19 @@ recordings.init();
 Deno.test("a recording's row offers Play on the node, Edit, Export and Delete: no Play locally, no player, no <audio>", async () => {
   router.renderRoute();
   await settle();
+  doc.animate();
   const buttons = view.querySelectorAll(".rec-row button").map((b: Any) => b.textContent);
   assertEquals(buttons, ["Play", "Edit", "Export", "Delete"]);
   assertEquals([view.querySelectorAll(".rec-player").length, view.querySelectorAll(".local-strip").length, audios], [0, 0, 0]);
   assertEquals(asked.filter((p) => p.endsWith("/listen")), []);
+});
+
+Deno.test("the page is a stack of parts: the head with the Bin link, the extensions' panels, then the saves and the list (#262 S5.6)", async () => {
+  router.renderRoute();
+  await settle();
+  doc.animate();
+  const hosts = view.children as Any[];
+  assertEquals(hosts.map((h: Any) => h.className), ["", "ext-panels", ""]);
+  assertEquals([hosts[0].querySelector("h1").textContent, hosts[0].querySelector("a.btn.ghost").getAttribute("href")], ["Recordings", "#/bin"]);
+  assertEquals([hosts[2].children[0].className, hosts[2].querySelector("h2").textContent], ["list", "Recordings 01"]);
 });

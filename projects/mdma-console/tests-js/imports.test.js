@@ -14,7 +14,6 @@ const MODULES = {
   toast: () => import("../static/js/toast.ts"),
   askText: () => import("../static/js/askText.ts"),
   pageHead: () => import("../static/js/pageHead.ts"),
-  domPage: () => import("../static/js/domPage.js"),
   playerMarks: () => import("../static/js/playerMarks.ts"),
   dom: () => import("../static/js/dom.js"),
   logic: () => import("../static/js/logic.js"),
