@@ -580,6 +580,8 @@ mod tests {
             label: None,
             index: Some(slot),
             loop_beats: None,
+            offset_ms: 0,
+            loop_end_offset_ms: 0,
         }
     }
 
