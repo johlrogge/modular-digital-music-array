@@ -18,7 +18,7 @@ import { h } from "./core.js";
 import { debounce } from "./flow.js";
 import type { Env } from "./poll.js";
 import { prepareSurface } from "./waveform.js";
-import { chosenProfile, CUE_COLOUR, cueText, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
+import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
 import { wheelPx } from "./editorLogic.js";
 // The spectrum's hold is overview.js's, shared with the editor's zoomed view (holdStrip, until S2).
 import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
@@ -134,7 +134,8 @@ export const pictureDraw = (ratio: () => number): PictureDraw => (g, p, size) =>
 /** What a strip draws that never changes: its marks as fractions along it, its title, and whether it has a waveform. */
 export interface StripMarks {
   readonly phrases: readonly number[];
-  readonly cues: readonly { readonly at: number; readonly kind: string; readonly text: string }[];
+  /** A loop has its `end` too; `top` puts the marker where the pads are (waveformDraw cueOnTop). */
+  readonly cues: readonly { readonly at: number; readonly end?: number; readonly kind: string; readonly text: string; readonly top: boolean }[];
   readonly title: string;
   readonly waveform: boolean;
 }
@@ -160,10 +161,14 @@ export const stripView = (marks: StripMarks, draw: PictureDraw) => (s: StripStat
       ? v("canvas", { class: "tl-canvas", paint: paint(draw, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
       : v("div", { class: "tl-fill", style: { "--w": pct(s.played) } }),
     marks.phrases.map((at) => v("i", { class: "tl-phrase", "aria-hidden": "true", style: { "--at": pct(at) } })),
-    // A hot cue's marker sits at the top, the others' at the bottom.
-    marks.cues.map((c) =>
-      v("i", { class: "tl-cue tl-cue-" + (c.kind === "hot" ? "top" : "bottom"), "aria-hidden": "true", "data-text": c.text, style: { "--at": pct(c.at), "--cue": CUE_COLOUR[c.kind as keyof typeof CUE_COLOUR] ?? "" } })
-    ),
+    // A hot cue's (or hot loop's) marker sits at the top, the others' at the bottom; a loop is a band from its start to its end under it.
+    marks.cues.flatMap((c) => {
+      const colour = CUE_COLOUR[c.kind as keyof typeof CUE_COLOUR] ?? "";
+      return [
+        ...(c.end === undefined ? [] : [v("i", { class: "tl-loop", "aria-hidden": "true", style: { "--at": pct(c.at), "--w": pct(c.end - c.at), "--cue": colour } })]),
+        v("i", { class: "tl-cue tl-cue-" + (c.top ? "top" : "bottom"), "aria-hidden": "true", "data-text": c.text, style: { "--at": pct(c.at), "--cue": colour } }),
+      ];
+    }),
     s.selection ? v("i", { class: "tl-sel", "aria-hidden": "true", style: { "--at": pct(s.selection.from), "--w": pct(s.selection.to - s.selection.from) } }) : null,
     s.window ? v("i", { class: "tl-win", "aria-hidden": "true", style: { "--at": pct(s.window.from), "--w": pct(s.window.to - s.window.from) } }) : null,
     v("i", { class: "tl-head", "aria-hidden": "true", style: { "--at": pct(s.head) } }),
@@ -212,7 +217,7 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const span = o.span();
   const marks: StripMarks = {
     phrases: o.phrases_ms.map((ms) => fracOf(ms, span)),
-    cues: o.cues.map((c) => ({ at: fracOf(c.at_ms, span), kind: c.kind, text: cueText(c) })),
+    cues: o.cues.map((c) => ({ at: fracOf(c.at_ms, span), ...(c.end_ms === undefined ? {} : { end: fracOf(c.end_ms, span) }), kind: c.kind, text: cueText(c), top: cueOnTop(c) })),
     title: o.title,
     waveform: !!meta,
   };

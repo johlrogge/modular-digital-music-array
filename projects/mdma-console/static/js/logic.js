@@ -1135,8 +1135,8 @@ export function motionTarget(marks, pos, dir, n) {
  */
 export const hotCueMs = (cues, index) => hotCue(cues, index)?.at_ms ?? null;
 
-/** The hot cue shown in pad `index` (0 is A), or null: each slot shows one cue, whoever it is by. @param {{ at_ms: number, kind: string, index: number | null, label?: string | null }[]} cues @param {number} index */
-export const hotCue = (cues, index) => cues.find((c) => c.kind === "hot" && c.index === index) ?? null;
+/** The hot cue shown in pad `index` (0 is A), or null: each slot shows one cue, whoever it is by. A hot loop (a loop with a pad) holds its pad like a hot cue. @param {{ at_ms: number, kind: string, index: number | null, label?: string | null }[]} cues @param {number} index */
+export const hotCue = (cues, index) => cues.find((c) => (c.kind === "hot" || c.kind === "loop") && c.index === index) ?? null;
 
 /**
  * Which way a key cycles the beat-step size: "," back, "." forward, anything else null. Unshifted on

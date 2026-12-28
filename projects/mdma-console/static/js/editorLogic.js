@@ -10,7 +10,7 @@
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
-import { cueText } from "./waveformDraw.js";
+import { cueOnTop, cueText, hotCueLetter } from "./waveformDraw.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -304,8 +304,8 @@ export const msAt = (x, win, widthPx, durationMs) => Math.min(Math.max(0, durati
 export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fromMs), to_ms: Math.min(durationMs, win.toMs) });
 
 
-/** The memory cues' times, in time order: the ones a CDJ's memory prev/next walks (hot cues and loops are not). @param {Cue[]} cues */
-export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory").map((c) => c.at_ms).sort((a, b) => a - b);
+/** The memory cues' and memory loops' times (a loop without a pad), in time order: the ones a CDJ's memory prev/next walks (hot cues and hot loops are not). @param {Cue[]} cues */
+export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory" || (c.kind === "loop" && hotCueLetter(c.index) === null)).map((c) => c.at_ms).sort((a, b) => a - b);
 
 const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phrase: "phrases_ms" });
 
@@ -534,14 +534,15 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
 const slotIndex = (letter) => letter.charCodeAt(0) - 65;
 
 /**
- * The request of an edit key: where it goes and what it says. A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
+ * The request of an edit key: where it goes and what it says (a cue's body is an ApiCueEdit). A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
  * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" }` (mm) is
- * op "memory", `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
+ * op "memory"; either with a `loop` ({ fromMs, toMs }, a selection: editorKeys) saves a loop, from `at_ms` its start to `to_ms` its end, `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
  * with 409 when they are no longer what shows. Null when the effect is no edit.
  * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
  */
 export function editRequest(effect, { grid, cues }, cursorMs) {
-  const at = { at_ms: Math.round(cursorMs), seen: cues };
+  const loop = effect?.loop;
+  const at = loop ? { at_ms: Math.round(loop.fromMs), to_ms: Math.round(loop.toMs), seen: cues } : { at_ms: Math.round(cursorMs), seen: cues };
   if (typeof effect?.cue === "string") return { path: "cue", body: { op: "hot", slot: slotIndex(effect.cue), ...at } };
   if (typeof effect?.cueEdit === "string") {
     const target = effect.target && typeof effect.target === "object" ? { hot: slotIndex(effect.target.hot) } : effect.target;
@@ -554,12 +555,15 @@ export function editRequest(effect, { grid, cues }, cursorMs) {
 /** Whether an edit key changes the grid (a preview with the click on is then restarted): a hot cue moves no beat. @param {{ grid?: string }} effect */
 export const changesGrid = (effect) => !!effect.grid;
 
-/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : "set the memory cue") : effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+/** What a selection of no beats says when it is to be a loop (editorKeys refuses it up front; the node's 422 `empty_loop` says the same). */
+export const EMPTY_LOOP = "A loop needs at least one beat";
+
+/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect */
+export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
- * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any }} effect the edit that was refused
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect the edit that was refused
  */
 export function gridRefusal(e, effect) {
   const say = {
@@ -570,6 +574,7 @@ export function gridRefusal(e, effect) {
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",
+    empty_loop: EMPTY_LOOP,
   };
   return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
 }
@@ -599,7 +604,8 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window;
  * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one), and the cursor (`cursor`, from the
  * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead), and
- * the selection (`selection`, a span { fromMs, toMs }, as `{ x, endX }` cut to the window; null when none or out of it).
+ * the selection (`selection`, a span { fromMs, toMs }, as `{ x, endX }` cut to the window; null when none or out of it). A cue says
+ * whether its marker is at the `top` (waveformDraw cueOnTop); a loop (a cue with `end_ms`) has its `span` too, placed like the selection.
  * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null, selection?: { fromMs: number, toMs: number } | null }} view
  */
 export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null, selection = null }) {
@@ -611,6 +617,11 @@ export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs:
     beatOne: placed(grid.beat_one_ms, win, scroll),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),
-    cues: cues.filter((c) => c.at_ms >= win.fromMs && c.at_ms <= win.toMs).map((c) => ({ x: scroll.at(c.at_ms), kind: c.kind, text: cueText(c) })),
+    cues: cues.flatMap((c) => {
+      const span = typeof c.end_ms === "number" ? spanPlaced(c.at_ms, c.end_ms, win, scroll) : null; // a loop is there while any of it is
+      if (!span && !placed(c.at_ms, win, scroll)) return [];
+      const cue = { x: scroll.at(c.at_ms), kind: c.kind, text: cueText(c), top: cueOnTop(c) };
+      return [span ? { ...cue, span } : cue];
+    }),
   };
 }

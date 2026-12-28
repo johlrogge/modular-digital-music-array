@@ -720,6 +720,7 @@ html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0
 .tl-ctl .btn{min-height:38px;padding:0 12px}
 .tl-time{margin-left:auto;font-size:var(--fs-xs);color:var(--text-3)}
 /* The visible window of a zoomed view on the overview (overviewStrip.ts): only when one is given. Dark strip, light edges, like the phrase lines. */
+.tl-loop{position:absolute;top:0;bottom:0;left:var(--at);width:var(--w);background:var(--cue);opacity:.25;pointer-events:none}
 .tl-win{position:absolute;top:0;bottom:0;left:var(--at);width:var(--w);background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 1px #fff;pointer-events:none}
 /* The beat grid editor (editor.js): an overlay over the page. Its overview strip is dark in both themes, like the 1d strip. */
 .editor{position:fixed;inset:0;z-index:80;display:flex;flex-direction:column;gap:var(--s-3);padding:var(--s-4);padding-bottom:calc(var(--s-4) + env(safe-area-inset-bottom));background:var(--bg);overflow:auto;outline:0}

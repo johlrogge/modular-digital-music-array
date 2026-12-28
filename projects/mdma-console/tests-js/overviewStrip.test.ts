@@ -20,7 +20,7 @@ const SPEC = { meta: { version: 1 }, url: "/spectra/a", profiles: PROFILES };
 const CUES: ApiCue[] = [{ at_ms: 30_000, kind: "hot", label: null, index: 0 }, { at_ms: 60_000, kind: "memory", label: null, index: null }] as unknown as ApiCue[];
 
 /** A strip on the page, its renders answered when the test says. */
-function strip(spec: object = SPEC, ratio = 2, scrolls = false) {
+function strip(spec: object = SPEC, ratio = 2, scrolls = false, cues: ApiCue[] = CUES) {
   doc.viewport.devicePixelRatio = ratio;
   const time = clock();
   const asked: { url: string; profile: string; w: number; h: number; answer: (surface: string | Error) => void }[] = [];
@@ -28,7 +28,7 @@ function strip(spec: object = SPEC, ratio = 2, scrolls = false) {
   const failed: unknown[] = [];
   const scrolled: number[] = [];
   const ov = overview(
-    { phrases_ms: [0, 120_000], cues: CUES, span: () => 240_000, spec, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
+    { phrases_ms: [0, 120_000], cues, span: () => 240_000, spec, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
     {
       doc,
       frames: frames((f) => doc.frame(f)),
@@ -174,6 +174,18 @@ Deno.test("a visible window is drawn while one is given", () => {
   ov.paint({ head: 0, played: 0 });
   doc.tick();
   assertEquals([shown, bar().querySelector(".tl-win")], [["25%", "25%"], null]);
+});
+
+Deno.test("a loop is a band from its start to its end_ms in the loop colour, with its marker at its start (a hot loop's at the top, lettered)", () => {
+  const loops = [{ at_ms: 60_000, kind: "loop", label: null, index: 1, end_ms: 120_000 }, { at_ms: 180_000, kind: "loop", label: null, index: null, end_ms: 300_000 }] as unknown as ApiCue[];
+  const { bar } = strip(SPEC, 2, false, loops);
+  const marks = bar().querySelectorAll(".tl-loop, .tl-cue").map((i) => [i.getAttribute("class"), i.style.getPropertyValue("--at"), i.style.getPropertyValue("--w"), i.style.getPropertyValue("--cue"), i.getAttribute("data-text")]);
+  assertEquals(marks, [
+    ["tl-loop", "25%", "25%", "#3ddc97", null],
+    ["tl-cue tl-cue-top", "25%", "", "#3ddc97", "B"],
+    ["tl-loop", "75%", "25%", "#3ddc97", null],
+    ["tl-cue tl-cue-bottom", "75%", "", "#3ddc97", "L"],
+  ]);
 });
 
 Deno.test("the editor's selection is a span along the strip while one is given, under the window and the head", () => {

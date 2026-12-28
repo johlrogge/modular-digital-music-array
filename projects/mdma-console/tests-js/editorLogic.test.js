@@ -3,9 +3,9 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
-import { beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
+import { EMPTY_LOOP, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelPx, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
-import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
+import { cueOnTop, cueText, hotCueLetter } from "../static/js/waveformDraw.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -60,11 +60,11 @@ Deno.test("motion: no lines is null both ways", () => {
   eq(motionTarget([], 500, -1, 3), null);
 });
 
-Deno.test("memory cues: only the memory kind, in time order; hot cues and loops are not", () => {
-  eq(memoryCues(CUES), [300, 900]);
+Deno.test("memory cues: the memory kind and memory loops (a loop without a pad), in time order; hot cues are not", () => {
+  eq(memoryCues(CUES), [300, 700, 900]);
   eq(memoryCues([]), []);
-  eq(memoryCues(CUES.filter((c) => c.kind !== "memory")), []);
-  eq(motionTarget(memoryCues(CUES), 300, 1, 1), 900);
+  eq(memoryCues(CUES.filter((c) => c.kind === "hot")), []);
+  eq(motionTarget(memoryCues(CUES), 300, 1, 1), 700);
   eq(motionTarget(memoryCues(CUES), 500, -1, 1), 300);
 });
 
@@ -74,7 +74,7 @@ Deno.test("motionLines: each kind walks its own list, memory the cues, no grid n
   eq(motionLines(data, "beat"), [1, 2, 3]);
   eq(motionLines(data, "bar"), [1, 3]);
   eq(motionLines(data, "phrase"), [1]);
-  eq(motionLines(data, "memory"), [300, 900]);
+  eq(motionLines(data, "memory"), [300, 700, 900]);
   eq(motionLines({ grid: null, cues: [] }, "beat"), []);
   eq(motionLines({ grid: null, cues: [] }, "memory"), []);
 });
@@ -105,7 +105,7 @@ Deno.test("a miss says why: at the end, no memory cues, no grid, or no lines of 
 Deno.test("memory cue moves are jumps, grid steps are not: '' returns from an H or L", () => {
   eq(["beat", "bar", "phrase", "memory"].map(isJumpKind), [false, false, false, true]);
   const to = motionTarget(memoryCues(CUES), 500, 1, 1);
-  eq(jumpTo(500, to), { cursorMs: 900, back: 500 });
+  eq(jumpTo(500, to), { cursorMs: 700, back: 500 });
 });
 
 Deno.test("jumps keep one place back: '' returns to it and is itself a jump", () => {
@@ -449,7 +449,7 @@ Deno.test("scene: the pages, lines and cues of a cursor, placed in device px, wi
   const scene = sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid, cues });
   eq(scene.pages, [{ startSec: 0, endSec: 4, x: 450 }]); // 0 s is 0.9 s into a 4 s window: 450 px of 2000
   eq(scene.lines, [{ x: 500, kind: "phrase" }, { x: 750, kind: "beat" }, { x: 1000, kind: "beat" }, { x: 1250, kind: "beat" }, { x: 1500, kind: "bar" }]);
-  eq(scene.cues, [{ x: 1000, kind: "hot", text: "B" }, { x: 1250, kind: "memory", text: "" }]); // the cue at 30 s is out of the window
+  eq(scene.cues, [{ x: 1000, kind: "hot", text: "B", top: true }, { x: 1250, kind: "memory", text: "", top: false }]); // the cue at 30 s is out of the window
   eq(scene.head, null); // no preview
 });
 
@@ -610,6 +610,50 @@ Deno.test("editRequest: a grid key goes to the grid route, every cue key to the 
   eq(editRequest({ cueEdit: "delete", target: "memory" }, { grid, cues }, 5), { path: "cue", body: { op: "delete", target: "memory", at_ms: 5, seen: cues } });
   eq(editRequest({ cueEdit: "delete", target: { hot: "A" } }, { grid, cues }, 7.2), { path: "cue", body: { op: "delete", target: { hot: 0 }, at_ms: 7, seen: cues } });
   eq(editRequest({ cueEdit: "delete", target: { hot: "H" } }, { grid, cues }, 7), { path: "cue", body: { op: "delete", target: { hot: 7 }, at_ms: 7, seen: cues } });
+});
+
+Deno.test("editRequest: a loop is the cue request with its end, to_ms, from the selection's start (at_ms); a point cue has none", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const cues = [{ at_ms: 900, kind: "loop", label: null, index: null, end_ms: 2775 }];
+  const loop = { fromMs: 1094.4, toMs: 2969.6 };
+  eq(editRequest({ cueEdit: "memory", loop }, { grid, cues }, 2969.6), { path: "cue", body: { op: "memory", at_ms: 1094, to_ms: 2970, seen: cues } });
+  eq(editRequest({ cue: "B", loop }, { grid, cues }, 2969.6), { path: "cue", body: { op: "hot", slot: 1, at_ms: 1094, to_ms: 2970, seen: cues } });
+  eq(editRequest({ cueEdit: "memory" }, { grid, cues }, 2969.6), { path: "cue", body: { op: "memory", at_ms: 2970, seen: cues } });
+});
+
+Deno.test("a loop's words: what it is called, and why it was refused (a selection of no beats)", () => {
+  const loop = { fromMs: 0, toMs: 500 };
+  eq([gridEditWhat({ cueEdit: "memory", loop }), gridEditWhat({ cue: "C", loop })], ["set the memory loop", "set the hot loop"]);
+  eq([gridRefusal({ body: { reason: "empty_loop" } }, { cueEdit: "memory", loop }), gridRefusal({ body: { reason: "empty_loop" } }, { cue: "C", loop })], [EMPTY_LOOP, EMPTY_LOOP]);
+  eq(EMPTY_LOOP, "A loop needs at least one beat");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { cue: "C", loop }), "No beat grid to set a cue on");
+});
+
+Deno.test("loops: a memory loop (no pad) is visited by H and L like a memory cue; a hot loop (a pad) is jumped to by its letter and says it", () => {
+  const cues = [
+    { at_ms: 900, kind: "memory", label: null, index: null },
+    { at_ms: 400, kind: "loop", label: null, index: null, end_ms: 800 },
+    { at_ms: 1500, kind: "loop", label: null, index: 2, end_ms: 2500 },
+  ];
+  eq(memoryCues(cues), [400, 900]);
+  eq([hotCueMs(cues, 2), jumpTarget(cues, null, "C")], [1500, 1500]);
+  eq([cueText(cues[1]), cueText(cues[2])], ["L", "C"]);
+  eq([cueOnTop(cues[0]), cueOnTop(cues[1]), cueOnTop(cues[2]), cueOnTop({ at_ms: 0, kind: "hot", label: null, index: 0 })], [false, false, true, true]);
+});
+
+Deno.test("scene: a loop is a span from its start to its end_ms, cut to the window, there while any of it is; its marker is at its start", () => {
+  const cues = [
+    { at_ms: -2000, kind: "loop", label: null, index: null, end_ms: 600 }, // starts before the window, ends in it
+    { at_ms: 1600, kind: "loop", label: null, index: 0, end_ms: 9000 }, // a hot loop, runs on past it
+    { at_ms: 1100, kind: "memory", label: null, index: null },
+    { at_ms: 5000, kind: "loop", label: null, index: null, end_ms: 6000 }, // out of the window
+  ];
+  const scene = sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 50000, grid: NO_LINES, cues });
+  eq(scene.cues, [
+    { x: -550, kind: "loop", text: "L", top: false, span: { x: 0, endX: 750 } },
+    { x: 1250, kind: "loop", text: "A", top: true, span: { x: 1250, endX: 2000 } },
+    { x: 1000, kind: "memory", text: "", top: false },
+  ]);
 });
 
 Deno.test("the words of mm and the d prefix: what they are called and why they were refused", () => {

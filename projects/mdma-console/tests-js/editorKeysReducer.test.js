@@ -424,12 +424,33 @@ Deno.test("Esc leaves a selection, after a count or prefix and before grid mode,
   same(press([at("v", 2000), k("v", { repeat: true })]).last, "consumed"); // a held v starts nothing new
 });
 
+Deno.test("mm on a selection saves it as a memory loop, ma to mh as a hot loop in that slot, either way round; the selection stays", () => {
+  const sel = press([at("v", 1000), at("K", 3000)]).state;
+  let out = press([at("m", 3000), at("m", 3000)], sel);
+  same([out.last, out.state.selection], [{ cueEdit: "memory", loop: { fromMs: 1000, toMs: 3000 } }, { anchorMs: 1000 }]);
+  out = press([at("m", 3000), at("a", 3000)], out.state); // mm then ma: both work on the one selection
+  same([out.last, out.state.selection], [{ cue: "A", loop: { fromMs: 1000, toMs: 3000 } }, { anchorMs: 1000 }]);
+  same(press([at("m", 500), at("H", 500)], sel).last, { cue: "H", loop: { fromMs: 500, toMs: 1000 } }); // the cursor went back past the anchor
+});
+
+Deno.test("a selection of no beats is refused as a loop, never made one beat; without a selection mm and ma set point cues as before", () => {
+  const sel = press([at("v", 2000)]).state;
+  for (const keys of [[at("m", 2000), at("m", 2000)], [at("m", 2000), at("c", 2000)]]) {
+    const out = press(keys, sel);
+    same([out.last, out.state.selection], [{ refuse: "A loop needs at least one beat" }, { anchorMs: 2000 }]);
+  }
+  same([press([at("m", 2000), at("m", 2000)]).last, press([at("m", 2000), at("b", 2000)]).last], [{ cueEdit: "memory" }, { cue: "B" }]);
+  same(press([at("m", 2000), at("m", 2000)], press([k("Escape")], sel).state).last, { cueEdit: "memory" }); // Esc left the selection
+});
+
 Deno.test("the keymap has v, says Esc leaves a selection, and has no <n>o", () => {
   const row = KEYMAP.find((r) => r.keys[0] === "v");
   same([row.effect, row.group, row.short], ["select", "Cues", "select"]);
   same(/selection/.test(KEYMAP.find((r) => r.keys[0] === "Esc").text), true);
   same(KEYMAP.some((r) => r.keys.includes("o")), false);
   same(flat(keymapOf(initialKeys())).includes("Cues:v"), true);
+  const text = (/** @type {string} */ key) => KEYMAP.filter((r) => r.keys[0] === key && !r.mode).map((r) => r.text).join();
+  same([/memory loop/.test(text("mm")), /hot loop/.test(text("m")), /loop/.test(text("dm")), /loop/.test(text("dA")), /loop/.test(text("H")), /loop/.test(text("L"))], [true, true, true, true, true, true]);
 });
 
 Deno.test("AltGr symbols are typed characters: ' and ? work, [ ] { } \\ | ~ and backtick do nothing", () => {
