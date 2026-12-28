@@ -17,3 +17,16 @@ The beat grid editor (ADR-067, ADR-069) has slice 1 (view) and most of slice 2 (
 - Storage: every edit is a fact, so compaction will be wanted (ADR-063); ACID can't mix retract and assert in one WriteFacts, so a user grid is two writes and the worst case is a lost edit.
 
 Related: #205, #203, #247, #242. Done when each point is built or split into its own issue.
+
+## The first usable release (Joakim, Ludwig 1503, 2026-12-28)
+
+Must-have before the release (gates #262 S2):
+- mouse and trackpad scrolling moves the waveform and grid;
+- the overview strip: cue points, a colour legend, a profile switch (Xone:92-style), and `''` back to the cursor after pause-in-place;
+- loop mode `v` and saving loops (`mm` memory loop, `ma`-`mh` hot loops), set and save only;
+- `d` as a prefix (`dd`, `dm`, `da`-`dh`).
+
+Later (own issues): playing loops on the node (needs engine looping); compaction and the two-write user grid (ADR-063).
+After the release: slices 3 (structure), 4 (cues from structure, export flags), 5 (metronome).
+Dropped: the ×2 and ÷2 buttons ("it is rare").
+Open: whether grid comparison must include absolute bar phase (asked, Ludwig, explained after 1503). Nothing else is needed (part 8: "no").
