@@ -363,8 +363,9 @@ impl PreviewRequest {
                 Err(bad("a recording plays from its start, without a click"))
             }
             (None, Some(recording)) => Ok(PreviewTarget::Recording(recording)),
-            (hash, None) => Ok(PreviewTarget::Track {
-                hashes: parse_hashes(hash.into_iter().collect())?,
+            (None, None) => Err(bad("give a hash or a recording")),
+            (Some(hash), None) => Ok(PreviewTarget::Track {
+                hashes: vec![ContentHash::new(hash)],
                 from_ms: self.from_ms.map(PositionMs::new),
                 click: self.click,
             }),
@@ -2191,8 +2192,13 @@ mod tests {
     async fn previewing_without_a_hash_is_400_and_sends_nothing() {
         let gw = playback_script(Some(X), &[], never);
         for body in [json!({}), json!({"hash": null})] {
-            let res = preview_call(&gw, body).await;
-            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let res = preview_call(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(
+                body_json(res).await["error"],
+                "give a hash or a recording",
+                "{body}"
+            );
         }
         assert!(gw.requests().is_empty());
     }

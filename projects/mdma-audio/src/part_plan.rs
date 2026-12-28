@@ -1,7 +1,7 @@
 //! A recording's parts as one clock (ADR-065 §2): where a global position falls, and back.
 //!
 //! Pure: the lengths are the library's (`RecordingInfo::playable`), so the browser's twin
-//! (`partLengths`/`globalPosition`) and this agree on every join.
+//! (`lengthsOf`/`globalPosition` in `gaplessChain.js`) and this agree on every join.
 
 use library_ipc_client::PlayablePlan;
 

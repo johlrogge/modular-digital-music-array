@@ -16,6 +16,19 @@ pub fn short_id(id: &str) -> &str {
     id.get(..SHORT_ID_LEN).unwrap_or(id)
 }
 
+/// What the user calls a recording: its title, else the date it is published under, else the
+/// start of its id. The one rule for the CLI and the TUI.
+pub fn recording_name(recording: &RecordingInfo) -> String {
+    if let Some(title) = &recording.metadata.title {
+        return title.to_string();
+    }
+    if let Some(date) = recording.date() {
+        return date.to_string();
+    }
+    let id = recording.id.to_string();
+    short_id(&id).to_string()
+}
+
 /// `2h04m`, `8m19s`, `42s`: the length of a recording, `?` when a part is unknown.
 pub fn length_text(duration_ms: Option<u64>) -> String {
     let Some(ms) = duration_ms else {
@@ -239,6 +252,18 @@ mod tests {
                 Some(StoredAs::Wav),
             ),
         ]
+    }
+
+    #[test]
+    fn a_recording_is_named_by_its_title_else_its_date_else_its_short_id() {
+        let titled = recording_from(json!({"metadata": {"title": "Friday night"}}), vec![]);
+        assert_eq!(recording_name(&titled), "Friday night");
+
+        let dated = recording_from(json!({}), vec![]);
+        assert_eq!(recording_name(&dated), "2026-03-14");
+
+        let bare = recording_from(json!({"recorded": null}), vec![]);
+        assert_eq!(recording_name(&bare), "1b2c3d4e");
     }
 
     #[test]

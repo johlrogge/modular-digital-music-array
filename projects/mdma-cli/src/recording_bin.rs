@@ -25,7 +25,7 @@ use library_ipc_client::{RecordingId, RecordingInfo, RecordingState};
 use mdma_client::{LibraryBackend, SourceClient, SourceName};
 use node_discovery::NodeSpec;
 use recordings_protocol::{BinError, ImportStatus, RecordingsRequest, BIN_TIMEOUT, PURGE_TIMEOUT};
-use recordings_view::{freed_text, plural};
+use recordings_view::{freed_text, plural, recording_name};
 use source_protocol::Capability;
 use std::collections::{HashMap, HashSet};
 use storage_primitives::ByteSize;
@@ -45,19 +45,6 @@ pub(crate) struct RestoreRefArg(pub RecordingIdPrefix);
 #[arg(positional = "ID")]
 pub(crate) struct PurgeRefArg(pub RecordingIdPrefix);
 
-/// What the user calls the recording: its title, else the date it is published under, else the
-/// start of its id.
-pub(crate) fn name_of(recording: &RecordingInfo) -> String {
-    if let Some(title) = &recording.metadata.title {
-        return title.to_string();
-    }
-    if let Some(date) = recording.date() {
-        return date.to_string();
-    }
-    let id = recording.id.to_string();
-    recordings_view::short_id(&id).to_string()
-}
-
 /// Every recording the library holds, the binned and purged ones and the active ones. The binned
 /// list is asked first: a library from before the bin cannot parse it, and then nothing is
 /// resolved against a list that would show a binned recording as active.
@@ -74,7 +61,7 @@ fn find<'a>(all: &'a [RecordingInfo], prefix: &RecordingIdPrefix) -> Result<&'a 
     if recording.state == RecordingState::Unknown {
         return Err(eyre!(
             "{} is in a state this mdma does not know; update it. Nothing was changed",
-            name_of(recording)
+            recording_name(recording)
         ));
     }
     Ok(recording)
@@ -100,7 +87,7 @@ pub(crate) fn bin_text(recordings: &[RecordingInfo], json: JsonArg) -> Result<St
 
 /// The line `delete` says. `command` makes the command of a hint, naming the node the user did.
 fn moved_line(recording: &RecordingInfo, command: &dyn Fn(&str) -> String) -> String {
-    let name = name_of(recording);
+    let name = recording_name(recording);
     let restore = command(&format!("recordings restore {}", recording.id));
     match recording.state {
         RecordingState::Active => {
@@ -116,7 +103,7 @@ fn moved_line(recording: &RecordingInfo, command: &dyn Fn(&str) -> String) -> St
 fn restored_line(recording: &RecordingInfo, command: &dyn Fn(&str) -> String) -> String {
     format!(
         "Restored {}; `{}` shows it",
-        name_of(recording),
+        recording_name(recording),
         command("recordings list")
     )
 }
@@ -187,7 +174,7 @@ pub(crate) fn restore_with(
             expect::Restore::Job(status) => Restoration::Job {
                 status,
                 id: recording.id,
-                title: name_of(recording),
+                title: recording_name(recording),
             },
         },
     )
@@ -228,7 +215,7 @@ pub(crate) fn purge_with(
     if recording.state == RecordingState::Active {
         return Err(eyre!(
             "{} is not in the bin; move it there first with `{}`. Nothing was deleted",
-            name_of(recording),
+            recording_name(recording),
             command(&format!("recordings delete {}", recording.id))
         ));
     }
@@ -238,13 +225,13 @@ pub(crate) fn purge_with(
         // A second purge only finishes what a failed one left behind.
         format!(
             "{}'s audio was deleted already; freed {} of what was left",
-            name_of(recording),
+            recording_name(recording),
             totals.freed
         )
     } else {
         format!(
             "Deleted the audio of {} for good ({})",
-            name_of(recording),
+            recording_name(recording),
             freed_text(&totals)
         )
     })

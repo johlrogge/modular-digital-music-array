@@ -96,6 +96,9 @@ pub(crate) struct Services {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// The recording the fake node's playback says is held as a listen, titled "Node Recording".
+pub(crate) const NODE_RECORDING: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+
 /// The full hash a queue and a playlist hold in the fake node.
 pub(crate) fn node_hash() -> ContentHash {
     ContentHash::new(format!("sha256:{}", "c".repeat(64)))
@@ -151,6 +154,19 @@ fn answer_library(request: &[u8]) -> Vec<u8> {
                 crate::rows::make_track_info(hash.as_str(), "Node Artist", "Node Title", 60);
             LibraryResponse::Track(Box::new(track))
         }
+        Ok(LibraryRequest::GetRecording { id }) => {
+            let recording = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "recorded": null,
+                "origin": null,
+                "parts": [],
+                "duration_ms": null,
+                "continuation_missing": false,
+                "metadata": {"title": "Node Recording", "artist": "Node DJ"},
+            }))
+            .expect("a recording");
+            LibraryResponse::Recording { recording }
+        }
         Ok(LibraryRequest::PlaylistEntries { .. }) => {
             let hash = CanonicalHash::try_from(node_hash()).expect("a full hash");
             LibraryResponse::PlaylistEntries(vec![PlaylistEntry::Track { hash }])
@@ -165,6 +181,15 @@ fn answer_library(request: &[u8]) -> Vec<u8> {
 fn answer_playback(request: &[u8]) -> Vec<u8> {
     let data = match serde_json::from_slice::<mdma_client::Command>(request) {
         Ok(mdma_client::Command::QueueList) => Some(ResponseData::Queue(vec![node_hash()])),
+        Ok(mdma_client::Command::GetTransport { .. }) => Some(ResponseData::Transport(
+            mdma_client::TransportStatus::Loaded {
+                transport: mdma_client::Transport::Playing,
+                now: mdma_client::PlayRef::Recording(NODE_RECORDING.parse().unwrap()),
+                position_ms: None,
+                duration_ms: None,
+                preview: Some(mdma_client::PreviewStatus { back_to: None }),
+            },
+        )),
         _ => None,
     };
     serde_json::to_vec(&Response::Ok { data }).unwrap()

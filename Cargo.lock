@@ -6644,6 +6644,7 @@ dependencies = [
  "nng-transport",
  "node-discovery",
  "ratatui",
+ "recordings-view",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",

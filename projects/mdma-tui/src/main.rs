@@ -11,6 +11,7 @@ mod pane;
 mod playlist_pane;
 mod playlists_pane;
 mod queue_pane;
+mod recording_title;
 mod rows;
 mod search_pane;
 mod search_parse;
