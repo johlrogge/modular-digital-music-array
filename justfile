@@ -82,8 +82,8 @@ console-js-test:
     shopt -s nullglob
     # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
     # The console's deno.json turns on sloppy imports, so `./x.js` finds `x.ts` (ADR-068 D3). tests-js/ is
-    # scanned for .js and .ts tests alike. check-host.sh is read for the library measurement's production names.
-    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static,scripts/deploy/check-host.sh projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
+    # scanned for .js and .ts tests alike. templates/ is read for app.html's markup; check-host.sh is read for the library measurement's production names.
+    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static,projects/mdma-console/templates,scripts/deploy/check-host.sh projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
 # Type-check the console JS and TS (JSDoc types in `// @ts-check` files, real types in .ts; via deno check)
 [group('test')]
