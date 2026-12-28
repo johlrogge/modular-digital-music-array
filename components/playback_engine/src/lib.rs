@@ -3343,6 +3343,39 @@ mod tests {
             );
         }
 
+        /// #291: a restart of mdma-audio, after an earlier fall back saved the
+        /// mute, with the speaker plugged in all along. No output opens until
+        /// the first track (so `Loaded` says absent until then); that track
+        /// opens the saved speaker, with no set-output, and stays muted.
+        #[test]
+        fn a_restart_opens_the_saved_speaker_at_the_first_track() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let saved = AudioOutputConfig {
+                device_name: Some("dac".to_string()),
+                muted: true,
+                ..AudioOutputConfig::default()
+            };
+            save_audio_config(&path, &saved).expect("save");
+            let speaker = FakeSpeaker::default();
+            let pw = FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000]))));
+            let mut engine = PlaybackEngine::new_headless(path).expect("engine");
+            engine.opener = speaker.opener();
+            engine.lookup = pw.lookup();
+
+            assert_eq!(engine.current_output, None, "nothing opens before a track");
+            assert_eq!(engine.status().output, OutputHealth::Absent);
+
+            load_medium(&mut engine);
+            engine.play().expect("play");
+
+            assert_eq!(speaker.tried(), vec![spec(Some("dac"), 48_000)]);
+            assert_eq!(pw.asked(), vec![Some("dac".to_string())]);
+            let status = engine.status();
+            assert!(!status.silent, "the speaker is used");
+            assert!(status.muted, "the saved mute holds");
+        }
+
         #[test]
         fn a_working_device_is_used_and_nothing_is_muted() {
             let speaker = FakeSpeaker::default();
