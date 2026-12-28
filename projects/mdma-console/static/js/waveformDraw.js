@@ -131,6 +131,9 @@ export const isHotLoop = (cue) => cue.kind === "loop" && hotCueLetter(cue.index)
 /** Whether a cue is a memory cue or a memory loop (a loop without a pad): what H and L visit and dm deletes. @param {{ kind: string, index: number | null | undefined }} cue */
 export const isMemoryCue = (cue) => cue.kind === "memory" || (cue.kind === "loop" && !isHotLoop(cue));
 
+/** Whether a cue holds a pad's place: a hot cue (one without a pad too) or a hot loop. @param {{ kind: string, index: number | null | undefined }} cue */
+export const isHotCue = (cue) => cue.kind === "hot" || isHotLoop(cue);
+
 /**
  * Whether a cue is a loop with its end (`end_ms`; null and absent alike are none): what draws as a span from `at_ms` to `end_ms`.
  * @param {{ end_ms?: number | null }} cue
@@ -139,10 +142,10 @@ export const isMemoryCue = (cue) => cue.kind === "memory" || (cue.kind === "loop
 export const isLoop = (cue) => typeof cue.end_ms === "number";
 
 /** What a cue's marker says: a hot cue its letter (a dot when it has no pad), a hot loop its letter, a memory loop "L", a memory cue nothing. Beside CUE_COLOUR: the overview and the scrolling view mark a cue the same way. @param {Pick<import("../../types/api.d.ts").ApiCue, "kind" | "index">} cue */
-export const cueText = (cue) => (cue.kind === "hot" || isHotLoop(cue) ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
+export const cueText = (cue) => (isHotCue(cue) ? hotCueLetter(cue.index) ?? "•" : cue.kind === "loop" ? "L" : "");
 
 /** Whether a cue's marker sits at the top, where the pads are: a hot cue and a hot loop (a loop with a pad). The rest sit at the bottom. @param {Pick<import("../../types/api.d.ts").ApiCue, "kind" | "index">} cue */
-export const cueOnTop = (cue) => cue.kind === "hot" || isHotLoop(cue);
+export const cueOnTop = isHotCue;
 /**
  * The left edge (device px) of a line `w` px wide whose true centre is at `x` (not rounded). Every line, whatever its
  * width, is snapped by its centre, so the centre never strays more than half a pixel from where it belongs and lines
