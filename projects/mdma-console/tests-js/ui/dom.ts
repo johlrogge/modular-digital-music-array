@@ -1,9 +1,10 @@
-// Copied from utsikt v0.30.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.31.0. Change it there, not here. To update, read UPDATING.md there.
 // The part of the DOM that the reconciler uses, in memory. Like in a browser, taking a
 // node out of the document drops the focus inside it, even when it is put straight back,
 // and only a field, a button, a link or an element with a tabindex can have the focus.
-// `click`, `press` and `pointer` send an event up through the parents to the document. A
-// key has no default action here: Tab moves the focus only if a listener moves it.
+// `click`, `press`, `pointer` and `wheel` send an event up through the parents to the
+// document. A key has no default action here: Tab moves the focus only if a listener
+// moves it.
 
 import type {
   HostDocument,
@@ -13,10 +14,17 @@ import type {
   HostObservers,
   HostText,
   HostViewport,
+  Listening,
 } from "../../static/js/ui/reconcile.ts";
 import type { Size } from "../../static/js/ui/view.ts";
 
-type Listeners = { type: string; listener: (event: Event) => void }[];
+/** A passive listener's `preventDefault` does nothing, as in a browser. */
+type Listeners = {
+  type: string;
+  listener: (event: Event) => void;
+  passive?: boolean;
+  capture?: boolean;
+}[];
 
 class FakeNode implements HostNode {
   parent: FakeElement | null = null;
@@ -103,8 +111,12 @@ export class FakeElement extends FakeNode implements HostElement {
     super();
   }
 
-  /** An option keeps its value as an attribute, and without one its text is the value. */
+  /**
+   * An option keeps its value as an attribute, and without one its text is the value. A
+   * select's value is that of its chosen option.
+   */
   get value(): string {
+    if (this.tag === "select") return this.#option()?.value ?? "";
     return this.tag === "option"
       ? this.getAttribute("value") ?? this.text
       : this.#value;
@@ -117,8 +129,44 @@ export class FakeElement extends FakeNode implements HostElement {
       );
     }
     if (this.tag === "option") this.setAttribute("value", value);
+    else if (this.tag === "select") this.#choose(value);
     else this.#value = value;
     this.valueWrites++;
+  }
+
+  /**
+   * The option that the page or the user chose last, or `null` for a value that no
+   * option has, which leaves nothing selected; `undefined` before any choice.
+   */
+  #chosen: FakeElement | null | undefined;
+
+  // As in a browser: the chosen option while it is still one of the select's. Before a
+  // choice, or once the chosen option is removed, HTML's reset: the last option with the
+  // `selected` attribute, or else the first that is not disabled.
+  #option(): FakeElement | undefined {
+    const options = this.#options();
+    if (this.#chosen === null) return undefined;
+    if (this.#chosen && options.includes(this.#chosen)) return this.#chosen;
+    return options.findLast((option) => option.attributes.has("selected")) ??
+      options.find((option) => !option.attributes.has("disabled"));
+  }
+
+  #options(): FakeElement[] {
+    return this.children.filter((child): child is FakeElement =>
+      child instanceof FakeElement && child.tag === "option"
+    );
+  }
+
+  #choose(value: string): void {
+    this.#chosen = this.#options().find((option) => option.value === value) ??
+      null;
+  }
+
+  /** What a user does: pick an option of a select, which tells with `change`. */
+  choose(value: string): void {
+    this.#choose(value);
+    this.fire("input");
+    this.fire("change");
   }
 
   /** As in a browser, the property reflects the `inert` attribute. */
@@ -162,8 +210,27 @@ export class FakeElement extends FakeNode implements HostElement {
     this.attributes.delete(name);
   }
 
-  addEventListener(type: string, listener: (event: Event) => void): void {
-    this.listeners.push({ type, listener });
+  /** The renderer adds no capturing listener to an element: all hear the bubbling. */
+  addEventListener(
+    type: string,
+    listener: (event: Event) => void,
+    options: Listening = {},
+  ): void {
+    const { passive = false, capture = false } = options;
+    this.listeners.push({ type, listener, passive, capture });
+  }
+
+  /** As in a browser, found by type, listener and capture; `passive` doesn't matter. */
+  removeEventListener(
+    type: string,
+    listener: (event: Event) => void,
+    options: Listening = {},
+  ): void {
+    const capture = options.capture ?? false;
+    const at = this.listeners.findIndex((l) =>
+      l.type === type && l.listener === listener && l.capture === capture
+    );
+    if (at >= 0) this.listeners.splice(at, 1);
   }
 
   insertBefore(node: FakeNode, before: FakeNode | null): void {
@@ -325,6 +392,18 @@ export class FakeElement extends FakeNode implements HostElement {
     return event;
   }
 
+  /** What a user does: turn a wheel, or scroll on a trackpad, over the element. */
+  wheel(init: WheelInit = {}): FakeEvent {
+    return this.doc.dispatch(this, "wheel", {
+      deltaX: 0,
+      deltaY: 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      clientX: 0,
+      ...init,
+    });
+  }
+
   /** What a user does: click the element. The focus stays where it is. */
   click(): FakeEvent {
     return this.doc.dispatch(this, "click");
@@ -436,6 +515,11 @@ export type PointerInit = Partial<
     PointerEvent,
     "clientX" | "clientY" | "pointerId" | "pointerType" | "button" | "buttons"
   >
+>;
+
+/** What a wheel event tells, each with a default. */
+export type WheelInit = Partial<
+  Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode" | "ctrlKey" | "clientX">
 >;
 
 type Entry<K extends keyof HostObservers> = Parameters<
@@ -663,13 +747,14 @@ export class FakeDocument implements HostDocument {
     props: object = {},
   ): FakeEvent {
     let immediate = false;
+    let passive = false;
     const event: FakeEvent = {
       type,
       target,
       currentTarget: this,
       defaultPrevented: false,
       preventDefault() {
-        this.defaultPrevented = true;
+        if (!passive) this.defaultPrevented = true;
       },
       propagationStopped: false,
       stopPropagation() {
@@ -697,6 +782,7 @@ export class FakeDocument implements HostDocument {
       for (const l of [...listeners]) {
         if (immediate) break;
         if (l.type === type && listeners.includes(l)) {
+          passive = l.passive ?? false;
           l.listener(event as unknown as Event);
         }
       }

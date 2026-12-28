@@ -1,4 +1,4 @@
-// Copied from utsikt v0.30.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.31.0. Change it there, not here. To update, read UPDATING.md there.
 // Makes a node tree match a view. Nodes are matched by tag and key, or by tag and order
 // when there is no key. A matched node is kept, and moved if needed, never recreated.
 
@@ -31,12 +31,11 @@ export interface HostText extends HostNode {
   data: string;
 }
 
-export interface HostElement extends HostNode {
+export interface HostElement extends HostNode, HostTarget {
   readonly namespaceURI: string | null;
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
-  addEventListener(type: string, listener: (event: Event) => void): void;
   insertBefore(node: HostNode, before: HostNode | null): unknown;
   removeChild(node: HostNode): unknown;
   /** Custom properties, for the page's CSS. */
@@ -79,7 +78,13 @@ export interface HostTarget {
   ): void;
 }
 
-type Listening = { readonly capture?: true; readonly passive?: true };
+export type Listening = { readonly capture?: true; readonly passive?: true };
+
+/**
+ * The events whose default is a scroll, which a passive listener lets the browser start
+ * at once. Their listener is passive unless the element owns the event.
+ */
+const scrollEvents: ReadonlySet<string> = new Set<Owned>(["wheel"]);
 
 /**
  * For `watch.viewport` and `autoscroll`: the window's height, scroll and resize; for
@@ -159,7 +164,8 @@ interface MountedText {
 interface MountedElement<A extends Tagged> {
   readonly identity: string;
   readonly node: HostElement;
-  readonly listening: Set<string>;
+  /** Its listener per event type, with the options it was added with. */
+  readonly listening: Map<string, Listener>;
   attrs: Element<A>["attrs"];
   on: Element<A>["on"];
   overlay: Element<A>["overlay"];
@@ -613,7 +619,7 @@ export function renderer<A extends Tagged>(
     return {
       identity,
       node,
-      listening: new Set(),
+      listening: new Map(),
       attrs: {},
       on: {},
       overlay: undefined,
@@ -676,11 +682,12 @@ export function renderer<A extends Tagged>(
     const select = view.focus === "select-on-create";
     if (asks) asking.push({ node: element.node, select });
     element.focus = view.focus;
-    // Children first: an option without a value of its own has its text as value.
+    // Children first: an option without a value of its own has its text as value, and a
+    // select's choice is among its options.
     patchChildren(element, view.children);
-    patchAttrs(element, view.attrs);
+    patchAttrs(element, { ...view.attrs, ...choice(view, element) });
     patchStyle(element, view.style);
-    patchEvents(element, view.on);
+    patchEvents(element, view.on, view.owns);
     element.capture = view.capture;
     element.owns = view.owns;
     patchPaint(element, view.paint);
@@ -730,34 +737,47 @@ export function renderer<A extends Tagged>(
   }
 
   // One listener per node and event type. It looks the handler up when the event comes,
-  // so it always uses the latest view.
+  // so it always uses the latest view. A browser decides when a listener is added
+  // whether it may stop a scroll, so a scrolling event's is passive unless owned, and
+  // added again when that changes, even while the view gives no handler for it.
   function patchEvents(
     mounted: MountedElement<A>,
     on: Element<A>["on"],
+    owns: Element<A>["owns"],
   ): void {
     mounted.on = on;
-    for (const type of Object.keys(on)) {
-      if (mounted.listening.has(type)) continue;
-      mounted.listening.add(type);
-      mounted.node.addEventListener(type, (event) => {
-        // A form submits by its action alone, even when it is ignored.
-        if (type === "submit") event.preventDefault();
-        const handler = behind(mounted.node) ? undefined : mounted.on[type];
-        const action = typeof handler === "function"
-          ? handler(event as never)
-          : handler;
-        try {
-          if (action) claim(mounted, type, event);
-        } finally {
-          if (action) {
-            handled.add(event);
-            acted.add(mounted);
-            dispatch(action);
-          }
-          closeOutside(event);
-        }
-      });
+    const { node, listening } = mounted;
+    for (const type of new Set([...Object.keys(on), ...listening.keys()])) {
+      const passive = scrollEvents.has(type) && !owns?.includes(type as Owned);
+      const options: Listening = passive ? { passive } : {};
+      const last = listening.get(type);
+      if (last && last[2]?.passive === options.passive) continue;
+      const listener = last?.[1] ?? heard(mounted, type);
+      if (last) node.removeEventListener(...last);
+      listening.set(type, [type, listener, options]);
+      node.addEventListener(type, listener, options);
     }
+  }
+
+  function heard(mounted: MountedElement<A>, type: string) {
+    return (event: Event) => {
+      // A form submits by its action alone, even when it is ignored.
+      if (type === "submit") event.preventDefault();
+      const handler = behind(mounted.node) ? undefined : mounted.on[type];
+      const action = typeof handler === "function"
+        ? handler(event as never)
+        : handler;
+      try {
+        if (action) claim(mounted, type, event);
+      } finally {
+        if (action) {
+          handled.add(event);
+          acted.add(mounted);
+          dispatch(action);
+        }
+        closeOutside(event);
+      }
+    };
   }
 
   // What the element owns, it takes from the browser before the action: the pointer, on
@@ -896,6 +916,24 @@ function identityOf(view: View<Tagged>): string {
 
 function whenOf(focus: Focus | undefined): FocusWhen["when"] | undefined {
   return typeof focus === "object" ? focus.when : undefined;
+}
+
+// A select's choice is drawn as its value: the option marked `selected`, or else the
+// first, as a browser chooses. As an attribute, it is set back after a refused change.
+function choice<A extends Tagged>(
+  view: Element<A>,
+  select: MountedElement<A>,
+): Element<A>["attrs"] {
+  if (view.tag !== "select") return {};
+  // The children are drawn from the views in order, so the views tell which are options.
+  const options = select.children.filter((_, i) => {
+    const child = view.children[i]!;
+    return typeof child !== "string" && child.tag === "option";
+  }) as MountedElement<A>[];
+  const chosen = options.findLast((option) =>
+    option.attrs.selected === "selected"
+  );
+  return { value: (chosen ?? options[0])?.attrs.value ?? "" };
 }
 
 /** The element and every element below it, in document order. */

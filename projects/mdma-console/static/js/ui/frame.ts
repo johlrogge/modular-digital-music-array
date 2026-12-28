@@ -1,4 +1,4 @@
-// Copied from utsikt v0.30.0. Change it there, not here. To update, read UPDATING.md there.
+// Copied from utsikt v0.31.0. Change it there, not here. To update, read UPDATING.md there.
 // One queue for a page's frames, for its renderers and its app: measuring and autoscroll
 // go in the next frame, and a draw at the end of the frame that runs, if one does, so
 // that what a measure dispatches is drawn before the browser paints.
