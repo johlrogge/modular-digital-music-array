@@ -456,24 +456,33 @@ impl PlaybackStateMachine {
         }
     }
 
-    /// The source took the load of `item`, previewed from `before`, and then
-    /// failed its seek or play: it holds `item`, so playback goes back to what
-    /// the preview held, as at its end (#293). The failed preview was never
-    /// announced, so its end is not either; one it replaced was, so its end
-    /// is. Nothing happens if playback has moved on from `item`.
-    pub fn preview_failed(&mut self, item: &PlayRef, before: PlaybackState) -> Vec<PlaybackEffect> {
+    /// The preview of `item` failed other than by a refused load: a seek or
+    /// play after the load went through, or no telling (a timeout, a garbled
+    /// answer). Nothing is tried again. The source holds `item` as far as
+    /// playback can tell, and a load leaves it paused, so the preview stands,
+    /// paused, and is announced as such; Back goes back as ever. Nothing
+    /// happens if playback has moved on from `item`.
+    pub fn preview_failed(&mut self, item: &PlayRef) -> Vec<PlaybackEvent> {
         let Some(back_to) = self.previews(item) else {
             return vec![];
         };
-        let (resumed, mut effects) = self.go_back(back_to);
-        if let PlaybackState::Previewing { item: replaced, .. } = before {
-            effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
-                hash: replaced,
-                resumed,
+        let held = back_to.hash().map(Into::into);
+        self.state = PlaybackState::Previewing {
+            item: item.clone(),
+            transport: Transport::Paused,
+            back_to,
+        };
+        vec![
+            PlaybackEvent::PreviewStarted {
+                hash: item.clone(),
+                back_to: held,
                 deck: self.deck,
-            }));
-        }
-        effects
+            },
+            PlaybackEvent::TrackPaused {
+                hash: item.clone(),
+                deck: self.deck,
+            },
+        ]
     }
 
     /// What the preview holds, if `item` is what it previews.
@@ -2766,69 +2775,56 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // A preview that fails after its load (#293): the source holds it
+    // A preview that fails other than by a refused load: it stands, paused
     // -------------------------------------------------------------------------
 
     #[test]
-    fn a_preview_failing_after_its_load_reloads_the_held_track_and_announces_nothing() {
+    fn a_failed_preview_stands_paused_over_what_it_holds_and_is_announced() {
         for transport in [Transport::Playing, Transport::Paused] {
             let mut sm = previewing_over_a(transport);
 
-            let effects = sm.preview_failed(
-                &PlayRef::Track(hash_b()),
-                PlaybackState::track(hash_a(), transport),
-            );
+            let events = sm.preview_failed(&PlayRef::Track(hash_b()));
 
-            assert_eq!(sm.state(), &PlaybackState::track(hash_a(), transport));
             assert_eq!(
-                effects,
-                vec![PlaybackEffect::LoadAt {
-                    item: LoadItem::track(hash_a()),
-                    at: at(90_000),
-                    then: transport,
-                }],
+                sm.state(),
+                &PlaybackState::Previewing {
+                    item: PlayRef::Track(hash_b()),
+                    transport: Transport::Paused,
+                    back_to: held(hash_a(), 90_000, transport),
+                },
                 "{transport:?}"
+            );
+            assert_eq!(
+                events,
+                vec![
+                    PlaybackEvent::PreviewStarted {
+                        hash: PlayRef::Track(hash_b()),
+                        back_to: Some(hash_a().into()),
+                        deck: Deck::A,
+                    },
+                    PlaybackEvent::TrackPaused {
+                        hash: PlayRef::Track(hash_b()),
+                        deck: Deck::A,
+                    },
+                ]
             );
         }
     }
 
+    /// Back still goes back to what it held.
     #[test]
-    fn a_preview_failing_after_its_load_over_nothing_stops_and_is_idle() {
-        let mut sm = PlaybackStateMachine::new();
-        sm.preview_at(LoadItem::track(hash_b()), None, None)
-            .unwrap();
-
-        let effects = sm.preview_failed(&PlayRef::Track(hash_b()), PlaybackState::Idle);
-
-        assert_eq!(sm.state(), &PlaybackState::Idle);
-        assert_eq!(effects, vec![PlaybackEffect::StopEngine]);
-        assert_eq!(sm.session_id(), None);
-    }
-
-    /// The first preview was announced and the load cut it: it ends, and
-    /// what it held comes back.
-    #[test]
-    fn a_preview_failing_after_its_load_that_replaced_one_ends_that_one_and_goes_back() {
+    fn back_from_a_failed_preview_reloads_what_it_held() {
         let mut sm = previewing_over_a(Transport::Playing);
-        let before = sm.state().clone();
-        sm.preview_at(LoadItem::Recording(rec_id()), seen(hash_b(), 5_000), None)
-            .unwrap();
+        sm.preview_failed(&PlayRef::Track(hash_b()));
 
-        let effects = sm.preview_failed(&rec(), before);
+        let effects = sm.end_preview();
 
         assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
-        assert_eq!(
-            effects,
-            vec![
-                PlaybackEffect::LoadAt {
-                    item: LoadItem::track(hash_a()),
-                    at: at(90_000),
-                    then: Transport::Playing,
-                },
-                ended(hash_b(), Some(hash_a())),
-            ]
-        );
-        assert!(!writes_a_fact(&effects));
+        assert!(effects.contains(&PlaybackEffect::LoadAt {
+            item: LoadItem::track(hash_a()),
+            at: at(90_000),
+            then: Transport::Playing,
+        }));
     }
 
     #[test]
@@ -2840,12 +2836,12 @@ mod tests {
 
         sm.preview_refused(&PlayRef::Track(hash_b()), PlaybackState::Idle);
         assert_eq!(sm.state(), &now);
-        let effects = sm.preview_failed(&PlayRef::Track(hash_b()), PlaybackState::Idle);
-        assert_eq!((sm.state(), effects), (&now, vec![]));
+        assert_eq!(sm.preview_failed(&PlayRef::Track(hash_b())), vec![]);
+        assert_eq!(sm.state(), &now);
 
         let mut playing = PlaybackStateMachine::new();
         playing.play_queue(queued(hash_a())).unwrap();
-        assert_eq!(playing.preview_failed(&rec(), PlaybackState::Idle), vec![]);
+        assert_eq!(playing.preview_failed(&rec()), vec![]);
         assert_eq!(playing.state(), &PlaybackState::Playing { hash: hash_a() });
     }
 }
