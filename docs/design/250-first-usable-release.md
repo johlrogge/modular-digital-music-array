@@ -43,3 +43,7 @@ ADR-059 §7 already compares imports by bar phase, accepting that a beat 1 moved
 5. `seen` compares a loop's end.
 6. `H`/`L` also visit memory loops.
 7. ADR-067's `<n>o` is replaced by `v`.
+
+## Amended (Joakim, Ludwig 1507)
+
+`v` starts a selection, not a loop: moves extend it (as in Helix's select mode), Esc leaves it. A selection can be turned into a loop (`mm` a memory loop, `ma`-`mh` a hot loop); later the same selection names a phrase (slice 3, structure). So the selection is its own concept in `editorKeys.js` state and `editorLogic.js` (a span from an anchor beat to the cursor's beat), and loop saving is one action on it. Choice 2's zero-length refusal applies to turning a selection into a loop.
