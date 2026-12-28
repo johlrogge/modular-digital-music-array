@@ -23,3 +23,5 @@ Joakim (Ludwig 1484): go with the recommended options overnight; discuss these a
 11. **#295 (listen-along preloads the next track) by ear**, on a phone with listen-along on: queue two tracks, seek the playing one to about 30 s before its end; they should join with no gap and in step. Also Skip within the last 20 s (the old track stops at once) and Skip early. A recording's next part now preloads at 20 s instead of 15 s (one rule for both).
 
 12. **CLAUDE.md says "only port 5555 is exposed"**, but ROADMAP.md:35 and the gateway bind 5556 (the event bus) on all interfaces too, by design; the CLI uses it off the node. Should CLAUDE.md say "5555 and 5556"? (I didn't edit CLAUDE.md.)
+
+13. **#293/#294 on hardware need a missing file.** A refused load (the audio source can't open a track) now keeps the playing track with no cut or reload; unit and engine tests prove it, and audio and playback are deployed to stage2. Showing it on stage2 needs one blob under /music renamed for a minute and back (every library track has its blob). OK to do that on stage2 with a track of your choosing? Then #294 closes.
