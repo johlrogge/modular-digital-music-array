@@ -27,6 +27,7 @@ pub use import::{
 pub use purge::freed_text;
 pub use render::{percent, phase_word, progress_text, PhaseEta, RenderState, RenderView};
 pub use row::{
-    clock_text, length_text, recorded_text, short_id, PartRow, RecordingRow, SHORT_ID_LEN,
+    clock_text, length_text, recorded_text, recording_name, short_id, PartRow, RecordingRow,
+    SHORT_ID_LEN,
 };
 pub use text::plural;

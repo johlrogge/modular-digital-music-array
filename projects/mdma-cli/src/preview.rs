@@ -16,8 +16,9 @@ use track_formatter::short_hash;
 use crate::args::TrackArg;
 use crate::output::display_error;
 use crate::queue::resolve_for_playback;
-use crate::recording_bin::{everything, name_of};
+use crate::recording_bin::everything;
 use crate::recording_set::{resolve, RecordingIdPrefix};
+use recordings_view::recording_name;
 
 /// A recording to play as a held listen: its id from `mdma recordings list` or `bin`, or enough of its start to be unique
 #[derive(Debug, Clone, PartialEq, Eq, Arg)]
@@ -74,11 +75,11 @@ pub(crate) fn run(
             // The one rule of what can be heard, asked before anything is sent.
             recording
                 .playable()
-                .map_err(|why| eyre!("Cannot play {}: {why}", name_of(recording)))?;
+                .map_err(|why| eyre!("Cannot play {}: {why}", recording_name(recording)))?;
             playback
                 .preview_recording(Deck::A, recording.id)
                 .map_err(display_error)?;
-            Ok(format!("Playing recording {}", name_of(recording)))
+            Ok(format!("Playing recording {}", recording_name(recording)))
         }
         PreviewTarget::Back => {
             let said = match playback.end_preview(Deck::A).map_err(display_error)? {
