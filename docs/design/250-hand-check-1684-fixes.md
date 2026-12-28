@@ -11,7 +11,7 @@ The cause is `markTarget` (`logic.js:1127`).
 Fix: the deck steps from a step cursor, as the editor does.
 - `aim` holds the mark the last step went to.
 - A position within about 20 ms of a mark counts as being on it.
-- From a mark, a step goes to the next mark; from between marks, to the nearest mark in that direction.
+- From a mark, a step goes to the next mark. From between marks, forward goes to the next mark and back to the start of the previous bar or phrase, never a restart of the current one (Joakim, Ludwig 1688). The editor's `motionTarget` keeps "nearest that way" because its cursor sits on beats it chose; the deck's playhead is wherever playback is.
 - `aim` is cleared by a beat step, a pin, a track change, or the playhead leaving the span.
 
 ## F2. Editor: `dB` says "No hot cue B of yours"
