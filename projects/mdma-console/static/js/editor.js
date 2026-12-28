@@ -328,7 +328,7 @@ export function openEditor(track, returnFocus) {
     const onFail = (e) => show(data, { error: e });
     paintScroll = () => {
       const selection = selectedSpan(keys.selection, data.grid, cursorMs);
-      ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(windowOf({ viewMs, zoomSec }), span()), selection && { from_ms: selection.fromMs, to_ms: selection.toMs });
+      ov.paint({ head: fracOf(cursorMs, span()), played: 0 }, overviewRect(windowOf({ viewMs, zoomSec }), span()), selection);
       sv.paint({ cursorMs, zoomSec, playheadMs: head, viewMs, selection });
     };
     repaint = () => {

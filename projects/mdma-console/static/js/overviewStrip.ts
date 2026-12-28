@@ -18,8 +18,8 @@ import { h } from "./core.js";
 import { debounce } from "./flow.js";
 import type { Env } from "./poll.js";
 import { prepareSurface } from "./waveform.js";
-import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, paintFrame } from "./waveformDraw.js";
-import { wheelPx } from "./editorLogic.js";
+import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
+import { wheelPx } from "./wheel.js";
 // The spectrum's hold is overview.js's, shared with the editor's zoomed view (holdStrip, until S2).
 import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
@@ -165,7 +165,7 @@ export const stripView = (marks: StripMarks, draw: PictureDraw) => (s: StripStat
     marks.cues.flatMap((c) => {
       const colour = CUE_COLOUR[c.kind as keyof typeof CUE_COLOUR] ?? "";
       return [
-        ...(c.end === undefined ? [] : [v("i", { class: "tl-loop", "aria-hidden": "true", style: { "--at": pct(c.at), "--w": pct(c.end - c.at), "--cue": colour } })]),
+        ...(c.end === undefined ? [] : [v("i", { class: "tl-loop", "aria-hidden": "true", style: { "--at": pct(c.at), "--w": pct(c.end - c.at), "--cue": LOOP_FILL } })]),
         v("i", { class: "tl-cue tl-cue-" + (c.top ? "top" : "bottom"), "aria-hidden": "true", "data-text": c.text, style: { "--at": pct(c.at), "--cue": colour } }),
       ];
     }),
@@ -208,7 +208,7 @@ export interface StripOptions {
  * Build the strip. Returns { el, start, paint, setProfile, profile, stop }: put `el` on the page, then call
  * start(), and paint({ head, played }, visible, selected) on every tick: `head` is where the head line goes and `played`
  * how much of the strip is dimmed (a playhead passes both; a cursor only the head), both 0..1; `visible` (the zoomed
- * view's window) and `selected` (the editor's selection, either way round) are { from_ms, to_ms } or omitted.
+ * view's window) is { from_ms, to_ms } or omitted, and `selected` (the editor's selection, editorLogic selectionSpan) { fromMs, toMs } or omitted.
  */
 export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const el = h("div") as HTMLElement;
@@ -217,7 +217,7 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const span = o.span();
   const marks: StripMarks = {
     phrases: o.phrases_ms.map((ms) => fracOf(ms, span)),
-    cues: o.cues.map((c) => ({ at: fracOf(c.at_ms, span), ...(c.end_ms === undefined ? {} : { end: fracOf(c.end_ms, span) }), kind: c.kind, text: cueText(c), top: cueOnTop(c) })),
+    cues: o.cues.map((c) => ({ at: fracOf(c.at_ms, span), ...(isLoop(c) ? { end: fracOf(c.end_ms, span) } : {}), kind: c.kind, text: cueText(c), top: cueOnTop(c) })),
     title: o.title,
     waveform: !!meta,
   };
@@ -258,9 +258,9 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
       // utsikt's views take no wheel, so the strip hears it on its own element. Ctrl+wheel (a pinch) is left to bubble: the editor zooms with it.
       if (o.onScroll) el.addEventListener("wheel", onWheel, { passive: false });
     },
-    paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null, selected: { from_ms: number; to_ms: number } | null = null) {
-      const frac = (span: { from_ms: number; to_ms: number } | null) => span && { from: fracOf(Math.min(span.from_ms, span.to_ms), o.span()), to: fracOf(Math.max(span.from_ms, span.to_ms), o.span()) };
-      root?.dispatch({ type: "at", head, played, window: frac(visible), selection: frac(selected) });
+    paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null, selected: { fromMs: number; toMs: number } | null = null) {
+      const frac = (fromMs: number, toMs: number) => ({ from: fracOf(fromMs, o.span()), to: fracOf(toMs, o.span()) });
+      root?.dispatch({ type: "at", head, played, window: visible && frac(visible.from_ms, visible.to_ms), selection: selected && frac(selected.fromMs, selected.toMs) });
     },
     setProfile(p: Profile) {
       profile = p;

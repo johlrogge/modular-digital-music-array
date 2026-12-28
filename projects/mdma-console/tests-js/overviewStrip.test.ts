@@ -13,6 +13,7 @@ const doc = new Browser();
 install(doc);
 const { overview, stripInitial, stripUpdate } = await import("../static/js/overviewStrip.ts");
 const { RESIZE_MS } = await import("../static/js/overview.js");
+const { LOOP_FILL } = await import("../static/js/waveformDraw.js");
 
 const PROFILES = { active: "rgb", profiles: [{ id: "rgb" }, { id: "blue" }] } as unknown as WaveformProfiles;
 const RGB = PROFILES.profiles[0]!;
@@ -181,16 +182,16 @@ Deno.test("a loop is a band from its start to its end_ms in the loop colour, wit
   const { bar } = strip(SPEC, 2, false, loops);
   const marks = bar().querySelectorAll(".tl-loop, .tl-cue").map((i) => [i.getAttribute("class"), i.style.getPropertyValue("--at"), i.style.getPropertyValue("--w"), i.style.getPropertyValue("--cue"), i.getAttribute("data-text")]);
   assertEquals(marks, [
-    ["tl-loop", "25%", "25%", "#3ddc97", null],
+    ["tl-loop", "25%", "25%", LOOP_FILL, null],
     ["tl-cue tl-cue-top", "25%", "", "#3ddc97", "B"],
-    ["tl-loop", "75%", "25%", "#3ddc97", null],
+    ["tl-loop", "75%", "25%", LOOP_FILL, null],
     ["tl-cue tl-cue-bottom", "75%", "", "#3ddc97", "L"],
   ]);
 });
 
 Deno.test("the editor's selection is a span along the strip while one is given, under the window and the head", () => {
   const { ov, bar } = strip();
-  ov.paint({ head: 0.5, played: 0 }, { from_ms: 60_000, to_ms: 120_000 }, { from_ms: 120_000, to_ms: 60_000 }); // either way round
+  ov.paint({ head: 0.5, played: 0 }, { from_ms: 60_000, to_ms: 120_000 }, { fromMs: 60_000, toMs: 120_000 }); // as editorLogic selectionSpan orders it
   doc.tick();
   const shown = bar().querySelectorAll("i").slice(-3).map((i) => [i.getAttribute("class"), i.style.getPropertyValue("--at"), i.style.getPropertyValue("--w")]);
   ov.paint({ head: 0.5, played: 0 }, null, null);

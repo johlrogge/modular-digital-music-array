@@ -4,7 +4,8 @@ import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 import { EMPTY_LOOP, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
-import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelPx, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
+import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
+import { wheelPx } from "../static/js/wheel.js";
 import { cueOnTop, cueText, hotCueLetter } from "../static/js/waveformDraw.js";
 
 function eq(actual, expected) {

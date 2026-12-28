@@ -10,7 +10,8 @@
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
-import { cueOnTop, cueText, hotCueLetter } from "./waveformDraw.js";
+import { cueOnTop, cueText, isHotLoop, isLoop } from "./waveformDraw.js";
+import { wheelPx } from "./wheel.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -145,8 +146,6 @@ export function zoomBy(zoom, dir) {
   return ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, at))];
 }
 
-const WHEEL_LINE_PX = 16; // css px a wheel "line" is worth (deltaMode 1)
-
 /** How long (ms) the wheel must be quiet for a scroll to be over: the next event starts from what the view shows again. */
 export const WHEEL_IDLE_MS = 150;
 
@@ -171,20 +170,10 @@ export function wheelStep(state, event) {
  * Where the cursor goes when the wheel or trackpad scrolls: `cursorMs` moved by the scroll's pixels at the zoom (a view
  * `widthPx` wide shows `zoomSec` seconds), within the track. Vertical and horizontal deltas both scroll time (the larger
  * axis counts, so a diagonal swipe does not add up; Shift+wheel arrives as a horizontal delta); a line delta counts
- * `WHEEL_LINE_PX` and a page delta the view's width. No snapping: it is a scroll, not a beat step.
+ * wheel.js `WHEEL_LINE_PX` and a page delta the view's width (wheelPx). No snapping: it is a scroll, not a beat step.
  * @param {{ deltaX: number, deltaY: number, deltaMode: number }} wheel @param {number} cursorMs @param {number} zoomSec @param {number} widthPx @param {number} durationMs
  */
 export const wheelTarget = (wheel, cursorMs, zoomSec, widthPx, durationMs) => scrubTarget(cursorMs, wheelPx(wheel, widthPx), zoomSec, widthPx, durationMs);
-
-/**
- * How far (css px) a wheel or trackpad event scrolls something `widthPx` wide: the larger axis (a diagonal swipe does not add up),
- * a line delta `WHEEL_LINE_PX` and a page delta the width. The one reading of a wheel's deltas: the zoomed view, the overview strip and a pinch.
- * @param {{ deltaX: number, deltaY: number, deltaMode: number }} wheel @param {number} widthPx
- */
-export function wheelPx({ deltaX, deltaY, deltaMode }, widthPx) {
-  const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
-  return delta * (deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? widthPx : 1);
-}
 
 /**
  * How far (css px of Ctrl+wheel) a pinch goes for one zoom step. A trackpad pinch arrives as a Ctrl+wheel whose deltaY is about
@@ -305,7 +294,7 @@ export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fro
 
 
 /** The memory cues' and memory loops' times (a loop without a pad), in time order: the ones a CDJ's memory prev/next walks (hot cues and hot loops are not). @param {Cue[]} cues */
-export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory" || (c.kind === "loop" && hotCueLetter(c.index) === null)).map((c) => c.at_ms).sort((a, b) => a - b);
+export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory" || (c.kind === "loop" && !isHotLoop(c))).map((c) => c.at_ms).sort((a, b) => a - b);
 
 const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phrase: "phrases_ms" });
 
@@ -539,6 +528,7 @@ const slotIndex = (letter) => letter.charCodeAt(0) - 65;
  * op "memory"; either with a `loop` ({ fromMs, toMs }, a selection: editorKeys) saves a loop, from `at_ms` its start to `to_ms` its end, `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
  * with 409 when they are no longer what shows. Null when the effect is no edit.
  * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
+ * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | null}
  */
 export function editRequest(effect, { grid, cues }, cursorMs) {
   const loop = effect?.loop;
@@ -618,7 +608,7 @@ export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs:
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),
     cues: cues.flatMap((c) => {
-      const span = typeof c.end_ms === "number" ? spanPlaced(c.at_ms, c.end_ms, win, scroll) : null; // a loop is there while any of it is
+      const span = isLoop(c) ? spanPlaced(c.at_ms, c.end_ms, win, scroll) : null; // a loop is there while any of it is
       if (!span && !placed(c.at_ms, win, scroll)) return [];
       const cue = { x: scroll.at(c.at_ms), kind: c.kind, text: cueText(c), top: cueOnTop(c) };
       return [span ? { ...cue, span } : cue];
