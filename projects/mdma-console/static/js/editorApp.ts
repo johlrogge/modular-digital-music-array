@@ -6,8 +6,8 @@
 //
 // What it holds: the load (`loading | failed | ready`; ready holds the timeline as the edits left it, the spectrum, the
 // profile, the cursor, the view's centre and where '' goes back to), the keys (editorKeys.js), the zoom, the click, the
-// preview (`none`; `asked`, a start sent; `ours`, the node said it plays the editor's start; `pending`, a Space request
-// out), the edits (`inFlight`, `queued` with the cursor each was pressed at, `heard`: one that a click would hear went
+// preview (whose it is: `none`, `asked` (a start sent) or `ours` (the node said it plays the editor's start); and
+// `pending`, a Space request out, which any of the three may have), the edits (`inFlight`, `queued` with the cursor each was pressed at, `heard`: one that a click would hear went
 // through), the playhead as last drawn (editorLogic smoothPlayhead, one frame at a time), and the player as the store
 // last said (`PlayerNow`, told on every player event). What the node and the player say comes in as actions: the update
 // reads no page.
@@ -17,21 +17,23 @@
 // after it (a 409 shows the node's grid).
 import type { Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
-import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOf, pendingText } from "./editorKeys.js";
+import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOfMode, pendingText } from "./editorKeys.js";
 import {
   afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
 import { clockText } from "./format.js";
 import { motionTarget } from "./logic.js";
-import { fracOf, spanMs } from "./waveformDraw.js";
-import { colourLegendView, profileSelect, waveformNote } from "./waveformParts.js";
+import { fracOf } from "./waveformDraw.js";
+import { pickedProfile, spanOf, waveformRow } from "./waveformParts.js";
 import type { Spec } from "./overviewStrip.js";
 import type { ZoomView } from "./zoomedView.js";
 import type { ApiCue, ApiGrid, ApiTimeline, WaveformProfile } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
 type KeyState = ReturnType<typeof initialKeys>;
+/** Which keymap shows (editorKeys.js keymapMode). */
+type KeyMode = ReturnType<typeof keymapMode>;
 /** A key as editorKeys.js keyOf reads it. */
 export type KeyPress = Parameters<typeof editorKey>[1];
 /** What a key does (editorKeys.js editorKey's effect). */
@@ -49,6 +51,13 @@ export interface PlayerNow {
 
 /** The timeline as the editor shows it: the node's, with the grid and cues the last edit left. */
 export type Shown = Pick<ApiTimeline, "duration_ms" | "grid" | "cues">;
+
+/** The preview: whose it is (none; a start the editor `asked` for; `ours`, the node said it plays it), and whether a Space request is out. */
+export interface Preview {
+  readonly own: "none" | "asked" | "ours";
+  /** A Space request (start, pause or resume) is out: another Space does nothing meanwhile. */
+  readonly pending: boolean;
+}
 
 export interface Ready {
   readonly timeline: Shown;
@@ -76,12 +85,9 @@ export interface EdState {
   readonly zoomSec: number;
   /** The metronome: the previews the editor starts tick along the grid (c). */
   readonly click: boolean;
-  readonly preview: "none" | "asked" | "ours";
-  /** A Space request (start, pause or resume) is out: another Space does nothing meanwhile. */
-  readonly pending: boolean;
+  readonly preview: Preview;
   readonly edits: { readonly inFlight: Edit | null; readonly queued: readonly Edit[]; readonly heard: boolean };
-  /** The preview's playhead as last drawn (null: none), its smoothing, and when its last frame ran. */
-  readonly head: number | null;
+  /** The preview's playhead as last drawn (`shown`; null: none), and when its last frame ran. */
   readonly smooth: { readonly shown: number; readonly target: number } | null;
   readonly lastFrame: number | null;
   /** A frame is asked for. */
@@ -168,51 +174,56 @@ export interface StripPaint {
 export interface FootState {
   readonly spec: Spec | null;
   readonly profile: Profile | null;
-  readonly keys: KeyState;
+  readonly mode: KeyMode;
 }
 
 export function edInitial(hash: string, title: string, zoomSec: number, player: PlayerNow): Step<EdState, EdEffect> {
   return {
-    state: { hash, title, load: "loading", keys: initialKeys(), zoomSec, click: false, preview: "none", pending: false, edits: { inFlight: null, queued: [], heard: false }, head: null, smooth: null, lastFrame: null, waking: false, pinch: NO_PINCH, player, closed: false },
+    state: { hash, title, load: "loading", keys: initialKeys(), zoomSec, click: false, preview: { own: "none", pending: false }, edits: { inFlight: null, queued: [], heard: false }, smooth: null, lastFrame: null, waking: false, pinch: NO_PINCH, player, closed: false },
     effects: [{ type: "load" }],
   };
 }
 
 const readyOf = (s: EdState): Ready | null => (typeof s.load === "object" ? s.load : null);
-/** The one duration (ms) of the waveform, the lines and a click (waveformDraw.js spanMs). */
-export const spanOf = (r: Ready): number => spanMs((r.spec.meta ?? null) as Parameters<typeof spanMs>[0], r.timeline.duration_ms ?? 0);
+/** The one duration (ms) of the waveform, the lines and a click (waveformParts.ts spanOf). */
+const spanAt = (r: Ready): number => spanOf(r.spec, r.timeline);
 const selectionOf = (s: EdState, r: Ready) => selectedSpan(s.keys.selection, r.timeline.grid, r.cursorMs);
-const mine = (s: EdState) => s.preview !== "none";
+const mine = (s: EdState) => s.preview.own !== "none";
+/** The preview's playhead as last drawn; null: none. */
+const headOf = (s: EdState): number | null => s.smooth?.shown ?? null;
+/** The preview with `own` and/or `pending` changed. */
+const previewed = (s: EdState, change: Partial<Preview>): EdState => ({ ...s, preview: { ...s.preview, ...change } });
+const decided = (s: EdState, event: "toggle" | "close") => previewDecision({ mine: mine(s), previewing: s.player.previewing, paused: s.player.paused, pending: s.preview.pending }, event);
 
 /** What the zoomed view shows of the state. */
-const zoomOf = (s: EdState, r: Ready): ZoomView => ({ cursorMs: r.cursorMs, zoomSec: s.zoomSec, playheadMs: s.head, viewMs: r.viewMs, selection: selectionOf(s, r) });
+const zoomOf = (s: EdState, r: Ready): ZoomView => ({ cursorMs: r.cursorMs, zoomSec: s.zoomSec, playheadMs: headOf(s), viewMs: r.viewMs, selection: selectionOf(s, r) });
 
 export const footOf = (s: EdState): FootState => {
   const r = readyOf(s);
-  return { spec: r ? r.spec : null, profile: r ? r.profile : null, keys: s.keys };
+  return { spec: r ? r.spec : null, profile: r ? r.profile : null, mode: keymapMode(s.keys) };
 };
 
 /** Whether the views' paint changed: the cursor, the view's centre, the zoom, the playhead, the selection or the grid under it. */
 function painted(was: EdState, now: EdState): boolean {
   const [a, b] = [readyOf(was), readyOf(now)];
   if (!b) return false;
-  return !a || a.cursorMs !== b.cursorMs || a.viewMs !== b.viewMs || a.timeline !== b.timeline || was.zoomSec !== now.zoomSec || was.head !== now.head || was.keys.selection !== now.keys.selection;
+  return !a || a.cursorMs !== b.cursorMs || a.viewMs !== b.viewMs || a.timeline !== b.timeline || was.zoomSec !== now.zoomSec || headOf(was) !== headOf(now) || was.keys.selection !== now.keys.selection;
 }
 
 /** The foot's draw changed: the spectrum, the profile, or the keymap's mode. */
 const footChanged = (was: EdState, now: EdState): boolean => {
   const [a, b] = [footOf(was), footOf(now)];
-  return a.spec !== b.spec || a.profile !== b.profile || keymapMode(a.keys) !== keymapMode(b.keys);
+  return a.spec !== b.spec || a.profile !== b.profile || a.mode !== b.mode;
 };
 
-/** A step, with the paint and the foot when what they show changed (after the step's own effects: a mount comes first). */
+/** A step, with the paint when what it shows changed or the views were mounted anew, and the foot when what it shows changed (after the step's own effects: a mount comes first). */
 function finish(was: EdState, step: Step<EdState, EdEffect>): Step<EdState, EdEffect> {
   const s = step.state;
   const r = readyOf(s);
   if (s.closed) return step;
   const extra: EdEffect[] = [];
-  if (r && painted(was, s)) {
-    const span = spanOf(r);
+  if (r && (painted(was, s) || step.effects.some((e) => e.type === "views"))) {
+    const span = spanAt(r);
     extra.push({ type: "paint", strip: { head: fracOf(r.cursorMs, span), window: overviewRect(windowOf({ viewMs: r.viewMs, zoomSec: s.zoomSec }), span), selection: selectionOf(s, r) }, zoom: zoomOf(s, r) });
   }
   if (footChanged(was, s)) extra.push({ type: "foot", foot: footOf(s) });
@@ -234,7 +245,7 @@ function jump(s: EdState, r: Ready, ms: number): Step<EdState, EdEffect> {
 }
 
 /** Start (or restart) the preview at the cursor, with the click when it is on: the editor's from now until the node says otherwise. */
-const start = (s: EdState, r: Ready, space: boolean): Step<EdState, EdEffect> => ({ state: { ...s, preview: "asked", pending: s.pending || space }, effects: [{ type: "start", fromMs: r.cursorMs, click: s.click, space }] });
+const start = (s: EdState, r: Ready, space: boolean): Step<EdState, EdEffect> => ({ state: previewed(s, { own: "asked", pending: s.preview.pending || space }), effects: [{ type: "start", fromMs: r.cursorMs, click: s.click, space }] });
 
 /** Send `edit` against what is shown now (the edit before it answered), or go on to the next when it is none. */
 function send(s: EdState, r: Ready, edit: Edit, queued: readonly Edit[]): Step<EdState, EdEffect> {
@@ -258,16 +269,16 @@ function next(s: EdState): Step<EdState, EdEffect> {
 
 /** Space: start, pause or resume the preview (editorLogic previewDecision). */
 function space(s: EdState, r: Ready): Step<EdState, EdEffect> {
-  const todo = previewDecision({ mine: mine(s), previewing: s.player.previewing, paused: s.player.paused, pending: s.pending }, "toggle");
+  const todo = decided(s, "toggle");
   if (todo === "start") return start(s, r, true);
-  if (todo === "pause" || todo === "resume") return { state: { ...s, pending: true }, effects: [{ type: todo }] };
+  if (todo === "pause" || todo === "resume") return { state: previewed(s, { pending: true }), effects: [{ type: todo }] };
   return none(s);
 }
 
 /** Leave: the editor's own preview stops (never one started elsewhere), and the shell closes it. */
 function leave(s: EdState, follow: boolean, hold: boolean): Step<EdState, EdEffect> {
-  const stop = previewDecision({ mine: mine(s), previewing: s.player.previewing, paused: s.player.paused, pending: s.pending }, "close") === "stop";
-  return { state: { ...s, preview: "none", closed: true }, effects: [...(stop ? [{ type: "back" } as const] : []), { type: "close", follow, hold }] };
+  const stop = decided(s, "close") === "stop";
+  return { state: { ...previewed(s, { own: "none" }), closed: true }, effects: [...(stop ? [{ type: "back" } as const] : []), { type: "close", follow, hold }] };
 }
 
 const zoomed = (s: EdState, steps: number): Step<EdState, EdEffect> => {
@@ -330,7 +341,7 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
     case "close":
       return leave(s, a.follow, false);
     case "pick":
-      return r ? jump(s, r, a.frac * spanOf(r)) : none(s);
+      return r ? jump(s, r, a.frac * spanAt(r)) : none(s);
     case "jump":
       return r ? jump(s, r, a.ms) : none(s);
     case "scroll":
@@ -341,8 +352,8 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
       return { state: withReady(s, ready), effects: [{ type: "views", ready, view: zoomOf(s, ready) }] };
     }
     case "profile": {
-      const profile = r?.spec.profiles?.profiles.find((p) => p.id === a.id);
-      return !r || !profile || profile === r.profile ? none(s) : { state: withReady(s, { ...r, profile }), effects: [{ type: "profile", profile }] };
+      const profile = r && pickedProfile(r.spec, a.id, r.profile);
+      return !r || !profile ? none(s) : { state: withReady(s, { ...r, profile }), effects: [{ type: "profile", profile }] };
     }
     case "pinch": {
       const out = pinchStep(s.pinch, { type: "wheel", deltaY: a.deltaY, deltaMode: a.deltaMode, widthPx: a.widthPx });
@@ -360,27 +371,27 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
       const head = smooth && smooth.shown;
       const more = smooth !== null && (moved || Math.abs(smooth.shown - (a.target ?? 0)) > SETTLED_MS);
       const load = r ? { ...r, viewMs: followPlayhead(r.viewMs, head, head !== null && !a.paused) } : s.load;
-      const next = { ...s, load, smooth, head, lastFrame: more ? a.t : null, waking: more };
+      const next = { ...s, load, smooth, lastFrame: more ? a.t : null, waking: more };
       return { state: next, effects: more ? [{ type: "wake" }] : [] };
     }
     case "progress":
-      return s.head !== null || a.target !== null ? wake(s) : none(s); // nothing to draw when this track is not previewing
+      return headOf(s) !== null || a.target !== null ? wake(s) : none(s); // nothing to draw when this track is not previewing
     case "player":
       // A preview the node said was ours that is no longer there (it ended by itself) is no longer the editor's.
-      return wake({ ...s, player: a.player, preview: s.preview === "ours" && !a.player.previewing ? "none" : s.preview });
+      return wake(previewed({ ...s, player: a.player }, { own: s.preview.own === "ours" && !a.player.previewing ? "none" : s.preview.own }));
     case "started": {
       // Ours only while the node says it plays: refused, replaced or already over, a later stop is not ours to send.
       const ours = afterStart({ mine: mine(s), ok: a.ok, previewing: s.player.previewing });
-      return none({ ...s, preview: ours.mine ? "ours" : "none", pending: a.space ? false : s.pending });
+      return none(previewed(s, { own: ours.mine ? "ours" : "none", pending: a.space ? false : s.preview.pending }));
     }
     case "paused": {
-      const was = { ...s, pending: false };
+      const was = previewed(s, { pending: false });
       if (!r) return none(was);
       const { cursorMs, back } = afterPause({ cursorMs: r.cursorMs, back: r.back }, a.player, s.hash);
       return none(withReady(was, { ...r, cursorMs, back, viewMs: cursorMs })); // paused where the view was
     }
     case "resumed":
-      return none({ ...s, pending: false });
+      return none(previewed(s, { pending: false }));
     case "sent": {
       const edit = s.edits.inFlight;
       if (!edit) return none(s);
@@ -414,7 +425,7 @@ function statusText(s: EdState): string {
 /** The head, the help and what the load says. */
 export function edView(s: EdState): View<EdAction>[] {
   const r = readyOf(s);
-  const span = r ? spanOf(r) : 0;
+  const span = r ? spanAt(r) : 0;
   return [
     v(
       "header",
@@ -440,14 +451,14 @@ export type FootEffect = { readonly type: "pick"; readonly id: string };
 export function footUpdate(s: FootState, a: FootAction): Step<FootState, FootEffect> {
   if (a.type === "pick") return { state: s, effects: [{ type: "pick", id: a.id }] };
   const f = a.foot;
-  return { state: f.spec === s.spec && f.profile === s.profile && keymapMode(f.keys) === keymapMode(s.keys) ? s : f, effects: [] };
+  return { state: f.spec === s.spec && f.profile === s.profile && f.mode === s.mode ? s : f, effects: [] };
 }
 
 const fv = viewsOf<FootAction>();
 
 /** The keymap of the keys' mode (editorKeys.js keymapOf), from the same KEYMAP as the help. */
-function keymapView(keys: KeyState): View<FootAction> {
-  const { mode, groups } = keymapOf(keys);
+function keymapView(shown: KeyMode): View<FootAction> {
+  const { mode, groups } = keymapOfMode(shown);
   return fv(
     "div",
     { class: "ed-keymap", role: "group", "aria-labelledby": "ed-km-title", "data-mode": mode },
@@ -458,7 +469,5 @@ function keymapView(keys: KeyState): View<FootAction> {
 
 /** Under the views: the profile select and colour legend of a waveform, or what is the matter with it; then the keymap. */
 export function footView(s: FootState): View<FootAction>[] {
-  const spec = s.spec;
-  const row = !spec ? [] : spec.meta && spec.profiles && s.profile ? [profileSelect<FootAction>(spec.profiles, s.profile, (id) => ({ type: "pick", id })), colourLegendView<FootAction>(s.profile)] : waveformNote<FootAction>(spec, undefined, null);
-  return [...(row.length ? [fv("div", { class: "tl-wf-row" }, row)] : []), keymapView(s.keys)];
+  return [...(s.spec ? waveformRow<FootAction>(s.spec, s.profile, (id) => ({ type: "pick", id }), { legend: true }) : []), keymapView(s.mode)];
 }

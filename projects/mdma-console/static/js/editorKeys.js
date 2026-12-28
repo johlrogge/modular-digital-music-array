@@ -65,14 +65,19 @@ const CAPITAL_SLOT = new RegExp(`^[${SLOT_RANGE.toUpperCase()}]$`);
 export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
 
 /**
- * What the keymap under the editor shows for a key state, from KEYMAP: groups of { keys, label } in the table's order.
+ * What the keymap under the editor shows for a key state, from KEYMAP: groups of { keys, label } in the table's order
+ * (keymapOfMode for the state's mode). @param {KeyState} state
+ */
+export const keymapOf = (state) => keymapOfMode(keymapMode(state));
+
+/**
+ * What the keymap shows in `mode`: groups of { keys, label } in the table's order.
  * Normal mode: every row outside grid mode. Grid mode (T or t): the grid-mode keys, and every other row whose key grid
  * mode does not take over (GRID_EFFECTS), since those still work. After ' or m: the letters that finish it. Esc shows in every mode.
- * @param {KeyState} state
+ * @param {"normal" | "grid" | "'" | "m" | "d"} mode
  * @returns {{ mode: "normal" | "grid" | "'" | "m" | "d", groups: { name: string, items: { keys: string, label: string }[] }[] }}
  */
-export function keymapOf(state) {
-  const mode = keymapMode(state);
+export function keymapOfMode(mode) {
   const item = (/** @type {typeof KEYMAP[number]} */ r) => ({ keys: r.mode ? r.keys.join("/") : (r.label ?? r.keys.join("/")), label: r.short });
   const shortOf = (/** @type {(r: typeof KEYMAP[number]) => boolean} */ is) => /** @type {typeof KEYMAP[number]} */ (KEYMAP.find(is)).short;
   /** @param {{ name: string, items: { keys: string, label: string }[] }[]} groups */

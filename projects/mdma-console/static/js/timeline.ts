@@ -32,8 +32,8 @@ import { browserEnv } from "./poll.js";
 import type { WaveformWorld } from "./waveformRoot.js";
 import { browserStorage, pref } from "./storage.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
-import { chosenProfile, fracOf, nextRecheck, outcomeOf, rememberProfile, spanMs } from "./waveformDraw.js";
-import { type ComputeState, profileSelect, waveformNote } from "./waveformParts.js";
+import { fracOf, nextRecheck, outcomeOf } from "./waveformDraw.js";
+import { type ComputeState, pickedProfile, profileOf, showProfile, spanOf, waveformRow } from "./waveformParts.js";
 import { disabledWhen } from "./listViews.js";
 import type { ApiCue, ApiTimeline, ApiTrack, WaveformProfile } from "../../types/api.d.ts";
 
@@ -233,8 +233,8 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
     case "key":
       return l ? keyed(s, l, a) : same;
     case "profile": {
-      const profile = l?.spec.profiles?.profiles.find((p) => p.id === a.id);
-      return !profile || profile === s.profile ? same : { state: { ...s, profile }, effects: [{ type: "profile", profile }] };
+      const profile = l && pickedProfile(l.spec, a.id, s.profile);
+      return !profile ? same : { state: { ...s, profile }, effects: [{ type: "profile", profile }] };
     }
     case "compute":
       return s.asking || !l ? same : { state: { ...s, asking: true }, effects: [{ type: "compute", hash: s.hash }] };
@@ -277,8 +277,8 @@ export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }
 /** How long the track is: the player's duration (`dur`, 0 when it can't say) or the timeline's. */
 const totalOf = (l: Loaded, dur: number): number => dur || l.data.duration_ms || 0;
 
-/** The one duration (ms) of the waveform, the phrase lines, the cues, the pins and seeking (waveformDraw.js spanMs). */
-export const spanOf = (l: Loaded, dur: number): number => spanMs((l.spec.meta ?? null) as Parameters<typeof spanMs>[0], totalOf(l, dur));
+/** The one duration (ms) of the waveform, the phrase lines, the cues, the pins and seeking (waveformParts.ts spanOf). */
+const spanOfLoaded = (l: Loaded, dur: number): number => spanOf(l.spec, l.data, dur);
 
 const v = viewsOf<TlAction>();
 
@@ -311,10 +311,9 @@ export function tlView(s: TlState): View<TlAction>[] {
   if (s.load === "loading") return [];
   if (s.load === "failed") return [v("span", { class: "kicker" }, "Timeline unavailable")];
   const { data, spec } = s.load;
-  const row = spec.meta && spec.profiles && s.profile ? [profileSelect<TlAction>(spec.profiles, s.profile, (id) => ({ type: "profile", id }))] : waveformNote<TlAction>(spec, s.compute, { type: "compute" }, s.asking);
   return [
-    pinsView(data.cues, spanOf(s.load, s.dur)),
-    ...(row.length ? [v("div", { key: "wf", class: "tl-wf-row" }, row)] : []),
+    pinsView(data.cues, spanOfLoaded(s.load, s.dur)),
+    ...waveformRow<TlAction>(spec, s.profile, (id) => ({ type: "profile", id }), { state: s.compute, compute: { type: "compute" }, asking: s.asking }),
     controlsView(s, !!data.grid, totalOf(s.load, s.dur)),
   ];
 }
@@ -349,8 +348,6 @@ async function computed(hash: string): Promise<ComputeState | null> {
   return state;
 }
 
-/** The profile a spectrum is shown with: the one this browser chose (waveformDraw.js chosenProfile); null without one. */
-const profileOf = (spec: Spec): Profile | null => (spec.meta && spec.profiles ? chosenProfile(spec.profiles) : null);
 
 /** The deck's timeline shown, to which the preview keys go. One deck at a time (the workbench's). */
 let keysTo: { readonly dispatch: Dispatch<TlAction>; readonly loaded: () => boolean } | null = null;
@@ -396,7 +393,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
       }
       if (!loaded) return;
       const { data, spec } = loaded;
-      span = () => spanOf(loaded, dur);
+      span = () => spanOfLoaded(loaded, dur);
       strip = overview({
         phrases_ms: phrasesOf(data),
         cues: data.cues.filter((c) => c.kind !== "hot"), // the hot cues are the pins
@@ -435,8 +432,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
         case "step":
           return stepPref.write(String(e.n)); // without storage the choice lasts until the page reloads
         case "profile":
-          rememberProfile(e.profile.id);
-          return strip?.setProfile(e.profile);
+          return showProfile(e.profile, strip);
         case "compute":
           return void computed(e.hash).then((state) => act({ type: "computed", state }));
         case "wait": {

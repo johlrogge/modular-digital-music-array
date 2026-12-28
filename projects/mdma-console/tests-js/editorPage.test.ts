@@ -390,6 +390,51 @@ test("closing leaves a preview started elsewhere playing, and a move does not se
   assertEquals(node.posts(), []);
 });
 
+test("a refused edit says the node's words: a loop of no beats (422 empty_loop)", async () => {
+  node.answers[CUE_POST] = { status: 422, body: { error: "empty", reason: "empty_loop" } };
+  await open();
+  typed("mm");
+  await drawn();
+  assertEquals([posts(path(A, "cue")).length, toastText()], [1, "A loop needs at least one beat"]);
+});
+
+test("a hot cue set in the editor is the timeline the deck shows after Esc, without asking the node again", async () => {
+  const cue = { at_ms: 0, kind: "hot", label: null, index: 0 };
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [cue] } };
+  await nodeSays("playing", A); // a preview from a list: the deck keeps its timeline
+  await open();
+  typed("ma");
+  await drawn();
+  press("Escape");
+  const kept = await timeline.loadTimeline(ALPHA);
+  assertEquals([kept.data.cues, node.sent.filter((s) => s.path === path(A, "timeline")).length], [[cue], 1]);
+});
+
+test("an edit heard while the editor's preview plays with the click on starts it again from the cursor", async () => {
+  node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", A, 0) };
+  await open();
+  typed("c");
+  press(" ");
+  await drawn();
+  typed("Tl");
+  await drawn();
+  node.release(GRID_POST);
+  await drawn();
+  assertEquals(posts("/api/preview"), [{ hash: A, from_ms: 0, click: true }, { hash: A, from_ms: 0, click: true }]);
+});
+
+test("a refused start is not the editor's: the next Space asks again, and closing stops nothing", async () => {
+  node.answers["POST /api/preview"] = { status: 409, body: { error: "busy" } };
+  await open();
+  press(" ");
+  await drawn();
+  press(" ");
+  await drawn();
+  press("Escape");
+  await drawn();
+  assertEquals(node.posts().map((s) => s.path), ["/api/preview", "/api/preview"]);
+});
+
 test("c is refused without a beat grid; with one it turns the click on, in the next preview", async () => {
   node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", N, 0) };
   await open(track(N, "No grid"));
@@ -440,6 +485,20 @@ test("an edit keeps both views on the page, and the overview shows the cue it se
   typed("ma");
   await drawn();
   assertEquals([!!canvas, ed.querySelector(".ed-canvas") === canvas, !!bar, ed.querySelector(".tl-bar") === bar, before, cues()], [true, true, true, true, [], ["A"]]);
+});
+
+test("a waveform tile that fails shows the views again without the waveform, the cursor, window and selection still drawn", async () => {
+  const ed = await open(track(W, "Waved", SPECTRUM));
+  typed("vK"); // the cursor at 2 s, a bar selected
+  const canvas = ed.querySelector(".ed-overview .tl-bar canvas")!;
+  doc.resize(canvas, { width: 400, height: 160 }); // the strip renders at its size: its tiles are offline
+  await drawn();
+  const bar = ed.querySelector(".ed-overview .tl-bar")!;
+  const at = (cls: string) => bar.querySelector("." + cls)?.style.getPropertyValue("--at") ?? null;
+  assertEquals(
+    [bar.getAttribute("class"), ed.querySelector(".tl-wf-row")!.textContent.startsWith("Waveform unavailable"), at("tl-head"), at("tl-win") !== null, at("tl-sel"), ed.querySelectorAll(".ed-overview .tl-bar").length],
+    ["tl-bar", true, (2_000 / 240_000) * 100 + "%", true, "0%", 1],
+  );
 });
 
 test("a track with a waveform shows the profile picker and the legend; a pick is kept and both follow it", async () => {

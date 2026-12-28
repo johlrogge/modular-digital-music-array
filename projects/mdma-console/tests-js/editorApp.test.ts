@@ -83,20 +83,20 @@ Deno.test("a grid edit heard while the editor's preview plays with the click on 
   const clicking = run(loaded(TIMELINE, PLAYING), key("c")).s; // c with a preview playing: restarted with the click
   const ours = run(clicking, { type: "started", ok: true, space: false }).s;
   const nudged = run(ours, ...keys("Tl"), { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [] } } });
-  assertEquals([ours.click, ours.preview, nudged.last.find((e) => e.type === "start")], [true, "ours", { type: "start", fromMs: 0, click: true, space: false }]);
+  assertEquals([ours.click, ours.preview.own, nudged.last.find((e) => e.type === "start")], [true, "ours", { type: "start", fromMs: 0, click: true, space: false }]);
   const cued = run(ours, ...keys("ma"), { type: "sent", sent: { ok: true, value: { grid: grid(), cues: [] } } });
   assertEquals(cued.types.includes("start"), false);
 });
 
 Deno.test("Space starts the preview at the cursor, pauses it (the cursor goes where it paused, '' goes back) and resumes it", () => {
   const started = run(loaded(), key("K"), key(" "));
-  assertEquals([started.last, started.s.preview, started.s.pending], [[{ type: "taken" }, { type: "start", fromMs: 2_000, click: false, space: true }], "asked", true]);
+  assertEquals([started.last, started.s.preview], [[{ type: "taken" }, { type: "start", fromMs: 2_000, click: false, space: true }], { own: "asked", pending: true }]);
   assertEquals(run(started.s, key(" ")).types, ["taken"]); // one request at a time
   const ours = run(started.s, { type: "player", player: PLAYING }, { type: "started", ok: true, space: true }).s;
   const pausing = run(ours, key(" "));
   const paused = run(pausing.s, { type: "paused", player: { state: "paused", now: "sha256:a", preview: {}, position: { hash: "sha256:a", position_ms: 5_500 } } });
   const back = run(paused.s, ...keys("''"));
-  assertEquals([pausing.last, cursor(paused.s), paused.s.pending, cursor(back.s)], [[{ type: "taken" }, { type: "pause" }], 5_500, false, 2_000]);
+  assertEquals([pausing.last, cursor(paused.s), paused.s.preview.pending, cursor(back.s)], [[{ type: "taken" }, { type: "pause" }], 5_500, false, 2_000]);
   const resumed = run(run(paused.s, { type: "player", player: { previewing: true, paused: true } }).s, key(" "));
   assertEquals(resumed.last, [{ type: "taken" }, { type: "resume" }]);
 });
@@ -112,9 +112,9 @@ Deno.test("leaving stops only the editor's own preview; the node's end of it mak
   assertEquals(run(ours, { type: "close", follow: false }).last, [{ type: "back" }, { type: "close", follow: false, hold: false }]);
   assertEquals(run(loaded(TIMELINE, PLAYING), { type: "close", follow: true }).last, [{ type: "close", follow: true, hold: false }]);
   const ended = run(ours, { type: "player", player: IDLE });
-  assertEquals([ended.s.preview, ended.types, run(ended.s, { type: "close", follow: true }).types], ["none", [], ["close"]]); // its frame is asked for already
+  assertEquals([ended.s.preview.own, ended.types, run(ended.s, { type: "close", follow: true }).types], ["none", [], ["close"]]); // its frame is asked for already
   const refused = run(loaded(), key(" "), { type: "started", ok: false, space: true }).s;
-  assertEquals([refused.preview, refused.pending], ["none", false]);
+  assertEquals(refused.preview, { own: "none", pending: false });
   assertEquals(run(ours, { type: "close", follow: true }, key("j")).types, ["back", "close"]); // closed: nothing after
 });
 
@@ -138,7 +138,7 @@ Deno.test("the playhead eases to the prediction a frame at a time, leads the vie
   const woke = run(s, { type: "progress", target: 1_000 });
   const first = run(woke.s, { type: "frame", t: 0, target: 1_000, paused: false });
   const settled = run(first.s, { type: "frame", t: 16, target: 1_000, paused: false });
-  assertEquals([woke.types, first.s.head, typeof first.s.load === "object" && first.s.load.viewMs, first.types], [["wake"], 1_000, 1_000, ["wake", "paint"]]);
+  assertEquals([woke.types, first.s.smooth?.shown, typeof first.s.load === "object" && first.s.load.viewMs, first.types], [["wake"], 1_000, 1_000, ["wake", "paint"]]);
   assertEquals([settled.types, settled.s.waking], [[], false]);
   assertEquals(run(loaded(), { type: "progress", target: null }).types, []); // not this track's preview: nothing to draw
 });
@@ -152,9 +152,10 @@ Deno.test("a profile picked shows; one the spectrum lacks, or the one shown, doe
   assertEquals([run(s, { type: "profile", id: "rgb" }).types, run(s, { type: "profile", id: "none" }).types], [[], []]);
 });
 
-Deno.test("a failed tile mounts the views again without the waveform", () => {
-  const out = run(loaded(), { type: "tileFailed", error: "tile" });
-  assertEquals([out.types, typeof out.s.load === "object" && out.s.load.spec], [["views", "foot"], { error: "tile" }]);
+Deno.test("a failed tile mounts the views again without the waveform, and paints them where the cursor is", () => {
+  const out = run(run(loaded(), key("K")).s, { type: "tileFailed", error: "tile" });
+  const paint = out.last.find((e) => e.type === "paint") as { strip: { head: number }; zoom: { cursorMs: number } };
+  assertEquals([out.types, typeof out.s.load === "object" && out.s.load.spec, paint.strip.head, paint.zoom.cursorMs], [["views", "paint", "foot"], { error: "tile" }, 2_000 / 240_000, 2_000]);
 });
 
 Deno.test("the foot is drawn anew only for another spectrum, profile or keymap mode", () => {
@@ -162,6 +163,7 @@ Deno.test("the foot is drawn anew only for another spectrum, profile or keymap m
   const counted = run(s, key("4"));
   const grid = run(s, key("T"));
   const f = footOf(s);
+  assertEquals([f.mode, footOf(grid.s).mode], ["normal", "grid"]);
   assertEquals([counted.types.includes("foot"), grid.types.includes("foot")], [false, true]);
   assertEquals(footUpdate(f, { type: "show", foot: footOf(counted.s) }).state === f, true);
   assertEquals(footUpdate(f, { type: "pick", id: "blue" }).effects, [{ type: "pick", id: "blue" }]);
