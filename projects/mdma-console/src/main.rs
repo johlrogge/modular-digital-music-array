@@ -19,6 +19,7 @@ use library_ipc_client::{
 use media_protocol::{AudioSinkInfo, ResponseData};
 use nng::options::Options;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
@@ -979,16 +980,20 @@ const RESYNC_EVENT: &str = r#"{"type":"Resync"}"#;
 /// is the gateway's ([`GATEWAY_EVENTS`]), the one publisher that carries both: playback's own
 /// `events.sock` has no ACID event, so a page fed from it never hears a Facts event.
 ///
-/// nng dials again by itself when the publisher goes away; every join after the first is
-/// logged and tells the pages to resync ([`RESYNC_EVENT`]) over `event_tx`.
-fn subscribe_events(address: &str, event_tx: broadcast::Sender<String>) -> Result<nng::Socket> {
+/// nng dials again by itself when the publisher goes away; every join after the bridge's
+/// first is logged and tells the pages to resync ([`RESYNC_EVENT`]) over `event_tx`.
+/// `joined_before` is the bridge's, shared by every socket it builds: a new socket's first
+/// join after an earlier one's is a re-join too, with its own gap.
+fn subscribe_events(
+    address: &str,
+    event_tx: broadcast::Sender<String>,
+    joined_before: Arc<AtomicBool>,
+) -> Result<nng::Socket> {
     use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
     use nng::options::protocol::pubsub::Subscribe;
-    use std::sync::atomic::{AtomicBool, Ordering};
     let sub = nng::Socket::new(nng::Protocol::Sub0)?;
     sub.set_opt::<Subscribe>(TOPIC_PLAYBACK.as_bytes().to_vec())?;
     sub.set_opt::<Subscribe>(TOPIC_ACID.as_bytes().to_vec())?;
-    let joined_before = AtomicBool::new(false);
     let publisher = address.to_string();
     sub.pipe_notify(move |_, event| {
         if event == nng::PipeEvent::AddPost && joined_before.swap(true, Ordering::SeqCst) {
@@ -1031,8 +1036,9 @@ fn forward_events(sub: &nng::Socket, event_tx: &broadcast::Sender<String>) -> nn
 
 fn spawn_event_bridge(event_socket: String, event_tx: broadcast::Sender<String>) {
     use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
+    let joined_before = Arc::new(AtomicBool::new(false));
     std::thread::spawn(move || loop {
-        let sub = match subscribe_events(&event_socket, event_tx.clone()) {
+        let sub = match subscribe_events(&event_socket, event_tx.clone(), joined_before.clone()) {
             Ok(sub) => sub,
             Err(e) => {
                 tracing::error!(error = %e, addr = %event_socket, "SSE: subscribe failed, retrying in 5s");
@@ -1996,6 +2002,26 @@ mod tests {
         page: std::pin::Pin<Box<dyn futures::Stream<Item = String> + Send>>,
         bridge: nng::Socket,
         forwarding: std::thread::JoinHandle<nng::Error>,
+        bus: String,
+        event_tx: broadcast::Sender<String>,
+        /// The bridge's, shared by every socket it builds (spawn_event_bridge).
+        joined_before: Arc<AtomicBool>,
+    }
+
+    /// A bridge socket on `bus` forwarding to `event_tx`: the socket (to close it) and its thread.
+    fn bridge_on(
+        bus: &str,
+        event_tx: &broadcast::Sender<String>,
+        joined_before: &Arc<AtomicBool>,
+    ) -> (nng::Socket, std::thread::JoinHandle<nng::Error>) {
+        let sub = subscribe_events(bus, event_tx.clone(), joined_before.clone())
+            .expect("the bridge subscribes");
+        let bridge = sub.clone();
+        let event_tx = event_tx.clone();
+        (
+            bridge,
+            std::thread::spawn(move || forward_events(&sub, &event_tx)),
+        )
     }
 
     impl Bridged {
@@ -2020,11 +2046,9 @@ mod tests {
                 page.next().await.unwrap(),
                 "data: {\"type\":\"Connected\"}\n\n"
             );
-            let sub =
-                subscribe_events(&bus, state.event_tx.clone()).expect("the bridge subscribes");
-            let bridge = sub.clone();
             let event_tx = state.event_tx.clone();
-            let forwarding = std::thread::spawn(move || forward_events(&sub, &event_tx));
+            let joined_before = Arc::new(AtomicBool::new(false));
+            let (bridge, forwarding) = bridge_on(&bus, &event_tx, &joined_before);
             let first = next_join(&joins);
             Bridged {
                 publisher,
@@ -2033,7 +2057,21 @@ mod tests {
                 page,
                 bridge,
                 forwarding,
+                bus,
+                event_tx,
+                joined_before,
             }
+        }
+
+        /// The bridge's socket stops, and the bridge builds a new one, as spawn_event_bridge does
+        /// after an error; returns once the new one joined the publisher.
+        fn rebuild(&mut self) {
+            self.bridge.close();
+            let (bridge, forwarding) = bridge_on(&self.bus, &self.event_tx, &self.joined_before);
+            self.bridge = bridge;
+            let old = std::mem::replace(&mut self.forwarding, forwarding);
+            assert_eq!(old.join().unwrap(), nng::Error::Closed);
+            next_join(&self.joins);
         }
 
         fn publish_facts(&self, json: &str) {
@@ -2100,6 +2138,17 @@ mod tests {
             facts_frame(FACTS),
             "one resync per join"
         );
+        bridged.stop();
+    }
+
+    #[tokio::test]
+    async fn a_new_bridge_socket_after_an_error_tells_the_page_to_resync() {
+        let mut bridged = Bridged::new().await;
+        bridged.rebuild();
+        // The new socket's first join is a re-join of the bridge's: its gap is announced too.
+        assert_eq!(bridged.heard().await, format!("data: {RESYNC_EVENT}\n\n"));
+        bridged.publish_facts(FACTS);
+        assert_eq!(bridged.heard().await, facts_frame(FACTS));
         bridged.stop();
     }
 
