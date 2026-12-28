@@ -597,16 +597,11 @@ async fn admin_service_mode_disable(State(state): State<Arc<AppState>>) -> impl 
 async fn admin_reboot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     use gateway_client::{AdminRequest, AdminResponse};
 
-    let result = state
-        .gateway_client()
-        .ok_or_else(|| "Admin service not available".to_string())
-        .and_then(|client| {
-            client
-                .admin_request(&AdminRequest::Reboot { force: false })
-                .map_err(|e| e.to_string())
-        });
+    let Some(client) = state.gateway_client() else {
+        return api::GATEWAY_UNAVAILABLE.into_response();
+    };
 
-    match result {
+    match client.admin_request(&AdminRequest::Reboot { force: false }) {
         Ok(AdminResponse::Ok) => {
             let template = AdminRebootingTemplate {
                 version: env!("CARGO_PKG_VERSION").to_string(),
@@ -632,18 +627,30 @@ async fn admin_reboot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         }
         Err(e) => {
             tracing::error!(error = %e, "reboot failed");
-            (StatusCode::SERVICE_UNAVAILABLE, format!("Error: {e}")).into_response()
+            reboot_failure(&e).into_response()
         }
     }
 }
 
-/// 409 for a boot-health refusal, 502 for any other admin-side failure.
+/// A reboot the gateway did not confirm: its status by cause ([`api::transport_status`]: 503
+/// while the admin service can't be reached, 504 when the console gave up waiting, 502 for a
+/// fault behind it), in words that say so.
+fn reboot_failure(error: &gateway_client::ClientError) -> (StatusCode, String) {
+    (
+        api::transport_status(error),
+        format!("Reboot not confirmed: {error}"),
+    )
+}
+
+/// A boot-health refusal is a conflict (409), any other admin-side failure a lasting fault
+/// behind the console (502), by [`api::refusal_status`].
 fn reboot_error_status(message: &str) -> StatusCode {
-    if admin_ipc_protocol::is_reboot_refusal(message) {
-        StatusCode::CONFLICT
+    use source_protocol::RefusalKind;
+    api::refusal_status(if admin_ipc_protocol::is_reboot_refusal(message) {
+        RefusalKind::Conflict
     } else {
-        StatusCode::BAD_GATEWAY
-    }
+        RefusalKind::Failed
+    })
 }
 
 #[cfg(test)]
@@ -857,9 +864,10 @@ mod download_tests {
         let cases = [
             (too_large, StatusCode::UNPROCESSABLE_ENTITY),
             (cover, StatusCode::UNPROCESSABLE_ENTITY),
+            // The console's own install lacks ffmpeg: waiting won't fix it (#286).
             (
                 TranscoderError::FfmpegNotFound,
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (
                 TranscoderError::FfmpegFailed("boom".into()),
@@ -877,6 +885,13 @@ mod download_tests {
                 assert_eq!(body_bytes(res).await, error.to_string().into_bytes());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_ffmpeg_says_to_install_it() {
+        let res = transcoder_error_response(&TranscoderError::FfmpegNotFound);
+        let body = String::from_utf8(body_bytes(res).await).unwrap();
+        assert!(body.contains("install ffmpeg"), "{body}");
     }
 }
 
@@ -928,6 +943,8 @@ mod compression_tests {
 #[cfg(test)]
 mod reboot_status_tests {
     use super::*;
+    use crate::test_support::{body_text, send_json, test_app_with, FakeGateway};
+    use gateway_client::GatewayResponse;
 
     #[test]
     fn refusal_maps_to_conflict_other_errors_to_bad_gateway() {
@@ -939,6 +956,64 @@ mod reboot_status_tests {
             reboot_error_status("failed to spawn"),
             StatusCode::BAD_GATEWAY
         );
+    }
+
+    /// A reboot the gateway could not pass on answers by cause (#286), as every NNG call does.
+    #[test]
+    fn reboot_transport_failures_answer_by_cause() {
+        use gateway_client::{ClientError as E, GatewayResponse};
+        let unreachable = match GatewayResponse::service_unreachable("admin", "send failed: Closed")
+        {
+            GatewayResponse::Error { message } => gateway_client::gateway_error(message),
+            other => panic!("{other:?}"),
+        };
+        let cases = [
+            (unreachable, StatusCode::SERVICE_UNAVAILABLE),
+            (E::Nng(nng::Error::Closed), StatusCode::SERVICE_UNAVAILABLE),
+            (E::Nng(nng::Error::TimedOut), StatusCode::GATEWAY_TIMEOUT),
+            (E::Service("disk full".into()), StatusCode::BAD_GATEWAY),
+        ];
+        for (error, status) in cases {
+            let (got, text) = reboot_failure(&error);
+            assert_eq!(got, status, "{error}");
+            assert_eq!(text, format!("Reboot not confirmed: {error}"));
+        }
+    }
+
+    async fn reboot_with(gateway: GatewayResponse) -> (StatusCode, String) {
+        let gw = FakeGateway::start(move |_| gateway.clone());
+        let res = send_json(test_app_with(gw.addr()), "POST", "/admin/reboot", None).await;
+        (res.status(), body_text(res).await)
+    }
+
+    #[tokio::test]
+    async fn reboot_without_a_gateway_is_503_in_the_gateways_words() {
+        let state = crate::test_support::test_state("ipc:///nonexistent/gateway.sock");
+        assert!(state.gateway_client().is_none(), "no gateway client");
+        let res = send_json(crate::app(state), "POST", "/admin/reboot", None).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_text(res).await, "Gateway not available");
+    }
+
+    #[tokio::test]
+    async fn reboot_route_is_503_for_an_unreachable_admin_and_502_for_a_fault() {
+        let (status, text) = reboot_with(GatewayResponse::service_unreachable(
+            "admin",
+            "send failed: Closed",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            text,
+            "Reboot not confirmed: admin service unreachable: send failed: Closed"
+        );
+
+        let (status, text) = reboot_with(GatewayResponse::Error {
+            message: "boom".into(),
+        })
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(text, "Reboot not confirmed: service error: boom");
     }
 }
 
@@ -1539,7 +1614,8 @@ fn record_export_alias(state: &AppState, track: &ContentHash, produced: FileIden
 }
 
 /// The HTTP answer to a failed transcode: an export the format cannot hold is
-/// 422 with the reason, a missing ffmpeg is 503, anything else 500.
+/// 422 with the reason; a missing ffmpeg is 500 with its words, a fault of the
+/// console's own install that waiting won't fix (#286); anything else 500.
 fn transcoder_error_response(e: &audio_transcoder::TranscoderError) -> Response {
     use audio_transcoder::TranscoderError;
     match e {
@@ -1547,7 +1623,7 @@ fn transcoder_error_response(e: &audio_transcoder::TranscoderError) -> Response 
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
         }
         TranscoderError::FfmpegNotFound => {
-            (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
         }
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
