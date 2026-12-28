@@ -304,7 +304,7 @@ pub(crate) struct CmdOutput {
 }
 
 impl CmdOutput {
-    fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.code == Some(0)
     }
 }

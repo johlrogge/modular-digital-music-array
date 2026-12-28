@@ -84,3 +84,7 @@ S2 merged (2026-12-25, develop 2eeaf642). For S4 to check on a card, from the re
 Joakim checked #276 on stage2. The work stays on `feature/beacon-profiles` until the UI revamp's release reaches production (1081), then comes back into develop for a release of its own.
 
 Where it stands (2026-12-28): checked on stage2 (1419) and held by Joakim's 1081 until the UI revamp's release is on production. That release is 0.68.1 (0.68.0 never built). Once production runs 0.68.1, `feature/beacon-profiles` comes back into develop (reverting the reverts, then S3/S4) for a release of its own; the coordinator does that merge.
+
+## Back in develop (2026-12-28, Joakim, Ludwig 1578)
+
+Production runs 0.68.1, so S1 and S2 come back into develop on `feature/beacon-profiles-return`: the revert 0a7e3022 is reverted. Templates follow today's 0.68.1: beacon, mdma-audio, mdma-bandcamp and mdma-library at 0.68.1_2 (their package contents change again), mdma-node-profile new at 0.68.1_1; mdma-capture and mdma-usb change only a comment and stay 0.68.1_1. S3 (on `feature/beacon-profiles`) and S4 are not in this branch.
