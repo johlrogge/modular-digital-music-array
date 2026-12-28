@@ -116,6 +116,18 @@ Deno.test("the timeline: pins over the strip, then the waveform's row, then the 
   }
 });
 
+Deno.test("the pins, the strip's lines and the time share one duration: the player's when it says one, not the timeline's", async () => {
+  core.handleServerEvent({ type: "PositionUpdate", hash: C, position_ms: 0, duration_ms: 480_000 });
+  const d = await deck(TRACK_C);
+  try {
+    const pins = d.qa(".tl-pin").map((p) => p.style.getPropertyValue("--at"));
+    const phrases = d.qa(".tl-phrase").slice(1, 2).map((i) => i.style.getPropertyValue("--at"));
+    assertEquals([pins, phrases, d.q(".tl-time")!.textContent], [["6.25%", "12.5%"], ["3.3333333333333335%"], "0:00 / 8:00"]);
+  } finally {
+    d.stop();
+  }
+});
+
 Deno.test("the step buttons step n beats of the previewed track; without a grid they are off and say why", async () => {
   const a = await deck(TRACK_A);
   try {

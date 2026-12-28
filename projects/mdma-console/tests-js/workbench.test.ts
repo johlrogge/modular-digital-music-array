@@ -272,7 +272,7 @@ test("leaving the workbench during a preview takes the deck's class and height o
   const left = [html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h")];
   doc.resize(gone, { width: 600, height: 240 }); // the stopped root watches it no more
   await drawn();
-  assertEquals([left, html.style.getPropertyValue("--wb-deck-h")], [[false, ""], ""]);
+  assertEquals([left, html.style.getPropertyValue("--wb-deck-h"), doc.watching], [[false, ""], "", 0]); // no root of the page left watches a size
 });
 
 /* ------------------------------------------------------------ drawn again when out of date */

@@ -6,7 +6,7 @@
 // `{ mutations: "recorded" }`, a MutationObserver is told of the changes under the node it observes
 // instead, as a browser does (in a microtask after the change): a child added or removed, an
 // attribute set or removed, a text's data. A style property set is not one (it is no attribute here).
-import { FakeDocument, FakeElement, FakeStyle, FakeText } from "./ui/dom.ts";
+import { FakeDocument, FakeElement, type FakeObserver, FakeStyle, FakeText } from "./ui/dom.ts";
 
 /** utsikt's custom properties, plus the plain ones (`opacity`, `transform`) the DOM-world rows write. */
 class PageStyle extends FakeStyle {
@@ -274,16 +274,29 @@ export class Browser extends FakeDocument {
   readonly watchers = new Set<() => void>();
   /** The observers told of changes as they happen (`{ mutations: "recorded" }`): each node it watches, and what to tell. */
   readonly recorders = new Set<{ target: FakeElement; changed: (node: FakeElement) => void }>();
-  /** Every renderer's resize observer, not only the last one made (utsikt's `resizer`): a page of roots has many. */
-  readonly #resizers: { deliver(): void }[] = [];
+  /**
+   * Every renderer's resize observer that watches a node, not only the last one made (utsikt's `resizer`): a page
+   * of roots has many. One that watches none (its root stopped) is let go until it observes again.
+   */
+  readonly #resizers = new Set<FakeObserver<unknown>>();
   constructor() {
     super();
     const make = this.observers.resize;
     this.observers.resize = (seen) => {
-      const made = make(seen);
-      this.#resizers.push(this.resizer!);
-      return made;
+      make(seen);
+      const made = this.resizer! as FakeObserver<unknown>;
+      return {
+        observe: (node) => (made.observe(node), void this.#resizers.add(made)),
+        unobserve: (node) => {
+          made.unobserve(node);
+          if (!made.nodes.length) this.#resizers.delete(made);
+        },
+      };
     };
+  }
+  /** How many resize observers watch a node now. */
+  get watching(): number {
+    return this.#resizers.size;
   }
   /** What a browser does after a draw: every observer tells what changed. */
   override deliver(): void {

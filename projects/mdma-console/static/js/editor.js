@@ -32,7 +32,7 @@ import { overview } from "./overviewStrip.js";
 import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
 import { loadTimeline, releaseTimeline, storeTimeline } from "./timeline.js";
-import { fracOf, spanMs } from "./waveformDraw.js";
+import { chosenProfile, fracOf, spanMs } from "./waveformDraw.js";
 
 const SETTLED_MS = 0.5; // a drawn playhead this near a frozen prediction has settled: no more frames
 const BEHIND ="#app, #player"; // what the editor covers: inert while it is open (the overlay layer, with the filters sheet, and the toast stay live)
@@ -346,6 +346,7 @@ export function openEditor(track, returnFocus) {
       cues: data.cues,
       span,
       spec,
+      profile: spec.meta ? chosenProfile(spec.profiles) : null,
       title: "Click or scroll to move the cursor",
       onPick: (frac) => jump(frac * span()),
       onScroll: moveTo,

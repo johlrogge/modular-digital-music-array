@@ -112,6 +112,13 @@ export interface TlState {
   readonly dur: number;
 }
 
+/** What a preview key does: n beats, the previous or next bar or phrase start, n one size down or up, a hot cue's pad (1..8). */
+export type PreviewKey =
+  | { readonly kind: "beats"; readonly dir: -1 | 1 }
+  | { readonly kind: "mark"; readonly marks: "bars_ms" | "phrases_ms"; readonly dir: -1 | 1 }
+  | { readonly kind: "cycle"; readonly dir: -1 | 1 }
+  | { readonly kind: "cue"; readonly pad: number };
+
 export type TlAction =
   /** The deck was painted: the track's spectrum address now. */
   | { readonly type: "track"; readonly url: string | null }
@@ -126,8 +133,8 @@ export type TlAction =
   /** A step button: n beats back (-1) or forward (1). */
   | { readonly type: "beats"; readonly dir: -1 | 1 }
   | { readonly type: "pin"; readonly at_ms: number }
-  /** A preview key (keyAction), at `pos` ms. */
-  | { readonly type: "key"; readonly key: string; readonly shift: boolean; readonly repeat: boolean; readonly pos: number }
+  /** A preview key as keyAction tells it, at `pos` ms. */
+  | { readonly type: "key"; readonly press: PreviewKey; readonly repeat: boolean; readonly pos: number }
   | { readonly type: "profile"; readonly id: string }
   | { readonly type: "compute" }
   /** The node's answer to Compute waveform; null when it failed or wasn't understood (said already). */
@@ -142,8 +149,8 @@ export type TlAction =
 export type TlEffect =
   | { readonly type: "load"; readonly asked: number }
   | { readonly type: "busy"; readonly on: boolean }
-  /** Show the strip of `loaded` in place of the one shown; null: none. */
-  | { readonly type: "strip"; readonly loaded: Loaded | null }
+  /** Show the strip of `loaded` with `profile` in place of the one shown; null: none. */
+  | { readonly type: "strip"; readonly loaded: Loaded | null; readonly profile: Profile | null }
   | { readonly type: "beats"; readonly hash: string; readonly by: number }
   | { readonly type: "seek"; readonly hash: string; readonly ms: number }
   | { readonly type: "toast"; readonly text: string }
@@ -174,23 +181,26 @@ function recheck(s: TlState, attempt: number): Step<TlState, TlEffect> {
   return ms === "unavailable" ? { state: { ...s, compute: "unavailable" }, effects: [] } : { state: s, effects: [{ type: "wait", ms, attempt }] };
 }
 
-/** What a preview key does with the timeline `l` at `pos`: steps, marks, n and hot cues. */
-function keyed(s: TlState, l: Loaded, a: TlAction & { type: "key" }): Step<TlState, TlEffect> {
+/** What a preview key does with the timeline `l` at `pos`. A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
+function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type: "key" }): Step<TlState, TlEffect> {
   const same = { state: s, effects: [] };
-  const arrow = a.key === "ArrowLeft" || a.key === "ArrowRight";
-  if (arrow || a.key === "PageUp" || a.key === "PageDown") {
-    const dir = a.key === "ArrowLeft" || a.key === "PageUp" ? -1 : 1;
-    const grid = l.data.grid;
-    if (!grid) return a.repeat ? same : { state: s, effects: [{ type: "toast", text: NO_GRID }] };
-    if (arrow && !a.shift) return { state: s, effects: [{ type: "beats", hash: s.hash, by: dir * s.step }] };
-    const to = markTarget(arrow ? grid.bars_ms : grid.phrases_ms, a.pos, dir);
-    return to === null ? same : { state: s, effects: [{ type: "seek", hash: s.hash, ms: to }] };
+  const grid = l.data.grid;
+  switch (press.kind) {
+    case "beats":
+    case "mark": {
+      if (!grid) return repeat ? same : { state: s, effects: [{ type: "toast", text: NO_GRID }] };
+      if (press.kind === "beats") return { state: s, effects: [{ type: "beats", hash: s.hash, by: press.dir * s.step }] };
+      const to = markTarget(grid[press.marks], pos, press.dir);
+      return to === null ? same : { state: s, effects: [{ type: "seek", hash: s.hash, ms: to }] };
+    }
+    case "cycle":
+      return repeat ? same : tlUpdate(s, { type: "cycle", dir: press.dir });
+    case "cue": {
+      if (repeat) return same;
+      const at = hotCueMs(l.data.cues, press.pad - 1);
+      return { state: s, effects: [at === null ? { type: "toast", text: "No hot cue " + press.pad } : { type: "seek", hash: s.hash, ms: at }] };
+    }
   }
-  const dir = stepKeyDir(a.key);
-  if (dir !== null) return a.repeat ? same : tlUpdate(s, { type: "cycle", dir });
-  if (a.repeat) return same;
-  const at = hotCueMs(l.data.cues, Number(a.key) - 1);
-  return { state: s, effects: [at === null ? { type: "toast", text: "No hot cue " + a.key } : { type: "seek", hash: s.hash, ms: at }] };
 }
 
 export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
@@ -204,10 +214,10 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
     case "loaded": {
       if (a.asked !== s.asked) return same;
       const loaded = { data: a.data, spec: a.spec };
-      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "busy", on: false }, { type: "strip", loaded }] };
+      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "busy", on: false }, { type: "strip", loaded, profile: a.profile }] };
     }
     case "failed":
-      return a.asked !== s.asked ? same : { state: { ...s, load: "failed" }, effects: [{ type: "busy", on: false }, { type: "strip", loaded: null }] };
+      return a.asked !== s.asked ? same : { state: { ...s, load: "failed" }, effects: [{ type: "busy", on: false }, { type: "strip", loaded: null, profile: null }] };
     case "at":
       return a.pos === s.pos && a.dur === s.dur ? same : { state: { ...s, pos: a.pos, dur: a.dur }, effects: [] };
     case "n":
@@ -240,20 +250,35 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
     case "spec": {
       if (!l) return same;
       const loaded = { data: l.data, spec: a.spec };
-      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "strip", loaded }] };
+      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "strip", loaded, profile: a.profile }] };
     }
     case "unsettled":
       return a.attempt === null || s.compute !== "queued" ? same : recheck(s, a.attempt + 1);
   }
 }
 
-/** The action of a preview key (no modifiers but Shift, no text field focused: the caller checks), or null for another key. */
-export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }, pos: number): TlAction | null {
-  const arrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
-  if (e.shiftKey && !arrow) return null;
-  const ours = arrow || e.key === "PageUp" || e.key === "PageDown" || stepKeyDir(e.key) !== null || /^[1-8]$/.test(e.key);
-  return ours ? { type: "key", key: e.key, shift: e.shiftKey, repeat: e.repeat, pos } : null;
+/** What a preview key does (no modifiers but Shift, no text field focused: the caller checks), or null for another key. The one reading of the keys. */
+function previewKey(key: string, shift: boolean): PreviewKey | null {
+  const dir = key === "ArrowLeft" || key === "PageUp" ? -1 : 1;
+  if (key === "ArrowLeft" || key === "ArrowRight") return shift ? { kind: "mark", marks: "bars_ms", dir } : { kind: "beats", dir };
+  if (shift) return null;
+  if (key === "PageUp" || key === "PageDown") return { kind: "mark", marks: "phrases_ms", dir };
+  const n = stepKeyDir(key);
+  if (n !== null) return { kind: "cycle", dir: n };
+  return /^[1-8]$/.test(key) ? { kind: "cue", pad: Number(key) } : null;
 }
+
+/** The action of a preview key at `pos` ms (previewKey), or null for another key. */
+export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }, pos: number): TlAction | null {
+  const press = previewKey(e.key, e.shiftKey);
+  return press ? { type: "key", press, repeat: e.repeat, pos } : null;
+}
+
+/** How long the track is: the player's duration (`dur`, 0 when it can't say) or the timeline's. */
+const totalOf = (l: Loaded, dur: number): number => dur || l.data.duration_ms || 0;
+
+/** The one duration (ms) of the waveform, the phrase lines, the cues, the pins and seeking (waveformDraw.js spanMs). */
+export const spanOf = (l: Loaded, dur: number): number => spanMs((l.spec.meta ?? null) as Parameters<typeof spanMs>[0], totalOf(l, dur));
 
 const v = viewsOf<TlAction>();
 
@@ -286,13 +311,11 @@ export function tlView(s: TlState): View<TlAction>[] {
   if (s.load === "loading") return [];
   if (s.load === "failed") return [v("span", { class: "kicker" }, "Timeline unavailable")];
   const { data, spec } = s.load;
-  const total = s.dur || data.duration_ms || 0;
-  const span = spanMs(metaOf(spec), total);
   const row = spec.meta && spec.profiles && s.profile ? [profileSelect<TlAction>(spec.profiles, s.profile, (id) => ({ type: "profile", id }))] : waveformNote<TlAction>(spec, s.compute, { type: "compute" }, s.asking);
   return [
-    pinsView(data.cues, span),
+    pinsView(data.cues, spanOf(s.load, s.dur)),
     ...(row.length ? [v("div", { key: "wf", class: "tl-wf-row" }, row)] : []),
-    controlsView(s, !!data.grid, total),
+    controlsView(s, !!data.grid, totalOf(s.load, s.dur)),
   ];
 }
 
@@ -326,9 +349,7 @@ async function computed(hash: string): Promise<ComputeState | null> {
   return state;
 }
 
-/** The spectrum's meta, for its duration (waveformDraw.js spanMs). */
-const metaOf = (spec: Spec) => (spec.meta ?? null) as Parameters<typeof spanMs>[0];
-
+/** The profile a spectrum is shown with: the one this browser chose (waveformDraw.js chosenProfile); null without one. */
 const profileOf = (spec: Spec): Profile | null => (spec.meta && spec.profiles ? chosenProfile(spec.profiles) : null);
 
 /** The deck's timeline shown, to which the preview keys go. One deck at a time (the workbench's). */
@@ -354,17 +375,20 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
     let strip: ReturnType<typeof overview> | null = null;
     let drawn: () => TlState | null = () => null;
     let span = () => 0;
+    let dur = 0; // the player's duration at the last tick: the root's and the strip's one duration (spanOf)
     let root: ReturnType<typeof mountRoot<TlState, TlAction, TlEffect>> | null = null;
     const hash = t.hash;
     let track = t;
 
     const paint = () => {
-      const { pos, dur } = position();
-      root?.dispatch({ type: "at", pos, dur });
+      const now = position();
+      dur = now.dur;
+      root?.dispatch({ type: "at", pos: now.pos, dur });
+      const { pos } = now;
       const frac = fracOf(pos, span());
       strip?.paint({ head: frac, played: frac });
     };
-    const showStrip = (loaded: Loaded | null, act: Dispatch<TlAction>) => {
+    const showStrip = (loaded: Loaded | null, profile: Profile | null, act: Dispatch<TlAction>) => {
       if (strip) {
         strip.stop();
         stripHost!.removeChild(strip.el as unknown as HostElement);
@@ -372,12 +396,13 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
       }
       if (!loaded) return;
       const { data, spec } = loaded;
-      span = () => spanMs(metaOf(spec), position().dur || data.duration_ms || 0);
+      span = () => spanOf(loaded, dur);
       strip = overview({
         phrases_ms: phrasesOf(data),
         cues: data.cues.filter((c) => c.kind !== "hot"), // the hot cues are the pins
         span,
         spec,
+        profile,
         title: "Click to seek · snaps to the beat when there is one · hold Alt to place freely",
         onPick: (frac, e) => void seekAt(frac, e.altKey, hash, span()),
         // A tile that fails to load: the strip again with the error instead of an empty one.
@@ -398,7 +423,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
         case "busy":
           return e.on ? tl.setAttribute("aria-busy", "true") : tl.removeAttribute("aria-busy");
         case "strip":
-          return showStrip(e.loaded, act);
+          return showStrip(e.loaded, e.profile, act);
         case "beats":
           return void seekBeats(e.by, e.hash);
         // Every seek names the track the timeline is of: one sent as the preview ends is refused by the node

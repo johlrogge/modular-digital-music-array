@@ -15,7 +15,7 @@ import { paint, type Size, type View, viewsOf } from "./ui/view.js";
 import { pageWorld } from "./pageFrames.js";
 import { h } from "./core.js";
 import { prepareSurface } from "./waveform.js";
-import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
+import { CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
 import { makeSurface } from "./overview.js";
 // The settling, the stretch and the spectrum's hold are shared with the editor's zoomed view (zoomedView.ts).
@@ -196,6 +196,8 @@ export interface StripOptions {
   /** The one duration (ms) of waveform, lines and click. */
   readonly span: () => number;
   readonly spec: Spec;
+  /** The profile drawn (its owner chooses it, waveformDraw.js chosenProfile); null without a waveform. */
+  readonly profile: Profile | null;
   readonly title: string;
   /** A click on the strip, `frac` 0..1 along it. */
   readonly onPick: (frac: number, e: { altKey: boolean }) => void;
@@ -217,7 +219,7 @@ export interface StripOptions {
 export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   const el = h("div") as HTMLElement;
   const meta = o.spec.meta ? o.spec : null;
-  let profile: Profile | null = meta ? chosenProfile(meta.profiles!) : null;
+  let profile: Profile | null = meta ? o.profile : null;
   const span = o.span();
   const marks: StripMarks = {
     phrases: o.phrases_ms.map((ms) => fracOf(ms, span)),
