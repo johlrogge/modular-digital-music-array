@@ -313,6 +313,22 @@ Deno.test("a Skip to the track loaded ahead stops the old track at once, and the
   assertEquals([sources.length, spare.paused, spare.currentTime, holding(exportOf(B)).length], [loadsBefore, false, (300 + LEAD) / 1000, 0]);
 });
 
+Deno.test("a Skip to queue[0] with more than 20 s left: the old track stops at once, and the next one is loaded once, at the node's position plus the lead", async () => {
+  await start(onTrack(B, 200_000, [C]), {});
+  const [track] = holding(exportOf(B));
+  track.ready();
+  await along(track, B, 201);
+  assertEquals(holding(exportOf(C)).length, 0); // nothing loaded ahead this early
+  const loadsBefore = sources.length;
+  core.applyPlayer(onTrack(C, null, []));
+  await settle();
+  assertEquals([track.paused, sources.length], [true, loadsBefore]);
+  await tick(C, 1_000, 300, LENGTH);
+  const [next] = holding(exportOf(C));
+  next.ready();
+  assertEquals([sources.slice(loadsBefore), next.paused, next.currentTime, holding(exportOf(B)).length], [[exportOf(C)], false, (1_000 + LEAD) / 1000, 0]);
+});
+
 Deno.test("a queue change in the window swaps what is loaded ahead; a node that goes elsewhere drops it and loads as before", async () => {
   await start(onTrack(B, 285_000, [C]), {});
   const [track] = holding(exportOf(B));

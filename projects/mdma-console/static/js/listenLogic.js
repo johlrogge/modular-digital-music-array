@@ -286,12 +286,13 @@ export function decide({ follower: f, seen }, element, player, now) {
   if (element.item !== item) {
     const parts = partsOf(player, f.source);
     const fresh = { ...f, drifts: [], resyncs: [], struggling: false, lastResync: -Infinity, refused: null };
-    // The track the chain follows into: once the node's position on it comes, it is joined, without a
-    // reload or a request to time. Until then a chain that started it at the track's end plays on; one
-    // that has not (the node switched first: a Skip) stops the old track, keeping the spare.
+    // The track the chain follows into: once the node's position on it comes, it is joined. Until then a
+    // chain that started it at the track's end plays on; one that has not (the node switched first: a
+    // Skip) stops the old track, keeping the spare. Only a chain that plays it already has nothing to
+    // time: a join that starts it (from the spare, or loaded when the spare had none) is a request.
     if (parts && element.next === item && !f.blocked) {
       if (nodeMs === null) return { follower: f, action: element.nextPlays ? NONE : stopped(element) };
-      return { follower: { ...fresh, requestedAt: null }, action: { type: "join", item, parts, atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing } };
+      return { follower: { ...fresh, requestedAt: playing && !element.nextPlays ? now : null }, action: { type: "join", item, parts, atMs: playing ? ahead(nodeMs) : Math.round(nodeMs), play: playing } };
     }
     // A recording's parts are asked for once, as soon as it is audible (also before its position, or a
     // press, comes); the element stops meanwhile. A passing failure asks again at the next update.

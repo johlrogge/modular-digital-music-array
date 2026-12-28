@@ -983,11 +983,14 @@ Deno.test("next track: none for a preview or a recording (the node goes back, no
   eq(at({ position: { hash: PV, position_ms: 290_000, duration_ms: LENGTH } }), null);
 });
 
-Deno.test("next track: the node switched to the track the chain follows into: a join, no load, and no request to time", () => {
+Deno.test("next track: the node switched to the track the chain plays already: a join, no load, and no request to time", () => {
   const onB = node(400, { now: B, position: pos(400, B) });
-  const r = tick(following({}, 299_000), onB, element(299_900, { next: B }), T + 1000);
+  const r = tick(following({}, 299_000), onB, element(300_300, { next: B, nextPlays: true }), T + 1000);
   eq(r.action, { type: "join", item: B, parts: track(B), atMs: 400 + L, play: true });
   eq([r.follower.requestedAt, r.follower.drifts, r.follower.refused], [null, [], null]);
+  // Not started yet (a Skip): the join starts it, so it is a request, timed for the lead.
+  const skipped = tick(following({}, 290_000), onB, element(290_000, { next: B, nextPlays: false, paused: true }), T + 1000);
+  eq([skipped.action.type, skipped.follower.requestedAt], ["join", T + 1000]);
   // Paused on the node: joined where it stands, paused.
   const paused = tick(following({}, 299_000), node(400, { now: B, state: "paused", position: pos(400, B) }), element(299_900, { next: B, paused: true }), T + 1000);
   eq(paused.action, { type: "join", item: B, parts: track(B), atMs: 400, play: false });
