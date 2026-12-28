@@ -2709,6 +2709,8 @@ mod enrich_tests {
                 label: None,
                 index: Some(1),
                 loop_beats: None,
+                offset_ms: 0,
+                loop_end_offset_ms: 0,
             },
             library_ipc_client::user_fact_source("0"),
         );
@@ -2752,6 +2754,8 @@ mod enrich_tests {
                 label: None,
                 index: None,
                 loop_beats: None,
+                offset_ms: 0,
+                loop_end_offset_ms: 0,
             },
             library_ipc_client::user_fact_source("0"),
         );

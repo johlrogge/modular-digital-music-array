@@ -2896,6 +2896,117 @@ mod tests {
         rekordbox_xml::merge_export(None, vec![built], &[]).to_xml()
     }
 
+    /// #250 C4, Joakim: MDMA's cues are what is exported. An adoption makes rekordbox's cues the
+    /// user's and moves none of them, so neither the CDJ stick's track nor the XML changes: the
+    /// track before and after it, folded by the library's one projection, exports the same.
+    #[test]
+    fn an_adoption_changes_neither_the_cdj_nor_the_xml_export() {
+        use library_ipc_client::{
+            rekordbox_source, user_fact_source, BeatGridInfo, Bpm, CueKind, CueOwner, MusicValue,
+        };
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let grid = BeatGridInfo::new(37, Bpm::from_f32(127.33).unwrap(), 4);
+        let lattice = grid.grid().unwrap();
+        let beat = |k: i64| u32::try_from(lattice.beat_ms(k)).unwrap();
+        let cue = |position_ms, kind, label: Option<&str>, index| MusicValue::MemoryCue {
+            position_ms,
+            kind,
+            label: label.map(str::to_owned),
+            index,
+        };
+        let rekordbox = rekordbox_source("7.0.0");
+        let mut surviving = vec![(MusicValue::BeatGrid(grid), rekordbox.clone())];
+        for value in [
+            cue(beat(2), CueKind::Hot, None, Some(0)),
+            cue(beat(3) + 37, CueKind::Hot, Some("Drop"), Some(1)),
+            cue(beat(5) - 120, CueKind::Memory, Some("Intro"), None),
+            cue(
+                beat(6),
+                CueKind::Loop {
+                    length_ms: beat(10) - beat(6),
+                },
+                None,
+                None,
+            ),
+            cue(beat(12) + 3, CueKind::Loop { length_ms: 730 }, None, None),
+        ] {
+            surviving.push((value, rekordbox.clone()));
+        }
+        // A cue the user set before the adoption: it stays among the cues, wherever it sorts.
+        surviving.push((
+            MusicValue::CueOnBeat {
+                beat: 1,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+                loop_beats: None,
+                offset_ms: 0,
+                loop_end_offset_ms: 0,
+            },
+            user_fact_source("1"),
+        ));
+        let covers = library_projection::AlbumCovers::default();
+        let exported = |surviving: &[(MusicValue, library_ipc_client::FactSource)]| {
+            let folded = library_projection::fold_track(&hash, surviving);
+            let info = library_ipc_client::TrackInfo {
+                duration: Some(library_ipc_client::DurationSeconds::new(10)),
+                ..library_projection::track_info(&folded, &covers)
+            };
+            let stick = pioneer_export::map_track(
+                &pioneer_export::StickTrack {
+                    info: info.clone(),
+                    year: None,
+                    comment: None,
+                    genre: None,
+                    label: None,
+                    cover: None,
+                    placed: None,
+                },
+                &pioneer_export::AiffAudio {
+                    channels: 2,
+                    frames: 441_000,
+                    sample_rate: 44_100,
+                    depth: 24,
+                    file_size: 100,
+                },
+                pioneer_export::Day {
+                    year: 2026,
+                    month: 12,
+                    day: 28,
+                },
+                pioneer_export::KeyNotation::default(),
+            )
+            .unwrap()
+            .track;
+            let xml = exported_xml(&info);
+            (info, stick, xml)
+        };
+        let (imported, stick_before, xml_before) = exported(&surviving);
+        let folded = library_projection::fold_track(&hash, &surviving);
+        let adoption = folded
+            .plan_cue_adoption(folded.shown_cues(), chrono::Utc::now())
+            .unwrap();
+        surviving.extend(
+            adoption
+                .assert
+                .into_iter()
+                .map(|value| (value, user_fact_source("1"))),
+        );
+        let (adopted, stick_after, xml_after) = exported(&surviving);
+        // The new path ran: the cues are the user's now, all six of them.
+        assert_eq!(imported.cue_owner, Some(CueOwner::Imported));
+        assert!(matches!(
+            adopted.cue_owner,
+            Some(CueOwner::Yours { adopted: Some(_) })
+        ));
+        assert_eq!(adopted.user_cues_on_beat, Some(6));
+        assert_eq!(adopted.memory_cues, imported.memory_cues);
+        assert_eq!(stick_after, stick_before);
+        assert!(!stick_before.memory_cues.is_empty() && !stick_before.hot_cues.is_empty());
+        assert_eq!(xml_after, xml_before);
+        assert!(xml_before.contains("Drop"), "{xml_before}");
+    }
+
     /// ADR-005 (amended 2026-11-20): MDMA owns the grid on export.
     #[test]
     fn export_writes_the_stored_grid_as_the_tempo() {

@@ -628,7 +628,9 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::EmptyLoop
             | ProtocolError::NothingBeneath
             | ProtocolError::NothingToUndo
-            | ProtocolError::NothingToRedo,
+            | ProtocolError::NothingToRedo
+            | ProtocolError::NothingToAdopt
+            | ProtocolError::NotAdopted,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }

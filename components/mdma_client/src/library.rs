@@ -10,13 +10,13 @@ use library_ipc_client::{
     interpret_playlist_entries, interpret_recording, interpret_recordings,
     interpret_tracks_resolved, resolve_full_hashes, ArchiveEmptyReport, ArchiveListing,
     BeatGridInfo, CanonicalHash, ClientError, ContentHash, CoverSweepReport, CueEdit, CueInfo,
-    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity, FileMatch,
-    GridBy, GridStep, IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus,
-    IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSettings, IngestSource,
-    LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
-    MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
-    RecordingInfo, ResolveError, ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery,
-    Unmark,
+    CueOwner, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity,
+    FileMatch, GridBy, GridStep, IdentityBackfillScope, IdentityBackfillStart,
+    IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem, IngestResult,
+    IngestSettings, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
+    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
+    ProtocolError, RecordingId, RecordingInfo, ResolveError, ServiceFactList, ServiceKey,
+    ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -449,6 +449,36 @@ impl LibraryBackend {
             hash: hash.clone(),
             step,
             expect: expect.copied(),
+            seen: seen.to_vec(),
+        })?)
+    }
+
+    /// Make the cues that show the user's own (#250 C4), if `seen` is the cues shown now: they
+    /// show as before, as the user's. Answers like [`set_user_grid`](Self::set_user_grid); stale
+    /// cues are `ProtocolError::CueChanged`, a track with no grid `NoGrid`, one whose cues are
+    /// all the user's already `NothingToAdopt`.
+    pub fn adopt_cues(
+        &self,
+        hash: &ContentHash,
+        seen: &[CueInfo],
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::AdoptCues {
+            hash: hash.clone(),
+            seen: seen.to_vec(),
+        })?)
+    }
+
+    /// Go back to the imported cues (#250 C4), dropping the user's cue edits since the
+    /// adoption, if `seen` is the cues shown now. Answers like
+    /// [`set_user_grid`](Self::set_user_grid); stale cues are `ProtocolError::CueChanged`, a
+    /// track whose cues were not adopted `NotAdopted`.
+    pub fn revert_cues(
+        &self,
+        hash: &ContentHash,
+        seen: &[CueInfo],
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::RevertCues {
+            hash: hash.clone(),
             seen: seen.to_vec(),
         })?)
     }
@@ -892,11 +922,23 @@ pub struct UserGrid {
     pub shown: Option<BeatGridInfo>,
     pub by: Option<GridBy>,
     pub cues: Vec<CueInfo>,
+    /// Whose the cues are (#250 C4); none from a library that predates it.
+    pub cue_owner: Option<CueOwner>,
 }
 
 fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, ClientError> {
     match response {
-        LibraryResponse::UserGridSet { shown, by, cues } => Ok(UserGrid { shown, by, cues }),
+        LibraryResponse::UserGridSet {
+            shown,
+            by,
+            cues,
+            cue_owner,
+        } => Ok(UserGrid {
+            shown,
+            by,
+            cues,
+            cue_owner,
+        }),
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(unexpected("SetUserGrid")),
     }
@@ -1104,20 +1146,23 @@ mod tests {
             shown: None,
             by: None,
             cues: vec![],
+            cue_owner: Some(CueOwner::Imported),
         });
         assert_eq!(
             got.unwrap(),
             UserGrid {
                 shown: None,
                 by: None,
-                cues: vec![]
+                cues: vec![],
+                cue_owner: Some(CueOwner::Imported),
             }
         );
         assert!(matches!(
             interpret_user_grid_set(LibraryResponse::Error(ProtocolError::GridChanged {
                 shown: None,
                 by: None,
-                cues: vec![]
+                cues: vec![],
+                cue_owner: None,
             })),
             Err(ClientError::Protocol(ProtocolError::GridChanged { .. }))
         ));

@@ -781,9 +781,7 @@ impl LibraryService {
 
             LibraryRequest::SetUserGrid { hash, grid, expect } => {
                 match self.set_user_grid(&hash, grid, expect) {
-                    Ok(library_projection::ShownGrid { shown, by, cues }) => {
-                        LibraryResponse::UserGridSet { shown, by, cues }
-                    }
+                    Ok(shown) => shown.into(),
                     Err(e) => LibraryResponse::Error(e),
                 }
             }
@@ -794,9 +792,7 @@ impl LibraryService {
                 position_ms,
                 seen,
             } => match self.edit_user_cue(&hash, edit, position_ms, seen) {
-                Ok(library_projection::ShownGrid { shown, by, cues }) => {
-                    LibraryResponse::UserGridSet { shown, by, cues }
-                }
+                Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
 
@@ -806,9 +802,17 @@ impl LibraryService {
                 expect,
                 seen,
             } => match self.step_user_grid(&hash, step, expect, seen) {
-                Ok(library_projection::ShownGrid { shown, by, cues }) => {
-                    LibraryResponse::UserGridSet { shown, by, cues }
-                }
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::AdoptCues { hash, seen } => match self.adopt_cues(&hash, seen) {
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::RevertCues { hash, seen } => match self.revert_cues(&hash, seen) {
+                Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
 
@@ -1312,6 +1316,26 @@ impl LibraryService {
         seen: Vec<library_ipc_protocol::CueInfo>,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_user_cue(edit, position_ms, seen))
+    }
+
+    /// The user's adoption of the cues that show (#250 C4): the projection's plan
+    /// (`plan_cue_adoption`), written like any edit.
+    fn adopt_cues(
+        &self,
+        hash: &ContentHash,
+        seen: Vec<library_ipc_protocol::CueInfo>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_cue_adoption(seen, chrono::Utc::now()))
+    }
+
+    /// The revert of an adoption (#250 C4): the projection's plan (`plan_cue_revert`), written
+    /// like any edit.
+    fn revert_cues(
+        &self,
+        hash: &ContentHash,
+        seen: Vec<library_ipc_protocol::CueInfo>,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_cue_revert(seen))
     }
 
     /// Write what `plan` decides, as the real service writes it: the facts asserted, then the
@@ -2775,7 +2799,7 @@ mod tests {
         let del = library_ipc_protocol::CueEdit::Delete(library_ipc_protocol::DeleteTarget::OnBeat);
         assert_eq!(
             cues(edit(mem, 2_100, vec![hot(4_100, 0)])),
-            vec![hot(4_100, 0), memory.clone()]
+            vec![memory.clone(), hot(4_100, 0)]
         );
         assert_eq!(
             cues(edit(del, 4_100, vec![hot(4_100, 0), memory.clone()])),
@@ -2794,6 +2818,78 @@ mod tests {
             LibraryResponse::UserGridSet { cues, .. } => assert_eq!(cues, vec![hot(4_130, 0)]),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #250 C4 through the stub as through the node: an adoption shows the same cues as the
+    /// user's, and a revert shows the imported ones again; each refuses what is not there.
+    #[test]
+    fn an_adoption_and_its_revert_are_planned_by_the_projection() {
+        use stainless_facts::Operation::Assert;
+        let imported = library_ipc_protocol::CueInfo {
+            position_ms: 1_137,
+            kind: music_facts::CueKind::Hot,
+            label: Some("Drop".into()),
+            index: Some(1),
+        };
+        let svc = service_from_facts(
+            "adopt",
+            &[
+                (GRID_TRACK, MusicValue::BeatGrid(grid_at(100)), Assert),
+                (
+                    GRID_TRACK,
+                    MusicValue::MemoryCue {
+                        position_ms: 1_137,
+                        kind: music_facts::CueKind::Hot,
+                        label: Some("Drop".into()),
+                        index: Some(1),
+                    },
+                    Assert,
+                ),
+            ],
+        );
+        let hash = || ContentHash::new(GRID_TRACK);
+        let answer = |resp| match resp {
+            LibraryResponse::UserGridSet {
+                cues, cue_owner, ..
+            } => (cues, cue_owner),
+            other => panic!("expected UserGridSet, got {other:?}"),
+        };
+        let (cues, owner) = answer(svc.handle_request(LibraryRequest::AdoptCues {
+            hash: hash(),
+            seen: vec![imported.clone()],
+        }));
+        assert_eq!(cues, vec![imported.clone()]);
+        assert!(matches!(
+            owner,
+            Some(library_ipc_protocol::CueOwner::Yours { adopted: Some(_) })
+        ));
+        assert!(matches!(
+            svc.handle_request(LibraryRequest::AdoptCues {
+                hash: hash(),
+                seen: vec![imported.clone()],
+            }),
+            LibraryResponse::Error(ProtocolError::NothingToAdopt)
+        ));
+        assert!(matches!(
+            svc.handle_request(LibraryRequest::RevertCues {
+                hash: hash(),
+                seen: vec![],
+            }),
+            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+        ));
+        let (cues, owner) = answer(svc.handle_request(LibraryRequest::RevertCues {
+            hash: hash(),
+            seen: vec![imported.clone()],
+        }));
+        assert_eq!(cues, vec![imported.clone()]);
+        assert_eq!(owner, Some(library_ipc_protocol::CueOwner::Imported));
+        assert!(matches!(
+            svc.handle_request(LibraryRequest::RevertCues {
+                hash: hash(),
+                seen: vec![imported],
+            }),
+            LibraryResponse::Error(ProtocolError::NotAdopted)
+        ));
     }
 
     #[test]

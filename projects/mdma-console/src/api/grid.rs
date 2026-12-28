@@ -13,7 +13,7 @@ use axum::{
     Json,
 };
 use library_ipc_client::{
-    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind,
+    same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind, CueOwner,
     DeleteTarget, FineLattice, GridBy, GridStep, HotSlot, NanoBpm, ProtocolError, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
@@ -252,32 +252,52 @@ pub enum CueBody {
         #[serde(default)]
         seen: Vec<SeenCue>,
     },
+    /// Make the cues that show yours (#250 C4): they show as before, as yours.
+    Adopt {
+        #[serde(default)]
+        seen: Vec<SeenCue>,
+    },
+    /// Back to the imported cues (#250 C4): drops your cue edits since the adoption.
+    Revert {
+        #[serde(default)]
+        seen: Vec<SeenCue>,
+    },
+}
+
+/// What a `POST …/cue` asks the node to write.
+enum CueWrite {
+    /// An edit on the beat nearest a position.
+    Edit(CueEdit, u32),
+    Adopt,
+    Revert,
 }
 
 impl CueBody {
-    /// The edit, where it is and the cues the browser showed (a 422 for a seen cue that is not
-    /// one the timeline gave).
-    fn parts(self) -> Result<(CueEdit, u32, Vec<CueInfo>), Reply> {
+    /// What to write and the cues the browser showed (a 422 for a seen cue that is not one the
+    /// timeline gave).
+    fn parts(self) -> Result<(CueWrite, Vec<CueInfo>), Reply> {
         let set = |slot: Option<HotSlot>, to_ms: Option<u32>| match (slot, to_ms) {
             (slot, Some(to_ms)) => CueEdit::Loop { slot, to_ms },
             (Some(slot), None) => CueEdit::Hot(slot),
             (None, None) => CueEdit::Memory,
         };
-        let (edit, at_ms, seen) = match self {
+        let (write, seen) = match self {
             Self::Hot {
                 slot,
                 at_ms,
                 to_ms,
                 seen,
-            } => (set(Some(slot), to_ms), at_ms, seen),
-            Self::Memory { at_ms, to_ms, seen } => (set(None, to_ms), at_ms, seen),
+            } => (CueWrite::Edit(set(Some(slot), to_ms), at_ms), seen),
+            Self::Memory { at_ms, to_ms, seen } => (CueWrite::Edit(set(None, to_ms), at_ms), seen),
             Self::Delete {
                 target,
                 at_ms,
                 seen,
-            } => (CueEdit::Delete(target), at_ms, seen),
+            } => (CueWrite::Edit(CueEdit::Delete(target), at_ms), seen),
+            Self::Adopt { seen } => (CueWrite::Adopt, seen),
+            Self::Revert { seen } => (CueWrite::Revert, seen),
         };
-        Ok((edit, at_ms, seen_cues(seen)?))
+        Ok((write, seen_cues(seen)?))
     }
 }
 
@@ -287,12 +307,16 @@ impl CueBody {
 /// "memory" | {"hot": 0}, ...}` (`dd`, `dm`, `dA`: delete the user's cues on the beat, their
 /// memory cue there, or their hot cue A wherever it is), ADR-059 §3. A hot or memory op with
 /// `"to_ms"` saves a loop from `at_ms` to it (`mm` or `ma` on a selection, #250); a loop in
-/// `seen` carries its `end_ms`, which is compared too.
+/// `seen` carries its `end_ms`, which is compared too. `{"op": "adopt", "seen": ...}` makes the
+/// cues that show yours, and `{"op": "revert", "seen": ...}` goes back to the imported ones,
+/// dropping your cue edits since the adoption (#250 C4).
 ///
-/// Replies as the grid edit does: 200 `{grid, cues}` (what shows now); 409 `{error, reason:
-/// "cue_changed", grid, cues}` when `seen` is not what shows (nothing was written); 422 `{error,
-/// reason: "no_grid"}` for a track with no grid, `"no_cue_here"` for a delete that names no cue
-/// of the user's, `"empty_loop"` for a loop whose ends are one beat, and `"stale_page"` for a seen loop
+/// Replies as the grid edit does: 200 `{grid, cues, cue_owner}` (what shows now, and whose the
+/// cues are); 409 `{error, reason: "cue_changed", grid, cues, cue_owner}` when `seen` is not what
+/// shows (nothing was written); 422 `{error, reason: "no_grid"}` for a track with no grid,
+/// `"no_cue_here"` for a delete that names no cue of the user's, `"empty_loop"` for a loop whose
+/// ends are one beat, `"nothing_to_adopt"` for an adoption of cues that are all yours already,
+/// `"not_adopted"` for a revert of cues that were not adopted, and `"stale_page"` for a seen loop
 /// without its end; 404 for a track the library does not know; otherwise the library
 /// failure's status.
 pub async fn cue(
@@ -308,7 +332,7 @@ pub async fn cue(
 }
 
 fn edit_cue(backend: &LibraryBackend, hash: &ContentHash, body: CueBody) -> Reply {
-    let (edit, at_ms, seen) = match body.parts() {
+    let (write, seen) = match body.parts() {
         Ok(parts) => parts,
         Err(reply) => return reply,
     };
@@ -316,7 +340,12 @@ fn edit_cue(backend: &LibraryBackend, hash: &ContentHash, body: CueBody) -> Repl
         Ok(track) => track,
         Err(e) => return track_path_failed(&e),
     };
-    grid_reply(&track, backend.edit_user_cue(hash, edit, at_ms, &seen))
+    let written = match write {
+        CueWrite::Edit(edit, at_ms) => backend.edit_user_cue(hash, edit, at_ms, &seen),
+        CueWrite::Adopt => backend.adopt_cues(hash, &seen),
+        CueWrite::Revert => backend.revert_cues(hash, &seen),
+    };
+    grid_reply(&track, written)
 }
 
 /// What the node is asked to write for an edit.
@@ -375,6 +404,7 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                     shown: Some(shown),
                     by: track.beat_grid_by,
                     cues: track.memory_cues.clone(),
+                    cue_owner: track.cue_owner,
                 };
                 return refused(&track, &ClientError::Protocol(changed));
             }
@@ -400,11 +430,17 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
 /// beats, ADR-059 §3); a refusal as [`refused`] says it.
 fn grid_reply(track: &TrackInfo, written: Result<UserGrid, ClientError>) -> Reply {
     match written {
-        Ok(UserGrid { shown, by, cues }) => (
+        Ok(UserGrid {
+            shown,
+            by,
+            cues,
+            cue_owner,
+        }) => (
             StatusCode::OK,
             serde_json::json!({
                 "grid": shown.as_ref().and_then(|g| ApiGrid::of_grid(g, by, track.length_ms())),
                 "cues": ApiCue::of_cues(&cues),
+                "cue_owner": cue_owner,
             }),
         ),
         Err(e) => refused(track, &e),
@@ -424,22 +460,32 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
     };
     // A write refused because what the browser saw is not what shows: the reason, and what
     // shows now (the grid, and the cues as they show with it).
-    let changed =
-        |reason: &str, shown: &Option<BeatGridInfo>, by: &Option<GridBy>, cues: &[CueInfo]| {
-            let grid = shown
-                .as_ref()
-                .and_then(|g| ApiGrid::of_grid(g, *by, track.length_ms()));
-            let (status, mut body) = with_reason(reason, Some(serde_json::json!(grid)));
-            body["cues"] = serde_json::json!(ApiCue::of_cues(cues));
-            (status, body)
-        };
+    let changed = |reason: &str,
+                   shown: &Option<BeatGridInfo>,
+                   by: &Option<GridBy>,
+                   cues: &[CueInfo],
+                   cue_owner: &Option<CueOwner>| {
+        let grid = shown
+            .as_ref()
+            .and_then(|g| ApiGrid::of_grid(g, *by, track.length_ms()));
+        let (status, mut body) = with_reason(reason, Some(serde_json::json!(grid)));
+        body["cues"] = serde_json::json!(ApiCue::of_cues(cues));
+        body["cue_owner"] = serde_json::json!(cue_owner);
+        (status, body)
+    };
     match error {
-        ClientError::Protocol(ProtocolError::GridChanged { shown, by, cues }) => {
-            changed("grid_changed", shown, by, cues)
-        }
-        ClientError::Protocol(ProtocolError::CueChanged { shown, by, cues }) => {
-            changed("cue_changed", shown, by, cues)
-        }
+        ClientError::Protocol(ProtocolError::GridChanged {
+            shown,
+            by,
+            cues,
+            cue_owner,
+        }) => changed("grid_changed", shown, by, cues, cue_owner),
+        ClientError::Protocol(ProtocolError::CueChanged {
+            shown,
+            by,
+            cues,
+            cue_owner,
+        }) => changed("cue_changed", shown, by, cues, cue_owner),
         ClientError::Protocol(ProtocolError::NoGrid) => with_reason("no_grid", None),
         ClientError::Protocol(ProtocolError::NoCueHere) => with_reason("no_cue_here", None),
         ClientError::Protocol(ProtocolError::EmptyLoop) => with_reason("empty_loop", None),
@@ -448,6 +494,10 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
         }
         ClientError::Protocol(ProtocolError::NothingToUndo) => with_reason("nothing_to_undo", None),
         ClientError::Protocol(ProtocolError::NothingToRedo) => with_reason("nothing_to_redo", None),
+        ClientError::Protocol(ProtocolError::NothingToAdopt) => {
+            with_reason("nothing_to_adopt", None)
+        }
+        ClientError::Protocol(ProtocolError::NotAdopted) => with_reason("not_adopted", None),
         _ => track_path_failed(error),
     }
 }
@@ -536,7 +586,9 @@ mod tests {
                 request:
                     request @ (LibraryRequest::SetUserGrid { .. }
                     | LibraryRequest::StepUserGrid { .. }
-                    | LibraryRequest::EditUserCue { .. }),
+                    | LibraryRequest::EditUserCue { .. }
+                    | LibraryRequest::AdoptCues { .. }
+                    | LibraryRequest::RevertCues { .. }),
             } => {
                 record.lock().unwrap().push(request.clone());
                 library_ok(set.clone())
@@ -553,6 +605,7 @@ mod tests {
             shown: None,
             by: None,
             cues: vec![],
+            cue_owner: Some(CueOwner::Imported),
         }
     }
 
@@ -573,6 +626,7 @@ mod tests {
             shown: Some(grid_at(first_beat_ms)),
             by: Some(by),
             cues: vec![moved_cue()],
+            cue_owner: Some(CueOwner::Imported),
         }
     }
 
@@ -595,6 +649,7 @@ mod tests {
                 label: None,
                 index: Some(0),
             }],
+            cue_owner: Some(CueOwner::Yours { adopted: None }),
         }
     }
 
@@ -629,6 +684,7 @@ mod tests {
                     index: None,
                 },
             ],
+            cue_owner: Some(CueOwner::Yours { adopted: None }),
         };
         let (gw, sent) = library(Some(grid_at(100)), answer);
         for (body, edit) in [
@@ -809,6 +865,7 @@ mod tests {
             shown: Some(grid_at(100)),
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
+            cue_owner: Some(CueOwner::Imported),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         for body in [
@@ -834,6 +891,102 @@ mod tests {
         let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100})).await;
         assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body_json(res).await["reason"], "no_grid");
+    }
+
+    /// #250 C4: `{"op": "adopt"}` and `{"op": "revert"}` send what the browser shows, and answer
+    /// `{grid, cues, cue_owner}`, the adopted owner in the contract's shape (`at_ms`: Unix epoch
+    /// milliseconds, UTC).
+    #[tokio::test]
+    async fn adopt_and_revert_send_the_cues_shown_and_answer_whose_they_are() {
+        // 2026-12-28 10:00 UTC, as the library sends it over IPC.
+        let owner: CueOwner = serde_json::from_value(
+            json!({"by": "user", "from": "rekordbox", "at_ms": 1_798_452_000_000_i64}),
+        )
+        .unwrap();
+        assert!(matches!(owner, CueOwner::Yours { adopted: Some(_) }));
+        let adopted = LibraryResponse::UserGridSet {
+            shown: Some(grid_at(100)),
+            by: Some(GridBy::Rekordbox),
+            cues: vec![moved_cue()],
+            cue_owner: Some(owner),
+        };
+        let (gw, sent) = library(Some(grid_at(100)), adopted);
+        let res = post_cue(&gw, json!({"op": "adopt", "seen": shown_json()})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let reply = body_json(res).await;
+        assert_eq!(
+            reply["cue_owner"],
+            json!({"by": "user", "from": "rekordbox", "at_ms": 1_798_452_000_000_i64})
+        );
+        assert_eq!(reply["cues"][0]["at_ms"], 1250);
+        assert_eq!(reply["grid"]["first_beat_ms"], 100);
+        let res = post_cue(&gw, json!({"op": "revert", "seen": shown_json()})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let sent = sent.lock().unwrap().clone();
+        match sent.as_slice() {
+            [LibraryRequest::AdoptCues { hash, seen }, LibraryRequest::RevertCues { seen: again, .. }] =>
+            {
+                assert_eq!(hash.as_str(), "sha256:aa");
+                assert_eq!(seen.len(), 3);
+                assert_eq!(seen[2].kind, CueKind::Loop { length_ms: 500 });
+                assert_eq!(again, seen);
+            }
+            other => panic!("one AdoptCues and one RevertCues, got {other:?}"),
+        }
+    }
+
+    /// The other two owners in the contract's shape, in a grid edit's answer too.
+    #[tokio::test]
+    async fn every_grid_and_cue_answer_says_whose_the_cues_are() {
+        for (owner, wire) in [
+            (CueOwner::Imported, json!({"by": "imported"})),
+            (CueOwner::Yours { adopted: None }, json!({"by": "user"})),
+        ] {
+            let answer = LibraryResponse::UserGridSet {
+                shown: Some(grid_at(100)),
+                by: Some(GridBy::User),
+                cues: vec![],
+                cue_owner: Some(owner),
+            };
+            let (gw, _) = library(Some(grid_at(100)), answer);
+            let res = post(&gw, "sha256:aa", json!({"op": "undo", "expect": seen(100)})).await;
+            assert_eq!(body_json(res).await["cue_owner"], wire);
+            let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100})).await;
+            assert_eq!(body_json(res).await["cue_owner"], wire);
+        }
+    }
+
+    /// A stale adoption or revert is a 409 with what shows and whose it is; nothing to adopt or
+    /// revert is a 422, never a 200.
+    #[tokio::test]
+    async fn a_stale_adopt_is_a_409_and_nothing_to_adopt_or_revert_a_422() {
+        let changed = LibraryResponse::Error(ProtocolError::CueChanged {
+            shown: Some(grid_at(100)),
+            by: Some(GridBy::Rekordbox),
+            cues: vec![moved_cue()],
+            cue_owner: Some(CueOwner::Imported),
+        });
+        let (gw, _) = library(Some(grid_at(100)), changed);
+        for op in ["adopt", "revert"] {
+            let res = post_cue(&gw, json!({"op": op, "seen": []})).await;
+            assert_eq!(res.status(), StatusCode::CONFLICT, "{op}");
+            let reply = body_json(res).await;
+            assert_eq!(reply["reason"], "cue_changed");
+            assert_eq!(reply["cue_owner"], json!({"by": "imported"}));
+            assert_eq!(reply["cues"][0]["at_ms"], 1250);
+        }
+        for (refusal, op, reason) in [
+            (ProtocolError::NothingToAdopt, "adopt", "nothing_to_adopt"),
+            (ProtocolError::NoGrid, "adopt", "no_grid"),
+            (ProtocolError::NotAdopted, "revert", "not_adopted"),
+        ] {
+            let (gw, _) = library(Some(grid_at(100)), LibraryResponse::Error(refusal));
+            let res = post_cue(&gw, json!({"op": op})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{op}");
+            let reply = body_json(res).await;
+            assert_eq!(reply["reason"], reason);
+            assert!(reply["error"].is_string());
+        }
     }
 
     #[tokio::test]
@@ -1072,6 +1225,7 @@ mod tests {
             shown: Some(grid_at(100)),
             by: Some(GridBy::Rekordbox),
             cues: vec![moved_cue()],
+            cue_owner: Some(CueOwner::Imported),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let res = post(&gw, "sha256:aa", json!({"op": "revert", "expect": seen(7)})).await;
@@ -1172,6 +1326,7 @@ mod tests {
             shown: Some(grid_at(100)),
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
+            cue_owner: Some(CueOwner::Imported),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let res = post(&gw, "sha256:aa", json!({"op": "undo", "expect": seen(7)})).await;
@@ -1188,6 +1343,7 @@ mod tests {
             shown: Some(grid_at(100)),
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
+            cue_owner: Some(CueOwner::Imported),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let body = json!({"op": "undo", "expect": seen(100), "seen": []});

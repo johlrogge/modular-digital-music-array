@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use library_ipc_client::{
-    BarsPerPhrase, ContentHash, CueInfo, CueKind, GridBy, GridMethod, TrackInfo,
+    BarsPerPhrase, ContentHash, CueInfo, CueKind, CueOwner, GridBy, GridMethod, TrackInfo,
 };
 use serde::Serialize;
 use std::num::NonZeroU32;
@@ -164,12 +164,15 @@ impl ApiGrid {
 
 /// The body of `GET /api/tracks/{hash}/timeline`. `grid` is null for a track with no beat grid;
 /// `duration_ms` is null when the library does not know how long the track is (then there are no
-/// bar or phrase lines either).
+/// bar or phrase lines either). `cue_owner` says whose the cues are (#250 C4): `{"by":
+/// "imported"}`, `{"by": "user"}` or `{"by": "user", "from": "rekordbox", "at_ms": ...}`; null
+/// from a library that predates it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiTimeline {
     pub duration_ms: Option<u64>,
     pub cues: Vec<ApiCue>,
     pub grid: Option<ApiGrid>,
+    pub cue_owner: Option<CueOwner>,
 }
 
 impl ApiCue {
@@ -186,6 +189,7 @@ impl From<&TrackInfo> for ApiTimeline {
             duration_ms: t.length_ms(),
             cues: ApiCue::of_cues(&t.memory_cues),
             grid: ApiGrid::of(t),
+            cue_owner: t.cue_owner,
         }
     }
 }
@@ -225,6 +229,7 @@ mod tests {
         t.duration = Some(DurationSeconds::new(5));
         t.beat_grid = Some(BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4));
         t.beat_grid_by = Some(GridBy::Rekordbox);
+        t.cue_owner = Some(CueOwner::Imported);
         t.memory_cues = vec![
             CueInfo {
                 position_ms: 3000,
@@ -291,6 +296,8 @@ mod tests {
                     {"at_ms": 1100, "kind": "loop", "label": null, "index": 1, "end_ms": 3100},
                     {"at_ms": 600, "kind": "loop", "label": null, "index": null, "end_ms": 1100},
                 ],
+                // Whose the cues are (#250 C4), as the library says.
+                "cue_owner": {"by": "imported"},
                 "grid": {
                     "bpm": 120.0,
                     "bpm_hundredths": 12000,
