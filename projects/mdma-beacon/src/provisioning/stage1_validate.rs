@@ -29,8 +29,8 @@ impl ValidateHardwareAction {
                     ))),
                 }
             }
-            UnitType::Mdma101 | UnitType::Mdma303 => {
-                // 101/303 require exactly 1 drive
+            UnitType::Mdma101 => {
+                // 101 requires exactly 1 drive
                 if drives.len() != 1 {
                     Err(BeaconError::Hardware(format!(
                         "{} requires exactly 1 NVMe drive, found {}",

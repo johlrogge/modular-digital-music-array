@@ -21,7 +21,8 @@ mod stage6_finalize;
 pub use stage0_safety::CheckRaspberryPiAction;
 pub use stage1_validate::ValidateHardwareAction;
 pub use stage2_partition::{
-    describe_existing_drives, ExistingDrive, LayoutError, PartitionDrivesAction,
+    describe_existing_drives, drives_fingerprint, repartitioned_drives, ExistingDrive, LayoutError,
+    PartitionDrivesAction,
 };
 pub use stage3_format::FormatPartitionsAction;
 pub use stage4_install::InstallSystemAction;
@@ -53,7 +54,9 @@ pub async fn build_provisioning_plan(
     let stage1 = validate.plan(&stage0.assumed_output).await?;
 
     // Stage 2: Partition drives
-    let partition = PartitionDrivesAction;
+    let partition = PartitionDrivesAction {
+        data: install.partitions().to_vec(),
+    };
     let stage2 = partition.plan(&stage1.assumed_output).await?;
 
     // Stage 3: Format partitions
@@ -295,6 +298,62 @@ mod tests {
             console_password: None,
             existing_data: crate::types::ExistingDataPolicy::Preserve,
             wifi: crate::types::WifiSetup::None,
+            wipe_other: None,
+            wipe_all_fingerprint: None,
+        }
+    }
+
+    /// A file's code up to its test module (`#[cfg(test)]` then `mod tests`), not up to the
+    /// first `#[cfg(test)]` item, which may be a helper in the middle of the file.
+    pub(crate) fn without_test_module(code: &str) -> &str {
+        let mut from = 0;
+        while let Some(at) = code[from..].find("#[cfg(test)]") {
+            let at = from + at;
+            let after = code[at + "#[cfg(test)]".len()..].trim_start();
+            if after.starts_with("mod tests") {
+                return &code[..at];
+            }
+            from = at + 1;
+        }
+        code
+    }
+
+    #[test]
+    fn the_scan_stops_at_the_test_module_not_at_a_test_helper() {
+        let code = "a\n#[cfg(test)]\npub fn helper() {}\nb\n#[cfg(test)]\nmod tests {\nc\n}\n";
+        assert_eq!(
+            without_test_module(code),
+            "a\n#[cfg(test)]\npub fn helper() {}\nb\n"
+        );
+        assert_eq!(without_test_module("no tests"), "no tests");
+    }
+
+    /// The beacon knows nothing about music (#276): the data partitions are the profiles'. The
+    /// code of the partition, format and mount stages, and the types they share, names none of
+    /// MDMA's (stage 5 has its own scan for packages and services).
+    #[test]
+    fn the_disk_stages_name_no_data_partition() {
+        let sources = [
+            ("stage1_validate.rs", include_str!("stage1_validate.rs")),
+            ("stage2_partition.rs", include_str!("stage2_partition.rs")),
+            ("stage3_format.rs", include_str!("stage3_format.rs")),
+            ("stage4_install.rs", include_str!("stage4_install.rs")),
+            ("stage6_finalize.rs", include_str!("stage6_finalize.rs")),
+            ("provisioning/types.rs", include_str!("types.rs")),
+            ("provisioning/mod.rs", include_str!("mod.rs")),
+            ("types.rs", include_str!("../types.rs")),
+            ("block_devices.rs", include_str!("../block_devices.rs")),
+        ];
+        for (file, code) in sources {
+            let code = without_test_module(code).to_lowercase();
+            assert!(
+                code.lines().count() > 50,
+                "{file}: only {} lines scanned",
+                code.lines().count()
+            );
+            for name in ["music", "metadata", "cache", "303"] {
+                assert!(!code.contains(name), "{file} names {name}");
+            }
         }
     }
 
@@ -310,7 +369,7 @@ mod tests {
             "packages = [\"a\"]",
         )
         .unwrap();
-        let install = node_profile::merge(vec![profile], &[])
+        let install = node_profile::merge(vec![profile], &node_profile::Reserved::default())
             .unwrap()
             .select(&[])
             .unwrap();
