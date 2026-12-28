@@ -12,6 +12,7 @@ import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
 import { cueOnTop, cueText, isHotLoop, isLoop } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
+import { slotIndex } from "./transportKeys.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -328,7 +329,7 @@ export const jumpTo = (cursorMs, to) => ({ cursorMs: to, back: cursorMs });
  * @param {number | null} back
  * @param {string} jump
  */
-export const jumpTarget = (cues, back, jump) => (jump === "back" ? back : hotCueMs(cues, jump.charCodeAt(0) - 65));
+export const jumpTarget = (cues, back, jump) => (jump === "back" ? back : hotCueMs(cues, slotIndex(jump)));
 
 /**
  * The fixed time pages the window touches within the track, as wide as the view (the window's width): page p is
@@ -519,8 +520,6 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
   return null;
 }
 
-/** The hot cue slot a letter names, 0 for A to 7 for H: the node's number. @param {string} letter */
-const slotIndex = (letter) => letter.charCodeAt(0) - 65;
 
 /**
  * The request of an edit key: where it goes and what it says (a cue's body is an ApiCueEdit). A grid effect is a grid edit (`gridEdit`). A cue effect goes to the

@@ -348,13 +348,66 @@ test("bar and phrase steps that land a sample short go on from where they landed
   assertEquals(seeks().map((b) => (b as { to_ms: number }).to_ms), [22_000, 24_000, 22_000, 32_000, 48_000, 32_000, 16_000]);
 });
 
-test("1 to 7 jump to their hot cues; 8, with none, says so and seeks nothing", async () => {
+test("1 to 7 jump to their hot cues A to G; 8, H with none, says so and seeks nothing", async () => {
   await playing(A);
   for (const k of ["1", "2", "3", "4", "5", "6", "7", "8"]) {
     assertEquals(key(k).defaultPrevented, true);
     await drawn();
   }
-  assertEquals([seeks().map((s) => (s as { to_ms: number }).to_ms), toastText()], [[30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000], "No hot cue 8"]);
+  assertEquals([seeks().map((s) => (s as { to_ms: number }).to_ms), toastText()], [[30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000], "No hot cue H"]);
+});
+
+const backs = () => node.posts().filter((s) => s.path === "/api/preview/back").length;
+const lastRow = () => (doc.activeElement as El | null)?.closest("li")?.dataset.at ?? null;
+
+test("the letter after ' is the deck's alone: 'b says the slots are capitals and never goes back, 'G seeks G and never moves to the last row", async () => {
+  await reopen([line(A), line(B), line(C)]);
+  await playing(A);
+  doc.activeElement = null;
+  key("'");
+  key("b");
+  await drawn();
+  const said = [toastText(), backs()];
+  key("'");
+  key("G", { shiftKey: true });
+  await drawn();
+  assertEquals([said, seeks().map((s) => (s as { to_ms: number }).to_ms), doc.activeElement, backs()], [["Hot cues are A-H", 0], [90_000], null, 0]);
+});
+
+test("a ' lets go when the focus moves: ', into a field and back, then G seeks nothing and goes to the last row", async () => {
+  await reopen([line(A), line(B), line(C)]);
+  await playing(A);
+  doc.activeElement = null;
+  key("'");
+  (viewRoot.querySelector('[data-pane="lib"] input') as El).focus();
+  doc.activeElement = null;
+  key("G", { shiftKey: true });
+  await drawn();
+  assertEquals([seeks(), lastRow()], [[], "2"]);
+});
+
+test("a ' lets go on a click, and on a key it does not act on: then B does nothing", async () => {
+  await playing(A);
+  doc.activeElement = null;
+  key("'");
+  doc.dispatch(doc.body, "pointerdown", {});
+  const clicked = key("B", { shiftKey: true }).defaultPrevented;
+  key("'");
+  key("x", { ctrlKey: true }); // a shortcut: not the deck's, and the ' is over
+  const chord = key("B", { shiftKey: true }).defaultPrevented;
+  await drawn();
+  assertEquals([clicked, chord, seeks()], [false, false, []]);
+});
+
+test("'A to 'G jump to their hot cues on the deck, as in the editor; the ' takes no quick find", async () => {
+  await playing(A);
+  const quotes: boolean[] = [];
+  for (const l of "AG") {
+    quotes.push(key("'").defaultPrevented);
+    assertEquals(key(l, { shiftKey: true }).defaultPrevented, true);
+    await drawn();
+  }
+  assertEquals([quotes, seeks().map((s) => (s as { to_ms: number }).to_ms)], [[true, true], [30_000, 90_000]]);
 });
 
 test("the step keys change the step size the timeline shows", async () => {

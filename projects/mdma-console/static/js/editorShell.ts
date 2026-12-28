@@ -24,7 +24,7 @@ import { overview } from "./overviewStrip.js";
 import { zoomedView } from "./zoomedView.js";
 import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
-import { loadTimeline, releaseTimeline, storeTimeline } from "./timeline.js";
+import { loadTimeline, releaseTimeline, setStep, stepNow, storeTimeline } from "./timeline.js";
 import { profileOf, showProfile, spanOf } from "./waveformParts.js";
 import { classed, emptyHost, mountPage, mountRoot, type Root } from "./pageRoots.js";
 import { pageWorld } from "./pageFrames.js";
@@ -184,6 +184,8 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
       case "like":
         // The page's like (core.js actions.flip, as player.js's m), on the editor's track, from the marks the catalogue holds.
         return void actions.flip(hash, title, marksOf(hash));
+      case "step":
+        return setStep(e.n);
       case "zoom":
         return zoomPref.write(String(e.sec));
       case "pinchIdle":
@@ -205,7 +207,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
     e.stopPropagation();
     if (route === "browser") return;
     taken = false;
-    tell({ type: "key", press: keyOf(e) });
+    tell({ type: "key", press: { ...keyOf(e), step: stepNow() } });
     if (taken) e.preventDefault(); // not taken: not ours, its default stays
   };
   const onPage = () => tell({ type: "close", follow: false });

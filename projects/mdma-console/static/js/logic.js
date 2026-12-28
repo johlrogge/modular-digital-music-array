@@ -1164,14 +1164,6 @@ export const hotCueMs = (cues, index) => hotCue(cues, index)?.at_ms ?? null;
 export const hotCue = (cues, index) => cues.find((c) => (c.kind === "hot" || isHotLoop(c)) && c.index === index) ?? null;
 
 /**
- * Which way a key cycles the beat-step size: "," back, "." forward, anything else null. Unshifted on
- * Swedish and US layouts (no [ ] keys: they need AltGr on Swedish ones).
- * @param {string} key
- * @returns {-1 | 1 | null}
- */
-export const stepKeyDir = (key) => (key === "," ? -1 : key === "." ? 1 : null);
-
-/**
  * Queue edits by index. All return new arrays; the input is never mutated.
  * @param {string[]} queue
  * @param {number} i

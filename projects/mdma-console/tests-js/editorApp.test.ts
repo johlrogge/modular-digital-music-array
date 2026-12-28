@@ -31,7 +31,7 @@ function run(s: State, ...actions: Action[]) {
   }
   return { s, types, last: effects as readonly Record<string, unknown>[] };
 }
-const key = (k: string): Action => ({ type: "key", press: { key: k, shift: k !== k.toLowerCase() } });
+const key = (k: string): Action => ({ type: "key", press: { key: k, shift: k !== k.toLowerCase(), step: 8 } });
 const keys = (ks: string) => [...ks].map(key);
 /** The editor opened on a track with a grid (or `timeline`), loaded, the player as `player` says. */
 function loaded(timeline: ApiTimeline = TIMELINE, player = IDLE): State {

@@ -7,7 +7,8 @@
 // Step size n (1, 4, 8, 16 or 32 beats, default 8) is a per-device preference, kept in localStorage like the theme.
 // While previewing and no text field has the focus: Left / Right step n beats, Shift+Left / Shift+Right go to the
 // previous / next bar start and PageUp / PageDown to the previous / next phrase start (both logic.js markTarget, from
-// the step cursor `aim` while it holds: TlState; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
+// the step cursor `aim` while it holds: TlState; Up / Down are row navigation), , and . cycle n, 'A to 'H and the pads
+// 1..8 jump to hot cue A to H (pad 1 is A). Those keys are transportKeys.js's, the editor's too; the pads are the deck's.
 //
 // On utsikt (#262 S2b, ADR-073): while a preview shows, the deck holds one `.tl` of two sibling roots, the overview
 // strip (overviewStrip.ts) and the timeline's own root (the pins, the waveform's row, the steps and the time), whose
@@ -22,8 +23,9 @@ import { api, cachedPromise, call, enc, loadCatalogue, on, plural, store } from 
 import { typing } from "./dom.js";
 import { toast } from "./toast.js";
 import { clockText, fmtMs } from "./format.js";
-import { noModifiers } from "./keys.js";
-import { hotCueMs, isPreviewOf, markTarget, NO_GRID, stepKeyDir } from "./logic.js";
+import { noModifiers, typedKey } from "./keys.js";
+import { hotCueMs, isPreviewOf, markTarget, NO_GRID } from "./logic.js";
+import { cycleStep, isModifierKey, slotAfter, slotIndex, STEPS, type TransportPress, transportKey } from "./transportKeys.js";
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
 import { phrasesOf } from "./overview.js";
 import { overview, type Spec } from "./overviewStrip.js";
@@ -33,13 +35,14 @@ import { browserEnv } from "./poll.js";
 import type { WaveformWorld } from "./waveformRoot.js";
 import { browserStorage, pref } from "./storage.js";
 import { forgetSpectra, forgetSpectrum, loadSpectrum, profilesOnce, requestWaveform } from "./waveform.js";
-import { fracOf, nextRecheck, outcomeOf } from "./waveformDraw.js";
+import { fracOf, hotCueLetter, nextRecheck, outcomeOf } from "./waveformDraw.js";
 import { type ComputeState, pickedProfile, profileOf, showProfile, spanOf, waveformRow } from "./waveformParts.js";
 import type { ApiCue, ApiTimeline, ApiTrack, WaveformProfile } from "../../types/api.d.ts";
 
-export const STEPS = [1, 4, 8, 16, 32] as const;
 const DEFAULT_STEP = 8;
 const stepPref = pref(browserStorage, "mdma-beat-step", STEPS.map(String), String(DEFAULT_STEP));
+/** The step size n this device keeps: the deck's, and the editor's arrows'. */
+export const stepNow = (): number => Number(stepPref.read());
 
 /* ------------------------------------------------------------ the fetched timelines (the one cache) */
 
@@ -122,12 +125,8 @@ export interface TlState {
   readonly aim: number | null;
 }
 
-/** What a preview key does: n beats, the previous or next bar or phrase start, n one size down or up, a hot cue's pad (1..8). */
-export type PreviewKey =
-  | { readonly kind: "beats"; readonly dir: -1 | 1 }
-  | { readonly kind: "mark"; readonly marks: "bars_ms" | "phrases_ms"; readonly dir: -1 | 1 }
-  | { readonly kind: "cycle"; readonly dir: -1 | 1 }
-  | { readonly kind: "cue"; readonly pad: number };
+/** What a preview key does: a transport key (transportKeys.js), or a hot cue's `slot` ("A" to "H": a pad, or the letter after ') or a `miss` after ' (slotAfter). */
+export type PreviewKey = TransportPress | ReturnType<typeof slotAfter>;
 
 /** The visit an effect was asked in: its track, and the visit number its answer comes back with. */
 interface Visit {
@@ -218,26 +217,22 @@ function recheck(s: TlState, attempt: number): Step<TlState, TlEffect> {
 /** A seek to `ms` with the step cursor `aim`: a bar or phrase step's mark, or null for any other seek. */
 const seekOf = (s: TlState, ms: number, aim: number | null = null): Step<TlState, TlEffect> => ({ state: { ...s, aim }, effects: [{ type: "seek", ...visitOf(s), ms }] });
 
-/** What a preview key does with the timeline `l` at `pos`. A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
+/** What a preview key does with the timeline `l` at `pos` (a ' waits for its letter in the key wiring: init). A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
 function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type: "key" }): Step<TlState, TlEffect> {
   const same = { state: s, effects: [] };
+  const say = (text: string): Step<TlState, TlEffect> => ({ state: s, effects: [{ type: "toast", text }] });
   const grid = l.data.grid;
-  switch (press.kind) {
-    case "beats":
-    case "mark": {
-      if (!grid) return repeat ? same : { state: s, effects: [{ type: "toast", text: NO_GRID }] };
-      if (press.kind === "beats") return tlUpdate(s, { type: "beats", dir: press.dir });
-      const to = markTarget(grid[press.marks], s.aim ?? pos, press.dir);
-      return to === null ? same : seekOf(s, to, to);
-    }
-    case "cycle":
-      return repeat ? same : tlUpdate(s, { type: "cycle", dir: press.dir });
-    case "cue": {
-      if (repeat) return same;
-      const at = hotCueMs(l.data.cues, press.pad - 1);
-      return at === null ? { state: s, effects: [{ type: "toast", text: "No hot cue " + press.pad }] } : seekOf(s, at);
-    }
+  if ("move" in press) {
+    if (!grid) return repeat ? same : say(NO_GRID);
+    if (press.move === "beat") return tlUpdate(s, { type: "beats", dir: press.dir });
+    const to = markTarget(grid[press.move === "bar" ? "bars_ms" : "phrases_ms"], s.aim ?? pos, press.dir);
+    return to === null ? same : seekOf(s, to, to);
   }
+  if (repeat || "prefix" in press) return same;
+  if ("cycle" in press) return tlUpdate(s, { type: "cycle", dir: press.cycle });
+  if ("miss" in press) return press.miss ? say(press.miss) : same;
+  const at = hotCueMs(l.data.cues, slotIndex(press.slot));
+  return at === null ? say("No hot cue " + press.slot) : seekOf(s, at);
 }
 
 export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
@@ -261,10 +256,8 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
       return a.pos === s.pos && a.dur === s.dur ? same : { state: { ...s, pos: a.pos, dur: a.dur }, effects: [] };
     case "n":
       return a.n === s.step ? same : { state: { ...s, step: a.n }, effects: [{ type: "step", n: a.n }] };
-    case "cycle": {
-      const at = STEPS.indexOf(s.step as (typeof STEPS)[number]);
-      return tlUpdate(s, { type: "n", n: STEPS[(at + a.dir + STEPS.length) % STEPS.length]! });
-    }
+    case "cycle":
+      return tlUpdate(s, { type: "n", n: cycleStep(s.step, a.dir)! });
     case "beats":
       return l && l.data.grid ? { state: { ...s, aim: null }, effects: [{ type: "beats", hash: s.hash, by: a.dir * s.step }] } : same;
     case "pin":
@@ -301,21 +294,28 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
   }
 }
 
-/** What a preview key does (no modifiers but Shift, no text field focused: the caller checks), or null for another key. The one reading of the keys. */
-function previewKey(key: string, shift: boolean): PreviewKey | null {
-  const dir = key === "ArrowLeft" || key === "PageUp" ? -1 : 1;
-  if (key === "ArrowLeft" || key === "ArrowRight") return shift ? { kind: "mark", marks: "bars_ms", dir } : { kind: "beats", dir };
-  if (shift) return null;
-  if (key === "PageUp" || key === "PageDown") return { kind: "mark", marks: "phrases_ms", dir };
-  const n = stepKeyDir(key);
-  if (n !== null) return { kind: "cycle", dir: n };
-  return /^[1-8]$/.test(key) ? { kind: "cue", pad: Number(key) } : null;
+/**
+ * What a preview key does (no modifiers but Shift, no modifier key itself, no text field focused: the caller checks),
+ * or null for another key: after a ' (`armed`) any key finishes it (slotAfter; a held ' keeps waiting); else a
+ * transport key (transportKeys.js) or a pad, 1 to 8 (pad 1 is A).
+ */
+function previewKey(e: { key: string; shiftKey: boolean; repeat: boolean }, armed: boolean): PreviewKey | null {
+  const key = typedKey(e);
+  if (armed && e.repeat) return { prefix: "'" };
+  if (armed) return slotAfter(key);
+  return transportKey(e) ?? (!e.shiftKey && /^[1-8]$/.test(key) ? { slot: hotCueLetter(Number(key) - 1)! } : null);
 }
 
-/** The action of a preview key at `pos` ms (previewKey), or null for another key. */
-export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }, pos: number): TlAction | null {
-  const press = previewKey(e.key, e.shiftKey);
+/** The action of a preview key at `pos` ms (previewKey), `armed` after a ', or null for another key. */
+export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }, pos: number, armed = false): (TlAction & { type: "key" }) | null {
+  const press = previewKey(e, armed);
   return press ? { type: "key", press, repeat: e.repeat, pos } : null;
+}
+
+/** The step size n is `n` beats now (the editor's , and .): kept, and shown by the deck. */
+export function setStep(n: number): void {
+  stepPref.write(String(n));
+  keysTo?.dispatch({ type: "n", n });
 }
 
 /** How long the track is: the player's duration (`dur`, 0 when it can't say) or the timeline's. */
@@ -334,7 +334,8 @@ const pinsView = (cues: readonly ApiCue[], span: number): View<TlAction> =>
     cues
       .filter((c) => c.kind === "hot")
       .map((c, i) => {
-        const name = c.label || (c.index != null ? String(c.index + 1) : "•");
+        // The slot's letter, as everywhere (#250 F4), and the cue's own name when it has one.
+        const name = [hotCueLetter(c.index) ?? "•", c.label].filter(Boolean).join(" ");
         return v("button", { key: i, type: "button", class: "tl-pin", "data-pin": String(i), style: { "--at": fracOf(c.at_ms, span) * 100 + "%" }, title: "Jump to " + name + " · " + fmtMs(c.at_ms), on: { click: { type: "pin", at_ms: c.at_ms } } }, name);
       }),
   );
@@ -398,7 +399,7 @@ async function computed(hash: string): Promise<ComputeState | null> {
 
 
 /** The deck's timeline shown, to which the preview keys go. One deck at a time (the workbench's). */
-let keysTo: { readonly dispatch: Dispatch<TlAction>; readonly loaded: () => boolean } | null = null;
+let keysTo: { readonly dispatch: Dispatch<TlAction>; readonly loaded: () => boolean; armed: boolean } | null = null;
 
 /**
  * The timeline of the track being previewed, in `slot` (the deck's): `show(t)` with the track previewed (null: none)
@@ -507,7 +508,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
     released.add(tell);
     const stopProgress = onProgress(paint);
     paint();
-    const keys = { dispatch, loaded: () => !!drawn() && typeof drawn()!.load === "object" };
+    const keys = { dispatch, loaded: () => !!drawn() && typeof drawn()!.load === "object", armed: false };
     keysTo = keys;
     return {
       dispatch,
@@ -548,12 +549,25 @@ export function init(): void {
       forgetSpectra(); // a spectrum may have been computed by then: ask the node again so it shows up
     }
   });
-  document.addEventListener("keydown", (e: KeyboardEvent) => {
+  const onKey = (e: KeyboardEvent) => {
+    const to = keysTo;
+    if (!to || isModifierKey(e.key)) return; // Shift between ' and its letter keeps it waiting
+    // A ' waits for the very next key only, whatever happens to that key here.
+    const armed = to.armed;
+    to.armed = false;
     // A key a row already took (a list's PageUp and PageDown page its rows) is not the timeline's too.
-    if (e.defaultPrevented || !store.player.preview || !noModifiers(e) || typing() || !keysTo || !keysTo.loaded()) return;
-    const a = keyAction(e, position().pos);
+    if (e.defaultPrevented || !store.player.preview || !noModifiers(e) || typing() || !to.loaded()) return;
+    const a = keyAction(e, position().pos, armed);
     if (!a) return;
-    e.preventDefault();
-    keysTo.dispatch(a);
-  });
+    e.preventDefault(); // ' too: Firefox's quick find
+    if (armed) e.stopPropagation(); // the letter after ' is the deck's alone: 'b never goes back (player.js), 'G never to the last row
+    to.armed = "prefix" in a.press;
+    to.dispatch(a);
+  };
+  // After a ', the deck hears the next key first; a click or the focus moving lets the ' go.
+  document.addEventListener("keydown", (e: KeyboardEvent) => keysTo?.armed && onKey(e), { capture: true });
+  document.addEventListener("keydown", onKey);
+  const letGo = () => void (keysTo && (keysTo.armed = false));
+  document.addEventListener("pointerdown", letGo, { capture: true });
+  document.addEventListener("focusin", letGo, { capture: true });
 }

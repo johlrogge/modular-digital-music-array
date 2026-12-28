@@ -112,7 +112,8 @@ Deno.test("the timeline: pins over the strip, then the waveform's row, then the 
     const kids = (d.q(".tl-root")!.children as El[]).map((k) => k.getAttribute("class"));
     const pins = d.qa(".tl-pin").map((p) => [p.textContent, p.style.getPropertyValue("--at"), p.getAttribute("title")]);
     assertEquals([d.q(".tl")!.hasAttribute("aria-busy"), d.q(".tl-strip .tl-bar") !== null, kids], [false, true, ["tl-pins", "tl-wf-row", "tl-ctl"]]);
-    assertEquals(pins, [["1", "12.5%", "Jump to 1 · 0:30"], ["Drop", "25%", "Jump to Drop · 1:00"]]);
+    // The slots' letters, A to H as everywhere (#250 F4), with a cue's own name when it has one.
+    assertEquals(pins, [["A", "12.5%", "Jump to A · 0:30"], ["B Drop", "25%", "Jump to B Drop · 1:00"]]);
     assertEquals(d.q(".tl-time")!.textContent, "0:00 / 4:00");
   } finally {
     d.stop();
@@ -253,7 +254,7 @@ Deno.test("a key a focused element already took (a list row paging its rows) is 
   }
 });
 
-Deno.test("the preview keys: , and . cycle n round, 1 and 2 jump to their hot cues, 3 says there is none; held, each acts once", async () => {
+Deno.test("the preview keys: , and . cycle n round, 1 and 2 jump to their hot cues, 3 says C is none; held, each acts once", async () => {
   const d = await deck(TRACK_A);
   try {
     for (const k of [",", ",", ",", "."]) doc.press(k);
@@ -263,7 +264,41 @@ Deno.test("the preview keys: , and . cycle n round, 1 and 2 jump to their hot cu
     doc.press("2", { repeat: true } as never);
     doc.press("3");
     await drawn();
-    assertEquals([n, seeks(), toastText()], [["1"], [{ to_ms: 30_000, placement: "free", hash: A }], "No hot cue 3"]);
+    assertEquals([n, seeks(), toastText()], [["1"], [{ to_ms: 30_000, placement: "free", hash: A }], "No hot cue C"]);
+  } finally {
+    d.stop();
+    kept.delete("mdma-beat-step");
+  }
+});
+
+Deno.test("' then B seeks hot cue B; ' then C says there is none; ' then b says the slots are capitals, and a held ' keeps waiting", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    const quote = doc.press("'");
+    doc.press("'", { repeat: true } as never);
+    doc.press("Shift", { shiftKey: true });
+    doc.press("B", { shiftKey: true });
+    await drawn();
+    const jumped = seeks();
+    doc.press("'");
+    doc.press("C", { shiftKey: true });
+    await drawn();
+    const none = toastText();
+    doc.press("'");
+    doc.press("b");
+    await drawn();
+    assertEquals([quote.defaultPrevented, jumped, none, toastText(), seeks().length], [true, [{ to_ms: 60_000, placement: "free", hash: A }], "No hot cue C", "Hot cues are A-H", 1]);
+  } finally {
+    d.stop();
+  }
+});
+
+Deno.test("the editor's , and . set the deck's n too (setStep): it shows, and is kept", async () => {
+  const d = await deck(TRACK_A);
+  try {
+    timeline.setStep(16);
+    await drawn();
+    assertEquals([pressedN(d.qa), timeline.stepNow()], [["16"], 16]);
   } finally {
     d.stop();
     kept.delete("mdma-beat-step");
@@ -478,7 +513,7 @@ Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from w
     [{ type: "beats", hash: A, by: 8 }],
     [{ type: "seek", hash: A, visit: 1, ms: 18_000 }],
     [{ type: "seek", hash: A, visit: 1, ms: 32_000 }],
-    [{ type: "toast", text: "No hot cue 4" }],
+    [{ type: "toast", text: "No hot cue D" }],
   ]);
   const top = tlUpdate(readyState({ step: 32 }), { type: "cycle", dir: 1 });
   assertEquals([top.state.step, top.effects, keyAction({ key: "1", shiftKey: true, repeat: false }, 0), keyAction({ key: "x", shiftKey: false, repeat: false }, 0)], [1, [{ type: "step", n: 1 }], null, null]);

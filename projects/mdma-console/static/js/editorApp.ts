@@ -22,7 +22,7 @@ import {
   afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
-import { clockText } from "./format.js";
+import { clockText, plural } from "./format.js";
 import { motionTarget } from "./logic.js";
 import { fracOf } from "./waveformDraw.js";
 import { pickedProfile, spanOf, waveformRow } from "./waveformParts.js";
@@ -156,6 +156,8 @@ export type EdEffect =
   | { readonly type: "toast"; readonly text: string }
   /** Like the editor's track, or unlike it (ml), as the page's m does. */
   | { readonly type: "like" }
+  /** The step size n (, and .) is `n` beats now: the deck's too (timeline.ts setStep). */
+  | { readonly type: "step"; readonly n: number }
   /** Keep the zoom (seconds visible) on this device. */
   | { readonly type: "zoom"; readonly sec: number }
   /** A pinch moved: it goes idle WHEEL_IDLE_MS after the last. */
@@ -294,6 +296,7 @@ function keyed(s: EdState, effect: KeyEffect, repeat: boolean): Step<EdState, Ed
   if (effect === "zoom-in" || effect === "zoom-out") return zoomed(s, effect === "zoom-in" ? 1 : -1);
   if (effect === "like") return { state: s, effects: [{ type: "like" }] }; // the track's, with or without its timeline
   if (typeof effect === "object" && effect.refuse) return { state: s, effects: [{ type: "toast", text: effect.refuse }] }; // said with or without the timeline: never dropped
+  if (typeof effect === "object" && effect.stepSize) return { state: s, effects: [{ type: "step", n: effect.stepSize }, { type: "toast", text: plural(effect.stepSize, "beat") + " a step" }] };
   const r = readyOf(s);
   if (!r || typeof effect !== "object" && effect !== "preview" && effect !== "click") return none(s); // select, help, consumed: the state says it
   if (effect === "preview") return space(s, r);
