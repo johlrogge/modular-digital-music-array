@@ -7,9 +7,7 @@
 //! library track, so a grid, a dry-run plan and an energy are each decided once per track.
 
 use crate::backfill;
-use crate::grid::{
-    describe, last_import_grid, plan_grid_action, shown_by_rekordbox, GridAction, GridCase,
-};
+use crate::grid::{describe, last_import_grid, plan_grid_action, shown_by_rekordbox, GridAction};
 use crate::metadata::{self, Fact};
 use crate::precision::{ImportInput, Precision};
 use crate::report::track_ref;
@@ -521,11 +519,12 @@ impl Enricher<'_> {
                     existing.and_then(|t| t.beat_grid.as_ref()),
                     self.input.precision,
                 ) {
-                    // equal to a grid that is not rekordbox's: nothing to upgrade, as before
-                    GridAction::Write {
-                        case: GridCase::FinerPrecision,
-                        ..
-                    } if !shown_by_rekordbox(existing) => GridAction::Unchanged,
+                    // equal to a grid that is not rekordbox's (a user's): nothing to re-read
+                    GridAction::Write { case, .. }
+                        if case.rereads_rekordbox() && !shown_by_rekordbox(existing) =>
+                    {
+                        GridAction::Unchanged
+                    }
                     action => action,
                 }
             };

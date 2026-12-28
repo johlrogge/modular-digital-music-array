@@ -113,10 +113,10 @@ pub fn location_to_hash(entries: &[HashLocation]) -> HashMap<String, String> {
 /// - `beats_per_bar`: the numerator of `Metro`, 4 when missing, unparsable or 0.
 /// - Anchor: Rekordbox's first TEMPO may sit on any beat of the bar (`Battito`,
 ///   1-based). The grid is anchored at `Inizio` (**rounded** to ms) and its
-///   `beat_one` is the first downbeat at or after it: `(bpb - battito + 1).rem_euclid(bpb)`
-///   beats on (ADR-059 §1), so no beat moves and the beats before the first
-///   downbeat survive. A `Battito` outside `1..=bpb` still wraps into the bar
-///   (it never panics); a missing or 0 `Battito` counts as 1.
+///   `beat_one` starts the bar the anchor sits in, `battito - 1` beats before it
+///   (`rekordbox_xml::xml::bar_one_index`, ADR-059 §1, #250), so no beat moves.
+///   A `Battito` outside `1..=bpb` still wraps into the bar (it never panics); a
+///   missing or 0 `Battito` counts as 1.
 ///
 /// On import rekordbox's grid is read with this; on export MDMA's stored grid is
 /// written back with [`tempo_from_grid`] (ADR-005, amended 2026-11-20).
@@ -126,13 +126,10 @@ pub fn grid_from_tempo(anchor: &TempoAnchor, average_bpm: Option<Bpm>) -> Option
         .and_then(|b| Bpm::from_f32(b).ok())
         .or(average_bpm)?;
     let beats_per_bar = anchor.beats_per_bar();
-    let battito = anchor.beat_in_bar();
-    // Beats from the anchor up to the next downbeat (0 when the anchor is one).
-    let beats_to_downbeat =
-        (i32::from(beats_per_bar) + 1 - i32::from(battito)).rem_euclid(i32::from(beats_per_bar));
+    let bar = NonZeroU8::new(beats_per_bar).unwrap_or(NonZeroU8::MIN);
     let first_beat_ms = (anchor.inizio_seconds * 1000.0).round().max(0.0) as i32;
     Some(BeatGrid {
-        beat_one: beats_to_downbeat,
+        beat_one: rekordbox_xml::xml::bar_one_index(0, anchor.beat_in_bar(), bar),
         // The importing side knows how the grid was read and stamps it.
         ..BeatGrid::new(first_beat_ms, bpm, beats_per_bar)
     })
@@ -707,12 +704,12 @@ mod tests {
         assert_eq!(first_beat_ms_of(grid_from_tempo(&anchor, None)), 1_000);
     }
 
-    /// 120 BPM: a beat is 500 ms. The anchor on Battito b is normalised to the
-    /// next downbeat: inizio + ((bpb - b + 1) % bpb) * beat_len.
+    /// 120 BPM: a beat is 500 ms. Beat 1 starts the bar the anchor on Battito b sits in
+    /// (#250): inizio - (b - 1) * beat_len.
     #[test]
-    fn battito_1_to_4_normalise_to_the_next_downbeat() {
+    fn battito_1_to_4_put_beat_one_at_the_start_of_the_anchors_bar() {
         let avg = Some(Bpm::from_f32(120.0).unwrap());
-        for (battito, expected) in [(1, 1_000), (2, 2_500), (3, 2_000), (4, 1_500)] {
+        for (battito, expected) in [(1, 1_000), (2, 500), (3, 0), (4, -500)] {
             let anchor = tempo(1.0, Some(120.0), Some(4), Some(battito));
             assert_eq!(
                 first_beat_ms_of(grid_from_tempo(&anchor, avg)),
@@ -723,11 +720,13 @@ mod tests {
     }
 
     #[test]
-    fn battito_2_at_0_491_s_moves_to_the_downbeat_at_1966_ms() {
-        // Unchanged by the grid-truth rule: beat 2 of a 122 BPM bar, three beats
-        // (0.4918 s each) before the next downbeat.
+    fn battito_2_at_0_491_s_has_beat_one_a_beat_before_it() {
+        // Beat 2 of a 122 BPM bar (0.4918 s a beat): bar 1 starts a beat earlier, about 0 ms
+        // (#250); beat 0 stays the anchor.
         let anchor = tempo(0.491, Some(122.0), Some(4), Some(2));
-        assert_eq!(first_beat_ms_of(grid_from_tempo(&anchor, None)), 1_966);
+        let grid = grid_from_tempo(&anchor, None).expect("a grid");
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (491, -1));
+        assert_eq!(first_beat_ms_of(Some(grid)), -1);
     }
 
     #[test]
@@ -765,11 +764,11 @@ mod tests {
     #[test]
     fn metro_numerator_gives_beats_per_bar_and_shapes_the_downbeat() {
         let anchor = tempo(1.0, Some(120.0), Some(3), Some(2));
-        // bpb 3, battito 2: (3 - 2 + 1) % 3 = 2 beats on.
+        // bpb 3, battito 2: the bar starts a beat before the anchor.
         let grid = grid_from_tempo(&anchor, None).expect("a grid");
         assert_eq!(grid.beats_per_bar, 3);
-        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_000, 2));
-        assert_eq!(first_beat_ms_of(Some(grid)), 2_000);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_000, -1));
+        assert_eq!(first_beat_ms_of(Some(grid)), 500);
     }
 
     #[test]

@@ -373,10 +373,25 @@ impl BeatGrid {
         let last = (self.nearest_beat_number(duration_ms) - one).div_euclid(every) + 1;
         let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
         (first..=last)
-            .map(|line| self.beat_ms(line.saturating_mul(every).saturating_add(one)))
-            .filter(|at| (0..=end).contains(at))
-            .map(|at| at as u64)
+            .filter_map(|line| self.line_ms(line.saturating_mul(every).saturating_add(one), end))
             .collect()
+    }
+
+    /// Where the line on beat `n` shows in a track of `0..=end_ms`: at its ms, or at 0 when it
+    /// lies less than [`BEAT_TOLERANCE_NS`] before the track. Rekordbox's bar 1 can start a
+    /// fraction of a ms before 0 (Gloria, #250: -0.54 ms, which rounds to -1); that is the
+    /// track's first line, within rekordbox's own rounding. None outside the track.
+    fn line_ms(&self, n: i64, end_ms: i64) -> Option<u64> {
+        let at = self.beat_ms(n);
+        if (0..=end_ms).contains(&at) {
+            return Some(at as u64);
+        }
+        let reach = i128::from(BEAT_TOLERANCE_NS) * self.nano();
+        (at < 0
+            && end_ms >= 0
+            && n.unsigned_abs() <= MAX_BEAT_NUMBER.unsigned_abs()
+            && self.position_scaled(n) >= -reach)
+            .then_some(0)
     }
 
     /// The bar lines within `0..=duration_ms`: every `beats_per_bar` beats.
@@ -715,6 +730,26 @@ mod tests {
         // Beat -3 is at 1 000 ms - 1 500 ms < 0: dropped. Beat 0 is at 2 500.
         let g = grid(2_500, 120, 4);
         assert_eq!(g.lines(6_000, every(3)), vec![1_000, 2_500, 4_000, 5_500]);
+    }
+
+    /// #250, Gloria: rekordbox's first beat at 461 ms on its bar's beat 2 at 130 BPM puts bar 1
+    /// at -0.54 ms, which rounds to -1. A line less than [`BEAT_TOLERANCE_NS`] before the track
+    /// is the track's first line, at 0; one further before is not in the track.
+    #[test]
+    fn a_line_within_the_beat_tolerance_before_the_track_is_at_zero() {
+        let gloria = grid(461, 130, 4).with_beat_one(-1);
+        assert_eq!(gloria.beat_one_ms(), -1);
+        let phrases = gloria.phrases(60_000, BarsPerPhrase::DEFAULT);
+        assert_eq!(phrases, vec![0, 29_538, 59_076]);
+        assert_eq!(gloria.bars(2_000), vec![0, 1_846]);
+        assert_eq!(gloria.lines(500, every(1)), vec![0, 461]);
+        // 0.8 ms before the track (beyond the tolerance) is before it.
+        let early = BeatGrid::from_fine(
+            499_200_000,
+            NanoBpm::from(Bpm::from_u32(120).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(early.lines(1_000, every(1)), vec![499, 999]);
     }
 
     #[test]

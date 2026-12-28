@@ -16,6 +16,7 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
 - **Amended by ADR-069 (beat grids at rekordbox precision), 2026-12-20:** §2 (units: the anchor is nanoseconds and the tempo billionths of a BPM in the model, `nano_bpm` arrives now in place of the reserved `micro_bpm`), §7 (grids compare in fine units) and §8 (the wire carries the fine fields beside the legacy ones; the stick reader hands over every beat, not anchors).
 - **Amended by #250 (loops, docs/design/250-first-usable-release.md), 2026-12-28:** §3: a user loop is a `CueOnBeat` with `loop_beats`; a hot loop holds its slot; `seen` compares a loop's end.
 - **Amended by #250 C4 (rekordbox's cues become yours, docs/design/250-c4-adopt-cues.md, Joakim's answers in Ludwig 1701), 2026-12-28:** §3: adopting and reverting cues, the `offset_ms` and `loop_end_offset_ms` of a `CueOnBeat`, and one order of the shown cues; §5: an import leaves an adopted track's cues alone (built in S2).
+- **Amended by #250 (phrase anchor, docs/design/250-phrase-anchor.md, Joakim's choices in Ludwig 1702), 2026-12-29:** §1: an import's beat 1 is the bar rekordbox's first beat sits in (rule A); lines a fraction of a ms before 0 are drawn at 0. §7: rekordbox does carry a phrase phase (`Battito`), so a rekordbox grid that differs only in beat 1, by whole bars, is re-read once (`BarOne`); a user grid is left alone.
 
 ## Context
 
@@ -34,6 +35,8 @@ Accepted, 2026-12-18 (Joakim approved the model and answers).
 
 - **Lattice.** Beat k is at `first_beat_ms + k·period`. `first_beat_ms` is beat 0 and may be negative.
 - **`beat_one`** is the lattice index of a bar's beat 1. Absent means 0. Bars and phrases are counted from it.
+- **An import's beat 1 (#250, rule A, 2026-12-29).** Rekordbox's bar 1 is the bar its first beat sits in, by that beat's `Battito` (the XML's first `TEMPO`, or the first beat a stick's `PQTZ` lists): `beat_one = first_listed_index − (bar_position − 1)`, one rule for both readers (`rekordbox_xml::xml::bar_one_index`). Beat 0 is unchanged (the first anchor, or the stick's first downbeat), so no `CueOnBeat` index moves. Beat 1 may lie before 0 ms: Gloria's first beat is at 461 ms on `Battito` 2 at 130 BPM, so bar 1 starts at −0.54 ms. Before, beat 1 was the first downbeat at or after the first beat, which put every phrase line a bar late on most tracks.
+- **Lines at the start.** A bar, beat or phrase line less than `BEAT_TOLERANCE_NS` (0.75 ms) before 0 ms is drawn at 0 (`BeatGrid::lines`): within rekordbox's own rounding it is the track's first line. Further before, it is outside the track.
 - **Display.** n = k − beat_one, bar = ⌊n / bpb⌋ + 1, beat = n mod bpb + 1. Before beat 1, bars are 0 or negative.
 - **Constant tempo only.** A tempo map is a different value type. Imports keep refusing variable tempo.
 
@@ -125,8 +128,14 @@ Each edit is a pure function on `music_primitives::BeatGrid`.
 
 - **Grids compare by lattice, not by field.** There are two relations:
   - **Strict (same lattice):** the same tempo and bar length, and beat 1 at the same time (so the same phrases). Uses: compare-and-set (§5) and "edited in MDMA".
-  - **Bar phase:** the same beats and bars at the incoming precision, whichever bar each counts as beat 1 (beat 1 of one is a bar start of the other). Uses: import "unchanged", the MDMA-stick roundtrip (0 facts), and rekordbox's own copies of a track. Rekordbox carries no phrase phase, so the roundtrip cannot tell beat 1 from beat 1 plus whole bars.
-- **Consequence:** a rekordbox beat 1 moved by whole bars reads as unchanged on import. A beat 1 moved by a part of a bar is a change.
+  - **Bar phase:** the same beats and bars at the incoming precision, whichever bar each counts as beat 1 (beat 1 of one is a bar start of the other). Uses: import "unchanged", the MDMA-stick roundtrip (0 facts), and rekordbox's own copies of a track. ~~Rekordbox carries no phrase phase, so the roundtrip cannot tell beat 1 from beat 1 plus whole bars.~~
+- ~~**Consequence:** a rekordbox beat 1 moved by whole bars reads as unchanged on import.~~ A beat 1 moved by a part of a bar is a change.
+- **Amended (#250, 2026-12-29): rekordbox carries a phrase phase.** The new fact is `Battito`: rekordbox's bar 1 is the bar of its first beat (§1). So the bar-phase relation no longer decides alone:
+  - **`BarOne`.** When rekordbox's grid is the one shown, and the incoming grid has the same beats and bars, the same beat 0 (`beat_base_shift` 0), and beat 1 on another bar, the import writes it as a re-read of rekordbox (not an edit in rekordbox), and retracts the old one. The beats stay, so cues on beats stay, an adopted track's too.
+  - It is idempotent (the next import finds the same lattice), and counted: in the import report (`of which bar 1 re-read (#250) N`, with a `bar 1 re-read` reason on each grid line), and in the grids-only re-read as the `BarOne` case. A dry run counts it and writes nothing.
+  - A user grid shown above rekordbox's is never replaced or hidden by it: the user's bar 1 is the user's (`p` moves it). Such a track reads as unchanged.
+  - A grid numbered from another beat 0 (the same bars anchored elsewhere, #304) is not a `BarOne`: it reads as unchanged, as before.
+- **Exports and the read-back.** An export still names only the first bar start at or after 0 ms (§8), with `Battito` 1 in the XML. Read back by rule A, a stick of MDMA's own export has bar 1 at the bar of its first listed beat, and an XML at that first bar start: when the shown beat 1 is another bar, a re-import of MDMA's own export re-reads bar 1 (`BarOne`, once) unless the shown grid is the user's. Making the exports carry bar 1 by rule A is a follow-up (#307).
 - Cues compare by resolved position.
 
 ### 8. Wire and exports

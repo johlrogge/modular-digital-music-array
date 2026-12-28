@@ -6,8 +6,8 @@
 //! special here is the **evidence gate**: a grid is written only when
 //!
 //! - (a) the library's live rekordbox grid equals the stick's at the stored precision, which
-//!   shows this copy of the track produced it ([`GridCase::FinerPrecision`], or already
-//!   [`GridVerdict::Unchanged`]); or
+//!   shows this copy of the track produced it ([`GridCase::FinerPrecision`], its bar 1 re-read
+//!   as [`GridCase::BarOne`], or already [`GridVerdict::Unchanged`]); or
 //! - (b) the track has no grid at all, and the stick track is probably the library track (the
 //!   host's identify checks that with header reads only, ADR-066).
 //!
@@ -71,6 +71,21 @@ pub(crate) fn plan(
         ) if crate::grid::shown_by_rekordbox(Some(existing)) => {
             (action, GridVerdict::FinerPrecision)
         }
+        // rekordbox's bar 1 re-read (#250): over its own shown grid only, like an upgrade; a
+        // user's grid that has the same beats is the user's to move (`p`), so it is unchanged
+        (
+            _,
+            action @ GridAction::Write {
+                case: GridCase::BarOne,
+                ..
+            },
+        ) => {
+            if crate::grid::shown_by_rekordbox(Some(existing)) {
+                (action, GridVerdict::BarOne)
+            } else {
+                (GridAction::Unchanged, GridVerdict::Unchanged)
+            }
+        }
         (
             _,
             action @ GridAction::Write {
@@ -113,7 +128,8 @@ fn drift_ms(old: &BeatGrid, new: &BeatGrid, span_ms: i64) -> Option<i64> {
 }
 
 /// How far the stick's grid `new` numbers its beats from the grid the library shows, when the
-/// import counted the two the same grid (`Unchanged`, or the `FinerPrecision` upgrade: bar phase,
+/// import counted the two the same grid (`Unchanged`, the `FinerPrecision` upgrade or the `BarOne`
+/// re-read: bar phase,
 /// ADR-059 §7, which does not compare the numbering). The user's cues on beats follow the shown
 /// grid's indices, so a write of `new` would move each by this many beats (#250, bar phase (a)).
 /// Measured only: nothing is re-numbered.
@@ -124,7 +140,7 @@ fn beat_base_shift(
 ) -> Option<BeatBaseShift> {
     if !matches!(
         verdict,
-        GridVerdict::Unchanged | GridVerdict::FinerPrecision
+        GridVerdict::Unchanged | GridVerdict::FinerPrecision | GridVerdict::BarOne
     ) {
         return None;
     }
@@ -150,7 +166,7 @@ pub(crate) fn row(
         _ => (None, 0),
     };
     let user_grid = existing.is_some_and(|t| t.beat_grid_by == Some(GridBy::User));
-    let written = matches!(verdict, GridVerdict::FinerPrecision | GridVerdict::New);
+    let written = verdict.writes();
     // The cues of rekordbox's claim show on the grid the library shows: moved only when the
     // grid replaced is the one shown (no user's grid above it).
     let cues: &[_] = existing.map_or(&[], |t| t.rekordbox_cues.as_slice());
@@ -329,6 +345,91 @@ mod tests {
         assert_eq!(verdicts(&second), [GridVerdict::Unchanged]);
         // (it only asks again for the legacy twin to go: the grids stay what they were)
         assert_eq!(grids(&lib), held, "a re-run changes nothing");
+    }
+
+    /// Understanding as the stick really lists it: its first beat (520 ms) on its bar's beat 3,
+    /// so the first downbeat is the third beat. The grid an import before #250 wrote for it
+    /// (exact, bar 1 on that downbeat), and the stick track.
+    fn understanding_from_beat_three() -> (RekordboxTrack, BeatGrid) {
+        let mut beats = beats(81_216_600_000, 363);
+        for (n, beat) in beats.iter_mut().enumerate() {
+            beat.bar_position = ((n + 2) % 4 + 1) as u8;
+        }
+        let track = RekordboxTrack {
+            tempo: GridEvidence::Beats(beats),
+            ..rb("Understanding", 0)
+        };
+        let rekordbox_xml::xml::TempoKind::Constant(constant) = track.tempo.classify(None) else {
+            panic!("constant expected");
+        };
+        let now = rekordbox_roundtrip::grid_from_constant(&constant);
+        assert_eq!(now.beat_one, -4, "bar 1 is the bar of the first beat");
+        let old = BeatGrid {
+            beat_one: 0,
+            method: Some(GridMethod::RekordboxStick),
+            ..now
+        };
+        (track, old)
+    }
+
+    /// #250: the grids-only re-read counts and writes rekordbox's bar 1 (`BarOne`) once; the dry
+    /// run counts it and writes nothing.
+    #[test]
+    fn the_bar_one_re_read_is_counted_written_once_and_then_unchanged() {
+        let lib = FakeLibrary::new();
+        let (track, old) = understanding_from_beat_three();
+        lib.seed(&hash('d'), MusicValue::BeatGrid(old), rekordbox());
+
+        let dry = reread(&lib, &track, true);
+        assert_eq!(verdicts(&dry), [GridVerdict::BarOne]);
+        assert_eq!(grids(&lib), [old], "a dry run writes nothing");
+        let said = crate::words::render(&rekordbox_import_report::ImportReport {
+            dry_run: true,
+            facts: Some(dry.facts),
+            grid_rows: dry.grid_rows.clone(),
+            ..rekordbox_import_report::ImportReport::default()
+        })
+        .out
+        .join("\n");
+        assert!(said.contains("1 bar 1 re-read"), "{said}");
+        assert!(said.contains("1 would be written"), "{said}");
+
+        let first = reread(&lib, &track, false);
+        assert_eq!(verdicts(&first), [GridVerdict::BarOne]);
+        let held = grids(&lib);
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(
+            (held[0].first_beat_ms, held[0].beat_one),
+            (old.first_beat_ms, -4)
+        );
+        assert_eq!(first.grid_rows[0].cue_shift_ms, 0);
+        assert_eq!(first.grid_rows[0].beat_base_shift.map(|s| s.beats), Some(0));
+
+        let second = reread(&lib, &track, false);
+        assert_eq!(verdicts(&second), [GridVerdict::Unchanged]);
+        assert_eq!(grids(&lib), held);
+    }
+
+    /// #250, decision 3: the re-read never replaces a user's grid shown above rekordbox's.
+    #[test]
+    fn the_bar_one_re_read_leaves_a_user_grid_alone() {
+        let lib = FakeLibrary::new();
+        let (track, old) = understanding_from_beat_three();
+        lib.seed(&hash('d'), MusicValue::BeatGrid(old), rekordbox());
+        let user = BeatGrid {
+            method: None,
+            ..old
+        };
+        lib.seed(
+            &hash('d'),
+            MusicValue::BeatGrid(user),
+            user_fact_source("0"),
+        );
+        let before = grids(&lib);
+
+        let report = reread(&lib, &track, false);
+        assert_eq!(verdicts(&report), [GridVerdict::Unchanged]);
+        assert_eq!(grids(&lib), before);
     }
 
     #[test]

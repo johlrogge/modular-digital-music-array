@@ -57,6 +57,11 @@ pub(crate) enum GridCase {
     /// two put every beat on the same ms, so the exact marker spreads (ADR-069 §5). Not an edit
     /// in rekordbox.
     FinerPrecision,
+    /// The library's rekordbox grid and the incoming one have the same beats and bars and
+    /// differ only in beat 1, by whole bars: bar 1 is now the bar rekordbox's first beat sits in
+    /// (#250, rule A), where an earlier import put it on the first downbeat. A re-read of
+    /// rekordbox, not an edit in it; beat 0 stays, so no cue on a beat moves.
+    BarOne,
 }
 
 /// What the three-way rule decides for one library track.
@@ -74,7 +79,8 @@ pub(crate) enum GridDecision {
 /// decision 8): an XML grid equal to a stored stick grid at the XML precision is
 /// current, whatever method the stored one has. The bar-phase rule of
 /// `music_primitives::BeatGrid::bar_phase_offset_ms` (ADR-059 §7), at the input's precision:
-/// rekordbox says nothing of phrases, so a beat 1 moved by whole bars is unchanged.
+/// the same beats and bars. A beat 1 moved by whole bars is the same grid here; whether it is
+/// rekordbox's bar 1 re-read is [`moves_bar_one`]'s (#250).
 pub(crate) fn same_grid(info: &BeatGrid, grid: &BeatGrid, precision: Precision) -> bool {
     // The incoming beat 1 is a bar start of the stored grid, so a negative stored anchor
     // equals the first bar start an export wrote.
@@ -98,7 +104,7 @@ pub(crate) fn same_grid(info: &BeatGrid, grid: &BeatGrid, precision: Precision) 
 /// track (`0..=span_ms`) and the same bars (ADR-069 §5)? The two lists of whole-ms beats are
 /// equal (exactly: a beat a ms off is another grid here, unlike two copies of a track, which
 /// may differ by `COPY_TOLERANCE_NS`), and the incoming beat 1 is a bar start of the stored
-/// grid (rekordbox says nothing of phrases).
+/// grid (its bar 1 is [`moves_bar_one`]'s).
 pub(crate) fn same_beats(info: &BeatGrid, grid: &BeatGrid, span_ms: i64) -> bool {
     let (Some(stored), Some(incoming)) = (info.grid(), grid.grid()) else {
         return info.same_grid_as(grid);
@@ -159,6 +165,18 @@ pub(crate) fn same_incoming(
     same_as_stored(info, grid, legacy_downbeat_ms, precision)
 }
 
+/// Does the incoming grid, the same beats and bars as the stored `info` (the caller's
+/// [`same_incoming`]), put beat 1 on another bar of them (#250, [`GridCase::BarOne`])? Both
+/// number their beats from the same beat 0 (`beat_base_shift` 0), so the beat-1 indices compare
+/// as they are and a cue on a beat stays where it is; a grid numbered from elsewhere is not a
+/// re-read of this one (issue #304) and is left as it is.
+pub(crate) fn moves_bar_one(info: &BeatGrid, incoming: &BeatGrid) -> bool {
+    let (Some(stored), Some(incoming)) = (info.grid(), incoming.grid()) else {
+        return false;
+    };
+    stored.beat_base_shift(&incoming) == 0 && stored.beat_one() != incoming.beat_one()
+}
+
 /// The three-way rule: `base` is the grid the last rekordbox import wrote (the latest
 /// grid fact with the rekordbox origin), `mdma` the library's grid now, `rekordbox`
 /// the grid of the input, compared at its `precision`. With no `base`, MDMA's grid
@@ -192,7 +210,11 @@ pub(crate) fn decide_grid(
         return GridDecision::Take(GridCase::FinerPrecision);
     }
     if same(mdma) {
-        return GridDecision::Current;
+        return if moves_bar_one(mdma, rekordbox) {
+            GridDecision::Take(GridCase::BarOne)
+        } else {
+            GridDecision::Current
+        };
     }
     let Some(base) = base else {
         return GridDecision::Take(GridCase::NoEarlierImport);
@@ -242,7 +264,15 @@ impl GridCase {
             Self::NoEarlierImport => ChangeWhy::SourceOfTruth,
             Self::EditedInBoth => ChangeWhy::EditedInBoth,
             Self::FinerPrecision => ChangeWhy::PrecisionUpgrade,
+            Self::BarOne => ChangeWhy::BarOne,
         }
+    }
+
+    /// Whether the case only re-reads the grid rekordbox gave before (a finer precision, or its
+    /// bar 1): it replaces rekordbox's own shown grid, never another shown above it (a user's
+    /// that merely equals it would be hidden by it, ADR-059 §5).
+    pub(crate) fn rereads_rekordbox(self) -> bool {
+        matches!(self, Self::FinerPrecision | Self::BarOne)
     }
 }
 
@@ -473,6 +503,67 @@ mod tests {
             ),
             GridAction::RetractTruncation(stick_info(1_000))
         );
+    }
+
+    /// #250: the same beats and bars with beat 1 a whole number of bars away, from the same
+    /// beat 0, is rekordbox's bar 1 re-read: written once, then current. For either input.
+    #[test]
+    fn a_beat_one_whole_bars_away_on_the_same_beats_is_a_bar_one_re_read() {
+        let with_one = |beat_one| BeatGrid {
+            beat_one,
+            ..stick_info(2_000)
+        };
+        let (old, new) = (with_one(0), with_one(-4));
+        for precision in [XML, super::Precision::STICK] {
+            let decide = |base: &BeatGrid, mdma: &BeatGrid, incoming: &BeatGrid| {
+                super::decide_grid(Some(base), Some(mdma), incoming, None, precision, 10_000)
+            };
+            assert_eq!(
+                decide(&old, &old, &new),
+                GridDecision::Take(GridCase::BarOne)
+            );
+            assert_eq!(
+                decide(&new, &new, &new),
+                GridDecision::Current,
+                "idempotent"
+            );
+            // Several bars away is the same case.
+            assert_eq!(
+                decide(&old, &old, &with_one(60)),
+                GridDecision::Take(GridCase::BarOne)
+            );
+            // A beat 1 off the bars is another grid, edited in rekordbox.
+            assert_eq!(
+                decide(&old, &old, &with_one(1)),
+                GridDecision::Take(GridCase::EditedInRekordbox)
+            );
+            // An MDMA edit is the three-way rule's, as before.
+            let nudged = stick_info(2_010);
+            assert_eq!(decide(&old, &nudged, &new), GridDecision::KeepMdma);
+        }
+        assert_eq!(GridCase::BarOne.why(), ChangeWhy::BarOne);
+        assert!(GridCase::BarOne.rereads_rekordbox());
+        assert!(GridCase::FinerPrecision.rereads_rekordbox());
+        assert!(!GridCase::EditedInRekordbox.rereads_rekordbox());
+    }
+
+    /// A grid numbered from another beat 0 (the same bars anchored a bar away, issue #304) is
+    /// not a re-read of this one's bar 1: its cues on beats would move. It stays current.
+    #[test]
+    fn the_same_bars_numbered_from_elsewhere_are_no_bar_one_re_read() {
+        let stored = stick_info(2_000);
+        // 120 BPM: anchored a bar earlier with beat 1 at the same ms.
+        let incoming = BeatGrid {
+            beat_one: 4,
+            ..stick_info(0)
+        };
+        assert!(!super::moves_bar_one(&stored, &incoming));
+        assert_eq!(
+            super::decide_grid(Some(&stored), Some(&stored), &incoming, None, XML, 0),
+            GridDecision::Current
+        );
+        // Anchored a bar earlier and bar 1 a bar earlier too: still not this grid's beats.
+        assert!(!super::moves_bar_one(&stored, &stick_info(0)));
     }
 
     /// A method alone does not make a grid edited: MDMA's method-less grid equals the

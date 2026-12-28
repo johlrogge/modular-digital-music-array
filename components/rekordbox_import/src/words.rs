@@ -571,6 +571,10 @@ pub fn grid_line(change: &Change) -> Option<String> {
             "{who}: {old} \u{2192} {new} (precision upgrade: the stick's exact grid replaces \
              the one stored in hundredths)"
         ),
+        ChangeWhy::BarOne => format!(
+            "{who}: {old} \u{2192} {new} (bar 1 re-read: the bar rekordbox's first beat is in; \
+             the phrases move, the beats and cues stay)"
+        ),
         ChangeWhy::CopiesDisagree { copies } => {
             format!("{who}: {copies} rekordbox tracks have different grids; MDMA's stays")
         }
@@ -591,6 +595,7 @@ pub fn grid_case_name(verdict: GridVerdict) -> &'static str {
         GridVerdict::Unread => "Unread",
         GridVerdict::Differs => "Differs",
         GridVerdict::Conflict => "Conflict",
+        GridVerdict::BarOne => "BarOne",
     }
 }
 
@@ -606,6 +611,7 @@ fn grid_case_words(verdict: GridVerdict) -> &'static str {
         GridVerdict::Unread => "library unreadable, FAILED",
         GridVerdict::Differs => "differs, left as it is",
         GridVerdict::Conflict => "copies disagree, left as it is",
+        GridVerdict::BarOne => "bar 1 re-read",
     }
 }
 
@@ -645,9 +651,7 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
         || {
             counts
                 .iter()
-                .filter(|(verdict, _)| {
-                    matches!(verdict, GridVerdict::FinerPrecision | GridVerdict::New)
-                })
+                .filter(|(verdict, _)| verdict.writes())
                 .map(|(_, n)| n)
                 .sum()
         },
@@ -718,10 +722,7 @@ fn beat_base_total(report: &ImportReport, lines: &mut Lines) {
         "Beat base: {} of {compared} tracks the import counts as the same grid number their beats differently",
         shifting.len()
     );
-    let written: Vec<_> = shifting
-        .iter()
-        .filter(|row| row.verdict == GridVerdict::FinerPrecision)
-        .collect();
+    let written: Vec<_> = shifting.iter().filter(|row| row.verdict.writes()).collect();
     if !written.is_empty() {
         line.push_str(&format!(
             "; {} {}",
@@ -902,6 +903,26 @@ fn warning_line(warning: &Warning) -> Option<String> {
     })
 }
 
+/// `    of which bar 1 re-read (#250) 3`: how many of the grids written only move beat 1 to the
+/// bar rekordbox's first beat is in. None when no grid does (the grid lines say why each is).
+fn bar_one_count(report: &ImportReport) -> Option<String> {
+    let count = report
+        .changes
+        .iter()
+        .filter(|change| {
+            matches!(
+                change,
+                Change::Grid {
+                    action: ChangeAction::Write,
+                    why: ChangeWhy::BarOne,
+                    ..
+                }
+            )
+        })
+        .count();
+    (count > 0).then(|| format!("    of which bar 1 re-read (#250) {count}"))
+}
+
 fn enrichment(
     report: &ImportReport,
     facts: &rekordbox_import_report::FactTallies,
@@ -930,6 +951,7 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Beat grid", &facts.beat_grid, dry_run));
+    lines.out.extend(bar_one_count(report));
     lines.out.extend(
         report
             .changes
