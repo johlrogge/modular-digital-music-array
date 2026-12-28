@@ -6,7 +6,7 @@ Designed by the architect on 2026-12-28. Nothing is built yet. Joakim put it int
 - A `PSSI` tag in each track's `.EXT` file on the stick. The XML carries nothing, so this is stick-only.
 - It holds a mood (high, mid, low), a lighting bank, an end beat, and one entry per phrase: its beat, its kind and a variant (Intro, Up 2, Down, Chorus 1, Verse 3, Bridge, Outro), plus a fill beat.
 - cdj-media 0.5.0, already pinned, reads it (`TrackAnalysis.phrases`). MDMA drops it today (`pioneer_import/src/reader.rs:167-203`), and every phrase line is a 16-bar lattice from beat 1.
-- **Coverage risk:** cdj-media measured PSSI in only 157 of 826 `.EXT` files on one stick. A read-only count on JOHLYROGER, Gloria included, comes before the build.
+- **Coverage (devops, read-only, 2026-12-28):** JOHLYROGER has 157 of 873 `.EXT` files with PSSI (18%). Neither of Gloria's two analysis files has it (P055/0003066B and P004/00008068; their `.2EX` files weren't checked). So this slice shows Gloria nothing until rekordbox analyses her phrases.
 
 ## Design
 - **Positions:** a phrase's PQTZ beat becomes a lattice index of the imported grid, an exact index shift. Sections follow the shown grid by index, as `CueOnBeat` does, so they move with every nudge, `b` and `p`.
