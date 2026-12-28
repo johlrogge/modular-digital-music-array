@@ -21,7 +21,7 @@ use crate::precision::Precision;
 use crate::report::GridChoice;
 use library_ipc_client::{ContentHash, GridBy, TrackInfo};
 use music_facts::{BeatGrid, GridPrecision};
-use rekordbox_import_report::{GridRow, GridVerdict, GridView, TrackRef};
+use rekordbox_import_report::{BeatBaseShift, GridRow, GridVerdict, GridView, TrackRef};
 use std::collections::HashSet;
 
 /// What the re-read does about the grid of one library track, decided once from all its copies.
@@ -112,6 +112,30 @@ fn drift_ms(old: &BeatGrid, new: &BeatGrid, span_ms: i64) -> Option<i64> {
         .max()
 }
 
+/// How far the stick's grid `new` numbers its beats from the grid the library shows, when the
+/// import counted the two the same grid (`Unchanged`, or the `FinerPrecision` upgrade: bar phase,
+/// ADR-059 §7, which does not compare the numbering). The user's cues on beats follow the shown
+/// grid's indices, so a write of `new` would move each by this many beats (#250, bar phase (a)).
+/// Measured only: nothing is re-numbered.
+fn beat_base_shift(
+    verdict: GridVerdict,
+    existing: Option<&TrackInfo>,
+    new: Option<&BeatGrid>,
+) -> Option<BeatBaseShift> {
+    if !matches!(
+        verdict,
+        GridVerdict::Unchanged | GridVerdict::FinerPrecision
+    ) {
+        return None;
+    }
+    let shown = existing?.beat_grid?.grid()?;
+    let new = new?.grid()?;
+    Some(BeatBaseShift {
+        beats: shown.beat_base_shift(&new),
+        beats_per_bar: shown.beats_per_bar().get(),
+    })
+}
+
 /// The report row of one library track: the case, the grids, how far the beats and the cues on
 /// beats move when the grid is replaced.
 pub(crate) fn row(
@@ -153,6 +177,8 @@ pub(crate) fn row(
         user_grid,
         cues_on_beat: cues.len(),
         cue_shift_ms,
+        beat_base_shift: beat_base_shift(verdict, existing, new.as_ref()),
+        user_cues_on_beat: existing.and_then(|t| t.user_cues_on_beat),
         note: match choice {
             GridChoice::Write { copies, .. } => copies.note(),
             _ => None,
@@ -544,5 +570,92 @@ mod tests {
             row.cue_shift_ms
         );
         assert!(!row.user_grid);
+    }
+
+    /// A user's hot cue on beat `beat` (`CueOnBeat`): it shows at that beat of the shown grid.
+    fn users_cue(beat: i32, slot: u8) -> MusicValue {
+        MusicValue::CueOnBeat {
+            beat,
+            kind: music_facts::CueKind::Hot,
+            label: None,
+            index: Some(slot),
+            loop_beats: None,
+        }
+    }
+
+    #[test]
+    fn a_stored_grid_numbered_a_bar_earlier_reports_a_beat_base_shift_of_one_bar() {
+        // the same beats and bars as the stick's, but beat 0 a bar (4 beats, 2 955 ms) earlier:
+        // the stick's beat k is the stored grid's beat k + 4
+        let earlier = BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..BeatGrid::new(520 - 2_955, Bpm::try_from(8_122u32).unwrap(), 4)
+        };
+        let lib = FakeLibrary::new();
+        lib.seed(&hash('d'), MusicValue::BeatGrid(earlier), rekordbox());
+        lib.seed(&hash('d'), users_cue(8, 0), user_fact_source("0"));
+        lib.seed(&hash('d'), users_cue(16, 1), user_fact_source("0"));
+        let (track, _) = understanding();
+
+        let report = reread(&lib, &track, true);
+
+        // the import counts it the same grid (bar phase, ADR-059 §7): an upgrade
+        assert_eq!(verdicts(&report), [GridVerdict::FinerPrecision]);
+        let row = &report.grid_rows[0];
+        assert_eq!(
+            row.beat_base_shift,
+            Some(rekordbox_import_report::BeatBaseShift {
+                beats: 4,
+                beats_per_bar: 4
+            })
+        );
+        assert_eq!(row.user_cues_on_beat, Some(2));
+        // read-only: the dry run measures, nothing moves
+        assert_eq!(lib.write_count(), 0);
+    }
+
+    #[test]
+    fn the_same_numbering_reports_no_shift_and_another_grid_none() {
+        let (track, _) = understanding();
+        let lib = FakeLibrary::new();
+        lib.seed(&hash('d'), MusicValue::BeatGrid(legacy()), rekordbox());
+        let report = reread(&lib, &track, true);
+        let row = &report.grid_rows[0];
+        assert_eq!(row.verdict, GridVerdict::FinerPrecision);
+        assert_eq!(row.beat_base_shift.map(|s| s.beats), Some(0));
+        assert_eq!(row.user_cues_on_beat, Some(0), "counted, and none");
+        // a grid the stick's is not: no shift is measured
+        let lib = FakeLibrary::new();
+        let other = BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..BeatGrid::new(400, Bpm::try_from(9_000u32).unwrap(), 4)
+        };
+        lib.seed(&hash('d'), MusicValue::BeatGrid(other), rekordbox());
+        let report = reread(&lib, &track, true);
+        let row = &report.grid_rows[0];
+        assert_eq!(row.verdict, GridVerdict::Differs);
+        assert_eq!(row.beat_base_shift, None);
+    }
+
+    /// A library that predates the count (or a gateway that drops it) says nothing of the
+    /// user's cues on beats: the row says unknown, never zero.
+    #[test]
+    fn a_library_that_does_not_count_the_users_cues_leaves_them_unknown() {
+        let (track, _) = understanding();
+        let mut existing = library_ipc_client::TrackInfo::new(hash('d'));
+        existing.rekordbox_beat_grid = Some(legacy());
+        existing.beat_grid = Some(legacy());
+        assert_eq!(existing.user_cues_on_beat, None);
+        let choice = crate::report::choose_grid(&[&track]);
+
+        let row = row(
+            &crate::track_ref(&track),
+            GridVerdict::FinerPrecision,
+            Some(&existing),
+            &choice,
+        );
+
+        assert_eq!(row.beat_base_shift.map(|s| s.beats), Some(0));
+        assert_eq!(row.user_cues_on_beat, None);
     }
 }
