@@ -8,7 +8,9 @@
 
 use crate::actions::{Action, ActionId, PlannedAction};
 use crate::error::{BeaconError, Result};
-use crate::provisioning::types::{ConfiguredSystem, MountPoint, Partition, ProvisionedSystem};
+use crate::provisioning::types::{
+    ConfiguredSystem, MountPoint, OsMount, Partition, ProvisionedSystem,
+};
 use boot_health::{
     assess, list_modules, parse_installed_version, BootFacts, BootHealth, KERNEL_PKG,
 };
@@ -151,7 +153,7 @@ async fn unmount_all(mount_root: &std::path::Path, partitions: &[Partition]) -> 
     let mut mount_paths: Vec<PathBuf> = partitions
         .iter()
         .map(|p| match p.mount_point {
-            MountPoint::Root => mount_root.to_path_buf(),
+            MountPoint::Os(OsMount::Root) => mount_root.to_path_buf(),
             _ => mount_root.join(
                 p.mount_point
                     .as_path()
