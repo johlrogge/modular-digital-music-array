@@ -14,8 +14,8 @@
 //   edit is in Up next's probe (gate.ts `arm`). The answer carries the track as it is now: core.js
 //   puts it in the store and fires "marks", and the row's heart is drawn again in place;
 //   the catalogue is not loaded again. Only a Facts event of the owned log makes core.js reload it
-//   (2 s after the last one), and on a node none reaches the page today: the console's event bridge
-//   dials playback's events.sock, not the gateway's, which is where ACID's events are relayed;
+//   (2 s after the last one); on a node they reach the page through the console's event bridge,
+//   which dials the gateway's publisher, where ACID's events are relayed (#285);
 // - sort: a click on the title column's sort button;
 // - scroll: the page scrolled one viewport down (the library follows the page's scroll);
 // - End: an End keydown on the focused row, dispatched in the page so the sample starts with it
