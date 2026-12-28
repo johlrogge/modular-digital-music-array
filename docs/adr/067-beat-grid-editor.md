@@ -144,7 +144,7 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 | 3 | Structure. | 2, cdj-media phrase reading |
 | 4 | Cues, patterns and export flags. | 2, 3; CDJ memory-cue limit measured |
 | 5 | Metronome. Moved into slice 1 by ADR-059. | — |
-| C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
+| C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat, amended 2026-12-28 to `mA` to `mH`, capitals only, §9; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
 | C2 | `mm` sets a memory cue on the cursor's beat (the cursor is the semi cue point; with a loop set, `mm` will make a memory loop later) and the `d` prefix deletes your cues (`dd` on the beat, `dm` its memory cue, `dA`–`dH` a hot cue anywhere, §9); imported cues stay (C4). `EditUserCue`, ADR-059 §3. **Done.** | C1 |
 | C3a | `u` and `U` undo and redo cue edits as well as grid edits, in one editor history, one ACID batch per state (ADR-059 §6). `StepUserGrid` gains `seen`, the cues the client shows, compared like `expect` (`CueChanged`, 409); the facts are unchanged. **Done, pending merge.** | C2 |
 | C3b | Loops (`<n>o`; `ml` stays "like", §9). | C3a |

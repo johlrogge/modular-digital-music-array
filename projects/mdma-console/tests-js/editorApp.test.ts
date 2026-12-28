@@ -61,6 +61,8 @@ Deno.test("ml likes the editor's track, loaded or not; ma sets nothing and says 
   const refused = run(loaded(), ...keys("ma"));
   assertEquals([refused.types.includes("send"), taken(refused)], [false, [{ type: "taken" }, { type: "toast", text: "Hot cues are A-H" }]]);
   assertEquals(run(loaded(), ...keys("mA")).types.includes("send"), true);
+  // Before the timeline is in, a refusal is still said, never dropped.
+  assertEquals(taken(run(edInitial("sha256:a", "Alpha", 16, IDLE).state, ...keys("ma"))), [{ type: "taken" }, { type: "toast", text: "Hot cues are A-H" }]);
 });
 
 Deno.test("a move goes to the line and paints; without a preview of its own it seeks nothing", () => {
