@@ -612,6 +612,15 @@ impl IndexedTrackInfo {
         self.resolved_cues().into_iter().map(Into::into).collect()
     }
 
+    /// How many of the user's cues (`CueOnBeat`) show on the shown grid: the cues that follow
+    /// its lattice indices, so every one moves when a grid with another index base replaces it
+    /// (ADR-059 §3). None show without a grid.
+    pub fn user_cues_on_beat(&self) -> usize {
+        self.beat_grid
+            .and_then(|g| g.grid())
+            .map_or(0, |grid| user_cues_on(&self.provenance, &grid).len())
+    }
+
     /// The distinct live grids `by` asserted, each as it is stored (method included, so a
     /// retract names it exactly), oldest first.
     pub fn live_grids_by(&self, by: library_ipc_protocol::GridBy) -> Vec<music_facts::BeatGrid> {
@@ -5157,6 +5166,32 @@ mod tests {
             .filter(|(v, _)| matches!(v, MusicValue::CueOnBeat { .. }))
             .collect();
         assert_eq!(live.len(), 2, "the replaced cue is retracted, not kept");
+    }
+
+    #[test]
+    fn the_users_cues_on_beats_are_counted_and_rekordboxs_are_not() {
+        let mut log = hot_cue_log(); // one rekordbox hot cue, in ms
+                                     // a cue on a beat that is not the user's (another source wrote it): not counted
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::CueOnBeat {
+                beat: 4,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+                loop_beats: None,
+            },
+            4,
+            &rekordbox(),
+        ));
+        assert_eq!(reloaded(&log).user_cues_on_beat(), 0);
+        set_cue(&mut log, 1, 2_100).unwrap();
+        set_cue(&mut log, 2, 3_100).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(track.user_cues_on_beat(), 2);
+        let info = track_info(&track, &AlbumCovers::build(std::slice::from_ref(&track)));
+        // measured, so known even when zero
+        assert_eq!(info.user_cues_on_beat, Some(2));
     }
 
     #[test]

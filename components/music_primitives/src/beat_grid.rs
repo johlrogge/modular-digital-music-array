@@ -274,6 +274,18 @@ impl BeatGrid {
         self.nearest_bar_start_ms(one) - one
     }
 
+    /// How many beats of this lattice lie from its beat 0 to the beat nearest `other`'s beat 0:
+    /// how far every lattice index moves when `other` replaces this grid (ADR-059 §3, index
+    /// alignment). A cue on beat `k` shows at `beat_ms(k)` here and at about
+    /// `beat_ms(k + shift)` on `other`. 0 when `other` keeps the index base (a nudge, a moved
+    /// beat 1); a multiple of the bar for a grid that is the same bars anchored at another bar
+    /// ([`same_bar_phase`](Self::same_bar_phase) does not see it). Exact, in integers.
+    pub fn beat_base_shift(&self, other: &Self) -> i64 {
+        let offset_ns = i128::from(other.first_beat_ns) - i128::from(self.first_beat_ns);
+        let n = round_div(offset_ns, self.nano(), NANO_PER_MINUTE);
+        i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
+    }
+
     /// The tempo in hundredths, rounded from the exact one (what the library shows).
     pub fn bpm(&self) -> Bpm {
         self.nano_bpm.to_bpm()
@@ -841,6 +853,28 @@ mod tests {
         assert!(!negative.same_bar_phase(&grid(1_901, 120, 4)));
         // Not the same lattice: beat 1 is a bar apart, so phrases would count from elsewhere.
         assert!(!negative.same_lattice(&grid(1_900, 120, 4)));
+    }
+
+    #[test]
+    fn the_same_bars_anchored_a_bar_later_shift_the_beat_base_by_a_bar() {
+        let g = grid_120();
+        // anchored 4 beats (2 000 ms) later: the same bars, but beat k there is beat k + 4 here
+        let later = grid(2_100, 120, 4);
+        assert!(g.same_bar_phase(&later));
+        assert_eq!(g.beat_base_shift(&later), 4);
+        assert_eq!(later.beat_base_shift(&g), -4);
+        assert_eq!(g.beat_ms(4), later.beat_ms(0));
+        // the same numbering: no shift, whatever beat 1 or a nudge says
+        assert_eq!(g.beat_base_shift(&grid(100, 120, 4)), 0);
+        assert_eq!(g.beat_base_shift(&g.with_beat_one(4)), 0);
+        assert_eq!(g.beat_base_shift(&g.nudged(3)), 0);
+        // a fine tempo against its hundredths: the anchors' beats, not the far ones
+        let fine = BeatGrid::from_fine(
+            -1_900_000_000,
+            NanoBpm::new(119_999_000_000).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(g.beat_base_shift(&fine), -4);
     }
 
     #[test]
