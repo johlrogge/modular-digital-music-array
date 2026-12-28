@@ -101,7 +101,7 @@ async function deck(t: ApiTrack) {
 const seeks = () => node.posts().filter((s) => s.path === "/api/seek").map((s) => s.body);
 const toastText = () => doc.body.querySelector("#toast-msg")!.textContent;
 const pressedN = (qa: (s: string) => El[]) => qa("[data-n]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.n);
-const stepLabels = (qa: (s: string) => El[]) => qa("[data-beats]").map((b) => [b.textContent, b.getAttribute("disabled") !== null, b.getAttribute("title")]);
+const stepLabels = (qa: (s: string) => El[]) => qa("[data-beats]").map((b) => [b.textContent, b.getAttribute("aria-disabled") === "true", b.getAttribute("title")]);
 
 Deno.test("the timeline: pins over the strip, then the waveform's row, then the steps, the n buttons and the time", async () => {
   const d = await deck(TRACK_A);
@@ -128,7 +128,7 @@ Deno.test("the pins, the strip's lines and the time share one duration: the play
   }
 });
 
-Deno.test("the step buttons step n beats of the previewed track; without a grid they are off and say why", async () => {
+Deno.test("the step buttons step n beats of the previewed track; without a grid they are off (aria-disabled, so they keep the focus) and say why", async () => {
   const a = await deck(TRACK_A);
   try {
     const labels = stepLabels(a.qa);
@@ -143,7 +143,12 @@ Deno.test("the step buttons step n beats of the previewed track; without a grid 
   }
   const b = await deck(TRACK_B);
   try {
+    const step = b.q('[data-beats="1"]')!;
+    step.focus();
+    step.click();
+    await drawn();
     assertEquals(stepLabels(b.qa), [["−8", true, NO_GRID], ["+8", true, NO_GRID]]);
+    assertEquals([seeks(), b.q('[data-beats="1"]')!.hasAttribute("disabled"), doc.activeElement === step], [[], false, true]);
   } finally {
     b.stop();
   }
@@ -333,11 +338,23 @@ const readyState = (o: object = {}) => ({ ...tlInitial(A, null, 8).state, load: 
 Deno.test("tlUpdate: a load answered late is dropped; the same spectrum address asks nothing; another asks again, keeping what is shown", () => {
   const first = tlInitial(A, null, 8);
   const late = tlUpdate({ ...first.state, asked: 2 }, { type: "loaded", asked: 1, data: TIMELINE, spec: { meta: null }, profile: null });
-  const same = tlUpdate(readyState(), { type: "track", url: null });
-  const other = tlUpdate(readyState(), { type: "track", url: SPECTRUM_A });
-  assertEquals(first.effects, [{ type: "load", asked: 1 }]);
+  const same = tlUpdate(readyState(), { type: "track", hash: A, url: null });
+  const other = tlUpdate(readyState(), { type: "track", hash: A, url: SPECTRUM_A });
+  assertEquals(first.effects, [{ type: "load", asked: 1, hash: A, url: null }]);
   assertEquals([late.state.load, late.effects, same.effects], ["loading", [], []]);
-  assertEquals([other.state.load === LOADED, other.state.url, other.effects], [true, SPECTRUM_A, [{ type: "load", asked: 2 }]]);
+  assertEquals([other.state.load === LOADED, other.state.url, other.effects], [true, SPECTRUM_A, [{ type: "load", asked: 2, hash: A, url: SPECTRUM_A }]]);
+});
+
+Deno.test("tlUpdate: another track loads anew, keeping the step size; what is still to answer for the old one is dropped", () => {
+  const s = readyState({ step: 16, compute: "queued", profile: PROFILES.profiles[0] });
+  const moved = tlUpdate(s, { type: "track", hash: B, url: SPECTRUM_B });
+  const late = tlUpdate(moved.state, { type: "loaded", asked: s.asked, data: TIMELINE, spec: { meta: null }, profile: null });
+  const computed = tlUpdate(moved.state, { type: "computed", hash: A, state: "complete" });
+  const released = tlUpdate(moved.state, { type: "reload", hash: A });
+  const { hash, url, load, step, profile, compute } = moved.state;
+  assertEquals([hash, url, load, step, profile, compute, moved.state.asked > s.asked], [B, SPECTRUM_B, "loading", 16, null, undefined, true]);
+  assertEquals(moved.effects, [{ type: "busy", on: true }, { type: "load", asked: moved.state.asked, hash: B, url: SPECTRUM_B }, { type: "strip", hash: B, loaded: null, profile: null }]);
+  assertEquals([late.state === moved.state, late.effects, computed.state === moved.state, released.effects], [true, [], true, []]);
 });
 
 Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from where the preview is, and . wrapping round", () => {
@@ -357,23 +374,23 @@ Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from w
 
 Deno.test("tlUpdate: Compute queued waits for the first recheck; one unsettled waits for the next; after the last, not available; complete asks once", () => {
   const asking = tlUpdate(readyState(), { type: "compute" });
-  const queued = tlUpdate(asking.state, { type: "computed", state: "queued" });
-  const due = tlUpdate(queued.state, { type: "due", attempt: 0 });
-  const next = tlUpdate(queued.state, { type: "unsettled", attempt: 0 });
-  const last = tlUpdate(queued.state, { type: "unsettled", attempt: RECHECK_MS.length - 1 });
-  const failed = tlUpdate(asking.state, { type: "computed", state: null });
-  const complete = tlUpdate(asking.state, { type: "computed", state: "complete" });
+  const queued = tlUpdate(asking.state, { type: "computed", hash: A, state: "queued" });
+  const due = tlUpdate(queued.state, { type: "due", hash: A, attempt: 0 });
+  const next = tlUpdate(queued.state, { type: "unsettled", hash: A, attempt: 0 });
+  const last = tlUpdate(queued.state, { type: "unsettled", hash: A, attempt: RECHECK_MS.length - 1 });
+  const failed = tlUpdate(asking.state, { type: "computed", hash: A, state: null });
+  const complete = tlUpdate(asking.state, { type: "computed", hash: A, state: "complete" });
   assertEquals([asking.state.asking, asking.effects, tlUpdate(asking.state, { type: "compute" }).effects], [true, [{ type: "compute", hash: A }], []]);
-  assertEquals([queued.state.compute, queued.state.asking, queued.effects, due.effects], ["queued", false, [{ type: "wait", ms: RECHECK_MS[0], attempt: 0 }], [{ type: "refresh", hash: A, attempt: 0 }]]);
-  assertEquals([next.effects, last.state.compute, last.effects], [[{ type: "wait", ms: RECHECK_MS[1], attempt: 1 }], "unavailable", []]);
-  assertEquals([failed.state.asking, failed.state.compute, complete.effects, tlUpdate(complete.state, { type: "unsettled", attempt: null }).effects], [false, undefined, [{ type: "refresh", hash: A, attempt: null }], []]);
+  assertEquals([queued.state.compute, queued.state.asking, queued.effects, due.effects], ["queued", false, [{ type: "wait", hash: A, ms: RECHECK_MS[0], attempt: 0 }], [{ type: "refresh", hash: A, attempt: 0 }]]);
+  assertEquals([next.effects, last.state.compute, last.effects], [[{ type: "wait", hash: A, ms: RECHECK_MS[1], attempt: 1 }], "unavailable", []]);
+  assertEquals([failed.state.asking, failed.state.compute, complete.effects, tlUpdate(complete.state, { type: "unsettled", hash: A, attempt: null }).effects], [false, undefined, [{ type: "refresh", hash: A, attempt: null }], []]);
 });
 
 Deno.test("tlUpdate: a profile picked is an effect, an unknown or the same one is nothing; a spectrum settled shows the strip anew", () => {
   const spec = { meta: META, url: SPECTRUM_A, profiles: PROFILES } as never;
   const s = readyState({ load: { data: TIMELINE, spec }, profile: PROFILES.profiles[0] });
   const blue = tlUpdate(s, { type: "profile", id: "blue" });
-  const settled = tlUpdate(readyState(), { type: "spec", spec, profile: PROFILES.profiles[0] as never });
+  const settled = tlUpdate(readyState(), { type: "spec", hash: A, spec, profile: PROFILES.profiles[0] as never });
   assertEquals([blue.state.profile?.id, blue.effects.map((e) => e.type), tlUpdate(s, { type: "profile", id: "rgb" }).effects, tlUpdate(s, { type: "profile", id: "x" }).effects], ["blue", ["profile"], [], []]);
   assertEquals([settled.effects.map((e) => e.type), typeof settled.state.load === "object" && settled.state.load.spec === spec], [["strip"], true]);
 });

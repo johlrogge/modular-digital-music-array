@@ -62,6 +62,8 @@ g.location = {
 };
 
 const A = "sha256:a", B = "sha256:b", C = "sha256:c";
+/** A track outside the catalogue whose timeline the node answers only when released. */
+const D = "sha256:d";
 const PLAYLIST = "Set";
 const timelinePath = (h: string) => "GET /api/tracks/" + encodeURIComponent(h) + "/timeline";
 /** Every 2 s a bar, every 16 s a phrase, over 240 s. */
@@ -95,7 +97,8 @@ const node = fakeNode({
   // The frame's tests (#262 S5.9): a playlist that loads only when released, and one whose edits wait.
   [HELD_GET]: OPENED,
   [SLOW_GET]: OPENED,
-}, [HELD_GET, SLOW_EDIT]);
+  [timelinePath(D)]: { status: 200, body: { ...TIMELINE, cues: [] } }, // no pins: a late answer shown would take A's
+}, [HELD_GET, SLOW_EDIT, timelinePath(D)]);
 
 const core = await import("../static/js/core.js");
 const layer = await import("../static/js/overlays.ts");
@@ -443,6 +446,34 @@ test("the focused timeline control keeps its node, and the focus, when the deck 
   key(".");
   await drawn();
   assertEquals([doc.activeElement === step, step.isConnected, step.textContent], [true, true, "+16"]);
+});
+
+/** The preview moved from outside the page (the CLI, another browser): the control focused on A keeps its node and the focus, and the deck shows B. */
+async function keepsFocusOnMove(control: string): Promise<void> {
+  await playing(A);
+  const was = tl();
+  const focused = tl().querySelector(control)!;
+  focused.focus();
+  await playing(B);
+  assertEquals(
+    [tl() === was, focused.isConnected, doc.activeElement === focused, tl().querySelector(control) === focused, deckHead(), pins(), tl().hasAttribute("aria-busy")],
+    [true, true, true, true, "Previewing “Bravo” · Bob", 0, false],
+  );
+}
+
+test("a focused step button keeps its node and the focus when the preview moves to another track", () => keepsFocusOnMove('[data-beats="1"]'));
+
+test("a focused n button keeps its node and the focus when the preview moves to another track", () => keepsFocusOnMove('[data-n="16"]'));
+
+test("the controls stay while the next track's timeline loads; its answer after the preview moved on changes nothing", async () => {
+  await playing(D);
+  const loading = [tl().querySelectorAll("[data-beats]").map((b) => b.getAttribute("aria-disabled")), pins(), tl().getAttribute("aria-busy")];
+  await playing(A);
+  const shown = [pins(), strip()];
+  node.release(timelinePath(D));
+  await drawn();
+  assertEquals(loading, [["true", "true"], 0, "true"]);
+  assertEquals([pins(), strip() === shown[1], strip().isConnected, timelines().length], [7, true, true, 1]);
 });
 
 /* ------------------------------------------------------------ the editor */
