@@ -25,3 +25,5 @@ Where it stands (2026-12-28): every page is on utsikt except the editor. S2 (the
 2026-12-28: S2a (the zoomed view as an utsikt root, `zoomedView.ts`; editorView.js and holdStrip deleted) built on `feature/editor-zoomed-root`; hand checks on stage2 and review left. Plan: `docs/design/262-s2-editor-on-utsikt.md`.
 
 2026-12-28: S2b (the deck's timeline as an utsikt root, `timeline.ts`; the profile select, colour legend and waveform note as views in `waveformParts.ts`; the timeline seam `loadTimeline`/`storeTimeline`/`releaseTimeline`, the editor no longer changes the cached timeline; the deck's height through `watch.resized`) built on `feature/deck-timeline-root`; hand checks on stage2 and review left.
+
+2026-12-28: S2c (the beat grid editor as an utsikt App: `editorShell.ts` owns the dialog host, inert, the window's keys and focus return; `editorApp.ts` is one pure App with effects as data, driving the strip, the zoomed view and the foot; an edit no longer remounts either view; editor.js and overview.js's DOM builders deleted; `editorPage.test.ts` pins the page's behaviour) built on `feature/editor-app`; hand checks on stage2 and review left.

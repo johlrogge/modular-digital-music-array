@@ -15,7 +15,7 @@ import { chord, noModifiers } from "./keys.js";
 import { binWithUndo, restoreRefused } from "./destructive.js";
 import { binMany, restoreMany, movedText, movingText, restoredText, TRACK_REFUSALS, TRACK_OWN } from "./binLogic.js";
 import { QUEUE_BUTTONS, queueRun } from "./listViews.js";
-import { openEditor } from "./editor.js";
+import { openEditor } from "./editorShell.js";
 import { bpmText, fmt } from "./format.js";
 import { isPreviewOf, trackTitle, LIKED, markLabel, markKeyAction, appendOps, editOutcome, addedAndSkipped } from "./logic.js";
 import { stepTarget } from "./trackListLogic.js";
