@@ -229,7 +229,8 @@ mod tests {
     // Raised 207 to 208 KiB with the editor's zoomed view as an utsikt root (#262 S2a: zoomedView.ts; editorView.js and holdStrip deleted; waveformRoot.ts shared with the strip); measured 212732 B
     // Raised 208 to 211 KiB with the deck's timeline as an utsikt root (#262 S2b: timeline.ts, waveformParts.ts; the deck's head watches its height); measured 215139 B
     // Raised 211 to 213 KiB with the beat grid editor as an utsikt App (#262 S2c: editorApp.ts, editorShell.ts; editor.js and overview.js's picker, legend and row deleted; the strip's marks action); measured 217396 B
-    const JS_BUDGET_GZ: usize = 213 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 213 to 215 KiB with one transport keymap for the deck and the editor (#250 F4: transportKeys.js; hot cue slots are capitals, pins lettered A-H); measured 219239 B
+    const JS_BUDGET_GZ: usize = 215 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
