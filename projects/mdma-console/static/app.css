@@ -629,6 +629,7 @@ button.bc-badge{cursor:pointer}
 .rec-panel{flex:1 1 100%}
 .rec-panel:empty{display:none}
 .rec-edit,.rec-export{display:flex;flex-direction:column;gap:var(--s-3)}
+.rec-export .seg{flex-wrap:wrap}
 .rec-edit textarea{border-radius:var(--r-sm);border:1px solid var(--line);background:var(--surface);padding:var(--s-2) 12px;color:var(--text);font:inherit;min-width:0}
 /* Extension panels (ADR-049 slot `panel`; the vocabulary is `PanelClasses` in types/host.d.ts). An extension ships no CSS in host v1, so the console knows these generic names and no plugin's. A panel is hidden while it is empty. */
 .ext-panel{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}

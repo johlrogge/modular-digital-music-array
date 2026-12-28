@@ -1,6 +1,6 @@
 // The helpers of the shell's template painters (#262 S5.8, out of core.js): the player bar and full player,
-// the rail and the nav, which stay server HTML painted by id (ADR-073). Pages are utsikt views; what still
-// builds DOM for Recordings and the workbench is domPage.js, and host v1's `h` is core.js's.
+// the rail and the nav, which stay server HTML painted by id (ADR-073). Pages are utsikt views; host v1's
+// `h` is core.js's.
 import { shown } from "./logic.js";
 
 export const $ = (s, r) => (r || document).querySelector(s);
