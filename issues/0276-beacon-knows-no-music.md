@@ -1,5 +1,5 @@
 ---
-status: doing
+status: open
 roadmap: onboarding
 ---
 
@@ -88,3 +88,5 @@ Where it stands (2026-12-28): checked on stage2 (1419) and held by Joakim's 1081
 ## Back in develop (2026-12-28, Joakim, Ludwig 1578)
 
 Production runs 0.68.1, so S1 and S2 come back into develop on `feature/beacon-profiles-return`: the revert 0a7e3022 is reverted. Templates follow today's 0.68.1: beacon, mdma-audio, mdma-bandcamp and mdma-library at 0.68.1_2 (their package contents change again), mdma-node-profile new at 0.68.1_1; mdma-capture and mdma-usb change only a comment and stay 0.68.1_1. S3 (on `feature/beacon-profiles`) and S4 are not in this branch.
+
+Where it stands (2026-12-28): S1 and S2 are back in develop (the revert of 0a7e3022), at 0.68.1 (beacon, mdma-audio, mdma-bandcamp, mdma-library _2; mdma-node-profile _1). Left: S3 (partitions from profiles, on feature/beacon-profiles, a plain merge) and S4 (a provisioning log on stage2 showing the packages' INSTALL lines; the exit codes of `xbps-query -o` with no match and `xbps-install -n -u` when up to date). Open question to Joakim (Ludwig 1618): whether his 1419 check ran S3's build.
