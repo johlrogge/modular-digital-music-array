@@ -139,7 +139,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Budgets are for what goes over the wire: gzipped bytes.
-    const CSS_BUDGET_GZ: usize = 15 * 1024;
+    // Raised 15 to 16 KiB with the player bar's one control set laid out by width (#298, #299, #300) and the editor's loop and selection spans (#250); measured 15365 B
+    const CSS_BUDGET_GZ: usize = 16 * 1024;
     // Raised deliberately (89 to 92 KiB) for Step 1b of the console test-debt plan (ADR-040): errors.js and
     // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
     // (2026-12-01, "double the JS budget") to make room for the recordings and devices views. Raised
