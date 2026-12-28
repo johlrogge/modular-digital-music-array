@@ -41,6 +41,16 @@ pub struct Observed {
     pub at: PositionMs,
 }
 
+/// What the source holds after it refused a preview ([`PlaybackStateMachine::preview_refused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterRefusal {
+    /// It refused the load itself and kept playing what it had (#294).
+    KeptWhatPlayed,
+    /// The load went through and a seek or play failed, or it is not known
+    /// what failed: what it plays may not be what it had.
+    MayHaveCut,
+}
+
 /// What a preview goes back to: a track, or nothing. It cannot hold a
 /// preview, so a preview of a preview is not a state that can be built.
 #[derive(Debug, Clone, PartialEq)]
@@ -445,16 +455,24 @@ impl PlaybackStateMachine {
     }
 
     /// The source refused the preview of `item` (its load, seek or play
-    /// failed). Playback goes back to what the preview held, as at its end,
-    /// and reloads it: a source may cut what was audible before it finds that
-    /// it cannot load, so only a reload makes what is heard what the state
-    /// says. The refused preview was never announced, so its end is not
-    /// either; `replaced`, the preview it was to replace, was, so its end is.
+    /// failed). Playback goes back to what the preview held, as at its end.
+    /// The refused preview was never announced, so its end is not either;
+    /// `replaced`, the preview it was to replace, was, so its end is.
     /// Nothing happens if playback has moved on from `item` in the meantime.
+    ///
+    /// The one place that decides whether the held track is reloaded. Only
+    /// when the source refused the load itself (`after` is
+    /// [`AfterRefusal::KeptWhatPlayed`]) and nothing was previewed before is
+    /// what it plays the held track, where and how it was (#294): the state
+    /// goes back and nothing is sent, so it plays on without a cut. Otherwise
+    /// what the source plays is not what the state says (the new item loaded
+    /// and then a seek or play failed, or it kept the replaced preview), and
+    /// only a reload makes it so (#293).
     pub fn preview_refused(
         &mut self,
         item: &PlayRef,
         replaced: Option<PlayRef>,
+        after: AfterRefusal,
     ) -> Vec<PlaybackEffect> {
         let back_to = match &self.state {
             PlaybackState::Previewing {
@@ -464,7 +482,19 @@ impl PlaybackStateMachine {
             } if audible == item => back_to.clone(),
             _ => return vec![],
         };
-        let (resumed, mut effects) = self.go_back(back_to);
+        let held_plays_on = after == AfterRefusal::KeptWhatPlayed && replaced.is_none();
+        let (resumed, mut effects) = match back_to {
+            BackTo::Track {
+                hash, transport, ..
+            } if held_plays_on => {
+                tracing::info!(
+                    "The source refused to load {item} and played on: {hash} stays, not reloaded"
+                );
+                self.state = PlaybackState::track(hash.clone(), transport);
+                (Some(hash.into()), vec![])
+            }
+            back_to => self.go_back(back_to),
+        };
         if let Some(hash) = replaced {
             effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::PreviewEnded {
                 hash,
@@ -2709,7 +2739,8 @@ mod tests {
         for transport in [Transport::Playing, Transport::Paused] {
             let mut sm = previewing_over_a(transport);
 
-            let effects = sm.preview_refused(&PlayRef::Track(hash_b()), None);
+            let effects =
+                sm.preview_refused(&PlayRef::Track(hash_b()), None, AfterRefusal::MayHaveCut);
 
             assert_eq!(sm.state(), &PlaybackState::track(hash_a(), transport));
             assert_eq!(
@@ -2728,7 +2759,7 @@ mod tests {
     fn a_refused_recording_goes_back_to_the_held_track_and_announces_nothing() {
         let mut sm = recording_over_a(Transport::Playing);
 
-        let effects = sm.preview_refused(&rec(), None);
+        let effects = sm.preview_refused(&rec(), None, AfterRefusal::MayHaveCut);
 
         assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
         assert_eq!(
@@ -2748,7 +2779,7 @@ mod tests {
         sm.preview_at(LoadItem::track(hash_b()), None, None)
             .unwrap();
 
-        let effects = sm.preview_refused(&PlayRef::Track(hash_b()), None);
+        let effects = sm.preview_refused(&PlayRef::Track(hash_b()), None, AfterRefusal::MayHaveCut);
 
         assert_eq!(sm.state(), &PlaybackState::Idle);
         assert_eq!(effects, vec![PlaybackEffect::StopEngine]);
@@ -2763,7 +2794,11 @@ mod tests {
         sm.preview_at(LoadItem::Recording(rec_id()), seen(hash_b(), 5_000), None)
             .unwrap();
 
-        let effects = sm.preview_refused(&rec(), Some(PlayRef::Track(hash_b())));
+        let effects = sm.preview_refused(
+            &rec(),
+            Some(PlayRef::Track(hash_b())),
+            AfterRefusal::MayHaveCut,
+        );
 
         assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
         assert_eq!(
@@ -2786,12 +2821,94 @@ mod tests {
             .unwrap();
         let before = sm.state().clone();
 
-        assert_eq!(sm.preview_refused(&PlayRef::Track(hash_b()), None), vec![]);
+        assert_eq!(
+            sm.preview_refused(&PlayRef::Track(hash_b()), None, AfterRefusal::MayHaveCut),
+            vec![]
+        );
         assert_eq!(sm.state(), &before);
 
         let mut playing = PlaybackStateMachine::new();
         playing.play_queue(queued(hash_a())).unwrap();
-        assert_eq!(playing.preview_refused(&rec(), None), vec![]);
+        assert_eq!(
+            playing.preview_refused(&rec(), None, AfterRefusal::MayHaveCut),
+            vec![]
+        );
         assert_eq!(playing.state(), &PlaybackState::Playing { hash: hash_a() });
+    }
+
+    // -------------------------------------------------------------------------
+    // A load the source refuses keeps what it played (#294)
+    // -------------------------------------------------------------------------
+
+    /// The source refused the load itself and played on: the state goes back,
+    /// and nothing is sent to the source, so the held track is not cut.
+    #[test]
+    fn a_refused_load_over_a_held_track_goes_back_without_a_reload() {
+        for transport in [Transport::Playing, Transport::Paused] {
+            let mut sm = previewing_over_a(transport);
+
+            let effects = sm.preview_refused(
+                &PlayRef::Track(hash_b()),
+                None,
+                AfterRefusal::KeptWhatPlayed,
+            );
+
+            assert_eq!(sm.state(), &PlaybackState::track(hash_a(), transport));
+            assert_eq!(effects, vec![], "{transport:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_recording_load_over_a_held_track_goes_back_without_a_reload() {
+        let mut sm = recording_over_a(Transport::Playing);
+
+        let effects = sm.preview_refused(&rec(), None, AfterRefusal::KeptWhatPlayed);
+
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
+        assert_eq!(effects, vec![]);
+    }
+
+    /// The source kept the preview that was replaced, not the held track: that
+    /// one ends and the held track is reloaded, as in #293.
+    #[test]
+    fn a_refused_load_that_replaced_a_preview_still_reloads_the_held_track() {
+        let mut sm = previewing_over_a(Transport::Playing);
+        sm.preview_at(LoadItem::Recording(rec_id()), seen(hash_b(), 5_000), None)
+            .unwrap();
+
+        let effects = sm.preview_refused(
+            &rec(),
+            Some(PlayRef::Track(hash_b())),
+            AfterRefusal::KeptWhatPlayed,
+        );
+
+        assert_eq!(sm.state(), &PlaybackState::Playing { hash: hash_a() });
+        assert_eq!(
+            effects,
+            vec![
+                PlaybackEffect::LoadAt {
+                    item: LoadItem::track(hash_a()),
+                    at: at(90_000),
+                    then: Transport::Playing,
+                },
+                ended(hash_b(), Some(hash_a())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_load_over_nothing_stops_and_is_idle() {
+        let mut sm = PlaybackStateMachine::new();
+        sm.preview_at(LoadItem::track(hash_b()), None, None)
+            .unwrap();
+
+        let effects = sm.preview_refused(
+            &PlayRef::Track(hash_b()),
+            None,
+            AfterRefusal::KeptWhatPlayed,
+        );
+
+        assert_eq!(sm.state(), &PlaybackState::Idle);
+        assert_eq!(effects, vec![PlaybackEffect::StopEngine]);
     }
 }

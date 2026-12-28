@@ -108,7 +108,7 @@ impl StreamClient {
         content_hash: ContentHash,
         click: Option<Click>,
     ) -> Result<(), ServerError> {
-        self.expect_ok(&StreamCommand::Load {
+        self.expect_load(&StreamCommand::Load {
             content_hash,
             click,
         })
@@ -117,7 +117,16 @@ impl StreamClient {
     /// Load `recording` as one item, paused at its start (ADR-065 §2). A
     /// recording the source cannot play is its refusal, in its own words.
     pub fn load_recording(&self, recording: RecordingId) -> Result<(), ServerError> {
-        self.expect_ok(&StreamCommand::LoadRecording { recording })
+        self.expect_load(&StreamCommand::LoadRecording { recording })
+    }
+
+    /// Send a load. The source's refusal of a load is
+    /// [`ServerError::LoadRefused`]: it kept playing what it had (#294).
+    fn expect_load(&self, cmd: &StreamCommand) -> Result<(), ServerError> {
+        self.expect_ok(cmd).map_err(|e| match e {
+            ServerError::Refused(message) => ServerError::LoadRefused(message),
+            other => other,
+        })
     }
 
     pub fn preload(&self, content_hash: ContentHash) -> Result<(), ServerError> {

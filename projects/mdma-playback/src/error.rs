@@ -16,6 +16,11 @@ pub enum ServerError {
     #[error("{0}")]
     Refused(String),
 
+    /// A stream source refused to load an item, in its own words, and kept
+    /// playing what it had (#294).
+    #[error("{0}")]
+    LoadRefused(String),
+
     /// The audio source address cannot be dialled: a configuration error.
     #[error("audio source address {address} is invalid: {cause}")]
     BadAddress { address: String, cause: String },

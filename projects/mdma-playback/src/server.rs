@@ -1,6 +1,7 @@
 use crate::error::ServerError;
 use crate::playback_state::{
-    BackTo, LoadItem, Observed, PlaybackEffect, PlaybackState, PlaybackStateMachine, Refusal,
+    AfterRefusal, BackTo, LoadItem, Observed, PlaybackEffect, PlaybackState, PlaybackStateMachine,
+    Refusal,
 };
 use acid_client::AcidClient;
 use color_eyre::Result;
@@ -869,7 +870,15 @@ impl Server {
             execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
         if let Err(e) = &result {
             warn!("The source refused the preview of {audible}: {e}; going back");
-            let back = self.state.lock().await.preview_refused(&audible, replaced);
+            let after = match e {
+                ServerError::LoadRefused(_) => AfterRefusal::KeptWhatPlayed,
+                _ => AfterRefusal::MayHaveCut,
+            };
+            let back = self
+                .state
+                .lock()
+                .await
+                .preview_refused(&audible, replaced, after);
             if let Err(e) =
                 execute_effects(back, &self.audio, &self.event_pub, &self.acid_client).await
             {
@@ -4618,14 +4627,79 @@ mod tests {
         ]
     }
 
-    /// The source may have cut `a` before it found it could not load `b`:
-    /// `a` is reloaded where it was, and stays the current track.
+    /// The source refused to load `b` and played `a` on (#294): `a` stays
+    /// the current track, and nothing is sent that would cut it.
     #[tokio::test]
-    async fn a_track_preview_the_source_refuses_goes_back_to_the_held_track() {
+    async fn a_track_preview_the_source_refuses_to_load_leaves_the_held_track_playing() {
         let harness = make_harness(source_refusing_b_and_the_recording);
         start(&harness.server, "a").await;
 
-        let mut sent = vec![StreamCommand::Loaded, load_of("b")];
+        assert_preview_refused_and_nothing_changed(
+            &harness,
+            preview_command("b"),
+            PlaybackState::Playing { hash: h("a") },
+            vec![StreamCommand::Loaded, load_of("b")],
+            Some("a"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_recording_the_source_refuses_to_load_leaves_the_held_track_playing() {
+        let harness = make_harness(source_refusing_b_and_the_recording);
+        start(&harness.server, "a").await;
+
+        assert_preview_refused_and_nothing_changed(
+            &harness,
+            preview_recording_command(),
+            PlaybackState::Playing { hash: h("a") },
+            vec![
+                StreamCommand::Loaded,
+                StreamCommand::LoadRecording {
+                    recording: rec_id(),
+                },
+            ],
+            Some("a"),
+        )
+        .await;
+    }
+
+    /// `source_playing_a`, except that once it has loaded `b` it cannot seek
+    /// it: the load went through, so `a` is gone from the source.
+    fn source_failing_to_seek_b() -> impl Fn(&StreamCommand) -> StreamResponse + Send + 'static {
+        let last_load = std::sync::Mutex::new(None);
+        move |command| {
+            match command {
+                StreamCommand::Load { content_hash, .. } => {
+                    *last_load.lock().unwrap() = Some(content_hash.clone());
+                }
+                StreamCommand::Seek { .. }
+                    if last_load.lock().unwrap().as_ref() == Some(&full("b")) =>
+                {
+                    return StreamResponse::Error {
+                        message: REFUSED.to_string(),
+                    };
+                }
+                _ => {}
+            }
+            source_playing_a(command)
+        }
+    }
+
+    /// The source loaded `b` and then failed to seek it: it cut `a`, which is
+    /// reloaded where it was (#293).
+    #[tokio::test]
+    async fn a_preview_that_fails_after_its_load_reloads_the_held_track() {
+        let harness = make_harness(source_failing_to_seek_b());
+        start(&harness.server, "a").await;
+
+        let mut sent = vec![
+            StreamCommand::Loaded,
+            load_of("b"),
+            StreamCommand::Seek {
+                position_ms: PositionMs::START,
+            },
+        ];
         sent.extend(reload_of_a_at_1_30());
         assert_preview_refused_and_nothing_changed(
             &harness,
@@ -4637,11 +4711,25 @@ mod tests {
         .await;
     }
 
+    /// The refused recording was to replace the preview of `c`, which the
+    /// source kept: `c` ends and the held `a` is reloaded where it was (#293).
     #[tokio::test]
-    async fn a_recording_the_source_refuses_goes_back_to_the_held_track() {
+    async fn a_refused_load_that_replaced_a_preview_reloads_the_held_track() {
         let harness = make_harness(source_refusing_b_and_the_recording);
         start(&harness.server, "a").await;
+        assert_ok(harness.server.handle_command(preview_command("c")).await);
+        let before = harness.sent().len();
 
+        let response = harness
+            .server
+            .handle_command(preview_recording_command())
+            .await;
+
+        assert!(matches!(response, Response::Err { .. }), "{response:?}");
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("a") }
+        );
         let mut sent = vec![
             StreamCommand::Loaded,
             StreamCommand::LoadRecording {
@@ -4649,14 +4737,7 @@ mod tests {
             },
         ];
         sent.extend(reload_of_a_at_1_30());
-        assert_preview_refused_and_nothing_changed(
-            &harness,
-            preview_recording_command(),
-            PlaybackState::Playing { hash: h("a") },
-            sent,
-            Some("a"),
-        )
-        .await;
+        assert_eq!(harness.sent()[before..], sent[..]);
     }
 
     #[tokio::test]
