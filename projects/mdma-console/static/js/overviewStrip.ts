@@ -20,7 +20,7 @@ import type { Env } from "./poll.js";
 import { prepareSurface } from "./waveform.js";
 import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
-// The spectrum's hold is overview.js's, shared with the editor's zoomed view (holdStrip, until S2).
+// The spectrum's hold is overview.js's, shared with the editor's zoomed view (zoomedView.ts).
 import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
 
