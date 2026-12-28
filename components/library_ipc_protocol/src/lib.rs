@@ -2186,6 +2186,7 @@ impl TrackInfo {
             rekordbox_beat_grid: None,
             rekordbox_grids: Vec::new(),
             rekordbox_cues: Vec::new(),
+            user_cues_on_beat: 0,
             role: None,
             energy: None,
             genre: None,
@@ -2276,6 +2277,11 @@ pub struct TrackInfo {
     /// are none, and from nodes that predate it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rekordbox_cues: Vec<ClaimedCue>,
+    /// How many of the user's cues on beats (`CueOnBeat`) show: they follow the shown grid's
+    /// lattice indices (ADR-059 §3). Absent when there are none, and from nodes that predate
+    /// it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub user_cues_on_beat: usize,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -2321,6 +2327,11 @@ pub struct TrackInfo {
     /// (ADR-054 §2). Absent on the wire when there is none, and from nodes that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_hash: Option<AudioHash>,
+}
+
+/// Whether a count is zero: a count field left off the wire when there is nothing to count.
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Service status information.

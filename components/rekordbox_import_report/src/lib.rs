@@ -364,10 +364,30 @@ pub struct GridRow {
     pub cues_on_beat: usize,
     /// The largest distance, in ms, a cue on a beat moves when the grid is replaced.
     pub cue_shift_ms: i64,
+    /// How far the stick's beat numbering is from the shown grid's, when the import counts the
+    /// two the same grid (bar phase, ADR-059 §7): every user cue on a beat (`CueOnBeat`) moves by
+    /// it when the stick's grid is written (#250, bar phase (a)). None when the grids are not
+    /// the same or one is missing; zero when the numbering agrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_base_shift: Option<BeatBaseShift>,
+    /// The user's cues on beats (`CueOnBeat`) the library shows for the track: the ones a beat
+    /// base shift moves.
+    #[serde(default)]
+    pub user_cues_on_beat: usize,
     /// What else is worth knowing of the grid: copies of the track merged ("2 copies within
     /// 2 ms, kept #451"), a tempo the beats decided far from the stated one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// A beat base shift of a grids-only row: the beats every lattice index moves, and the bar they
+/// are counted in, so a reader can say whole bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeatBaseShift {
+    /// Beats later (earlier when negative) a cue on a beat would show.
+    pub beats: i64,
+    /// The beats in a bar of the grid.
+    pub beats_per_bar: u8,
 }
 
 /// How the files of a stick resolved.
@@ -1314,6 +1334,11 @@ mod tests {
                 user_grid: false,
                 cues_on_beat: 2,
                 cue_shift_ms: 3,
+                beat_base_shift: Some(BeatBaseShift {
+                    beats: -4,
+                    beats_per_bar: 4,
+                }),
+                user_cues_on_beat: 1,
                 note: None,
             }],
         }
@@ -1325,6 +1350,15 @@ mod tests {
         let json = serde_json::to_string(&report).expect("serializes");
         let back: ImportReport = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(back, report);
+    }
+
+    /// Additive: a grid row from before the beat base shift decodes, with none.
+    #[test]
+    fn a_grid_row_from_before_the_beat_base_shift_still_decodes() {
+        let old = r#"{"track":{"who":"A - B","rekordbox_id":1,"location":""},"verdict":"unchanged","old":null,"new":null,
+            "drift_ms":null,"user_grid":false,"cues_on_beat":0,"cue_shift_ms":0}"#;
+        let row: GridRow = serde_json::from_str(old).expect("decodes");
+        assert_eq!((row.beat_base_shift, row.user_cues_on_beat), (None, 0));
     }
 
     /// Additive: tallies from before the metadata kind decode, with no metadata counted.
