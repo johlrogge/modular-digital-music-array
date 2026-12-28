@@ -625,6 +625,7 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::InvalidFact { .. }
             | ProtocolError::NoGrid
             | ProtocolError::NoCueHere
+            | ProtocolError::EmptyLoop
             | ProtocolError::NothingBeneath
             | ProtocolError::NothingToUndo
             | ProtocolError::NothingToRedo,

@@ -230,11 +230,15 @@ pub struct ShownGrid {
 }
 
 /// The hot slot a cue of `kind` and `index` is in, if it is in one: the unit of the user's tier
-/// (ADR-059 §3).
+/// (ADR-059 §3). A hot loop holds its slot as a hot cue does (#250): the user's is stored as
+/// kind `Hot` with its `loop_beats`, an imported one (rekordbox's `Num`) is a `Loop` with an
+/// index, and so is the user's once shown. A memory cue or loop is in none.
 fn slot_of(kind: &music_facts::CueKind, index: Option<u8>) -> Option<music_facts::HotSlot> {
     match kind {
-        music_facts::CueKind::Hot => index.and_then(music_facts::HotSlot::new),
-        _ => None,
+        music_facts::CueKind::Hot | music_facts::CueKind::Loop { .. } => {
+            index.and_then(music_facts::HotSlot::new)
+        }
+        music_facts::CueKind::Memory => None,
     }
 }
 
@@ -245,15 +249,6 @@ fn nearest_beat_index(grid: &music_primitives::BeatGrid, position_ms: u32) -> i3
     i32::try_from(beat).unwrap_or(if beat < 0 { i32::MIN } else { i32::MAX })
 }
 
-/// What kind a cue is, whatever a loop's length (a client that shows a loop does not know it).
-fn cue_class(kind: &music_facts::CueKind) -> u8 {
-    match kind {
-        music_facts::CueKind::Memory => 0,
-        music_facts::CueKind::Hot => 1,
-        music_facts::CueKind::Loop { .. } => 2,
-    }
-}
-
 /// [`slot_of`] a cue.
 fn hot_slot(cue: &IndexedCue) -> Option<music_facts::HotSlot> {
     slot_of(&cue.kind, cue.index)
@@ -262,10 +257,15 @@ fn hot_slot(cue: &IndexedCue) -> Option<music_facts::HotSlot> {
 /// The user's cues among the live assertions, as `grid` (the shown one) shows them, oldest
 /// first: a `CueOnBeat` of a user source is at that beat's time, clamped at 0 ms. A hot slot
 /// holds one: a later assertion replaces an earlier one in the same slot.
+///
+/// A loop (`loop_beats`) is a `CueKind::Loop` as long as its beats are on `grid`, so it
+/// follows them through every grid edit (#250); its start is clamped like any cue's and its
+/// length kept (ADR-059 §3). A hot loop keeps its slot as its index, a memory loop has none.
 fn user_cues_on(
     provenance: &[(MusicValue, music_facts::FactSource)],
     grid: &music_primitives::BeatGrid,
 ) -> Vec<IndexedCue> {
+    let ms = |beat: i64| grid.beat_ms(beat);
     let mut cues: Vec<IndexedCue> = Vec::new();
     for (value, source) in provenance {
         let MusicValue::CueOnBeat {
@@ -273,6 +273,7 @@ fn user_cues_on(
             kind,
             label,
             index,
+            loop_beats,
         } = value
         else {
             continue;
@@ -280,11 +281,24 @@ fn user_cues_on(
         if !library_ipc_protocol::is_user_source(source) {
             continue;
         }
+        let start = i64::from(*beat);
+        let (kind, index) = match loop_beats {
+            None => (kind.clone(), *index),
+            Some(n) => {
+                let length = ms(start + i64::from(n.get())) - ms(start);
+                (
+                    music_facts::CueKind::Loop {
+                        length_ms: u32::try_from(length.max(0)).unwrap_or(u32::MAX),
+                    },
+                    slot_of(kind, *index).map(music_facts::HotSlot::get),
+                )
+            }
+        };
         let cue = IndexedCue {
-            position_ms: u32::try_from(grid.beat_ms(i64::from(*beat)).max(0)).unwrap_or(u32::MAX),
-            kind: kind.clone(),
+            position_ms: u32::try_from(ms(start).max(0)).unwrap_or(u32::MAX),
+            kind,
             label: label.clone(),
-            index: *index,
+            index,
         };
         if let Some(slot) = hot_slot(&cue) {
             cues.retain(|c| hot_slot(c) != Some(slot));
@@ -813,11 +827,16 @@ impl IndexedTrackInfo {
     /// snapped to the grid shown at the write.
     ///
     /// One compare-and-set: `seen`, the cues the client shows, must be the cues shown now (as a
-    /// multiset of position, kind class, index and label), else `CueChanged` with what shows.
+    /// multiset of position, kind with a loop's length, index and label), else `CueChanged`
+    /// with what shows.
     ///
     /// - `Hot(slot)` asserts the user's cue on that beat and retracts the user's other cues of
     ///   the slot; a cue that is already there writes nothing.
     /// - `Memory` asserts the user's memory cue on the beat; one already there writes nothing.
+    /// - `Loop { slot, to_ms }` (#250) snaps `to_ms` to a beat too and sets a loop from the
+    ///   earlier beat for the beats between them, as `Hot(slot)` sets a cue (a hot loop) or as
+    ///   `Memory` does without a slot (a memory loop; one of the same length on the beat writes
+    ///   nothing). `EmptyLoop` when both are one beat.
     /// - `Delete(target)` retracts the user's cues the target names, by what shows, and with each
     ///   hot cue the user's older cues of its slot; nothing of another source's (a claim the
     ///   user's cue hid shows again). `OnBeat`: every cue of theirs on the beat, hot or memory.
@@ -836,51 +855,22 @@ impl IndexedTrackInfo {
         let grid = self.shown_lattice()?;
         self.expect_seen(&seen)?;
         let beat = nearest_beat_index(&grid, position_ms);
-        let live = self.live_user_cues(|b, _, _| b == beat);
         match edit {
             library_ipc_protocol::CueEdit::Hot(slot) => {
-                let new = MusicValue::CueOnBeat {
-                    beat,
-                    kind: music_facts::CueKind::Hot,
-                    label: None,
-                    index: Some(slot.get()),
-                };
-                // The new cue is written before the old ones are retracted, and one that is
-                // already live is neither written nor retracted.
-                let in_slot = self.live_user_cues_in(slot);
-                Ok(UserEdit {
-                    assert: (!in_slot.contains(&new))
-                        .then(|| new.clone())
-                        .into_iter()
-                        .collect(),
-                    retract: in_slot.into_iter().filter(|v| *v != new).collect(),
-                    mark: None,
-                })
+                Ok(self.set_user_cue(beat, Some(slot), None))
             }
-            library_ipc_protocol::CueEdit::Memory => {
-                let has_memory = live.iter().any(|v| {
-                    matches!(
-                        v,
-                        MusicValue::CueOnBeat {
-                            kind: music_facts::CueKind::Memory,
-                            ..
-                        }
-                    )
-                });
-                Ok(UserEdit {
-                    assert: (!has_memory)
-                        .then_some(MusicValue::CueOnBeat {
-                            beat,
-                            kind: music_facts::CueKind::Memory,
-                            label: None,
-                            index: None,
-                        })
-                        .into_iter()
-                        .collect(),
-                    ..UserEdit::default()
-                })
+            library_ipc_protocol::CueEdit::Memory => Ok(self.set_user_cue(beat, None, None)),
+            library_ipc_protocol::CueEdit::Loop { slot, to_ms } => {
+                let end = nearest_beat_index(&grid, to_ms);
+                let beats =
+                    u16::try_from(beat.abs_diff(end)).map_err(|_| ProtocolError::InvalidFact {
+                        reason: format!("a loop is at most {} beats", u16::MAX),
+                    })?;
+                let beats = std::num::NonZeroU16::new(beats).ok_or(ProtocolError::EmptyLoop)?;
+                Ok(self.set_user_cue(beat.min(end), slot, Some(beats)))
             }
             library_ipc_protocol::CueEdit::Delete(target) => {
+                let live = self.live_user_cues(|b, _, _| b == beat);
                 use library_ipc_protocol::DeleteTarget;
                 // What is deleted is what shows: a hot cue only if it is its slot's shown cue
                 // (a hidden older one is not), a memory cue as it is.
@@ -925,6 +915,53 @@ impl IndexedTrackInfo {
         }
     }
 
+    /// What setting the user's cue on `beat` writes: in `slot` a hot cue (a hot loop with
+    /// `loop_beats`), which is written before the user's other cues of the slot are retracted;
+    /// without one a memory cue (or loop), beside any other. A cue that is already live is
+    /// neither written nor retracted, and a memory cue of the same length already on the beat
+    /// writes nothing.
+    fn set_user_cue(
+        &self,
+        beat: i32,
+        slot: Option<music_facts::HotSlot>,
+        loop_beats: Option<std::num::NonZeroU16>,
+    ) -> UserEdit {
+        let new = MusicValue::CueOnBeat {
+            beat,
+            kind: if slot.is_some() {
+                music_facts::CueKind::Hot
+            } else {
+                music_facts::CueKind::Memory
+            },
+            label: None,
+            index: slot.map(music_facts::HotSlot::get),
+            loop_beats,
+        };
+        match slot {
+            Some(slot) => {
+                let in_slot = self.live_user_cues_in(slot);
+                UserEdit {
+                    assert: (!in_slot.contains(&new))
+                        .then_some(new.clone())
+                        .into_iter()
+                        .collect(),
+                    retract: in_slot.into_iter().filter(|v| *v != new).collect(),
+                    mark: None,
+                }
+            }
+            None => {
+                let there = self
+                    .live_user_cues(|b, kind, _| b == beat && *kind == music_facts::CueKind::Memory)
+                    .iter()
+                    .any(|v| matches!(v, MusicValue::CueOnBeat { loop_beats: l, .. } if *l == loop_beats));
+                UserEdit {
+                    assert: (!there).then_some(new).into_iter().collect(),
+                    ..UserEdit::default()
+                }
+            }
+        }
+    }
+
     /// The beat grid shown, as the lattice a cue is placed on: `NoGrid` for a track with none,
     /// `InvalidFact` for one of zero beats per bar.
     fn shown_lattice(&self) -> Result<music_primitives::BeatGrid, ProtocolError> {
@@ -937,18 +974,20 @@ impl IndexedTrackInfo {
     }
 
     /// The compare-and-set of every write computed from the cues: `seen`, the cues the client
-    /// shows, must be the cues shown now (as a multiset of position, kind class, index and
-    /// label), else `CueChanged` with what shows now.
+    /// shows, must be the cues shown now (as a multiset of position, kind, index and label; a
+    /// loop's kind holds its length, so its end is compared too, #250), else `CueChanged` with
+    /// what shows now.
     fn expect_seen(&self, seen: &[library_ipc_protocol::CueInfo]) -> Result<(), ProtocolError> {
-        let keys = |cues: &[library_ipc_protocol::CueInfo]| {
-            let mut keys: Vec<_> = cues
-                .iter()
-                .map(|c| (c.position_ms, cue_class(&c.kind), c.index, c.label.clone()))
-                .collect();
-            keys.sort();
-            keys
-        };
-        if keys(seen) == keys(&self.shown_cues()) {
+        let mut shown = self.shown_cues();
+        let same = seen.len() == shown.len()
+            && seen.iter().all(|cue| {
+                shown
+                    .iter()
+                    .position(|s| s == cue)
+                    .map(|at| shown.swap_remove(at))
+                    .is_some()
+            });
+        if same {
             return Ok(());
         }
         Err(self.cue_changed())
@@ -5265,6 +5304,7 @@ mod tests {
             kind,
             label: label.map(str::to_owned),
             index,
+            loop_beats: None,
         }
     }
 
@@ -5486,14 +5526,183 @@ mod tests {
         assert!(track.plan_user_cue(DELETE, 3_100, fresh).is_ok());
     }
 
-    /// The console cannot say a loop's length: a loop it shows still passes the compare.
+    // ---- The user's loops (#250) -----------------------------------------------------
+
+    fn looped(position_ms: u32, length_ms: u32, index: Option<u8>) -> CueInfo {
+        cue_info(position_ms, music_facts::CueKind::Loop { length_ms }, index)
+    }
+
+    /// `mm` or `ma`-`mh` on a selection: a loop to `to_ms`, in `slot` for a hot loop.
+    fn loop_edit(slot: Option<u8>, to_ms: u32) -> library_ipc_protocol::CueEdit {
+        library_ipc_protocol::CueEdit::Loop {
+            slot: slot.map(slot_of_n),
+            to_ms,
+        }
+    }
+
+    /// The user's `CueOnBeat` facts that are live, as stored.
+    fn live_on_beat(log: &[MusicFact]) -> Vec<MusicValue> {
+        reloaded(log)
+            .provenance
+            .into_iter()
+            .filter_map(|(v, _)| matches!(v, MusicValue::CueOnBeat { .. }).then_some(v))
+            .collect()
+    }
+
+    fn beats(n: u16) -> Option<std::num::NonZeroU16> {
+        std::num::NonZeroU16::new(n)
+    }
+
+    /// `mm` on a selection: a memory loop from its start beat for its beats, shown as a loop of
+    /// the grid's milliseconds, either way round; the same loop again writes nothing.
     #[test]
-    fn a_loop_the_browser_cannot_measure_still_passes_the_compare() {
+    fn a_memory_loop_spans_its_beats_either_way_round_and_a_second_one_writes_nothing() {
+        let mut log = hot_cue_log(); // a beat every 500 ms from 100 ms
+        edit_cues(&mut log, loop_edit(None, 5_080), 3_120).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(1_100, 0), looped(3_100, 2_000, None)]
+        );
+        assert_eq!(
+            live_on_beat(&log),
+            vec![MusicValue::CueOnBeat {
+                beat: 6,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+                loop_beats: beats(4),
+            }],
+            "a memory loop is a memory cue with its length in beats"
+        );
+        let track = reloaded(&log);
+        let again = track
+            .plan_user_cue(loop_edit(None, 3_100), 5_100, track.shown_cues())
+            .unwrap();
+        assert_eq!((again.assert, again.retract), (vec![], vec![]));
+        // A memory cue on its start beat is another cue, and so is a loop of another length.
+        edit_cues(&mut log, library_ipc_protocol::CueEdit::Memory, 3_100).unwrap();
+        edit_cues(&mut log, loop_edit(None, 4_100), 3_100).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![
+                hot(1_100, 0),
+                looped(3_100, 2_000, None),
+                memory(3_100),
+                looped(3_100, 1_000, None)
+            ]
+        );
+    }
+
+    /// `ma` on a selection: a hot loop holds its slot as a hot cue does: it hides rekordbox's A,
+    /// and a hot cue set in A later replaces it.
+    #[test]
+    fn a_hot_loop_holds_its_slot() {
+        let mut log = hot_cue_log(); // rekordbox's hot cue A at 1 100 ms
+        edit_cues(&mut log, loop_edit(Some(0), 5_100), 3_100).unwrap();
+        assert_eq!(shown_of(&log), vec![looped(3_100, 2_000, Some(0))]);
+        assert_eq!(
+            live_on_beat(&log),
+            vec![MusicValue::CueOnBeat {
+                beat: 6,
+                kind: music_facts::CueKind::Hot,
+                label: None,
+                index: Some(0),
+                loop_beats: beats(4),
+            }]
+        );
+        set_cue(&mut log, 0, 4_100).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(4_100, 0)]);
+        assert_eq!(
+            live_on_beat(&log).len(),
+            1,
+            "the loop is retracted with its slot"
+        );
+        // And a hot loop replaces a hot cue in its slot.
+        edit_cues(&mut log, loop_edit(Some(0), 1_100), 2_100).unwrap();
+        assert_eq!(shown_of(&log), vec![looped(1_100, 1_000, Some(0))]);
+        assert_eq!(live_on_beat(&log).len(), 1);
+    }
+
+    /// Rekordbox's hot loops carry their pad (`Num`, choice 4): a user cue in that slot hides
+    /// one, and a user hot loop hides rekordbox's hot cue; its memory loops hold no slot.
+    #[test]
+    fn an_imported_hot_loop_is_in_its_slot_and_a_memory_loop_in_none() {
+        let mut log = hot_cue_log(); // rekordbox's hot cue A at 1 100 ms
+        for (at, (position_ms, index)) in [(1_600, Some(1)), (2_100, None)].into_iter().enumerate()
+        {
+            log.push(assert_fact(
+                "sha256:aabbcc",
+                MusicValue::MemoryCue {
+                    position_ms,
+                    kind: music_facts::CueKind::Loop { length_ms: 1_000 },
+                    label: None,
+                    index,
+                },
+                4 + at as u32,
+                &rekordbox(),
+            ));
+        }
+        set_cue(&mut log, 1, 3_100).unwrap();
+        edit_cues(&mut log, loop_edit(Some(0), 4_100), 3_100).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![
+                looped(2_100, 1_000, None),
+                hot(3_100, 1),
+                looped(3_100, 1_000, Some(0))
+            ]
+        );
+    }
+
+    /// A selection of no beats is no loop: refused, nothing written.
+    #[test]
+    fn a_loop_of_no_beats_is_refused() {
+        let log = hot_cue_log();
+        let track = reloaded(&log);
+        for slot in [None, Some(0)] {
+            // 3 100 and 3 300 ms are both nearest beat 6.
+            assert!(matches!(
+                track.plan_user_cue(loop_edit(slot, 3_300), 3_100, track.shown_cues()),
+                Err(ProtocolError::EmptyLoop)
+            ));
+        }
+        // A stale view is refused first, as for every edit.
+        assert!(matches!(
+            track.plan_user_cue(loop_edit(None, 3_100), 3_100, vec![]),
+            Err(ProtocolError::CueChanged { .. })
+        ));
+    }
+
+    /// A loop is on beats (ADR-067 §3): a nudge moves it whole, a tempo edit changes its
+    /// milliseconds, and an undo takes both back.
+    #[test]
+    fn a_loop_follows_its_beats_through_grid_edits() {
+        let mut log = hot_cue_log();
+        edit_cues(&mut log, loop_edit(Some(2), 5_100), 3_100).unwrap();
+        edit_to(&mut log, 130);
+        assert_eq!(shown_of(&log).last(), Some(&looped(3_130, 2_000, Some(2))));
+        let track = reloaded(&log);
+        let faster = music_facts::BeatGrid::new(130, music_facts::Bpm::from_u32(240).unwrap(), 4);
+        write_plan(
+            &mut log,
+            track.plan_user_grid(Some(faster), track.beat_grid).unwrap(),
+        );
+        // Beat 6 at 130 + 6 * 250 ms, four beats of 250 ms.
+        assert_eq!(shown_of(&log).last(), Some(&looped(1_630, 1_000, Some(2))));
+        step_log(&mut log, Undo).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(shown_of(&log).last(), Some(&looped(3_100, 2_000, Some(2))));
+    }
+
+    /// `seen` compares a loop's end (its length): a browser showing a loop elsewhere, or of
+    /// another length, is refused with what shows; the loop as shown passes.
+    #[test]
+    fn the_compare_includes_a_loops_end() {
         let mut log = hot_cue_log();
         log.push(assert_fact(
             "sha256:aabbcc",
             MusicValue::MemoryCue {
-                position_ms: 1_100,
+                position_ms: 600,
                 kind: music_facts::CueKind::Loop { length_ms: 500 },
                 label: None,
                 index: None,
@@ -5501,24 +5710,84 @@ mod tests {
             4,
             &rekordbox(),
         ));
+        edit_cues(&mut log, loop_edit(None, 5_100), 3_100).unwrap();
         let track = reloaded(&log);
-        let seen: Vec<CueInfo> = track
-            .shown_cues()
-            .into_iter()
-            .map(|c| match c.kind {
-                music_facts::CueKind::Loop { .. } => CueInfo {
-                    kind: music_facts::CueKind::Loop { length_ms: 0 },
-                    ..c
-                },
-                _ => c,
-            })
-            .collect();
-        assert!(seen
-            .iter()
-            .any(|c| c.kind == music_facts::CueKind::Loop { length_ms: 0 }));
-        assert!(track
-            .plan_user_cue(library_ipc_protocol::CueEdit::Memory, 1_100, seen)
-            .is_ok());
+        let shown = track.shown_cues();
+        let with_length = |at: u32, length_ms| {
+            shown
+                .iter()
+                .map(|c| {
+                    if c.position_ms == at {
+                        looped(at, length_ms, None)
+                    } else {
+                        c.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for stale in [
+            with_length(600, 0),
+            with_length(600, 501),
+            with_length(3_100, 1_500),
+        ] {
+            let (_, cues) = refused_as_changed(track.plan_user_cue(DELETE, 3_100, stale));
+            assert_eq!(cues, shown);
+        }
+        assert!(track.plan_user_cue(DELETE, 3_100, shown.clone()).is_ok());
+
+        // A tempo edit under the browser changes the loop's end, not its start.
+        let faster = music_facts::BeatGrid::new(100, music_facts::Bpm::from_u32(240).unwrap(), 4);
+        let mut moved = log.clone();
+        write_plan(
+            &mut moved,
+            track.plan_user_grid(Some(faster), track.beat_grid).unwrap(),
+        );
+        assert!(matches!(
+            reloaded(&moved).plan_user_cue(library_ipc_protocol::CueEdit::Memory, 100, shown),
+            Err(ProtocolError::CueChanged { .. })
+        ));
+    }
+
+    /// `dm` on a memory loop's start deletes it, `dA`-`dH` a hot loop wherever it is and `dd`
+    /// either on its start beat; `u` puts each back.
+    #[test]
+    fn loops_are_deleted_as_cues_are_and_undo_puts_them_back() {
+        use library_ipc_protocol::DeleteTarget;
+        let mut log = hot_cue_log();
+        edit_cues(&mut log, loop_edit(None, 5_100), 3_100).unwrap();
+        edit_cues(&mut log, loop_edit(Some(1), 4_100), 2_100).unwrap();
+        let both = shown_of(&log);
+        assert_eq!(both.len(), 3);
+
+        edit_cues(&mut log, delete_of(DeleteTarget::Memory), 3_100).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(1_100, 0), looped(2_100, 2_000, Some(1))]
+        );
+        // `dm` takes no hot loop: it goes with its slot.
+        assert!(matches!(
+            edit_cues(&mut log, delete_of(DeleteTarget::Memory), 2_100),
+            Err(ProtocolError::NoCueHere)
+        ));
+        edit_cues(&mut log, delete_of(DeleteTarget::Hot(slot_of_n(1))), 0).unwrap();
+        assert_eq!(shown_of(&log), vec![hot(1_100, 0)]);
+        assert!(live_on_beat(&log).is_empty());
+
+        step_log(&mut log, Undo).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        let mut restored = shown_of(&log);
+        let mut want = both.clone();
+        restored.sort_by_key(|c| (c.position_ms, c.index));
+        want.sort_by_key(|c| (c.position_ms, c.index));
+        assert_eq!(restored, want);
+
+        edit_cues(&mut log, DELETE, 2_100).unwrap();
+        edit_cues(&mut log, DELETE, 3_100).unwrap();
+        assert_eq!(
+            shown_of(&log),
+            vec![hot(1_100, 0)],
+            "`dd` on their start beats"
+        );
     }
 
     /// Deleting the user's hot cue shows the claim it hid again; and it clears the slot of the

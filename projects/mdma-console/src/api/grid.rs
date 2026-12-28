@@ -152,7 +152,8 @@ pub async fn grid(
     }
 }
 
-/// A cue the browser shows, as the timeline gives it (`ApiCue`). A loop's length is not in it.
+/// A cue the browser shows, as the timeline gives it (`ApiCue`): a loop with its `end_ms`,
+/// which the node compares too (#250).
 #[derive(Debug, Clone, Deserialize)]
 pub struct SeenCue {
     at_ms: u32,
@@ -161,6 +162,8 @@ pub struct SeenCue {
     label: Option<String>,
     #[serde(default)]
     index: Option<u8>,
+    #[serde(default)]
+    end_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -171,19 +174,44 @@ enum SeenKind {
     Loop,
 }
 
-impl From<SeenCue> for CueInfo {
-    fn from(cue: SeenCue) -> Self {
-        Self {
+impl TryFrom<SeenCue> for CueInfo {
+    type Error = String;
+
+    /// The cue as the node compares it; a loop that does not say where it ends, or ends before
+    /// it starts, is no cue the timeline gave.
+    fn try_from(cue: SeenCue) -> Result<Self, String> {
+        let kind = match cue.kind {
+            SeenKind::Memory => CueKind::Memory,
+            SeenKind::Hot => CueKind::Hot,
+            SeenKind::Loop => {
+                let length_ms = cue
+                    .end_ms
+                    .and_then(|end| end.checked_sub(cue.at_ms))
+                    .ok_or_else(|| {
+                        format!(
+                            "seen: the loop at {} ms needs an end_ms at or after it",
+                            cue.at_ms
+                        )
+                    })?;
+                CueKind::Loop { length_ms }
+            }
+        };
+        Ok(Self {
             position_ms: cue.at_ms,
-            kind: match cue.kind {
-                SeenKind::Memory => CueKind::Memory,
-                SeenKind::Hot => CueKind::Hot,
-                SeenKind::Loop => CueKind::Loop { length_ms: 0 },
-            },
+            kind,
             label: cue.label,
             index: cue.index,
-        }
+        })
     }
+}
+
+/// The cues the browser shows, as the node compares them; a 422 for one that is not a cue the
+/// timeline gave.
+fn seen_cues(seen: Vec<SeenCue>) -> Result<Vec<CueInfo>, Reply> {
+    seen.into_iter()
+        .map(CueInfo::try_from)
+        .collect::<Result<_, _>>()
+        .map_err(|message| super::error_reply(StatusCode::UNPROCESSABLE_ENTITY, message))
 }
 
 /// The body of `POST /api/tracks/{hash}/cue`. Each edit says where the cursor is (`at_ms`; the
@@ -192,16 +220,21 @@ impl From<SeenCue> for CueInfo {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum CueBody {
-    /// Hot cue 0 (A) to 7 (H) on the cursor's beat; a slot past H does not parse (422).
+    /// Hot cue 0 (A) to 7 (H) on the cursor's beat; a slot past H does not parse (422). With
+    /// `to_ms`, a hot loop from `at_ms` to it (a selection's start and end, #250).
     Hot {
         slot: HotSlot,
         at_ms: u32,
         #[serde(default)]
+        to_ms: Option<u32>,
+        #[serde(default)]
         seen: Vec<SeenCue>,
     },
-    /// A memory cue on the cursor's beat.
+    /// A memory cue on the cursor's beat; with `to_ms`, a memory loop from `at_ms` to it.
     Memory {
         at_ms: u32,
+        #[serde(default)]
+        to_ms: Option<u32>,
         #[serde(default)]
         seen: Vec<SeenCue>,
     },
@@ -218,18 +251,29 @@ pub enum CueBody {
 }
 
 impl CueBody {
-    /// The edit, where it is and the cues the browser showed.
-    fn parts(self) -> (CueEdit, u32, Vec<CueInfo>) {
+    /// The edit, where it is and the cues the browser showed (a 422 for a seen cue that is not
+    /// one the timeline gave).
+    fn parts(self) -> Result<(CueEdit, u32, Vec<CueInfo>), Reply> {
+        let set = |slot: Option<HotSlot>, to_ms: Option<u32>| match (slot, to_ms) {
+            (slot, Some(to_ms)) => CueEdit::Loop { slot, to_ms },
+            (Some(slot), None) => CueEdit::Hot(slot),
+            (None, None) => CueEdit::Memory,
+        };
         let (edit, at_ms, seen) = match self {
-            Self::Hot { slot, at_ms, seen } => (CueEdit::Hot(slot), at_ms, seen),
-            Self::Memory { at_ms, seen } => (CueEdit::Memory, at_ms, seen),
+            Self::Hot {
+                slot,
+                at_ms,
+                to_ms,
+                seen,
+            } => (set(Some(slot), to_ms), at_ms, seen),
+            Self::Memory { at_ms, to_ms, seen } => (set(None, to_ms), at_ms, seen),
             Self::Delete {
                 target,
                 at_ms,
                 seen,
             } => (CueEdit::Delete(target), at_ms, seen),
         };
-        (edit, at_ms, seen.into_iter().map(Into::into).collect())
+        Ok((edit, at_ms, seen_cues(seen)?))
     }
 }
 
@@ -237,12 +281,15 @@ impl CueBody {
 /// shown, as the timeline gives them>]}` (`ma`: hot cue A on the beat nearest the cursor),
 /// `{"op": "memory", "at_ms": ..., "seen": ...}` (`mm`) or `{"op": "delete", "target": "beat" |
 /// "memory" | {"hot": 0}, ...}` (`dd`, `dm`, `dA`: delete the user's cues on the beat, their
-/// memory cue there, or their hot cue A wherever it is), ADR-059 §3.
+/// memory cue there, or their hot cue A wherever it is), ADR-059 §3. A hot or memory op with
+/// `"to_ms"` saves a loop from `at_ms` to it (`mm` or `ma` on a selection, #250); a loop in
+/// `seen` carries its `end_ms`, which is compared too.
 ///
 /// Replies as the grid edit does: 200 `{grid, cues}` (what shows now); 409 `{error, reason:
 /// "cue_changed", grid, cues}` when `seen` is not what shows (nothing was written); 422 `{error,
 /// reason: "no_grid"}` for a track with no grid, `"no_cue_here"` for a delete that names no cue
-/// of the user's; 404 for a track the library does not know; otherwise the library
+/// of the user's, `"empty_loop"` for a loop whose ends are one beat, and a 422 for a seen loop
+/// without its end; 404 for a track the library does not know; otherwise the library
 /// failure's status.
 pub async fn cue(
     State(state): State<Arc<AppState>>,
@@ -257,11 +304,14 @@ pub async fn cue(
 }
 
 fn edit_cue(backend: &LibraryBackend, hash: &ContentHash, body: CueBody) -> Reply {
+    let (edit, at_ms, seen) = match body.parts() {
+        Ok(parts) => parts,
+        Err(reply) => return reply,
+    };
     let track = match backend.get_track(hash) {
         Ok(track) => track,
         Err(e) => return track_path_failed(&e),
     };
-    let (edit, at_ms, seen) = body.parts();
     grid_reply(&track, backend.edit_user_cue(hash, edit, at_ms, &seen))
 }
 
@@ -278,15 +328,18 @@ enum Write {
 }
 
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
-    let step =
-        |step, seen: &[SeenCue]| Write::Step(step, seen.iter().cloned().map(Into::into).collect());
+    let step = |step, seen: &[SeenCue]| Ok(Write::Step(step, seen_cues(seen.to_vec())?));
     let (expect, write) = match edit {
-        GridEdit::Nudge { ms, expect } => (expect, Write::Shift(Shift::Nudge(*ms))),
-        GridEdit::Bar { at_ms, expect } => (expect, Write::Shift(Shift::Bar(*at_ms))),
-        GridEdit::Phrase { at_ms, expect } => (expect, Write::Shift(Shift::Phrase(*at_ms))),
-        GridEdit::Revert { expect } => (expect, Write::Revert),
+        GridEdit::Nudge { ms, expect } => (expect, Ok(Write::Shift(Shift::Nudge(*ms)))),
+        GridEdit::Bar { at_ms, expect } => (expect, Ok(Write::Shift(Shift::Bar(*at_ms)))),
+        GridEdit::Phrase { at_ms, expect } => (expect, Ok(Write::Shift(Shift::Phrase(*at_ms)))),
+        GridEdit::Revert { expect } => (expect, Ok(Write::Revert)),
         GridEdit::Undo { expect, seen } => (expect, step(GridStep::Undo, seen)),
         GridEdit::Redo { expect, seen } => (expect, step(GridStep::Redo, seen)),
+    };
+    let write: Write = match write {
+        Ok(write) => write,
+        Err(reply) => return reply,
     };
     let expect = match expect.map(ExpectedGrid::info).transpose() {
         Ok(expect) => expect,
@@ -385,6 +438,7 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
         }
         ClientError::Protocol(ProtocolError::NoGrid) => with_reason("no_grid", None),
         ClientError::Protocol(ProtocolError::NoCueHere) => with_reason("no_cue_here", None),
+        ClientError::Protocol(ProtocolError::EmptyLoop) => with_reason("empty_loop", None),
         ClientError::Protocol(ProtocolError::NothingBeneath) => {
             with_reason("nothing_beneath", None)
         }
@@ -540,18 +594,119 @@ mod tests {
         }
     }
 
-    /// The cues the browser shows, as the timeline gives them (what every cue edit echoes).
+    /// The cues the browser shows, as the timeline gives them (what every cue edit echoes): a
+    /// loop with its end.
     fn shown_json() -> serde_json::Value {
         json!([
             {"at_ms": 3100, "kind": "memory", "label": null, "index": null},
             {"at_ms": 1100, "kind": "hot", "label": "Drop", "index": 0},
-            {"at_ms": 900, "kind": "loop", "label": null, "index": null},
+            {"at_ms": 900, "kind": "loop", "label": null, "index": null, "end_ms": 1400},
         ])
+    }
+
+    /// `mm` and `ma`-`mh` on a selection (#250): with `to_ms` the edit is a loop to it, a hot one
+    /// in the slot; the answer's loops carry their end, a hot loop its index.
+    #[tokio::test]
+    async fn a_cue_edit_with_an_end_is_a_loop_and_loops_answer_their_end() {
+        let answer = LibraryResponse::UserGridSet {
+            shown: Some(grid_at(100)),
+            by: Some(GridBy::User),
+            cues: vec![
+                CueInfo {
+                    position_ms: 3100,
+                    kind: CueKind::Loop { length_ms: 2000 },
+                    label: None,
+                    index: Some(2),
+                },
+                CueInfo {
+                    position_ms: 600,
+                    kind: CueKind::Loop { length_ms: 500 },
+                    label: None,
+                    index: None,
+                },
+            ],
+        };
+        let (gw, sent) = library(Some(grid_at(100)), answer);
+        for (body, edit) in [
+            (
+                json!({"op": "hot", "slot": 2, "to_ms": 5100}),
+                CueEdit::Loop {
+                    slot: Some(HotSlot::new(2).unwrap()),
+                    to_ms: 5100,
+                },
+            ),
+            (
+                json!({"op": "memory", "to_ms": 5100}),
+                CueEdit::Loop {
+                    slot: None,
+                    to_ms: 5100,
+                },
+            ),
+        ] {
+            let mut body = body;
+            body["at_ms"] = json!(3100);
+            body["seen"] = shown_json();
+            let res = post_cue(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::OK, "{body}");
+            let reply = body_json(res).await;
+            assert_eq!(
+                reply["cues"],
+                json!([
+                    {"at_ms": 3100, "kind": "loop", "label": null, "index": 2, "end_ms": 5100},
+                    {"at_ms": 600, "kind": "loop", "label": null, "index": null, "end_ms": 1100},
+                ]),
+                "{body}"
+            );
+            let sent = sent.lock().unwrap();
+            let Some(LibraryRequest::EditUserCue {
+                edit: sent_edit,
+                position_ms,
+                ..
+            }) = sent.last()
+            else {
+                panic!("an EditUserCue, got {sent:?}");
+            };
+            assert_eq!((*sent_edit, *position_ms), (edit, 3100), "{body}");
+        }
+    }
+
+    /// A selection of no beats: the node's refusal is a 422 the page words by its reason.
+    #[tokio::test]
+    async fn an_empty_loop_is_a_422_empty_loop() {
+        let (gw, _) = library(
+            Some(grid_at(100)),
+            LibraryResponse::Error(ProtocolError::EmptyLoop),
+        );
+        let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100, "to_ms": 3200})).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let reply = body_json(res).await;
+        assert_eq!(reply["reason"], "empty_loop");
+        assert_eq!(
+            reply["error"],
+            "Protocol error: a loop needs at least one beat"
+        );
+    }
+
+    /// A loop the browser shows must say where it ends (the node compares it); one that does not,
+    /// or ends before it starts, is a 422 and nothing reaches the node, for a cue edit and an undo.
+    #[tokio::test]
+    async fn a_seen_loop_without_its_end_is_a_422() {
+        let (gw, sent) = library(Some(grid_at(100)), user_cue_set());
+        for seen in [
+            json!([{"at_ms": 900, "kind": "loop", "label": null, "index": null}]),
+            json!([{"at_ms": 900, "kind": "loop", "label": null, "index": null, "end_ms": 800}]),
+        ] {
+            let res = post_cue(&gw, json!({"op": "memory", "at_ms": 3100, "seen": seen})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{seen}");
+            let res = post(&gw, "sha256:aa", json!({"op": "undo", "seen": seen})).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{seen}");
+        }
+        assert!(sent.lock().unwrap().is_empty());
     }
 
     /// `ma`, `mm` and `d`: the browser says what it wants, where the cursor is and the cues it
     /// shows; the node finds the beat and answers the grid and the cues as they show, like a
-    /// grid edit. A loop's length is not in the timeline, so it goes as 0.
+    /// grid edit. A loop's end goes as its length.
     #[tokio::test]
     async fn a_cue_edit_says_the_cursor_and_the_cues_the_browser_shows() {
         let (gw, sent) = library(Some(grid_at(100)), user_cue_set());
@@ -602,7 +757,7 @@ mod tests {
             assert_eq!(seen.len(), 3, "{body}");
             assert_eq!(seen[1].label.as_deref(), Some("Drop"));
             assert_eq!(seen[1].kind, CueKind::Hot);
-            assert_eq!(seen[2].kind, CueKind::Loop { length_ms: 0 });
+            assert_eq!(seen[2].kind, CueKind::Loop { length_ms: 500 });
         }
     }
 

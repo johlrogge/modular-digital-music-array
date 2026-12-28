@@ -25,27 +25,35 @@ pub enum ApiCueKind {
     Loop,
 }
 
-/// One cue: where it is, what kind, and its label and pad index when it has them (hot cues; pads
-/// count from 0).
+/// One cue: where it is, what kind, and its label and pad index when it has them (hot cues and
+/// hot loops; pads count from 0). A loop says where it ends (`end_ms`, absent for a point cue):
+/// with an index it is a hot loop, without one a memory loop (#250).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiCue {
     pub at_ms: u32,
     pub kind: ApiCueKind,
     pub label: Option<String>,
     pub index: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u32>,
 }
 
 impl From<&CueInfo> for ApiCue {
     fn from(cue: &CueInfo) -> Self {
+        let (kind, end_ms) = match cue.kind {
+            CueKind::Memory => (ApiCueKind::Memory, None),
+            CueKind::Hot => (ApiCueKind::Hot, None),
+            CueKind::Loop { length_ms } => (
+                ApiCueKind::Loop,
+                Some(cue.position_ms.saturating_add(length_ms)),
+            ),
+        };
         Self {
             at_ms: cue.position_ms,
-            kind: match cue.kind {
-                CueKind::Memory => ApiCueKind::Memory,
-                CueKind::Hot => ApiCueKind::Hot,
-                CueKind::Loop { .. } => ApiCueKind::Loop,
-            },
+            kind,
             label: cue.label.clone(),
             index: cue.index,
+            end_ms,
         }
     }
 }
@@ -230,6 +238,18 @@ mod tests {
                 label: None,
                 index: None,
             },
+            CueInfo {
+                position_ms: 1100,
+                kind: CueKind::Loop { length_ms: 2000 },
+                label: None,
+                index: Some(1),
+            },
+            CueInfo {
+                position_ms: 600,
+                kind: CueKind::Loop { length_ms: 500 },
+                label: None,
+                index: None,
+            },
         ];
         t
     }
@@ -267,6 +287,9 @@ mod tests {
                 "cues": [
                     {"at_ms": 3000, "kind": "hot", "label": "Drop", "index": 0},
                     {"at_ms": 1000, "kind": "memory", "label": null, "index": null},
+                    // A loop says where it ends: a hot loop with its pad, a memory loop without.
+                    {"at_ms": 1100, "kind": "loop", "label": null, "index": 1, "end_ms": 3100},
+                    {"at_ms": 600, "kind": "loop", "label": null, "index": null, "end_ms": 1100},
                 ],
                 "grid": {
                     "bpm": 120.0,

@@ -587,6 +587,7 @@ fn a_user_cue_of_the_loser_is_not_carried_to_a_survivor_with_another_grid() {
         kind: CueKind::Hot,
         label: None,
         index: Some(0),
+        loop_beats: None,
     };
     seed(
         &service,
