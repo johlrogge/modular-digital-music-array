@@ -35,7 +35,7 @@ Object.assign(g.window as object, {
 });
 /** A key as the window hears it first. */
 function windowKey(key: string): void {
-  const e = { key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false, target: doc.activeElement, defaultPrevented: false, preventDefault() {
+  const e = { key, shiftKey: key !== key.toLowerCase(), ctrlKey: false, metaKey: false, altKey: false, repeat: false, target: doc.activeElement, defaultPrevented: false, preventDefault() {
     this.defaultPrevented = true;
   }, stopPropagation() {} };
   for (const l of [...onWindow]) if (l.type === "keydown") l.listener(e);
@@ -500,7 +500,7 @@ test("E on a row opens the beat grid editor; a hot cue set there is in the deck 
   assertEquals([editor?.getAttribute("aria-label"), pins()], ["Beat grid editor: Alpha", 7]);
   const zoomed = editor!.querySelector(".ed-canvas");
   windowKey("m");
-  windowKey("h"); // hot cue H (pad 8) on the cursor's beat
+  windowKey("H"); // hot cue H (pad 8) on the cursor's beat
   await drawn();
   assertEquals(node.posts().map((s) => [s.path, (s.body as { slot: number }).slot]), [["/api/tracks/" + encodeURIComponent(A) + "/cue", 7]]);
   assertEquals([!!zoomed, editor!.querySelector(".ed-canvas") === zoomed], [true, true]); // the edit kept the zoomed view: no blank frame

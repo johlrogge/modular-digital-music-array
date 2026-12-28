@@ -27,16 +27,17 @@ export const KEYMAP = [
   { keys: ["H"], text: "Previous memory cue or memory loop", group: "Move", short: "prev memory", effect: { move: "memory", dir: -1 } },
   { keys: ["L"], text: "Next memory cue or memory loop", group: "Move", short: "next memory", effect: { move: "memory", dir: 1 } },
   { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars", group: "Move", short: "count" },
-  { keys: ["'"], text: "then a to h (or A to H): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
+  { keys: ["'"], text: "then A to H (capitals; lower case is no slot): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
   { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
-  { keys: ["m"], text: "then a to h (or A to H): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored). On a selection (v) it saves the selection as a hot loop in that slot instead; a selection of no beats is refused", group: "Cues", short: "set cue", effect: "cue" },
-  { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing. On a selection (v) it saves the selection as a memory loop instead; the selection stays, so ma can make it a hot loop too", group: "Cues", short: "memory cue" },
+  { keys: ["m"], text: "then A to H (capitals; lower case is no slot): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored). On a selection (v) it saves the selection as a hot loop in that slot instead; a selection of no beats is refused", group: "Cues", short: "set cue", effect: "cue" },
+  { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing. On a selection (v) it saves the selection as a memory loop instead; the selection stays, so mA can make it a hot loop too", group: "Cues", short: "memory cue" },
+  { keys: ["ml"], text: "Like the track, or unlike it, as m does on the page", group: "Cues", short: "like" },
   { keys: ["v"], text: "Select from the cursor's beat: every move (and jump) takes the other end to the cursor's beat, either way; the selection stays until Esc. v again starts a new one at the cursor", group: "Cues", short: "select", effect: "select" },
-  { keys: ["d"], text: "then d, m or A to H: delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
+  { keys: ["d"], text: "then d, m or A to H (capitals): delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
   { keys: ["dd"], text: "Delete all your cues (hot and memory) on the cursor's beat", group: "Cues", short: "delete on beat" },
   { keys: ["dm"], text: "Delete your memory cue or memory loop on the cursor's beat (a loop's start); your hot cue there stays", group: "Cues", short: "delete memory" },
   { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue or hot loop A to H (capitals) wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
-  { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and ma to mh act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
+  { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and mA to mH act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
   { keys: ["-"], text: "Zoom out", group: "View", short: "zoom out", effect: "zoom-out" },
@@ -55,11 +56,16 @@ export const KEYMAP = [
   { keys: ["Esc"], text: "Clear a count, leave the selection, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
 ];
 
-/** The hot cue letters a ' or m waits for: the one source of the keymap's "a-h" and of MARK (either case). */
-const SLOT_RANGE = "a-h";
-const MARK = new RegExp(`^[${SLOT_RANGE}${SLOT_RANGE.toUpperCase()}]$`);
-/** The capital slot letters a d waits for: dA to dH delete a hot cue (lower case after d is dd and dm). */
-const CAPITAL_SLOT = new RegExp(`^[${SLOT_RANGE.toUpperCase()}]$`);
+/**
+ * The hot cue slots a ', m or d waits for: capitals only, after every prefix (Joakim, Ludwig 1688). Lower case after
+ * them is never a slot: it is mm, ml, '', dd and dm. The one source of the keymap's "A-H" and of CAPITAL_SLOT.
+ */
+const SLOT_RANGE = "A-H";
+const CAPITAL_SLOT = new RegExp(`^[${SLOT_RANGE}]$`);
+/** A slot's letter typed in lower case: no slot, said (SLOTS_ARE_CAPITALS) rather than silently dropped. */
+const LOWER_SLOT = new RegExp(`^[${SLOT_RANGE.toLowerCase()}]$`);
+/** What a lower-case slot letter after ', m or d says. */
+export const SLOTS_ARE_CAPITALS = "Hot cues are A-H";
 
 /** Which keymap shows for a key state: grid mode, a pending ', m or d, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m" | "d"} */
 export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
@@ -83,7 +89,7 @@ export function keymapOfMode(mode) {
   /** @param {{ name: string, items: { keys: string, label: string }[] }[]} groups */
   const withAlways = (groups) => ({ mode, groups: [...groups, { name: "Out", items: KEYMAP.filter((r) => r.always).map(item) }] });
   if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "mark") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
-  if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, { keys: "m", label: shortOf((r) => r.keys[0] === "mm") }] }]);
+  if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, ...["m", "l"].map((key) => ({ keys: key, label: shortOf((r) => r.keys[0] === "m" + key) }))] }]);
   if (mode === "d") return withAlways([{ name: "Then", items: KEYMAP.filter((r) => r.keys[0].length === 2 && r.keys[0][0] === "d").map(item) }]);
   const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
   const rows = KEYMAP.filter((r) => !r.always && (mode === "grid" ? r.mode === "grid" || (!r.mode && !taken(r)) : !r.mode));
@@ -145,7 +151,8 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
  * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
  * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", "select" (the selection
  * started or was left: state.selection says which), { move: "beat" | "bar" | "phrase" | "memory", dir: 1 | -1, n },
- * { jump: "A".."H" | "back" }, { cue: "A".."H" } (m then the letter) or { refuse: words } (nothing done; the editor says why).
+ * { jump: "A".."H" | "back" }, { cue: "A".."H" } (m then the capital), "like" (ml: like the track, or unlike it) or
+ * { refuse: words } (nothing done; the editor says why, as for a slot typed in lower case).
  * A held key repeats only moves. A selection is kept through every other key (moves extend it) until Esc.
  * @param {KeyState} state
  * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean, beat?: number | null }} k control: the key went to a button, link or field; beat: the cursor's beat (ms, editorLogic beatAt), null without a grid
@@ -169,20 +176,23 @@ function step(state, k) {
     return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
   }
   if (state.pending) {
-    const slot = MARK.test(k.key) ? k.key.toUpperCase() : null;
+    const slot = CAPITAL_SLOT.test(k.key) ? k.key : null;
+    // A slot's letter in lower case is none, except where it is a command of its own (mm, ml, dd, dm, checked first).
+    const miss = LOWER_SLOT.test(k.key) ? { refuse: SLOTS_ARE_CAPITALS } : "consumed";
     if (state.pending === "m") {
+      if (k.key === "l") return { state: after, effect: "like" }; // a selection stays: nothing is made of it
       const set = k.key === "m" ? { cueEdit: "memory" } : slot ? { cue: slot } : null;
-      if (!set || !state.selection) return { state: after, effect: set ?? "consumed" };
+      if (!set || !state.selection) return { state: after, effect: set ?? miss };
       // On a selection: a loop over it, never one of no beats (nor one beat made of none).
       const loop = selectionSpan(state.selection.anchorMs, k.beat ?? state.selection.anchorMs);
       return { state: after, effect: loop.toMs > loop.fromMs ? { ...set, loop } : { refuse: EMPTY_LOOP } };
     }
     if (state.pending === "d") {
-      const target = k.key === "d" ? "beat" : k.key === "m" ? "memory" : CAPITAL_SLOT.test(k.key) && { hot: k.key }; // capitals only: dd and dm are the lower-case ones
-      return { state: after, effect: target ? { cueEdit: "delete", target } : "consumed" };
+      const target = k.key === "d" ? "beat" : k.key === "m" ? "memory" : slot && { hot: slot };
+      return { state: after, effect: target ? { cueEdit: "delete", target } : miss };
     }
     const jump = k.key === "'" ? "back" : slot;
-    return { state: after, effect: jump ? { jump } : "consumed" };
+    return { state: after, effect: jump ? { jump } : miss };
   }
   if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
   if (k.key === "T" || k.key === "t") return { state: { ...state, grid: k.key === "T" ? "sticky" : "once" }, effect: "consumed" }; // a count typed before it carries on

@@ -326,15 +326,45 @@ test("a 409 shows the grid the node has now, and says why", async () => {
   assertEquals([readout(), toastText()], ["1.1 · 128.00 BPM · rekordbox stick", "The grid changed elsewhere; shown now"]);
 });
 
-test("mm, ma, dd and dA go to the cue route with what they say", async () => {
+test("mm, mA, dd and dA go to the cue route with what they say", async () => {
   await open();
   typed("K"); // a bar on: 2 s
-  for (const keys of ["mm", "ma", "dd", "dA"]) {
+  for (const keys of ["mm", "mA", "dd", "dA"]) {
     typed(keys);
     await drawn();
   }
   const bodies = posts(path(A, "cue")) as { op: string; slot?: number; target?: unknown; at_ms: number }[];
   assertEquals(bodies.map((b) => [b.op, b.slot ?? b.target ?? null, b.at_ms]), [["memory", null, 2_000], ["hot", 0, 2_000], ["delete", "beat", 2_000], ["delete", { hot: 0 }, 2_000]]);
+});
+
+test("a lower-case slot after m, ' or d does nothing and says the slots are A-H; 'A jumps", async () => {
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [{ at_ms: 2_000, kind: "hot", label: null, index: 0 }] } };
+  await open();
+  typed("KmA"); // hot cue A at 2 s
+  await drawn();
+  typed("K");
+  for (const keys of ["ma", "da", "'a"]) {
+    typed(keys);
+    await drawn();
+    assertEquals([keys, posts(path(A, "cue")).length, toastText(), readout()], [keys, 1, "Hot cues are A-H", "3.1 · 120.00 BPM · rekordbox stick"]);
+  }
+  typed("'A");
+  await drawn();
+  assertEquals(readout(), "2.1 · 120.00 BPM · rekordbox stick");
+});
+
+test("ml likes the track the editor is on, as m does on the page, and again unlikes it; the page hears neither", async () => {
+  const marked = (marks: string[]) => ({ status: 200, body: { changed: [A], tracks: [{ ...ALPHA, marks }] } });
+  node.answers["POST /api/marks"] = marked(["liked"]);
+  await open();
+  typed("ml");
+  await drawn();
+  assertEquals([posts("/api/marks"), toastText(), core.marksOf(A), !!editor()], [[{ action: "mark", hashes: [A], mark: "liked" }], "Liked “Alpha”", ["liked"], true]);
+  node.answers["POST /api/marks"] = marked([]);
+  typed("ml");
+  await drawn();
+  assertEquals([posts("/api/marks").at(-1), toastText(), core.marksOf(A), pageHeard], [{ action: "unmark", hashes: [A], mark: "liked" }, "Unliked “Alpha”", [], []]);
+  delete node.answers["POST /api/marks"];
 });
 
 test("v selects from the cursor's beat, and the status says what is selected", async () => {
@@ -403,7 +433,7 @@ test("a hot cue set in the editor is the timeline the deck shows after Esc, with
   node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [cue] } };
   await nodeSays("playing", A); // a preview from a list: the deck keeps its timeline
   await open();
-  typed("ma");
+  typed("mA");
   await drawn();
   press("Escape");
   const kept = await timeline.loadTimeline(ALPHA);
@@ -482,7 +512,7 @@ test("an edit keeps both views on the page, and the overview shows the cue it se
   const [canvas, bar] = [ed.querySelector(".ed-canvas"), ed.querySelector(".tl-bar")];
   const cues = () => bar!.querySelectorAll(".tl-cue").map((c) => c.getAttribute("data-text"));
   const before = cues();
-  typed("ma");
+  typed("mA");
   await drawn();
   assertEquals([!!canvas, ed.querySelector(".ed-canvas") === canvas, !!bar, ed.querySelector(".tl-bar") === bar, before, cues()], [true, true, true, true, [], ["A"]]);
 });
