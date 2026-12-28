@@ -13,14 +13,18 @@ use axum::{
 use library_ipc_client::{ClientError, RecordingInfo};
 use mdma_client::LibraryBackend;
 use recordings_protocol::{AdoptError, PendingCapture, RecordingsRequest, RecordingsResponse};
-use recordings_view::RecordingRow;
+use recordings_view::{recording_name, RecordingRow};
 use source_protocol::SourceResponse;
 use std::sync::Arc;
 
-/// A recording as the console sends it: the shared row, and where the browser gets its cover. The
-/// one builder of the row, for the lists, the writes' answers and the player's `recording`.
+/// A recording as the console sends it: the shared row, its name, and where the browser gets its
+/// cover. The one builder of the row, for the lists, the writes' answers and the player's
+/// `recording`.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct ApiRecording {
+    /// What the user calls it, by the CLI's and the TUI's rule ([`recording_name`]); the browser
+    /// shows this and has no rule of its own.
+    name: String,
     #[serde(flatten)]
     row: RecordingRow,
     /// `/covers/<hex>` when the recording states a cover, else null.
@@ -31,7 +35,11 @@ impl From<&RecordingInfo> for ApiRecording {
     fn from(recording: &RecordingInfo) -> Self {
         let row = RecordingRow::new(recording);
         let cover_url = row.cover.as_ref().map(cover_url_for);
-        Self { row, cover_url }
+        Self {
+            name: recording_name(recording),
+            row,
+            cover_url,
+        }
     }
 }
 
@@ -157,6 +165,7 @@ mod tests {
             json!([{
                 "id": "00000000-0000-4000-8000-000000000001",
                 "short_id": "00000000",
+                "name": "Friday night",
                 "title": "Friday night",
                 "artist": "DJ Roger",
                 "genre": null,
@@ -175,6 +184,27 @@ mod tests {
                 "cover_url": null,
             }])
         );
+    }
+
+    #[tokio::test]
+    async fn a_row_is_named_by_the_rule_the_cli_and_tui_use() {
+        let gw = gateway(
+            LibraryRequest::ListRecordings,
+            vec![
+                recording(1, json!({"metadata": {"title": "Friday night"}})),
+                recording(2, json!({})),
+                recording(3, json!({"recorded": null})),
+            ],
+        );
+        let res = send_get(test_app_with(gw.addr()), "/api/recordings", None).await;
+        let body = body_json(res).await;
+        let names: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Friday night", "2026-03-14", "00000000"]);
     }
 
     #[tokio::test]

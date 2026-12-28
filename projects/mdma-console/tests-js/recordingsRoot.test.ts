@@ -22,6 +22,7 @@ const rec = (id: string, title: string | null, extra: Partial<ApiRecording> = {}
   ({
     id,
     short_id: id.slice(0, 8),
+    name: title ?? "2026-03-14", // the console names an untitled recording by its date
     title,
     artist: "DJ Roger",
     genre: null,
@@ -141,7 +142,7 @@ Deno.test("recordings: Loading, then the head with the count and a row per recor
     assertEquals(p.shown(), {
       saving: [],
       head: ["Recordings 02"],
-      rows: ["Friday nightDJ Roger · 2026-03-14 · 1h30m · 1 part · FLAC · 1.4 GB", "Untitled recordingDJ Roger · 2026-03-14 · 1h30m · 1 part · FLAC · 1.4 GB"],
+      rows: ["Friday nightDJ Roger · 2026-03-14 · 1h30m · 1 part · FLAC · 1.4 GB", "2026-03-14DJ Roger · 2026-03-14 · 1h30m · 1 part · FLAC · 1.4 GB"],
       notes: [],
     });
     assertEquals(p.rowOf("Friday")!.all("button").map((b) => [b.text, b.getAttribute("class"), b.getAttribute("aria-expanded")]), [

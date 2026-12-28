@@ -22,6 +22,7 @@ const playlist = { id: "p1", name: "set", binned_at_ms: NOW - 3 * MIN, entry_cou
 const recording = {
   id: "r1",
   short_id: "r1",
+  name: "Live",
   title: "Live",
   artist: "Bo",
   genre: null,
