@@ -162,7 +162,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
       case "foot":
         return foot?.dispatch({ type: "show", foot: e.foot });
       case "send":
-        return void call(e.what, () => api("/api/tracks/" + enc(hash) + "/" + e.path, { body: e.body }), { reasons: (err: { body?: { reason?: string } } | null) => gridRefusal(err, e.effect, e.owner) }).then(
+        return void call(e.what, () => api("/api/tracks/" + enc(hash) + "/" + e.path, { body: e.body }), { reasons: (err: { body?: { reason?: string } } | null) => gridRefusal(err, e.effect, e.theirs) }).then(
           (sent: Sent) => act({ type: "sent", sent }),
           () => act({ type: "sent", sent: { ok: false } }), // a failure inside one edit must not stop the chain
         );

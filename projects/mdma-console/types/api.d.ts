@@ -106,9 +106,9 @@ export type ApiCueEdit =
 
 /**
  * Whose the cues that show are (#250 C4): the import's, or the user's; `from` and `at` when the user's were adopted from
- * rekordbox (`at`: when, as the node sends it). Every timeline, `/grid` and `/cue` reply carries it.
+ * rekordbox (`at_ms`: when, in ms since the Unix epoch). Every timeline, `/grid` and `/cue` reply carries it.
  */
-export type ApiCueOwner = { by: "imported" } | { by: "user"; from?: "rekordbox"; at?: string | number };
+export type ApiCueOwner = { by: "imported" } | { by: "user"; from?: "rekordbox"; at_ms?: number };
 
 /** Where a beat grid came from (timeline.rs ApiGridSource). */
 export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";

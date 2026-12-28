@@ -561,16 +561,30 @@ export const adoptable = (t) => t.cue_owner?.by === "imported" && t.cues.length 
 /** The cues are yours, adopted from rekordbox: the editor offers to go back. @param {Owned} t */
 export const adopted = (t) => t.cue_owner?.by === "user" && !!t.cue_owner.from;
 const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
-/** "28 Dec": the day an adoption was made, on the local clock. @param {string | number} at */
-const dayText = (at) => {
-  const d = new Date(at);
-  return d.getDate() + " " + MONTHS[d.getMonth()];
+/** "28 Dec": the day of `atMs` in `timeZone` (undefined: the viewer's own). @param {number} atMs @param {string} [timeZone] */
+const dayText = (atMs, timeZone) => {
+  const part = (/** @type {string} */ type) => Number(new Intl.DateTimeFormat("en", { day: "numeric", month: "numeric", timeZone }).formatToParts(atMs).find((p) => p.type === type)?.value);
+  return part("day") + " " + MONTHS[part("month") - 1];
 };
-/** The readout of whose the cues are: "cues: rekordbox's", "cues: yours, from rekordbox · 28 Dec", "cues: yours"; "" without cues or an owner. @param {Owned} t */
-export function cueOwnerText(t) {
+/**
+ * The readout of whose the cues are: "cues: rekordbox's", "cues: yours, from rekordbox · 28 Dec", "cues: yours"; "" without cues or an owner.
+ * The day is in `timeZone` (the page leaves it out: the viewer's own). @param {Owned} t @param {string} [timeZone]
+ */
+export function cueOwnerText(t, timeZone) {
   const o = t.cue_owner;
   if (!o || o.by === "imported") return adoptable(t) ? "cues: rekordbox's" : "";
-  return "cues: yours" + (o.from ? ", from " + o.from + (o.at === undefined ? "" : " · " + dayText(o.at)) : "");
+  return "cues: yours" + (o.from ? ", from " + o.from + (o.at_ms === undefined ? "" : " · " + dayText(o.at_ms, timeZone)) : "");
+}
+/**
+ * Whether a cue that shows is where the delete `effect` aimed (its slot; a cue, or a memory cue or loop, on the beat of
+ * `atMs`). The node refused it for no cue of yours there, so such a cue is someone else's: the refusal names y.
+ * @param {any} effect @param {{ grid: { beats_ms: number[] } | null, cues: readonly import("../../types/api.d.ts").ApiCue[] }} shown @param {number} atMs
+ */
+export function theirsAt(effect, { grid, cues }, atMs) {
+  if (effect?.cueEdit !== "delete") return false;
+  const t = effect.target;
+  const beat = beatAt(grid, atMs);
+  return cues.some((c) => (typeof t === "object" ? c.index === slotIndex(t.hot) : beatAt(grid, c.at_ms) === beat && (t === "beat" || c.kind === "memory" || (c.kind === "loop" && !isHotLoop(c)))));
 }
 /** @type {Record<string, string>} */
 const OWNER_WHAT = { adopt: "make the cues yours", revert: "go back to rekordbox's cues" };
@@ -580,16 +594,16 @@ export const gridEditWhat = (effect) => (effect.cueEdit ? OWNER_WHAT[effect.cueE
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
- * A delete refused while the cues are the import's says how to make them yours.
+ * A delete refused where a cue not yours shows (`theirs`, theirsAt) says how to make the cues yours.
  * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect the edit that was refused
- * @param {import("../../types/api.d.ts").ApiCueOwner} [owner] whose the cues shown were
+ * @param {boolean} [theirs]
  */
-export function gridRefusal(e, effect, owner) {
-  const theirs = owner?.by === "imported" ? `: these cues are rekordbox's; ${ADOPT_KEY} makes them yours` : "";
+export function gridRefusal(e, effect, theirs) {
+  const hint = theirs ? `: these cues are rekordbox's; ${ADOPT_KEY} makes them yours` : "";
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
-    no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + theirs,
+    no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
     nothing_to_adopt: "No rekordbox cues to make yours",
     not_adopted: NOT_ADOPTED,
     no_grid: effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",

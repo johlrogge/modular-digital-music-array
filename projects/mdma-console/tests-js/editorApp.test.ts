@@ -173,14 +173,14 @@ Deno.test("a failed tile mounts the views again without the waveform, and paints
 
 const HOT_B = [{ at_ms: 1_000, kind: "hot" as const, label: null, index: 1 }];
 const IMPORTED: ApiTimeline = { ...TIMELINE, cues: HOT_B, cue_owner: { by: "imported" } };
-const ADOPTED = { by: "user", from: "rekordbox", at: "2026-12-28T12:00:00Z" } as const;
+const ADOPTED = { by: "user", from: "rekordbox", at_ms: Date.UTC(2026, 11, 28, 12) } as const;
 const owner = (s: State) => (typeof s.load === "object" ? s.load.timeline.cue_owner : null);
 const sends = (out: ReturnType<typeof run>) => out.last.filter((e) => e.type === "send");
 
 Deno.test("opening a track with rekordbox's cues writes nothing; y sends the adopt with the cues seen, and the answer's owner shows", () => {
   const s = loaded(IMPORTED);
   const adopt = run(s, key("y"));
-  assertEquals(sends(adopt), [{ type: "send", what: "make the cues yours", path: "cue", body: { op: "adopt", seen: HOT_B }, effect: { cueEdit: "adopt" }, owner: { by: "imported" } }]);
+  assertEquals(sends(adopt), [{ type: "send", what: "make the cues yours", path: "cue", body: { op: "adopt", seen: HOT_B }, effect: { cueEdit: "adopt" }, theirs: false }]);
   const done = run(adopt.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: ADOPTED } } });
   assertEquals([owner(done.s), done.last[0]], [ADOPTED, { type: "timeline", grid: grid(), cues: HOT_B, cue_owner: ADOPTED }]);
   assertEquals(run(s, { type: "do", effect: { cueEdit: "adopt" } }).types, ["send"]); // the button does what y does
@@ -197,7 +197,7 @@ Deno.test("Y on adopted cues asks first, and only the yes sends the revert; on c
   const s = loaded({ ...IMPORTED, cue_owner: ADOPTED });
   const asked = run(s, key("Y"));
   assertEquals(asked.last.slice(1), [{ type: "confirm", yes: { type: "do", effect: { cueEdit: "revert" } } }]);
-  assertEquals(sends(run(asked.s, { type: "do", effect: { cueEdit: "revert" } }))[0], { type: "send", what: "go back to rekordbox's cues", path: "cue", body: { op: "revert", seen: HOT_B }, effect: { cueEdit: "revert" }, owner: ADOPTED });
+  assertEquals(sends(run(asked.s, { type: "do", effect: { cueEdit: "revert" } }))[0], { type: "send", what: "go back to rekordbox's cues", path: "cue", body: { op: "revert", seen: HOT_B }, effect: { cueEdit: "revert" }, theirs: false });
   assertEquals(run(loaded(IMPORTED), key("Y")).last, [{ type: "taken" }, { type: "toast", text: "These cues aren't from rekordbox: nothing to go back to" }]);
 });
 

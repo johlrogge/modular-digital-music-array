@@ -3,7 +3,7 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
-import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
+import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, theirsAt, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { wheelPx } from "../static/js/wheel.js";
 import { cueOnTop, cueText, hotCueLetter } from "../static/js/waveformDraw.js";
@@ -937,7 +937,7 @@ Deno.test("scene: the cursor is placed where it is in the window, and not when t
 /* ------------------------------------------------------------ rekordbox's cues become yours (#250 C4 S3) */
 
 const IMPORTED = { by: "imported" };
-const ADOPTED = { by: "user", from: "rekordbox", at: "2026-12-28T12:00:00Z" };
+const ADOPTED = { by: "user", from: "rekordbox", at_ms: Date.UTC(2026, 11, 28, 12) };
 const HOT_B = [{ at_ms: 1000, kind: "hot", label: null, index: 1 }];
 
 Deno.test("adopt and revert go to the cue route with only the op and the cues seen", () => {
@@ -953,11 +953,14 @@ Deno.test("the offer shows on imported cues, the revert on adopted ones; neither
   eq([adopted({ cue_owner: ADOPTED, cues: [] }), adopted({ cue_owner: { by: "user" }, cues: HOT_B }), adopted({ cue_owner: IMPORTED, cues: HOT_B }), adopted({ cues: [] })], [true, false, false, false]);
 });
 
-Deno.test("the readout says whose the cues are and where yours came from", () => {
-  eq(cueOwnerText({ cue_owner: IMPORTED, cues: HOT_B }), "cues: rekordbox's");
-  eq(cueOwnerText({ cue_owner: ADOPTED, cues: HOT_B }), "cues: yours, from rekordbox · 28 Dec");
-  eq(cueOwnerText({ cue_owner: { ...ADOPTED, at: Date.UTC(2026, 8, 3, 12) }, cues: [] }), "cues: yours, from rekordbox · 3 Sep"); // ms since the epoch too
-  eq(cueOwnerText({ cue_owner: { by: "user" }, cues: HOT_B }), "cues: yours");
+Deno.test("the readout says whose the cues are and where yours came from, on the day of the time zone given", () => {
+  eq(cueOwnerText({ cue_owner: IMPORTED, cues: HOT_B }, "UTC"), "cues: rekordbox's");
+  eq(cueOwnerText({ cue_owner: ADOPTED, cues: HOT_B }, "UTC"), "cues: yours, from rekordbox · 28 Dec");
+  eq(cueOwnerText({ cue_owner: { ...ADOPTED, at_ms: Date.UTC(2026, 8, 3, 12) }, cues: [] }, "UTC"), "cues: yours, from rekordbox · 3 Sep");
+  // Late on the 28th in UTC is the 29th in Kiritimati (UTC+14): the viewer's own day.
+  const late = { cue_owner: { ...ADOPTED, at_ms: Date.UTC(2026, 11, 28, 23, 30) }, cues: [] };
+  eq([cueOwnerText(late, "UTC"), cueOwnerText(late, "Pacific/Kiritimati")], ["cues: yours, from rekordbox · 28 Dec", "cues: yours, from rekordbox · 29 Dec"]);
+  eq(cueOwnerText({ cue_owner: { by: "user" }, cues: HOT_B }, "UTC"), "cues: yours");
   eq([cueOwnerText({ cue_owner: IMPORTED, cues: [] }), cueOwnerText({ cues: HOT_B })], ["", ""]); // no cues, or a node that does not say
 });
 
@@ -968,7 +971,17 @@ Deno.test("an adopt or a revert refused says why in plain words; a refused delet
   eq(gridRefusal({ body: { reason: "not_adopted" } }, revert), NOT_ADOPTED);
   eq(gridRefusal({ body: { reason: "cue_changed" } }, adopt), "The cue changed elsewhere; shown now");
   const hotB = { cueEdit: "delete", target: { hot: "B" } };
-  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, IMPORTED), `No hot cue B of yours: these cues are rekordbox's; ${ADOPT_KEY} makes them yours`);
-  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, ADOPTED), "No hot cue B of yours");
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, true), `No hot cue B of yours: these cues are rekordbox's; ${ADOPT_KEY} makes them yours`);
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, false), "No hot cue B of yours");
   eq(ADOPT_KEY, "y");
+});
+
+Deno.test("a delete refused for no cue of yours names y only when a cue not yours shows where it aimed", () => {
+  const shown = { grid: { beats_ms: [0, 500, 1000, 1500] }, cues: [{ at_ms: 1013, kind: "hot", label: null, index: 1 }, { at_ms: 488, kind: "memory", label: null, index: null }] };
+  const del = (target) => ({ cueEdit: "delete", target });
+  // The node said none of yours is there, so a cue that shows there is someone else's (rekordbox's).
+  eq([theirsAt(del({ hot: "B" }), shown, 0), theirsAt(del({ hot: "C" }), shown, 0)], [true, false]); // a slot, wherever it is
+  eq([theirsAt(del("beat"), shown, 1000), theirsAt(del("beat"), shown, 1500)], [true, false]); // rekordbox's cue a few ms off the beat
+  eq([theirsAt(del("memory"), shown, 500), theirsAt(del("memory"), shown, 1000)], [true, false]); // a hot cue is no memory cue
+  eq(theirsAt({ cue: "B" }, shown, 0), false); // not a delete
 });

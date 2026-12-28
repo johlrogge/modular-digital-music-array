@@ -124,6 +124,7 @@ const player = await import("../static/js/player.js");
 const timeline = await import("../static/js/timeline.js");
 const lists = await import("../static/js/lists.js");
 const { placeholderTrack } = await import("../static/js/logic.js");
+const { cueOwnerText } = await import("../static/js/editorLogic.js");
 core.init();
 player.init();
 timeline.init();
@@ -357,7 +358,9 @@ test("a lower-case slot after m, ' or d does nothing and says the slots are A-H;
 
 const HOT_B = [{ at_ms: 4_000, kind: "hot" as const, label: null, index: 1 }];
 const IMPORTED = { cues: HOT_B, cue_owner: { by: "imported" as const } };
-const ADOPTED = { grid: GRID, cues: HOT_B, cue_owner: { by: "user" as const, from: "rekordbox" as const, at: "2026-12-28T12:00:00Z" } };
+const ADOPTED = { grid: GRID, cues: HOT_B, cue_owner: { by: "user" as const, from: "rekordbox" as const, at_ms: Date.UTC(2026, 11, 28, 12) } };
+/** The adopted readout on this machine's day (the words and the zone are editorLogic.test.js's, pinned to UTC there). */
+const YOURS = cueOwnerText(ADOPTED);
 const cuesNote = () => note("Whose").textContent;
 const headButton = (start: string) => head().querySelectorAll("button").find((b) => b.textContent.startsWith(start)) ?? null;
 const confirmBox = () => doc.body.querySelector("#overlays #confirm");
@@ -382,7 +385,7 @@ test("the button and y make them yours, as one write with the cues seen; then th
   headButton("Make these cues yours")!.click();
   await drawn();
   assertEquals(posts(path(A, "cue")), [{ op: "adopt", seen: HOT_B }]);
-  assertEquals([cuesNote(), headButton("Make these"), headButton("Back to")?.textContent], ["cues: yours, from rekordbox · 28 Dec", null, "Back to rekordbox's cues (Y)"]);
+  assertEquals([cuesNote(), headButton("Make these"), headButton("Back to")?.textContent, YOURS.startsWith("cues: yours, from rekordbox · ")], [YOURS, null, "Back to rekordbox's cues (Y)", true]);
   press("Escape");
   await openWith({ ...TIMELINE, ...IMPORTED });
   typed("y");
@@ -421,7 +424,7 @@ test("a refused adopt or revert is said in plain words and changes nothing shown
   await drawn();
   confirmBox()!.querySelectorAll("button").find((b) => b.textContent === "Back to rekordbox's")!.click();
   await drawn();
-  assertEquals([toastText(), cuesNote()], ["These cues aren't from rekordbox: nothing to go back to", "cues: yours, from rekordbox · 28 Dec"]);
+  assertEquals([toastText(), cuesNote()], ["These cues aren't from rekordbox: nothing to go back to", YOURS]);
 });
 
 test("a 409 on an adopt says the cues changed and shows the node's", async () => {
@@ -429,7 +432,7 @@ test("a 409 on an adopt says the cues changed and shows the node's", async () =>
   await openWith({ ...TIMELINE, ...IMPORTED });
   typed("y");
   await drawn();
-  assertEquals([toastText(), cuesNote()], ["The cue changed elsewhere; shown now", "cues: yours, from rekordbox · 28 Dec"]);
+  assertEquals([toastText(), cuesNote()], ["The cue changed elsewhere; shown now", YOURS]);
 });
 
 test("dB on rekordbox's hot cue is refused, and says which key makes the cues yours", async () => {
@@ -438,6 +441,14 @@ test("dB on rekordbox's hot cue is refused, and says which key makes the cues yo
   typed("dB");
   await drawn();
   assertEquals(toastText(), "No hot cue B of yours: these cues are rekordbox's; y makes them yours");
+});
+
+test("dB on a track whose rekordbox cues have no B is refused without the hint: there is nothing to make yours there", async () => {
+  node.answers[CUE_POST] = { status: 422, body: { error: "refused", reason: "no_cue_here" } };
+  await openWith({ ...TIMELINE, ...IMPORTED, cues: [{ at_ms: 4_000, kind: "hot", label: null, index: 0 }] });
+  typed("dB");
+  await drawn();
+  assertEquals(toastText(), "No hot cue B of yours");
 });
 
 test("ml likes the track the editor is on, as m does on the page, and again unlikes it; the page hears neither", async () => {

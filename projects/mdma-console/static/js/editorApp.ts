@@ -19,7 +19,7 @@ import type { Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOfMode, pendingText } from "./editorKeys.js";
 import {
-  ADOPT_KEY, adoptable, adopted, cueOwnerText, NOT_ADOPTED, REVERT_KEY,
+  ADOPT_KEY, adoptable, adopted, cueOwnerText, NOT_ADOPTED, REVERT_KEY, theirsAt,
   afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
@@ -150,8 +150,8 @@ export type EdEffect =
   | { readonly type: "timeline"; readonly grid: ApiGrid | null; readonly cues: readonly ApiCue[]; readonly cue_owner?: ApiCueOwner }
   | { readonly type: "profile"; readonly profile: Profile }
   | { readonly type: "foot"; readonly foot: FootState }
-  /** An edit to send; `owner`, whose the cues shown were, words a refusal (editorLogic gridRefusal). */
-  | { readonly type: "send"; readonly what: string; readonly path: string; readonly body: unknown; readonly effect: KeyEffect; readonly owner?: ApiCueOwner }
+  /** An edit to send; `theirs`: a cue not yours shows where a delete aimed (editorLogic theirsAt), which a refusal says. */
+  | { readonly type: "send"; readonly what: string; readonly path: string; readonly body: unknown; readonly effect: KeyEffect; readonly theirs: boolean }
   /** Ask before going back to rekordbox's cues (it drops cue edits); a yes is `yes`. */
   | { readonly type: "confirm"; readonly yes: EdAction }
   | { readonly type: "seek"; readonly ms: number }
@@ -261,7 +261,7 @@ const start = (s: EdState, r: Ready, space: boolean): Step<EdState, EdEffect> =>
 function send(s: EdState, r: Ready, edit: Edit, queued: readonly Edit[]): Step<EdState, EdEffect> {
   const req = editRequest(edit.effect, r.timeline, edit.at);
   if (!req) return next({ ...s, edits: { ...s.edits, inFlight: null, queued } });
-  return { state: { ...s, edits: { ...s.edits, inFlight: edit, queued } }, effects: [{ type: "send", what: gridEditWhat(edit.effect), path: req.path, body: req.body, effect: edit.effect, owner: r.timeline.cue_owner }] };
+  return { state: { ...s, edits: { ...s.edits, inFlight: edit, queued } }, effects: [{ type: "send", what: gridEditWhat(edit.effect), path: req.path, body: req.body, effect: edit.effect, theirs: theirsAt(edit.effect, r.timeline, edit.at) }] };
 }
 
 /**
