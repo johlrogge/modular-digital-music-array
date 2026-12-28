@@ -14,6 +14,7 @@ import {
   view,
   median,
   sourceOf,
+  listenOf,
   partsOf,
   failure,
   errorText,
@@ -47,6 +48,7 @@ import {
   MEDIA_ERR_SRC_NOT_SUPPORTED,
 } from "../static/js/listenLogic.js";
 import { nodeClock, clockTick, STALL_MS } from "../static/js/logic.js";
+import { api, ApiError } from "../static/js/core.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -929,6 +931,23 @@ Deno.test("a recording whose listen answer fails in passing says why beside the 
   // Asked again (one try per store event), and this time it answers: the note goes.
   const again = tick(timedOut, recording(60_000), element(0, { item: null, paused: true }), T + 1000).follower;
   eq(view("on", resolved(again, REC, ANSWER), recording()).note, "");
+});
+
+Deno.test("a listen answer given up while its body is read says the node did not answer, not that the file can't play", async () => {
+  // The headers came; the 10 s give-up aborts the body read. api() rejects with the ApiError of no answer.
+  const saved = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve({ status: 200, ok: true, text: () => Promise.reject(new DOMException("aborted", "AbortError")) });
+  let e;
+  try {
+    await api(listenOf(UUID), { signal: new AbortController().signal });
+  } catch (err) {
+    e = err;
+  } finally {
+    globalThis.fetch = saved;
+  }
+  eq([e instanceof ApiError, e.status], [true, 0]);
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  eq(view("on", unresolved(asked, REC, e), recording()).note, "The node did not answer. (trying again)");
 });
 
 Deno.test("a part of a recording that is gone says recording, a track's file says track", () => {
