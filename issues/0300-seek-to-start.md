@@ -1,5 +1,6 @@
 ---
 status: doing
+needs: [301]
 roadmap: console-utsikt
 ---
 
