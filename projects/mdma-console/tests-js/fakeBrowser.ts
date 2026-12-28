@@ -401,11 +401,14 @@ function inherited(e: El, name: string): string {
   return "";
 }
 
+/** The page's `Node`, as `install` gives it: `instanceof Node` holds for the fake's elements and texts. */
+export const FakeNodeClass = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
+
 /** Makes `doc` the page's document, with the window, frames, timers (never run) and watchers it needs. */
 export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } = {}): void {
   const g = globalThis as Record<string, unknown>;
   g.document = doc;
-  g.Node = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
+  g.Node = FakeNodeClass;
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
   g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};

@@ -145,7 +145,7 @@ export function h(tag, attrs, kids, doc = document) {
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else e.setAttribute(k, v);
   }
-  for (const c of shown(kids)) e.appendChild(typeof c === "object" ? /** @type {Node} */ (c) : doc.createTextNode(String(c)));
+  for (const c of shown(kids)) e.appendChild(c instanceof Node ? c : doc.createTextNode(String(c)));
   return e;
 }
 

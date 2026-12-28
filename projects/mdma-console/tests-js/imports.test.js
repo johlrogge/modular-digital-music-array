@@ -138,37 +138,60 @@ Deno.test("importing every module subscribes to no event and registers no route"
 
 // ============================================================ who makes elements (#262 S5.10, ADR-073)
 // A page is a stack of utsikt roots: utsikt (ui/) makes their elements. Outside it only these functions make
-// one, each for its reason. A new maker goes on this list with its why, or becomes a view or a host.
+// one or write markup, each for its reason. A new one goes on this list with its why, or becomes a view or a host.
 
-/** The functions, by file, that may make an element, and why. */
+/**
+ * What makes an element or writes markup, by the name a check reports it as: any mention of `createElement`/
+ * `createElementNS` (a call, `.bind`, `["createElement"]`), of `innerHTML`/`outerHTML`, `insertAdjacentHTML`,
+ * `cloneNode`, `importNode`, `createContextualFragment`, and `new DOMParser`/`Image`/`Option`.
+ */
+const MAKING = /createElement(?:NS)?|\b(?:inner|outer)HTML\b|insertAdjacentHTML|cloneNode|importNode|createContextualFragment|\bnew\s+(?:DOMParser|Image|Option)\b/g;
+
+/** The functions, by file, that may make an element or write markup (`what`, as MAKING reports it), and why. */
 const MAKERS = [
-  { file: "pageRoots.ts", fn: "emptyHost", why: "the one place a root's host is made, or the box of a part made elsewhere (mountPage's hosts too)" },
-  { file: "host.js", fn: "h", why: "host v1's h: the DOM a plugin builds through its host (ADR-049)" },
-  { file: "clipboard.js", fn: "copyText", why: "the copy fallback's textarea, off screen and removed at once" },
-  { file: "dom.js", fn: "icon", why: "the sprite icons of the template-painted shell (#287)" },
-  { file: "art.js", fn: "setCover", why: "the cover img of the template-painted shell's player (#287)" },
-  { file: "overview.js", fn: "makeSurface", why: "an offscreen canvas a waveform tile is painted on, never put on the page" },
+  { file: "pageRoots.ts", fn: "emptyHost", what: "createElementNS", why: "the one place a root's host is made, or the box of a part made elsewhere (mountPage's hosts too)" },
+  { file: "host.js", fn: "h", what: "createElement", why: "host v1's h: the DOM a plugin builds through its host (ADR-049)" },
+  { file: "clipboard.js", fn: "copyText", what: "createElement", why: "the copy fallback's textarea, off screen and removed at once" },
+  { file: "dom.js", fn: "icon", what: "createElementNS", why: "the sprite icons of the template-painted shell (#287)" },
+  { file: "art.js", fn: "setCover", what: "createElement", why: "the cover img of the template-painted shell's player (#287)" },
+  { file: "overview.js", fn: "makeSurface", what: "createElement", why: "an offscreen canvas a waveform tile is painted on, never put on the page" },
+  { file: "router.js", fn: "renderRoute", what: "innerHTML", why: "empties #view (`innerHTML = \"\"`) before the next page's roots are mounted in it" },
 ];
 
 /** What core.js must not export: the DOM builder and the pieces that moved to their own modules (#262 S5.8, S5.10). */
 const NOT_IN_CORE = ["h", "fill", "icon", "toast", "askText", "route"];
 
-/** Each place in `src` (file `file`) that makes an element, as the top-level function or const it is in ("" at the top). */
+/** A top-level declaration at column 0: its name, "default" for an `export default` without one. */
+const DECLARED = /^(?:export\s+)?(default\s+)?(?:async\s+)?(?:function\b\*?\s*(\w*)|class\s+(\w+)|(?:const|let|var)\s+(\w+))?/;
+
+/**
+ * Each place in `src` (file `file`) that makes an element or writes markup: `what` it uses, in `fn`, the
+ * top-level function, class or const it is in ("" for module-level code). A declaration at column 0 opens
+ * one; a `}` or `)` at column 0 closes it after its line; any other code at column 0 is module-level.
+ */
 function makersIn(file, src) {
   const code = src.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " ")).replace(/^\s*\/\/.*$/gm, "");
-  const lines = code.split("\n");
   const found = [];
   let fn = "";
-  for (const line of lines) {
-    const top = /^(?:export\s+)?(?:async\s+)?(?:function\*?\s+(\w+)|(?:const|let|var)\s+(\w+)\s*=)/.exec(line);
-    if (top) fn = top[1] ?? top[2];
-    for (const _ of line.matchAll(/\bcreateElement(?:NS)?\s*\(/g)) found.push({ file, fn });
+  for (const line of code.split("\n")) {
+    const closes = /^[})\]]/.test(line);
+    if (/^\S/.test(line) && !closes) {
+      const d = DECLARED.exec(line);
+      const name = d && (d[2] || d[3] || d[4]);
+      fn = name || (d && d[1] ? "default" : "");
+    }
+    for (const m of line.matchAll(MAKING)) found.push({ file, fn, what: m[0].replace(/\s+/g, " ") });
+    if (closes) fn = "";
   }
   return found;
 }
 
+/** Whether the maker `m` of the allow-list is the place `f`. */
+const names = (m, f) => m.file === f.file && m.fn === f.fn && m.what === f.what;
 /** The places among `found` that the allow-list `makers` does not name. */
-const unlisted = (found, makers) => found.filter((f) => !makers.some((m) => m.file === f.file && m.fn === f.fn));
+const unlisted = (found, makers) => found.filter((f) => !makers.some((m) => names(m, f)));
+/** The entries of `makers` with no why, or that name no place among `found`. */
+const stale = (found, makers) => makers.filter((m) => !m.why || !found.some((f) => names(m, f)));
 
 /** Every console script's own source (not utsikt's copies in ui/), by file name. */
 function consoleSources() {
@@ -178,14 +201,14 @@ function consoleSources() {
     .map((e) => [e.name, Deno.readTextFileSync(new URL(e.name, dir))]);
 }
 
-Deno.test("no console module makes an element but the listed makers", () => {
+Deno.test("no console module makes an element or writes markup but the listed makers", () => {
   const found = consoleSources().flatMap(([file, src]) => makersIn(file, src));
   assertEquals(unlisted(found, MAKERS), []);
 });
 
 Deno.test("every listed maker still makes an element and says why: the list holds no stale entry", () => {
   const found = consoleSources().flatMap(([file, src]) => makersIn(file, src));
-  assertEquals(MAKERS.filter((m) => !m.why || !found.some((f) => f.file === m.file && f.fn === m.fn)), []);
+  assertEquals(stale(found, MAKERS), []);
 });
 
 Deno.test("the check finds a new maker by its function, in either call, and skips comments", () => {
@@ -201,7 +224,74 @@ Deno.test("the check finds a new maker by its function, in either call, and skip
     "};",
   ].join("\n");
   const found = makersIn("dom.js", src);
-  assertEquals([found, unlisted(found, MAKERS)], [[{ file: "dom.js", fn: "icon" }, { file: "dom.js", fn: "row" }], [{ file: "dom.js", fn: "row" }]]);
+  const at = (fn, what) => ({ file: "dom.js", fn, what });
+  assertEquals([found, unlisted(found, MAKERS)], [[at("icon", "createElementNS"), at("row", "createElement")], [at("row", "createElement")]]);
+});
+
+Deno.test("the check finds every other way to make an element or write markup", () => {
+  const ways = [
+    "el.innerHTML = s;",
+    "el.innerHTML += s;",
+    "el.outerHTML = s;",
+    "el.insertAdjacentHTML(\"beforeend\", s);",
+    "new DOMParser().parseFromString(s, \"text/html\");",
+    "new Image();",
+    "new  Option(\"a\");",
+    "el.cloneNode(true);",
+    "document.importNode(n, true);",
+    "range.createContextualFragment(s);",
+    "const make = document.createElement.bind(document);",
+    "document[\"createElement\"](\"p\");",
+    "document[\"createElementNS\"](SVG, \"svg\");",
+  ];
+  const found = ways.flatMap((way) => makersIn("x.js", "export function sneak() {\n  " + way + "\n}"));
+  assertEquals(found.map((f) => f.what), [
+    "innerHTML", "innerHTML", "outerHTML", "insertAdjacentHTML", "new DOMParser", "new Image", "new Option",
+    "cloneNode", "importNode", "createContextualFragment", "createElement", "createElement", "createElementNS",
+  ]);
+  assertEquals(found.every((f) => f.fn === "sneak"), true);
+});
+
+Deno.test("the check names a maker by where it is: a class, an export default, module-level code after a function", () => {
+  const src = [
+    "export function setCover(el) {",
+    "  return 1;",
+    "}",
+    "document.createElement(\"img\");",
+    "class Box {",
+    "  make() {",
+    "    return document.createElement(\"div\");",
+    "  }",
+    "}",
+    "export default function () {",
+    "  document.createElement(\"p\");",
+    "}",
+    "export default class {",
+    "  a() { return document.createElement(\"b\"); }",
+    "}",
+    "export function icon() {",
+    "  return 1;",
+    "}",
+    "export { icon as glyph };",
+    "const made = [1].map(() => document.createElementNS(SVG, \"svg\"));",
+    "Object.assign(made, {",
+    "  x: document.createElementNS(SVG, \"g\"),",
+    "});",
+    "document.createElementNS(SVG, \"use\");",
+  ].join("\n");
+  const found = makersIn("art.js", src);
+  assertEquals(found.map((f) => f.fn), ["", "Box", "default", "default", "made", "", ""]);
+  // The listed setCover and icon make nothing here: what follows them is not theirs, so both entries are stale.
+  const listed = [
+    { file: "art.js", fn: "setCover", what: "createElement", why: "w" },
+    { file: "art.js", fn: "icon", what: "createElementNS", why: "w" },
+  ];
+  assertEquals([unlisted(found, listed).length, stale(found, listed).map((m) => m.fn)], [7, ["setCover", "icon"]]);
+});
+
+Deno.test("an entry allows only what it names: a listed function that starts writing markup is caught", () => {
+  const found = makersIn("router.js", "export function renderRoute() {\n  root.innerHTML = \"\";\n  root.insertAdjacentHTML(\"beforeend\", s);\n}");
+  assertEquals(unlisted(found, MAKERS), [{ file: "router.js", fn: "renderRoute", what: "insertAdjacentHTML" }]);
 });
 
 Deno.test("core.js exports none of the DOM builder, the toast, the asks or the router", async () => {
