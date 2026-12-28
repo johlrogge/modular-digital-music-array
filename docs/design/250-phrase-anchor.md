@@ -1,6 +1,6 @@
 # #250: an imported grid's phrase anchor is one bar late (Gloria, Ludwig 1696)
 
-Investigated by the architect on 2026-12-28. Nothing is built yet.
+Investigated by the architect on 2026-12-28. Joakim chose (Ludwig 1702): rule A; rewrite at the next stick import after a dry-run count; leave user grids; the structure import goes into v0.69.0; the fix goes into v0.69.0. It is built after C4 S1, since Rust builds go one at a time.
 
 ## Cause
 - **The readers:** both the stick reader and the XML reader put beat 1, the anchor for bars and phrases, on the first downbeat they store (`components/rekordbox_xml/src/lib.rs:331-334`, `:477-479`, `:599-602`).
