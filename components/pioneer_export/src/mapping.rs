@@ -182,6 +182,9 @@ fn map_cues(cues: &[CueInfo], duration_ms: u32) -> MappedCues {
                 }
             }
             CueKind::Loop { length_ms } => {
+                // Every loop is written as a memory loop, a hot loop (one with an index, #250)
+                // too: cdj-media 0.5.0 writes no hot loops (johlrogge/cdj-media#12). Its pad is
+                // lost on the stick until it does.
                 // A loop that runs past the end ends at the end.
                 let end = start.saturating_add(*length_ms).min(duration_ms);
                 if end > start {
@@ -523,6 +526,26 @@ mod tests {
             ]
         );
         assert_eq!(got.dropped, 1, "an empty loop is dropped");
+    }
+
+    /// #250: a hot loop goes to the stick as a memory loop until cdj-media writes hot loops
+    /// (johlrogge/cdj-media#12), and it takes no hot slot from a hot cue.
+    #[test]
+    fn a_hot_loop_is_exported_as_a_memory_loop() {
+        let cues = [
+            cue(1000, CueKind::Loop { length_ms: 2000 }, Some(0)),
+            cue(4000, CueKind::Hot, Some(0)),
+        ];
+        let got = map_cues(&cues, 10_000);
+        assert_eq!(
+            got.memory,
+            [CueSpan::Loop {
+                start: Millis::new(1000),
+                end: Millis::new(3000)
+            }]
+        );
+        assert_eq!(got.hot, [(HotCueSlot::A, point(4000))]);
+        assert_eq!((got.hot_to_memory, got.dropped), (0, 0));
     }
 
     #[test]

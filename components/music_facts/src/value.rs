@@ -171,18 +171,21 @@ impl From<HotSlot> for u8 {
 /// Each variant represents a single fact that can be asserted or retracted
 /// about a track. Facts are stored in the stainless-facts stream.
 ///
-/// The derived tagged representation lives on the private `MusicValueDef`
+/// The derived tagged deserializer lives on the private `MusicValueDef`
 /// mirror (generated from the same variant list by `music_value_enum!`), so no
 /// public derived `deserialize` exists that could bypass [`rewrite_legacy`].
 /// `Deserialize` additionally accepts legacy wire forms; serialization always
-/// emits the current format.
+/// emits the current format. The serializer is derived on `MusicValue` itself
+/// (`remote = "Self"`, as `ProtocolError` does), which is also what lets a field
+/// carry serde attributes (`CueOnBeat::loop_beats`).
 macro_rules! music_value_enum {
     ($($body:tt)*) => {
         /// All possible metadata values for a music track (see module docs).
-        #[derive(Debug, Clone, PartialEq)]
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        #[serde(remote = "Self", tag = "t", content = "v")]
         pub enum MusicValue { $($body)* }
 
-        #[derive(Serialize, Deserialize)]
+        #[derive(Deserialize)]
         #[serde(remote = "MusicValue", tag = "t", content = "v")]
         enum MusicValueDef { $($body)* }
     };
@@ -596,15 +599,24 @@ music_value_enum! {
     /// the cue follows its beat when the grid is edited. One fact per cue, written as the
     /// user's; it is shown at the shown grid's time for that beat, and a user cue in a hot slot
     /// is the only one shown there. Older readers see an unknown attribute (ADR-053).
+    ///
+    /// With `loop_beats` it is a loop from `beat` that many beats long (#250): kind `Memory` a
+    /// memory loop, kind `Hot` with a slot a hot loop, which holds its slot as a hot cue does.
+    /// The length is in beats, so the loop follows its beats through every grid edit; the view
+    /// resolves it to `CueKind::Loop` on the shown grid (`library_projection`).
     CueOnBeat {
         /// Lattice index of the beat (`music_primitives::BeatGrid::beat_ms`)
         beat: i32,
-        /// Type of cue point
+        /// Type of cue point: `Memory` or `Hot`, a loop included
         kind: CueKind,
         /// Optional human-readable label for this cue
         label: Option<String>,
         /// Optional pad/slot index (0-based)
         index: Option<u8>,
+        /// A loop's length in beats; none for a point cue, which is then written as it was
+        /// before loops (byte-identical).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loop_beats: Option<std::num::NonZeroU16>,
     },
 
     // ========================================================================
@@ -761,7 +773,7 @@ music_value_enum! {
 
 impl Serialize for MusicValue {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        MusicValueDef::serialize(self, serializer)
+        MusicValue::serialize(self, serializer)
     }
 }
 
@@ -1062,12 +1074,16 @@ impl fmt::Display for MusicValue {
                 kind,
                 label,
                 index,
+                loop_beats,
             } => {
                 write!(f, "Cue")?;
                 if let Some(i) = index {
                     write!(f, " #{i}")?;
                 }
                 write!(f, " {kind} on beat {beat}")?;
+                if let Some(n) = loop_beats {
+                    write!(f, " for {n} beats")?;
+                }
                 if let Some(l) = label {
                     write!(f, ": {l}")?;
                 }
@@ -1183,6 +1199,7 @@ mod tests {
                 kind: CueKind::Hot,
                 label: None,
                 index: Some(0),
+                loop_beats: None,
             },
             MusicValue::Isrc(Isrc::new("x")),
             MusicValue::Label("l".into()),
@@ -1577,6 +1594,7 @@ mod tests {
             kind: CueKind::Hot,
             label: None,
             index: Some(0),
+            loop_beats: None,
         };
         assert_eq!(
             serde_json::to_string(&v).unwrap(),
@@ -1590,6 +1608,42 @@ mod tests {
         assert_eq!("cueonbeat".parse::<FactKind>().unwrap(), v.kind());
         assert_eq!(v.to_string(), "Cue #0 Hot on beat -3");
         assert_fact_value_format!(v);
+    }
+
+    /// #250: a loop is a `CueOnBeat` with its length in beats; a cue without one keeps the bytes
+    /// every fact written before loops has (the golden line above, read back to the same line).
+    #[test]
+    fn a_loop_on_beats_carries_its_length_and_a_point_cue_keeps_its_bytes() {
+        let point = r#"{"t":"CueOnBeat","v":{"beat":-3,"kind":"Hot","label":null,"index":0}}"#;
+        let read: MusicValue = serde_json::from_str(point).unwrap();
+        assert!(matches!(
+            read,
+            MusicValue::CueOnBeat {
+                loop_beats: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&read).unwrap(), point);
+
+        let hot_loop = MusicValue::CueOnBeat {
+            beat: 8,
+            kind: CueKind::Hot,
+            label: None,
+            index: Some(1),
+            loop_beats: std::num::NonZeroU16::new(16),
+        };
+        let line = serde_json::to_string(&hot_loop).unwrap();
+        assert_eq!(
+            line,
+            r#"{"t":"CueOnBeat","v":{"beat":8,"kind":"Hot","label":null,"index":1,"loop_beats":16}}"#
+        );
+        assert_eq!(serde_json::from_str::<MusicValue>(&line).unwrap(), hot_loop);
+        assert_eq!(hot_loop.to_string(), "Cue #1 Hot on beat 8 for 16 beats");
+        assert!(serde_json::from_str::<MusicValue>(
+            r#"{"t":"CueOnBeat","v":{"beat":8,"kind":"Memory","label":null,"index":null,"loop_beats":0}}"#
+        )
+        .is_err());
+        assert_fact_value_format!(hot_loop);
     }
 
     #[test]

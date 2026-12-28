@@ -703,6 +703,11 @@ pub enum ProtocolError {
     #[error("you have no such cue")]
     NoCueHere,
 
+    /// An `EditUserCue` loop whose start and end are on the same beat of the shown grid (#250).
+    /// Nothing was written.
+    #[error("a loop needs at least one beat")]
+    EmptyLoop,
+
     /// A `SetUserGrid` revert of a track that has no grid at all, or an
     /// `EditUserCue` on one (a cue sits on a beat of the grid). Nothing was written.
     #[error("the track has no beat grid")]
@@ -1536,12 +1541,14 @@ pub enum LibraryRequest {
     /// Edit the user's cues, as the user's (ADR-059 §3). Setting a cue acts on the beat of the
     /// shown grid nearest `position_ms` (and not before the track starts): set hot cue A to H (it
     /// replaces the user's cue in that slot and hides any other source's claim there) or a memory
-    /// cue. A delete's target picks what goes: the user's cues on that beat, their memory cue
+    /// cue, or a loop to the beat nearest its end (`EmptyLoop` on one beat). A delete's target
+    /// picks what goes: the user's cues on that beat, their memory cue or loop
     /// there, or their cue in a hot slot wherever it is (imported cues are not theirs;
     /// `NoCueHere` when the user has none of what the target names). A
     /// cue the user already has writes nothing. `seen` is the cues the client shows: written
-    /// only if they are the cues shown now (a multiset of position, kind, index and label), else
-    /// refused with `CueChanged`. Refused with `NoGrid` on a track with no grid.
+    /// only if they are the cues shown now (a multiset of position, kind with a loop's length,
+    /// index and label), else refused with `CueChanged`. Refused with `NoGrid` on a track with
+    /// no grid.
     /// Answered with `LibraryResponse::UserGridSet`: the grid and the cues as they show.
     EditUserCue {
         hash: ContentHash,
@@ -2062,12 +2069,22 @@ pub use music_facts::GridStep;
 pub use music_facts::HotSlot;
 
 /// What an `EditUserCue` does on a beat (ADR-059 §3): set the user's hot cue in a slot (A to H,
-/// rejected past H when a request is read), set their memory cue, or delete some of their cues.
+/// rejected past H when a request is read), set their memory cue, set a loop, or delete some of
+/// their cues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CueEdit {
     Hot(HotSlot),
     Memory,
+    /// A loop (#250) from the beat nearest the position to the beat nearest `to_ms` (either way
+    /// round): a hot loop in `slot`, which it holds as a hot cue does, or a memory loop without
+    /// one. Both ends on one beat is `EmptyLoop`. Its own variant, so the point cues keep their
+    /// wire words and a library that predates loops refuses one instead of saving a point.
+    Loop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<HotSlot>,
+        to_ms: u32,
+    },
     Delete(DeleteTarget),
 }
 
@@ -3549,6 +3566,28 @@ mod tests {
             r#"{"delete":"beat"}"#
         );
         assert_eq!(DeleteTarget::default(), DeleteTarget::OnBeat);
+        // A loop (#250) names its end, and its slot when it is a hot loop; the point cues keep
+        // their wire words, so an older library refuses a loop rather than save a point.
+        let hot_loop = CueEdit::Loop {
+            slot: Some(HotSlot::new(1).unwrap()),
+            to_ms: 9_000,
+        };
+        let json = serde_json::to_string(&hot_loop).unwrap();
+        assert_eq!(json, r#"{"loop":{"slot":1,"to_ms":9000}}"#);
+        assert_eq!(serde_json::from_str::<CueEdit>(&json).unwrap(), hot_loop);
+        let memory_loop = CueEdit::Loop {
+            slot: None,
+            to_ms: 9_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&memory_loop).unwrap(),
+            r#"{"loop":{"to_ms":9000}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<CueEdit>(r#"{"loop":{"to_ms":9000}}"#).unwrap(),
+            memory_loop
+        );
+        assert!(serde_json::from_str::<CueEdit>(r#"{"loop":{"slot":8,"to_ms":1}}"#).is_err());
         assert!(serde_json::from_str::<CueEdit>(r#"{"delete":{"hot":8}}"#).is_err());
         assert!(serde_json::from_str::<CueEdit>(r#""delete""#).is_err());
         let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged {
@@ -3571,6 +3610,20 @@ mod tests {
             serde_json::from_str::<LibraryResponse>(&json).unwrap(),
             LibraryResponse::Error(ProtocolError::NoCueHere)
         ));
+    }
+
+    #[test]
+    fn empty_loop_decodes_and_says_why() {
+        let json =
+            serde_json::to_string(&LibraryResponse::Error(ProtocolError::EmptyLoop)).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+            LibraryResponse::Error(ProtocolError::EmptyLoop)
+        ));
+        assert_eq!(
+            ProtocolError::EmptyLoop.to_string(),
+            "a loop needs at least one beat"
+        );
     }
 
     /// ADR-059 §3: an edit's answer carries the cues as they show; one from a library that

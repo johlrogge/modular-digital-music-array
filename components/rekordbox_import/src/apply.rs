@@ -2708,6 +2708,7 @@ mod enrich_tests {
                 kind: CueKind::Hot,
                 label: None,
                 index: Some(1),
+                loop_beats: None,
             },
             library_ipc_client::user_fact_source("0"),
         );
@@ -2750,6 +2751,7 @@ mod enrich_tests {
                 kind: CueKind::Memory,
                 label: None,
                 index: None,
+                loop_beats: None,
             },
             library_ipc_client::user_fact_source("0"),
         );

@@ -139,7 +139,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Budgets are for what goes over the wire: gzipped bytes.
-    const CSS_BUDGET_GZ: usize = 15 * 1024;
+    // Raised 15 to 16 KiB with the player bar's one control set laid out by width (#298, #299, #300) and the editor's loop and selection spans (#250); measured 15365 B
+    const CSS_BUDGET_GZ: usize = 16 * 1024;
     // Raised deliberately (89 to 92 KiB) for Step 1b of the console test-debt plan (ADR-040): errors.js and
     // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
     // (2026-12-01, "double the JS budget") to make room for the recordings and devices views. Raised
@@ -224,7 +225,8 @@ mod tests {
     // Raised 200 to 202 KiB with how lossless files are stored on Add music (#290, ADR-074: losslessStorage.ts as a root of its own); measured 205848 B
     // Raised 202 to 203 KiB with the Recordings page as utsikt roots (#262 S5.6: recordings.ts; recordings.js, domPage.js and art() deleted) and #237's console Play and listen-along chain; measured 207602 B
     // Raised 203 to 204 KiB with listen-along preloading the next track (#295: gaplessChain.js follow/join, listenLogic nextOf) and the console naming recordings from the row; measured 208536 B
-    const JS_BUDGET_GZ: usize = 204 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 204 to 207 KiB with the editor's selection and loops (#250 L1-J: v selects, mm and ma-mh save a loop, spans in both views, the pinch zoom, wheel.js); measured 210984 B
+    const JS_BUDGET_GZ: usize = 207 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
