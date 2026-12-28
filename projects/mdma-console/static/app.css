@@ -206,7 +206,16 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
   .npbar .center{flex-direction:column;align-items:center;gap:2px}
   .npbar .right{justify-content:flex-end;align-items:center;gap:var(--s-1)}
 }
-@media (max-width:1023px){ .npbar .now{display:flex;align-items:center;gap:var(--s-3);flex:1;min-width:0} }
+/* Narrow, as wide: the transport centred between two alike tracks (#299), the title on the left, the speaker
+   and the other icons on the right. Like, then Listen, give way before the speaker (#298); both are in the
+   full player too. The widths: playerBar.test.ts. */
+@media (max-width:1023px){
+  .npbar,.npbar[hidden]{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr)}
+  .npbar .now{display:flex;align-items:center;gap:var(--s-3);min-width:0}
+  .npbar .end{justify-content:flex-end}
+}
+@media (max-width:479px){ .npbar .end [data-like-now]{display:none} }
+@media (max-width:374px){ .npbar .end .listen-btn{display:none} }
 
 /* Listen along on this device (listen.js): the headphones toggle in the bar and the full player. Cyan when
    on, like everything that sounds in this browser rather than on the node. Usable offline too (to stop it). */

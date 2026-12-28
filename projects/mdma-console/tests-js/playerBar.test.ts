@@ -1,12 +1,13 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// Mute at every width (#298): the player bar's speaker button is the way to unmute the node, so the bar
-// shows one at every width. The bar is app.html's own markup, read into the in-memory page, and each of
-// its elements gets the `display` that app.css's rules give it at a window width: the rules that apply at
-// that width (plain ones and those in `@media (min-width/max-width)`), the most specific and then the
-// last winning, as a browser cascades them. Rules for a state (:hover, ::before) are left out. Nothing is
-// laid out here, so "not clipped" is an arithmetic on the CSS: the narrow bar's controls do not shrink
-// (the title does), and their widths with the bar's padding and gap fit a 320 px window.
+// The player bar at every width: its speaker button is the way to unmute the node, so the bar shows one
+// at every width (#298); the transport sits centred, apart from the speaker and the other icons (#299).
+// The bar is app.html's own markup, read into the in-memory page, and each of its elements gets what
+// app.css's rules give it at a window width: the rules that apply at that width (plain ones and those in
+// `@media (min-width/max-width)`), the most specific and then the last winning, as a browser cascades
+// them. Rules for a state (:hover, ::before) are left out. Nothing is laid out here, so "centred" and
+// "not clipped" are arithmetic on the CSS: the bar is a grid of three tracks whose outer two are alike, so
+// the middle one is centred, and each group's controls fit the narrowest its track can be.
 import { Browser, type El, install } from "./fakeBrowser.ts";
 import { assertEquals } from "./fakeNode.ts";
 
@@ -163,27 +164,69 @@ store.order = [A];
 const playing = (muted: boolean) => core.applyPlayer({ state: "playing", now: A, queue: [], output: "running", muted });
 playing(false);
 
-const WIDTHS = [320, 375, 599, 600, 1023, 1024, 1440];
+const WIDTHS = [320, 374, 375, 479, 480, 599, 600, 1023, 1024, 1440];
 
 Deno.test("the bar shows exactly one speaker button at every width, a phone's and a narrow window's too", () => {
   assertEquals(WIDTHS.map((w) => [w, shownMutes(w).length]), WIDTHS.map((w) => [w, 1]));
 });
 
-Deno.test("a narrow bar's speaker button is not clipped: its controls keep their width, and with the bar's padding and gap fit 320 px", () => {
-  const width = 320;
+/** The bar's groups a person sees at `width`, in order: those in its grid (not the absolutely placed progress line). */
+function shownGroups(width: number): El[] {
   layOut(width);
-  const group = shownMutes(width)[0]!.parentElement!;
-  // A track plays: Like is shown, and Next (Back takes its place in a preview, never both).
-  const shownWhilePlaying = elements(group).filter((c) => c.checkVisibility());
-  const controlsWidth = shownWhilePlaying.reduce((sum, c) => sum + px(cascaded(c, "width", width)), 0);
-  const [padTop, padRight, padBottom, padLeft] = cascaded(bar, "padding", width)!.split(/\s+/).map(px);
-  const room = width - px(cascaded(bar, "left", width)) - px(cascaded(bar, "right", width)) - padLeft! - padRight! - px(cascaded(bar, "gap", width));
-  assertEquals(
-    [padTop, padBottom, cascaded(group, "flex-shrink", width) ?? "1", cascaded(bar.querySelector(".now")!, "min-width", width), cascaded(bar, "overflow", width)],
-    [0, 0, "1", "0", "hidden"],
-  );
-  // flex-shrink 1 with min-width auto keeps a flex item's content width: the title (min-width 0) gives way first.
-  assertEquals([cascaded(group, "min-width", width), controlsWidth <= room, shownWhilePlaying.length], [null, true, 5]);
+  return elements(bar).filter((e) => e.checkVisibility() && cascaded(e, "position", width) !== "absolute");
+}
+
+/** The widths of the controls a person sees in `group` at `width`, side by side. */
+const controlsWidth = (group: El, width: number) =>
+  group.querySelectorAll("button").filter((c) => c.checkVisibility()).reduce((sum, c) => sum + px(cascaded(c, "width", width)), 0);
+
+/** A grid track list's tracks: `minmax(a,b)`, `auto` or a length, split at the top-level spaces. */
+const tracksOf = (v: string) => v.match(/minmax\([^)]*\)|\S+/g)!;
+
+/** The least a track can be (`auto`: what it holds), and the most a fixed one is (a flexible or auto one: null). */
+function track(t: string, holds: number): { min: number; max: number | null } {
+  if (t === "auto") return { min: holds, max: holds };
+  const m = /^minmax\(([^,]+),([^)]+)\)$/.exec(t);
+  if (!m) return { min: px(t), max: px(t) };
+  return { min: px(m[1]!.trim()), max: m[2]!.trim().endsWith("fr") ? null : px(m[2]!.trim()) };
+}
+
+Deno.test("at every width the bar is three groups, the transport in the middle, the speaker apart on the right", () => {
+  const seen = WIDTHS.map((w) => {
+    const groups = shownGroups(w);
+    const has = (g: El | undefined, sel: string) => !!g && g.querySelectorAll(sel).some((b) => b.checkVisibility());
+    return [w, cascaded(bar, "display", w), groups.length, has(groups[0], ".info"), has(groups[1], "[data-pp]"), has(groups[1], "[data-next]"), has(groups[1], "[data-mute]"), has(groups[2], "[data-mute]")];
+  });
+  assertEquals(seen, WIDTHS.map((w) => [w, "grid", 3, true, true, true, false, true]));
+});
+
+Deno.test("at every width the middle track is centred: the outer two are alike and grow alike", () => {
+  const seen = WIDTHS.map((w) => {
+    const tracks = tracksOf(cascaded(bar, "grid-template-columns", w)!);
+    return [w, tracks.length, tracks[0] === tracks[2], tracks[0]!.endsWith("1fr)")];
+  });
+  assertEquals(seen, WIDTHS.map((w) => [w, 3, true, true]));
+});
+
+Deno.test("at every width each group's controls fit the narrowest its track can be, with the bar's padding and gaps", () => {
+  const seen = WIDTHS.map((w) => {
+    const [now, middle, side] = shownGroups(w);
+    const pad = cascaded(bar, "padding", w)!.split(/\s+/).map(px); // 1 to 4 values, as CSS reads them
+    const [padRight, padLeft] = [pad[1] ?? pad[0], pad[3] ?? pad[1] ?? pad[0]];
+    const gap = px(cascaded(bar, "gap", w));
+    const inner = w - px(cascaded(bar, "left", w)) - px(cascaded(bar, "right", w)) - padLeft! - padRight! - 2 * gap;
+    const [outer, centre] = tracksOf(cascaded(bar, "grid-template-columns", w)!).map((t, i) => track(t, i === 1 ? controlsWidth(middle!, w) : 0));
+    // The middle at its widest leaves the outer two the least: half the rest each, never under their minimum.
+    const least = Math.max(outer!.min, (inner - (centre!.max ?? controlsWidth(middle!, w))) / 2);
+    const art = px(cascaded(now!.querySelector(".art")!, "width", w));
+    return [w, controlsWidth(side!, w) <= least, controlsWidth(middle!, w) <= (centre!.max ?? Infinity), art <= least];
+  });
+  assertEquals(seen, WIDTHS.map((w) => [w, true, true, true]));
+});
+
+Deno.test("a narrow bar gives up Like, then Listen, before the speaker: each is in the full player too", () => {
+  const sideOf = (w: number) => elements(shownGroups(w)[2]!).filter((c) => c.checkVisibility()).map((c) => c.getAttribute("aria-label"));
+  assertEquals([sideOf(320), sideOf(375), sideOf(480)], [["Mute"], ["Mute", "Listen on this device"], ["Like Song a", "Mute", "Listen on this device"]]);
 });
 
 Deno.test("the narrow bar's speaker button keeps its label, says muted when the node is, and a press unmutes", () => {
