@@ -69,7 +69,7 @@ struct Args {
     #[arg(long, default_value = "bandcamp")]
     source_name: SourceName,
 
-    /// Event socket address for SSE bridge
+    /// The gateway's event publisher, which the SSE bridge subscribes to (playback and ACID)
     #[arg(long, default_value = "tcp://mdma-909.local:5556")]
     event_socket: String,
 
@@ -966,58 +966,62 @@ fn relay_json(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// A subscription to playback's and ACID's topics on the publisher at `address`. On a node that
+/// is the gateway's (`tcp://127.0.0.1:5556`, the run script), the one publisher that carries both:
+/// playback's own `events.sock` has no ACID event, so a page fed from it never hears a Facts event.
+fn subscribe_events(address: &str) -> Result<nng::Socket> {
+    use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
+    use nng::options::protocol::pubsub::Subscribe;
+    let sub = nng::Socket::new(nng::Protocol::Sub0)?;
+    sub.set_opt::<Subscribe>(TOPIC_PLAYBACK.as_bytes().to_vec())?;
+    sub.set_opt::<Subscribe>(TOPIC_ACID.as_bytes().to_vec())?;
+    sub.dial(&nng_transport::resolve_tcp_hostname(address)?)?;
+    Ok(sub)
+}
+
+/// Hands every event `sub` hears to the page's event stream (`event_tx`) until it can hear no
+/// more, and returns why. Each ACID event is logged at debug level: what shows the Facts path ran.
+fn forward_events(sub: &nng::Socket, event_tx: &broadcast::Sender<String>) -> nng::Error {
+    let acid = event_protocol::TOPIC_ACID.as_bytes();
+    loop {
+        let msg = match sub.recv() {
+            Ok(msg) => msg,
+            Err(e) => return e,
+        };
+        let Some(json) = relay_json(msg.as_slice()) else {
+            continue;
+        };
+        if msg.as_slice().starts_with(acid) {
+            tracing::debug!(
+                event = %json,
+                pages = event_tx.receiver_count(),
+                "Event bridge forwarded an ACID event"
+            );
+        }
+        // No page open means nobody to tell, which is no fault.
+        let _ = event_tx.send(json);
+    }
+}
+
 fn spawn_event_bridge(event_socket: String, event_tx: broadcast::Sender<String>) {
     use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
-    std::thread::spawn(move || {
-        let sub = match nng::Socket::new(nng::Protocol::Sub0) {
-            Ok(s) => s,
+    std::thread::spawn(move || loop {
+        let sub = match subscribe_events(&event_socket) {
+            Ok(sub) => sub,
             Err(e) => {
-                tracing::error!(error = %e, "SSE: failed to create Sub0 socket");
-                return;
-            }
-        };
-        if let Err(e) = sub.set_opt::<nng::options::protocol::pubsub::Subscribe>(
-            TOPIC_PLAYBACK.as_bytes().to_vec(),
-        ) {
-            tracing::error!(error = %e, "SSE: subscribe (playback) failed");
-            return;
-        }
-        if let Err(e) =
-            sub.set_opt::<nng::options::protocol::pubsub::Subscribe>(TOPIC_ACID.as_bytes().to_vec())
-        {
-            tracing::error!(error = %e, "SSE: subscribe (acid/) failed");
-            return;
-        }
-        loop {
-            let resolved = match nng_transport::resolve_tcp_hostname(&event_socket) {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::error!(error = %e, addr = %event_socket, "SSE: resolve failed, retrying in 5s");
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    continue;
-                }
-            };
-            if let Err(e) = sub.dial(&resolved) {
-                tracing::error!(addr = %resolved, error = %e, "SSE: dial failed, retrying in 5s");
+                tracing::error!(error = %e, addr = %event_socket, "SSE: subscribe failed, retrying in 5s");
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 continue;
             }
-            tracing::info!(address = %event_socket, "Event bridge connected");
-            loop {
-                match sub.recv() {
-                    Ok(msg) => {
-                        if let Some(json) = relay_json(msg.as_slice()) {
-                            let _ = event_tx.send(json);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "SSE recv error, reconnecting in 5s");
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        break;
-                    }
-                }
-            }
-        }
+        };
+        tracing::info!(
+            address = %event_socket,
+            topics = %format!("{TOPIC_PLAYBACK} {TOPIC_ACID}"),
+            "Event bridge subscribed"
+        );
+        let e = forward_events(&sub, &event_tx);
+        tracing::warn!(error = %e, "SSE recv error, reconnecting in 5s");
+        std::thread::sleep(std::time::Duration::from_secs(5));
     });
 }
 
@@ -1943,6 +1947,81 @@ mod tests {
             None,
             "a newer playback's event is not relayed"
         );
+    }
+
+    /// The SSE stream of `app`'s `/player/events`, as the text of each event in turn.
+    async fn page_events(app: Router) -> impl futures::Stream<Item = String> {
+        use futures::StreamExt;
+        let res = crate::test_support::send_get(app, "/player/events", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        res.into_body()
+            .into_data_stream()
+            .map(|frame| String::from_utf8(frame.expect("an SSE frame").to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_facts_event_on_the_bus_reaches_the_page_event_stream() {
+        use futures::StreamExt;
+        let bus = nng_transport::unique_inproc("console-events");
+        let publisher = nng::Socket::new(nng::Protocol::Pub0).unwrap();
+        // The publisher sends only to the pipes it has: wait for the bridge's before publishing.
+        let (joined, bridge_joined) = std::sync::mpsc::channel();
+        publisher
+            .pipe_notify(move |_, event| {
+                if event == nng::PipeEvent::AddPost {
+                    let _ = joined.send(());
+                }
+            })
+            .unwrap();
+        publisher.listen(&bus).unwrap();
+        let state = crate::test_support::test_state("ipc:///nonexistent/gateway.sock");
+        let mut page = Box::pin(page_events(app(state.clone())).await);
+        assert_eq!(
+            page.next().await.unwrap(),
+            "data: {\"type\":\"Connected\"}\n\n"
+        );
+
+        let sub = subscribe_events(&bus).expect("the bridge subscribes");
+        let closer = sub.clone();
+        let event_tx = state.event_tx.clone();
+        let bridge = std::thread::spawn(move || forward_events(&sub, &event_tx));
+        bridge_joined
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the bridge's pipe joins the publisher");
+        let facts = r#"{"type":"FactsAsserted","entity":"e","count":2,"cursor":"line:7"}"#;
+        publisher
+            .send(nng::Message::from(&acid_message(facts)[..]))
+            .unwrap();
+
+        let heard = tokio::time::timeout(std::time::Duration::from_secs(10), page.next())
+            .await
+            .expect("the Facts event reaches the page")
+            .unwrap();
+        let expected = serde_json::to_string(
+            &event_protocol::acid_event_from_topic_message(&acid_message(facts))
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(heard, format!("data: {expected}\n\n"));
+        closer.close();
+        assert_eq!(
+            bridge.join().unwrap(),
+            nng::Error::Closed,
+            "says why it stopped"
+        );
+    }
+
+    #[test]
+    fn the_node_feeds_the_page_from_the_gateways_publisher() {
+        // Playback's own events.sock carries no ACID event (#285): the gateway's publisher has both.
+        let run =
+            include_str!("../../../void-packages/srcpkgs/mdma-console/files/mdma-console/run");
+        let socket = run
+            .split_whitespace()
+            .skip_while(|word| *word != "--event-socket")
+            .nth(1);
+        assert_eq!(socket, Some("tcp://127.0.0.1:5556"));
     }
     use pretty_assertions::assert_eq;
     use source_protocol::{
