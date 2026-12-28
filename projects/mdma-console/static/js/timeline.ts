@@ -23,7 +23,7 @@ import { typing } from "./dom.js";
 import { toast } from "./toast.js";
 import { clockText, fmtMs } from "./format.js";
 import { noModifiers } from "./keys.js";
-import { hotCueMs, isPreviewOf, markIn, markTarget, NO_GRID, stepKeyDir } from "./logic.js";
+import { hotCueMs, isPreviewOf, markTarget, NO_GRID, stepKeyDir } from "./logic.js";
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
 import { phrasesOf } from "./overview.js";
 import { overview, type Spec } from "./overviewStrip.js";
@@ -114,19 +114,12 @@ export interface TlState {
   readonly pos: number;
   readonly dur: number;
   /**
-   * The step cursor: the mark the last bar or phrase step went to, of which marks. A step goes from it while it
-   * holds, so a press before the seek has landed, or one that landed a sample short, still moves on. `landed` once
-   * a tick has shown the playhead in its span (logic.js markIn); a tick after that shows it outside lets it go, and
-   * so do a beat step, a hot cue, a pin, a click on the strip and another track. Null: steps go from the playhead.
+   * The step cursor: the mark (ms) a bar or phrase step seeks to while its seek is out. A step goes from it, so a
+   * press before the node has answered still moves on. The seek's end lets it go, whether the node did it (the
+   * playhead is there now), refused it or a newer seek stood in for it (the playhead never went there); so do a beat
+   * step, a hot cue, a pin, a click on the strip and another track. Null: steps go from the playhead.
    */
-  readonly aim: Aim | null;
-}
-
-/** The mark a bar or phrase step went to (TlState.aim). */
-export interface Aim {
-  readonly marks: "bars_ms" | "phrases_ms";
-  readonly ms: number;
-  readonly landed: boolean;
+  readonly aim: number | null;
 }
 
 /** What a preview key does: n beats, the previous or next bar or phrase start, n one size down or up, a hot cue's pad (1..8). */
@@ -162,6 +155,8 @@ export type TlAction =
   | { readonly type: "pin"; readonly at_ms: number }
   /** A click on the strip seeked (overviewStrip: the node snaps it). */
   | { readonly type: "picked" }
+  /** The seek to `ms` is over: the node did it, refused it, or a newer seek stood in for it. */
+  | Of<{ readonly type: "sought"; readonly ms: number }>
   /** A preview key as keyAction tells it, at `pos` ms. */
   | { readonly type: "key"; readonly press: PreviewKey; readonly repeat: boolean; readonly pos: number }
   | { readonly type: "profile"; readonly id: string }
@@ -182,7 +177,7 @@ export type TlEffect =
   /** Show the strip of `loaded` (the visit's track) with `profile` in place of the one shown; null: none. */
   | (Visit & { readonly type: "strip"; readonly loaded: Loaded | null; readonly profile: Profile | null })
   | { readonly type: "beats"; readonly hash: string; readonly by: number }
-  | { readonly type: "seek"; readonly hash: string; readonly ms: number }
+  | (Visit & { readonly type: "seek"; readonly ms: number })
   | { readonly type: "toast"; readonly text: string }
   | { readonly type: "step"; readonly n: number }
   | { readonly type: "profile"; readonly profile: Profile }
@@ -220,16 +215,8 @@ function recheck(s: TlState, attempt: number): Step<TlState, TlEffect> {
   return ms === "unavailable" ? { state: { ...s, compute: "unavailable" }, effects: [] } : { state: s, effects: [{ type: "wait", ...visitOf(s), ms, attempt }] };
 }
 
-/** The step cursor after a tick at `pos`: landed once the playhead is in its span, gone once it has left it after that. */
-function aimAt(aim: Aim | null, l: Loaded | null, pos: number): Aim | null {
-  const marks = aim && l?.data.grid?.[aim.marks];
-  if (!aim || !marks) return null;
-  const inSpan = markIn(marks, pos) === markIn(marks, aim.ms);
-  return inSpan ? (aim.landed ? aim : { ...aim, landed: true }) : aim.landed ? null : aim;
-}
-
-/** A seek elsewhere than a bar or phrase step (`ms`), which lets go of the step cursor. */
-const seekOf = (s: TlState, ms: number): Step<TlState, TlEffect> => ({ state: { ...s, aim: null }, effects: [{ type: "seek", hash: s.hash, ms }] });
+/** A seek to `ms` with the step cursor `aim`: a bar or phrase step's mark, or null for any other seek. */
+const seekOf = (s: TlState, ms: number, aim: number | null = null): Step<TlState, TlEffect> => ({ state: { ...s, aim }, effects: [{ type: "seek", ...visitOf(s), ms }] });
 
 /** What a preview key does with the timeline `l` at `pos`. A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
 function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type: "key" }): Step<TlState, TlEffect> {
@@ -240,8 +227,8 @@ function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type:
     case "mark": {
       if (!grid) return repeat ? same : { state: s, effects: [{ type: "toast", text: NO_GRID }] };
       if (press.kind === "beats") return tlUpdate(s, { type: "beats", dir: press.dir });
-      const to = markTarget(grid[press.marks], s.aim?.ms ?? pos, press.dir);
-      return to === null ? same : { state: { ...s, aim: { marks: press.marks, ms: to, landed: false } }, effects: [{ type: "seek", hash: s.hash, ms: to }] };
+      const to = markTarget(grid[press.marks], s.aim ?? pos, press.dir);
+      return to === null ? same : seekOf(s, to, to);
     }
     case "cycle":
       return repeat ? same : tlUpdate(s, { type: "cycle", dir: press.dir });
@@ -270,10 +257,8 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
     }
     case "failed":
       return a.asked !== s.asked ? same : { state: { ...s, load: "failed" }, effects: [{ type: "busy", on: false }, { type: "strip", ...visitOf(s), loaded: null, profile: null }] };
-    case "at": {
-      const aim = aimAt(s.aim, l, a.pos);
-      return a.pos === s.pos && a.dur === s.dur && aim === s.aim ? same : { state: { ...s, pos: a.pos, dur: a.dur, aim }, effects: [] };
-    }
+    case "at":
+      return a.pos === s.pos && a.dur === s.dur ? same : { state: { ...s, pos: a.pos, dur: a.dur }, effects: [] };
     case "n":
       return a.n === s.step ? same : { state: { ...s, step: a.n }, effects: [{ type: "step", n: a.n }] };
     case "cycle": {
@@ -285,7 +270,10 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
     case "pin":
       return seekOf(s, a.at_ms);
     case "picked":
-      return s.aim ? { state: { ...s, aim: null }, effects: [] } : same;
+      return s.aim !== null ? { state: { ...s, aim: null }, effects: [] } : same;
+    // A seek's end lets go of the cursor it was the seek of; the end of one a newer step followed leaves the newer cursor.
+    case "sought":
+      return s.aim === a.ms ? { state: { ...s, aim: null }, effects: [] } : same;
     case "key":
       return l ? keyed(s, l, a) : same;
     case "profile": {
@@ -486,8 +474,11 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
           return void seekBeats(e.by, e.hash);
         // Every seek names the track the timeline is of: one sent as the preview ends is refused by the node
         // instead of moving the track that comes back.
-        case "seek":
-          return void seekTo(e.ms, { placement: "free", hash: e.hash });
+        // Its end, however it went (a refusal is toasted in the lane), is the root's.
+        case "seek": {
+          const over = () => act({ type: "sought", visit: e.visit, ms: e.ms });
+          return void seekTo(e.ms, { placement: "free", hash: e.hash }).then(over, over);
+        }
         case "toast":
           return toast(e.text);
         case "step":

@@ -1120,7 +1120,7 @@ export const ON_MARK_MS = 20;
  * @param {number[]} marks
  * @param {number} pos
  */
-export function markIn(marks, pos) {
+function markIn(marks, pos) {
   return marks.findLast((m) => m <= pos + ON_MARK_MS) ?? null;
 }
 

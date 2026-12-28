@@ -316,12 +316,11 @@ test("a timeline that failed to load is asked for again at the next player event
 
 /* ------------------------------------------------------------ the timeline's keys and controls */
 
-test("the timeline keys seek the previewed track: beats, bars and phrases both ways", async () => {
+test("the timeline keys seek the previewed track: beats, bars and phrases both ways, each from 21 s", async () => {
   await playing(A);
-  // From 21 s, told before each key: a seek makes the clock forget where it was. The playhead never reaches where
-  // a bar or phrase step went, so the next one goes on from there (timeline.ts, the step cursor): Shift+Left from
-  // the bar at 22 s, PageDown from the one at 20 s, PageUp from the phrase at 32 s. One key at a time: a seek
-  // sent while another is out replaces the one waiting (core.js lane).
+  // From 21 s, told before each key: a seek makes the clock forget where it was. Back goes to the bar or phrase
+  // before the one 21 s is in, never to its start. One key at a time: a seek sent while another is out replaces
+  // the one waiting (core.js lane).
   for (const [k, held] of [["ArrowRight", {}], ["ArrowLeft", {}], ["ArrowRight", { shiftKey: true }], ["ArrowLeft", { shiftKey: true }], ["PageDown", {}], ["PageUp", {}]] as const) {
     at(A, 21_000);
     assertEquals(key(k, held).defaultPrevented, true);
@@ -331,10 +330,22 @@ test("the timeline keys seek the previewed track: beats, bars and phrases both w
     { by_beats: 8, hash: A },
     { by_beats: -8, hash: A },
     { to_ms: 22_000, placement: "free", hash: A },
-    { to_ms: 20_000, placement: "free", hash: A },
+    { to_ms: 18_000, placement: "free", hash: A },
     { to_ms: 32_000, placement: "free", hash: A },
-    { to_ms: 16_000, placement: "free", hash: A },
+    { to_ms: 0, placement: "free", hash: A },
   ]);
+});
+
+test("bar and phrase steps that land a sample short go on from where they landed, both ways", async () => {
+  await playing(A);
+  at(A, 21_000);
+  // The node says the playhead is where each seek went, a sample short of the mark (the engine floors to samples).
+  for (const [k, held] of [["ArrowRight", { shiftKey: true }], ["ArrowRight", { shiftKey: true }], ["ArrowLeft", { shiftKey: true }], ["PageDown", {}], ["PageDown", {}], ["PageUp", {}], ["PageUp", {}]] as const) {
+    key(k, held);
+    await drawn();
+    at(A, (seeks().at(-1) as { to_ms: number }).to_ms - 1);
+  }
+  assertEquals(seeks().map((b) => (b as { to_ms: number }).to_ms), [22_000, 24_000, 22_000, 32_000, 48_000, 32_000, 16_000]);
 });
 
 test("1 to 7 jump to their hot cues; 8, with none, says so and seeks nothing", async () => {
