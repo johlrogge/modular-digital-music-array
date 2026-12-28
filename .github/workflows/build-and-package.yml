@@ -31,7 +31,8 @@ jobs:
     - uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
       with:
         name: devenv
-    - run: nix profile install nixpkgs#devenv
+    # Pinned: nixpkgs' devenv fails to build against its libgit2 (Dec 2026); matches local devenv.
+    - run: nix profile install github:cachix/devenv/v2.4.0
 
     - uses: actions/cache@v4
       with:
@@ -99,7 +100,8 @@ jobs:
     - uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
       with:
         name: devenv
-    - run: nix profile install nixpkgs#devenv
+    # Pinned: nixpkgs' devenv fails to build against its libgit2 (Dec 2026); matches local devenv.
+    - run: nix profile install github:cachix/devenv/v2.4.0
 
     - uses: actions/cache@v4
       with:
@@ -273,7 +275,8 @@ jobs:
     - uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
       with:
         name: devenv
-    - run: nix profile install nixpkgs#devenv
+    # Pinned: nixpkgs' devenv fails to build against its libgit2 (Dec 2026); matches local devenv.
+    - run: nix profile install github:cachix/devenv/v2.4.0
 
     - uses: actions/cache@v4
       with:
@@ -363,7 +366,8 @@ jobs:
     - uses: cachix/cachix-action@3ba601ff5bbb07c7220846facfa2cd81eeee15a1 # v16
       with:
         name: devenv
-    - run: nix profile install nixpkgs#devenv
+    # Pinned: nixpkgs' devenv fails to build against its libgit2 (Dec 2026); matches local devenv.
+    - run: nix profile install github:cachix/devenv/v2.4.0
 
     - uses: actions/cache@v4
       with:

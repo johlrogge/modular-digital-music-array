@@ -4,6 +4,14 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.68.1] — 2026-12-28
+
+### Fixed
+
+- CI installs devenv from its own flake; the 0.68.0 packages never built.
+
+---
+
 ## [0.68.0] — 2026-12-27
 
 ### Upgrade note
