@@ -544,3 +544,13 @@ Deno.test("the help lists each shared row once, from transportKeys.js, and the k
   const keys = flat(keymapOf(initialKeys()));
   for (const want of ["Move:←/→", "Move:Shift+←/→", "Move:PgUp/PgDn", "Move:, .", "Cues:'"]) same([want, keys.includes(want)], [want, true]);
 });
+
+Deno.test("y makes rekordbox's cues yours and Y asks to go back to them, in and out of grid mode, a count ignored; the keymap lists both", () => {
+  same([press("y").last, press("3y").last, press("Ty").last], [{ cueEdit: "adopt" }, { cueEdit: "adopt" }, { cueEdit: "adopt" }]);
+  same([press("Y").last, press("tY").last, press("3Y").state], ["cues-revert", "cues-revert", initialKeys()]);
+  const cues = flat(keymapOf(initialKeys())).filter((e) => e.startsWith("Cues:"));
+  same([cues.includes("Cues:y"), cues.includes("Cues:Y"), flat(keymapOf(press("T").state)).includes("Cues:Y")], [true, true, true]);
+  // No other row takes them, nor a shared transport row.
+  same(KEYMAP.filter((r) => r.keys.includes("y") || r.keys.includes("Y")).length, 2);
+  same(TRANSPORT.some((r) => r.keys.includes("y") || r.keys.includes("Y")), false);
+});

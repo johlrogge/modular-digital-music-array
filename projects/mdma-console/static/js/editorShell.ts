@@ -15,6 +15,7 @@ import type { HostElement } from "./ui/reconcile.js";
 import { actions, api, call, enc, marksOf, on, store } from "./core.js";
 import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
+import { confirmDlg } from "./overlays.js";
 import { DEFAULT_ZOOM, gridRefusal, playheadMs, WHEEL_IDLE_MS, ZOOMS } from "./editorLogic.js";
 import { keyOf, keyRoute } from "./editorKeys.js";
 import { debounce } from "./flow.js";
@@ -153,7 +154,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
       case "timeline":
         // Kept by timeline.ts: the edit shows in the deck once the editor closes, and when it opens again. Both views
         // keep their nodes: neither flashes.
-        storeTimeline(hash, { grid: e.grid, cues: [...e.cues] });
+        storeTimeline(hash, { grid: e.grid, cues: [...e.cues], cue_owner: e.cue_owner });
         zoom?.setTimeline({ grid: e.grid, cues: e.cues });
         return strip?.setMarks(phrasesOf(e), e.cues);
       case "profile":
@@ -161,10 +162,12 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
       case "foot":
         return foot?.dispatch({ type: "show", foot: e.foot });
       case "send":
-        return void call(e.what, () => api("/api/tracks/" + enc(hash) + "/" + e.path, { body: e.body }), { reasons: (err: { body?: { reason?: string } } | null) => gridRefusal(err, e.effect) }).then(
+        return void call(e.what, () => api("/api/tracks/" + enc(hash) + "/" + e.path, { body: e.body }), { reasons: (err: { body?: { reason?: string } } | null) => gridRefusal(err, e.effect, e.owner) }).then(
           (sent: Sent) => act({ type: "sent", sent }),
           () => act({ type: "sent", sent: { ok: false } }), // a failure inside one edit must not stop the chain
         );
+      case "confirm":
+        return confirmDlg("Back to rekordbox's cues?", "Your cue edits since you made them yours are dropped, and rekordbox's cues show again. u brings them back.", "Back to rekordbox's", () => act(e.yes));
       case "seek":
         return void seekTo(e.ms, { placement: "free", hash });
       case "start":

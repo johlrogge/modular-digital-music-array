@@ -3,7 +3,7 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
-import { EMPTY_LOOP, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
+import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { wheelPx } from "../static/js/wheel.js";
 import { cueOnTop, cueText, hotCueLetter } from "../static/js/waveformDraw.js";
@@ -691,6 +691,9 @@ Deno.test("editShown: the grid and the cues the node says show after an edit, fr
   eq(editShown({ ok: true, value: { grid: null, cues: [] } }), { grid: null, cues: [] }); // no grid is a grid to draw
   eq(editShown({ ok: false, error: { body: { error: "boom" } } }).grid, undefined); // nothing to redraw
   eq(editShown({ ok: false, error: null }).grid, undefined);
+  // Whose the cues are rides along on every answer (#250 C4), a 409's too.
+  eq(editShown({ ok: true, value: { grid: null, cues: [], cue_owner: { by: "user" } } }).cue_owner, { by: "user" });
+  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: null, cues: [], cue_owner: { by: "imported" } } } }).cue_owner, { by: "imported" });
 });
 
 Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
@@ -929,4 +932,43 @@ Deno.test("scene: the cursor is placed where it is in the window, and not when t
   eq(at(1100, 1100), { x: 1000 }); // not previewing: the middle, as before
   eq(at(9000, 1100), null); // the view follows the playhead far from the cursor
   eq(at(1500, 1100)?.x < 1000, true);
+});
+
+/* ------------------------------------------------------------ rekordbox's cues become yours (#250 C4 S3) */
+
+const IMPORTED = { by: "imported" };
+const ADOPTED = { by: "user", from: "rekordbox", at: "2026-12-28T12:00:00Z" };
+const HOT_B = [{ at_ms: 1000, kind: "hot", label: null, index: 1 }];
+
+Deno.test("adopt and revert go to the cue route with only the op and the cues seen", () => {
+  const shown = { grid: null, cues: HOT_B };
+  eq(editRequest({ cueEdit: "adopt" }, shown, 1234), { path: "cue", body: { op: "adopt", seen: HOT_B } });
+  eq(editRequest({ cueEdit: "revert" }, shown, 1234), { path: "cue", body: { op: "revert", seen: HOT_B } });
+  eq([changesGrid({ cueEdit: "adopt" }), changesGrid({ cueEdit: "revert" })], [false, false]);
+  eq([gridEditWhat({ cueEdit: "adopt" }), gridEditWhat({ cueEdit: "revert" })], ["make the cues yours", "go back to rekordbox's cues"]);
+});
+
+Deno.test("the offer shows on imported cues, the revert on adopted ones; neither on a node that does not say", () => {
+  eq([adoptable({ cue_owner: IMPORTED, cues: HOT_B }), adoptable({ cue_owner: IMPORTED, cues: [] }), adoptable({ cue_owner: ADOPTED, cues: HOT_B }), adoptable({ cues: HOT_B })], [true, false, false, false]);
+  eq([adopted({ cue_owner: ADOPTED, cues: [] }), adopted({ cue_owner: { by: "user" }, cues: HOT_B }), adopted({ cue_owner: IMPORTED, cues: HOT_B }), adopted({ cues: [] })], [true, false, false, false]);
+});
+
+Deno.test("the readout says whose the cues are and where yours came from", () => {
+  eq(cueOwnerText({ cue_owner: IMPORTED, cues: HOT_B }), "cues: rekordbox's");
+  eq(cueOwnerText({ cue_owner: ADOPTED, cues: HOT_B }), "cues: yours, from rekordbox · 28 Dec");
+  eq(cueOwnerText({ cue_owner: { ...ADOPTED, at: Date.UTC(2026, 8, 3, 12) }, cues: [] }), "cues: yours, from rekordbox · 3 Sep"); // ms since the epoch too
+  eq(cueOwnerText({ cue_owner: { by: "user" }, cues: HOT_B }), "cues: yours");
+  eq([cueOwnerText({ cue_owner: IMPORTED, cues: [] }), cueOwnerText({ cues: HOT_B })], ["", ""]); // no cues, or a node that does not say
+});
+
+Deno.test("an adopt or a revert refused says why in plain words; a refused delete of rekordbox's cue says how to make it yours", () => {
+  const [adopt, revert] = [{ cueEdit: "adopt" }, { cueEdit: "revert" }];
+  eq(gridRefusal({ body: { reason: "nothing_to_adopt" } }, adopt), "No rekordbox cues to make yours");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, adopt), "No beat grid for cues");
+  eq(gridRefusal({ body: { reason: "not_adopted" } }, revert), NOT_ADOPTED);
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, adopt), "The cue changed elsewhere; shown now");
+  const hotB = { cueEdit: "delete", target: { hot: "B" } };
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, IMPORTED), `No hot cue B of yours: these cues are rekordbox's; ${ADOPT_KEY} makes them yours`);
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, ADOPTED), "No hot cue B of yours");
+  eq(ADOPT_KEY, "y");
 });

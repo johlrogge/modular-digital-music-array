@@ -353,6 +353,93 @@ test("a lower-case slot after m, ' or d does nothing and says the slots are A-H;
   assertEquals(readout(), "2.1 · 120.00 BPM · rekordbox stick");
 });
 
+/* ------------------------------------------------------------ rekordbox's cues become yours (#250 C4 S3) */
+
+const HOT_B = [{ at_ms: 4_000, kind: "hot" as const, label: null, index: 1 }];
+const IMPORTED = { cues: HOT_B, cue_owner: { by: "imported" as const } };
+const ADOPTED = { grid: GRID, cues: HOT_B, cue_owner: { by: "user" as const, from: "rekordbox" as const, at: "2026-12-28T12:00:00Z" } };
+const cuesNote = () => note("Whose").textContent;
+const headButton = (start: string) => head().querySelectorAll("button").find((b) => b.textContent.startsWith(start)) ?? null;
+const confirmBox = () => doc.body.querySelector("#overlays #confirm");
+/** Open Alpha with `body` as its timeline (the fixture's put back after). */
+async function openWith(body: ApiTimeline): Promise<void> {
+  node.answers["GET " + path(A, "timeline")] = { status: 200, body };
+  try {
+    await open();
+  } finally {
+    node.answers["GET " + path(A, "timeline")] = { status: 200, body: TIMELINE };
+  }
+}
+
+test("opening a track with rekordbox's cues writes nothing, says whose they are, and offers to make them yours", async () => {
+  await openWith({ ...TIMELINE, ...IMPORTED });
+  assertEquals([node.posts(), cuesNote(), headButton("Make these cues yours")?.textContent, headButton("Back to")], [[], "cues: rekordbox's", "Make these cues yours (y)", null]);
+});
+
+test("the button and y make them yours, as one write with the cues seen; then the readout and the revert show", async () => {
+  node.answers[CUE_POST] = { status: 200, body: ADOPTED };
+  await openWith({ ...TIMELINE, ...IMPORTED });
+  headButton("Make these cues yours")!.click();
+  await drawn();
+  assertEquals(posts(path(A, "cue")), [{ op: "adopt", seen: HOT_B }]);
+  assertEquals([cuesNote(), headButton("Make these"), headButton("Back to")?.textContent], ["cues: yours, from rekordbox · 28 Dec", null, "Back to rekordbox's cues (Y)"]);
+  press("Escape");
+  await openWith({ ...TIMELINE, ...IMPORTED });
+  typed("y");
+  await drawn();
+  assertEquals(posts(path(A, "cue")).length, 2);
+});
+
+test("Y asks before going back to rekordbox's cues: Cancel sends nothing, the yes sends the revert", async () => {
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, ...IMPORTED } };
+  await openWith({ ...TIMELINE, ...ADOPTED });
+  typed("Y");
+  await drawn();
+  const asked = confirmBox()?.querySelector("h3")?.textContent;
+  confirmBox()!.querySelectorAll("button").find((b) => b.textContent === "Cancel")!.click();
+  await drawn();
+  assertEquals([asked, confirmBox(), node.posts()], ["Back to rekordbox's cues?", null, []]);
+  headButton("Back to")!.click();
+  await drawn();
+  confirmBox()!.querySelectorAll("button").find((b) => b.textContent === "Back to rekordbox's")!.click();
+  await drawn();
+  assertEquals([posts(path(A, "cue")), cuesNote(), !!headButton("Make these cues yours")], [[{ op: "revert", seen: HOT_B }], "cues: rekordbox's", true]);
+});
+
+test("a refused adopt or revert is said in plain words and changes nothing shown", async () => {
+  for (const [reason, want] of [["nothing_to_adopt", "No rekordbox cues to make yours"], ["no_grid", "No beat grid for cues"]]) {
+    node.answers[CUE_POST] = { status: 422, body: { error: "refused", reason } };
+    await openWith({ ...TIMELINE, ...IMPORTED });
+    typed("y");
+    await drawn();
+    assertEquals([reason, toastText(), cuesNote()], [reason, want, "cues: rekordbox's"]);
+    press("Escape");
+  }
+  node.answers[CUE_POST] = { status: 422, body: { error: "refused", reason: "not_adopted" } };
+  await openWith({ ...TIMELINE, ...ADOPTED });
+  typed("Y");
+  await drawn();
+  confirmBox()!.querySelectorAll("button").find((b) => b.textContent === "Back to rekordbox's")!.click();
+  await drawn();
+  assertEquals([toastText(), cuesNote()], ["These cues aren't from rekordbox: nothing to go back to", "cues: yours, from rekordbox · 28 Dec"]);
+});
+
+test("a 409 on an adopt says the cues changed and shows the node's", async () => {
+  node.answers[CUE_POST] = { status: 409, body: { error: "changed", reason: "cue_changed", ...ADOPTED } };
+  await openWith({ ...TIMELINE, ...IMPORTED });
+  typed("y");
+  await drawn();
+  assertEquals([toastText(), cuesNote()], ["The cue changed elsewhere; shown now", "cues: yours, from rekordbox · 28 Dec"]);
+});
+
+test("dB on rekordbox's hot cue is refused, and says which key makes the cues yours", async () => {
+  node.answers[CUE_POST] = { status: 422, body: { error: "refused", reason: "no_cue_here" } };
+  await openWith({ ...TIMELINE, ...IMPORTED });
+  typed("dB");
+  await drawn();
+  assertEquals(toastText(), "No hot cue B of yours: these cues are rekordbox's; y makes them yours");
+});
+
 test("ml likes the track the editor is on, as m does on the page, and again unlikes it; the page hears neither", async () => {
   const marked = (marks: string[]) => ({ status: 200, body: { changed: [A], tracks: [{ ...ALPHA, marks }] } });
   node.answers["POST /api/marks"] = marked(["liked"]);
