@@ -15,3 +15,7 @@ Joakim (Ludwig 1484): go with the recommended options overnight; discuss these a
 6. **Your stage2 queue:** 19 entries, the same first ones as before tonight's tests, but "Whale vs. Elephant - Lighthouse" (7b7a203e8575) is in it twice in a row. The tests' restores only used `queue next` for the current track, and the counts matched each time, so I think it was there before; I can't prove it. Worth a glance.
 
 7. **Recordings on utsikt (#262 S5.6) is on stage2.** Changes you'll see: Preset and Level are rows of buttons (utsikt has no `select` yet; an ask to utsikt is drafted in docs/design/262-log.md), the cover is a labelled file field, and the edit form stays open after setting a cover. "Play on this device" is gone (#237 slice 3): listen-along plays recordings now. Worth a look: edit a title, set a cover, export with progress, Play on the node.
+
+8. **#291 and the release.** A restart of mdma-audio on stage2 left the player on the silent output with the DAC plugged in, until `set-output`. Update all restarts mdma-audio, so a node may go quiet after updating. A fix is being built tonight. Choose: push 0.68.0 as is and follow with a 0.68.1 hotfix, or wait for the fix.
+9. **#250's must-haves** gate #262 S2 (the editor, your D4). Nobody has listed them; please name them, and S2 can be designed.
+10. **#237** waits only for your hand check (item 5); all four slices are merged and on stage2.
