@@ -1,5 +1,5 @@
 ---
-status: doing
+status: open
 roadmap: onboarding
 ---
 
@@ -137,4 +137,4 @@ Production runs 0.68.1, so S1 and S2 come back into develop on `feature/beacon-p
 
 S3 comes back into develop by merging `feature/beacon-profiles` (0d041f3c..2311819e, with the merge 98127ae2 of `feature/profile-partitions`) into a branch off develop. S1 and S2 keep develop's 0.68.1 state. S3 changes the contents of two packages again, so they go past develop's revisions: beacon 0.68.1_3, mdma-node-profile 0.68.1_2 (the first at 0.68.1 with `[[partition]]`); beacon depends on `mdma-node-profile>=0.68.1_2` (the 0.67.1_2 minimum above was the old branch's).
 
-Where it stands (2026-12-28): S1, S2 and S3 are in develop at 0.68.1 (beacon _3, mdma-node-profile _2; mdma-audio, mdma-bandcamp, mdma-library _2). Left: S4 (a provisioning log on stage2 showing the packages' INSTALL lines; the exit codes of `xbps-query -o` with no match and `xbps-install -n -u` when up to date; a read-only `cat /sys/block/nvme0n1/wwid`), and the `decide_writes` re-read noted under S3's merge. Open question to Joakim (Ludwig 1618): whether his 1419 check ran S3's build.
+Where it stands (2026-12-28): S1, S2 and S3 are in develop at 0.68.1 (beacon _3, mdma-node-profile _2; mdma-audio, mdma-bandcamp, mdma-library _2). Left: S4 (a provisioning log on stage2 showing the packages' INSTALL lines; the exit codes of `xbps-query -o` with no match and `xbps-install -n -u` when up to date; a read-only `cat /sys/block/nvme0n1/wwid`), and the `decide_writes` re-read noted under S3's merge. Joakim's 1419 check on stage2 ran S1+S2 only (Ludwig 1618), so S3 has not run on hardware; S4 covers it. Merged into develop as 78269e9e.
