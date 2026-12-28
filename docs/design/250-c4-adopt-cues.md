@@ -37,7 +37,7 @@ Designed by the architect on 2026-12-28. Joakim's answers (Ludwig 1701) are belo
 | S4 (optional) | the bulk CLI command | 1 d |
 
 ## Contract
-- `GET /api/tracks/{hash}/timeline` and every `/grid` and `/cue` reply carry `cue_owner`. It is `{"by":"imported"}`, `{"by":"user"}`, or `{"by":"user","from":"rekordbox","at":…}`.
+- `GET /api/tracks/{hash}/timeline` and every `/grid` and `/cue` reply carry `cue_owner`. It is `{"by":"imported"}`, `{"by":"user"}`, or `{"by":"user","from":"rekordbox","at_ms":…}`, where `at_ms` is the adoption time as an integer of Unix epoch milliseconds (UTC).
 - `POST …/cue {"op":"adopt","seen":[…]}` answers:
   - 200 `{grid, cues, cue_owner}`;
   - 409 `cue_changed`;
