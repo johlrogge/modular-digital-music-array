@@ -222,7 +222,8 @@ mod tests {
     // Raised 195 to 198 KiB with the router, toast, askText and page heads as roots (#262 S5.8: core.js 1054 to 754 lines); measured 202457 B
     // Raised 198 to 200 KiB with the workbench frame, the deck's head and the overview strip on utsikt's canvas paint (#262 S5.9: workbenchFrame.ts, overviewStrip.ts); measured 204586 B
     // Raised 200 to 202 KiB with how lossless files are stored on Add music (#290, ADR-074: losslessStorage.ts as a root of its own); measured 205848 B
-    const JS_BUDGET_GZ: usize = 202 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 202 to 203 KiB with the Recordings page as utsikt roots (#262 S5.6: recordings.ts; recordings.js, domPage.js and art() deleted) and #237's console Play and listen-along chain; measured 207602 B
+    const JS_BUDGET_GZ: usize = 203 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

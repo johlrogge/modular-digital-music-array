@@ -157,7 +157,7 @@ export interface Covers<A> {
 }
 
 /**
- * art.js's `art` as a view: the placeholder for `name` (its colours as `--art-bg`, which the CSS paints),
+ * The sleeve as a view (art.js's DOM `art` was its twin until #262 S5.6): the placeholder for `name` (its colours as `--art-bg`, which the CSS paints),
  * with the real covers on top. MOSAIC covers or more make a 2x2 mosaic, else the first shows alone. A
  * broken cover is left out; a mosaic cell keeps its place (q1..q4) when another is. `round` for an artist.
  */

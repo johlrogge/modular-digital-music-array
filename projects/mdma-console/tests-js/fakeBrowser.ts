@@ -114,7 +114,7 @@ export class El extends FakeElement {
   get tagName(): string {
     return this.tag.toUpperCase();
   }
-  /** As in a browser, the class attribute (art.js sets a mosaic cell's this way). */
+  /** As in a browser, the class attribute (art.js's DOM sleeve, gone since #262 S5.6, set a mosaic cell's this way). */
   get className(): string {
     return this.getAttribute("class") ?? "";
   }
