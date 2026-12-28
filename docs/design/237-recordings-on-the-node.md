@@ -85,6 +85,7 @@ Reusable:
 - **Tests:** the chain, and listenLogic for a recording.
 - **On stage2:** with listen-along in a phone browser, a recording played on the node is heard in sync across a part join.
 - About −250 lines net.
+- *Since slice 2:* until this slice, listen-along loads `recording:<uuid>` as a track's export, gets a 404, and says "That track's file is gone from the node": wrong words, no retry. This slice replaces that path.
 
 **Slice 4: the TUI shows the recording's title (rest of B4).** Small Rust, any time after slice 1.
 
