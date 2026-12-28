@@ -1,6 +1,13 @@
 # #250 C4: rekordbox's cues become yours (design, Ludwig 1688)
 
-Designed by the architect on 2026-12-28. Nothing is built yet.
+Designed by the architect on 2026-12-28. Joakim's answers (Ludwig 1701) are below; S1 and S3 are being built.
+
+## Joakim's answers (Ludwig 1701)
+1. Per track now, bulk later. MDMA's cues are what is exported to the stick and to rekordbox; importing rekordbox's later changes can come later.
+2. Offered by a key or a button; opening a track writes nothing.
+3. A re-import leaves an adopted track's cues as they are, and reports it.
+4. **A revert key** that drops my cue edits, not only undo: see "Revert" below.
+5. Build it.
 
 ## Why
 `dB` on Gloria fails because B is rekordbox's cue. ADR-059 §3 says another source's cue is not the user's to delete. Joakim (1688): "adopt the rekordbox cues on import and backfill so that the editor only shows mdma's data but the history shows it's origin from rekordbox. We can offer that when the editor opens a track."
@@ -14,6 +21,7 @@ Designed by the architect on 2026-12-28. Nothing is built yet.
   - The marker names the origin and when it was adopted. The editor shows "cues: yours, from rekordbox · 28 Dec".
   - Which stick is not recorded: no fact holds it today.
 - **Undo.** The adoption is one state of the editor's history: `u` brings rekordbox's cues back.
+- **Revert.** "Back to rekordbox's cues" retracts the marker and every user cue claim written in or after the adoption, in one batch, so rekordbox's cues show again. It is itself one state of the editor's history. Console: `POST …/cue {"op":"revert","seen":[…]}`, 200 `{grid, cues, cue_owner}`, 409 `cue_changed`, 422 `not_adopted`. The editor gives it a key (S3) with a confirm, since it drops edits.
 - **Re-import.** An import doesn't restate cue claims on an adopted track, and reports "kept MDMA cues". This closes ADR-067's open question 4. It is a named exception to ADR-063 §4.4.
 - **Backfill.**
   - Recommended: per track, offered when the editor opens a track whose cues are imported.
@@ -23,9 +31,9 @@ Designed by the architect on 2026-12-28. Nothing is built yet.
 ## Slices
 | Slice | What | Size |
 |---|---|---|
-| S1 (Rust) | fact, projection, planner, IPC, both services, console route `{"op":"adopt"}` | 2-3 d |
+| S1 (Rust) | fact, projection, planner, IPC, both services, console routes `{"op":"adopt"}` and `{"op":"revert"}` | 2-3 d |
 | S2 (Rust) | a re-import leaves adopted tracks alone | ½-1 d |
-| S3 (JS) | the offer, the readout, the wording of a refused delete | 1 d, parallel with S1 |
+| S3 (JS) | the offer, the revert key, the readout, the wording of a refused delete | 1 d, parallel with S1 |
 | S4 (optional) | the bulk CLI command | 1 d |
 
 ## Contract
