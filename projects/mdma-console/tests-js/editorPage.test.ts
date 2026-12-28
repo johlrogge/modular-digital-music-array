@@ -1,0 +1,471 @@
+/// <reference lib="deno.ns" />
+// Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
+// The beat grid editor (ADR-067) on an in-memory page (fakeBrowser.ts) behind a faked node, through the page's own
+// wiring: opened from a row (lists.js editFrom), the window's keys, the player's answers, clicks and the wheel. #262
+// S2c pins what the editor does as a page before it becomes an utsikt App: opening and leaving it (the label, the
+// focus, the page behind made inert, Esc's order and a held Esc, Close, a change of page, the focus back on the row),
+// its grid and cue edits (one after the other, a 409 showing the node's grid), the selection's status, the preview
+// (Space, and closing stops only the editor's own), the metronome, zooming, the overview, the profile, a timeline
+// that fails, and the keymap and help.
+import { Browser, type El, install } from "./fakeBrowser.ts";
+import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
+import type { ApiGrid, ApiTimeline, ApiTrack } from "../types/api.d.ts";
+
+const g = globalThis as Record<string, unknown>;
+// The browser's storage, in memory: the zoom and the waveform profile are kept there.
+const kept = new Map<string, string>();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  value: { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, String(v)), removeItem: (k: string) => void kept.delete(k) },
+});
+
+const doc = new Browser();
+install(doc);
+g.setInterval = () => 0; // player.js's progress tick
+g.innerWidth = 1280;
+// player.js's clock, still unless a test moves it: a preview's playhead settles, so the page's frames end.
+Object.defineProperty(globalThis.performance, "now", { configurable: true, value: () => 0 });
+// The window's listeners: the editor takes its keys there, in the capture phase, before the page's.
+const onWindow: { type: string; listener: (e: unknown) => void }[] = [];
+Object.assign(g.window as object, {
+  addEventListener: (type: string, listener: (e: unknown) => void) => void onWindow.push({ type, listener }),
+  removeEventListener: (type: string, listener: (e: unknown) => void) => {
+    const at = onWindow.findIndex((l) => l.type === type && l.listener === listener);
+    if (at >= 0) onWindow.splice(at, 1);
+  },
+});
+/** How many of the window's listeners of `type` there are beyond the page's own (player.js, the router: before any editor). */
+const pageOwn = new Map<string, number>();
+const windowHears = (type: string) => onWindow.filter((l) => l.type === type).length - (pageOwn.get(type) ?? 0);
+
+/** The keys the page's own handlers heard (a document listener, as the page's are). */
+const pageHeard: string[] = [];
+doc.addEventListener("keydown", (e) => void pageHeard.push((e as KeyboardEvent).key));
+
+type Press = { shift?: boolean; repeat?: boolean; ctrl?: boolean };
+/** A key as a browser sends it: to the window first (capture), then, unless stopped there, to the focused element and up to the document. */
+function press(key: string, { shift = false, repeat = false, ctrl = false }: Press = {}) {
+  const props = { key, shiftKey: shift, ctrlKey: ctrl, metaKey: false, altKey: false, repeat };
+  const e = { type: "keydown", ...props, target: doc.activeElement, defaultPrevented: false, stopped: false, preventDefault() {
+    this.defaultPrevented = true;
+  }, stopPropagation() {
+    this.stopped = true;
+  } };
+  for (const l of [...onWindow]) if (l.type === "keydown") l.listener(e);
+  if (!e.stopped) doc.dispatch(doc.activeElement, "keydown", props);
+  return e;
+}
+/** Each key of `keys` in turn (a capital with Shift). */
+const typed = (keys: string) => [...keys].forEach((k) => press(k, { shift: k !== k.toLowerCase() }));
+function keyUp(key: string): void {
+  const e = { type: "keyup", key, preventDefault() {}, stopPropagation() {} };
+  for (const l of [...onWindow]) if (l.type === "keyup") l.listener(e);
+}
+function hashChange(): void {
+  for (const l of [...onWindow]) if (l.type === "hashchange") l.listener({ type: "hashchange" });
+}
+
+const app = doc.el("div", { id: "app" });
+const playerBox = doc.el("div", { id: "player" });
+doc.body.append(app, playerBox, doc.el("div", { id: "overlays" }), doc.el("div", { id: "toast" }));
+for (const id of ["bar-art", "bar-artist", "bar-kick", "bar-sub", "bar-title", "bar-warn", "mini-prog", "npbar", "p-art", "p-artist", "p-from", "p-kick", "p-marks", "p-meta", "p-tint", "p-title", "scrim"]) {
+  playerBox.append(doc.el(id === "p-artist" || id === "bar-warn" ? "a" : "div", { id }));
+}
+g.location = { hash: "#/library" };
+
+const A = "sha256:a", N = "sha256:n", W = "sha256:w", F = "sha256:f";
+const path = (h: string, to: string) => "/api/tracks/" + encodeURIComponent(h) + "/" + to;
+/** A beat every 500 ms (120 BPM), a bar every 2 s, a phrase every 16 s, over 240 s; rekordbox's. */
+const grid = (over: Partial<ApiGrid> = {}): ApiGrid => ({
+  bpm: 120,
+  bpm_hundredths: 12_000,
+  beats_per_bar: 4,
+  first_beat_ms: 0,
+  nano_bpm: 120_000_000_000,
+  first_beat_ns: 0,
+  beat_one: 0,
+  beat_one_ms: 0,
+  first_beat_number: 0,
+  by: "rekordbox",
+  source: "rekordbox_stick",
+  beats_ms: Array.from({ length: 480 }, (_, i) => i * 500),
+  bars_ms: Array.from({ length: 120 }, (_, i) => i * 2_000),
+  phrases_ms: Array.from({ length: 15 }, (_, i) => i * 16_000),
+  ...over,
+});
+const GRID = grid();
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: [], grid: GRID };
+const SPECTRUM = path(W, "spectrum");
+const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
+const band = (name: string, colour: string) => ({ name, range: "0-100 Hz", colour });
+const profile = (id: string, name: string, bands: ReturnType<typeof band>[]) => ({ id, name, builtin: true, normalise: "partition", silence_floor: 0, zoom_headroom: 1, bands, weights: [] });
+const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB", [band("Low", "#f00")]), profile("blue", "Blue", [band("Deep", "#00f"), band("High", "#0ff")])] };
+const GRID_POST = "POST " + path(A, "grid");
+const CUE_POST = "POST " + path(A, "cue");
+const node = fakeNode({
+  ["GET " + path(A, "timeline")]: { status: 200, body: TIMELINE },
+  ["GET " + path(N, "timeline")]: { status: 200, body: { ...TIMELINE, grid: null } },
+  ["GET " + path(W, "timeline")]: { status: 200, body: TIMELINE },
+  ["GET " + path(F, "timeline")]: { status: 500, body: { error: "down" } },
+  ["GET " + SPECTRUM + "/meta"]: { status: 200, body: META },
+  ["GET /api/waveform/profiles"]: { status: 200, body: PROFILES },
+  [GRID_POST]: { status: 200, body: { grid: grid({ first_beat_ms: 1, by: "user" }), cues: [] } },
+  [CUE_POST]: { status: 200, body: { grid: GRID, cues: [] } },
+}, [GRID_POST]);
+
+const core = await import("../static/js/core.js");
+const player = await import("../static/js/player.js");
+const timeline = await import("../static/js/timeline.js");
+const lists = await import("../static/js/lists.js");
+const { placeholderTrack } = await import("../static/js/logic.js");
+core.init();
+player.init();
+timeline.init();
+lists.init();
+for (const type of ["keydown", "keyup", "hashchange"]) pageOwn.set(type, windowHears(type));
+const store = core.store as unknown as { tracks: Map<string, ApiTrack>; order: string[]; player: Record<string, unknown> };
+
+const track = (h: string, title: string, spectrum_url: string | null = null): ApiTrack => ({ ...placeholderTrack(h), title, artist: "Ann", spectrum_url });
+const ALPHA = track(A, "Alpha");
+
+/** What the page has to do settled, and its frames drawn. */
+async function drawn(): Promise<void> {
+  await settle();
+  doc.animate();
+  doc.tick();
+  doc.animate();
+  await settle();
+  doc.animate();
+  doc.tick();
+}
+
+/** The player as the node answers it: `state` of `now`, a preview when `now` is set, at `at` ms when given. */
+const playerBody = (state: string, now: string | null, at?: number) => ({ state, now, queue: [], output: "running", preview: now ? { back_to: null, back_at_ms: null, back_transport: null } : null, ...(at === undefined ? {} : { position_ms: at, duration_ms: 240_000 }) });
+async function nodeSays(state: string, now: string | null): Promise<void> {
+  core.applyPlayer(playerBody(state, now));
+  await drawn();
+}
+
+const editor = () => doc.body.querySelector(".editor");
+const head = () => editor()!.querySelector(".ed-head")!;
+/** The head's notes, by their title's first word: the zoom (Visible), the readout (Bar.beat), the click (c:), the status (A count) and the time (none). */
+const note = (first: string) => head().querySelectorAll("span").find((s) => s.title.startsWith(first)) ?? head().querySelectorAll("span").find((s) => !s.title)!;
+const zoomNote = () => note("Visible").textContent;
+const readout = () => note("Bar.beat").textContent;
+const clickNote = () => note("c:").textContent;
+const status = () => note("A count").textContent;
+const time = () => head().querySelectorAll("span").filter((s) => !s.title).map((s) => s.textContent)[0];
+const toastText = () => doc.body.querySelector("#toast-msg")?.textContent ?? "";
+const posts = (to: string) => node.posts().filter((s) => s.path === to).map((s) => s.body);
+const helpShows = () => !!editor()!.querySelector(".ed-help")?.checkVisibility();
+const keymap = () => editor()!.querySelector(".ed-keymap")!;
+
+/** A track row of the page, focused, as the editor is opened from. */
+let row: El;
+/** Open the editor on `t` from the focused row, and let its timeline load. */
+async function open(t: ApiTrack = ALPHA): Promise<El> {
+  row.focus();
+  lists.editFrom(row, t);
+  await drawn();
+  return editor()!;
+}
+
+function test(name: string, fn: () => void | Promise<void>): void {
+  Deno.test(name, async () => {
+    if (editor()) {
+      hashChange(); // a test that left it open
+      keyUp("Escape");
+    }
+    store.tracks = new Map([ALPHA, track(N, "No grid"), track(W, "Waved", SPECTRUM), track(F, "Failing")].map((t) => [t.hash, t]));
+    store.order = [...store.tracks.keys()];
+    core.applyPlayer(playerBody("idle", null)); // the timelines fetched before are forgotten (timeline.ts init)
+    kept.clear();
+    app.replaceChildren();
+    row = doc.el("div", { class: "trow", tabindex: "0", "data-mid": A });
+    app.append(doc.el("ul", { class: "trows" }, doc.el("li", { "data-at": "0" }, row)));
+    app.inert = false;
+    playerBox.inert = false;
+    node.answers[GRID_POST] = { status: 200, body: { grid: grid({ first_beat_ms: 1, by: "user" }), cues: [] } };
+    node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [] } };
+    await drawn();
+    node.sent.splice(0);
+    pageHeard.splice(0);
+    await fn();
+  });
+}
+
+/* ------------------------------------------------------------ opening and leaving */
+
+test("it opens as a modal dialog named after the track, with the focus, and the page behind inert", async () => {
+  const ed = await open();
+  assertEquals(
+    [ed.getAttribute("role"), ed.getAttribute("aria-modal"), ed.getAttribute("aria-label"), ed.getAttribute("tabindex"), doc.activeElement === ed, app.inert, playerBox.inert],
+    ["dialog", "true", "Beat grid editor: Alpha", "-1", true, true, true],
+  );
+  assertEquals([head().querySelector("h2")!.textContent, zoomNote(), readout(), clickNote(), time()], ["Alpha", "16 s", "1.1 · 120.00 BPM · rekordbox stick", "click off", "0:00 / 4:00"]);
+});
+
+test("while it is open no key reaches the page; a second open does nothing", async () => {
+  await open();
+  typed("jkx");
+  lists.editFrom(row, track(N, "No grid"));
+  await drawn();
+  assertEquals([pageHeard, doc.body.querySelectorAll(".editor").length, editor()!.getAttribute("aria-label")], [[], 1, "Beat grid editor: Alpha"]);
+});
+
+test("a menu or confirm over the editor keeps its keys", async () => {
+  await open();
+  const menu = doc.el("div", { id: "menu" }, doc.el("button", { type: "button" }));
+  doc.body.append(menu);
+  menu.querySelector("button")!.focus();
+  press("j");
+  press("Escape");
+  menu.remove();
+  assertEquals([pageHeard, !!editor()], [["j", "Escape"], true]);
+});
+
+test("Esc clears a count, then leaves the selection, then grid mode, then closes the help, and then the editor", async () => {
+  await open();
+  typed("4");
+  const counted = status();
+  press("Escape");
+  typed("v");
+  const selecting = status() !== "";
+  press("Escape");
+  const unselected = status();
+  typed("T");
+  const grid = status();
+  press("Escape");
+  typed("?");
+  const help = helpShows();
+  press("Escape");
+  const steps = [counted, selecting, unselected, grid, help, helpShows(), !!editor()];
+  press("Escape");
+  assertEquals([...steps, editor(), app.inert, playerBox.inert, pageHeard], ["4", true, "", "GRID", true, false, true, null, false, false, []]);
+});
+
+test("a held Esc closes the editor once: its repeats never reach the page, and the next press does", async () => {
+  await open();
+  press("Escape");
+  press("Escape", { repeat: true });
+  press("Escape", { repeat: true });
+  const held = [...pageHeard];
+  keyUp("Escape");
+  press("Escape");
+  assertEquals([editor(), held, pageHeard, windowHears("keydown"), windowHears("keyup")], [null, [], ["Escape"], 0, 0]);
+});
+
+test("Close leaves, and the focus goes back to the row it was opened from", async () => {
+  const ed = await open();
+  ed.querySelector(".ed-head button")!.click();
+  await drawn();
+  assertEquals([editor(), doc.activeElement === row, app.inert, windowHears("keydown"), windowHears("hashchange")], [null, true, false, 0, 0]);
+});
+
+test("Esc gives the focus back to the row too", async () => {
+  await open();
+  press("Escape");
+  assertEquals([editor(), doc.activeElement === row], [null, true]);
+});
+
+test("a change of page closes it, and the row still on the page gets the focus back", async () => {
+  await open();
+  hashChange();
+  assertEquals([editor(), doc.activeElement === row, app.inert], [null, true, false]);
+  row.remove();
+  await open();
+  hashChange();
+  assertEquals([editor(), doc.activeElement === row], [null, false]);
+});
+
+test("what was inert before it opened stays inert after", async () => {
+  playerBox.inert = true;
+  await open();
+  press("Escape");
+  assertEquals([app.inert, playerBox.inert], [false, true]);
+});
+
+test("a timeline that can't be fetched says so", async () => {
+  const ed = await open(track(F, "Failing"));
+  assertEquals([ed.textContent.includes("Timeline unavailable"), ed.querySelector(".ed-canvas")], [true, null]);
+  typed("k");
+  assertEquals(node.posts(), []);
+});
+
+/* ------------------------------------------------------------ edits */
+
+test("grid edits go to the node one after the other, each against the grid the one before left", async () => {
+  await open();
+  typed("Tl");
+  typed("l");
+  await drawn();
+  const first = posts(path(A, "grid"));
+  node.release(GRID_POST);
+  await drawn();
+  const second = posts(path(A, "grid"));
+  node.release(GRID_POST);
+  await drawn();
+  assertEquals(first.map((b) => (b as { op: string; ms: number }).op + " " + (b as { ms: number }).ms), ["nudge 1"]);
+  assertEquals(second.map((b) => (b as { expect: { first_beat_ms: number } }).expect.first_beat_ms), [0, 1]);
+  assertEquals(readout(), "1.1 · 120.00 BPM · edited in MDMA");
+});
+
+test("a 409 shows the grid the node has now, and says why", async () => {
+  node.answers[GRID_POST] = { status: 409, body: { error: "changed", reason: "grid_changed", grid: grid({ bpm: 128, bpm_hundredths: 12_800 }), cues: [] } };
+  await open();
+  typed("Tb");
+  await drawn();
+  node.release(GRID_POST);
+  await drawn();
+  assertEquals([readout(), toastText()], ["1.1 · 128.00 BPM · rekordbox stick", "The grid changed elsewhere; shown now"]);
+});
+
+test("mm, ma, dd and dA go to the cue route with what they say", async () => {
+  await open();
+  typed("K"); // a bar on: 2 s
+  for (const keys of ["mm", "ma", "dd", "dA"]) {
+    typed(keys);
+    await drawn();
+  }
+  const bodies = posts(path(A, "cue")) as { op: string; slot?: number; target?: unknown; at_ms: number }[];
+  assertEquals(bodies.map((b) => [b.op, b.slot ?? b.target ?? null, b.at_ms]), [["memory", null, 2_000], ["hot", 0, 2_000], ["delete", "beat", 2_000], ["delete", { hot: 0 }, 2_000]]);
+});
+
+test("v selects from the cursor's beat, and the status says what is selected", async () => {
+  await open();
+  typed("vKK");
+  const selected = status();
+  press("Escape");
+  assertEquals([selected, status()], ["SEL 8 beats (2 bars)", ""]);
+});
+
+/* ------------------------------------------------------------ the preview */
+
+test("Space starts the preview at the cursor, pauses it where it is (the cursor goes there) and resumes it", async () => {
+  node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", A, 2_000) };
+  node.answers["POST /api/pause"] = { status: 200, body: playerBody("paused", A, 5_500) };
+  node.answers["POST /api/resume"] = { status: 200, body: playerBody("playing", A, 5_500) };
+  await open();
+  typed("K");
+  press(" ");
+  await drawn();
+  press(" ");
+  await drawn();
+  const paused = time();
+  press(" ");
+  await drawn();
+  assertEquals(node.posts().map((s) => s.path), ["/api/preview", "/api/pause", "/api/resume"]);
+  assertEquals([posts("/api/preview"), paused], [[{ hash: A, from_ms: 2_000 }], "0:05 / 4:00"]);
+  typed("''");
+  assertEquals(time(), "0:02 / 4:00");
+});
+
+test("while its preview runs a cursor move seeks it; closing stops it", async () => {
+  node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", A, 0) };
+  node.answers["POST /api/seek"] = { status: 200, body: playerBody("playing", A, 2_000) };
+  node.answers["POST /api/preview/back"] = { status: 200, body: playerBody("idle", null) };
+  await open();
+  press(" ");
+  await drawn();
+  typed("K");
+  await drawn();
+  press("Escape");
+  await drawn();
+  assertEquals(node.posts().map((s) => s.path), ["/api/preview", "/api/seek", "/api/preview/back"]);
+  assertEquals(posts("/api/seek"), [{ to_ms: 2_000, placement: "free", hash: A }]);
+});
+
+test("closing leaves a preview started elsewhere playing, and a move does not seek it", async () => {
+  await nodeSays("playing", A);
+  await open();
+  typed("K");
+  press("Escape");
+  await drawn();
+  assertEquals(node.posts(), []);
+});
+
+test("c is refused without a beat grid; with one it turns the click on, in the next preview", async () => {
+  node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", N, 0) };
+  await open(track(N, "No grid"));
+  typed("c");
+  await drawn();
+  assertEquals([clickNote(), toastText(), readout()], ["click off", "No beat grid to click along with", "No beat grid for this track"]);
+  press("Escape");
+  node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", A, 0) };
+  await open();
+  typed("c");
+  press(" ");
+  await drawn();
+  assertEquals([clickNote(), posts("/api/preview")], ["click on", [{ hash: A, from_ms: 0, click: true }]]);
+});
+
+/* ------------------------------------------------------------ the views */
+
+test("+ and -, and a pinch (Ctrl+wheel) anywhere in it, zoom, and the zoom is kept", async () => {
+  const ed = await open();
+  typed("+");
+  const zoomedIn = zoomNote();
+  typed("-");
+  typed("-");
+  const zoomedOut = zoomNote();
+  const pinch = ed.querySelector(".ed-head")!.wheel({ ctrlKey: true, deltaY: -140 }); // spread: in, two steps' worth
+  await drawn();
+  const plain = ed.querySelector(".ed-head")!.wheel({ deltaY: -140 });
+  assertEquals([zoomedIn, zoomedOut, zoomNote(), kept.get("mdma-editor-zoom"), pinch.defaultPrevented, plain.defaultPrevented], ["8 s", "32 s", "8 s", "8", true, false]);
+});
+
+test("a click on the overview moves the cursor there, and '' goes back", async () => {
+  const ed = await open();
+  const bar = ed.querySelector(".tl-bar")!;
+  bar.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 160, right: 400, bottom: 160, x: 0, y: 0 }) as never;
+  doc.dispatch(bar, "click", { clientX: 100, altKey: false });
+  await drawn();
+  const clicked = time();
+  typed("''");
+  assertEquals([clicked, time()], ["1:00 / 4:00", "0:00 / 4:00"]);
+});
+
+test("an edit keeps both views on the page: nothing is drawn anew", async () => {
+  const ed = await open();
+  const [canvas, bar] = [ed.querySelector(".ed-canvas"), ed.querySelector(".tl-bar")];
+  typed("ma");
+  await drawn();
+  assertEquals([!!canvas, ed.querySelector(".ed-canvas") === canvas, !!bar], [true, true, true]);
+});
+
+test("a track with a waveform shows the profile picker and the legend; a pick is kept and both follow it", async () => {
+  const ed = await open(track(W, "Waved", SPECTRUM));
+  const select = () => ed.querySelector("select.tl-profile")!;
+  const chosen = () => select().value;
+  const legend = () => ed.querySelector(".ed-colours")!.textContent;
+  const before = [chosen(), legend()];
+  select().value = "blue";
+  doc.dispatch(select(), "change");
+  await drawn();
+  assertEquals([...before, chosen(), legend(), kept.get("mdma-waveform-profile")], ["rgb", "Low 0-100 Hz", "blue", "Deep 0-100 HzHigh 0-100 Hz", "blue"]);
+});
+
+/* ------------------------------------------------------------ the keymap and the help */
+
+test("the keymap shows the keys of the mode: normal, grid mode, and what finishes a pending key", async () => {
+  await open();
+  const modes = [keymap().dataset.mode];
+  const normal = keymap().textContent;
+  typed("T");
+  modes.push(keymap().dataset.mode);
+  const grid = keymap().textContent;
+  press("Escape");
+  typed("m");
+  modes.push(keymap().dataset.mode);
+  press("Escape");
+  modes.push(keymap().dataset.mode);
+  assertEquals([modes, normal.includes("beat fwd"), normal.includes("1 ms earlier"), grid.includes("1 ms earlier"), keymap().getAttribute("role")], [["normal", "grid", "m", "normal"], true, false, true, "group"]);
+});
+
+test("? shows the help, the whole keymap, and ? again hides it", async () => {
+  const ed = await open();
+  typed("?");
+  const shown = [helpShows(), ed.querySelectorAll(".ed-help dt").length > 30, ed.querySelector(".ed-help dt")!.textContent];
+  typed("?");
+  assertEquals([...shown, helpShows()], [true, true, "j", false]);
+});
