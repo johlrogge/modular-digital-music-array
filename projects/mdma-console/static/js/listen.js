@@ -15,12 +15,12 @@
 // Importing it does nothing; init() wires the page.
 import { api, on, store } from "./core.js";
 import { $$ } from "./dom.js";
-import { nodeSaid } from "./errors.js";
+import { isNetwork, nodeSaid } from "./errors.js";
 import { gaplessChain } from "./gaplessChain.js";
 import { isRecordingRef } from "./logic.js";
 import { browserStorage, pref } from "./storage.js";
 import {
-  watch, decide, started, blocked, refuse, resolved, unresolved, initial, view, failure, formatOf, sounds, listenOf,
+  watch, decide, started, blocked, refuse, resolved, unresolved, initial, view, failure, formatOf, sounds, listenOf, LISTEN_TIMEOUT_MS,
   onPress, onHear, onLeave, onRestore, MEDIA_ERR_NETWORK,
 } from "./listenLogic.js";
 
@@ -99,15 +99,22 @@ function apply(a) {
 
 /**
  * Ask for recording `a.recording`'s parts. Once they came the next step loads them; a recording the
- * route refuses (404) shows the route's words; anything passing is asked again at the next update.
+ * route refuses (404) shows the route's words; anything passing says why beside the toggle and is asked
+ * again at the next update. An answer that takes longer than LISTEN_TIMEOUT_MS is given up, so a hung
+ * request never keeps the recording from being asked again.
  */
 async function resolve(a) {
+  const give = new AbortController();
+  const timer = setTimeout(() => give.abort(), LISTEN_TIMEOUT_MS);
   let answer;
   try {
-    answer = await api(listenOf(a.recording));
+    answer = await api(listenOf(a.recording), { signal: give.signal });
   } catch (e) {
-    follower = unresolved(follower, a.item, { status: e && typeof e.status === "number" ? e.status : 0, words: nodeSaid(e) });
+    const words = give.signal.aborted ? "the node took too long to answer" : isNetwork(e) ? null : nodeSaid(e);
+    follower = unresolved(follower, a.item, { status: e && typeof e.status === "number" ? e.status : 0, words });
     return draw();
+  } finally {
+    clearTimeout(timer);
   }
   follower = resolved(follower, a.item, answer);
   step();

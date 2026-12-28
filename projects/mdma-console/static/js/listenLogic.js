@@ -64,6 +64,7 @@ import { clockRuns, nodeClock, clockMs, clockExpected, clockTick, clockSync, isR
  *   struggling: boolean,
  *   requestedAt: number | null,
  *   refused: Refusal | null,
+ *   trouble: Refusal | null,
  *   source: Source | null,
  *   resolving: string | null,
  *   blocked: boolean,
@@ -84,6 +85,8 @@ export const LISTENING_HERE = "Listening on this device";
 /** The notes beside the toggle. */
 export const CANT_KEEP_UP = "Can't keep up";
 export const TAP_TO_LISTEN = "Tap to start listening here";
+/** The note while a recording's listen answer can't be had for now. */
+export const CANT_LOAD_RECORDING = "Couldn't load that recording";
 export const PLAYING_ELSEWHERE = "Playing in another tab";
 
 /** The lead before anything was measured, and its bounds (ms). */
@@ -108,6 +111,8 @@ export const STORM_COUNT = 3;
 export const STORM_WINDOW_MS = 10000;
 /** While it can't keep up: one try this often (ms). */
 export const BACKOFF_MS = 10000;
+/** How long (ms) the listen answer of a recording may take before the request is given up and asked again. */
+export const LISTEN_TIMEOUT_MS = 10000;
 /** A request with no `playing` after this long (ms) no longer holds the drift rule back. */
 export const REQUEST_TIMEOUT_MS = 5000;
 
@@ -141,6 +146,7 @@ export const initial = () => ({
   struggling: false,
   requestedAt: null,
   refused: null,
+  trouble: null,
   source: null,
   resolving: null,
   blocked: false,
@@ -356,12 +362,13 @@ export const refuse = (f, item, notice) => ({ ...f, refused: { item, notice }, r
  * @param {import("../../types/api.d.ts").ListenAnswer} answer
  * @returns {Follower}
  */
-export const resolved = (f, item, answer) => (f.resolving === item ? { ...f, resolving: null, source: { item, parts: answer.parts } } : f);
+export const resolved = (f, item, answer) => (f.resolving === item ? { ...f, resolving: null, trouble: null, source: { item, parts: answer.parts } } : f);
 
 /**
- * Asking for recording `item`'s listen answer failed with `status` (0: no answer) and the node's words.
- * A 404 is a recording that can't be heard: refused, in the route's own words. Anything passing is
- * asked again at the next update.
+ * Asking for recording `item`'s listen answer failed with `status` (0: no answer) and the node's words
+ * (`words`: null when it said none). A 404 is a recording that can't be heard: refused, in the route's
+ * own words. Anything passing is asked again at the next update (one try per store event), and the
+ * toggle says why it is not heard meanwhile (`trouble`), never an empty note.
  * @param {Follower} f
  * @param {string} item
  * @param {{ status: number, words: string | null }} failed
@@ -370,7 +377,9 @@ export const resolved = (f, item, answer) => (f.resolving === item ? { ...f, res
 export function unresolved(f, item, { status, words }) {
   if (f.resolving !== item) return f;
   const asked = { ...f, resolving: null };
-  return status === 404 ? refuse(asked, item, words || errorText({ status, recording: true })) : asked;
+  if (status === 404) return refuse(asked, item, words || errorText({ status, recording: true }));
+  const why = words || (status ? "HTTP " + status : "the node did not answer");
+  return { ...asked, trouble: { item, notice: CANT_LOAD_RECORDING + ": " + why + " (trying again)" } };
 }
 
 /* ------------------------------------------------------------ one follower per browser */
@@ -490,6 +499,7 @@ export function view(mode, f, p) {
   if (mode === "elsewhere") note = PLAYING_ELSEWHERE;
   else if (mode === "waiting") note = TAP_TO_LISTEN;
   else if (f.refused && f.refused.item === p.now) note = f.refused.notice;
+  else if (f.trouble && f.trouble.item === p.now) note = f.trouble.notice;
   else if (f.blocked) note = TAP_TO_LISTEN;
   else if (f.struggling) note = CANT_KEEP_UP;
   return { pressed: true, tooltip: note ? LISTENING_HERE + ": " + note : LISTENING_HERE, note };

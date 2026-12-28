@@ -215,9 +215,11 @@ export class ApiError extends Error {
  * success resolves; read the body). Rejects with ApiError otherwise. A FormData, Blob, File or ArrayBuffer body
  * goes as it is (`contentType` overrides the Content-Type of a Blob or ArrayBuffer); anything else is JSON.
  * `as: "bytes"`: a 2xx body resolves as a Uint8Array. `missing: v`: a 404 resolves `v` (null) instead of rejecting.
+ * `signal`: an AbortSignal; once it aborts, the request rejects as a network failure (status 0).
  */
 export async function api(path, opts = {}) {
   const init = { method: opts.method || (opts.body !== undefined ? "POST" : "GET"), headers: {} };
+  if (opts.signal) init.signal = opts.signal; // the caller gives up: the fetch rejects, as a network failure
   if (opts.body instanceof FormData) {
     init.body = opts.body; // multipart: the browser sets the content type and boundary
   } else if (opts.body instanceof Blob || opts.body instanceof ArrayBuffer) {

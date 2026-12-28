@@ -39,6 +39,7 @@ import {
   LISTEN_HERE,
   LISTENING_HERE,
   CANT_KEEP_UP,
+  CANT_LOAD_RECORDING,
   TAP_TO_LISTEN,
   MEDIA_ERR_ABORTED,
   MEDIA_ERR_NETWORK,
@@ -914,6 +915,19 @@ Deno.test("a recording whose listen answer failed in passing is asked for again 
     eq([f.resolving, f.refused], [null, null]);
     eq(tick(f, recording(60_000), element(0, { item: null, paused: true }), T + 1000).action.type, "resolve");
   }
+});
+
+Deno.test("a recording whose listen answer fails in passing says why beside the toggle while it lasts, and the note goes once the answer comes", () => {
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  const timedOut = unresolved(asked, REC, { status: 503, words: "the library: timed out" });
+  eq(view("on", timedOut, recording()).note, CANT_LOAD_RECORDING + ": the library: timed out (trying again)");
+  eq(view("on", unresolved(asked, REC, { status: 0, words: null }), recording()).note, "Couldn't load that recording: the node did not answer (trying again)");
+  eq(view("on", unresolved(asked, REC, { status: 502, words: null }), recording()).note, "Couldn't load that recording: HTTP 502 (trying again)");
+  // Only about that recording: the node back on the track shows no note.
+  eq(view("on", timedOut, node()).note, "");
+  // Asked again (one try per store event), and this time it answers: the note goes.
+  const again = tick(timedOut, recording(60_000), element(0, { item: null, paused: true }), T + 1000).follower;
+  eq(view("on", resolved(again, REC, ANSWER), recording()).note, "");
 });
 
 Deno.test("a part of a recording that is gone says recording, a track's file says track", () => {
