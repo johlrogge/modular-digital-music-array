@@ -42,6 +42,9 @@ const profile = (id: string, name: string) => ({ id, name, builtin: true, normal
 const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), profile("blue", "Blue")] };
 const WAVEFORM_B = "POST /api/tracks/" + enc(B) + "/waveform";
 const WAVEFORM_C = "POST /api/tracks/" + enc(C) + "/waveform";
+/** The requests the node holds until released; a test may hold more for a while. */
+const HELD = [WAVEFORM_B, WAVEFORM_C];
+const SEEK = "POST /api/seek";
 const node = fakeNode({
   ["GET /api/tracks/" + enc(A) + "/timeline"]: { status: 200, body: TIMELINE },
   ["GET /api/tracks/" + enc(B) + "/timeline"]: { status: 200, body: { ...TIMELINE, grid: null } },
@@ -51,7 +54,7 @@ const node = fakeNode({
   // C has a grid and no spectrum; computing it, the node says it is done, and none is found after: nothing to say.
   ["GET /api/tracks/" + enc(C) + "/timeline"]: { status: 200, body: TIMELINE },
   [WAVEFORM_C]: { status: 200, body: { status: "complete" } },
-}, [WAVEFORM_B, WAVEFORM_C]);
+}, HELD);
 
 const core = await import("../static/js/core.js");
 const player = await import("../static/js/player.js");
@@ -182,6 +185,70 @@ Deno.test("a pin seeks exactly to its hot cue, naming the track", async () => {
     await drawn();
     assertEquals(seeks(), [{ to_ms: 60_000, placement: "free", hash: A }]);
   } finally {
+    d.stop();
+  }
+});
+
+Deno.test("a step whose seek the node refused leaves no cursor: the next step goes from the playhead", async () => {
+  const d = await deck(TRACK_A);
+  const kept = node.answers[SEEK]!;
+  try {
+    node.answers[SEEK] = { status: 409, body: { error: "Not now" } };
+    doc.press("PageDown");
+    await drawn();
+    node.answers[SEEK] = kept;
+    doc.press("PageDown");
+    await drawn();
+    assertEquals(seeks().map((b) => (b as { to_ms: number }).to_ms), [16_000, 16_000]);
+  } finally {
+    node.answers[SEEK] = kept;
+    d.stop();
+  }
+});
+
+Deno.test("a step's seek that another seek stood in for leaves no cursor; one still out keeps it", async () => {
+  const d = await deck(TRACK_A);
+  HELD.push(SEEK);
+  try {
+    doc.press("PageDown"); // sent, and held: the cursor is on 16 s
+    await drawn();
+    doc.press("PageDown"); // from the cursor: 32 s, waiting its turn
+    await drawn();
+    void player.seekTo(100_000, { hash: A }); // the player's range: it stands in for the step's seek
+    await drawn();
+    node.release(SEEK);
+    await drawn();
+    node.release(SEEK);
+    await drawn();
+    core.handleServerEvent({ type: "PositionUpdate", hash: A, position_ms: 1_000, duration_ms: 240_000 });
+    doc.press("PageDown"); // from the playhead, not from the cursor's 32 s
+    await drawn();
+    node.release(SEEK);
+    await drawn();
+    assertEquals(seeks().map((b) => (b as { to_ms: number }).to_ms), [16_000, 100_000, 16_000]);
+  } finally {
+    HELD.splice(HELD.indexOf(SEEK), 1);
+    node.release(SEEK);
+    await drawn();
+    d.stop();
+  }
+});
+
+Deno.test("a key a focused element already took (a list row paging its rows) is not the timeline's too; one it leaves is", async () => {
+  const d = await deck(TRACK_A);
+  const row = doc.el("div", { tabindex: "0" });
+  doc.body.append(row);
+  row.addEventListener("keydown", (e: Event) => (e as KeyboardEvent).key === "PageDown" && e.preventDefault());
+  try {
+    row.focus();
+    doc.press("PageDown");
+    await drawn();
+    const taken = seeks();
+    doc.press("PageUp");
+    await drawn();
+    assertEquals([taken, seeks()], [[], [{ to_ms: 0, placement: "free", hash: A }]]);
+  } finally {
+    row.remove();
     d.stop();
   }
 });
@@ -409,14 +476,67 @@ Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from w
   const key = (k: string, shift = false, repeat = false) => tlUpdate(s, keyAction({ key: k, shiftKey: shift, repeat }, 21_000)!).effects;
   assertEquals([key("ArrowRight"), key("ArrowLeft", true), key("PageDown"), key("4")], [
     [{ type: "beats", hash: A, by: 8 }],
-    [{ type: "seek", hash: A, ms: 20_000 }],
-    [{ type: "seek", hash: A, ms: 32_000 }],
+    [{ type: "seek", hash: A, visit: 1, ms: 18_000 }],
+    [{ type: "seek", hash: A, visit: 1, ms: 32_000 }],
     [{ type: "toast", text: "No hot cue 4" }],
   ]);
   const top = tlUpdate(readyState({ step: 32 }), { type: "cycle", dir: 1 });
   assertEquals([top.state.step, top.effects, keyAction({ key: "1", shiftKey: true, repeat: false }, 0), keyAction({ key: "x", shiftKey: false, repeat: false }, 0)], [1, [{ type: "step", n: 1 }], null, null]);
   const noGrid = readyState({ load: { data: { ...TIMELINE, grid: null }, spec: { meta: null } } });
   assertEquals([tlUpdate(noGrid, keyAction({ key: "ArrowRight", shiftKey: false, repeat: false }, 0)!).effects, tlUpdate(noGrid, keyAction({ key: "ArrowRight", shiftKey: false, repeat: true }, 0)!).effects], [[{ type: "toast", text: NO_GRID }], []]);
+});
+
+/** The seeks of a run of actions from `s`, and the state it ends in. */
+function run(s: ReturnType<typeof readyState>, actions: Parameters<typeof tlUpdate>[1][]) {
+  const seeks: number[] = [];
+  for (const a of actions) {
+    const step = tlUpdate(s, a);
+    step.effects.forEach((e) => e.type === "seek" && seeks.push(e.ms));
+    s = step.state as typeof s;
+  }
+  return { seeks, s };
+}
+const press = (k: string, pos: number, shift = false) => keyAction({ key: k, shiftKey: shift, repeat: false }, pos)!;
+const tick = (pos: number) => ({ type: "at", pos, dur: 240_000 }) as const;
+/** The seek to `ms` is over: the node did it, refused it, or a newer seek stood in for it. */
+const sought = (ms: number, visit = 1) => ({ type: "sought", visit, ms }) as const;
+
+Deno.test("tlUpdate: paused 1 ms short of a phrase start (a seek lands a sample short), PageDown twice goes on to the next phrase start and the one after", () => {
+  // Paused: the playhead stays where each seek lands, a sample short of the mark.
+  const { seeks, s } = run(readyState(), [press("PageDown", 31_999), sought(48_000), tick(47_999), press("PageDown", 47_999), sought(64_000)]);
+  assertEquals([seeks, s.aim], [[48_000, 64_000], null]);
+});
+
+Deno.test("tlUpdate: playing, PageUp, a tick 600 ms on and PageUp again walk back two phrases, never restarting the one it is in", () => {
+  const { seeks } = run(readyState(), [press("PageUp", 33_000), sought(16_000), tick(16_600), press("PageUp", 16_600)]);
+  assertEquals(seeks, [16_000, 0]);
+});
+
+Deno.test("tlUpdate: a step while the last one's seek is out goes on from where that one went; its answer leaves the newer one's cursor", () => {
+  // Until the node answers, the playhead still shows where it was.
+  const { seeks, s } = run(readyState(), [press("PageDown", 31_999), tick(32_016), press("PageDown", 32_016), sought(48_000), press("PageDown", 32_032)]);
+  assertEquals([seeks, s.aim], [[48_000, 64_000, 80_000], 80_000]);
+});
+
+Deno.test("tlUpdate: Shift+ArrowRight 1 ms short of a bar start goes to the next bar, and on from there", () => {
+  const { seeks } = run(readyState(), [press("ArrowRight", 31_999, true), sought(34_000), press("ArrowRight", 33_999, true)]);
+  assertEquals(seeks, [34_000, 36_000]);
+});
+
+Deno.test("tlUpdate: once the step's seek is over, done or not, the next step goes from the playhead", () => {
+  // Refused, or a newer seek (the player's range, Previous) stood in for it: the playhead never went there.
+  const { seeks, s } = run(readyState(), [press("PageDown", 0), sought(16_000), press("PageDown", 40_000)]);
+  const late = tlUpdate(s, sought(48_000, 0));
+  assertEquals([seeks, s.aim, late.state === s], [[16_000, 48_000], 48_000, true]);
+});
+
+Deno.test("tlUpdate: a beat step, a hot cue, a pin, a click on the strip and another track let go of the step cursor", () => {
+  const aimed = run(readyState(), [press("PageDown", 0)]).s;
+  const after = (a: Parameters<typeof tlUpdate>[1]) => tlUpdate(aimed, a).state.aim;
+  assertEquals(aimed.aim, 16_000);
+  assertEquals([after(press("ArrowRight", 0)), after({ type: "beats", dir: -1 }), after(press("1", 0)), after({ type: "pin", at_ms: 60_000 }), after({ type: "picked" }), after({ type: "track", hash: B, url: null })], [null, null, null, null, null, null]);
+  // After a pin a step goes from the playhead, not from the cursor.
+  assertEquals(run(aimed, [{ type: "pin", at_ms: 60_000 }, press("PageDown", 0)]).seeks, [60_000, 16_000]);
 });
 
 Deno.test("tlUpdate: Compute queued waits for the first recheck; one unsettled waits for the next; after the last, not available; complete asks once", () => {

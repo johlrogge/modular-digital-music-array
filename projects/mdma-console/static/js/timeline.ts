@@ -6,8 +6,8 @@
 //
 // Step size n (1, 4, 8, 16 or 32 beats, default 8) is a per-device preference, kept in localStorage like the theme.
 // While previewing and no text field has the focus: Left / Right step n beats, Shift+Left / Shift+Right go to the
-// previous / next bar start and PageUp / PageDown to the previous / next phrase start (both logic.js markTarget;
-// Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
+// previous / next bar start and PageUp / PageDown to the previous / next phrase start (both logic.js markTarget, from
+// the step cursor `aim` while it holds: TlState; Up / Down are row navigation), , and . cycle n, 1..8 jump to hot cue n (hot cues count from the pad: pad 1 is index 0).
 //
 // On utsikt (#262 S2b, ADR-073): while a preview shows, the deck holds one `.tl` of two sibling roots, the overview
 // strip (overviewStrip.ts) and the timeline's own root (the pins, the waveform's row, the steps and the time), whose
@@ -113,6 +113,13 @@ export interface TlState {
   /** Where the preview is and how long it is (player.js position), ms. */
   readonly pos: number;
   readonly dur: number;
+  /**
+   * The step cursor: the mark (ms) a bar or phrase step seeks to while its seek is out. A step goes from it, so a
+   * press before the node has answered still moves on. The seek's end lets it go, whether the node did it (the
+   * playhead is there now), refused it or a newer seek stood in for it (the playhead never went there); so do a beat
+   * step, a hot cue, a pin, a click on the strip and another track. Null: steps go from the playhead.
+   */
+  readonly aim: number | null;
 }
 
 /** What a preview key does: n beats, the previous or next bar or phrase start, n one size down or up, a hot cue's pad (1..8). */
@@ -146,6 +153,10 @@ export type TlAction =
   /** A step button: n beats back (-1) or forward (1). */
   | { readonly type: "beats"; readonly dir: -1 | 1 }
   | { readonly type: "pin"; readonly at_ms: number }
+  /** A click on the strip seeked (overviewStrip: the node snaps it). */
+  | { readonly type: "picked" }
+  /** The seek to `ms` is over: the node did it, refused it, or a newer seek stood in for it. */
+  | Of<{ readonly type: "sought"; readonly ms: number }>
   /** A preview key as keyAction tells it, at `pos` ms. */
   | { readonly type: "key"; readonly press: PreviewKey; readonly repeat: boolean; readonly pos: number }
   | { readonly type: "profile"; readonly id: string }
@@ -166,7 +177,7 @@ export type TlEffect =
   /** Show the strip of `loaded` (the visit's track) with `profile` in place of the one shown; null: none. */
   | (Visit & { readonly type: "strip"; readonly loaded: Loaded | null; readonly profile: Profile | null })
   | { readonly type: "beats"; readonly hash: string; readonly by: number }
-  | { readonly type: "seek"; readonly hash: string; readonly ms: number }
+  | (Visit & { readonly type: "seek"; readonly ms: number })
   | { readonly type: "toast"; readonly text: string }
   | { readonly type: "step"; readonly n: number }
   | { readonly type: "profile"; readonly profile: Profile }
@@ -179,7 +190,7 @@ const loadOf = (s: TlState): TlEffect => ({ type: "load", asked: s.asked, hash: 
 
 /** A deck's timeline of `hash` (spectrum `url`) before it has loaded, `step` beats per step; its first effect asks for it. */
 export function tlInitial(hash: string, url: string | null, step: number): Step<TlState, TlEffect> {
-  const state: TlState = { hash, visit: 1, url, asked: 1, load: "loading", profile: null, step, compute: undefined, asking: false, pos: 0, dur: 0 };
+  const state: TlState = { hash, visit: 1, url, asked: 1, load: "loading", profile: null, step, compute: undefined, asking: false, pos: 0, dur: 0, aim: null };
   return { state, effects: [loadOf(state)] };
 }
 
@@ -194,7 +205,7 @@ function reload(s: TlState, url = s.url): Step<TlState, TlEffect> {
 
 /** Another track, `hash`: loaded anew with the step size kept; its strip goes until it has. */
 function moved(s: TlState, hash: string, url: string | null): Step<TlState, TlEffect> {
-  const next: TlState = { ...s, hash, visit: s.visit + 1, url, asked: s.asked + 1, load: "loading", profile: null, compute: undefined, asking: false };
+  const next: TlState = { ...s, hash, visit: s.visit + 1, url, asked: s.asked + 1, load: "loading", profile: null, compute: undefined, asking: false, aim: null };
   return { state: next, effects: [{ type: "busy", on: true }, loadOf(next), { type: "strip", ...visitOf(next), loaded: null, profile: null }] };
 }
 
@@ -204,6 +215,9 @@ function recheck(s: TlState, attempt: number): Step<TlState, TlEffect> {
   return ms === "unavailable" ? { state: { ...s, compute: "unavailable" }, effects: [] } : { state: s, effects: [{ type: "wait", ...visitOf(s), ms, attempt }] };
 }
 
+/** A seek to `ms` with the step cursor `aim`: a bar or phrase step's mark, or null for any other seek. */
+const seekOf = (s: TlState, ms: number, aim: number | null = null): Step<TlState, TlEffect> => ({ state: { ...s, aim }, effects: [{ type: "seek", ...visitOf(s), ms }] });
+
 /** What a preview key does with the timeline `l` at `pos`. A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
 function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type: "key" }): Step<TlState, TlEffect> {
   const same = { state: s, effects: [] };
@@ -212,16 +226,16 @@ function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type:
     case "beats":
     case "mark": {
       if (!grid) return repeat ? same : { state: s, effects: [{ type: "toast", text: NO_GRID }] };
-      if (press.kind === "beats") return { state: s, effects: [{ type: "beats", hash: s.hash, by: press.dir * s.step }] };
-      const to = markTarget(grid[press.marks], pos, press.dir);
-      return to === null ? same : { state: s, effects: [{ type: "seek", hash: s.hash, ms: to }] };
+      if (press.kind === "beats") return tlUpdate(s, { type: "beats", dir: press.dir });
+      const to = markTarget(grid[press.marks], s.aim ?? pos, press.dir);
+      return to === null ? same : seekOf(s, to, to);
     }
     case "cycle":
       return repeat ? same : tlUpdate(s, { type: "cycle", dir: press.dir });
     case "cue": {
       if (repeat) return same;
       const at = hotCueMs(l.data.cues, press.pad - 1);
-      return { state: s, effects: [at === null ? { type: "toast", text: "No hot cue " + press.pad } : { type: "seek", hash: s.hash, ms: at }] };
+      return at === null ? { state: s, effects: [{ type: "toast", text: "No hot cue " + press.pad }] } : seekOf(s, at);
     }
   }
 }
@@ -252,9 +266,14 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
       return tlUpdate(s, { type: "n", n: STEPS[(at + a.dir + STEPS.length) % STEPS.length]! });
     }
     case "beats":
-      return l && l.data.grid ? { state: s, effects: [{ type: "beats", hash: s.hash, by: a.dir * s.step }] } : same;
+      return l && l.data.grid ? { state: { ...s, aim: null }, effects: [{ type: "beats", hash: s.hash, by: a.dir * s.step }] } : same;
     case "pin":
-      return { state: s, effects: [{ type: "seek", hash: s.hash, ms: a.at_ms }] };
+      return seekOf(s, a.at_ms);
+    case "picked":
+      return s.aim !== null ? { state: { ...s, aim: null }, effects: [] } : same;
+    // A seek's end lets go of the cursor it was the seek of; the end of one a newer step followed leaves the newer cursor.
+    case "sought":
+      return s.aim === a.ms ? { state: { ...s, aim: null }, effects: [] } : same;
     case "key":
       return l ? keyed(s, l, a) : same;
     case "profile": {
@@ -428,7 +447,10 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
         spec,
         profile,
         title: "Click to seek · snaps to the beat when there is one · hold Alt to place freely",
-        onPick: (frac, e) => void seekAt(frac, e.altKey, hash, span()),
+        onPick: (frac, e) => {
+          act({ type: "picked" });
+          void seekAt(frac, e.altKey, hash, span());
+        },
         // A tile that fails to load: the strip again with the error instead of an empty one.
         onFail: (error) => act({ type: "spec", visit, spec: { error }, profile: null }),
       });
@@ -452,8 +474,11 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
           return void seekBeats(e.by, e.hash);
         // Every seek names the track the timeline is of: one sent as the preview ends is refused by the node
         // instead of moving the track that comes back.
-        case "seek":
-          return void seekTo(e.ms, { placement: "free", hash: e.hash });
+        // Its end, however it went (a refusal is toasted in the lane), is the root's.
+        case "seek": {
+          const over = () => act({ type: "sought", visit: e.visit, ms: e.ms });
+          return void seekTo(e.ms, { placement: "free", hash: e.hash }).then(over, over);
+        }
         case "toast":
           return toast(e.text);
         case "step":
@@ -524,7 +549,8 @@ export function init(): void {
     }
   });
   document.addEventListener("keydown", (e: KeyboardEvent) => {
-    if (!store.player.preview || !noModifiers(e) || typing() || !keysTo || !keysTo.loaded()) return;
+    // A key a row already took (a list's PageUp and PageDown page its rows) is not the timeline's too.
+    if (e.defaultPrevented || !store.player.preview || !noModifiers(e) || typing() || !keysTo || !keysTo.loaded()) return;
     const a = keyAction(e, position().pos);
     if (!a) return;
     e.preventDefault();
