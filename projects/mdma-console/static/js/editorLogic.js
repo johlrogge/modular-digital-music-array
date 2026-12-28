@@ -605,6 +605,7 @@ export function gridRefusal(e, effect, theirs) {
     cue_changed: "The cue changed elsewhere; shown now",
     no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
     nothing_to_adopt: "No rekordbox cues to make yours",
+    not_rekordbox: "These cues aren't all rekordbox's, so they can't be adopted",
     not_adopted: NOT_ADOPTED,
     no_grid: effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",

@@ -410,7 +410,7 @@ test("Y asks before going back to rekordbox's cues: Cancel sends nothing, the ye
 });
 
 test("a refused adopt or revert is said in plain words and changes nothing shown", async () => {
-  for (const [reason, want] of [["nothing_to_adopt", "No rekordbox cues to make yours"], ["no_grid", "No beat grid for cues"]]) {
+  for (const [reason, want] of [["nothing_to_adopt", "No rekordbox cues to make yours"], ["no_grid", "No beat grid for cues"], ["not_rekordbox", "These cues aren't all rekordbox's, so they can't be adopted"]]) {
     node.answers[CUE_POST] = { status: 422, body: { error: "refused", reason } };
     await openWith({ ...TIMELINE, ...IMPORTED });
     typed("y");

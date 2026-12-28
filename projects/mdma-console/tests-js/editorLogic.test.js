@@ -967,6 +967,7 @@ Deno.test("the readout says whose the cues are and where yours came from, on the
 Deno.test("an adopt or a revert refused says why in plain words; a refused delete of rekordbox's cue says how to make it yours", () => {
   const [adopt, revert] = [{ cueEdit: "adopt" }, { cueEdit: "revert" }];
   eq(gridRefusal({ body: { reason: "nothing_to_adopt" } }, adopt), "No rekordbox cues to make yours");
+  eq(gridRefusal({ body: { reason: "not_rekordbox" } }, adopt), "These cues aren't all rekordbox's, so they can't be adopted");
   eq(gridRefusal({ body: { reason: "no_grid" } }, adopt), "No beat grid for cues");
   eq(gridRefusal({ body: { reason: "not_adopted" } }, revert), NOT_ADOPTED);
   eq(gridRefusal({ body: { reason: "cue_changed" } }, adopt), "The cue changed elsewhere; shown now");
