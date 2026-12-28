@@ -841,10 +841,12 @@ impl Server {
     /// (a gapless switch in between, an unreadable position, a source that
     /// could not be asked).
     ///
-    /// When the source then refuses the preview (a missing file, an
-    /// unreadable part), playback goes back to what it held
-    /// ([`PlaybackStateMachine::preview_refused`]) and answers the source's
-    /// error.
+    /// When the source then refuses the preview's load (a missing file, an
+    /// unreadable part) it changed nothing, and nor does playback
+    /// ([`PlaybackStateMachine::preview_refused`]). Any other failure is
+    /// not tried again: the preview stands, paused
+    /// ([`PlaybackStateMachine::preview_failed`]). Either answers the
+    /// source's error.
     async fn preview(&self, item: LoadItem, from: Option<PositionMs>) -> Response {
         let state = self.state.lock().await.state().clone();
         let observed = self
@@ -853,13 +855,10 @@ impl Server {
             .as_ref()
             .and_then(observed_position);
         let audible = item.play_ref();
-        let (planned, replaced) = {
+        let (planned, before) = {
             let mut sm = self.state.lock().await;
-            let replaced = match sm.state() {
-                PlaybackState::Previewing { item, .. } => Some(item.clone()),
-                _ => None,
-            };
-            (sm.preview_at(item, observed, from), replaced)
+            let before = sm.state().clone();
+            (sm.preview_at(item, observed, from), before)
         };
         let effects = match planned {
             Err(refusal) => return refusal_response(refusal),
@@ -867,30 +866,25 @@ impl Server {
         };
         let result =
             execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
-        if let Err(e) = &result {
-            warn!("The source refused the preview of {audible}: {e}; going back");
-            // Whether it cut the held track is what it plays now (#294).
-            let now = self.state.lock().await.state().clone();
-            let seen = self
-                .ask_source(&now)
-                .await
-                .as_ref()
-                .and_then(observed_position);
-            let back = self
-                .state
-                .lock()
-                .await
-                .preview_refused(&audible, replaced, seen);
-            if let Err(e) =
-                execute_effects(back, &self.audio, &self.event_pub, &self.acid_client).await
-            {
-                warn!("Going back after a refused preview failed: {e}");
+        let Err(error) = result else {
+            // The load may have dropped the source's preload; see `run_preview_effects`.
+            self.seek_epoch.bump();
+            return self.create_response(Ok(()), None);
+        };
+        if changed_nothing(&error) {
+            warn!("The source refused the preview of {audible}: {error}; nothing changed");
+            self.state.lock().await.preview_refused(&audible, before);
+        } else {
+            warn!("The preview of {audible} failed: {error}; it stands, paused");
+            for event in self.state.lock().await.preview_failed(&audible) {
+                publish_event_on_socket(&self.event_pub, &event);
             }
+            // The load may have dropped the source's preload.
+            self.seek_epoch.bump();
         }
-        // A load (the preview's, or going back) may have dropped the source's
-        // preload; see `run_preview_effects`.
-        self.seek_epoch.bump();
-        self.create_response(result, None)
+        Response::Err {
+            message: error.to_string(),
+        }
     }
 
     /// Run what a preview transition asked for. Loading drops the source's
@@ -988,24 +982,20 @@ async fn execute_effects(
             }
             PlaybackEffect::LoadAt { item, at, then } => {
                 // Load, seek, then play if it was playing: the same seek as
-                // `Command::Seek`, which leaves the play state as it was.
+                // `Command::Seek`, which leaves the play state as it was. The
+                // caller logs a failure; one after the load is `AfterLoad`.
                 let client = audio.lock().await;
-                let audible = item.play_ref();
                 match item {
                     LoadItem::Track { hash, click } => client.load_with_click(hash.into(), click),
                     LoadItem::Recording(id) => client.load_recording(id),
-                }
-                .inspect_err(|e| {
-                    warn!("Failed to load {}: {}", audible, e);
-                })?;
-                client.seek(at).inspect_err(|e| {
-                    warn!("Failed to seek {} to {}: {}", audible, at, e);
-                })?;
-                if then == Transport::Playing {
-                    client.play().inspect_err(|e| {
-                        warn!("Failed to play after load: {}", e);
-                    })?;
-                }
+                }?;
+                client
+                    .seek(at)
+                    .and_then(|()| match then {
+                        Transport::Playing => client.play(),
+                        Transport::Paused => Ok(()),
+                    })
+                    .map_err(|e| ServerError::AfterLoad(Box::new(e)))?;
             }
             PlaybackEffect::EmitEvent(event) => {
                 publish_event_on_socket(event_pub, &event);
@@ -1016,6 +1006,16 @@ async fn execute_effects(
         }
     }
     Ok(())
+}
+
+/// Whether `error` answers a load the source refused or never took, which
+/// changed nothing (#294). A seek or play after the load (`AfterLoad`), and a
+/// request with no answer or a garbled one, leave the outcome unknown.
+fn changed_nothing(error: &ServerError) -> bool {
+    matches!(
+        error,
+        ServerError::Refused(_) | ServerError::Unreachable { .. }
+    )
 }
 
 fn publish_event_on_socket(socket: &nng::Socket, event: &PlaybackEvent) {
@@ -4555,7 +4555,7 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // A preview the source refuses (#293)
+    // A preview the source refuses (#293, #294)
     // -------------------------------------------------------------------------
 
     const REFUSED: &str = "Failed to load track: no such file";
@@ -4624,12 +4624,12 @@ mod tests {
     }
 
     /// Send `refused` (a preview the source refuses), then check that the
-    /// caller got the source's words, that the state is `before`, and that
-    /// the source was sent `sent` (with the loads `going_back` asks for after
-    /// the refused one). No event was published for the refusal: the first
-    /// one after it is that of a preview of `c` that the source takes, which
-    /// goes back to `held`.
-    async fn assert_preview_refused_and_nothing_changed(
+    /// caller got the source's words, that the state is `before`, that the
+    /// source was sent `sent`, and that the poll loop was not told its
+    /// preload is gone (the source kept it). No event was published for the
+    /// refusal: the first one after it is that of a preview of `c` that the
+    /// source takes, which goes back to `held`.
+    async fn assert_preview_refused(
         harness: &Harness,
         refused: Command,
         before: PlaybackState,
@@ -4647,9 +4647,10 @@ mod tests {
         assert!(message.contains(REFUSED), "{message}");
         assert_eq!(harness.server.state.lock().await.state(), &before);
         assert_eq!(harness.sent(), sent);
-        assert!(
-            harness.server.seek_epoch.current() > epoch,
-            "the loads dropped the source's preload"
+        assert_eq!(
+            harness.server.seek_epoch.current(),
+            epoch,
+            "the source kept its preload"
         );
 
         assert_ok(harness.server.handle_command(preview_command("c")).await);
@@ -4666,40 +4667,29 @@ mod tests {
         );
     }
 
-    /// What going back to `a` at 1:30, playing, sends the source.
-    fn reload_of_a_at_1_30() -> Vec<StreamCommand> {
-        vec![
-            load_of("a"),
-            StreamCommand::Seek {
-                position_ms: PositionMs::new(90_000),
-            },
-            StreamCommand::Play,
-        ]
-    }
-
-    /// The source refused to load `b` and says it still plays `a` (#294): `a`
-    /// stays the current track, and nothing is sent that would cut it.
+    /// The source refused to load `b` and plays on `a` (#294): `a` stays the
+    /// current track, and nothing else is sent.
     #[tokio::test]
-    async fn a_track_preview_the_source_refuses_while_it_plays_the_held_track_sends_nothing() {
+    async fn a_track_preview_the_source_refuses_changes_nothing() {
         let harness = make_harness(source_refusing_b_and_the_recording());
         start(&harness.server, "a").await;
 
-        assert_preview_refused_and_nothing_changed(
+        assert_preview_refused(
             &harness,
             preview_command("b"),
             PlaybackState::Playing { hash: h("a") },
-            vec![StreamCommand::Loaded, load_of("b"), StreamCommand::Loaded],
+            vec![StreamCommand::Loaded, load_of("b")],
             Some("a"),
         )
         .await;
     }
 
     #[tokio::test]
-    async fn a_recording_the_source_refuses_while_it_plays_the_held_track_sends_nothing() {
+    async fn a_recording_the_source_refuses_changes_nothing() {
         let harness = make_harness(source_refusing_b_and_the_recording());
         start(&harness.server, "a").await;
 
-        assert_preview_refused_and_nothing_changed(
+        assert_preview_refused(
             &harness,
             preview_recording_command(),
             PlaybackState::Playing { hash: h("a") },
@@ -4708,49 +4698,10 @@ mod tests {
                 StreamCommand::LoadRecording {
                     recording: rec_id(),
                 },
-                StreamCommand::Loaded,
             ],
             Some("a"),
         )
         .await;
-    }
-
-    /// It refuses to load `b`, and then cannot say what it plays (it cut `a`
-    /// on the way, or it is an older source).
-    fn source_refusing_b_then_saying_nothing(
-    ) -> impl Fn(&StreamCommand) -> StreamResponse + Send + 'static {
-        let refused_b = std::sync::Mutex::new(false);
-        move |command| match command {
-            StreamCommand::Load { content_hash, .. } if *content_hash == full("b") => {
-                *refused_b.lock().unwrap() = true;
-                refused()
-            }
-            StreamCommand::Loaded if *refused_b.lock().unwrap() => StreamResponse::Loaded {
-                info: None,
-                output: None,
-                muted: None,
-            },
-            other => source_playing_a(other),
-        }
-    }
-
-    /// The source refused `b` but no longer says it plays `a`: `a` is
-    /// reloaded where it was (#293).
-    #[tokio::test]
-    async fn a_refusal_after_which_the_source_plays_nothing_reloads_the_held_track() {
-        let harness = make_harness(source_refusing_b_then_saying_nothing());
-        start(&harness.server, "a").await;
-
-        let response = harness.server.handle_command(preview_command("b")).await;
-
-        assert!(matches!(response, Response::Err { .. }), "{response:?}");
-        assert_eq!(
-            harness.server.state.lock().await.state(),
-            &PlaybackState::Playing { hash: h("a") }
-        );
-        let mut sent = vec![StreamCommand::Loaded, load_of("b"), StreamCommand::Loaded];
-        sent.extend(reload_of_a_at_1_30());
-        assert_eq!(harness.sent(), sent);
     }
 
     /// Once it has loaded `b` it cannot seek it: the load went through, so
@@ -4762,72 +4713,148 @@ mod tests {
         }
     }
 
-    /// The source loaded `b` and then failed to seek it: it says it plays
-    /// `b`, so `a` is reloaded where it was (#293).
+    /// Preview `b` with a source that fails it other than by refusing its
+    /// load: the caller gets the error, nothing is tried again (the source
+    /// was sent `sent`), and the preview of `b` stands, paused over `a`,
+    /// announced as such.
+    async fn assert_preview_stands_paused(harness: &Harness, sent: Vec<StreamCommand>) {
+        let events = harness.subscribe();
+
+        let response = harness.server.handle_command(preview_command("b")).await;
+
+        assert!(matches!(response, Response::Err { .. }), "{response:?}");
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Previewing {
+                item: item("b"),
+                transport: Transport::Paused,
+                back_to: crate::playback_state::BackTo::Track {
+                    hash: h("a"),
+                    at: PositionMs::new(90_000),
+                    transport: Transport::Playing,
+                },
+            }
+        );
+        assert_eq!(harness.sent(), sent);
+        let next_event = || {
+            let msg = events.recv().expect("an event");
+            event_protocol::from_topic_message(msg.as_slice())
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            next_event(),
+            PlaybackEvent::PreviewStarted {
+                hash: item("b"),
+                back_to: Some(h("a").into()),
+                deck: media_protocol::Deck::A,
+            }
+        );
+        assert_eq!(
+            next_event(),
+            PlaybackEvent::TrackPaused {
+                hash: item("b"),
+                deck: media_protocol::Deck::A,
+            }
+        );
+    }
+
+    /// The source loaded `b` and then failed to seek it: it holds `b`.
     #[tokio::test]
-    async fn a_preview_that_fails_after_its_load_reloads_the_held_track() {
+    async fn a_preview_that_fails_after_its_load_stands_paused() {
         let harness = make_harness(source_holding(failing_to_seek_b));
         start(&harness.server, "a").await;
 
-        let mut sent = vec![
-            StreamCommand::Loaded,
-            load_of("b"),
-            StreamCommand::Seek {
-                position_ms: PositionMs::START,
-            },
-            StreamCommand::Loaded,
-        ];
-        sent.extend(reload_of_a_at_1_30());
-        assert_preview_refused_and_nothing_changed(
+        assert_preview_stands_paused(
             &harness,
-            preview_command("b"),
-            PlaybackState::Playing { hash: h("a") },
+            vec![
+                StreamCommand::Loaded,
+                load_of("b"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::START,
+                },
+            ],
+        )
+        .await;
+    }
+
+    /// Only a refusal, or a request never taken, changed nothing; a load
+    /// taken and not answered, a failure after the load or a garbled answer
+    /// leave the outcome unknown.
+    #[test]
+    fn only_a_refused_or_untaken_load_changed_nothing() {
+        let address = "inproc://source".to_string();
+        let cause = "timed out".to_string();
+        assert!(changed_nothing(&ServerError::Refused("no".into())));
+        assert!(changed_nothing(&ServerError::Unreachable {
+            address: address.clone(),
+            cause: cause.clone(),
+        }));
+        assert!(!changed_nothing(&ServerError::NoAnswer { address, cause }));
+        assert!(!changed_nothing(&ServerError::AfterLoad(Box::new(
+            ServerError::Refused("no".into())
+        ))));
+        assert!(!changed_nothing(&ServerError::stream("unexpected: Pong")));
+    }
+
+    /// It answers the load of `b` with something that is not the protocol.
+    fn garbling_the_load_of_b(
+        command: &StreamCommand,
+        _holds: &ContentHash,
+    ) -> Option<StreamResponse> {
+        match command {
+            StreamCommand::Load { content_hash, .. } if *content_hash == full("b") => {
+                Some(StreamResponse::Pong)
+            }
+            _ => None,
+        }
+    }
+
+    /// An answer that is no refusal says nothing of whether the load went
+    /// through: nothing is tried again, and the preview stands, paused.
+    #[tokio::test]
+    async fn a_preview_whose_load_has_an_unknown_outcome_stands_paused() {
+        let harness = make_harness(source_holding(garbling_the_load_of_b));
+        start(&harness.server, "a").await;
+
+        assert_preview_stands_paused(&harness, vec![StreamCommand::Loaded, load_of("b")]).await;
+    }
+
+    /// The refused recording was to replace the preview of `c`, which the
+    /// source still plays: `c` is previewed on, over `a`, and does not end.
+    #[tokio::test]
+    async fn a_refused_load_that_was_to_replace_a_preview_keeps_that_preview() {
+        let harness = make_harness(source_refusing_b_and_the_recording());
+        start(&harness.server, "a").await;
+        assert_ok(harness.server.handle_command(preview_command("c")).await);
+        let previewing_c = harness.server.state.lock().await.state().clone();
+        let mut sent = harness.sent();
+        sent.extend([
+            StreamCommand::Loaded,
+            StreamCommand::LoadRecording {
+                recording: rec_id(),
+            },
+        ]);
+
+        assert_preview_refused(
+            &harness,
+            preview_recording_command(),
+            previewing_c,
             sent,
             Some("a"),
         )
         .await;
     }
 
-    /// The refused recording was to replace the preview of `c`, which the
-    /// source kept and says it plays: `c` ends and the held `a` is reloaded
-    /// where it was (#293).
-    #[tokio::test]
-    async fn a_refused_load_that_replaced_a_preview_reloads_the_held_track() {
-        let harness = make_harness(source_refusing_b_and_the_recording());
-        start(&harness.server, "a").await;
-        assert_ok(harness.server.handle_command(preview_command("c")).await);
-        let before = harness.sent().len();
-
-        let response = harness
-            .server
-            .handle_command(preview_recording_command())
-            .await;
-
-        assert!(matches!(response, Response::Err { .. }), "{response:?}");
-        assert_eq!(
-            harness.server.state.lock().await.state(),
-            &PlaybackState::Playing { hash: h("a") }
-        );
-        let mut sent = vec![
-            StreamCommand::Loaded,
-            StreamCommand::LoadRecording {
-                recording: rec_id(),
-            },
-            StreamCommand::Loaded,
-        ];
-        sent.extend(reload_of_a_at_1_30());
-        assert_eq!(harness.sent()[before..], sent[..]);
-    }
-
     #[tokio::test]
     async fn a_preview_the_source_refuses_over_nothing_leaves_playback_idle() {
         let harness = make_harness(source_refusing_b_and_the_recording());
 
-        assert_preview_refused_and_nothing_changed(
+        assert_preview_refused(
             &harness,
             preview_command("b"),
             PlaybackState::Idle,
-            vec![load_of("b"), StreamCommand::Loaded, StreamCommand::Stop],
+            vec![load_of("b")],
             None,
         )
         .await;

@@ -16,6 +16,11 @@ pub enum ServerError {
     #[error("{0}")]
     Refused(String),
 
+    /// A seek or play that failed after a load went through: it takes that
+    /// error out of the arm of a refused load, which changed nothing (#294).
+    #[error("{0}")]
+    AfterLoad(Box<ServerError>),
+
     /// The audio source address cannot be dialled: a configuration error.
     #[error("audio source address {address} is invalid: {cause}")]
     BadAddress { address: String, cause: String },
@@ -24,6 +29,11 @@ pub enum ServerError {
     /// the connection broke.
     #[error("audio source at {address} is unreachable (is mdma-audio running?): {cause}")]
     Unreachable { address: String, cause: String },
+
+    /// The audio source took the request and did not answer in time: what it
+    /// did with it is unknown.
+    #[error("audio source at {address} did not answer: {cause}")]
+    NoAnswer { address: String, cause: String },
 }
 
 impl From<(nng::Message, nng::Error)> for ServerError {

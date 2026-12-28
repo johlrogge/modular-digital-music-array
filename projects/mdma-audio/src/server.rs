@@ -390,9 +390,11 @@ impl Server {
 
         // If the hash is the preloaded track the engine reuses it (same id).
         if let Err(e) = self.engine.load_track(&resolved.path, click).await {
-            // The engine refused it and plays on (#294), and so does what was
-            // loaded: a recording keeps its part preload and its gapless join.
-            warn!("Failed to load track: {}", e);
+            // The engine logged why. A refusal changed nothing (#294): what
+            // was loaded plays on, a recording with its part preload and its
+            // gapless join. A lost output (`OutputGone`) or a preload the
+            // mixer did not take (`NotPromoted`) is no refusal; the error
+            // says what was lost.
             return StreamResponse::Error {
                 message: format!("Failed to load track: {}", e),
             };
@@ -439,7 +441,8 @@ impl Server {
             recording.paths[0]
         );
         if let Err(e) = self.engine.load_track(&recording.paths[0], None).await {
-            warn!("Failed to load part 0 of recording {}: {}", recording.id, e);
+            // The engine logged why. A refusal changed nothing (#294); a lost
+            // output is no refusal, and the error says so.
             return StreamResponse::Error {
                 message: format!("Failed to load the recording: {}", e),
             };
