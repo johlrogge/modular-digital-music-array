@@ -694,39 +694,80 @@ pub(crate) fn beat_base_shift_words(shift: &BeatBaseShift) -> String {
     format!("{sign}{beats} ({bars} {unit})")
 }
 
-/// The total of the beat base shifts (#250, bar phase (a)): of the tracks the import counts as
-/// the same grid, how many number their beats differently, and how many of those have user cues
-/// on beats, which a write of the stick's grid would move. Said whenever a track was compared, so
-/// a zero is seen to be measured.
+/// The total of the beat base shifts (#250, bar phase (a)). Of the tracks the import counts as
+/// the same grid, how many number their beats differently; of those, the upgrades
+/// (`FinerPrecision`) are written, and how many of them have user cues on beats, which move with
+/// the write. A shifting `Unchanged` track writes nothing: it has a line of its own. Said
+/// whenever a track was compared, so a zero is seen to be measured. A user-cue count the library
+/// did not give is said to be unknown, never counted as none.
 fn beat_base_total(report: &ImportReport, lines: &mut Lines) {
-    let compared: Vec<_> = report
+    let compared = report
         .grid_rows
         .iter()
-        .filter_map(|row| {
-            row.beat_base_shift
-                .map(|shift| (shift, row.user_cues_on_beat))
-        })
-        .collect();
-    if compared.is_empty() {
+        .filter(|row| row.beat_base_shift.is_some())
+        .count();
+    if compared == 0 {
         return;
     }
-    let shifting: Vec<_> = compared
+    let shifting: Vec<_> = report
+        .grid_rows
         .iter()
-        .filter(|(shift, _)| shift.beats != 0)
+        .filter(|row| row.beat_base_shift.is_some_and(|shift| shift.beats != 0))
         .collect();
-    let with_cues = shifting.iter().filter(|(_, cues)| *cues > 0).count();
     let mut line = format!(
-        "Beat base: {} of {} tracks the import counts as the same grid number their beats differently",
-        shifting.len(),
-        compared.len()
+        "Beat base: {} of {compared} tracks the import counts as the same grid number their beats differently",
+        shifting.len()
     );
-    if with_cues > 0 {
+    let written: Vec<_> = shifting
+        .iter()
+        .filter(|row| row.verdict == GridVerdict::FinerPrecision)
+        .collect();
+    if !written.is_empty() {
         line.push_str(&format!(
-            "; {with_cues} {} user cues on beats that would move with a write",
-            if with_cues == 1 { "has" } else { "have" }
+            "; {} {}",
+            written.len(),
+            if report.dry_run {
+                "would be written"
+            } else {
+                "written"
+            }
         ));
+        let unknown = written
+            .iter()
+            .filter(|row| row.user_cues_on_beat.is_none())
+            .count();
+        let with_cues = written
+            .iter()
+            .filter(|row| row.user_cues_on_beat.is_some_and(|n| n > 0))
+            .count();
+        if with_cues > 0 {
+            line.push_str(&format!(
+                "; {with_cues} {} user cues on beats that {} with the write",
+                if with_cues == 1 { "has" } else { "have" },
+                if report.dry_run {
+                    "would move"
+                } else {
+                    "moved"
+                }
+            ));
+        }
+        if unknown > 0 {
+            line.push_str(&format!(
+                "; user cues on beats could not be counted for {unknown} (the library predates the count)"
+            ));
+        }
     }
     lines.out.push(line);
+    let unchanged = shifting
+        .iter()
+        .filter(|row| row.verdict == GridVerdict::Unchanged)
+        .count();
+    if unchanged > 0 {
+        lines.out.push(format!(
+            "Beat base: {unchanged} unchanged {} numbered differently from the stick, not written",
+            if unchanged == 1 { "track" } else { "tracks" }
+        ));
+    }
 }
 
 /// The `grid:` line of a change the summary lists: a grid written, retracted or kept.
@@ -1187,7 +1228,7 @@ mod tests {
             cues_on_beat: 0,
             cue_shift_ms: 0,
             beat_base_shift: None,
-            user_cues_on_beat: 0,
+            user_cues_on_beat: None,
             note: None,
         }
     }
@@ -1202,7 +1243,8 @@ mod tests {
 
     /// A mixed fixture: an upgrade (with a user's grid, a cue that moves, and its numbering a
     /// bar off with two user cues on beats), two unchanged (one numbered alike, one 3 beats
-    /// off), one the library cannot identify.
+    /// off with five user cues on beats, never written), one the library cannot identify (its
+    /// user cues unknown).
     fn mixed_rows() -> Vec<GridRow> {
         let view = |bpm: &str, fine| GridView {
             bpm: bpm.into(),
@@ -1218,17 +1260,18 @@ mod tests {
                 cues_on_beat: 3,
                 cue_shift_ms: 7,
                 beat_base_shift: shift(4),
-                user_cues_on_beat: 2,
+                user_cues_on_beat: Some(2),
                 note: None,
                 ..row("Understanding", GridVerdict::FinerPrecision)
             },
             GridRow {
                 beat_base_shift: shift(0),
-                user_cues_on_beat: 1,
+                user_cues_on_beat: Some(1),
                 ..row("Same", GridVerdict::Unchanged)
             },
             GridRow {
                 beat_base_shift: shift(-3),
+                user_cues_on_beat: Some(5),
                 ..row("Same again", GridVerdict::Unchanged)
             },
             row("Who", GridVerdict::NotIdentified),
@@ -1264,9 +1307,18 @@ mod tests {
             .find(|line| line.starts_with("Grids: "))
     }
 
+    /// The `Beat base:` lines of `report`'s summary.
+    fn beat_base_lines(report: &ImportReport) -> Vec<String> {
+        render(report)
+            .out
+            .into_iter()
+            .filter(|line| line.starts_with("Beat base: "))
+            .collect()
+    }
+
     /// #250 bar phase (a): the total of the beat base shifts, after the count line. A track
-    /// numbered alike, or not compared, does not shift; only the shifting tracks' user cues
-    /// count as moving.
+    /// numbered alike, or not compared, does not shift; only a written (upgraded) track's user
+    /// cues move, and a shifting unchanged track has its own line.
     #[test]
     fn the_grids_only_summary_totals_the_beat_base_shifts() {
         let report = ImportReport {
@@ -1275,12 +1327,20 @@ mod tests {
             ..ImportReport::default()
         };
         assert_eq!(
-            render(&report).out.last().map(String::as_str),
-            Some(
+            beat_base_lines(&report),
+            [
                 "Beat base: 2 of 3 tracks the import counts as the same grid number their beats \
-                 differently; 1 has user cues on beats that would move with a write"
-            )
+                 differently; 1 would be written; 1 has user cues on beats that would move with \
+                 the write",
+                "Beat base: 1 unchanged track numbered differently from the stick, not written",
+            ]
         );
+        let done = ImportReport {
+            dry_run: false,
+            ..report
+        };
+        assert!(beat_base_lines(&done)[0]
+            .ends_with("; 1 written; 1 has user cues on beats that moved with the write"));
         let alike = ImportReport {
             grid_rows: vec![GridRow {
                 beat_base_shift: shift(0),
@@ -1289,12 +1349,41 @@ mod tests {
             ..ImportReport::default()
         };
         assert_eq!(
-            render(&alike).out.last().map(String::as_str),
-            Some(
+            beat_base_lines(&alike),
+            [
                 "Beat base: 0 of 1 tracks the import counts as the same grid number their beats \
-                 differently"
-            )
+              differently"
+            ]
         );
+    }
+
+    /// A library that predates the count gives no user cues on beats: the total says they could
+    /// not be counted, not that there are none.
+    #[test]
+    fn the_beat_base_total_says_when_the_user_cues_could_not_be_counted() {
+        let report = ImportReport {
+            dry_run: true,
+            grid_rows: vec![GridRow {
+                beat_base_shift: shift(4),
+                user_cues_on_beat: None,
+                ..row("Old library", GridVerdict::FinerPrecision)
+            }],
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            beat_base_lines(&report),
+            [
+                "Beat base: 1 of 1 tracks the import counts as the same grid number their beats \
+              differently; 1 would be written; user cues on beats could not be counted for 1 \
+              (the library predates the count)"
+            ]
+        );
+        let tsv = crate::report::grid_report_tsv(&report.grid_rows);
+        assert!(tsv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("\t+4 (1 bar)\tunknown\t"));
     }
 
     #[test]
@@ -1310,11 +1399,11 @@ mod tests {
         assert_eq!(lines[2], "Artist\tSame\tUnchanged\t\t\t\tno\t0\t0\t0\t1\t");
         assert_eq!(
             lines[3],
-            "Artist\tSame again\tUnchanged\t\t\t\tno\t0\t0\t-3\t0\t"
+            "Artist\tSame again\tUnchanged\t\t\t\tno\t0\t0\t-3\t5\t"
         );
         assert_eq!(
             lines[4],
-            "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0\t\t0\t"
+            "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0\t\tunknown\t"
         );
         assert!(lines[0].ends_with("\tmax_cue_shift_ms\tbeat_base_shift\tuser_cues_on_beat\tnote"));
     }

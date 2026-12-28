@@ -448,7 +448,7 @@ mod job_tests {
             cues_on_beat: 0,
             cue_shift_ms: 0,
             beat_base_shift: None,
-            user_cues_on_beat: 0,
+            user_cues_on_beat: None,
             note: None,
         }
     }

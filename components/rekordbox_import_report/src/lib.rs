@@ -365,15 +365,18 @@ pub struct GridRow {
     /// The largest distance, in ms, a cue on a beat moves when the grid is replaced.
     pub cue_shift_ms: i64,
     /// How far the stick's beat numbering is from the shown grid's, when the import counts the
-    /// two the same grid (bar phase, ADR-059 §7): every user cue on a beat (`CueOnBeat`) moves by
-    /// it when the stick's grid is written (#250, bar phase (a)). None when the grids are not
-    /// the same or one is missing; zero when the numbering agrees.
+    /// two the same grid (bar phase, ADR-059 §7; #250, bar phase (a)). Measured for
+    /// `FinerPrecision` and `Unchanged` rows alike, but only a `FinerPrecision` row is written:
+    /// there every user cue on a beat (`CueOnBeat`) moves by it. An `Unchanged` row writes
+    /// nothing, so nothing moves; its shift says the stick numbers the beats differently. None
+    /// when the grids are not the same or one is missing; zero when the numbering agrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beat_base_shift: Option<BeatBaseShift>,
-    /// The user's cues on beats (`CueOnBeat`) the library shows for the track: the ones a beat
-    /// base shift moves.
-    #[serde(default)]
-    pub user_cues_on_beat: usize,
+    /// The user's cues on beats (`CueOnBeat`) the library shows for the track: the ones a
+    /// written beat base shift moves. None when unknown: the library (or a gateway between)
+    /// predates the count, or the track could not be read. Never a guessed zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_cues_on_beat: Option<usize>,
     /// What else is worth knowing of the grid: copies of the track merged ("2 copies within
     /// 2 ms, kept #451"), a tempo the beats decided far from the stated one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1338,7 +1341,7 @@ mod tests {
                     beats: -4,
                     beats_per_bar: 4,
                 }),
-                user_cues_on_beat: 1,
+                user_cues_on_beat: Some(1),
                 note: None,
             }],
         }
@@ -1358,7 +1361,7 @@ mod tests {
         let old = r#"{"track":{"who":"A - B","rekordbox_id":1,"location":""},"verdict":"unchanged","old":null,"new":null,
             "drift_ms":null,"user_grid":false,"cues_on_beat":0,"cue_shift_ms":0}"#;
         let row: GridRow = serde_json::from_str(old).expect("decodes");
-        assert_eq!((row.beat_base_shift, row.user_cues_on_beat), (None, 0));
+        assert_eq!((row.beat_base_shift, row.user_cues_on_beat), (None, None));
     }
 
     /// Additive: tallies from before the metadata kind decode, with no metadata counted.

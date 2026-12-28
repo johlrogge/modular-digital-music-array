@@ -2186,7 +2186,7 @@ impl TrackInfo {
             rekordbox_beat_grid: None,
             rekordbox_grids: Vec::new(),
             rekordbox_cues: Vec::new(),
-            user_cues_on_beat: 0,
+            user_cues_on_beat: None,
             role: None,
             energy: None,
             genre: None,
@@ -2278,10 +2278,10 @@ pub struct TrackInfo {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rekordbox_cues: Vec<ClaimedCue>,
     /// How many of the user's cues on beats (`CueOnBeat`) show: they follow the shown grid's
-    /// lattice indices (ADR-059 §3). Absent when there are none, and from nodes that predate
-    /// it.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub user_cues_on_beat: usize,
+    /// lattice indices (ADR-059 §3). Always given by a node that counts them, zero included;
+    /// absent (unknown, never zero) from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_cues_on_beat: Option<usize>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -2327,11 +2327,6 @@ pub struct TrackInfo {
     /// (ADR-054 §2). Absent on the wire when there is none, and from nodes that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_hash: Option<AudioHash>,
-}
-
-/// Whether a count is zero: a count field left off the wire when there is nothing to count.
-fn is_zero(n: &usize) -> bool {
-    *n == 0
 }
 
 /// Service status information.
@@ -6373,6 +6368,24 @@ mod tests {
             "track_number":null,"disc_number":null,"added":null}"#;
         let decoded: TrackInfo = serde_json::from_str(old).unwrap();
         assert_eq!(decoded.marks, Vec::<Mark>::new());
+    }
+
+    /// A node that predates `user_cues_on_beat` sends none: unknown, not zero. A node that
+    /// counts sends its count, zero included, and it reads back as known.
+    #[test]
+    fn track_info_user_cues_on_beat_is_unknown_when_absent_and_known_when_zero() {
+        let old = r#"{"content_hash":"sha256:abc123","title":null,"artist":null,"album":null,
+            "duration":null,"bpm":null,"key":null,"blob_path":null,"cover_art_path":null,
+            "track_number":null,"disc_number":null,"added":null}"#;
+        let decoded: TrackInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(decoded.user_cues_on_beat, None);
+        for count in [0, 3] {
+            let mut info = decoded.clone();
+            info.user_cues_on_beat = Some(count);
+            let back: TrackInfo =
+                serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
+            assert_eq!(back.user_cues_on_beat, Some(count));
+        }
     }
 
     /// A node that predates `duration_ms` sends no such field: the track still

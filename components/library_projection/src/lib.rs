@@ -5171,13 +5171,27 @@ mod tests {
     #[test]
     fn the_users_cues_on_beats_are_counted_and_rekordboxs_are_not() {
         let mut log = hot_cue_log(); // one rekordbox hot cue, in ms
+                                     // a cue on a beat that is not the user's (another source wrote it): not counted
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::CueOnBeat {
+                beat: 4,
+                kind: music_facts::CueKind::Memory,
+                label: None,
+                index: None,
+                loop_beats: None,
+            },
+            4,
+            &rekordbox(),
+        ));
         assert_eq!(reloaded(&log).user_cues_on_beat(), 0);
         set_cue(&mut log, 1, 2_100).unwrap();
         set_cue(&mut log, 2, 3_100).unwrap();
         let track = reloaded(&log);
         assert_eq!(track.user_cues_on_beat(), 2);
         let info = track_info(&track, &AlbumCovers::build(std::slice::from_ref(&track)));
-        assert_eq!(info.user_cues_on_beat, 2);
+        // measured, so known even when zero
+        assert_eq!(info.user_cues_on_beat, Some(2));
     }
 
     #[test]

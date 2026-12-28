@@ -1098,7 +1098,8 @@ pub fn grid_report_tsv(rows: &[rekordbox_import_report::GridRow]) -> String {
             if row.user_grid { "yes" } else { "no" },
             row.cues_on_beat,
             row.cue_shift_ms,
-            row.user_cues_on_beat,
+            row.user_cues_on_beat
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string()),
             cell(row.note.as_deref().unwrap_or_default())
         ));
     }

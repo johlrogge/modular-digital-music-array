@@ -178,7 +178,7 @@ pub(crate) fn row(
         cues_on_beat: cues.len(),
         cue_shift_ms,
         beat_base_shift: beat_base_shift(verdict, existing, new.as_ref()),
-        user_cues_on_beat: existing.map_or(0, |t| t.user_cues_on_beat),
+        user_cues_on_beat: existing.and_then(|t| t.user_cues_on_beat),
         note: match choice {
             GridChoice::Write { copies, .. } => copies.note(),
             _ => None,
@@ -609,7 +609,7 @@ mod tests {
                 beats_per_bar: 4
             })
         );
-        assert_eq!(row.user_cues_on_beat, 2);
+        assert_eq!(row.user_cues_on_beat, Some(2));
         // read-only: the dry run measures, nothing moves
         assert_eq!(lib.write_count(), 0);
     }
@@ -623,7 +623,7 @@ mod tests {
         let row = &report.grid_rows[0];
         assert_eq!(row.verdict, GridVerdict::FinerPrecision);
         assert_eq!(row.beat_base_shift.map(|s| s.beats), Some(0));
-        assert_eq!(row.user_cues_on_beat, 0);
+        assert_eq!(row.user_cues_on_beat, Some(0), "counted, and none");
         // a grid the stick's is not: no shift is measured
         let lib = FakeLibrary::new();
         let other = BeatGrid {
@@ -635,5 +635,27 @@ mod tests {
         let row = &report.grid_rows[0];
         assert_eq!(row.verdict, GridVerdict::Differs);
         assert_eq!(row.beat_base_shift, None);
+    }
+
+    /// A library that predates the count (or a gateway that drops it) says nothing of the
+    /// user's cues on beats: the row says unknown, never zero.
+    #[test]
+    fn a_library_that_does_not_count_the_users_cues_leaves_them_unknown() {
+        let (track, _) = understanding();
+        let mut existing = library_ipc_client::TrackInfo::new(hash('d'));
+        existing.rekordbox_beat_grid = Some(legacy());
+        existing.beat_grid = Some(legacy());
+        assert_eq!(existing.user_cues_on_beat, None);
+        let choice = crate::report::choose_grid(&[&track]);
+
+        let row = row(
+            &crate::track_ref(&track),
+            GridVerdict::FinerPrecision,
+            Some(&existing),
+            &choice,
+        );
+
+        assert_eq!(row.beat_base_shift.map(|s| s.beats), Some(0));
+        assert_eq!(row.user_cues_on_beat, None);
     }
 }
