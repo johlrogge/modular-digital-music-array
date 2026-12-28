@@ -1,6 +1,6 @@
 ---
-status: doing
-needs: [260, 261, utsikt#12]
+status: open
+needs: [260, 261, utsikt#12, 250]
 roadmap: console-utsikt
 ---
 
@@ -19,3 +19,5 @@ Done when no page builds its DOM with `core.js` `h()`, and `core.js` has no view
 ## Plan for the rest (2026-12-27, Joakim, Ludwig 1421)
 
 A console page is a stack of utsikt roots (ADR-073, Proposed). Slices S5.0 (root lifecycle, `pageRoots.ts`), S5.1 (home), S5.2 (library grids, bulk bar, artist's album grid, rail playlists), S5.3a/b (narrowing bar, filters sheet), S5.4 (collection headers), S5.5 (Find duplicates), S5.6 (Recordings, after #237 if that is soon), S5.7 (plugin nav), S5.8 (heads, toast, text asks, router, core.js trim), S5.9 (workbench frame, then the deck and overview strip on utsikt canvas hooks), S2 (the editor as an App, after #250's must-haves and the canvas hooks), S5.10 (h only in host.js). Decided: S4 (plugin pages, keymap, `host.ui`) leaves this issue for #243; host v1's `h` stays in host.js for plugins; the template-painted shell is #287. The design: `docs/design/262-rest-of-console.md`. The build log: `docs/design/262-log.md`.
+
+Where it stands (2026-12-28): every page is on utsikt except the editor. S2 (the editor as an utsikt App) waits for #250's first usable release (D4); S5.10 (h into host.js, the structural test) waits for S2, since the editor, timeline and overview are the last hand-built DOM.

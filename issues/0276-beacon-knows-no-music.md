@@ -1,5 +1,5 @@
 ---
-status: doing
+status: open
 roadmap: onboarding
 ---
 
@@ -82,3 +82,5 @@ S2 merged (2026-12-25, develop 2eeaf642). For S4 to check on a card, from the re
 ## Checked on stage2 (2026-12-27, Joakim, Ludwig message 1419)
 
 Joakim checked #276 on stage2. The work stays on `feature/beacon-profiles` until the UI revamp's release reaches production (1081), then comes back into develop for a release of its own.
+
+Where it stands (2026-12-28): checked on stage2 (1419) and held by Joakim's 1081 until the UI revamp's release is on production. That release is 0.68.1 (0.68.0 never built). Once production runs 0.68.1, `feature/beacon-profiles` comes back into develop (reverting the reverts, then S3/S4) for a release of its own; the coordinator does that merge.

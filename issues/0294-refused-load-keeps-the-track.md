@@ -12,3 +12,5 @@ Expected: the engine opens and probes the new file first, and stops the current 
 Done when a refused load (a missing file) leaves the current track audible without a gap, shown by a headless engine test and by the playback log on stage2.
 
 Simplify (Joakim, 2026-12-28): load the new track before stopping the playing one, and nothing else. The engine moves every step that can fail ahead of the cut, so an error always means nothing changed; playback's reload fallback and its question to the source (from #293) go. Cost accepted: an old mdma-audio with a new playback would leave silence on a refused load, which only a hand deploy can produce (Update all ships them together).
+
+Decided (Joakim, Ludwig 1540): no reload after a seek or play that fails after a good load — "can a failed play have anything to do with the loaded file? Chances are the previous track will also fail. Sometimes we just have to give up." The error is returned and nothing is reloaded.
