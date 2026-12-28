@@ -170,6 +170,19 @@ Deno.test("a drag captures the pointer and scrubs from the view's centre as the 
   assertEquals([held, scrubbed, picked], [1, [4_000, 12_000], []]);
 });
 
+Deno.test("a right or middle button grabs nothing: the pointer is not captured and nothing scrubs", async () => {
+  const { canvas, scrubbed } = zoomed(SPEC, 1);
+  await sized(canvas(), 200, 60);
+  canvas().pointer("pointerdown", { clientX: 100, button: 2, buttons: 2 });
+  canvas().pointer("pointermove", { clientX: 150, buttons: 2 });
+  const held = canvas().captured;
+  canvas().pointer("pointerup", { clientX: 150, button: 2, buttons: 0 });
+  canvas().pointer("pointerdown", { clientX: 100, button: 1, buttons: 4 });
+  canvas().pointer("pointermove", { clientX: 150, buttons: 4 });
+  await settle();
+  assertEquals([held, canvas().captured, scrubbed], [null, null, []]);
+});
+
 Deno.test("a click picks the time under it, and the cursor is drawn there once the editor paints it", async () => {
   const { zv, canvas, picked } = zoomed(SPEC, 2);
   await sized(canvas(), 200, 60);
@@ -191,10 +204,28 @@ Deno.test("the wheel scrolls from the view's centre, adding up from where it got
   const taken = doc.dispatch(canvas(), "wheel", wheel(50)).defaultPrevented;
   doc.dispatch(canvas(), "wheel", wheel(0, { deltaX: 50 })); // the editor has not painted the scrub yet: it adds up
   await time.pass(WHEEL_IDLE_MS);
-  doc.dispatch(el, "wheel", wheel(-1, { deltaMode: 1 })); // quiet since: from the view's centre again; a line is 16 px
+  doc.dispatch(canvas(), "wheel", wheel(-1, { deltaMode: 1 })); // quiet since: from the view's centre again; a line is 16 px
   const pinch = doc.dispatch(canvas(), "wheel", wheel(50, { ctrlKey: true })).defaultPrevented;
   await settle();
   assertEquals([taken, pinch, scrubbed], [true, false, [12_000, 16_000, 6_720]]);
+});
+
+Deno.test("a wheel before the view has a size is left to the page", () => {
+  const { canvas, scrubbed } = zoomed(SPEC, 1);
+  assertEquals([canvas().wheel({ deltaY: 50 }).defaultPrevented, scrubbed], [false, []]);
+});
+
+Deno.test("a pointerdown ends a wheel gesture: the next wheel scrolls from the view's centre again, and no idle is left waiting", async () => {
+  const { canvas, scrubbed, time } = zoomed(SPEC, 1);
+  await sized(canvas(), 200, 60);
+  canvas().wheel({ deltaY: 50 });
+  const waiting = time.waiting();
+  canvas().pointer("pointerdown", { clientX: 100 });
+  canvas().pointer("pointerup", { clientX: 100 });
+  const after = time.waiting();
+  canvas().wheel({ deltaY: 50 });
+  await settle();
+  assertEquals([waiting, after, scrubbed], [1, 0, [12_000, 12_000]]);
 });
 
 Deno.test("the view is drawn where a wheel gesture has the cursor until it goes idle, then where the editor painted it", async () => {
@@ -248,7 +279,7 @@ Deno.test("a page that fails is told; stopped, the view draws nothing, a late pa
   await answered(asked.at(-1)!, "LATE");
   zv.paint({ ...VIEW, cursorMs: 0 });
   doc.tick();
-  const wheeled = doc.dispatch(el, "wheel", wheel(50)).defaultPrevented;
+  const wheeled = el.wheel({ deltaY: 50 }).defaultPrevented; // over where the view was: its canvas is gone
   assertEquals([told, again, el.children.length, asked.length, only(c, "drawImage"), wheeled, scrubbed], [1, 2, 0, 2, [], false, []]);
 });
 

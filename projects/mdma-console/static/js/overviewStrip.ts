@@ -12,16 +12,14 @@
 // the plain bar's fill are elements over it, placed by custom properties.
 import type { Step } from "./ui/app.js";
 import { paint, type Size, type View, viewsOf } from "./ui/view.js";
-import { mountRoot, type Root, type RootWorld } from "./pageRoots.js";
 import { pageWorld } from "./pageFrames.js";
 import { h } from "./core.js";
-import { debounce } from "./flow.js";
-import type { Env } from "./poll.js";
 import { prepareSurface } from "./waveform.js";
 import { chosenProfile, CUE_COLOUR, cueOnTop, cueText, devicePx, fracOf, isLoop, LOOP_FILL, paintFrame } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
-// The spectrum's hold is overview.js's, shared with the editor's zoomed view (zoomedView.ts).
-import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
+import { makeSurface } from "./overview.js";
+// The settling, the stretch and the spectrum's hold are shared with the editor's zoomed view (zoomedView.ts).
+import { settles, stretch, waveformRoot, type WaveformWorld } from "./waveformRoot.js";
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
@@ -98,7 +96,7 @@ export function stripUpdate(s: StripState, a: StripAction): Step<StripState, Str
     }
     case "sized":
       if (s.size && a.size.width === s.size.width && a.size.height === s.size.height) return { state: s, effects: [] };
-      return render({ ...s, size: a.size }, s.size !== null && s.size.width > 0);
+      return render({ ...s, size: a.size }, settles(s.size));
     case "profile":
       return a.profile === s.profile ? { state: s, effects: [] } : render({ ...s, profile: a.profile }, false);
     case "rendered":
@@ -126,8 +124,7 @@ type PictureDraw = (g: CanvasRenderingContext2D, p: Picture | null, size: Size) 
  */
 export const pictureDraw = (ratio: () => number): PictureDraw => (g, p, size) => {
   if (!p) return;
-  const r = ratio();
-  g.setTransform(devicePx(size.width, r) / p.w, 0, 0, devicePx(size.height, r) / p.h, 0, 0);
+  stretch(g, size, ratio(), p.w, p.h);
   paintFrame(g, p.surface, p.w, p.h, p.played);
 };
 
@@ -138,6 +135,8 @@ export interface StripMarks {
   readonly cues: readonly { readonly at: number; readonly end?: number; readonly kind: string; readonly text: string; readonly top: boolean }[];
   readonly title: string;
   readonly waveform: boolean;
+  /** Whether the wheel scrolls it (the editor's strip, on a track with a duration); else the page scrolls. */
+  readonly scrolls: boolean;
 }
 
 const v = viewsOf<StripAction>();
@@ -155,7 +154,13 @@ export const stripView = (marks: StripMarks, draw: PictureDraw) => (s: StripStat
           const r = e.currentTarget.getBoundingClientRect();
           return r.width ? { type: "pick", frac: fracOf(e.clientX - r.left, r.width), alt: e.altKey } : null;
         },
+        // Ctrl+wheel (a pinch) is left to bubble: the editor zooms with it.
+        wheel: (e) => {
+          const width = e.currentTarget.getBoundingClientRect().width;
+          return marks.scrolls && width && !e.ctrlKey ? { type: "wheel", px: wheelPx(e, width), width } : null;
+        },
       },
+      owns: marks.scrolls ? ["wheel"] : [],
     },
     marks.waveform
       ? v("canvas", { class: "tl-canvas", paint: paint(draw, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
@@ -176,9 +181,8 @@ export const stripView = (marks: StripMarks, draw: PictureDraw) => (s: StripStat
 ];
 
 /** What a strip needs from around it; tests give their own frames, renders and timers. */
-export interface StripWorld extends RootWorld {
+export interface StripWorld extends WaveformWorld {
   readonly prepare: (url: string, profile: Profile, w: number, h: number) => Promise<{ surface: CanvasImageSource } | null>;
-  readonly env?: Env;
 }
 
 const browserStrip = (): StripWorld => ({
@@ -220,59 +224,40 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
     cues: o.cues.map((c) => ({ at: fracOf(c.at_ms, span), ...(isLoop(c) ? { end: fracOf(c.end_ms, span) } : {}), kind: c.kind, text: cueText(c), top: cueOnTop(c) })),
     title: o.title,
     waveform: !!meta,
+    scrolls: !!o.onScroll && span > 0,
   };
-  let root: Root<StripAction> | null = null;
-  let stopped = false;
-  let release = () => {}; // the spectrum's hold, from start()
-  /** The device pixel ratio, as the renderer reads it for the canvas. */
-  const ratio = () => (world.doc.viewport ?? window).devicePixelRatio || 1;
+  const root = waveformRoot<StripState, StripAction, StripEffect>(el, world, meta ? meta.url! : null);
+  const { ratio } = root;
   const draw = pictureDraw(ratio);
-  const later = debounce((e: StripEffect & { type: "render" }, act: (a: StripAction) => void) => renderNow(e, act), RESIZE_MS, world.env);
   const renderNow = (e: StripEffect & { type: "render" }, act: (a: StripAction) => void) => {
     const r = ratio();
     const [w, hh] = [devicePx(e.size.width, r), devicePx(e.size.height, r)];
     world.prepare(meta!.url!, e.profile, w, hh).then(
       (done) => done && act({ type: "rendered", asked: e.asked, surface: done.surface, w, h: hh }),
       // A tile failed (not kept, so the next draw asks again): say so instead of an empty strip.
-      (err) => !stopped && o.onFail(err),
+      (err) => !root.stopped() && o.onFail(err),
     );
-  };
-  const onWheel = (e: WheelEvent) => {
-    const width = el.querySelector(".tl-bar")?.getBoundingClientRect().width ?? 0;
-    if (e.ctrlKey || stopped || !root || !width || !o.span()) return;
-    e.preventDefault();
-    root.dispatch({ type: "wheel", px: wheelPx(e, width), width });
   };
   const run = (e: StripEffect, act: (a: StripAction) => void) => {
     if (e.type === "pick") {
       if (o.span()) o.onPick(e.frac, { altKey: e.alt });
     } else if (e.type === "scroll") o.onScroll?.(e.frac * o.span());
-    else if (e.settle) later(e, act);
-    else renderNow(e, act);
+    else root.settle(e.settle, () => renderNow(e, act));
   };
   return {
     el,
     start() {
-      release = holdSpectrum(meta ? meta.url! : null); // other tracks' spectra do not evict it while it is on screen
-      root = mountRoot(el, { init: { state: stripInitial(profile), effects: [] }, update: stripUpdate, view: stripView(marks, draw) }, world, run);
-      // utsikt's views take no wheel, so the strip hears it on its own element. Ctrl+wheel (a pinch) is left to bubble: the editor zooms with it.
-      if (o.onScroll) el.addEventListener("wheel", onWheel, { passive: false });
+      root.start({ init: { state: stripInitial(profile), effects: [] }, update: stripUpdate, view: stripView(marks, draw) }, run);
     },
     paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null, selected: { fromMs: number; toMs: number } | null = null) {
       const frac = (fromMs: number, toMs: number) => ({ from: fracOf(fromMs, o.span()), to: fracOf(toMs, o.span()) });
-      root?.dispatch({ type: "at", head, played, window: visible && frac(visible.from_ms, visible.to_ms), selection: selected && frac(selected.fromMs, selected.toMs) });
+      root.dispatch({ type: "at", head, played, window: visible && frac(visible.from_ms, visible.to_ms), selection: selected && frac(selected.fromMs, selected.toMs) });
     },
     setProfile(p: Profile) {
       profile = p;
-      root?.dispatch({ type: "profile", profile: p });
+      root.dispatch({ type: "profile", profile: p });
     },
     profile: () => profile,
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      later.cancel();
-      release();
-      root?.stop();
-    },
+    stop: root.stop,
   };
 }

@@ -462,10 +462,12 @@ test("E on a row opens the beat grid editor; a hot cue set there is in the deck 
   await drawn();
   const editor = doc.body.querySelector(".editor");
   assertEquals([editor?.getAttribute("aria-label"), pins()], ["Beat grid editor: Alpha", 7]);
+  const zoomed = editor!.querySelector(".ed-canvas");
   windowKey("m");
   windowKey("h"); // hot cue H (pad 8) on the cursor's beat
   await drawn();
   assertEquals(node.posts().map((s) => [s.path, (s.body as { slot: number }).slot]), [["/api/tracks/" + encodeURIComponent(A) + "/cue", 7]]);
+  assertEquals([!!zoomed, editor!.querySelector(".ed-canvas") === zoomed], [true, true]); // the edit kept the zoomed view: no blank frame
   editor!.querySelector(".ed-head .btn")!.click();
   await drawn();
   assertEquals([doc.body.querySelector(".editor"), timelines().length, pins()], [null, 1, 8]);

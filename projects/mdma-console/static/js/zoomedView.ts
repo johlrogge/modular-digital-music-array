@@ -13,13 +13,12 @@
 // selection --ed-selection, read once when the view starts. The cue colours are waveformDraw.js CUE_COLOUR.
 import type { Step } from "./ui/app.js";
 import { paint, type Size, type View, viewsOf } from "./ui/view.js";
-import { mountRoot, type Root, type RootWorld } from "./pageRoots.js";
 import { pageWorld } from "./pageFrames.js";
 import { h } from "./core.js";
 import { debounce } from "./flow.js";
-import type { Env } from "./poll.js";
 import { gridLines, grabStep, msAt, NO_GRAB, NO_WHEEL, neighbourPages, sceneOf, WHEEL_IDLE_MS, wheelStep, windowOf } from "./editorLogic.js";
-import { holdSpectrum, makeSurface, RESIZE_MS } from "./overview.js";
+import { makeSurface } from "./overview.js";
+import { settles, stretch, waveformRoot, type WaveformWorld } from "./waveformRoot.js";
 import type { Spec } from "./overviewStrip.js";
 import { preparePage } from "./waveform.js";
 import { devicePx, paintScroll } from "./waveformDraw.js";
@@ -183,7 +182,7 @@ export function zoomUpdate(s: ZoomState, a: ZoomAction): Step<ZoomState, ZoomEff
       if (s.seen && a.size.width === s.seen.width && a.size.height === s.seen.height) return none(s);
       const state = { ...s, seen: a.size };
       if (!a.size.width || !a.size.height) return none(state); // no room yet
-      return { state, effects: [{ type: "settle", size: a.size, wait: s.size !== null }] };
+      return { state, effects: [{ type: "settle", size: a.size, wait: settles(s.seen) }] };
     }
     case "settled": {
       const size = { width: devicePx(a.size.width, a.dpr), height: devicePx(a.size.height, a.dpr), dpr: a.dpr };
@@ -244,9 +243,8 @@ export interface Colours {
  */
 export const frameDraw = (colours: Colours, ratio: () => number) => (g: CanvasRenderingContext2D, f: ZoomFrame | null, css: Size) => {
   if (!f) return;
-  const r = ratio();
   const { size, scene } = f;
-  g.setTransform(devicePx(css.width, r) / size.width, 0, 0, devicePx(css.height, r) / size.height, 0, 0);
+  stretch(g, css, ratio(), size.width, size.height);
   paintScroll(g, {
     width: size.width,
     height: size.height,
@@ -264,30 +262,35 @@ export const frameDraw = (colours: Colours, ratio: () => number) => (g: CanvasRe
 
 const v = viewsOf<ZoomAction>();
 
-/** The canvas: it paints the frame, tells its size, and hears the pointer (captured while it is down) and the click. */
+/**
+ * The canvas: it paints the frame, tells its size, and hears the pointer (the left button's, captured while it is down),
+ * the click and the wheel: owned once there is something to scroll, else the page scrolls. Ctrl+wheel (a pinch) is
+ * left to bubble: the editor zooms with it.
+ */
 export const zoomView = (draw: ReturnType<typeof frameDraw>) => (s: ZoomState): View<ZoomAction>[] => [
   v("canvas", {
     class: "ed-canvas",
     paint: paint(draw, s.frame),
     watch: { resized: (size) => ({ type: "sized", size }) },
     capture: "pointer",
+    owns: ["wheel"],
     on: {
       pointerdown: (e) => (e.button === 0 ? { type: "down", x: e.clientX } : null),
-      pointermove: (e) => ({ type: "move", x: e.clientX }),
+      pointermove: (e) => (e.buttons & 1 ? { type: "move", x: e.clientX } : null),
       pointerup: () => ({ type: "up" }),
       pointercancel: () => ({ type: "cancel" }),
       click: (e) => {
         const r = e.currentTarget.getBoundingClientRect();
         return { type: "click", frac: r.width ? (e.clientX - r.left) / r.width : null };
       },
+      wheel: (e) => (e.ctrlKey || !s.seen?.width || !s.durationMs ? null : { type: "wheel", deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode }),
     },
   }),
 ];
 
 /** What the view needs from around it; tests give their own frames, pages and timers. */
-export interface ZoomWorld extends RootWorld {
+export interface ZoomWorld extends WaveformWorld {
   readonly prepare: (url: string, profile: Profile, w: number, h: number, startSec: number, endSec: number) => Promise<{ surface: CanvasImageSource } | null>;
-  readonly env?: Env;
 }
 
 const browserZoom = (): ZoomWorld => ({
@@ -320,17 +323,13 @@ export interface ZoomOptions {
 export function zoomedView(o: ZoomOptions, world: ZoomWorld = browserZoom()) {
   const el = h("div", { class: "ed-scroll", title: "Click to move the cursor, drag to scrub" }) as HTMLElement;
   const url = o.spec.meta ? o.spec.url ?? null : null;
-  let root: Root<ZoomAction> | null = null;
-  let stopped = false;
-  let release = () => {}; // the spectrum's hold, from start()
-  const ratio = () => (world.doc.viewport ?? window).devicePixelRatio || 1;
-  const settled = (size: Size, act: (a: ZoomAction) => void) => act({ type: "settled", size, dpr: ratio() });
-  const later = debounce(settled, RESIZE_MS, world.env);
+  const root = waveformRoot<ZoomState, ZoomAction, ZoomEffect>(el, world, url);
+  const { ratio } = root;
   const idle = debounce((act: (a: ZoomAction) => void) => act({ type: "idle" }), WHEEL_IDLE_MS, world.env);
   const run = (e: ZoomEffect, act: (a: ZoomAction) => void) => {
     switch (e.type) {
       case "settle":
-        return e.wait ? later(e.size, act) : settled(e.size, act);
+        return root.settle(e.wait, () => act({ type: "settled", size: e.size, dpr: ratio() }));
       case "prepare":
         return void world.prepare(e.url, e.profile, e.width, e.height, e.startSec, e.endSec).then(
           (done) => act({ type: "page", key: e.key, surface: done ? done.surface : null }),
@@ -341,48 +340,35 @@ export function zoomedView(o: ZoomOptions, world: ZoomWorld = browserZoom()) {
       case "pick":
         return o.onPick(e.ms);
       case "fail":
-        return void (!stopped && el.isConnected && o.onFail(e.error));
+        return void (!root.stopped() && el.isConnected && o.onFail(e.error));
       case "idle":
         return idle(act);
       case "quiet":
         return idle.cancel();
     }
   };
-  // utsikt's views take no wheel, so the view hears it on its own element. Ctrl+wheel (a pinch) is left to bubble: the editor zooms with it.
-  const onWheel = (e: WheelEvent) => {
-    if (e.ctrlKey || !root) return;
-    e.preventDefault();
-    root.dispatch({ type: "wheel", deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode });
-  };
   return {
     el,
     start() {
-      release = holdSpectrum(url); // other tracks' spectra do not evict it while it is on screen
       const css = getComputedStyle(el);
       const colour = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
       const colours = { cursor: colour("--ed-cursor", "#00e5ff"), playhead: colour("--ed-playhead", "#ff9100"), beatOne: colour("--ed-beat-one", "#c06bff"), selection: colour("--ed-selection", "rgba(0,229,255,0.22)") };
       const init = zoomInitial({ data: o.data, url, profile: o.profile, view: o.view, durationMs: o.span() || 0 });
-      root = mountRoot(el, { init: { state: init, effects: [] }, update: zoomUpdate, view: zoomView(frameDraw(colours, ratio)) }, world, run);
-      el.addEventListener("wheel", onWheel, { passive: false });
+      root.start({ init: { state: init, effects: [] }, update: zoomUpdate, view: zoomView(frameDraw(colours, ratio)) }, run);
     },
     paint(view: ZoomView) {
-      root?.dispatch({ type: "view", view });
+      root.dispatch({ type: "view", view });
     },
     /** Draw with another profile: the page keys carry the profile id, so the old one's pages are let go. */
     setProfile(profile: Profile) {
-      root?.dispatch({ type: "profile", profile });
+      root.dispatch({ type: "profile", profile });
     },
     setTimeline(data: Timeline) {
-      root?.dispatch({ type: "timeline", data });
+      root.dispatch({ type: "timeline", data });
     },
     stop() {
-      if (stopped) return;
-      stopped = true;
-      later.cancel();
       idle.cancel();
-      el.removeEventListener("wheel", onWheel);
-      release();
-      root?.stop();
+      root.stop();
     },
   };
 }
