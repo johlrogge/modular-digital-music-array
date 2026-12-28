@@ -8,9 +8,9 @@
 // timeouts that run once their time has come, so a settle's 5 s is 500 frames.
 //
 // The page's event stream is the console's own (core.js startSync) over a stream the test speaks
-// for, as the gate wraps it. On a node it carries no Facts event after a mark today (the console's
-// bridge dials playback's events.sock; ACID's events are relayed on the gateway's): the fake node
-// sends none unless a test says one, and then as the console relays it, an owned log's without `log`.
+// for, as the gate wraps it. On a node it carries ACID's Facts events (the console's bridge dials the
+// gateway's publisher since #285): the fake node sends none unless a test says one, and then as the
+// console relays it, an owned log's without `log`.
 //
 // A mark is the console's own actions.mark over POST /api/marks, timed from its answer, which the
 // page applies in place (the row's heart); settle reads that heart and waits for a reload only when a

@@ -19,6 +19,7 @@ use library_ipc_client::{
 use media_protocol::{AudioSinkInfo, ResponseData};
 use nng::options::Options;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
@@ -41,6 +42,10 @@ use packages::{AvailableUpdate, InstalledPackage};
 // =============================================================================
 // CLI
 // =============================================================================
+
+/// The gateway's event publisher on the node itself: the one that carries playback's and ACID's
+/// events (playback's own events.sock has no ACID event, #285).
+const GATEWAY_EVENTS: &str = "tcp://127.0.0.1:5556";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -69,8 +74,8 @@ struct Args {
     #[arg(long, default_value = "bandcamp")]
     source_name: SourceName,
 
-    /// Event socket address for SSE bridge
-    #[arg(long, default_value = "tcp://mdma-909.local:5556")]
+    /// The gateway's event publisher, which the SSE bridge subscribes to (playback and ACID)
+    #[arg(long, default_value = GATEWAY_EVENTS)]
     event_socket: String,
 
     /// Root path of the music library on the filesystem
@@ -966,58 +971,89 @@ fn relay_json(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// What the page's event stream says when the bridge joined its publisher again (a gateway
+/// restart): events published in the gap are lost, so the page fetches the player and the
+/// catalogue again (core.js `handleServerEvent`).
+const RESYNC_EVENT: &str = r#"{"type":"Resync"}"#;
+
+/// A subscription to playback's and ACID's topics on the publisher at `address`. On a node that
+/// is the gateway's ([`GATEWAY_EVENTS`]), the one publisher that carries both: playback's own
+/// `events.sock` has no ACID event, so a page fed from it never hears a Facts event.
+///
+/// nng dials again by itself when the publisher goes away; every join after the bridge's
+/// first is logged and tells the pages to resync ([`RESYNC_EVENT`]) over `event_tx`.
+/// `joined_before` is the bridge's, shared by every socket it builds: a new socket's first
+/// join after an earlier one's is a re-join too, with its own gap.
+fn subscribe_events(
+    address: &str,
+    event_tx: broadcast::Sender<String>,
+    joined_before: Arc<AtomicBool>,
+) -> Result<nng::Socket> {
+    use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
+    use nng::options::protocol::pubsub::Subscribe;
+    let sub = nng::Socket::new(nng::Protocol::Sub0)?;
+    sub.set_opt::<Subscribe>(TOPIC_PLAYBACK.as_bytes().to_vec())?;
+    sub.set_opt::<Subscribe>(TOPIC_ACID.as_bytes().to_vec())?;
+    let publisher = address.to_string();
+    sub.pipe_notify(move |_, event| {
+        if event == nng::PipeEvent::AddPost && joined_before.swap(true, Ordering::SeqCst) {
+            tracing::info!(
+                address = %publisher,
+                pages = event_tx.receiver_count(),
+                "Event bridge joined its publisher again; telling the pages to resync"
+            );
+            // No page open means nobody to tell, which is no fault.
+            let _ = event_tx.send(RESYNC_EVENT.to_string());
+        }
+    })?;
+    sub.dial(&nng_transport::resolve_tcp_hostname(address)?)?;
+    Ok(sub)
+}
+
+/// Hands every event `sub` hears to the page's event stream (`event_tx`) until it can hear no
+/// more, and returns why. Each ACID event is logged at debug level: what shows the Facts path ran.
+fn forward_events(sub: &nng::Socket, event_tx: &broadcast::Sender<String>) -> nng::Error {
+    let acid = event_protocol::TOPIC_ACID.as_bytes();
+    loop {
+        let msg = match sub.recv() {
+            Ok(msg) => msg,
+            Err(e) => return e,
+        };
+        let Some(json) = relay_json(msg.as_slice()) else {
+            continue;
+        };
+        if msg.as_slice().starts_with(acid) {
+            tracing::debug!(
+                event = %json,
+                pages = event_tx.receiver_count(),
+                "Event bridge forwarded an ACID event"
+            );
+        }
+        // No page open means nobody to tell, which is no fault.
+        let _ = event_tx.send(json);
+    }
+}
+
 fn spawn_event_bridge(event_socket: String, event_tx: broadcast::Sender<String>) {
     use event_protocol::{TOPIC_ACID, TOPIC_PLAYBACK};
-    std::thread::spawn(move || {
-        let sub = match nng::Socket::new(nng::Protocol::Sub0) {
-            Ok(s) => s,
+    let joined_before = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || loop {
+        let sub = match subscribe_events(&event_socket, event_tx.clone(), joined_before.clone()) {
+            Ok(sub) => sub,
             Err(e) => {
-                tracing::error!(error = %e, "SSE: failed to create Sub0 socket");
-                return;
-            }
-        };
-        if let Err(e) = sub.set_opt::<nng::options::protocol::pubsub::Subscribe>(
-            TOPIC_PLAYBACK.as_bytes().to_vec(),
-        ) {
-            tracing::error!(error = %e, "SSE: subscribe (playback) failed");
-            return;
-        }
-        if let Err(e) =
-            sub.set_opt::<nng::options::protocol::pubsub::Subscribe>(TOPIC_ACID.as_bytes().to_vec())
-        {
-            tracing::error!(error = %e, "SSE: subscribe (acid/) failed");
-            return;
-        }
-        loop {
-            let resolved = match nng_transport::resolve_tcp_hostname(&event_socket) {
-                Ok(a) => a,
-                Err(e) => {
-                    tracing::error!(error = %e, addr = %event_socket, "SSE: resolve failed, retrying in 5s");
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    continue;
-                }
-            };
-            if let Err(e) = sub.dial(&resolved) {
-                tracing::error!(addr = %resolved, error = %e, "SSE: dial failed, retrying in 5s");
+                tracing::error!(error = %e, addr = %event_socket, "SSE: subscribe failed, retrying in 5s");
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 continue;
             }
-            tracing::info!(address = %event_socket, "Event bridge connected");
-            loop {
-                match sub.recv() {
-                    Ok(msg) => {
-                        if let Some(json) = relay_json(msg.as_slice()) {
-                            let _ = event_tx.send(json);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "SSE recv error, reconnecting in 5s");
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        break;
-                    }
-                }
-            }
-        }
+        };
+        tracing::info!(
+            address = %event_socket,
+            topics = %format!("{TOPIC_PLAYBACK} {TOPIC_ACID}"),
+            "Event bridge subscribed"
+        );
+        let e = forward_events(&sub, &event_tx);
+        tracing::warn!(error = %e, "SSE recv error, reconnecting in 5s");
+        std::thread::sleep(std::time::Duration::from_secs(5));
     });
 }
 
@@ -1943,6 +1979,196 @@ mod tests {
             None,
             "a newer playback's event is not relayed"
         );
+    }
+
+    /// The SSE stream of `app`'s `/player/events`, as the text of each event in turn.
+    async fn page_events(app: Router) -> impl futures::Stream<Item = String> {
+        use futures::StreamExt;
+        let res = crate::test_support::send_get(app, "/player/events", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        res.into_body()
+            .into_data_stream()
+            .map(|frame| String::from_utf8(frame.expect("an SSE frame").to_vec()).unwrap())
+    }
+
+    /// A publisher on an in-memory bus, a page's event stream, and the console's bridge between
+    /// them, joined: what is published now reaches the bridge.
+    struct Bridged {
+        publisher: nng::Socket,
+        /// The publisher's side of each pipe that joined it, in turn.
+        joins: std::sync::mpsc::Receiver<nng::Pipe>,
+        /// The publisher's side of the bridge's first pipe.
+        first: nng::Pipe,
+        page: std::pin::Pin<Box<dyn futures::Stream<Item = String> + Send>>,
+        bridge: nng::Socket,
+        forwarding: std::thread::JoinHandle<nng::Error>,
+        bus: String,
+        event_tx: broadcast::Sender<String>,
+        /// The bridge's, shared by every socket it builds (spawn_event_bridge).
+        joined_before: Arc<AtomicBool>,
+    }
+
+    /// A bridge socket on `bus` forwarding to `event_tx`: the socket (to close it) and its thread.
+    fn bridge_on(
+        bus: &str,
+        event_tx: &broadcast::Sender<String>,
+        joined_before: &Arc<AtomicBool>,
+    ) -> (nng::Socket, std::thread::JoinHandle<nng::Error>) {
+        let sub = subscribe_events(bus, event_tx.clone(), joined_before.clone())
+            .expect("the bridge subscribes");
+        let bridge = sub.clone();
+        let event_tx = event_tx.clone();
+        (
+            bridge,
+            std::thread::spawn(move || forward_events(&sub, &event_tx)),
+        )
+    }
+
+    impl Bridged {
+        async fn new() -> Self {
+            use futures::StreamExt;
+            let bus = nng_transport::unique_inproc("console-events");
+            let publisher = nng::Socket::new(nng::Protocol::Pub0).unwrap();
+            // The publisher sends only to the pipes it has: wait for the bridge's before publishing.
+            let (joined, joins) = std::sync::mpsc::channel();
+            publisher
+                .pipe_notify(move |pipe, event| {
+                    if event == nng::PipeEvent::AddPost {
+                        let _ = joined.send(pipe);
+                    }
+                })
+                .unwrap();
+            publisher.listen(&bus).unwrap();
+            let state = crate::test_support::test_state("ipc:///nonexistent/gateway.sock");
+            let mut page: std::pin::Pin<Box<dyn futures::Stream<Item = String> + Send>> =
+                Box::pin(page_events(app(state.clone())).await);
+            assert_eq!(
+                page.next().await.unwrap(),
+                "data: {\"type\":\"Connected\"}\n\n"
+            );
+            let event_tx = state.event_tx.clone();
+            let joined_before = Arc::new(AtomicBool::new(false));
+            let (bridge, forwarding) = bridge_on(&bus, &event_tx, &joined_before);
+            let first = next_join(&joins);
+            Bridged {
+                publisher,
+                joins,
+                first,
+                page,
+                bridge,
+                forwarding,
+                bus,
+                event_tx,
+                joined_before,
+            }
+        }
+
+        /// The bridge's socket stops, and the bridge builds a new one, as spawn_event_bridge does
+        /// after an error; returns once the new one joined the publisher.
+        fn rebuild(&mut self) {
+            self.bridge.close();
+            let (bridge, forwarding) = bridge_on(&self.bus, &self.event_tx, &self.joined_before);
+            self.bridge = bridge;
+            let old = std::mem::replace(&mut self.forwarding, forwarding);
+            assert_eq!(old.join().unwrap(), nng::Error::Closed);
+            next_join(&self.joins);
+        }
+
+        fn publish_facts(&self, json: &str) {
+            self.publisher
+                .send(nng::Message::from(&acid_message(json)[..]))
+                .unwrap();
+        }
+
+        /// The next event the page hears.
+        async fn heard(&mut self) -> String {
+            use futures::StreamExt;
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.page.next())
+                .await
+                .expect("an event reaches the page")
+                .unwrap()
+        }
+
+        fn stop(self) {
+            self.bridge.close();
+            assert_eq!(
+                self.forwarding.join().unwrap(),
+                nng::Error::Closed,
+                "says why it stopped"
+            );
+        }
+    }
+
+    /// The publisher's side of the next pipe to join it.
+    fn next_join(joins: &std::sync::mpsc::Receiver<nng::Pipe>) -> nng::Pipe {
+        joins
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the bridge's pipe joins the publisher")
+    }
+
+    /// The SSE frame of a Facts event as the console relays `json`.
+    fn facts_frame(json: &str) -> String {
+        let event = event_protocol::acid_event_from_topic_message(&acid_message(json))
+            .unwrap()
+            .1;
+        format!("data: {}\n\n", serde_json::to_string(&event).unwrap())
+    }
+
+    const FACTS: &str = r#"{"type":"FactsAsserted","entity":"e","count":2,"cursor":"line:7"}"#;
+
+    #[tokio::test]
+    async fn a_facts_event_on_the_bus_reaches_the_page_event_stream() {
+        let mut bridged = Bridged::new().await;
+        bridged.publish_facts(FACTS);
+        // The first join is no resync: the Facts event is the next thing the page hears.
+        assert_eq!(bridged.heard().await, facts_frame(FACTS));
+        bridged.stop();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_joins_its_publisher_again_tells_the_page_to_resync_once() {
+        let mut bridged = Bridged::new().await;
+        // The pipe goes, as when the gateway restarts; nng dials again by itself.
+        bridged.first.close();
+        next_join(&bridged.joins);
+        assert_eq!(bridged.heard().await, format!("data: {RESYNC_EVENT}\n\n"));
+        bridged.publish_facts(FACTS);
+        assert_eq!(
+            bridged.heard().await,
+            facts_frame(FACTS),
+            "one resync per join"
+        );
+        bridged.stop();
+    }
+
+    #[tokio::test]
+    async fn a_new_bridge_socket_after_an_error_tells_the_page_to_resync() {
+        let mut bridged = Bridged::new().await;
+        bridged.rebuild();
+        // The new socket's first join is a re-join of the bridge's: its gap is announced too.
+        assert_eq!(bridged.heard().await, format!("data: {RESYNC_EVENT}\n\n"));
+        bridged.publish_facts(FACTS);
+        assert_eq!(bridged.heard().await, facts_frame(FACTS));
+        bridged.stop();
+    }
+
+    #[test]
+    fn the_node_feeds_the_page_from_the_gateways_publisher() {
+        // Playback's own events.sock carries no ACID event (#285): the gateway's publisher has both.
+        let run =
+            include_str!("../../../void-packages/srcpkgs/mdma-console/files/mdma-console/run");
+        let command = run
+            .split("exec chpst -u mdma ")
+            .nth(1)
+            .expect("the run script starts the console as mdma");
+        let args: Vec<&str> = command
+            .split_whitespace()
+            .filter(|word| *word != "\\")
+            .collect();
+        assert_eq!(args.first(), Some(&"/usr/bin/mdma-console"));
+        let parsed = Args::try_parse_from(&args).expect("the run script's arguments parse");
+        assert_eq!(parsed.event_socket, GATEWAY_EVENTS);
+        assert_eq!(GATEWAY_EVENTS, "tcp://127.0.0.1:5556");
     }
     use pretty_assertions::assert_eq;
     use source_protocol::{
