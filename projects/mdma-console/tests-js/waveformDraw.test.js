@@ -20,6 +20,8 @@ import {
   computeNote,
   outcomeOf,
   devicePx,
+  isMemoryCue,
+  isHotCue,
 } from "../static/js/waveformDraw.js";
 import { sceneOf, scrollOf } from "../static/js/editorLogic.js";
 import { KEEP_PAGES, loadSpectrum, pageCount, preparePage, prepareSurface, forgetSpectra, releaseSpectrum, requestWaveform, retainSpectrum, surfaceCount } from "../static/js/waveform.js";
@@ -616,4 +618,11 @@ Deno.test("requestWaveform POSTs /api/tracks/<hash>/waveform", async () => {
   } finally {
     globalThis.fetch = saved;
   }
+});
+
+Deno.test("a memory cue is a memory cue or a loop without a pad (a memory loop); a hot cue and a hot loop are not", () => {
+  const cue = (kind, index) => ({ at_ms: 0, kind, label: null, index });
+  eq([cue("memory", null), cue("loop", null), cue("hot", 0), cue("loop", 2)].map(isMemoryCue), [true, true, false, false]);
+  // A hot cue is the other kind: a hot cue (even one without a pad) or a loop with a pad.
+  eq([cue("memory", null), cue("loop", null), cue("hot", 0), cue("hot", null), cue("loop", 2)].map(isHotCue), [false, false, true, true, true]);
 });

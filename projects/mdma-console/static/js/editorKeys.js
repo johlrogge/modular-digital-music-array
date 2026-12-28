@@ -7,7 +7,7 @@
 // e.key, never e.code: the keys the ADR keeps off [ ] { } \ | ~ and backtick are the ones a Swedish layout types
 // with AltGr. The keys that move are one table (KEYMAP); the help lists the same table. The keys that move the play
 // position (arrows, page keys, , . and ') are transportKeys.js's, shared with the deck; KEYMAP lists its rows.
-import { EMPTY_LOOP, selectionSpan } from "./editorLogic.js";
+import { ADOPT_KEY, EMPTY_LOOP, REVERT_KEY, selectionSpan } from "./editorLogic.js";
 import { altGr, typedKey } from "./keys.js";
 import { isModifierKey, SLOT_RANGE, slotAfter, TRANSPORT, cycleStep, transportKey } from "./transportKeys.js";
 
@@ -40,6 +40,8 @@ export const KEYMAP = [
   { keys: ["dd"], text: "Delete all your cues (hot and memory) on the cursor's beat", group: "Cues", short: "delete on beat" },
   { keys: ["dm"], text: "Delete your memory cue or memory loop on the cursor's beat (a loop's start); your hot cue there stays", group: "Cues", short: "delete memory" },
   { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue or hot loop in that slot wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
+  { keys: [ADOPT_KEY], text: "Make rekordbox's cues yours: the same cues on the same beats, now yours to delete and move, and what goes to the stick. One undo step; opening a track writes nothing", group: "Cues", short: "make yours", effect: { cueEdit: "adopt" } },
+  { keys: [REVERT_KEY], text: "Back to rekordbox's cues: drops every cue edit since they became yours (asks first; one undo step)", group: "Cues", short: "back to rekordbox", effect: "cues-revert" },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and mA to mH act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },

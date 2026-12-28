@@ -100,7 +100,15 @@ export interface ApiCue {
 export type ApiCueEdit =
   | { op: "memory"; at_ms: number; to_ms?: number; seen: ApiCue[] }
   | { op: "hot"; slot: number; at_ms: number; to_ms?: number; seen: ApiCue[] }
-  | { op: "delete"; target: "beat" | "memory" | { hot: number }; at_ms: number; seen: ApiCue[] };
+  | { op: "delete"; target: "beat" | "memory" | { hot: number }; at_ms: number; seen: ApiCue[] }
+  /** Make the cues that show yours (422 `nothing_to_adopt` or `no_grid`), or go back to rekordbox's (422 `not_adopted`); #250 C4. */
+  | { op: "adopt" | "revert"; seen: ApiCue[] };
+
+/**
+ * Whose the cues that show are (#250 C4): the import's, or the user's; `from` and `at` when the user's were adopted from
+ * rekordbox (`at_ms`: when, in ms since the Unix epoch). Every timeline, `/grid` and `/cue` reply carries it.
+ */
+export type ApiCueOwner = { by: "imported" } | { by: "user"; from?: "rekordbox"; at_ms?: number };
 
 /** Where a beat grid came from (timeline.rs ApiGridSource). */
 export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";
@@ -136,6 +144,8 @@ export interface ApiTimeline {
   duration_ms: number | null;
   cues: ApiCue[];
   grid: ApiGrid | null;
+  /** Whose the cues are; absent from a node before #250 C4. */
+  cue_owner?: ApiCueOwner;
 }
 
 /**

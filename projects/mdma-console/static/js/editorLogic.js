@@ -10,7 +10,7 @@
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
-import { cueOnTop, cueText, isHotLoop, isLoop } from "./waveformDraw.js";
+import { cueOnTop, cueText, isLoop, isMemoryCue } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
 import { slotIndex } from "./transportKeys.js";
 
@@ -295,7 +295,7 @@ export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fro
 
 
 /** The memory cues' and memory loops' times (a loop without a pad), in time order: the ones a CDJ's memory prev/next walks (hot cues and hot loops are not). @param {Cue[]} cues */
-export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory" || (c.kind === "loop" && !isHotLoop(c))).map((c) => c.at_ms).sort((a, b) => a - b);
+export const memoryCues = (cues) => cues.filter(isMemoryCue).map((c) => c.at_ms).sort((a, b) => a - b);
 
 const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phrase: "phrases_ms" });
 
@@ -530,6 +530,7 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
  * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | null}
  */
 export function editRequest(effect, { grid, cues }, cursorMs) {
+  if (effect?.cueEdit === "adopt" || effect?.cueEdit === "revert") return { path: "cue", body: { op: effect.cueEdit, seen: cues } };
   const loop = effect?.loop;
   const at = loop ? { at_ms: Math.round(loop.fromMs), to_ms: Math.round(loop.toMs), seen: cues } : { at_ms: Math.round(cursorMs), seen: cues };
   if (typeof effect?.cue === "string") return { path: "cue", body: { op: "hot", slot: slotIndex(effect.cue), ...at } };
@@ -547,19 +548,66 @@ export const changesGrid = (effect) => !!effect.grid;
 /** What a selection of no beats says when it is to be a loop (editorKeys refuses it up front; the node's 422 `empty_loop` says the same). */
 export const EMPTY_LOOP = "A loop needs at least one beat";
 
+/* ------------------------------------------------------------ whose the cues are (#250 C4) */
+
+/** The keys that make rekordbox's cues yours and go back to them (editorKeys KEYMAP; a refused delete names the first). */
+export const ADOPT_KEY = "y";
+export const REVERT_KEY = "Y";
+/** What a revert of cues that are not adopted says (up front, and as the node's 422 `not_adopted`). */
+export const NOT_ADOPTED = "These cues aren't from rekordbox: nothing to go back to";
+/** @typedef {{ cue_owner?: import("../../types/api.d.ts").ApiCueOwner, cues: readonly unknown[] }} Owned */
+/** The cues shown are the import's, and there are some: the editor offers to make them yours. @param {Owned} t */
+export const adoptable = (t) => t.cue_owner?.by === "imported" && t.cues.length > 0;
+/** The cues are yours, adopted from rekordbox: the editor offers to go back. @param {Owned} t */
+export const adopted = (t) => t.cue_owner?.by === "user" && !!t.cue_owner.from;
+const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+/** "28 Dec": the day of `atMs` in `timeZone` (undefined: the viewer's own). @param {number} atMs @param {string} [timeZone] */
+const dayText = (atMs, timeZone) => {
+  const part = (/** @type {string} */ type) => Number(new Intl.DateTimeFormat("en", { day: "numeric", month: "numeric", timeZone }).formatToParts(atMs).find((p) => p.type === type)?.value);
+  return part("day") + " " + MONTHS[part("month") - 1];
+};
+/**
+ * The readout of whose the cues are: "cues: rekordbox's", "cues: yours, from rekordbox · 28 Dec", "cues: yours"; "" without cues or an owner.
+ * The day is in `timeZone` (the page leaves it out: the viewer's own). @param {Owned} t @param {string} [timeZone]
+ */
+export function cueOwnerText(t, timeZone) {
+  const o = t.cue_owner;
+  if (!o || o.by === "imported") return adoptable(t) ? "cues: rekordbox's" : "";
+  return "cues: yours" + (o.from ? ", from " + o.from + (o.at_ms === undefined ? "" : " · " + dayText(o.at_ms, timeZone)) : "");
+}
+/**
+ * Whether a cue that shows is where the delete `effect` aimed (its slot; a cue, or a memory cue or loop, on the beat of
+ * `atMs`). The node refused it for no cue of yours there, so such a cue is someone else's: the refusal names y.
+ * @param {any} effect @param {{ grid: { beats_ms: number[] } | null, cues: readonly import("../../types/api.d.ts").ApiCue[] }} shown @param {number} atMs
+ */
+export function theirsAt(effect, { grid, cues }, atMs) {
+  if (effect?.cueEdit !== "delete") return false;
+  const t = effect.target;
+  const beat = beatAt(grid, atMs);
+  return cues.some((c) => (typeof t === "object" ? c.index === slotIndex(t.hot) : beatAt(grid, c.at_ms) === beat && (t === "beat" || isMemoryCue(c))));
+}
+/** @type {Record<string, string>} */
+const OWNER_WHAT = { adopt: "make the cues yours", revert: "go back to rekordbox's cues" };
+
 /** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+export const gridEditWhat = (effect) => (effect.cueEdit ? OWNER_WHAT[effect.cueEdit] ?? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
+ * A delete refused where a cue not yours shows (`theirs`, theirsAt) says how to make the cues yours.
  * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect the edit that was refused
+ * @param {boolean} [theirs]
  */
-export function gridRefusal(e, effect) {
+export function gridRefusal(e, effect, theirs) {
+  const hint = theirs ? `: these cues are rekordbox's; ${ADOPT_KEY} makes them yours` : "";
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
-    no_cue_here: effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here",
-    no_grid: effect.cueEdit === "delete" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
+    no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
+    nothing_to_adopt: "No rekordbox cues to make yours",
+    not_rekordbox: "These cues aren't all rekordbox's, so they can't be adopted",
+    not_adopted: NOT_ADOPTED,
+    no_grid: effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",
@@ -574,11 +622,11 @@ export function gridRefusal(e, effect) {
  * (undefined when the answer has none: nothing to redraw; null is no grid) and the cues, which follow their beats and
  * which the node resolves and sends with the grid.
  * @param {{ ok: boolean, value?: any, error?: { body?: any } | null }} sent
- * @returns {{ grid: any, cues: any[] | undefined }}
+ * @returns {{ grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined }}
  */
 export function editShown(sent) {
   const body = sent.ok ? sent.value : sent.error?.body;
-  return { grid: body?.grid, cues: body?.cues };
+  return { grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner };
 }
 
 /**

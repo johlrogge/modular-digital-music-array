@@ -19,6 +19,7 @@ import type { Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
 import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOfMode, pendingText } from "./editorKeys.js";
 import {
+  ADOPT_KEY, adoptable, adopted, cueOwnerText, NOT_ADOPTED, REVERT_KEY, theirsAt,
   afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
@@ -28,7 +29,7 @@ import { fracOf } from "./waveformDraw.js";
 import { pickedProfile, spanOf, waveformRow } from "./waveformParts.js";
 import type { Spec } from "./overviewStrip.js";
 import type { ZoomView } from "./zoomedView.js";
-import type { ApiCue, ApiGrid, ApiTimeline, WaveformProfile } from "../../types/api.d.ts";
+import type { ApiCue, ApiCueOwner, ApiGrid, ApiTimeline, WaveformProfile } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
 type KeyState = ReturnType<typeof initialKeys>;
@@ -50,7 +51,7 @@ export interface PlayerNow {
 }
 
 /** The timeline as the editor shows it: the node's, with the grid and cues the last edit left. */
-export type Shown = Pick<ApiTimeline, "duration_ms" | "grid" | "cues">;
+export type Shown = Pick<ApiTimeline, "duration_ms" | "grid" | "cues" | "cue_owner">;
 
 /** The preview: whose it is (none; a start the editor `asked` for; `ours`, the node said it plays it), and whether a Space request is out. */
 export interface Preview {
@@ -133,7 +134,9 @@ export type EdAction =
   | { readonly type: "started"; readonly ok: boolean; readonly space: boolean }
   | { readonly type: "paused"; readonly player: PausedPlayer }
   | { readonly type: "resumed" }
-  | { readonly type: "sent"; readonly sent: Sent };
+  | { readonly type: "sent"; readonly sent: Sent }
+  /** What a key's effect does, from a button or a confirm's yes (the offer and the revert, #250 C4). */
+  | { readonly type: "do"; readonly effect: KeyEffect };
 
 export type EdEffect =
   | { readonly type: "load" }
@@ -144,10 +147,13 @@ export type EdEffect =
   /** Where the strip's head, window and selection go, and what the zoomed view shows. */
   | { readonly type: "paint"; readonly strip: StripPaint; readonly zoom: ZoomView }
   /** An edit left this grid and these cues: kept (timeline.ts storeTimeline), and drawn by both views. */
-  | { readonly type: "timeline"; readonly grid: ApiGrid | null; readonly cues: readonly ApiCue[] }
+  | { readonly type: "timeline"; readonly grid: ApiGrid | null; readonly cues: readonly ApiCue[]; readonly cue_owner?: ApiCueOwner }
   | { readonly type: "profile"; readonly profile: Profile }
   | { readonly type: "foot"; readonly foot: FootState }
-  | { readonly type: "send"; readonly what: string; readonly path: string; readonly body: unknown; readonly effect: KeyEffect }
+  /** An edit to send; `theirs`: a cue not yours shows where a delete aimed (editorLogic theirsAt), which a refusal says. */
+  | { readonly type: "send"; readonly what: string; readonly path: string; readonly body: unknown; readonly effect: KeyEffect; readonly theirs: boolean }
+  /** Ask before going back to rekordbox's cues (it drops cue edits); a yes is `yes`. */
+  | { readonly type: "confirm"; readonly yes: EdAction }
   | { readonly type: "seek"; readonly ms: number }
   | { readonly type: "start"; readonly fromMs: number; readonly click: boolean; readonly space: boolean }
   | { readonly type: "pause" }
@@ -255,7 +261,7 @@ const start = (s: EdState, r: Ready, space: boolean): Step<EdState, EdEffect> =>
 function send(s: EdState, r: Ready, edit: Edit, queued: readonly Edit[]): Step<EdState, EdEffect> {
   const req = editRequest(edit.effect, r.timeline, edit.at);
   if (!req) return next({ ...s, edits: { ...s.edits, inFlight: null, queued } });
-  return { state: { ...s, edits: { ...s.edits, inFlight: edit, queued } }, effects: [{ type: "send", what: gridEditWhat(edit.effect), path: req.path, body: req.body, effect: edit.effect }] };
+  return { state: { ...s, edits: { ...s.edits, inFlight: edit, queued } }, effects: [{ type: "send", what: gridEditWhat(edit.effect), path: req.path, body: req.body, effect: edit.effect, theirs: theirsAt(edit.effect, r.timeline, edit.at) }] };
 }
 
 /**
@@ -298,8 +304,10 @@ function keyed(s: EdState, effect: KeyEffect, repeat: boolean): Step<EdState, Ed
   if (typeof effect === "object" && effect.refuse) return { state: s, effects: [{ type: "toast", text: effect.refuse }] }; // said with or without the timeline: never dropped
   if (typeof effect === "object" && effect.stepSize) return { state: s, effects: [{ type: "step", n: effect.stepSize }, { type: "toast", text: plural(effect.stepSize, "beat") + " a step" }] };
   const r = readyOf(s);
-  if (!r || typeof effect !== "object" && effect !== "preview" && effect !== "click") return none(s); // select, help, consumed: the state says it
+  if (!r || typeof effect !== "object" && effect !== "preview" && effect !== "click" && effect !== "cues-revert") return none(s); // select, help, consumed: the state says it
   if (effect === "preview") return space(s, r);
+  // Going back to rekordbox's cues drops cue edits: asked first (the node's 422 says the same of a stale page).
+  if (effect === "cues-revert") return { state: s, effects: [adopted(r.timeline) ? { type: "confirm", yes: { type: "do", effect: { cueEdit: "revert" } } } : { type: "toast", text: NOT_ADOPTED }] };
   if (effect === "click") {
     const out = toggleClick({ click: s.click, mine: mine(s), previewing: s.player.previewing, hasGrid: !!r.timeline.grid });
     if (out.refused) return { state: s, effects: [{ type: "toast", text: NO_GRID_FOR_CLICK }] };
@@ -406,11 +414,13 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
       const answered = { ...s, edits: { ...s.edits, heard } };
       if (!r || shown.grid === undefined) return next(answered);
       // The cues moved with their beats (or a cue was set): the node resolves them, with the grid.
-      const timeline = { ...r.timeline, grid: shown.grid, cues: shown.cues ?? [] };
+      const timeline = { ...r.timeline, grid: shown.grid, cues: shown.cues ?? [], cue_owner: shown.cue_owner };
       const edited = { ...withReady(answered, { ...r, timeline }), keys: { ...s.keys, selection: selectionAnchor(s.keys.selection, shown.grid) } };
       const after = next(edited);
-      return { state: after.state, effects: [{ type: "timeline", grid: timeline.grid, cues: timeline.cues }, ...after.effects] };
+      return { state: after.state, effects: [{ type: "timeline", grid: timeline.grid, cues: timeline.cues, cue_owner: timeline.cue_owner }, ...after.effects] };
     }
+    case "do":
+      return keyed(s, a.effect, false);
   }
 }
 
@@ -442,6 +452,9 @@ export function edView(s: EdState): View<EdAction>[] {
       v("span", { class: "ed-time num", title: "c: the metronome, a click on every beat and a higher one on each bar's first, while listening" }, s.click ? "click on" : "click off"),
       v("span", { class: "ed-time num", title: "A count or ' waiting for its key, and the selection (v)" }, statusText(s)),
       v("span", { class: "ed-time num" }, r ? clockText(r.cursorMs, span) : ""),
+      v("span", { class: "ed-time", title: "Whose the cues are: rekordbox's until you make them yours" }, r ? cueOwnerText(r.timeline) : ""),
+      ...(r && adoptable(r.timeline) ? [v("button", { type: "button", class: "btn ghost", on: { click: { type: "do", effect: { cueEdit: "adopt" } } } }, `Make these cues yours (${ADOPT_KEY})`)] : []),
+      ...(r && adopted(r.timeline) ? [v("button", { type: "button", class: "btn ghost", on: { click: { type: "do", effect: "cues-revert" } } }, `Back to rekordbox's cues (${REVERT_KEY})`)] : []),
       v("button", { type: "button", class: "btn ghost", on: { click: { type: "close", follow: true } } }, "Close (Esc)"),
     ),
     ...(s.keys.help ? [v("dl", { class: "ed-help" }, KEYMAP.flatMap((row) => [v("dt", {}, row.label ?? row.keys.join(" ")), v("dd", {}, row.text)]))] : []),

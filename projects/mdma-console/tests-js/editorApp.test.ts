@@ -169,6 +169,45 @@ Deno.test("a failed tile mounts the views again without the waveform, and paints
   assertEquals([out.types, typeof out.s.load === "object" && out.s.load.spec, paint.strip.head, paint.zoom.cursorMs], [["views", "paint", "foot"], { error: "tile" }, 2_000 / 240_000, 2_000]);
 });
 
+/* ------------------------------------------------------------ rekordbox's cues become yours (#250 C4 S3) */
+
+const HOT_B = [{ at_ms: 1_000, kind: "hot" as const, label: null, index: 1 }];
+const IMPORTED: ApiTimeline = { ...TIMELINE, cues: HOT_B, cue_owner: { by: "imported" } };
+const ADOPTED = { by: "user", from: "rekordbox", at_ms: Date.UTC(2026, 11, 28, 12) } as const;
+const owner = (s: State) => (typeof s.load === "object" ? s.load.timeline.cue_owner : null);
+const sends = (out: ReturnType<typeof run>) => out.last.filter((e) => e.type === "send");
+
+Deno.test("opening a track with rekordbox's cues writes nothing; y sends the adopt with the cues seen, and the answer's owner shows", () => {
+  const s = loaded(IMPORTED);
+  const adopt = run(s, key("y"));
+  assertEquals(sends(adopt), [{ type: "send", what: "make the cues yours", path: "cue", body: { op: "adopt", seen: HOT_B }, effect: { cueEdit: "adopt" }, theirs: false }]);
+  const done = run(adopt.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: ADOPTED } } });
+  assertEquals([owner(done.s), done.last[0]], [ADOPTED, { type: "timeline", grid: grid(), cues: HOT_B, cue_owner: ADOPTED }]);
+  assertEquals(run(s, { type: "do", effect: { cueEdit: "adopt" } }).types, ["send"]); // the button does what y does
+});
+
+Deno.test("u after an adopt is the grid route's undo, and the owner its answer says shows: rekordbox's again", () => {
+  const adopted = run(loaded({ ...IMPORTED, cue_owner: ADOPTED }), key("u"));
+  assertEquals((sends(adopted)[0] as { body: { op: string; seen: unknown } }).body.op, "undo");
+  const undone = run(adopted.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: { by: "imported" } } } });
+  assertEquals(owner(undone.s), { by: "imported" });
+});
+
+Deno.test("Y on adopted cues asks first, and only the yes sends the revert; on cues not adopted it says so and sends nothing", () => {
+  const s = loaded({ ...IMPORTED, cue_owner: ADOPTED });
+  const asked = run(s, key("Y"));
+  assertEquals(asked.last.slice(1), [{ type: "confirm", yes: { type: "do", effect: { cueEdit: "revert" } } }]);
+  assertEquals(sends(run(asked.s, { type: "do", effect: { cueEdit: "revert" } }))[0], { type: "send", what: "go back to rekordbox's cues", path: "cue", body: { op: "revert", seen: HOT_B }, effect: { cueEdit: "revert" }, theirs: false });
+  assertEquals(run(loaded(IMPORTED), key("Y")).last, [{ type: "taken" }, { type: "toast", text: "These cues aren't from rekordbox: nothing to go back to" }]);
+});
+
+Deno.test("a refused adopt shows nothing new; a 409 shows what the node has now, with its owner", () => {
+  const out = run(loaded(IMPORTED), key("y"));
+  assertEquals(run(out.s, { type: "sent", sent: { ok: false, error: { body: { reason: "nothing_to_adopt" } } } }).types, []);
+  const changed = run(out.s, { type: "sent", sent: { ok: false, error: { body: { reason: "cue_changed", grid: grid(), cues: [], cue_owner: { by: "user" } } } } });
+  assertEquals(owner(changed.s), { by: "user" });
+});
+
 Deno.test("the foot is drawn anew only for another spectrum, profile or keymap mode", () => {
   const s = loaded();
   const counted = run(s, key("4"));
