@@ -35,7 +35,7 @@ store.tracks = new Map([[B, { hash: B, title: "Song b", artist: "Bea", album: "A
 store.order = [B];
 
 const row = (title: string | null): ApiRecording =>
-  ({ id: UUID, short_id: "1b2c3d4e", title, artist: "DJ Roger", genre: null, description: null, recorded: "2026-03-14", length: "1h02m", parts: [], device: "DR-40X", cut_short: false, state: "active", cover_url: null }) as unknown as ApiRecording;
+  ({ id: UUID, short_id: "1b2c3d4e", name: title ?? "2026-03-14", title, artist: "DJ Roger", genre: null, description: null, recorded: "2026-03-14", length: "1h02m", parts: [], device: "DR-40X", cut_short: false, state: "active", cover_url: null }) as unknown as ApiRecording;
 
 /** The player as the node answers while recording UUID (titled `title`) plays at `at` ms, held over B at 2:31. */
 const playingRecording = (title: string | null, at = 61_000) => ({
@@ -60,7 +60,7 @@ Deno.test("the bar names the recording and says it plays, and what Back goes bac
   assertEquals([text("p-title"), text("p-kick"), text("p-from")], ["Friday night", "Playing recording", "Back to Song b · 2:31"]);
   // An untitled one is named as the recordings page names it.
   core.applyPlayer(playingRecording(null));
-  assertEquals(bar()[0], "Untitled recording");
+  assertEquals(bar()[0], "2026-03-14");
 });
 
 Deno.test("a recording whose details the node could not read still plays in the bar, and says why", () => {

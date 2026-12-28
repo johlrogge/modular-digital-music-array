@@ -24,7 +24,7 @@ g.Audio = class {
 };
 
 const part = { name: "ZOOM0001.WAV", duration: "1:00:00", format: "FLAC", size: "1.4 GB", duration_ms: 3_600_000 };
-const row = { id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", short_id: "1b2c3d4e", title: "Friday night", artist: "DJ Roger", genre: null, description: null, recorded: "2026-03-14", length: "1h30m", parts: [part, { ...part, name: "ZOOM0002.WAV" }], device: "DR-40X", cut_short: false, state: "active", cover_url: null };
+const row = { id: "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9", short_id: "1b2c3d4e", name: "Friday night", title: "Friday night", artist: "DJ Roger", genre: null, description: null, recorded: "2026-03-14", length: "1h30m", parts: [part, { ...part, name: "ZOOM0002.WAV" }], device: "DR-40X", cut_short: false, state: "active", cover_url: null };
 const asked: string[] = [];
 const posted: unknown[] = [];
 g.fetch = (path: string, init?: { method?: string; body?: string }) => {
