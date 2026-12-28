@@ -9,7 +9,7 @@
 // position (arrows, page keys, , . and ') are transportKeys.js's, shared with the deck; KEYMAP lists its rows.
 import { EMPTY_LOOP, selectionSpan } from "./editorLogic.js";
 import { altGr, typedKey } from "./keys.js";
-import { CAPITAL_SLOT, LOWER_SLOT, SLOT_RANGE, SLOTS_ARE_CAPITALS, TRANSPORT, cycleStep, transportKey } from "./transportKeys.js";
+import { isModifierKey, SLOT_RANGE, slotAfter, TRANSPORT, cycleStep, transportKey } from "./transportKeys.js";
 
 /**
  * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
@@ -32,14 +32,14 @@ export const KEYMAP = [
   { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars", group: "Move", short: "count" },
   ...TRANSPORT.filter((r) => r.group === "Cues"),
   { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
-  { keys: ["m"], text: "then A to H (capitals; lower case is no slot): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored). On a selection (v) it saves the selection as a hot loop in that slot instead; a selection of no beats is refused", group: "Cues", short: "set cue", effect: "cue" },
+  { keys: ["m"], text: "then a slot, as ': set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored). On a selection (v) it saves the selection as a hot loop in that slot instead; a selection of no beats is refused", group: "Cues", short: "set cue", effect: "cue" },
   { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing. On a selection (v) it saves the selection as a memory loop instead; the selection stays, so mA can make it a hot loop too", group: "Cues", short: "memory cue" },
   { keys: ["ml"], text: "Like the track, or unlike it, as m does on the page", group: "Cues", short: "like" },
   { keys: ["v"], text: "Select from the cursor's beat: every move (and jump) takes the other end to the cursor's beat, either way; the selection stays until Esc. v again starts a new one at the cursor", group: "Cues", short: "select", effect: "select" },
-  { keys: ["d"], text: "then d, m or A to H (capitals): delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
+  { keys: ["d"], text: "then d, m or a slot, as ': delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
   { keys: ["dd"], text: "Delete all your cues (hot and memory) on the cursor's beat", group: "Cues", short: "delete on beat" },
   { keys: ["dm"], text: "Delete your memory cue or memory loop on the cursor's beat (a loop's start); your hot cue there stays", group: "Cues", short: "delete memory" },
-  { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue or hot loop A to H (capitals) wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
+  { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue or hot loop in that slot wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
   { keys: [" "], label: "Space", text: "Listen from the cursor; again pauses where it is and puts the cursor there (b, p and mA to mH act on it); again resumes. '' returns to where the cursor was before the pause. While the editor's own preview runs, moving the cursor moves the preview too", group: "Play", short: "listen / pause", effect: "preview" },
   { keys: ["c"], text: "Click along the grid while listening, on or off; a running preview restarts from the cursor", group: "Play", short: "click", effect: "click" },
   { keys: ["+", "="], text: "Zoom in", group: "View", short: "zoom in", effect: "zoom-in" },
@@ -118,7 +118,7 @@ export function keyRoute(e, yielded = false) {
  */
 export function keyOf(e) {
   const typed = altGr(e);
-  return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea") };
+  return { key: typedKey(e), ctrl: !typed && e.ctrlKey, alt: !typed && e.altKey, meta: e.metaKey, shift: e.shiftKey, repeat: e.repeat, control: !!e.target?.closest?.("button,a,select,input,textarea"), field: !!e.target?.closest?.("select,input,textarea") };
 }
 
 /**
@@ -133,8 +133,6 @@ export const NO_GRID_TO_SELECT = "No beat grid to select on";
 /** What the status line shows: GRID in grid mode, then the half-typed command, the count or the '. @param {KeyState} s */
 export const pendingText = (s) => [s.grid && "GRID", s.count || s.pending].filter(Boolean).join(" ");
 
-/** Keys that are only a modifier going down: they are no part of a command (Shift comes before the A of 'A). */
-const MODIFIERS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
 /** The keys that press a button, link or field the key went to (its activation keys): that control's, not the editor's. */
 const CONTROL_KEYS = new Set([" ", "Enter"]);
 
@@ -149,7 +147,7 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
  * The keys that move the play position are transportKeys.js's: ← and → move n beats (`step`, the deck's step size,
  * times the count). A held key repeats only moves. A selection is kept through every other key (moves extend it) until Esc.
  * @param {KeyState} state
- * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean, beat?: number | null, step: number }} k control: the key went to a button, link or field; beat: the cursor's beat (ms, editorLogic beatAt), null without a grid; step: the deck's step size n
+ * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean, field?: boolean, beat?: number | null, step: number }} k control: the key went to a button, link or field; field: to a select or text field; beat: the cursor's beat (ms, editorLogic beatAt), null without a grid; step: the deck's step size n
  * @returns {{ state: KeyState, effect: any }}
  */
 export function editorKey(state, k) {
@@ -159,7 +157,7 @@ export function editorKey(state, k) {
 
 function step(state, k) {
   const none = { state, effect: "none" };
-  if (MODIFIERS.has(k.key) || k.ctrl || k.alt || k.meta || (k.control && CONTROL_KEYS.has(k.key))) return none;
+  if (isModifierKey(k.key) || k.ctrl || k.alt || k.meta || (k.control && CONTROL_KEYS.has(k.key))) return none;
   const cleared = { ...state, count: "", pending: null };
   // After any key but a digit or Esc, acted on or ignored: a one-shot grid mode (t) is over, a sticky one (T) stays until Esc.
   const after = { ...cleared, grid: state.grid === "sticky" ? state.grid : null };
@@ -170,9 +168,10 @@ function step(state, k) {
     return state.help ? { state: { ...cleared, help: false }, effect: "help" } : { state, effect: "leave" };
   }
   if (state.pending) {
-    const slot = CAPITAL_SLOT.test(k.key) ? k.key : null;
+    const named = slotAfter(k.key);
+    const slot = "slot" in named ? named.slot : null;
     // A slot's letter in lower case is none, except where it is a command of its own (mm, ml, dd, dm, checked first).
-    const miss = LOWER_SLOT.test(k.key) ? { refuse: SLOTS_ARE_CAPITALS } : "consumed";
+    const miss = "miss" in named && named.miss ? { refuse: named.miss } : "consumed";
     if (state.pending === "m") {
       if (k.key === "l") return { state: after, effect: "like" }; // a selection stays: nothing is made of it
       const set = k.key === "m" ? { cueEdit: "memory" } : slot ? { cue: slot } : null;
@@ -192,6 +191,8 @@ function step(state, k) {
   if (k.key === "T" || k.key === "t") return { state: { ...state, grid: k.key === "T" ? "sticky" : "once" }, effect: "consumed" }; // a count typed before it carries on
   const count = Number(state.count) || 1;
   const moved = transportKey({ key: k.key, shiftKey: k.shift });
+  // A focused select (or field) keeps the keys that move in it, as a control keeps Space and Enter.
+  if (moved && "move" in moved && k.field) return none;
   if (moved) {
     if ("prefix" in moved) return { state: { ...after, pending: "'" }, effect: "consumed" };
     if ("cycle" in moved) return { state: after, effect: { stepSize: cycleStep(k.step, moved.cycle) } }; // a count is ignored

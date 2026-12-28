@@ -531,6 +531,13 @@ test("a waveform tile that fails shows the views again without the waveform, the
   );
 });
 
+test("a focused profile picker keeps its arrows and page keys: the cursor stays and the key's default is taken", async () => {
+  const ed = await open(track(W, "Waved", SPECTRUM));
+  (ed.querySelector("select.tl-profile") as El).focus();
+  const keys = ["ArrowRight", "PageDown"].map((k) => press(k).defaultPrevented);
+  assertEquals([keys, time()], [[false, false], "0:00 / 4:00"]);
+});
+
 test("a track with a waveform shows the profile picker and the legend; a pick is kept and both follow it", async () => {
   const ed = await open(track(W, "Waved", SPECTRUM));
   const select = () => ed.querySelector("select.tl-profile")!;

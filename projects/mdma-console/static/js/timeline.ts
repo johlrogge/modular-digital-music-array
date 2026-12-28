@@ -25,7 +25,7 @@ import { toast } from "./toast.js";
 import { clockText, fmtMs } from "./format.js";
 import { noModifiers, typedKey } from "./keys.js";
 import { hotCueMs, isPreviewOf, markTarget, NO_GRID } from "./logic.js";
-import { CAPITAL_SLOT, cycleStep, LOWER_SLOT, SLOTS_ARE_CAPITALS, STEPS, type TransportPress, transportKey } from "./transportKeys.js";
+import { cycleStep, isModifierKey, slotAfter, slotIndex, STEPS, type TransportPress, transportKey } from "./transportKeys.js";
 import { onProgress, position, seekAt, seekBeats, seekTo } from "./player.js";
 import { phrasesOf } from "./overview.js";
 import { overview, type Spec } from "./overviewStrip.js";
@@ -125,8 +125,8 @@ export interface TlState {
   readonly aim: number | null;
 }
 
-/** What a preview key does: a transport key (transportKeys.js), the hot cue of slot `cue` (0 is A), or a key after ' that is no slot (`miss`: what it says, if anything). */
-export type PreviewKey = TransportPress | { readonly cue: number } | { readonly miss: string | null };
+/** What a preview key does: a transport key (transportKeys.js), or a hot cue's `slot` ("A" to "H": a pad, or the letter after ') or a `miss` after ' (slotAfter). */
+export type PreviewKey = TransportPress | ReturnType<typeof slotAfter>;
 
 /** The visit an effect was asked in: its track, and the visit number its answer comes back with. */
 interface Visit {
@@ -231,8 +231,8 @@ function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type:
   if (repeat || "prefix" in press) return same;
   if ("cycle" in press) return tlUpdate(s, { type: "cycle", dir: press.cycle });
   if ("miss" in press) return press.miss ? say(press.miss) : same;
-  const at = hotCueMs(l.data.cues, press.cue);
-  return at === null ? say("No hot cue " + hotCueLetter(press.cue)) : seekOf(s, at);
+  const at = hotCueMs(l.data.cues, slotIndex(press.slot));
+  return at === null ? say("No hot cue " + press.slot) : seekOf(s, at);
 }
 
 export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
@@ -295,15 +295,15 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
 }
 
 /**
- * What a preview key does (no modifiers but Shift, no text field focused: the caller checks), or null for another
- * key: after a ' (`armed`) any key but Shift and Caps Lock finishes it, a capital A to H with its hot cue (a held ' keeps
- * waiting); else a transport key (transportKeys.js) or a pad, 1 to 8 (pad 1 is A).
+ * What a preview key does (no modifiers but Shift, no modifier key itself, no text field focused: the caller checks),
+ * or null for another key: after a ' (`armed`) any key finishes it (slotAfter; a held ' keeps waiting); else a
+ * transport key (transportKeys.js) or a pad, 1 to 8 (pad 1 is A).
  */
 function previewKey(e: { key: string; shiftKey: boolean; repeat: boolean }, armed: boolean): PreviewKey | null {
   const key = typedKey(e);
   if (armed && e.repeat) return { prefix: "'" };
-  if (armed && !/^(Shift|CapsLock)$/.test(key)) return CAPITAL_SLOT.test(key) ? { cue: key.charCodeAt(0) - 65 } : { miss: LOWER_SLOT.test(key) ? SLOTS_ARE_CAPITALS : null };
-  return transportKey(e) ?? (!e.shiftKey && /^[1-8]$/.test(key) ? { cue: Number(key) - 1 } : null);
+  if (armed) return slotAfter(key);
+  return transportKey(e) ?? (!e.shiftKey && /^[1-8]$/.test(key) ? { slot: hotCueLetter(Number(key) - 1)! } : null);
 }
 
 /** The action of a preview key at `pos` ms (previewKey), `armed` after a ', or null for another key. */
@@ -334,9 +334,9 @@ const pinsView = (cues: readonly ApiCue[], span: number): View<TlAction> =>
     cues
       .filter((c) => c.kind === "hot")
       .map((c, i) => {
-        // The slot's letter, as everywhere (#250 F4); a cue's own name is in the title.
-        const name = hotCueLetter(c.index) ?? "•";
-        return v("button", { key: i, type: "button", class: "tl-pin", "data-pin": String(i), style: { "--at": fracOf(c.at_ms, span) * 100 + "%" }, title: "Jump to " + [name, c.label].filter(Boolean).join(" ") + " · " + fmtMs(c.at_ms), on: { click: { type: "pin", at_ms: c.at_ms } } }, name);
+        // The slot's letter, as everywhere (#250 F4), and the cue's own name when it has one.
+        const name = [hotCueLetter(c.index) ?? "•", c.label].filter(Boolean).join(" ");
+        return v("button", { key: i, type: "button", class: "tl-pin", "data-pin": String(i), style: { "--at": fracOf(c.at_ms, span) * 100 + "%" }, title: "Jump to " + name + " · " + fmtMs(c.at_ms), on: { click: { type: "pin", at_ms: c.at_ms } } }, name);
       }),
   );
 
@@ -551,16 +551,23 @@ export function init(): void {
   });
   const onKey = (e: KeyboardEvent) => {
     const to = keysTo;
+    if (!to || isModifierKey(e.key)) return; // Shift between ' and its letter keeps it waiting
+    // A ' waits for the very next key only, whatever happens to that key here.
+    const armed = to.armed;
+    to.armed = false;
     // A key a row already took (a list's PageUp and PageDown page its rows) is not the timeline's too.
-    if (e.defaultPrevented || !store.player.preview || !noModifiers(e) || typing() || !to || !to.loaded()) return;
-    const a = keyAction(e, position().pos, to.armed);
+    if (e.defaultPrevented || !store.player.preview || !noModifiers(e) || typing() || !to.loaded()) return;
+    const a = keyAction(e, position().pos, armed);
     if (!a) return;
     e.preventDefault(); // ' too: Firefox's quick find
-    if (to.armed) e.stopPropagation(); // the letter after ' is the deck's alone: 'b never goes back (player.js), 'G never to the last row
+    if (armed) e.stopPropagation(); // the letter after ' is the deck's alone: 'b never goes back (player.js), 'G never to the last row
     to.armed = "prefix" in a.press;
     to.dispatch(a);
   };
-  // After a ', the deck hears the next key first.
+  // After a ', the deck hears the next key first; a click or the focus moving lets the ' go.
   document.addEventListener("keydown", (e: KeyboardEvent) => keysTo?.armed && onKey(e), { capture: true });
   document.addEventListener("keydown", onKey);
+  const letGo = () => void (keysTo && (keysTo.armed = false));
+  document.addEventListener("pointerdown", letGo, { capture: true });
+  document.addEventListener("focusin", letGo, { capture: true });
 }

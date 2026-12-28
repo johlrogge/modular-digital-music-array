@@ -263,9 +263,11 @@ Deno.test("the help lists m and says u and U undo and redo grid and cue edits in
   same(KEYMAP.find((r) => r.keys[0] === "d").effect, "delete");
 });
 
-Deno.test("the help names the hot cue slots as capitals A to H after ', m and d, never a lower-case slot, and has ml", () => {
+Deno.test("the help names the hot cue slots as capitals A-H once, at ', and m and d refer to it; never a lower-case slot; it has ml", () => {
   const text = (/** @type {string} */ key) => /** @type {string} */ (KEYMAP.find((r) => r.keys[0] === key && !r.mode)?.text);
-  for (const key of ["'", "m", "d"]) same([key, /A to H/.test(text(key))], [key, true]);
+  same(text("'").startsWith("then A-H (capitals; lower case is no slot)"), true);
+  same(KEYMAP.filter((r) => /capitals/.test(r.text)).map((r) => r.keys[0]), ["'"]);
+  for (const key of ["m", "d"]) same([key, /a slot, as '/.test(text(key))], [key, true]);
   for (const r of KEYMAP) same([r.keys[0], /\ba to h\b|\bma\b|\bmh\b|'a\b/.test(r.text)], [r.keys[0], false]);
   same(/Like/.test(text("ml")), true);
 });
@@ -523,6 +525,15 @@ Deno.test(", and . cycle the step size from the deck's, wrapping round; a count 
   same([press([t(".", { step: 32 })]).last, press([t(",", { step: 1 })]).last], [{ stepSize: 1 }, { stepSize: 32 }]);
   same(press(["5", t(".")]).state, initialKeys());
   same(press([t(".", { repeat: true })]).last, "consumed"); // held, it changes n once
+});
+
+Deno.test("an arrow on a focused button still moves; on a focused select (or field) it, and PageDown, stay the select's", () => {
+  same(press([t("ArrowRight", { control: true })]).last, { move: "beat", dir: 1, n: 8 });
+  for (const key of ["ArrowRight", "ArrowLeft", "PageDown", "PageUp"]) same([key, press([t(key, { control: true, field: true })]).last], [key, "none"]);
+  same(press([t("ArrowLeft", { control: true, field: true, shift: true })]).last, "none");
+  // keyOf tells a select from a button by the element the key went to.
+  const at = (/** @type {string} */ tag) => ({ closest: (/** @type {string} */ sel) => (sel.split(",").includes(tag) ? {} : null) });
+  same([keyOf({ key: "ArrowRight", target: at("select") }).field, keyOf({ key: "ArrowRight", target: at("button") }).field], [true, false]);
 });
 
 Deno.test("the help lists each shared row once, from transportKeys.js, and the keymap shows them in Move and Cues", () => {

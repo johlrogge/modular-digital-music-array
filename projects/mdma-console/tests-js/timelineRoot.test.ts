@@ -112,8 +112,8 @@ Deno.test("the timeline: pins over the strip, then the waveform's row, then the 
     const kids = (d.q(".tl-root")!.children as El[]).map((k) => k.getAttribute("class"));
     const pins = d.qa(".tl-pin").map((p) => [p.textContent, p.style.getPropertyValue("--at"), p.getAttribute("title")]);
     assertEquals([d.q(".tl")!.hasAttribute("aria-busy"), d.q(".tl-strip .tl-bar") !== null, kids], [false, true, ["tl-pins", "tl-wf-row", "tl-ctl"]]);
-    // The slots' letters, A to H as everywhere (#250 F4); a cue's own name is in its title.
-    assertEquals(pins, [["A", "12.5%", "Jump to A · 0:30"], ["B", "25%", "Jump to B Drop · 1:00"]]);
+    // The slots' letters, A to H as everywhere (#250 F4), with a cue's own name when it has one.
+    assertEquals(pins, [["A", "12.5%", "Jump to A · 0:30"], ["B Drop", "25%", "Jump to B Drop · 1:00"]]);
     assertEquals(d.q(".tl-time")!.textContent, "0:00 / 4:00");
   } finally {
     d.stop();
