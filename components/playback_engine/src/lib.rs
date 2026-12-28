@@ -1030,49 +1030,22 @@ impl PlaybackEngine {
     /// Never returns `Ok` without an output. A device that cannot be opened
     /// is not an error: the engine falls back to the silent output and mutes
     /// (ADR-064 §6), so the node still plays. Only the silent output failing
-    /// is, which leaves the consumer in `mixer_consumer` and the output
-    /// absent, so the next call tries again.
+    /// is, [`PlaybackError::OutputGone`]: nothing plays, and the consumer is
+    /// left in `mixer_consumer` with the output absent, so the next call
+    /// tries again.
     ///
     /// A switch runs it before the cut, while the old track still plays: a
     /// new output starts paused, so the old track is not heard at the new
-    /// rate. If none can be opened the output before is opened again, with
-    /// the pause, silence and mute as they were, so the old track plays on;
-    /// if that fails too the error is [`PlaybackError::OutputGone`].
+    /// rate.
     fn ensure_output(&mut self, target_rate: NonZeroU32) -> Result<(), PlaybackError> {
         let verdict = self.output_verdict();
         let target = self.output_spec(target_rate);
         if !needs_new_output(self.current_output.as_ref(), &target, verdict) {
             return Ok(());
         }
-        let previous = self.current_output.clone();
-        let (was_silent, was_muted) = (self.silent, self.audio_config.muted);
-        let was_paused = self.shared.paused.swap(true, Ordering::AcqRel);
-        let Err(error) = self.replace_output(target, verdict) else {
-            return Ok(());
-        };
-        self.shared.paused.store(was_paused, Ordering::Release);
-        match previous.map(|old| self.open_output(&old)) {
-            Some(Ok(())) => {
-                self.silent = was_silent;
-                if self.audio_config.muted != was_muted {
-                    self.keep_mute(was_muted);
-                }
-                Err(error)
-            }
-            _ => Err(PlaybackError::OutputGone(Box::new(error))),
-        }
-    }
-
-    /// Set the mute back to `muted` after a fall back to silent that was
-    /// undone. Persisting is best effort, as in [`Self::enter_silent`].
-    fn keep_mute(&mut self, muted: bool) {
-        self.audio_config.muted = muted;
-        self.shared.muted.store(muted, Ordering::Release);
-        if let Some(path) = &self.config_path {
-            if let Err(e) = save_audio_config(path, &self.audio_config) {
-                tracing::warn!("Could not save the mute: {e}");
-            }
-        }
+        self.shared.paused.store(true, Ordering::Release);
+        self.replace_output(target, verdict)
+            .map_err(|e| PlaybackError::OutputGone(Box::new(e)))
     }
 
     /// Close the output and open `target` instead (see [`Self::ensure_output`]).
@@ -1408,16 +1381,9 @@ impl PlaybackEngine {
                 ..
             }) => {
                 // Rate differs from the output: re-open the output at the
-                // track's rate (before the cut, as it can fail, keeping the
-                // preload), then cut everything and register its consumer.
-                if let Err(e) = self.ensure_output(rate) {
-                    self.preload = Some(Preload {
-                        id,
-                        slot: PreloadSlot::Parked(consumer),
-                    });
-                    refused(path, &e);
-                    return Err(e);
-                }
+                // track's rate (before the cut, as it can fail), then cut
+                // everything and register its consumer.
+                self.ensure_output(rate).inspect_err(|e| refused(path, e))?;
                 self.shared.paused.store(true, Ordering::Release);
                 self.discard_buffered_audio()?;
                 let slot = make_slot(id, consumer, &self.tracks[&id].track, None);
@@ -2135,65 +2101,9 @@ mod tests {
             refuses_on(engine, &copy);
         }
 
-        /// No output opens at `rate`, not even the silent one, and the next
-        /// tracks are planned at it.
-        fn no_output_at(engine: &mut PlaybackEngine, rate: u32) {
-            engine.sinks = SinkKnowledge::Resolved(SinkRates::discrete(&[rate]));
-            engine.opener = Box::new(move |_, _, spec| {
-                if spec.rate == hz(rate) {
-                    Err(AudioOutputError::AudioDevice("no output".to_string()))
-                } else {
-                    Ok(None)
-                }
-            });
-        }
-
-        /// Refused because no output opens for it: the output before is
-        /// opened again, and the old track plays on through it, unpaused,
-        /// unmuted, with its preload.
-        fn plays_on_through_the_old_output(mut engine: PlaybackEngine, path: &Path) {
-            let before = engine.status();
-
-            let result = block_on(engine.load_track(path, None));
-
-            assert!(
-                matches!(result, Err(PlaybackError::NoAudioOutput(_))),
-                "the load is refused, got {result:?}"
-            );
-            let after = engine.status();
-            assert_eq!(after.audible, before.audible, "the same track");
-            assert_eq!(after.next, before.next, "the preload is kept");
-            assert_eq!(after.output_rate, before.output_rate, "the output before");
-            assert!(!after.paused, "the pause is as it was");
-            assert!(!engine.is_muted(), "not muted");
-            let at = before.position_ms.expect("a position");
-            engine.pull_until_for_test("the position to rise", |s| {
-                s.position_ms.is_some_and(|p| p >= at + 1_000)
-            });
-            assert_eq!(engine.status().audible, before.audible);
-        }
-
-        #[test]
-        fn a_load_no_output_can_play_is_refused_and_the_track_plays_on() {
-            let mut engine = playing_with_a_preload();
-            no_output_at(&mut engine, 96_000);
-
-            plays_on_through_the_old_output(engine, &fixture("long.flac"));
-        }
-
-        #[test]
-        fn a_parked_preload_no_output_can_play_is_refused_and_the_track_plays_on() {
-            let mut engine = headless_engine_playing_medium();
-            no_output_at(&mut engine, 96_000);
-            let short = fixture("short.flac");
-            engine.preload_track(&short).expect("preload");
-            assert!(engine.preload.as_ref().is_some_and(Preload::is_parked));
-
-            plays_on_through_the_old_output(engine, &short);
-        }
-
-        /// No output opens at all, not even the one before: the error and the
-        /// log say the output is gone, never that the track plays on.
+        /// No output opens at the new track's rate, not even the silent one:
+        /// the error and the log say the output is gone, never that the track
+        /// plays on. Nothing tries to get the old one back.
         #[test]
         fn a_load_after_which_no_output_opens_says_the_output_is_gone() {
             let captured = Captured::default();

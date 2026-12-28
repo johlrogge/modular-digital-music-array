@@ -30,8 +30,8 @@ pub enum PlaybackError {
     #[error("Task cancelled")]
     TaskCancelled,
 
-    /// No output opened for a new track, and the one before could not be
-    /// opened again: nothing plays until an output opens.
+    /// No output opened for a new track, not even the silent one: the one
+    /// before is closed, and nothing plays until an output opens.
     #[error("The output is gone, nothing plays: {0}")]
     OutputGone(#[source] Box<PlaybackError>),
 
