@@ -94,8 +94,10 @@ export function releaseTimeline(hash: string): void {
 type Profile = WaveformProfile;
 
 export interface TlState {
-  /** The track previewed: another one is loaded anew, and what is still to answer for the one before is dropped. */
+  /** The track previewed: another one is loaded anew. */
   readonly hash: string;
+  /** Raised by each move to another track, so what is still to answer from an earlier visit (also of this track) is dropped. */
+  readonly visit: number;
   /** The spectrum address of the track as last asked with: another one (the catalogue read again) is loaded anew. */
   readonly url: string | null;
   /** The load last asked for, so an older one that answers late is dropped. */
@@ -120,14 +122,21 @@ export type PreviewKey =
   | { readonly kind: "cycle"; readonly dir: -1 | 1 }
   | { readonly kind: "cue"; readonly pad: number };
 
-/** An answer about track `hash`: dropped when the root has moved on to another track. */
-type Of<A> = A & { readonly hash: string };
+/** The visit an effect was asked in: its track, and the visit number its answer comes back with. */
+interface Visit {
+  readonly hash: string;
+  readonly visit: number;
+}
+const visitOf = (s: TlState): Visit => ({ hash: s.hash, visit: s.visit });
+
+/** An answer from visit `visit`: dropped once the root has moved on (tlUpdate). */
+type Of<A> = A & { readonly visit: number };
 
 export type TlAction =
   /** The deck was painted: the track previewed and its spectrum address now. */
   | { readonly type: "track"; readonly hash: string; readonly url: string | null }
-  /** The timeline kept for `hash` changed (the editor closed): show it. */
-  | Of<{ readonly type: "reload" }>
+  /** The timeline kept for `hash` changed (the editor closed): show it, when it is the track shown. */
+  | { readonly type: "reload"; readonly hash: string }
   | { readonly type: "loaded"; readonly asked: number; readonly data: ApiTimeline; readonly spec: Spec; readonly profile: Profile | null }
   | { readonly type: "failed"; readonly asked: number }
   | { readonly type: "at"; readonly pos: number; readonly dur: number }
@@ -154,23 +163,23 @@ export type TlEffect =
   /** Fetch the timeline of `hash` with its spectrum at `url`, as load number `asked`. */
   | { readonly type: "load"; readonly asked: number; readonly hash: string; readonly url: string | null }
   | { readonly type: "busy"; readonly on: boolean }
-  /** Show the strip of `loaded` (track `hash`) with `profile` in place of the one shown; null: none. */
-  | { readonly type: "strip"; readonly hash: string; readonly loaded: Loaded | null; readonly profile: Profile | null }
+  /** Show the strip of `loaded` (the visit's track) with `profile` in place of the one shown; null: none. */
+  | (Visit & { readonly type: "strip"; readonly loaded: Loaded | null; readonly profile: Profile | null })
   | { readonly type: "beats"; readonly hash: string; readonly by: number }
   | { readonly type: "seek"; readonly hash: string; readonly ms: number }
   | { readonly type: "toast"; readonly text: string }
   | { readonly type: "step"; readonly n: number }
   | { readonly type: "profile"; readonly profile: Profile }
-  | { readonly type: "compute"; readonly hash: string }
-  | { readonly type: "wait"; readonly hash: string; readonly ms: number; readonly attempt: number }
-  | { readonly type: "refresh"; readonly hash: string; readonly attempt: number | null };
+  | (Visit & { readonly type: "compute" })
+  | (Visit & { readonly type: "wait"; readonly ms: number; readonly attempt: number })
+  | (Visit & { readonly type: "refresh"; readonly attempt: number | null });
 
 /** Fetch the timeline of the track of `s`, as its last load asked. */
 const loadOf = (s: TlState): TlEffect => ({ type: "load", asked: s.asked, hash: s.hash, url: s.url });
 
 /** A deck's timeline of `hash` (spectrum `url`) before it has loaded, `step` beats per step; its first effect asks for it. */
 export function tlInitial(hash: string, url: string | null, step: number): Step<TlState, TlEffect> {
-  const state: TlState = { hash, url, asked: 1, load: "loading", profile: null, step, compute: undefined, asking: false, pos: 0, dur: 0 };
+  const state: TlState = { hash, visit: 1, url, asked: 1, load: "loading", profile: null, step, compute: undefined, asking: false, pos: 0, dur: 0 };
   return { state, effects: [loadOf(state)] };
 }
 
@@ -185,14 +194,14 @@ function reload(s: TlState, url = s.url): Step<TlState, TlEffect> {
 
 /** Another track, `hash`: loaded anew with the step size kept; its strip goes until it has. */
 function moved(s: TlState, hash: string, url: string | null): Step<TlState, TlEffect> {
-  const next: TlState = { ...s, hash, url, asked: s.asked + 1, load: "loading", profile: null, compute: undefined, asking: false };
-  return { state: next, effects: [{ type: "busy", on: true }, loadOf(next), { type: "strip", hash, loaded: null, profile: null }] };
+  const next: TlState = { ...s, hash, visit: s.visit + 1, url, asked: s.asked + 1, load: "loading", profile: null, compute: undefined, asking: false };
+  return { state: next, effects: [{ type: "busy", on: true }, loadOf(next), { type: "strip", ...visitOf(next), loaded: null, profile: null }] };
 }
 
 /** The next wait of the rechecks after "queued", from recheck number `attempt`; after the last, "Not available yet". */
 function recheck(s: TlState, attempt: number): Step<TlState, TlEffect> {
   const ms = nextRecheck(attempt);
-  return ms === "unavailable" ? { state: { ...s, compute: "unavailable" }, effects: [] } : { state: s, effects: [{ type: "wait", hash: s.hash, ms, attempt }] };
+  return ms === "unavailable" ? { state: { ...s, compute: "unavailable" }, effects: [] } : { state: s, effects: [{ type: "wait", ...visitOf(s), ms, attempt }] };
 }
 
 /** What a preview key does with the timeline `l` at `pos`. A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
@@ -219,21 +228,21 @@ function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type:
 
 export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
   const same = { state: s, effects: [] };
-  if (a.type !== "track" && "hash" in a && a.hash !== s.hash) return same; // an answer about the track before
+  if ("visit" in a && a.visit !== s.visit) return same; // an answer from an earlier visit
   const l = ready(s);
   switch (a.type) {
     case "track":
       if (a.hash !== s.hash) return moved(s, a.hash, a.url);
       return a.url === s.url && s.load !== "failed" ? same : reload(s, a.url);
     case "reload":
-      return reload(s);
+      return a.hash === s.hash ? reload(s) : same;
     case "loaded": {
       if (a.asked !== s.asked) return same;
       const loaded = { data: a.data, spec: a.spec };
-      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "busy", on: false }, { type: "strip", hash: s.hash, loaded, profile: a.profile }] };
+      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "busy", on: false }, { type: "strip", ...visitOf(s), loaded, profile: a.profile }] };
     }
     case "failed":
-      return a.asked !== s.asked ? same : { state: { ...s, load: "failed" }, effects: [{ type: "busy", on: false }, { type: "strip", hash: s.hash, loaded: null, profile: null }] };
+      return a.asked !== s.asked ? same : { state: { ...s, load: "failed" }, effects: [{ type: "busy", on: false }, { type: "strip", ...visitOf(s), loaded: null, profile: null }] };
     case "at":
       return a.pos === s.pos && a.dur === s.dur ? same : { state: { ...s, pos: a.pos, dur: a.dur }, effects: [] };
     case "n":
@@ -253,20 +262,20 @@ export function tlUpdate(s: TlState, a: TlAction): Step<TlState, TlEffect> {
       return !profile ? same : { state: { ...s, profile }, effects: [{ type: "profile", profile }] };
     }
     case "compute":
-      return s.asking || !l ? same : { state: { ...s, asking: true }, effects: [{ type: "compute", hash: s.hash }] };
+      return s.asking || !l ? same : { state: { ...s, asking: true }, effects: [{ type: "compute", ...visitOf(s) }] };
     case "computed": {
       const asked = { ...s, asking: false };
       if (!a.state) return { state: asked, effects: [] };
       const next = { ...asked, compute: a.state };
       if (a.state === "queued") return recheck(next, 0);
-      return { state: next, effects: a.state === "complete" ? [{ type: "refresh", hash: s.hash, attempt: null }] : [] };
+      return { state: next, effects: a.state === "complete" ? [{ type: "refresh", ...visitOf(s), attempt: null }] : [] };
     }
     case "due":
-      return s.compute === "queued" ? { state: s, effects: [{ type: "refresh", hash: s.hash, attempt: a.attempt }] } : same;
+      return s.compute === "queued" ? { state: s, effects: [{ type: "refresh", ...visitOf(s), attempt: a.attempt }] } : same;
     case "spec": {
       if (!l) return same;
       const loaded = { data: l.data, spec: a.spec };
-      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "strip", hash: s.hash, loaded, profile: a.profile }] };
+      return { state: { ...s, load: loaded, profile: a.profile }, effects: [{ type: "strip", ...visitOf(s), loaded, profile: a.profile }] };
     }
     case "unsettled":
       return a.attempt === null || s.compute !== "queued" ? same : recheck(s, a.attempt + 1);
@@ -402,7 +411,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
       const frac = fracOf(pos, span());
       strip?.paint({ head: frac, played: frac });
     };
-    const showStrip = ({ hash, loaded, profile }: TlEffect & { type: "strip" }, act: Dispatch<TlAction>) => {
+    const showStrip = ({ hash, visit, loaded, profile }: TlEffect & { type: "strip" }, act: Dispatch<TlAction>) => {
       if (strip) {
         strip.stop();
         stripHost!.removeChild(strip.el as unknown as HostElement);
@@ -421,7 +430,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
         title: "Click to seek · snaps to the beat when there is one · hold Alt to place freely",
         onPick: (frac, e) => void seekAt(frac, e.altKey, hash, span()),
         // A tile that fails to load: the strip again with the error instead of an empty one.
-        onFail: (error) => act({ type: "spec", hash, spec: { error }, profile: null }),
+        onFail: (error) => act({ type: "spec", visit, spec: { error }, profile: null }),
       });
       stripHost!.insertBefore(strip.el as unknown as HostElement, null);
       strip.start();
@@ -452,13 +461,13 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
         case "profile":
           return showProfile(e.profile, strip);
         case "compute":
-          return void computed(e.hash).then((state) => act({ type: "computed", hash: e.hash, state }));
+          return void computed(e.hash).then((state) => act({ type: "computed", visit: e.visit, state }));
         case "wait": {
-          const timer = env.setTimer(() => act({ type: "due", hash: e.hash, attempt: e.attempt }), e.ms);
+          const timer = env.setTimer(() => act({ type: "due", visit: e.visit, attempt: e.attempt }), e.ms);
           return at.onStop(() => env.clearTimer(timer));
         }
         case "refresh":
-          return void refreshed(e.hash).then((spec) => act(spec ? { type: "spec", hash: e.hash, spec, profile: profileOf(spec) } : { type: "unsettled", hash: e.hash, attempt: e.attempt }));
+          return void refreshed(e.hash).then((spec) => act(spec ? { type: "spec", visit: e.visit, spec, profile: profileOf(spec) } : { type: "unsettled", visit: e.visit, attempt: e.attempt }));
       }
     };
     const stopParts = mountPage(tl, [

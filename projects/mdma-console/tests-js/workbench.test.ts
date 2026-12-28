@@ -372,6 +372,17 @@ test("a click on the overview seeks there on the beat, and with Alt exactly ther
   assertEquals(seeks(), [{ to_ms: 60_000, placement: "snap", hash: B }, { to_ms: 180_000, placement: "free", hash: B }]);
 });
 
+test("after the preview moves in the same deck, a click on the overview seeks the new track", async () => {
+  await playing(A);
+  const was = tl();
+  await playing(B);
+  const bar = tl().querySelector(".tl-bar")!;
+  bar.rect = { x: 0, y: 0, width: 200, height: 56 };
+  doc.dispatch(bar, "click", { clientX: 50, altKey: true });
+  await drawn();
+  assertEquals([tl() === was, seeks()], [true, [{ to_ms: 60_000, placement: "free", hash: B }]]);
+});
+
 /* The overview strip on utsikt's canvas paint (#262 S5.9, overviewStrip.ts; its painting is overviewStrip.test.ts's). */
 
 const strip = () => tl().querySelector(".tl-bar")!;
