@@ -184,7 +184,7 @@ in
     };
 
     mdma-console = {
-      exec = "target/release/mdma-console --port 3000 --library-socket ipc:///tmp/mdma-dev/run/library.sock --gateway tcp://127.0.0.1:5555 --event-socket tcp://127.0.0.1:5556 --music-root /tmp/mdma-dev/music";
+      exec = "target/release/mdma-console --port 3000 --library-socket ipc:///tmp/mdma-dev/run/library.sock --gateway tcp://127.0.0.1:5555 --music-root /tmp/mdma-dev/music";
       process-compose = {
         depends_on.mdma-gateway.condition = "process_healthy";
       };

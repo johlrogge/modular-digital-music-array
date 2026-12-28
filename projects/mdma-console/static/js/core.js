@@ -377,6 +377,10 @@ export function handleServerEvent(ev) {
     }
   } else if (type === "QueueChanged" || type === "Connected" || type === "Lagged" || (type || "").startsWith("Track") || (type || "").startsWith("Preview")) {
     refreshPlayer();
+  } else if (type === "Resync") {
+    // The console's bridge joined the node's events again: what was published in the gap is lost.
+    refreshPlayer();
+    loadCatalogueSoon();
   } else if ((type || "").startsWith("Facts") && ownedLogEvent(ev)) {
     loadCatalogueSoon(); // ACID events of the owned log; another log's do not change the catalogue
   }

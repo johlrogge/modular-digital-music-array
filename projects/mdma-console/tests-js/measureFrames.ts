@@ -26,10 +26,15 @@ export function pageTime(doc: Browser, opts: { timers?: boolean } = {}) {
     port2 = { postMessage: () => void posted.push(() => this.port1.onmessage?.()), close() {} };
   };
   const tasks = new Map<number, (() => void)[]>();
-  let timeouts: { at: number; fn: () => void }[] = [];
+  let timeouts: { id: number; at: number; fn: () => void }[] = [];
+  let lastTimeout = 0;
   if (opts.timers) {
-    g.setTimeout = (fn: () => void, ms = 0) => (timeouts.push({ at: now + ms, fn }), timeouts.length);
-    g.clearTimeout = () => {};
+    g.setTimeout = (fn: () => void, ms = 0) => {
+      const id = ++lastTimeout;
+      timeouts.push({ id, at: now + ms, fn });
+      return id;
+    };
+    g.clearTimeout = (id: number) => void (timeouts = timeouts.filter((x) => x.id !== id));
   }
   const t = {
     now: () => now,
