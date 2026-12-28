@@ -706,14 +706,14 @@ button.bc-badge{cursor:pointer}
 @media (min-width:1024px){:root{--deck-bottom:var(--bar-h)}}
 .wb-deck{position:sticky;bottom:var(--deck-bottom);z-index:30;margin-top:var(--s-4);padding:var(--s-2) var(--s-3) var(--s-3);border-radius:var(--r-sm);background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent-strong),var(--shadow-2)}
 .wb-deck[hidden]{display:none}
-.wb-deck-head{color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wb-deck-size{position:absolute;inset:0;visibility:hidden;pointer-events:none}.wb-deck-head{color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* A row the focus goes to is scrolled clear of the deck and the bars under it. */
 html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0px) + var(--s-2))}
 
 /* ================= TIMELINE (in the preview deck) ================= */
-.tl{margin-top:var(--s-1)}
-.tl-pins{position:relative;height:20px;margin-bottom:2px}
-.tl-pin{position:absolute;top:0;transform:translateX(-50%);max-width:96px;padding:0 6px;border-radius:var(--r-xs);background:var(--accent);color:var(--accent-ink);font:600 10px/18px var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tl{display:flex;flex-direction:column;margin-top:var(--s-1)}.tl-root{display:contents}
+.tl-pins{order:-1;position:relative;height:20px;margin-bottom:2px}
+.tl-pin{position:absolute;top:0;left:var(--at);transform:translateX(-50%);max-width:96px;padding:0 6px;border-radius:var(--r-xs);background:var(--accent);color:var(--accent-ink);font:600 10px/18px var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tl-bar{position:relative;height:36px;border-radius:var(--r-xs);background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer;overflow:hidden}
 .tl-fill{position:absolute;top:0;bottom:0;left:0;width:var(--w);background:var(--accent-soft);pointer-events:none}
 .tl-phrase,.tl-cue{position:absolute;top:0;bottom:0;left:var(--at);width:1px;background:var(--line);pointer-events:none}
@@ -762,7 +762,7 @@ html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0
 /* The waveform's colour legend (overview.js colourLegend), in the row under the waveform next to the profile picker: a swatch in each band's colour, its name and range. */
 .ed-colours{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-1) var(--s-3)}
 .ed-col{display:inline-flex;align-items:center;gap:var(--s-1);white-space:nowrap}
-.ed-col-swatch{display:inline-block;width:10px;height:10px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--line)}
+.ed-col-swatch{display:inline-block;background:var(--swatch);width:10px;height:10px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--line)}
 /* The keymap under the editor's waveform (editor.js, keymapOf): groups of key + label, wrapping; the pending prefixes and grid mode tint it. */
 .ed-keymap{display:flex;flex-wrap:wrap;gap:var(--s-1) var(--s-4);padding-left:var(--s-2);font-size:var(--fs-xs);color:var(--text-3)}
 .ed-km-title{color:var(--text-2);font-weight:600}

@@ -274,6 +274,22 @@ export class Browser extends FakeDocument {
   readonly watchers = new Set<() => void>();
   /** The observers told of changes as they happen (`{ mutations: "recorded" }`): each node it watches, and what to tell. */
   readonly recorders = new Set<{ target: FakeElement; changed: (node: FakeElement) => void }>();
+  /** Every renderer's resize observer, not only the last one made (utsikt's `resizer`): a page of roots has many. */
+  readonly #resizers: { deliver(): void }[] = [];
+  constructor() {
+    super();
+    const make = this.observers.resize;
+    this.observers.resize = (seen) => {
+      const made = make(seen);
+      this.#resizers.push(this.resizer!);
+      return made;
+    };
+  }
+  /** What a browser does after a draw: every observer tells what changed. */
+  override deliver(): void {
+    for (const r of this.#resizers) r.deliver();
+    this.intersector?.deliver();
+  }
   /** `node` changed (a child, an attribute or a text of it): every recorder watching a node that holds it is told. */
   changed(node: FakeElement): void {
     for (const r of this.recorders) if (r.target.contains(node)) r.changed(node);

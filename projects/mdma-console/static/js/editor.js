@@ -31,7 +31,7 @@ import { colourLegend, phrasesOf, profilePicker, waveformRow } from "./overview.
 import { overview } from "./overviewStrip.js";
 import { onProgress, position, seekTo } from "./player.js";
 import { browserStorage, pref } from "./storage.js";
-import { releaseTimeline, withTimeline } from "./timeline.js";
+import { loadTimeline, releaseTimeline, storeTimeline } from "./timeline.js";
 import { fracOf, spanMs } from "./waveformDraw.js";
 
 const SETTLED_MS = 0.5; // a drawn playhead this near a frozen prediction has settled: no more frames
@@ -215,8 +215,10 @@ export function openEditor(track, returnFocus) {
       });
       const { grid: shown, cues } = editShown(sent);
       if (!open() || shown === undefined) return;
-      loaded.grid = shown; // the cached timeline is this object: it shows the edit when the editor opens again
-      loaded.cues = cues; // the cues moved with their beats (or a hot cue was set): the node resolves them, with the grid
+      // The cues moved with their beats (or a hot cue was set): the node resolves them, with the grid. Kept by
+      // timeline.ts, the edit shows in the deck once the editor closes, and when it opens again.
+      loaded = { ...loaded, grid: shown, cues };
+      storeTimeline(track.hash, { grid: shown, cues });
       show(loaded, loadedSpec, true);
       heard ||= sent.ok && changesGrid(effect); // a hot cue changes nothing a click along the grid can hear
     };
@@ -368,5 +370,8 @@ export function openEditor(track, returnFocus) {
     if (!kept) sv.start();
     repaint();
   };
-  withTimeline(track, body, (data, spec) => open() && show(data, spec));
+  loadTimeline(track).then(
+    ({ data, spec }) => open() && show(data, spec),
+    () => body.replaceChildren(h("span", { class: "kicker", text: "Timeline unavailable" })), // until S2c draws the editor on utsikt
+  );
 }

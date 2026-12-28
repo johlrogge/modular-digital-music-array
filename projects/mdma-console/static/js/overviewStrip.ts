@@ -2,7 +2,7 @@
 // (ADR-068 §2, #262 S5.9): the waveform when the track has a spectrum, else a plain bar, with phrase lines, cue
 // markers (coloured and lettered like the scrolling view's) and a head (the playhead of a preview, the cursor of
 // the editor), and the visible window when one is given. Never beats or bars: those belong to a zoomed-in view.
-// The preview deck's timeline (timeline.js) and the editor (editor.js) both use it. In the editor the wheel scrolls
+// The preview deck's timeline (timeline.ts) and the editor (editor.js) both use it. In the editor the wheel scrolls
 // it too (`onScroll`, at the strip's scale); the deck's strip leaves the wheel to the page.
 //
 // The waveform is rendered off screen (waveform.js prepareSurface, which caches tiles and surfaces) when the
@@ -23,7 +23,7 @@ import { settles, stretch, waveformRoot, type WaveformWorld } from "./waveformRo
 import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
-/** What a strip knows of the track's spectrum (timeline.js spectrumOf): its meta, address and the node's profiles, none, or an error. */
+/** What a strip knows of the track's spectrum (timeline.ts spectrumOf): its meta, address and the node's profiles, none, or an error. */
 export interface Spec {
   readonly meta?: unknown;
   readonly url?: string;

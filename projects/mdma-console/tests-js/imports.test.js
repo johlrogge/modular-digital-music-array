@@ -48,6 +48,7 @@ const MODULES = {
   rowsAbove: () => import("../static/js/rowsAbove.js"),
   overview: () => import("../static/js/overview.js"),
   overviewStrip: () => import("../static/js/overviewStrip.js"),
+  waveformParts: () => import("../static/js/waveformParts.js"),
   editorKeys: () => import("../static/js/editorKeys.js"),
   editorLogic: () => import("../static/js/editorLogic.js"),
   zoomedView: () => import("../static/js/zoomedView.js"),
