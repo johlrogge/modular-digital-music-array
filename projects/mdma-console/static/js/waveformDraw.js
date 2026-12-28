@@ -128,6 +128,9 @@ export const hotCueLetter = (index) => (typeof index === "number" && Number.isIn
 /** Whether a cue is a hot loop: a loop with a pad (one without is a memory loop). It holds its pad like a hot cue. @param {{ kind: string, index: number | null | undefined }} cue */
 export const isHotLoop = (cue) => cue.kind === "loop" && hotCueLetter(cue.index) !== null;
 
+/** Whether a cue is a memory cue or a memory loop (a loop without a pad): what H and L visit and dm deletes. @param {{ kind: string, index: number | null | undefined }} cue */
+export const isMemoryCue = (cue) => cue.kind === "memory" || (cue.kind === "loop" && !isHotLoop(cue));
+
 /**
  * Whether a cue is a loop with its end (`end_ms`; null and absent alike are none): what draws as a span from `at_ms` to `end_ms`.
  * @param {{ end_ms?: number | null }} cue

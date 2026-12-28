@@ -10,7 +10,7 @@
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
-import { cueOnTop, cueText, isHotLoop, isLoop } from "./waveformDraw.js";
+import { cueOnTop, cueText, isLoop, isMemoryCue } from "./waveformDraw.js";
 import { wheelPx } from "./wheel.js";
 import { slotIndex } from "./transportKeys.js";
 
@@ -295,7 +295,7 @@ export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fro
 
 
 /** The memory cues' and memory loops' times (a loop without a pad), in time order: the ones a CDJ's memory prev/next walks (hot cues and hot loops are not). @param {Cue[]} cues */
-export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory" || (c.kind === "loop" && !isHotLoop(c))).map((c) => c.at_ms).sort((a, b) => a - b);
+export const memoryCues = (cues) => cues.filter(isMemoryCue).map((c) => c.at_ms).sort((a, b) => a - b);
 
 const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phrase: "phrases_ms" });
 
@@ -584,7 +584,7 @@ export function theirsAt(effect, { grid, cues }, atMs) {
   if (effect?.cueEdit !== "delete") return false;
   const t = effect.target;
   const beat = beatAt(grid, atMs);
-  return cues.some((c) => (typeof t === "object" ? c.index === slotIndex(t.hot) : beatAt(grid, c.at_ms) === beat && (t === "beat" || c.kind === "memory" || (c.kind === "loop" && !isHotLoop(c)))));
+  return cues.some((c) => (typeof t === "object" ? c.index === slotIndex(t.hot) : beatAt(grid, c.at_ms) === beat && (t === "beat" || isMemoryCue(c))));
 }
 /** @type {Record<string, string>} */
 const OWNER_WHAT = { adopt: "make the cues yours", revert: "go back to rekordbox's cues" };
