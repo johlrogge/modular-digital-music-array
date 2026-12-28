@@ -215,7 +215,7 @@ export class ApiError extends Error {
  * success resolves; read the body). Rejects with ApiError otherwise. A FormData, Blob, File or ArrayBuffer body
  * goes as it is (`contentType` overrides the Content-Type of a Blob or ArrayBuffer); anything else is JSON.
  * `as: "bytes"`: a 2xx body resolves as a Uint8Array. `missing: v`: a 404 resolves `v` (null) instead of rejecting.
- * `signal`: an AbortSignal; once it aborts, the request rejects as a network failure (status 0).
+ * `signal`: an AbortSignal; once it aborts, before or during the body read, the request rejects as a network failure (status 0).
  */
 export async function api(path, opts = {}) {
   const init = { method: opts.method || (opts.body !== undefined ? "POST" : "GET"), headers: {} };
@@ -230,15 +230,18 @@ export async function api(path, opts = {}) {
     init.headers["content-type"] = "application/json";
     init.body = JSON.stringify(opts.body);
   }
-  let res;
-  try {
-    res = await fetch(path, init);
-  } catch (e) {
-    throw new ApiError(0, { error: "offline" });
-  }
+  // The fetch, or the body read after the headers (a give-up can abort either), failing is no answer: status 0.
+  const unanswered = async (read) => {
+    try {
+      return await read();
+    } catch (e) {
+      throw new ApiError(0, { error: "offline" });
+    }
+  };
+  const res = await unanswered(() => fetch(path, init));
   if (res.status === 404 && "missing" in opts) return opts.missing;
-  if (res.ok && opts.as === "bytes") return new Uint8Array(await res.arrayBuffer());
-  const text = await res.text();
+  if (res.ok && opts.as === "bytes") return new Uint8Array(await unanswered(() => res.arrayBuffer()));
+  const text = await unanswered(() => res.text());
   const answer = answerOf(res.status, res.ok, text);
   if (!answer.ok) throw new ApiError(answer.status, answer.body);
   return answer.body;
