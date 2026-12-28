@@ -47,3 +47,10 @@ ADR-059 §7 already compares imports by bar phase, accepting that a beat 1 moved
 ## Amended (Joakim, Ludwig 1507)
 
 `v` starts a selection, not a loop: moves extend it (as in Helix's select mode), Esc leaves it. A selection can be turned into a loop (`mm` a memory loop, `ma`-`mh` a hot loop); later the same selection names a phrase (slice 3, structure). So the selection is its own concept in `editorKeys.js` state and `editorLogic.js` (a span from an anchor beat to the cursor's beat), and loop saving is one action on it. Choice 2's zero-length refusal applies to turning a selection into a loop.
+
+## Contract as built by L1-J (2026-12-28)
+
+- Refusal: 422 `{"error": "<words>", "reason": "empty_loop"}` — the console's JS reads `reason`, as for every other refusal.
+- `seen` echoes each cue's `end_ms` too.
+- A hot loop answers `kind: "loop"` with its `index`; a memory loop `kind: "loop"` with `index: null`.
+- `at_ms`/`to_ms` are the selection's start and end beat times (nearest beats).
