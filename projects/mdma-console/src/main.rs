@@ -598,12 +598,7 @@ async fn admin_reboot(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     use gateway_client::{AdminRequest, AdminResponse};
 
     let Some(client) = state.gateway_client() else {
-        let (status, body) = api::gateway_unavailable();
-        return (
-            status,
-            body["error"].as_str().unwrap_or_default().to_string(),
-        )
-            .into_response();
+        return api::GATEWAY_UNAVAILABLE.into_response();
     };
 
     match client.admin_request(&AdminRequest::Reboot { force: false }) {
@@ -647,13 +642,15 @@ fn reboot_failure(error: &gateway_client::ClientError) -> (StatusCode, String) {
     )
 }
 
-/// 409 for a boot-health refusal, 502 for any other admin-side failure.
+/// A boot-health refusal is a conflict (409), any other admin-side failure a lasting fault
+/// behind the console (502), by [`api::refusal_status`].
 fn reboot_error_status(message: &str) -> StatusCode {
-    if admin_ipc_protocol::is_reboot_refusal(message) {
-        StatusCode::CONFLICT
+    use source_protocol::RefusalKind;
+    api::refusal_status(if admin_ipc_protocol::is_reboot_refusal(message) {
+        RefusalKind::Conflict
     } else {
-        StatusCode::BAD_GATEWAY
-    }
+        RefusalKind::Failed
+    })
 }
 
 #[cfg(test)]
@@ -987,6 +984,15 @@ mod reboot_status_tests {
         let gw = FakeGateway::start(move |_| gateway.clone());
         let res = send_json(test_app_with(gw.addr()), "POST", "/admin/reboot", None).await;
         (res.status(), body_text(res).await)
+    }
+
+    #[tokio::test]
+    async fn reboot_without_a_gateway_is_503_in_the_gateways_words() {
+        let state = crate::test_support::test_state("ipc:///nonexistent/gateway.sock");
+        assert!(state.gateway_client().is_none(), "no gateway client");
+        let res = send_json(crate::app(state), "POST", "/admin/reboot", None).await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_text(res).await, "Gateway not available");
     }
 
     #[tokio::test]
