@@ -15,10 +15,17 @@
 // so the global positions agree). A part of unknown length is unbounded: only a single or last part
 // may be one (a track's file before its metadata).
 //
+// The item the node plays next (#295): `follow` offers it, as one part that starts where the node says
+// the item ends. It is played as one more part: loaded into the spare PRELOAD_MS before the item ends,
+// by the same rule as a part, and started at the item's end. When the node switches to it, `join` makes it the
+// chain's item without a reload: the element that already plays it plays on, or, when the node switched
+// first, the spare takes over at the node's position. Another offer, or none, drops the spare.
+//
 // Importing it does nothing; the elements and timers are made by `gaplessChain()`, injectable for tests.
 
 /**
  * @typedef {{ url: string, duration_ms: number | null }} Part
+ * @typedef {{ key: string, part: Part, at: number }} Next the item played next: its key, its one part, and the global ms the item before ends at
  * @typedef {"playing" | "seeked" | "error"} ChainEvent the current element's events the chain passes on
  * @typedef {{
  *   src: string, currentTime: number, paused: boolean, ended: boolean, readyState: number, volume: number,
@@ -30,8 +37,11 @@
  * @typedef {{ make: () => Element, setTimer: (fn: () => void, ms: number) => unknown, clearTimer: (id: unknown) => void }} Env
  */
 
-/** How long before a part ends the next one starts loading (ms). */
-export const PRELOAD_MS = 15000;
+/**
+ * How long before a part ends the next one starts loading (ms): the next part of a recording, and the
+ * track the node plays next (ADR-064 S3's 20 s). The one place this is said.
+ */
+export const PRELOAD_MS = 20000;
 
 /**
  * How long before a part ends the next one is started (ms): the time a start takes, so the join has
@@ -110,7 +120,11 @@ const browser = () => ({ make: audioElement, setTimer: (fn, ms) => setTimeout(fn
  */
 export function gaplessChain(env = browser()) {
   /** @type {Part[]} */
-  let parts = [];
+  let own = []; // the item's parts
+  /** @type {Next | null} */
+  let followed = null; // the item played next, if offered
+  /** @type {Part[]} */
+  let parts = []; // what is played: the item's parts, then the followed one
   /** @type {number[]} */
   let lengths = [];
   let index = 0; // the part `audio` holds
@@ -146,6 +160,16 @@ export function gaplessChain(env = browser()) {
   /** A play the chain starts itself (a join): the browser has allowed this item already. @param {Element} a */
   const start = (a) => a.play().catch(() => {});
   const remaining = () => lengths[index] - audio.currentTime * 1000;
+  /** Whether the followed item plays already (the item's end came before the node's switch). */
+  const intoFollowed = () => followed !== null && index >= own.length;
+
+  /** The parts and lengths to play by: the item's, then the followed one from where the item ends. */
+  const rebuild = () => {
+    const mine = lengthsOf(own);
+    if (followed && own.length) mine[own.length - 1] = Math.max(0, followed.at - globalPosition(mine, own.length - 1, 0));
+    parts = followed ? [...own, followed.part] : own;
+    lengths = followed ? [...mine, Infinity] : mine;
+  };
 
   /** Load part `part` into the playing element, from `offset` ms; the spare is let go of. @param {number} part @param {number} offset */
   const loadPart = (part, offset) => {
@@ -179,17 +203,28 @@ export function gaplessChain(env = browser()) {
     stopTimer();
     const to = nextPart(parts.length, index);
     if (to === null) return;
-    if (loaded === to) {
-      const done = audio;
-      audio = spare;
-      spare = done;
-      index = to;
-      loaded = null;
-      if (done.ended) empty(done); // joined on its own end: no tail left to play out
-    } else {
-      loadPart(to, 0);
-    }
+    advance(to);
     start(audio);
+  }
+
+  /**
+   * Make part `to` the playing one: the spare where it holds it (the outgoing element is returned, to
+   * play out its tail or be let go of), else loaded into the playing element from its start.
+   * @param {number} to
+   * @returns {Element | null} the element that played before, when the spare took over
+   */
+  function advance(to) {
+    if (loaded !== to) {
+      loadPart(to, 0);
+      return null;
+    }
+    const done = audio;
+    audio = spare;
+    spare = done;
+    index = to;
+    loaded = null;
+    if (done.ended) empty(done); // joined on its own end: no tail left to play out
+    return done;
   }
 
   /** Both elements are listened to; what the playing one says counts, the spare only lets go. @param {Element} a */
@@ -224,10 +259,62 @@ export function gaplessChain(env = browser()) {
   return {
     /** Play `items` from global `atMs` (paused until `play`). @param {Part[]} items @param {number} atMs */
     load(items, atMs) {
-      parts = items;
-      lengths = lengthsOf(items);
+      own = items;
+      followed = null;
+      rebuild();
       const where = locate(lengths, atMs);
       loadPart(where.index, where.offset);
+    },
+    /**
+     * Offer the item played next, or none (any time: the spare is loaded with it PRELOAD_MS before the
+     * item's end; another offer, or none, lets go of what it held). It is taken until it plays:
+     * once the item's end started it, only the node's switch (`join`, or a `load` elsewhere) decides.
+     * @param {Next | null} n
+     */
+    follow(n) {
+      if (intoFollowed() || !own.length) return;
+      if (n && followed && n.key === followed.key && n.part.url === followed.part.url && n.at === followed.at) return;
+      if (loaded !== null && loaded >= own.length) {
+        empty(spare); // it held the item offered before
+        loaded = null;
+      }
+      followed = n;
+      rebuild();
+      if (audio.getAttribute("src")) prepare();
+    },
+    /** The key of the item offered as next, null when none. */
+    get following() {
+      return followed ? followed.key : null;
+    },
+    /** The item offered as next plays already: the item's end started it, before the node's switch. */
+    get followingPlays() {
+      return intoFollowed();
+    },
+    /**
+     * The node switched to the item followed (`items`, at global `atMs`): it becomes the chain's item
+     * without a reload. Where it plays already it plays on (the drift rule keeps it in step); else the
+     * spare takes over at `atMs`, playing or paused as before, and the rest of the item before stops.
+     * With nothing followed it is a `load`.
+     * @param {Part[]} items
+     * @param {number} atMs
+     */
+    join(items, atMs) {
+      if (!followed || items.length !== 1 || items[0].url !== followed.part.url) return this.load(items, atMs);
+      const switched = !intoFollowed();
+      if (switched) {
+        stopTimer();
+        const playing = !audio.paused;
+        const done = advance(own.length);
+        if (done) empty(done); // the node moved on: the rest of the item before is not heard
+        pending = null;
+        if (audio.readyState === 0) pending = atMs;
+        else audio.currentTime = atMs / 1000;
+        if (playing) start(audio);
+      }
+      own = items;
+      followed = null;
+      index = 0;
+      rebuild();
     },
     /** Go to global `ms`: within the part as soon as it has metadata, else by loading the part it falls in. @param {number} ms */
     seek(ms) {
@@ -254,6 +341,8 @@ export function gaplessChain(env = browser()) {
       stopTimer();
       empty(audio);
       empty(spare);
+      own = [];
+      followed = null;
       parts = [];
       lengths = [];
       index = 0;

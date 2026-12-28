@@ -19,3 +19,7 @@ Joakim (Ludwig 1484): go with the recommended options overnight; discuss these a
 8. **#291, corrected: no silence after an update.** After a restart mdma-audio opens the saved speaker at the first track; until then the API says "absent", which only means nothing has played yet (stage2's logs and a new engine test show it). 0.68.0 can be pushed as is. Two choices for you: (a) amend ADR-064 §6 ("the node never returns to a speaker by itself") so the node takes the speaker back when it reappears (it stays muted, nothing turns loud); (b) report "not opened yet" instead of "absent" before the first track, or open the saved speaker at start.
 9. **#250's must-haves** gate #262 S2 (the editor, your D4). Nobody has listed them; please name them, and S2 can be designed.
 10. **#237** waits only for your hand check (item 5); all four slices are merged and on stage2.
+
+11. **#295 (listen-along preloads the next track) by ear**, on a phone with listen-along on: queue two tracks, seek the playing one to about 30 s before its end; they should join with no gap and in step. Also Skip within the last 20 s (the old track stops at once) and Skip early. A recording's next part now preloads at 20 s instead of 15 s (one rule for both).
+
+12. **CLAUDE.md says "only port 5555 is exposed"**, but ROADMAP.md:35 and the gateway bind 5556 (the event bus) on all interfaces too, by design; the CLI uses it off the node. Should CLAUDE.md say "5555 and 5556"? (I didn't edit CLAUDE.md.)

@@ -1,10 +1,15 @@
 /// <reference lib="deno.ns" />
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
-// Listen along follows a recording the node plays (#237 slice 3, ADR-064 S5): listen.js asks the listen
-// route for the recording's parts and plays them through the gapless chain, at the node's position and
-// across a part join; a recording the route refuses shows the route's words, one it can't answer for now
-// says so while it lasts, and a part whose file is gone is refused. listen.js and core.js on an in-memory
-// page; fetch is stubbed, <audio> is a fake the test drives, and the clock and timers move when told.
+// Listen along (ADR-064) through listen.js, for tracks and recordings: what the node plays is played
+// through the gapless chain at the node's position.
+//   - Recordings (#237 slice 3, ADR-064 S5): listen.js asks the listen route for the recording's parts
+//     and plays them in step across a part join; a recording the route refuses shows the route's words,
+//     one it can't answer for now says so while it lasts, and a part whose file is gone is refused.
+//   - Tracks (#295, ADR-064 S3): the track queued next is loaded ahead in a track's last 20 s and played
+//     on into at the node's switch, without a reload; a Skip to it stops the old track at once; a queue
+//     change swaps it, and the node going elsewhere loads as before.
+// listen.js and core.js on an in-memory page; fetch is stubbed, <audio> is a fake the test drives, and
+// the clock and timers move when told.
 // Each test starts listening afresh (`start`), so each passes alone and in any order.
 import { Browser, install } from "./fakeBrowser.ts";
 import { assertEquals, settle } from "./fakeNode.ts";
@@ -45,6 +50,7 @@ class FakeAudio {
     made.push(this);
   }
   set src(url: string) {
+    sources.push(url);
     this.attrs.set("src", url);
     Object.assign(this, { paused: true, ended: false, readyState: 0, currentTime: 0, error: null });
   }
@@ -89,6 +95,8 @@ class FakeAudio {
   }
 }
 const made: FakeAudio[] = [];
+/** Every address an element was given, in order: a reload shows here. */
+const sources: string[] = [];
 g.Audio = FakeAudio;
 const LEAD = 150; // listenLogic's LEAD_START_MS
 
@@ -149,9 +157,9 @@ async function start(player: unknown, stubbed: Record<string, Answer>) {
 }
 
 /** A position update of what plays, `later` ms later on the clock. */
-const tick = async (hash: unknown, position_ms: number, later = 1_000) => {
+const tick = async (hash: unknown, position_ms: number, later = 1_000, duration_ms = 90_000) => {
   nowMs += later;
-  core.handleServerEvent({ type: "PositionUpdate", hash, position_ms, duration_ms: 90_000 });
+  core.handleServerEvent({ type: "PositionUpdate", hash, position_ms, duration_ms });
   await settle();
 };
 /** The elements holding a source, by address. */
@@ -177,7 +185,7 @@ Deno.test("a recording plays through the chain at the node's position, in step a
   assertEquals([first.paused, first.currentTime], [false, (58_000 + LEAD) / 1000]);
   first.at(59);
   await tick({ recording: id }, 59_000);
-  // Under 15 s left: part 1 is loaded ahead into the other element, not playing yet.
+  // Under 20 s left: part 1 is loaded ahead into the other element, not playing yet.
   const [spare] = holding(partOf(id, 1));
   assertEquals([spare.paused, first.currentTime], [true, 59]);
   // The join (a background tab's slowed timer: the part's own end): the spare takes over, no reload.
@@ -241,4 +249,109 @@ Deno.test("a part whose file is gone: the node is asked about it (a HEAD), and t
   // Not tried again while the node plays it.
   await tick({ recording: id }, 11_000);
   assertEquals([asked.length, first.paused], [2, true]);
+});
+
+/* ------------------------------------------------------------ the next track (#295) */
+
+const C = "sha256:" + "c".repeat(64);
+const D = "sha256:" + "d".repeat(64);
+const LENGTH = 300_000;
+const exportOf = (hash: string) => "/export/" + encodeURIComponent(hash);
+/** The player as the node answers while track `hash` plays at `at` ms of LENGTH (null: not known yet), `queue` up next. */
+const onTrack = (hash: string, at: number | null, queue: string[]) => ({
+  state: "playing", now: hash, queue, output: "running", muted: false, position_ms: at, duration_ms: LENGTH, preview: null, recording: null,
+});
+/** The element at `s` seconds, and the node's position update there, `later` ms on. */
+const along = async (el: FakeAudio, hash: string, s: number, later = 1_000) => {
+  el.at(s);
+  await tick(hash, s * 1000, later, LENGTH);
+};
+
+Deno.test("the track queued next is loaded ahead in the last 20 s, starts at the track's end, and plays on at the node's switch without a reload", async () => {
+  await start(onTrack(B, 270_000, [C]), {});
+  const [track] = holding(exportOf(B));
+  track.ready();
+  await along(track, B, 279);
+  assertEquals(holding(exportOf(C)).length, 0); // 21 s left: not yet
+  await along(track, B, 280.5, 1_500);
+  const [spare] = holding(exportOf(C));
+  assertEquals([spare === track, spare.paused], [false, true]);
+  spare.ready();
+  // Timed to start HANDOFF_LEAD_MS (20 ms) before the track's end, by the element's own position.
+  const handoff = timers.filter((t) => t.ms === 19_500 - 20);
+  assertEquals(handoff.length > 0, true);
+  handoff[handoff.length - 1].fn();
+  assertEquals(spare.paused, false);
+  const loadsBefore = sources.length;
+  // The node switches to C: the spare plays on, nothing is loaded again; B's tail plays out.
+  spare.at(0.4);
+  core.applyPlayer(onTrack(C, 400, [D]));
+  await settle();
+  assertEquals([sources.length, holding(exportOf(C)), spare.paused, spare.currentTime], [loadsBefore, [spare], false, 0.4]);
+  track.end();
+  assertEquals(holding(exportOf(B)).length, 0);
+  // In step from here: the drift rule sees no drift, so nothing is sought.
+  await along(spare, C, 1.4);
+  await along(spare, C, 2.4);
+  await along(spare, C, 3.4);
+  assertEquals([sources.length, spare.currentTime], [loadsBefore, 3.4]);
+});
+
+Deno.test("a Skip to the track loaded ahead stops the old track at once, and the spare plays at the node's position without a reload", async () => {
+  await start(onTrack(B, 285_000, [C]), {});
+  const [track] = holding(exportOf(B));
+  track.ready();
+  await along(track, B, 286);
+  const [spare] = holding(exportOf(C));
+  spare.ready();
+  const loadsBefore = sources.length;
+  // The node is on C, its position not come yet: B stops now, not when the position comes.
+  core.applyPlayer(onTrack(C, null, []));
+  await settle();
+  assertEquals([track.paused, spare.paused, holding(exportOf(C))], [true, true, [spare]]);
+  await tick(C, 300, 300, LENGTH);
+  assertEquals([sources.length, spare.paused, spare.currentTime, holding(exportOf(B)).length], [loadsBefore, false, (300 + LEAD) / 1000, 0]);
+});
+
+Deno.test("a Skip to queue[0] with more than 20 s left: the old track stops at once, and the next one is loaded once, at the node's position plus the lead", async () => {
+  await start(onTrack(B, 200_000, [C]), {});
+  const [track] = holding(exportOf(B));
+  track.ready();
+  await along(track, B, 201);
+  assertEquals(holding(exportOf(C)).length, 0); // nothing loaded ahead this early
+  const loadsBefore = sources.length;
+  core.applyPlayer(onTrack(C, null, []));
+  await settle();
+  assertEquals([track.paused, sources.length], [true, loadsBefore]);
+  await tick(C, 1_000, 300, LENGTH);
+  const [next] = holding(exportOf(C));
+  next.ready();
+  assertEquals([sources.slice(loadsBefore), next.paused, next.currentTime, holding(exportOf(B)).length], [[exportOf(C)], false, (1_000 + LEAD) / 1000, 0]);
+});
+
+Deno.test("a queue change in the window swaps what is loaded ahead; a node that goes elsewhere drops it and loads as before", async () => {
+  await start(onTrack(B, 285_000, [C]), {});
+  const [track] = holding(exportOf(B));
+  track.ready();
+  await along(track, B, 286);
+  assertEquals(holding(exportOf(C)).length, 1);
+  core.applyQueue([D]);
+  await settle();
+  assertEquals([holding(exportOf(C)).length, holding(exportOf(D)).length, holding(exportOf(D))[0].paused], [0, 1, true]);
+  // Skip to C (not the track loaded ahead): the normal load, at the node's position, and D is let go of.
+  core.applyPlayer(onTrack(C, 1_000, []));
+  await settle();
+  const [next] = holding(exportOf(C));
+  next.ready();
+  assertEquals([next === track, holding(exportOf(D)).length, holding(exportOf(B)).length, next.currentTime], [true, 0, 0, (1_000 + LEAD) / 1000]);
+});
+
+Deno.test("a recording with a queue plays its parts as before: no track is loaded ahead after it (the node goes back to the held one)", async () => {
+  const id = "60718293-a4b5-4c63-d7e8-f9a0b1c2d3e4";
+  await start({ ...playing(id, 85_000), queue: [C] }, { ["GET " + listenOf(id)]: twoParts(id) });
+  const [part] = holding(partOf(id, 1));
+  part.ready();
+  await tick({ recording: id }, 86_000);
+  await tick({ recording: id }, 87_000);
+  assertEquals([holding(exportOf(C)).length, holding(partOf(id, 1)).length], [0, 1]);
 });
