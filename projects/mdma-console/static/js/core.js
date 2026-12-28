@@ -45,7 +45,7 @@ export const store = {
   tracks: new Map(), // hash -> Track (see logic.js for the shape)
   order: [], // hashes, catalogue order
   playlists: [], // [{ name, hashes: [full hash, file order, duplicates kept], unavailable: count of lines without a track }]
-  player: { state: "idle", now: null, ref: null, recording: null, queue: [], offline: false, position: null, output: null, muted: null, preview: null }, // now: what is audible as logic.js itemKey (a track's hash, "recording:<uuid>"); ref: the node's raw value of it (for a seek); recording: the recordings row while one is audible, else null; muted: the node renders silence (ADR-064), null when it cannot say; // state: idle|playing|paused; output: absent|starting|running|stalled|null (unknown); preview: null, or while `now` is a preview { back_to: hash|null, back_at_ms, back_transport } (all null when it goes back to nothing)
+  player: { state: "idle", now: null, ref: null, recording: null, recording_error: null, queue: [], offline: false, position: null, output: null, muted: null, preview: null }, // now: what is audible as logic.js itemKey (a track's hash, "recording:<uuid>"); ref: the node's raw value of it (for a seek); recording: the recordings row while one is audible, else null; recording_error: the library's words when that row could not be read; muted: the node renders silence (ADR-064), null when it cannot say; // state: idle|playing|paused; output: absent|starting|running|stalled|null (unknown); preview: null, or while `now` is a preview { back_to: hash|null, back_at_ms, back_transport } (all null when it goes back to nothing)
   nb: {}, // per-view narrowing text, keyed by view key
   f: {}, // per-view filters keyed by view key (like nb); absent means none. Read with narrow.js filtersOf(key). Sticky for the session
   ni: {}, // per-view instance (album or artist name) the narrowing state in nb/f belongs to; see narrow.js claimNarrowing
@@ -295,12 +295,15 @@ export function applyPlayer(body) {
   const muted = body.muted ?? null;
   const preview = body.preview ?? null;
   const recording = body.recording ?? null;
-  const changed = p.state !== body.state || p.now !== now || p.output !== out || p.muted !== muted || !sameJson(p.preview, preview) || !sameJson(p.recording, recording);
+  const recordingError = body.recording_error ?? null;
+  const changed =
+    p.state !== body.state || p.now !== now || p.output !== out || p.muted !== muted || !sameJson(p.preview, preview) || !sameJson(p.recording, recording) || p.recording_error !== recordingError;
   if (p.now !== now) p.position = null;
   p.state = body.state;
   p.now = now;
   p.ref = body.now ?? null;
   p.recording = recording;
+  p.recording_error = recordingError;
   p.output = out;
   p.muted = muted;
   p.preview = preview;

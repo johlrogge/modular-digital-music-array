@@ -138,6 +138,8 @@ export interface ApiPlayer {
   now: PlayRef | null;
   /** The recordings row (as GET /api/recordings has it) while a recording is audible, else null. */
   recording?: ApiRecording | null;
+  /** While a recording is audible and the node could not read its row (`recording` null): the library's words. Else null. */
+  recording_error?: string | null;
   queue: string[];
   output: "absent" | "starting" | "running" | "stalled" | null;
   /** The node renders silence (ADR-064); null from a node that cannot say. Absent from old consoles' fakes. */

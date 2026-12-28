@@ -13,7 +13,7 @@ import { openMenu } from "./overlays.js";
 import { pageWorld } from "./pageFrames.js";
 import { startMarks } from "./playerMarks.js";
 import { noModifiers } from "./keys.js";
-import { titleOf } from "./recordingsLogic.js";
+import { audibleRecording } from "./recordingsLogic.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -76,18 +76,18 @@ function previewLabel(pv) {
 
 /**
  * What the bar and the player show while a recording plays on the node (a held listen, ADR-065):
- * its title, its sleeve, and "Playing recording · Back to <held> · m:ss" under the title. Null
- * unless a recording is audible.
+ * recordingsLogic's audibleRecording, its sleeve, and "Playing recording · Back to <held> · m:ss"
+ * under the title. Null unless a recording is audible.
  */
 function recordingView(p, pv) {
-  const rec = !isIdle(p) && p.recording;
+  const rec = audibleRecording(p);
   if (!rec) return null;
-  const title = titleOf(rec);
   return {
-    title,
-    artist: rec.artist || "",
-    sub: ["Playing recording", pv && pv.sub].filter(Boolean).join(" · "),
-    sleeve: { hash: p.now, title, cover_url: rec.cover_url },
+    title: rec.title,
+    artist: rec.artist,
+    says: rec.says,
+    sub: [rec.says, pv && pv.sub].filter(Boolean).join(" · "),
+    sleeve: { hash: p.now, title: rec.title, cover_url: rec.cover_url },
   };
 }
 
@@ -142,7 +142,7 @@ function render() {
     a.setAttribute("href", "#/recordings");
     const dur = durationMs();
     $("#p-meta").textContent = dur ? fmtMs(dur, "round") : "";
-    $("#p-kick").textContent = "Playing recording";
+    $("#p-kick").textContent = rec.says;
     $("#p-from").textContent = pv ? pv.sub : "";
     paintArt($("#p-art"), rec.sleeve);
     $("#p-tint").style.backgroundImage = artBg(rec.title);

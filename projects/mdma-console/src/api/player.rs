@@ -24,8 +24,8 @@ use axum::{
 };
 use gateway_client::{Command, GatewayClient, LibraryRequest};
 use library_ipc_client::{
-    entries_for_playback, interpret_playlist_entries, CanonicalHash, ClientError, PlayableEntries,
-    PlaylistName, RecordingId,
+    entries_for_playback, interpret_playlist_entries, CanonicalHash, PlayableEntries, PlaylistName,
+    RecordingId,
 };
 use mdma_client::{
     seek_to, skip_beats, LibraryBackend, NodeError, Placement, PlaybackBackend, SeekError,
@@ -104,6 +104,9 @@ pub struct ApiPlayer {
     /// The recordings row (as `GET /api/recordings` has it) while a recording is audible, else
     /// null: what the bar names it by.
     pub recording: Option<ApiRecording>,
+    /// The library's words when a recording is audible and its row could not be read (then
+    /// `recording` is null), else null. The transport facts above stand either way.
+    pub recording_error: Option<String>,
 }
 
 /// What one read of the player found.
@@ -112,21 +115,9 @@ struct Snapshot {
     queue: Vec<ContentHash>,
     output: Option<OutputHealth>,
     muted: Option<bool>,
-    /// The audible recording's row; `None` unless one is audible.
-    recording: Option<ApiRecording>,
-}
-
-/// Why the player could not be read: playback's answer, or the library's about the audible
-/// recording.
-enum ReadFailure {
-    Playback(PlaybackFailure),
-    Library(ClientError),
-}
-
-impl From<PlaybackFailure> for ReadFailure {
-    fn from(failure: PlaybackFailure) -> Self {
-        ReadFailure::Playback(failure)
-    }
+    /// The audible recording's row: `Ok(None)` unless one is audible, `Err` with the library's
+    /// words when its row could not be read.
+    recording: Result<Option<ApiRecording>, String>,
 }
 
 /// Whether the node is muted. Never fails, as [`output_of`]: an old node reads as unknown.
@@ -205,7 +196,10 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
     let queue = strings(&snapshot.queue);
     let output = snapshot.output;
     let muted = snapshot.muted;
-    let recording = snapshot.recording;
+    let (recording, recording_error) = match snapshot.recording {
+        Ok(row) => (row, None),
+        Err(words) => (None, Some(words)),
+    };
     match snapshot.transport {
         TransportStatus::Idle => ApiPlayer {
             state: PlayerState::Idle,
@@ -217,6 +211,7 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
             duration_ms: None,
             preview: None,
             recording: None,
+            recording_error: None,
         },
         TransportStatus::Loaded {
             transport,
@@ -234,31 +229,38 @@ fn api_player(snapshot: Snapshot) -> ApiPlayer {
             duration_ms: duration_ms.map(|p| p.as_millis()),
             preview: preview.map(ApiPreview::from),
             recording,
+            recording_error,
         },
     }
 }
 
-/// The row of the recording `transport` says is audible, read from the library; `None` without
-/// asking it when a track is audible or nothing is. A library that cannot answer is an error,
-/// never a player without the row.
+/// The row of the recording `transport` says is audible, read from the library; `Ok(None)`
+/// without asking it when a track is audible or nothing is. A library that cannot answer is
+/// `Err` with its words, logged: the player still answers with what playback said (a pause that
+/// took effect is never reported as failed), and says why the row is missing.
 fn audible_recording(
     client: &GatewayClient,
     transport: &TransportStatus,
-) -> Result<Option<ApiRecording>, ClientError> {
-    match transport {
-        TransportStatus::Loaded {
-            now: PlayRef::Recording(id),
-            ..
-        } => LibraryBackend::Gateway(client.clone())
-            .get_recording(id)
-            .map(|info| Some(ApiRecording::from(&info))),
-        _ => Ok(None),
-    }
+) -> Result<Option<ApiRecording>, String> {
+    let TransportStatus::Loaded {
+        now: PlayRef::Recording(id),
+        ..
+    } = transport
+    else {
+        return Ok(None);
+    };
+    LibraryBackend::Gateway(client.clone())
+        .get_recording(id)
+        .map(|info| Some(ApiRecording::from(&info)))
+        .map_err(|error| {
+            tracing::warn!(recording = %id, %error, "Could not read the audible recording");
+            error.to_string()
+        })
 }
 
-fn snapshot(client: &GatewayClient) -> Result<Snapshot, ReadFailure> {
+fn snapshot(client: &GatewayClient) -> Result<Snapshot, PlaybackFailure> {
     let transport = transport_of(client)?;
-    let recording = audible_recording(client, &transport).map_err(ReadFailure::Library)?;
+    let recording = audible_recording(client, &transport);
     Ok(Snapshot {
         transport,
         queue: queue_of(client)?,
@@ -269,15 +271,15 @@ fn snapshot(client: &GatewayClient) -> Result<Snapshot, ReadFailure> {
 }
 
 /// The reply of `GET /api/player`: `{state, now, queue, output, muted, position_ms,
-/// duration_ms, preview, recording}`, the one answer every transport route ends with.
+/// duration_ms, preview, recording, recording_error}`, the one answer every transport route
+/// ends with.
 fn player_reply(client: &GatewayClient) -> Reply {
     match snapshot(client) {
         Ok(snap) => (
             StatusCode::OK,
             serde_json::to_value(api_player(snap)).unwrap_or_default(),
         ),
-        Err(ReadFailure::Playback(failure)) => playback_failed(&failure),
-        Err(ReadFailure::Library(error)) => library_failed(&error),
+        Err(failure) => playback_failed(&failure),
     }
 }
 
@@ -285,7 +287,13 @@ fn player_reply(client: &GatewayClient) -> Reply {
 /// `failed`.
 fn then_player(client: &GatewayClient, command: &Command) -> Reply {
     match send(client, command) {
-        Ok(_) => player_reply(client),
+        Ok(_) => {
+            if let Command::PreviewRecording { recording, .. } = command {
+                // Shows on the node that a recording was asked for, not only that it plays.
+                tracing::info!(%recording, "PreviewRecording sent");
+            }
+            player_reply(client)
+        }
         Err(failure) => playback_failed(&failure),
     }
 }
@@ -434,13 +442,7 @@ fn preview_recording(client: &GatewayClient, id: RecordingId) -> Reply {
         deck: Deck::A,
         recording: id,
     };
-    match send(client, &command) {
-        Ok(_) => {
-            tracing::info!(recording = %id, "PreviewRecording sent");
-            player_reply(client)
-        }
-        Err(failure) => playback_failed(&failure),
-    }
+    then_player(client, &command)
 }
 
 /// `POST /api/preview {hash, from_ms?, click?}` or `{recording}`: play the track or the recording
@@ -963,6 +965,7 @@ mod tests {
             duration_ms: None,
             preview: None,
             recording: None,
+            recording_error: None,
         };
         let json = serde_json::to_value(player(full_a())).unwrap();
         assert_eq!(json["now"], json!(format!("sha256:{}", "a".repeat(64))));
@@ -990,6 +993,7 @@ mod tests {
                 back_transport: Some(PlayerState::Playing),
             }),
             recording: None,
+            recording_error: None,
         };
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(
@@ -1003,6 +1007,7 @@ mod tests {
                 "preview",
                 "queue",
                 "recording",
+                "recording_error",
                 "state"
             ]
         );
@@ -1040,6 +1045,7 @@ mod tests {
             duration_ms: None,
             preview: None,
             recording: None,
+            recording_error: None,
         };
         let json = serde_json::to_value(&p).unwrap();
         assert!(json["now"].is_null());
@@ -1418,7 +1424,8 @@ mod tests {
             body_json(res).await,
             json!({
                 "state": "playing", "now": X, "queue": [A], "output": null, "muted": null,
-                "position_ms": 1000, "duration_ms": 200_000, "preview": null, "recording": null
+                "position_ms": 1000, "duration_ms": 200_000, "preview": null, "recording": null,
+                "recording_error": null
             })
         );
         assert!(gw
@@ -1956,7 +1963,8 @@ mod tests {
             body_json(res).await,
             json!({
                 "state": "playing", "now": X, "queue": [A], "output": null, "muted": null,
-                "position_ms": 1000, "duration_ms": 200_000, "preview": null, "recording": null
+                "position_ms": 1000, "duration_ms": 200_000, "preview": null, "recording": null,
+                "recording_error": null
             })
         );
 
@@ -1966,7 +1974,8 @@ mod tests {
             body_json(res).await,
             json!({
                 "state": "idle", "now": null, "queue": [], "output": null, "muted": null,
-                "position_ms": null, "duration_ms": null, "preview": null, "recording": null
+                "position_ms": null, "duration_ms": null, "preview": null, "recording": null,
+                "recording_error": null
             })
         );
     }
@@ -2388,7 +2397,7 @@ mod tests {
         let gw = recording_script(Ok(friday()), accepted, recording_loaded());
         for id in [json!("nope"), json!(7), json!({"recording": "x"})] {
             let res = preview_call(&gw, json!({ "recording": id })).await;
-            assert!(res.status().is_client_error(), "{id}: {}", res.status());
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{id}");
         }
         assert!(gw.requests().is_empty());
     }
@@ -2469,20 +2478,92 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_player_whose_recording_the_library_cannot_read_is_an_error_never_a_200() {
-        let gw = FakeGateway::start(|req| match req {
+    /// Recording 7, `transport`, on a node whose library answers every request with `library`.
+    fn library_failing(transport: Transport, library: fn() -> GatewayResponse) -> FakeGateway {
+        FakeGateway::start(move |req| match req {
             GatewayRequest::Playback {
                 request: Command::GetTransport { .. },
-            } => playback_ok(Some(ResponseData::Transport(recording_loaded()))),
-            GatewayRequest::Library { .. } => GatewayResponse::Error {
-                message: "library unavailable".into(),
-            },
+            } => {
+                let TransportStatus::Loaded {
+                    now,
+                    position_ms,
+                    duration_ms,
+                    preview,
+                    ..
+                } = recording_loaded()
+                else {
+                    unreachable!()
+                };
+                playback_ok(Some(ResponseData::Transport(TransportStatus::Loaded {
+                    transport,
+                    now,
+                    position_ms,
+                    duration_ms,
+                    preview,
+                })))
+            }
+            GatewayRequest::Playback {
+                request: Command::QueueList,
+            } => playback_ok(Some(ResponseData::Queue(vec![]))),
+            GatewayRequest::Library { .. } => library(),
             _ => playback_ok(None),
+        })
+    }
+
+    fn library_down() -> GatewayResponse {
+        GatewayResponse::Error {
+            message: "library unavailable".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_player_whose_recording_the_library_cannot_read_answers_the_transport_and_why() {
+        let gw = library_failing(Transport::Playing, library_down);
+        let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["state"], "playing");
+        assert_eq!(body["now"], json!({"recording": recording_id(7)}));
+        assert_eq!(body["position_ms"], 61_000);
+        assert_eq!(body["preview"]["back_to"], B);
+        assert!(body["recording"].is_null(), "{body}");
+        let words = body["recording_error"].as_str().unwrap_or_default();
+        assert!(words.contains("library unavailable"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_player_whose_recording_is_gone_from_the_library_is_still_a_200() {
+        let gw = library_failing(Transport::Playing, || {
+            library_ok(LibraryResponse::Error(ProtocolError::RecordingNotFound {
+                id: recording_id(7),
+            }))
         });
         let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
-        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-        assert!(body_json(res).await["error"].is_string());
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert!(body["recording"].is_null(), "{body}");
+        assert!(body["recording_error"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_pause_while_a_recording_plays_and_the_library_fails_answers_the_paused_player() {
+        let gw = library_failing(Transport::Paused, library_down);
+        let res = send_post_json(test_app_with(gw.addr()), "/api/pause", &json!({})).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["state"], "paused");
+        assert!(body["recording_error"].is_string(), "{body}");
+        assert!(gw
+            .commands()
+            .iter()
+            .any(|c| matches!(c, Command::Pause { deck: Deck::A })));
+    }
+
+    #[tokio::test]
+    async fn the_player_has_no_recording_error_while_the_row_reads() {
+        let gw = recording_script(Ok(friday()), accepted, recording_loaded());
+        let res = send_get(test_app_with(gw.addr()), "/api/player", None).await;
+        assert!(body_json(res).await["recording_error"].is_null());
     }
 
     // ---- back ----

@@ -63,6 +63,19 @@ Deno.test("the bar names the recording and says it plays, and what Back goes bac
   assertEquals(bar()[0], "Untitled recording");
 });
 
+Deno.test("a recording whose details the node could not read still plays in the bar, and says why", () => {
+  core.applyPlayer({ ...playingRecording("Friday night"), recording: null, recording_error: "the library: timed out" });
+  assertEquals([...bar(), text("p-kick")], [
+    "Recording",
+    "Playing recording (details unavailable: the library: timed out) · Back to Song b · 2:31",
+    true,
+    "Playing recording (details unavailable: the library: timed out)",
+  ]);
+  // The row read again: the note goes.
+  core.applyPlayer(playingRecording("Friday night"));
+  assertEquals(bar()[1], "Playing recording · Back to Song b · 2:31");
+});
+
 Deno.test("the store keeps the key for comparisons and the node's value for a seek", () => {
   core.applyPlayer(playingRecording("Friday night"));
   assertEquals([store.player.now, store.player.ref, store.player.recording.title], ["recording:" + UUID, { recording: UUID }, "Friday night"]);
