@@ -186,6 +186,25 @@ Deno.test("a pin seeks exactly to its hot cue, naming the track", async () => {
   }
 });
 
+Deno.test("a key a focused element already took (a list row paging its rows) is not the timeline's too; one it leaves is", async () => {
+  const d = await deck(TRACK_A);
+  const row = doc.el("div", { tabindex: "0" });
+  doc.body.append(row);
+  row.addEventListener("keydown", (e: Event) => (e as KeyboardEvent).key === "PageDown" && e.preventDefault());
+  try {
+    row.focus();
+    doc.press("PageDown");
+    await drawn();
+    const taken = seeks();
+    doc.press("PageUp");
+    await drawn();
+    assertEquals([taken, seeks()], [[], [{ to_ms: 0, placement: "free", hash: A }]]);
+  } finally {
+    row.remove();
+    d.stop();
+  }
+});
+
 Deno.test("the preview keys: , and . cycle n round, 1 and 2 jump to their hot cues, 3 says there is none; held, each acts once", async () => {
   const d = await deck(TRACK_A);
   try {
@@ -409,7 +428,7 @@ Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from w
   const key = (k: string, shift = false, repeat = false) => tlUpdate(s, keyAction({ key: k, shiftKey: shift, repeat }, 21_000)!).effects;
   assertEquals([key("ArrowRight"), key("ArrowLeft", true), key("PageDown"), key("4")], [
     [{ type: "beats", hash: A, by: 8 }],
-    [{ type: "seek", hash: A, ms: 20_000 }],
+    [{ type: "seek", hash: A, ms: 18_000 }],
     [{ type: "seek", hash: A, ms: 32_000 }],
     [{ type: "toast", text: "No hot cue 4" }],
   ]);
@@ -417,6 +436,55 @@ Deno.test("tlUpdate: the keys as effects, a step at the size shown, marks from w
   assertEquals([top.state.step, top.effects, keyAction({ key: "1", shiftKey: true, repeat: false }, 0), keyAction({ key: "x", shiftKey: false, repeat: false }, 0)], [1, [{ type: "step", n: 1 }], null, null]);
   const noGrid = readyState({ load: { data: { ...TIMELINE, grid: null }, spec: { meta: null } } });
   assertEquals([tlUpdate(noGrid, keyAction({ key: "ArrowRight", shiftKey: false, repeat: false }, 0)!).effects, tlUpdate(noGrid, keyAction({ key: "ArrowRight", shiftKey: false, repeat: true }, 0)!).effects], [[{ type: "toast", text: NO_GRID }], []]);
+});
+
+/** The seeks of a run of actions from `s`, and the state it ends in. */
+function run(s: ReturnType<typeof readyState>, actions: Parameters<typeof tlUpdate>[1][]) {
+  const seeks: number[] = [];
+  for (const a of actions) {
+    const step = tlUpdate(s, a);
+    step.effects.forEach((e) => e.type === "seek" && seeks.push(e.ms));
+    s = step.state as typeof s;
+  }
+  return { seeks, s };
+}
+const press = (k: string, pos: number, shift = false) => keyAction({ key: k, shiftKey: shift, repeat: false }, pos)!;
+const tick = (pos: number) => ({ type: "at", pos, dur: 240_000 }) as const;
+
+Deno.test("tlUpdate: paused 1 ms short of a phrase start (a seek lands a sample short), PageDown twice goes on to the next phrase start and the one after", () => {
+  // Paused: the playhead stays where each seek lands, a sample short of the mark.
+  const { seeks, s } = run(readyState({ pos: 31_999 }), [tick(31_999), press("PageDown", 31_999), tick(47_999), press("PageDown", 47_999), tick(63_999)]);
+  assertEquals([seeks, s.aim], [[48_000, 64_000], { marks: "phrases_ms", ms: 64_000, landed: true }]);
+});
+
+Deno.test("tlUpdate: playing, PageUp, a tick 600 ms on and PageUp again walk back two phrases, never restarting the one it is in", () => {
+  const { seeks } = run(readyState(), [tick(33_000), press("PageUp", 33_000), tick(16_600), press("PageUp", 16_600)]);
+  assertEquals(seeks, [16_000, 0]);
+});
+
+Deno.test("tlUpdate: a second step before the first seek has landed goes on from where the first went", () => {
+  // The ticks still show where the playhead was until the node answers.
+  const { seeks } = run(readyState(), [tick(31_999), press("PageDown", 31_999), tick(32_016), press("PageDown", 32_016)]);
+  assertEquals(seeks, [48_000, 64_000]);
+});
+
+Deno.test("tlUpdate: Shift+ArrowRight 1 ms short of a bar start goes to the next bar, and on from there", () => {
+  const { seeks } = run(readyState(), [press("ArrowRight", 31_999, true), tick(33_999), press("ArrowRight", 33_999, true)]);
+  assertEquals(seeks, [34_000, 36_000]);
+});
+
+Deno.test("tlUpdate: the step cursor goes once the playhead has left its span, and steps go from the playhead again", () => {
+  const { seeks, s } = run(readyState(), [press("PageDown", 0), tick(16_000), tick(40_000), press("PageDown", 40_000)]);
+  assertEquals([seeks, s.aim?.ms], [[16_000, 48_000], 48_000]);
+});
+
+Deno.test("tlUpdate: a beat step, a hot cue, a pin, a click on the strip and another track let go of the step cursor", () => {
+  const aimed = run(readyState(), [press("PageDown", 0)]).s;
+  const after = (a: Parameters<typeof tlUpdate>[1]) => tlUpdate(aimed, a).state.aim;
+  assertEquals(aimed.aim, { marks: "phrases_ms", ms: 16_000, landed: false });
+  assertEquals([after(press("ArrowRight", 0)), after({ type: "beats", dir: -1 }), after(press("1", 0)), after({ type: "pin", at_ms: 60_000 }), after({ type: "picked" }), after({ type: "track", hash: B, url: null })], [null, null, null, null, null, null]);
+  // After a pin a step goes from the playhead, not from the cursor.
+  assertEquals(run(aimed, [{ type: "pin", at_ms: 60_000 }, press("PageDown", 0)]).seeks, [60_000, 16_000]);
 });
 
 Deno.test("tlUpdate: Compute queued waits for the first recheck; one unsettled waits for the next; after the last, not available; complete asks once", () => {

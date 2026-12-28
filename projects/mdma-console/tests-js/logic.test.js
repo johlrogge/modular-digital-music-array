@@ -1,5 +1,5 @@
 // Run with `just console-js-test`. Kept out of static/, which is all served.
-import { markTarget, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, previousAction, PREVIOUS_RESTARTS_AFTER_MS, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent, itemKey, isRecordingRef, isPreviewOf } from "../static/js/logic.js";
+import { markTarget, ON_MARK_MS, stepKeyDir, appendOps, editOutcome, insertedCount, addedAndSkipped, speakerRows, muteButton, previousAction, PREVIOUS_RESTARTS_AFTER_MS, outputWarning, metaLine, bandcampSummary, bandcampLine, uploadName, uploadPath, uploadRow, tooLarge, ingestSummary, inboxFiles, isConverting, fileNote, canActOn, ingestedOne, doneRows, packageRows, packageBadge, consoleChanged, pluginRows, updatesSummary, updateProgress, UPDATE_JOB, installJob, jobName, jobBusy, pendingFor, shown, ownedLogEvent, itemKey, isRecordingRef, isPreviewOf } from "../static/js/logic.js";
 import { trackComparator, sortTracks, albumOrder, groupAlbums, groupArtists, visiblePlaylists, removeAt, moveToNext, reorder, filterGroups, isNarrowedBy, rangeOn, RANGES, bpmParam, bpmChip, BPM_PRESETS, migrateBpmRange,playlistRows, unavailableReason, albumCovers, outputDown, isIdle, trackTitle, markLabel, likeView, fnv, initials, placeholderTrack, coverOf, coverUrlOf, artKey, recentAlbums, cardTracks, playlistTracksIn } from "../static/js/logic.js";
 
 import { fill } from "../static/js/dom.js";
@@ -374,40 +374,47 @@ Deno.test("the mixed add toast says how many were added and how many were alread
 
 const bars = [100, 2100, 4100];
 
-Deno.test("next bar is the first start after the position", () => {
+Deno.test("next bar is the first start after the bar the position is in", () => {
   eq(markTarget(bars, 0, 1), 100);
   eq(markTarget(bars, 100, 1), 2100);
   eq(markTarget(bars, 2000, 1), 2100);
 });
 
+Deno.test("a position up to ON_MARK_MS short of a bar start is on it, as a seek lands a sample short: forward goes on to the next one", () => {
+  eq(markTarget(bars, 2100 - 1, 1), 4100);
+  eq(markTarget(bars, 2100 - ON_MARK_MS, 1), 4100);
+  eq(markTarget(bars, 2100 - ON_MARK_MS - 1, 1), 2100);
+  eq(markTarget(bars, 2100 - 1, -1), 100);
+  eq(markTarget(bars, 2100 - ON_MARK_MS - 1, -1), 0);
+});
+
 Deno.test("next bar after the last is nothing", () => {
   eq(markTarget(bars, 4100, 1), null);
+  eq(markTarget(bars, 4100 - 1, 1), null);
   eq(markTarget([], 0, 1), null);
 });
 
-Deno.test("previous bar is the last start before the position", () => {
-  eq(markTarget(bars, 3000, -1), 2100);
-  eq(markTarget(bars, 5000, -1), 4100);
-});
-
-Deno.test("just past a bar start goes to the bar before it", () => {
-  eq(markTarget(bars, 2100 + 100, -1), 100);
+Deno.test("previous bar is the start before the bar the position is in, never a restart of that bar (Joakim, Ludwig 1688)", () => {
   eq(markTarget(bars, 2100, -1), 100);
-  eq(markTarget(bars, 2100 + 151, -1), 2100);
+  eq(markTarget(bars, 2100 + 1, -1), 100);
+  eq(markTarget(bars, 3000, -1), 100);
+  eq(markTarget(bars, 5000, -1), 2100);
 });
 
 Deno.test("previous bar with none before is the track start", () => {
   eq(markTarget(bars, 150, -1), 0);
+  eq(markTarget(bars, 50, -1), 0);
   eq(markTarget([], 900, -1), 0);
 });
 
 const phrases = [100, 32100, 64100];
 
-Deno.test("phrase steps move between phrase starts the same way", () => {
+Deno.test("phrase steps move between phrase starts the same way: back from mid-phrase goes to the phrase start before it", () => {
   eq(markTarget(phrases, 5000, 1), 32100);
   eq(markTarget(phrases, 64100, 1), null);
-  eq(markTarget(phrases, 40000, -1), 32100);
+  eq(markTarget(phrases, 40000, -1), 100);
   eq(markTarget(phrases, 32100 + 100, -1), 100);
+  eq(markTarget(phrases, 64100 - 1, -1), 32100);
   eq(markTarget(phrases, 50, -1), 0);
   eq(markTarget([], 50, 1), null);
 });

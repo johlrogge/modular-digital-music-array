@@ -318,7 +318,9 @@ test("a timeline that failed to load is asked for again at the next player event
 
 test("the timeline keys seek the previewed track: beats, bars and phrases both ways", async () => {
   await playing(A);
-  // From 21 s, told before each key: a seek makes the clock forget where it was. One key at a time: a seek
+  // From 21 s, told before each key: a seek makes the clock forget where it was. The playhead never reaches where
+  // a bar or phrase step went, so the next one goes on from there (timeline.ts, the step cursor): Shift+Left from
+  // the bar at 22 s, PageDown from the one at 20 s, PageUp from the phrase at 32 s. One key at a time: a seek
   // sent while another is out replaces the one waiting (core.js lane).
   for (const [k, held] of [["ArrowRight", {}], ["ArrowLeft", {}], ["ArrowRight", { shiftKey: true }], ["ArrowLeft", { shiftKey: true }], ["PageDown", {}], ["PageUp", {}]] as const) {
     at(A, 21_000);

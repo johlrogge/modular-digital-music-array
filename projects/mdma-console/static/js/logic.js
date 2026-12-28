@@ -1111,21 +1111,32 @@ export function isNarrowedBy(text, f) {
 /** What a step along the beat grid says on a track without one. */
 export const NO_GRID = "No beat grid for this track";
 
-/** How far past a mark still counts as "on" it when stepping back a mark (ms). */
-export const MARK_TOLERANCE_MS = 150;
+/** How far short of a mark (a bar start, a phrase start) a position still counts as on it, ms: a seek lands 0-1 ms short, as the engine floors to samples. */
+export const ON_MARK_MS = 20;
 
 /**
- * Where a step to the next or previous mark (a bar start, a phrase start) from `pos` (ms) lands, given
- * the ascending mark positions `marks` (ms). Forward (dir > 0) is the first mark after `pos`, or null
- * when there is none. Back is the last mark more than `tol` before `pos`, so a position just past a mark
- * goes to the mark before it and repeated presses keep moving; with none before, the start of the track (0).
+ * The mark of the ascending `marks` (ms) that `pos` (ms) is in: the last one at or before it, a position up to
+ * ON_MARK_MS short of a mark counting as on it. Null before the first mark.
  * @param {number[]} marks
  * @param {number} pos
- * @param {number} dir
- * @param {number} [tol]
  */
-export function markTarget(marks, pos, dir, tol = MARK_TOLERANCE_MS) {
-  return dir > 0 ? motionTarget(marks, pos, 1, 1) : motionTarget(marks, pos - tol, -1, 1) ?? 0;
+export function markIn(marks, pos) {
+  return marks.findLast((m) => m <= pos + ON_MARK_MS) ?? null;
+}
+
+/**
+ * Where a step to the next or previous mark (a bar start, a phrase start) from `pos` (ms) lands, given the
+ * ascending mark positions `marks` (ms). The step goes from the mark `pos` is in (markIn), so on a mark and between
+ * it and the next the rule is one: forward is the next mark, back the one before (never a restart of the bar or
+ * phrase you are in: Joakim, Ludwig 1688). Forward past the last mark is null; back with no mark before is the
+ * start of the track (0).
+ * @param {number[]} marks
+ * @param {number} pos
+ * @param {1 | -1} dir
+ */
+export function markTarget(marks, pos, dir) {
+  const to = motionTarget(marks, markIn(marks, pos) ?? pos, dir, 1);
+  return dir > 0 ? to : (to ?? 0);
 }
 
 /**
