@@ -282,8 +282,9 @@ export function update(state: State, action: Action): Step<State, Effect> {
     case "saved": {
       const p = panel(action.id);
       if (!action.rec) return p?.kind === "edit" ? { state: setPanel(action.id, { ...p, saving: false }), effects: [] } : stay;
-      // The node's answer is the row now; the form has done its work.
-      return { state: { ...state, listing: replaced(state, action.rec), panels: without(state.panels, action.id) }, effects: [] };
+      // The node's answer is the row now; the form has done its work. The list is read again, so that a read
+      // asked before the save, and answered after it, is dropped and can't put the old row back.
+      return reload({ ...state, listing: replaced(state, action.rec), panels: without(state.panels, action.id) });
     }
     case "coverPicked":
       return action.file && panel(action.id)?.kind === "edit" ? { state, effects: [{ type: "cover", id: action.id, file: action.file }] } : stay;
@@ -292,7 +293,8 @@ export function update(state: State, action: Action): Step<State, Effect> {
       // The file field is drawn anew either way, so the same file can be chosen again.
       const panels = p?.kind === "edit" ? { ...state.panels, [action.id]: { ...p, covers: p.covers + 1 } } : state.panels;
       if (!action.rec) return { state: { ...state, panels }, effects: [] };
-      return { state: { ...state, listing: replaced(state, action.rec), panels, broken: state.broken.filter((id) => id !== action.id) }, effects: [] };
+      // Read again as after a save: an older read can't put the old cover back.
+      return reload({ ...state, listing: replaced(state, action.rec), panels, broken: state.broken.filter((id) => id !== action.id) });
     }
     case "coverFailed":
       return state.broken.includes(action.id) ? stay : { state: { ...state, broken: [...state.broken, action.id] }, effects: [] };
@@ -471,7 +473,11 @@ export function recordingsRoot(host: HostElement, world: World): Root<Action> {
   const env = world.env ?? null;
   let watching: { stop: () => void } | null = null;
   const follows = new Map<string, () => void>();
+  // Each export's start request out, by recording id: an answer whose token is no longer here was
+  // unfollowed while it was out (its panel closed), and starts no follow and shows nothing.
+  const starts = new Map<string, object>();
   const stopFollow = (id: string) => {
+    starts.delete(id);
     follows.get(id)?.();
     follows.delete(id);
   };
@@ -547,17 +553,26 @@ export function recordingsRoot(host: HostElement, world: World): Root<Action> {
       case "export": {
         const { id, preset, normalize } = effect;
         const show = (view: JobView) => act({ type: "exportShown", id, view });
+        stopFollow(id);
+        const token = {};
+        starts.set(id, token);
+        const current = () => starts.get(id) === token && !life.gone();
         api(at(id, "export"), { method: "POST", body: { preset, normalize } }).then(
           (status: ExportStatus) => {
+            if (!current()) return;
+            starts.delete(id);
             // What the node says it started is what later statuses are compared with.
             const asked = { preset: status.preset ?? "", normalize: status.normalize ?? "" };
             const read = (s: ExportStatus) => exportView(s, asked);
             show(read(status));
-            if (read(status).kind !== "progress" || life.gone()) return;
-            stopFollow(id);
+            if (read(status).kind !== "progress") return;
             follows.set(id, followJobView({ fetch: () => api(status.status_url), read, what: "export", show, env }).stop);
           },
-          (error: unknown) => show({ kind: "failed", text: exportStartText(error as Failure) }),
+          (error: unknown) => {
+            if (!current()) return;
+            starts.delete(id);
+            show({ kind: "failed", text: exportStartText(error as Failure) });
+          },
         ).catch(fail);
         break;
       }

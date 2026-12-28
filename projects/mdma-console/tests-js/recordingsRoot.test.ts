@@ -294,6 +294,7 @@ Deno.test("recordings: Save sends only what changed, the row becomes the node's 
     const save = p.host.all("form")[0].all("button")[0];
     assertEquals(save.getAttribute("disabled"), "disabled");
     p.submit();
+    p.node.answers[LIST] = ok([rec(R1, "Late Friday", { genre: "House" })]); // the node's list after the save
     p.node.release("PATCH /api/recordings/" + R1);
     await p.after();
     assertEquals(p.writes(), [["PATCH /api/recordings/" + R1, { title: "Late Friday", genre: "House" }]]);
@@ -339,6 +340,7 @@ Deno.test("recordings: a cover is set as soon as it is chosen; the row shows it 
     p.draw();
     p.field("title")!.type("Typed");
     p.draw();
+    p.node.answers[LIST] = ok([rec(R1, "Friday night", { cover_url: "/covers/new" })]); // the node's list after the cover
     const file = { name: "cover.jpg" } as unknown as File;
     const input = p.field("cover")!;
     Object.defineProperty(input, "files", { value: [file], configurable: true });
@@ -486,6 +488,61 @@ Deno.test("recordings: Delete bins the recording and reads the list again; Undo 
   } finally {
     p.node.restore();
   }
+});
+
+Deno.test("recordings: an export closed while its start is out starts no follow, and a reopened panel shows none of its lines", async () => {
+  const START = "POST /api/recordings/" + R1 + "/export";
+  for (const close of ["Export", "Edit"]) {
+    const p = page({ [LIST]: ok([FRIDAY]), [PENDING]: ok([]), [PRESETS]: ok(OPTIONS), [START]: ok(render("running", { text: "decoding" })) }, [START]);
+    try {
+      await p.after();
+      await p.time.pass(5000); // nothing being saved: the saves' watch ends
+      p.press("Friday", "Export");
+      await p.after();
+      p.exportButton().click();
+      await p.after();
+      p.press("Friday", close); // closes the export panel while the start is held
+      p.draw();
+      if (close === "Edit") p.press("Friday", "Edit");
+      p.press("Friday", "Export"); // reopened
+      p.draw();
+      p.node.release(START);
+      await p.after();
+      p.node.answers["GET " + STATUS_URL] = ok(render("running", { text: "mastering 41%" }));
+      await p.time.pass(5000);
+      p.draw();
+      assertEquals([close, p.gets("GET " + STATUS_URL), p.time.waiting(), p.status(), p.exportButton().getAttribute("disabled")], [close, 0, 0, "", null]);
+    } finally {
+      p.node.restore();
+    }
+  }
+});
+
+Deno.test("recordings: Save reads the list again, so a read asked before it and answered after can't put the old row back", async () => {
+  const PATCH = "PATCH /api/recordings/" + R1;
+  const p = page({ [LIST]: ok([FRIDAY]), [PENDING]: ok([]), [PATCH]: ok(rec(R1, "Late Friday")) });
+  try {
+    await p.after();
+    p.press("Friday", "Edit");
+    p.draw();
+    p.field("title")!.type("Late Friday");
+    p.node.answers[LIST] = ok([rec(R1, "Late Friday")]);
+    p.submit();
+    await p.after();
+    assertEquals([p.gets(LIST), p.shown().rows[0].startsWith("Late Friday")], [2, true]);
+  } finally {
+    p.node.restore();
+  }
+  // The same, as data: the read out before the save (at 1) answers after it with the old row, and is dropped.
+  const go = (s: State, a: Action) => update(s, a).state;
+  let s = go(initial().state, { type: "read", at: 0, list: [FRIDAY] });
+  s = go(s, { type: "reload" });
+  const saved = update(s, { type: "saved", id: R1, rec: rec(R1, "Late Friday") });
+  assertEquals(saved.effects, [{ type: "load", at: 2 }]);
+  const stale = go(saved.state, { type: "read", at: 1, list: [FRIDAY] });
+  assertEquals(stale.listing, saved.state.listing);
+  const fresh = go(stale, { type: "read", at: 2, list: [rec(R1, "Late Friday")] }).listing;
+  assertEquals(fresh.kind === "ready" ? fresh.list[0].title : null, "Late Friday");
 });
 
 /* ------------------------------------------------------------ the stop */
