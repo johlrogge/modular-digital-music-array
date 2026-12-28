@@ -1,6 +1,7 @@
 // The editor's keys as a reducer (ADR-067 section 9): editorKey(state, key) gives the new state and the effect.
 // Pure: a key is a plain { key, ctrl, alt, meta, shift, repeat }.
 import { KEYMAP, editorKey, initialKeys, keyOf, keymapOf, pendingText } from "../static/js/editorKeys.js";
+import { TRANSPORT } from "../static/js/transportKeys.js";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -490,9 +491,45 @@ Deno.test("every key of the keymap, pressed, gives the effect of its row; none i
     for (const key of row.keys) {
       same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
       const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key, beat: 0 });
-      const prefix = { mark: "'", cue: "m", delete: "d" }[row.effect]; // a prefix key waits for its letter
+      const prefix = { cue: "m", delete: "d" }[row.effect]; // a prefix key waits for its letter
       const expected = prefix ?? (typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 });
       same([key, prefix ? out.state.pending : out.effect], [key, expected]);
     }
   }
+});
+
+/* ------------------------------------------------------------ the transport keys, the deck's too (#250 F4) */
+
+/** A key with the deck's step size n (8 unless said). */
+const t = (key, mods = {}) => ({ key, step: 8, ...mods });
+
+Deno.test("ArrowRight and ArrowLeft move n beats, the deck's step size; a count multiplies it", () => {
+  same(press([t("ArrowRight")]).last, { move: "beat", dir: 1, n: 8 });
+  same(press([t("ArrowLeft", { step: 16 })]).last, { move: "beat", dir: -1, n: 16 });
+  same(press(["3", t("ArrowRight", { step: 4 })]).last, { move: "beat", dir: 1, n: 12 });
+  same(press([t("ArrowRight", { repeat: true })]).last, { move: "beat", dir: 1, n: 8 }); // held, it repeats like any move
+});
+
+Deno.test("Shift+ArrowLeft moves a bar and PageDown a phrase, as J and l do; a count multiplies them", () => {
+  same(press([t("ArrowLeft", { shift: true })]).last, press("J").last);
+  same(press([t("ArrowRight", { shift: true })]).last, { move: "bar", dir: 1, n: 1 });
+  same(press([t("PageDown")]).last, press("l").last);
+  same(press([t("PageUp")]).last, { move: "phrase", dir: -1, n: 1 });
+  same(press(["2", t("PageDown")]).last, { move: "phrase", dir: 1, n: 2 });
+});
+
+Deno.test(", and . cycle the step size from the deck's, wrapping round; a count is ignored", () => {
+  same([press([t(",")]).last, press([t(".")]).last], [{ stepSize: 4 }, { stepSize: 16 }]);
+  same([press([t(".", { step: 32 })]).last, press([t(",", { step: 1 })]).last], [{ stepSize: 1 }, { stepSize: 32 }]);
+  same(press(["5", t(".")]).state, initialKeys());
+  same(press([t(".", { repeat: true })]).last, "consumed"); // held, it changes n once
+});
+
+Deno.test("the help lists each shared row once, from transportKeys.js, and the keymap shows them in Move and Cues", () => {
+  for (const row of TRANSPORT) {
+    same([row.label, KEYMAP.filter((r) => r === row).length], [row.label, 1]);
+    for (const key of row.keys) same([key, KEYMAP.filter((r) => r.keys.includes(key)).length], [key, 1]);
+  }
+  const keys = flat(keymapOf(initialKeys()));
+  for (const want of ["Move:←/→", "Move:Shift+←/→", "Move:PgUp/PgDn", "Move:, .", "Cues:'"]) same([want, keys.includes(want)], [want, true]);
 });

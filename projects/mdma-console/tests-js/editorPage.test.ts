@@ -567,3 +567,19 @@ test("? shows the help, the whole keymap, and ? again hides it", async () => {
   typed("?");
   assertEquals([...shown, helpShows()], [true, true, "j", false]);
 });
+
+test("the deck's keys move the cursor as on the deck: → n beats (the deck's n), . changes n for both, Shift+→ a bar, PageDown a phrase", async () => {
+  const ed = await open();
+  press("ArrowRight");
+  const beats = time(); // n is 8 beats of 500 ms
+  press(".");
+  const said = toastText();
+  press("ArrowRight");
+  const more = time();
+  press("ArrowRight", { shift: true });
+  const bar = time();
+  press("PageDown");
+  typed("?");
+  const rows = ed.querySelectorAll(".ed-help dt").filter((dt) => dt.textContent === "←/→").length;
+  assertEquals([beats, said, kept.get("mdma-beat-step"), more, bar, time(), rows, pageHeard], ["0:04 / 4:00", "16 beats a step", "16", "0:12 / 4:00", "0:14 / 4:00", "0:16 / 4:00", 1, []]);
+});

@@ -5,9 +5,11 @@
 // (only for a key the editor acts on: it calls preventDefault, notably for ', which would open Firefox's
 // quick find). Tab, a control's Enter and Space, and the browser's own shortcuts keep their defaults. Match on
 // e.key, never e.code: the keys the ADR keeps off [ ] { } \ | ~ and backtick are the ones a Swedish layout types
-// with AltGr. The keys that move are one table (KEYMAP); the help lists the same table.
+// with AltGr. The keys that move are one table (KEYMAP); the help lists the same table. The keys that move the play
+// position (arrows, page keys, , . and ') are transportKeys.js's, shared with the deck; KEYMAP lists its rows.
 import { EMPTY_LOOP, selectionSpan } from "./editorLogic.js";
 import { altGr, typedKey } from "./keys.js";
+import { CAPITAL_SLOT, LOWER_SLOT, SLOT_RANGE, SLOTS_ARE_CAPITALS, TRANSPORT, cycleStep, transportKey } from "./transportKeys.js";
 
 /**
  * The keymap, once: the editor's reducer reads it and the help is drawn from it. A row without an `effect` is only
@@ -26,8 +28,9 @@ export const KEYMAP = [
   { keys: ["l"], text: "Phrase forward", group: "Move", short: "phrase fwd", effect: { move: "phrase", dir: 1 } },
   { keys: ["H"], text: "Previous memory cue or memory loop", group: "Move", short: "prev memory", effect: { move: "memory", dir: -1 } },
   { keys: ["L"], text: "Next memory cue or memory loop", group: "Move", short: "next memory", effect: { move: "memory", dir: 1 } },
+  ...TRANSPORT.filter((r) => r.group === "Move"),
   { keys: ["1-9"], text: "Count before a move, 0 continues it: 16K is 16 bars", group: "Move", short: "count" },
-  { keys: ["'"], text: "then A to H (capitals; lower case is no slot): jump to that hot cue", group: "Cues", short: "jump to cue", effect: "mark" },
+  ...TRANSPORT.filter((r) => r.group === "Cues"),
   { keys: ["''"], text: "Jump back to where the cursor was before the last jump or pause", group: "Cues", short: "jump back" },
   { keys: ["m"], text: "then A to H (capitals; lower case is no slot): set that hot cue on the cursor's beat; it replaces your cue there and hides rekordbox's (a count is ignored). On a selection (v) it saves the selection as a hot loop in that slot instead; a selection of no beats is refused", group: "Cues", short: "set cue", effect: "cue" },
   { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing. On a selection (v) it saves the selection as a memory loop instead; the selection stays, so mA can make it a hot loop too", group: "Cues", short: "memory cue" },
@@ -56,17 +59,6 @@ export const KEYMAP = [
   { keys: ["Esc"], text: "Clear a count, leave the selection, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
 ];
 
-/**
- * The hot cue slots a ', m or d waits for: capitals only, after every prefix (Joakim, Ludwig 1688). Lower case after
- * them is never a slot: it is mm, ml, '', dd and dm. The one source of the keymap's "A-H" and of CAPITAL_SLOT.
- */
-const SLOT_RANGE = "A-H";
-const CAPITAL_SLOT = new RegExp(`^[${SLOT_RANGE}]$`);
-/** A slot's letter typed in lower case: no slot, said (SLOTS_ARE_CAPITALS) rather than silently dropped. */
-const LOWER_SLOT = new RegExp(`^[${SLOT_RANGE.toLowerCase()}]$`);
-/** What a lower-case slot letter after ', m or d says. */
-export const SLOTS_ARE_CAPITALS = "Hot cues are A-H";
-
 /** Which keymap shows for a key state: grid mode, a pending ', m or d, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m" | "d"} */
 export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
 
@@ -88,7 +80,7 @@ export function keymapOfMode(mode) {
   const shortOf = (/** @type {(r: typeof KEYMAP[number]) => boolean} */ is) => /** @type {typeof KEYMAP[number]} */ (KEYMAP.find(is)).short;
   /** @param {{ name: string, items: { keys: string, label: string }[] }[]} groups */
   const withAlways = (groups) => ({ mode, groups: [...groups, { name: "Out", items: KEYMAP.filter((r) => r.always).map(item) }] });
-  if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "mark") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
+  if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.keys[0] === "'") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
   if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, ...["m", "l"].map((key) => ({ keys: key, label: shortOf((r) => r.keys[0] === "m" + key) }))] }]);
   if (mode === "d") return withAlways([{ name: "Then", items: KEYMAP.filter((r) => r.keys[0].length === 2 && r.keys[0][0] === "d").map(item) }]);
   const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
@@ -151,11 +143,13 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
  * effect: "none" (not the editor's: its default stays), "consumed" (taken, nothing to do), "leave", "help"
  * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", "select" (the selection
  * started or was left: state.selection says which), { move: "beat" | "bar" | "phrase" | "memory", dir: 1 | -1, n },
- * { jump: "A".."H" | "back" }, { cue: "A".."H" } (m then the capital), "like" (ml: like the track, or unlike it) or
+ * { jump: "A".."H" | "back" }, { cue: "A".."H" } (m then the capital), "like" (ml: like the track, or unlike it),
+ * { stepSize: n } (, or .: the step size n becomes this) or
  * { refuse: words } (nothing done; the editor says why, as for a slot typed in lower case).
- * A held key repeats only moves. A selection is kept through every other key (moves extend it) until Esc.
+ * The keys that move the play position are transportKeys.js's: ← and → move n beats (`step`, the deck's step size,
+ * times the count). A held key repeats only moves. A selection is kept through every other key (moves extend it) until Esc.
  * @param {KeyState} state
- * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean, beat?: number | null }} k control: the key went to a button, link or field; beat: the cursor's beat (ms, editorLogic beatAt), null without a grid
+ * @param {{ key: string, ctrl?: boolean, alt?: boolean, meta?: boolean, shift?: boolean, repeat?: boolean, control?: boolean, beat?: number | null, step: number }} k control: the key went to a button, link or field; beat: the cursor's beat (ms, editorLogic beatAt), null without a grid; step: the deck's step size n
  * @returns {{ state: KeyState, effect: any }}
  */
 export function editorKey(state, k) {
@@ -196,12 +190,18 @@ function step(state, k) {
   }
   if (/^[0-9]$/.test(k.key) && (k.key !== "0" || state.count)) return { state: { ...state, count: state.count + k.key }, effect: "consumed" };
   if (k.key === "T" || k.key === "t") return { state: { ...state, grid: k.key === "T" ? "sticky" : "once" }, effect: "consumed" }; // a count typed before it carries on
+  const count = Number(state.count) || 1;
+  const moved = transportKey({ key: k.key, shiftKey: k.shift });
+  if (moved) {
+    if ("prefix" in moved) return { state: { ...after, pending: "'" }, effect: "consumed" };
+    if ("cycle" in moved) return { state: after, effect: { stepSize: cycleStep(k.step, moved.cycle) } }; // a count is ignored
+    return { state: after, effect: { ...moved, n: count * (moved.move === "beat" ? k.step : 1) } };
+  }
   const effect = (state.grid && GRID_EFFECTS.get(k.key)) || EFFECTS.get(k.key);
   if (!effect) return { state: after, effect: "none" };
-  if (effect === "mark") return { state: { ...after, pending: "'" }, effect: "consumed" };
   if (effect === "cue") return { state: { ...after, pending: "m" }, effect: "consumed" }; // `after` has no count: one typed before m is ignored
   if (effect === "delete") return { state: { ...after, pending: "d" }, effect: "consumed" }; // no count either
   if (effect === "help") return { state: { ...after, help: !state.help }, effect };
   if (effect === "select") return typeof k.beat === "number" ? { state: { ...after, selection: { anchorMs: k.beat } }, effect } : { state: after, effect: { refuse: NO_GRID_TO_SELECT } };
-  return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: Number(state.count) || 1 } };
+  return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: count } };
 }
