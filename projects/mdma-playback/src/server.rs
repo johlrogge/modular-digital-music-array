@@ -871,22 +871,16 @@ impl Server {
             self.seek_epoch.bump();
             return self.create_response(Ok(()), None);
         };
-        match &error {
-            // It answered no to the load, or never got it: it plays what it played.
-            ServerError::Refused(_) | ServerError::Unreachable { .. } => {
-                warn!("The source refused the preview of {audible}: {error}; nothing changed");
-                self.state.lock().await.preview_refused(&audible, before);
+        if changed_nothing(&error) {
+            warn!("The source refused the preview of {audible}: {error}; nothing changed");
+            self.state.lock().await.preview_refused(&audible, before);
+        } else {
+            warn!("The preview of {audible} failed: {error}; it stands, paused");
+            for event in self.state.lock().await.preview_failed(&audible) {
+                publish_event_on_socket(&self.event_pub, &event);
             }
-            // A seek or play after the load failed (`AfterLoad`), or what the
-            // source did is unknown (a timeout, a garbled answer).
-            _ => {
-                warn!("The preview of {audible} failed: {error}; it stands, paused");
-                for event in self.state.lock().await.preview_failed(&audible) {
-                    publish_event_on_socket(&self.event_pub, &event);
-                }
-                // The load may have dropped the source's preload.
-                self.seek_epoch.bump();
-            }
+            // The load may have dropped the source's preload.
+            self.seek_epoch.bump();
         }
         Response::Err {
             message: error.to_string(),
@@ -1012,6 +1006,16 @@ async fn execute_effects(
         }
     }
     Ok(())
+}
+
+/// Whether `error` answers a load the source refused or never took, which
+/// changed nothing (#294). A seek or play after the load (`AfterLoad`), and a
+/// request with no answer or a garbled one, leave the outcome unknown.
+fn changed_nothing(error: &ServerError) -> bool {
+    matches!(
+        error,
+        ServerError::Refused(_) | ServerError::Unreachable { .. }
+    )
 }
 
 fn publish_event_on_socket(socket: &nng::Socket, event: &PlaybackEvent) {
@@ -4772,6 +4776,25 @@ mod tests {
             ],
         )
         .await;
+    }
+
+    /// Only a refusal, or a request never taken, changed nothing; a load
+    /// taken and not answered, a failure after the load or a garbled answer
+    /// leave the outcome unknown.
+    #[test]
+    fn only_a_refused_or_untaken_load_changed_nothing() {
+        let address = "inproc://source".to_string();
+        let cause = "timed out".to_string();
+        assert!(changed_nothing(&ServerError::Refused("no".into())));
+        assert!(changed_nothing(&ServerError::Unreachable {
+            address: address.clone(),
+            cause: cause.clone(),
+        }));
+        assert!(!changed_nothing(&ServerError::NoAnswer { address, cause }));
+        assert!(!changed_nothing(&ServerError::AfterLoad(Box::new(
+            ServerError::Refused("no".into())
+        ))));
+        assert!(!changed_nothing(&ServerError::stream("unexpected: Pong")));
     }
 
     /// It answers the load of `b` with something that is not the protocol.

@@ -1410,16 +1410,16 @@ impl PlaybackEngine {
                 // detach and the promote, and the flushes are complete before
                 // it, so they cannot eat the new track's audio.
                 let detach = |done| MixerCommand::DetachCurrent { keep: id, done };
-                if self.ask_mixer(detach)? == Some(false) {
+                let detached = self.ask_mixer(detach)?;
+                if detached == Some(false) {
                     tracing::warn!("load_track: the preload is no longer next, loading normally");
                     return Ok(false);
                 }
                 self.shared.paused.store(true, Ordering::Release);
                 self.flush_mixed();
-                match self.ask_mixer(|done| MixerCommand::PromoteNext { id, done })? {
-                    Some(Some(start)) => start,
-                    _ => return Err(PlaybackError::NotPromoted),
-                }
+                let promoted = self.ask_mixer(|done| MixerCommand::PromoteNext { id, done })?;
+                promoted_start(detached, promoted, self.mixer_status.produced_total())
+                    .ok_or(PlaybackError::NotPromoted)?
             }
         };
 
@@ -1717,6 +1717,23 @@ impl PlaybackEngine {
         let position = within_track(position, duration_ms);
         self.seek(format.sample_index(position))?;
         Ok(position)
+    }
+}
+
+/// Where a preload cut to starts in the output stream, from the mixer's
+/// answers to the detach and the promote (`None`: late), `produced` being the
+/// stream position now. A promote that answered says; after a detach that
+/// answered nothing is produced until the queued promote, so `produced` is
+/// its start; with both late it is unknown.
+fn promoted_start(
+    detached: Option<bool>,
+    promoted: Option<Option<u64>>,
+    produced: u64,
+) -> Option<u64> {
+    match (detached, promoted) {
+        (_, Some(Some(start))) => Some(start),
+        (Some(true), None) => Some(produced),
+        _ => None,
     }
 }
 
@@ -2485,6 +2502,19 @@ mod tests {
         rig.run(MixerCommand::DetachCurrent { keep: 2, done });
         assert_eq!(rig.ids(), (0, 2));
         assert!(acked.try_recv().expect("the detach is acknowledged"));
+    }
+
+    #[test]
+    fn a_preload_cut_starts_where_the_mixer_says_or_where_a_detach_left_it() {
+        assert_eq!(promoted_start(Some(true), Some(Some(7)), 9), Some(7));
+        assert_eq!(promoted_start(None, Some(Some(7)), 9), Some(7));
+        assert_eq!(
+            promoted_start(Some(true), None, 9),
+            Some(9),
+            "a late promote"
+        );
+        assert_eq!(promoted_start(None, None, 9), None, "both late");
+        assert_eq!(promoted_start(Some(true), Some(None), 9), None, "not next");
     }
 
     #[test]

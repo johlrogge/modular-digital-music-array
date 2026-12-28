@@ -37,7 +37,7 @@ pub enum PlaybackError {
 
     /// The mixer did not answer the promotion of the preloaded track it was
     /// cut to: the old track is cut and the new one may not play.
-    #[error("The mixer did not take the preloaded track")]
+    #[error("The mixer did not take the preloaded track, and the old one is cut")]
     NotPromoted,
 
     #[error(transparent)]
