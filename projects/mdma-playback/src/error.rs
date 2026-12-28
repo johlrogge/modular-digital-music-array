@@ -16,6 +16,11 @@ pub enum ServerError {
     #[error("{0}")]
     Refused(String),
 
+    /// The source took a load, then failed what followed it (a seek, a play):
+    /// it holds what it loaded, where a refused load changed nothing (#294).
+    #[error("{0}")]
+    AfterLoad(Box<ServerError>),
+
     /// The audio source address cannot be dialled: a configuration error.
     #[error("audio source address {address} is invalid: {cause}")]
     BadAddress { address: String, cause: String },

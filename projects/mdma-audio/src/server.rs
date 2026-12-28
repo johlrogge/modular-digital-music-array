@@ -390,9 +390,9 @@ impl Server {
 
         // If the hash is the preloaded track the engine reuses it (same id).
         if let Err(e) = self.engine.load_track(&resolved.path, click).await {
-            // The engine refused it and plays on (#294), and so does what was
-            // loaded: a recording keeps its part preload and its gapless join.
-            warn!("Failed to load track: {}", e);
+            // The engine refused it, logged why, and plays on (#294), and so
+            // does what was loaded: a recording keeps its part preload and
+            // its gapless join.
             return StreamResponse::Error {
                 message: format!("Failed to load track: {}", e),
             };
@@ -439,7 +439,7 @@ impl Server {
             recording.paths[0]
         );
         if let Err(e) = self.engine.load_track(&recording.paths[0], None).await {
-            warn!("Failed to load part 0 of recording {}: {}", recording.id, e);
+            // The engine refused it, logged why, and plays on (#294).
             return StreamResponse::Error {
                 message: format!("Failed to load the recording: {}", e),
             };
