@@ -287,13 +287,7 @@ fn player_reply(client: &GatewayClient) -> Reply {
 /// `failed`.
 fn then_player(client: &GatewayClient, command: &Command) -> Reply {
     match send(client, command) {
-        Ok(_) => {
-            if let Command::PreviewRecording { recording, .. } = command {
-                // Shows on the node that a recording was asked for, not only that it plays.
-                tracing::info!(%recording, "PreviewRecording sent");
-            }
-            player_reply(client)
-        }
+        Ok(_) => player_reply(client),
         Err(failure) => playback_failed(&failure),
     }
 }
@@ -442,7 +436,12 @@ fn preview_recording(client: &GatewayClient, id: RecordingId) -> Reply {
         deck: Deck::A,
         recording: id,
     };
-    then_player(client, &command)
+    let reply = then_player(client, &command);
+    if reply.0.is_success() {
+        // Shows on the node that a recording was asked for, not only that it plays.
+        tracing::info!(recording = %id, "PreviewRecording sent");
+    }
+    reply
 }
 
 /// `POST /api/preview {hash, from_ms?, click?}` or `{recording}`: play the track or the recording

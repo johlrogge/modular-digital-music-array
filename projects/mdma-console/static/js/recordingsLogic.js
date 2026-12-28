@@ -6,6 +6,7 @@ import { failure } from "./errors.js";
 import { refusalsFrom, restoreRefused } from "./destructive.js";
 import { formatDuration, plural } from "./format.js";
 import { followJob } from "./poll.js";
+import { isRecordingRef } from "./logic.js";
 
 /**
  * @typedef {import("../../types/api.d.ts").ApiRecording} ApiRecording
@@ -180,7 +181,7 @@ export const titleOf = (row) => row.title || "Untitled recording";
  * @returns {{ title: string, artist: string, cover_url: string | null, says: string } | null}
  */
 export function audibleRecording(player) {
-  if (!player || player.state === "idle" || !player.ref || typeof player.ref !== "object") return null;
+  if (!player || player.state === "idle" || !isRecordingRef(player.ref)) return null;
   const row = player.recording;
   if (row) return { title: titleOf(row), artist: row.artist || "", cover_url: row.cover_url, says: "Playing recording" };
   const why = player.recording_error || "the node did not say";

@@ -78,7 +78,17 @@ export function trackTitle(t) {
  */
 export function itemKey(ref) {
   if (ref == null) return null;
-  return typeof ref === "string" ? ref : "recording:" + ref.recording;
+  return isRecordingRef(ref) ? "recording:" + ref.recording : ref;
+}
+
+/**
+ * Whether `ref` (the node's raw `now`, store.player.ref) names a recording: the one place that knows a
+ * PlayRef's shape (a track is a bare hash string, a recording `{ recording: uuid }`).
+ * @param {import("../../types/api.d.ts").PlayRef | null | undefined} ref
+ * @returns {ref is { recording: string }}
+ */
+export function isRecordingRef(ref) {
+  return ref != null && typeof ref === "object" && typeof ref.recording === "string";
 }
 
 /**

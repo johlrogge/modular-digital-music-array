@@ -101,6 +101,7 @@ function test(name: string, fn: () => void | Promise<void>): void {
     (core.store.player as { state: string; now: string | null }).state = "idle";
     (core.store.player as { now: string | null }).now = null;
     (core.store.player as { queue: string[] }).queue = [];
+    Object.assign(core.store.player, { ref: null, recording: null, recording_error: null });
     node.answers[HISTORY] = plays;
     go("#/settings");
     go("#/queue");
@@ -147,7 +148,6 @@ test("Now playing names a recording as the bar does, never as an unknown track",
     ["Untitled recording", "Playing recording"],
     ["Recording", "Playing recording (details unavailable: the library: timed out)"],
   ]);
-  Object.assign(core.store.player, { ref: null, recording: null, recording_error: null });
 });
 
 test("the topbar's Clear clears the live Up next at once with 5 songs or fewer", async () => {
