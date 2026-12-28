@@ -162,10 +162,11 @@ export function importView(view) {
 /* ------------------------------------------------------------ rows */
 
 /**
- * The name a row goes by.
- * @param {Pick<ApiRecording, "title">} row
+ * The name a row goes by: the console's `name`, by the rule the CLI and the TUI use (title, else
+ * date, else the start of the id). The page has no rule of its own.
+ * @param {Pick<ApiRecording, "name">} row
  */
-export const titleOf = (row) => row.title || "Untitled recording";
+export const titleOf = (row) => row.name;
 
 /**
  * The recording that plays on the node, as the bar, the full player and Now playing show it: its
