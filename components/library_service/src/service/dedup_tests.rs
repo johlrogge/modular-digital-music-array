@@ -588,6 +588,8 @@ fn a_user_cue_of_the_loser_is_not_carried_to_a_survivor_with_another_grid() {
         label: None,
         index: Some(0),
         loop_beats: None,
+        offset_ms: 0,
+        loop_end_offset_ms: 0,
     };
     seed(
         &service,

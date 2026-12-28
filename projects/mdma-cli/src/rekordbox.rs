@@ -2896,6 +2896,186 @@ mod tests {
         rekordbox_xml::merge_export(None, vec![built], &[]).to_xml()
     }
 
+    type Surviving = Vec<(
+        library_ipc_client::MusicValue,
+        library_ipc_client::FactSource,
+    )>;
+
+    /// A track a rekordbox stick gave, on a grid whose beats fall between milliseconds (127.33
+    /// BPM): its grid and `cues`, each a rekordbox claim, as the projection folds what survives.
+    fn rekordbox_track(cues: Vec<library_ipc_client::MusicValue>) -> Surviving {
+        use library_ipc_client::{rekordbox_source, BeatGridInfo, Bpm, MusicValue};
+        let grid = BeatGridInfo::new(37, Bpm::from_f32(127.33).unwrap(), 4);
+        let rekordbox = rekordbox_source("7.0.0");
+        std::iter::once(MusicValue::BeatGrid(grid))
+            .chain(cues)
+            .map(|value| (value, rekordbox.clone()))
+            .collect()
+    }
+
+    /// The time of beat `k` of [`rekordbox_track`]'s grid.
+    fn rekordbox_beat(k: i64) -> u32 {
+        let grid = library_ipc_client::BeatGridInfo::new(
+            37,
+            library_ipc_client::Bpm::from_f32(127.33).unwrap(),
+            4,
+        );
+        u32::try_from(grid.grid().unwrap().beat_ms(k)).unwrap()
+    }
+
+    fn claimed_cue(
+        position_ms: u32,
+        kind: library_ipc_client::CueKind,
+        label: Option<&str>,
+        index: Option<u8>,
+    ) -> library_ipc_client::MusicValue {
+        library_ipc_client::MusicValue::MemoryCue {
+            position_ms,
+            kind,
+            label: label.map(str::to_owned),
+            index,
+        }
+    }
+
+    /// What `surviving` exports, folded by the library's one projection: the track, the CDJ
+    /// stick's track and the XML.
+    fn exports_of(
+        surviving: &Surviving,
+    ) -> (
+        library_ipc_client::TrackInfo,
+        pioneer_export::Mapped,
+        String,
+    ) {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let folded = library_projection::fold_track(&hash, surviving);
+        let info = library_ipc_client::TrackInfo {
+            duration: Some(library_ipc_client::DurationSeconds::new(10)),
+            ..library_projection::track_info(&folded, &library_projection::AlbumCovers::default())
+        };
+        let stick = pioneer_export::map_track(
+            &pioneer_export::StickTrack {
+                info: info.clone(),
+                year: None,
+                comment: None,
+                genre: None,
+                label: None,
+                cover: None,
+                placed: None,
+            },
+            &pioneer_export::AiffAudio {
+                channels: 2,
+                frames: 441_000,
+                sample_rate: 44_100,
+                depth: 24,
+                file_size: 100,
+            },
+            pioneer_export::Day {
+                year: 2026,
+                month: 12,
+                day: 28,
+            },
+            pioneer_export::KeyNotation::default(),
+        )
+        .unwrap();
+        let xml = exported_xml(&info);
+        (info, stick, xml)
+    }
+
+    /// `surviving` with an adoption written as the library writes it, as the user's.
+    fn adopted(mut surviving: Surviving) -> Surviving {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let folded = library_projection::fold_track(&hash, &surviving);
+        let adoption = folded
+            .plan_cue_adoption(folded.shown_cues(), chrono::Utc::now())
+            .unwrap();
+        surviving.extend(
+            adoption
+                .assert
+                .into_iter()
+                .map(|value| (value, library_ipc_client::user_fact_source("1"))),
+        );
+        surviving
+    }
+
+    /// #250 C4, Joakim: MDMA's cues are what is exported. An adoption makes rekordbox's cues the
+    /// user's and moves none of them, so neither the CDJ stick's track nor the XML changes: the
+    /// track before and after it, folded by the library's one projection, exports the same.
+    #[test]
+    fn an_adoption_changes_neither_the_cdj_nor_the_xml_export() {
+        use library_ipc_client::{user_fact_source, CueKind, CueOwner, MusicValue};
+        let beat = rekordbox_beat;
+        let mut surviving = rekordbox_track(vec![
+            claimed_cue(beat(2), CueKind::Hot, None, Some(0)),
+            claimed_cue(beat(3) + 37, CueKind::Hot, Some("Drop"), Some(1)),
+            claimed_cue(beat(5) - 120, CueKind::Memory, Some("Intro"), None),
+            claimed_cue(
+                beat(6),
+                CueKind::Loop {
+                    length_ms: beat(10) - beat(6),
+                },
+                None,
+                None,
+            ),
+            claimed_cue(beat(12) + 3, CueKind::Loop { length_ms: 730 }, None, None),
+        ]);
+        // A cue the user set before the adoption: it stays among the cues, wherever it sorts.
+        surviving.push((
+            MusicValue::CueOnBeat {
+                beat: 1,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+                loop_beats: None,
+                offset_ms: 0,
+                loop_end_offset_ms: 0,
+            },
+            user_fact_source("1"),
+        ));
+        let (imported, stick_before, xml_before) = exports_of(&surviving);
+        let (adopted, stick_after, xml_after) = exports_of(&adopted(surviving));
+        // The new path ran: the cues are the user's now, all six of them.
+        assert_eq!(imported.cue_owner, Some(CueOwner::Imported));
+        assert!(matches!(
+            adopted.cue_owner,
+            Some(CueOwner::Yours { adopted: Some(_) })
+        ));
+        assert_eq!(adopted.user_cues_on_beat, Some(6));
+        assert_eq!(adopted.memory_cues, imported.memory_cues);
+        assert_eq!(stick_after.track, stick_before.track);
+        assert!(
+            !stick_before.track.memory_cues.is_empty() && !stick_before.track.hot_cues.is_empty()
+        );
+        assert_eq!(xml_after, xml_before);
+        assert!(xml_before.contains("Drop"), "{xml_before}");
+    }
+
+    /// Two rekordbox copies of a track can claim one hot slot. The CDJ export writes the second
+    /// as a memory cue already, and the adoption makes it one: the stick's track is the same.
+    #[test]
+    fn a_second_cue_of_one_slot_is_adopted_as_the_memory_cue_the_cdj_export_writes() {
+        use library_ipc_client::{CueKind, CueOwner};
+        let surviving = rekordbox_track(vec![
+            claimed_cue(rekordbox_beat(2), CueKind::Hot, None, Some(0)),
+            claimed_cue(rekordbox_beat(6), CueKind::Hot, None, Some(0)),
+        ]);
+        let (imported, stick_before, _) = exports_of(&surviving);
+        let (adopted, stick_after, _) = exports_of(&adopted(surviving));
+        assert!(matches!(
+            adopted.cue_owner,
+            Some(CueOwner::Yours { adopted: Some(_) })
+        ));
+        assert_eq!(imported.memory_cues.len(), 2);
+        assert_eq!(adopted.memory_cues[1].kind, CueKind::Memory);
+        assert_eq!(stick_after.track, stick_before.track);
+        assert_eq!(
+            (
+                stick_before.track.hot_cues.len(),
+                stick_before.track.memory_cues.len()
+            ),
+            (1, 1)
+        );
+    }
+
     /// ADR-005 (amended 2026-11-20): MDMA owns the grid on export.
     #[test]
     fn export_writes_the_stored_grid_as_the_tempo() {

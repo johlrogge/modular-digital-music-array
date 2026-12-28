@@ -18,7 +18,7 @@ use library_projection::{
     apply_fact, distinct_retractions, entity_facts, fact_values, hash_key, is_play_event,
     is_provenance_tracked, parse_lines, project, resolve_prefix, resolve_visible, retain_live,
     retract_matches, search, track_info, unresolved_error, visible, AlbumCovers, IndexedTrackInfo,
-    LineageLog, MusicFact, ShownGrid, SkippedLines, Unresolved,
+    LineageLog, MusicFact, SkippedLines, Unresolved,
 };
 #[cfg(test)]
 use library_projection::{apply_fact_to_track, blob_path_for, parse_fact_line, IndexedCue};
@@ -2482,9 +2482,7 @@ impl LibraryService {
 
             LibraryRequest::SetUserGrid { hash, grid, expect } => {
                 match self.set_user_grid(&hash, grid, expect) {
-                    Ok(ShownGrid { shown, by, cues }) => {
-                        LibraryResponse::UserGridSet { shown, by, cues }
-                    }
+                    Ok(shown) => shown.into(),
                     Err(e) => LibraryResponse::Error(e),
                 }
             }
@@ -2495,9 +2493,7 @@ impl LibraryService {
                 position_ms,
                 seen,
             } => match self.edit_user_cue(&hash, edit, position_ms, seen) {
-                Ok(ShownGrid { shown, by, cues }) => {
-                    LibraryResponse::UserGridSet { shown, by, cues }
-                }
+                Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
 
@@ -2507,9 +2503,17 @@ impl LibraryService {
                 expect,
                 seen,
             } => match self.step_user_grid(&hash, step, expect, seen) {
-                Ok(ShownGrid { shown, by, cues }) => {
-                    LibraryResponse::UserGridSet { shown, by, cues }
-                }
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::AdoptCues { hash, seen } => match self.adopt_cues(&hash, seen) {
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::RevertCues { hash, seen } => match self.revert_cues(&hash, seen) {
+                Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
 
@@ -8325,6 +8329,123 @@ mod tests {
             LibraryResponse::Track(t) => t.memory_cues,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #250 C4 through the real write path: an adoption shows rekordbox's cues as they were, now
+    /// the user's; a cue deleted after it stays gone; `u` brings rekordbox's back and a revert
+    /// of a redone adoption does too. A stale view writes nothing.
+    #[test]
+    fn rekordboxs_cues_become_the_users_and_come_back_on_a_revert() {
+        use crate::ipc::{CueOwner, GridStep};
+        let (service, _metadata_dir, _acid) = make_empty_service();
+        let hash = track_with_rekordbox_grid(&service, "adopt_a", 100);
+        let beat = |n: i64| bar_grid(100).grid().unwrap().beat_ms(n) as u32;
+        for (position_ms, index) in [(beat(2), Some(0)), (beat(4) + 37, Some(1))] {
+            let wrote = service.handle_request(LibraryRequest::WriteFact {
+                hash: hash.clone(),
+                fact: MusicValue::MemoryCue {
+                    position_ms,
+                    kind: music_facts::CueKind::Hot,
+                    label: Some("Drop".into()),
+                    index,
+                }
+                .into(),
+                source: Some(crate::ipc::rekordbox_source("1")),
+                layer: LayerName::Library,
+            });
+            assert!(matches!(wrote, LibraryResponse::FactWritten));
+        }
+        let owner = |service: &LibraryService| match service
+            .handle_request(LibraryRequest::GetTrack { hash: hash.clone() })
+        {
+            LibraryResponse::Track(t) => t.cue_owner,
+            other => panic!("{other:?}"),
+        };
+        let imported = shown_cues(&service, &hash);
+        assert_eq!(imported.len(), 2);
+        assert_eq!(owner(&service), Some(CueOwner::Imported));
+
+        let stale = service.handle_request(LibraryRequest::AdoptCues {
+            hash: hash.clone(),
+            seen: vec![],
+        });
+        assert!(matches!(
+            stale,
+            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+        ));
+        assert_eq!(
+            owner(&service),
+            Some(CueOwner::Imported),
+            "nothing was written"
+        );
+
+        let adopted = service.handle_request(LibraryRequest::AdoptCues {
+            hash: hash.clone(),
+            seen: imported.clone(),
+        });
+        assert!(matches!(
+            &adopted,
+            LibraryResponse::UserGridSet {
+                cues,
+                cue_owner: Some(CueOwner::Yours { adopted: Some(_) }),
+                ..
+            } if *cues == imported
+        ));
+        // `dB`: the user's now, so it goes, and rekordbox's B does not come back.
+        let deleted = service.handle_request(LibraryRequest::EditUserCue {
+            hash: hash.clone(),
+            edit: crate::ipc::CueEdit::Delete(crate::ipc::DeleteTarget::Hot(
+                music_facts::HotSlot::new(1).unwrap(),
+            )),
+            position_ms: 0,
+            seen: imported.clone(),
+        });
+        assert!(
+            matches!(deleted, LibraryResponse::UserGridSet { .. }),
+            "{deleted:?}"
+        );
+        assert_eq!(shown_cues(&service, &hash), imported[..1].to_vec());
+
+        // `u` twice: the delete, then the adoption itself.
+        for seen in [imported[..1].to_vec(), imported.clone()] {
+            let undone =
+                step_user_grid_seeing(&service, &hash, GridStep::Undo, Some(bar_grid(100)), seen);
+            assert!(
+                matches!(undone, LibraryResponse::UserGridSet { .. }),
+                "{undone:?}"
+            );
+        }
+        assert_eq!(shown_cues(&service, &hash), imported);
+        assert_eq!(owner(&service), Some(CueOwner::Imported));
+
+        // `U` adopts again, and a revert drops it all.
+        step_user_grid_seeing(
+            &service,
+            &hash,
+            GridStep::Redo,
+            Some(bar_grid(100)),
+            imported.clone(),
+        );
+        assert!(matches!(
+            owner(&service),
+            Some(CueOwner::Yours { adopted: Some(_) })
+        ));
+        let reverted = service.handle_request(LibraryRequest::RevertCues {
+            hash: hash.clone(),
+            seen: imported.clone(),
+        });
+        assert!(matches!(
+            &reverted,
+            LibraryResponse::UserGridSet { cues, cue_owner: Some(CueOwner::Imported), .. }
+                if *cues == imported
+        ));
+        assert!(matches!(
+            service.handle_request(LibraryRequest::RevertCues {
+                hash: hash.clone(),
+                seen: imported,
+            }),
+            LibraryResponse::Error(ProtocolError::NotAdopted)
+        ));
     }
 
     /// ADR-059 §3: the user's hot cue is one ACID batch, replaces the one it follows, hides

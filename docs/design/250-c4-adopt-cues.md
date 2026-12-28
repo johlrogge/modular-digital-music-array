@@ -21,7 +21,7 @@ Designed by the architect on 2026-12-28. Joakim's answers (Ludwig 1701) are belo
   - The marker names the origin and when it was adopted. The editor shows "cues: yours, from rekordbox · 28 Dec".
   - Which stick is not recorded: no fact holds it today.
 - **Undo.** The adoption is one state of the editor's history: `u` brings rekordbox's cues back.
-- **Revert.** "Back to rekordbox's cues" retracts the marker and every user cue claim written in or after the adoption, in one batch, so rekordbox's cues show again. It is itself one state of the editor's history. Console: `POST …/cue {"op":"revert","seen":[…]}`, 200 `{grid, cues, cue_owner}`, 409 `cue_changed`, 422 `not_adopted`. The editor gives it a key (S3) with a confirm, since it drops edits.
+- **Revert.** "Back to rekordbox's cues" returns the user's cues to the editor state just before the adoption (the history holds it) and retracts the marker, so rekordbox's cues show again; the grid stays as it is. The copies and every cue edit since go; a cue the user set before the adoption is there again, also one deleted since. It is itself a state of the editor's history (ADR-059 §3). Console: `POST …/cue {"op":"revert","seen":[…]}`, 200 `{grid, cues, cue_owner}`, 409 `cue_changed`, 422 `not_adopted`. The editor gives it a key (S3) with a confirm, since it drops edits.
 - **Re-import.** An import doesn't restate cue claims on an adopted track, and reports "kept MDMA cues". This closes ADR-067's open question 4. It is a named exception to ADR-063 §4.4.
 - **Backfill.**
   - Recommended: per track, offered when the editor opens a track whose cues are imported.
@@ -41,7 +41,8 @@ Designed by the architect on 2026-12-28. Joakim's answers (Ludwig 1701) are belo
 - `POST …/cue {"op":"adopt","seen":[…]}` answers:
   - 200 `{grid, cues, cue_owner}`;
   - 409 `cue_changed`;
-  - 422 `nothing_to_adopt` or `no_grid`.
+  - 422 `nothing_to_adopt`, `no_grid`, or `not_rekordbox` when a cue to adopt is not claimed by rekordbox (an older import, a script): `from` is the claimant of the copied cues, so only rekordbox's are adopted.
+- `POST …/cue {"op":"revert","seen":[…]}` answers 200 `{grid, cues, cue_owner}`, 409 `cue_changed`, or 422 `not_adopted`.
 
 ## Risks
 - **Loop ends:** a rekordbox loop that isn't a whole number of beats may move its end by about 1 ms. Checked on stage2; a `loop_end_offset_ms` field is added if it does.
