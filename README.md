@@ -455,7 +455,7 @@ mdma ping
 
 ```bash
 mdma self-update            # the version of the connected node
-mdma self-update --check    # only say: mdma 0.63.1 → 0.68.1
+mdma self-update --check    # only say: mdma 0.63.1 → 0.69.0
 mdma self-update --latest   # the latest release
 mdma self-update 0.63.0     # a given release
 ```
@@ -505,7 +505,7 @@ Quick install is at the [top](#install). Every `vX.Y.Z` release publishes `mdma-
 
 ```bash
 # Install a specific release
-curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.68.1
+curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s v0.69.0
 
 # Install to a user-writable location (no sudo), and remember your node
 curl -fsSL https://raw.githubusercontent.com/johlrogge/modular-digital-music-array/master/scripts/install-mdma.sh | bash -s -- --prefix "$HOME/.local/bin" --node mynode
@@ -525,6 +525,17 @@ cp target/release/mdma /usr/local/bin/
 ---
 
 See [ROADMAP.md](ROADMAP.md) for detailed status and planned work.
+
+---
+
+## What's new in 0.69
+
+**Use "Update all" on the node** and run `mdma self-update` for the CLI. **Re-export an MDMA stick made before v0.69.0 before importing it.** The next rekordbox stick import re-reads bar 1 from rekordbox's first beat: run `mdma rekordbox import --dry-run <stick>` first.
+
+- **Make rekordbox's cues yours:** `y` in the editor adopts them, `Y` goes back after a confirm, and the head says whose they are. Re-imports keep adopted cues.
+- **One transport keymap** for the deck and the editor, hot cue slots in capitals (`mA`, `'A`, `dA`), and loops from a `v` selection.
+- **Play a recording on the node**, with "Back to" the track you were on; listen along goes from track to track without a gap.
+- **Fixes:** bar 1 from rekordbox's first beat, MDMA's stick lists rekordbox's beats, the editor reaches 0:00 and no longer jumps there, and playback reloads a track paused after mdma-audio restarts.
 
 ---
 

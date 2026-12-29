@@ -1,6 +1,6 @@
 [package]
 name = "library-ipc-protocol"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 authors = ["MDMA Development Team"]
 repository = "https://github.com/your-org/mdma"

@@ -1,8 +1,8 @@
 # Package metadata for mdma-library (not an xbps-src build template; see
 # void-packages/srcpkgs/beacon/template for the contract).
 pkgname=mdma-library
-version=0.68.1
-revision=2
+version=0.69.0
+revision=1
 archs="aarch64"
 # mdma-acid>=0.38.0: the first release whose fact log has an epoch and answers pinned
 # reads (CHANGELOG 0.38.0, ADR-021 phase 3); the library follows its own log with them.
