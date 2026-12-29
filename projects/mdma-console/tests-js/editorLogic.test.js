@@ -1,7 +1,7 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, motionStops, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
 import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, theirsAt, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
@@ -78,6 +78,17 @@ Deno.test("motionLines: each kind walks its own list, memory the cues, no grid n
   eq(motionLines(data, "memory"), [300, 700, 900]);
   eq(motionLines({ grid: null, cues: [] }, "beat"), []);
   eq(motionLines({ grid: null, cues: [] }, "memory"), []);
+});
+
+Deno.test("motionStops: a grid step also stops at the start of the track, a beat step at its end; memory cues and no lines stay as they are", () => {
+  const grid = { beats_ms: [460, 922], bars_ms: [0, 922], phrases_ms: [922] };
+  const data = { grid, cues: CUES };
+  eq(motionStops(data, "beat", 1_000), [0, 460, 922, 1_000]);
+  eq(motionStops(data, "beat", 922), [0, 460, 922]);
+  eq(motionStops(data, "bar", 1_000), [0, 922]); // a line at 0 already: no second stop there
+  eq(motionStops(data, "phrase", 1_000), [0, 922]);
+  eq(motionStops(data, "memory", 1_000), [300, 700, 900]);
+  eq(motionStops({ grid: null, cues: [] }, "beat", 1_000), []);
 });
 
 Deno.test("hot cues are found by pad; no cue, or a cue without a pad, is null", () => {

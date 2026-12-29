@@ -71,6 +71,51 @@ Deno.test("a move goes to the line and paints; without a preview of its own it s
   assertEquals(run(loaded(), key("j")).last, [{ type: "taken" }, { type: "toast", text: "No more that way" }]);
 });
 
+/**
+ * A grid like Gloria's on stage2 (130 BPM): the beat before 0 is at -1.15 ms and is not listed, so the first listed
+ * beat is at 460 ms; the first bar and phrase line is on the 4th listed beat (a phrase may start on any beat).
+ */
+const BEAT_130 = 60_000 / 130;
+const gloriaBeat = (i: number) => Math.round(-1.15 + (i + 1) * BEAT_130);
+const GLORIA: ApiTimeline = {
+  duration_ms: 240_000,
+  cues: [],
+  grid: {
+    ...grid(460), bpm: 130, bpm_hundredths: 13_000, nano_bpm: 130_000_000_000,
+    beats_ms: Array.from({ length: 500 }, (_, i) => gloriaBeat(i)), // the last at 230 768 ms, short of the end
+    bars_ms: Array.from({ length: 125 }, (_, i) => gloriaBeat(3 + 4 * i)),
+    phrases_ms: Array.from({ length: 15 }, (_, i) => gloriaBeat(3 + 32 * i)),
+  },
+};
+const at = (ms: number): Action => ({ type: "scroll", ms });
+const press = (k: string): Action => ({ type: "key", press: { key: k, step: 8 } });
+
+Deno.test("stepping back with no line before the cursor goes to the start of the track (0:00), and only there says no more (#250, Ludwig 1779)", () => {
+  const g = GLORIA.grid!;
+  assertEquals([g.beats_ms[0], g.beats_ms[1], g.bars_ms[0]], [460, 922, 1_845]);
+  const beats = run(loaded(GLORIA), at(922), key("j"), key("j"));
+  assertEquals([cursor(beats.s), beats.types.filter((t) => t === "toast")], [0, []]);
+  assertEquals(run(beats.s, key("j")).last, [{ type: "taken" }, { type: "toast", text: "No more that way" }]);
+  for (const k of ["J", "h"]) {
+    assertEquals([k, "from the first line", cursor(run(loaded(GLORIA), at(1_845), key(k)).s)], [k, "from the first line", 0]);
+    assertEquals([k, "from before it", cursor(run(loaded(GLORIA), at(1_000), key(k)).s)], [k, "from before it", 0]);
+  }
+  // A count runs out at the start; so do the transport keys (n beats, a bar, a phrase).
+  assertEquals(cursor(run(loaded(GLORIA), at(1_384), ...keys("4j")).s), 0);
+  for (const k of ["ArrowLeft", "PageUp"]) assertEquals([k, cursor(run(loaded(GLORIA), at(1_384), press(k)).s)], [k, 0]);
+  assertEquals(cursor(run(loaded(GLORIA), at(1_384), { type: "key", press: { key: "ArrowLeft", shift: true, step: 8 } }).s), 0); // Shift+←, a bar
+});
+
+Deno.test("stepping beats forward past the last listed beat goes to the end of the track, as the deck's beat steps do; a bar or phrase stays, as the deck's does", () => {
+  const last = GLORIA.grid!.beats_ms.at(-1)!;
+  const end = run(loaded(GLORIA), at(last), key("k"));
+  assertEquals([cursor(end.s), end.types.includes("toast")], [240_000, false]);
+  assertEquals(run(end.s, key("k")).last, [{ type: "taken" }, { type: "toast", text: "No more that way" }]);
+  assertEquals(cursor(run(loaded(GLORIA), at(last), press("ArrowRight")).s), 240_000);
+  const bar = run(loaded(GLORIA), at(GLORIA.grid!.bars_ms.at(-1)!), key("K"));
+  assertEquals([cursor(bar.s), bar.last], [GLORIA.grid!.bars_ms.at(-1)!, [{ type: "taken" }, { type: "toast", text: "No more that way" }]]);
+});
+
 Deno.test("edits are sent one after the other: the next is built when the one before answered, from the grid it left, at its own cursor", () => {
   const first = run(loaded(), ...keys("Tl"), key("K"), key("b"));
   const sent = first.s.edits;

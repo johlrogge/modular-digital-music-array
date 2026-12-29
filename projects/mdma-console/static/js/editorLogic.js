@@ -304,6 +304,22 @@ const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phr
 export const motionLines = (data, kind) => (kind === "memory" ? memoryCues(data.cues) : gridLines(data)[LINE_LISTS[kind]]);
 
 /**
+ * The stops a motion of `kind` walks in a track of `endMs`: its lines (motionLines), and for a step along the grid
+ * also the start of the track (0, unless a line is there already), so back with no line before always reaches 0:00
+ * wherever the first beat, bar or phrase is (Joakim, Ludwig 1779), as the deck's steps do (logic.js markTarget, the
+ * node's beat steps). For beats also the end, as the deck's beat steps clamp to it; a bar or phrase step past the
+ * last line stays, as the deck's does. Memory cues are jumps to cues: only the cues. No lines, no stops (motionMiss
+ * says why).
+ * @param {{ grid: GridLines | null, cues: Cue[] }} data @param {"beat" | "bar" | "phrase" | "memory"} kind @param {number} endMs
+ */
+export function motionStops(data, kind, endMs) {
+  const lines = motionLines(data, kind);
+  if (isJumpKind(kind) || !lines.length) return lines;
+  const stops = lines[0] > 0 ? [0, ...lines] : lines;
+  return kind === "beat" && endMs > stops[stops.length - 1] ? [...stops, endMs] : stops;
+}
+
+/**
  * What a motion that found no target says: "No more that way" when there are lines (the cursor is at the end),
  * else why there are none. @param {{ grid: GridLines | null }} data @param {"beat" | "bar" | "phrase" | "memory"} kind @param {number[]} lines
  */
