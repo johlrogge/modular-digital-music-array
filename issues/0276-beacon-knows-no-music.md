@@ -140,3 +140,11 @@ S3 comes back into develop by merging `feature/beacon-profiles` (0d041f3c..23118
 Where it stands (2026-12-28): S1, S2 and S3 are in develop at 0.68.1 (beacon _3, mdma-node-profile _2; mdma-audio, mdma-bandcamp, mdma-library _2). Left: S4 (a provisioning log on stage2 showing the packages' INSTALL lines; the exit codes of `xbps-query -o` with no match and `xbps-install -n -u` when up to date; a read-only `cat /sys/block/nvme0n1/wwid`), and the `decide_writes` re-read noted under S3's merge. Joakim's 1419 check on stage2 ran S1+S2 only (Ludwig 1618), so S3 has not run on hardware; S4 covers it. Merged into develop as 78269e9e.
 
 S4 order (Joakim, Ludwig 1660): finish #250 and the utsikt migration (#262) first and release that; then Joakim builds a new beacon card and stage2 is reprovisioned from it.
+
+## S4 checks on stage2, read-only (2026-12-29, on 0.69.1)
+
+- Drive identity: `/sys/block/nvme0n1/wwid` is `eui.00000000000000000026b7384466bf05`, `device/serial` `50026B7384466BF0` (trailing spaces, trimmed by `DriveIdentity::from_sysfs`). Both non-empty, as `read_identity` (`projects/mdma-beacon/src/block_devices.rs:287-291`) needs.
+- `xbps-query -o '<dir>/*'` with no match exits 0 with no output (xbps 0.60), so `update_targets` (`projects/mdma-beacon/src/update.rs:134-150`) reads it as no owners and updates only `beacon`. Not an error today; open: whether a profiles directory no package owns should say so instead of updating `beacon` alone.
+- `xbps-install -n -u <named targets>` when all are up to date exits 0 with "Package 'x' is up to date." on stderr (17 is the no-target "nothing to do"), and `classify_dry_run` (`update.rs:212-240`) reads it as `UpToDate`. A missing package exits 2 and reads as `Failed`. So "up to date" does not read as "Update check failed".
+
+Left for S4: the provisioning log from Joakim's new beacon card (0.69.1) showing the packages' INSTALL lines in the chroot.
