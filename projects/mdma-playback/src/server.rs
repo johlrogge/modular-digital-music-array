@@ -462,9 +462,7 @@ impl Server {
                 if idle {
                     warn!("Play command received while Idle: nothing to resume");
                 }
-                let result =
-                    execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
-                self.create_response(result, None)
+                self.run_resume(effects).await
             }
             Command::Preview {
                 deck: _,
@@ -524,9 +522,7 @@ impl Server {
             Command::Resume { deck: _ } => {
                 info!("Resuming playback");
                 let effects = self.state.lock().await.resume();
-                let result =
-                    execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
-                self.create_response(result, None)
+                self.run_resume(effects).await
             }
             Command::GetLength { deck: _ } => {
                 debug!("Getting length");
@@ -620,10 +616,7 @@ impl Server {
                 // popping from the queue.
                 if let Some(effects) = self.try_resume().await {
                     info!("PlayQueue: state is Paused — resuming instead of popping queue");
-                    let result =
-                        execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client)
-                            .await;
-                    return self.create_response(result, None);
+                    return self.run_resume(effects).await;
                 }
 
                 self.advance_queue(|sm, next| sm.play_queue(next)).await
@@ -899,6 +892,21 @@ impl Server {
         self.create_response(result, None)
     }
 
+    /// Run what a resume asked for and answer the command. A play the source
+    /// refused or never took changed nothing: what was resumed is paused
+    /// again, and the command answers the source's words (#310).
+    async fn run_resume(&self, effects: Vec<PlaybackEffect>) -> Response {
+        let resumed = self.state.lock().await.audible();
+        let result =
+            execute_effects(effects, &self.audio, &self.event_pub, &self.acid_client).await;
+        if let (Err(e), Some(item)) = (&result, &resumed) {
+            if changed_nothing(e) {
+                self.state.lock().await.resume_refused(item);
+            }
+        }
+        self.create_response(result, None)
+    }
+
     /// What the source says about its track; nothing while `state` is idle
     /// (there is nobody to ask) or when it cannot be asked.
     async fn ask_source(&self, state: &PlaybackState) -> Option<StreamTrackInfo> {
@@ -965,10 +973,9 @@ async fn execute_effects(
                 }
             }
             PlaybackEffect::PlayEngine => {
-                let guard = audio.lock().await;
-                if let Err(e) = guard.play() {
+                audio.lock().await.play().inspect_err(|e| {
                     warn!("Failed to play audio: {e}");
-                }
+                })?;
             }
             PlaybackEffect::LoadAndPlay { hash, source: _ } => {
                 // Phase 4: single source, always route to mdma-audio
@@ -1546,6 +1553,90 @@ struct PollState {
     tick: u8,
     /// What we sent the source as a preload, and for which track.
     book: PreloadBook,
+    /// What the source last said it holds and where (see [`LostTrack`]).
+    lost: LostTrack,
+}
+
+/// What the poll knows to tell that the source lost its track (#310): it
+/// restarted, and holds nothing, while playback holds a track it had there.
+#[derive(Default)]
+struct LostTrack {
+    /// The track the source last reported, and where in it.
+    seen: Option<Observed>,
+    /// A track that was loaded again and not yet reported back: losing it
+    /// again leaves playback idle, so a reload is sent once.
+    reloaded: Option<CanonicalHash>,
+}
+
+impl LostTrack {
+    /// The source answered: `info` is what it holds, if anything.
+    fn reported(&mut self, info: Option<&StreamTrackInfo>) {
+        if let Some(info) = info {
+            self.seen = observed_position(info);
+            self.reloaded = None;
+        }
+    }
+}
+
+/// The source answered that it holds nothing while playback holds `snapshot`.
+/// A track it had (`lost.seen`) is loaded again where it was, paused (#310).
+/// A track that was already loaded again and lost once more, or a reload the
+/// source refuses, leaves playback idle, and the log says why. A reload the
+/// source did not take (it went down again) is sent again once it answers.
+/// Returns whether it acted.
+async fn reload_lost_track(
+    task: &PollTask,
+    snapshot: &PlaybackState,
+    lost: &mut LostTrack,
+) -> bool {
+    let (PlaybackState::Playing { hash } | PlaybackState::Paused { hash }) = snapshot else {
+        return false;
+    };
+    if lost.reloaded.as_ref() == Some(hash) {
+        warn!("The audio source lost {hash} again after it was loaded again: playback is idle");
+        lost.reloaded = None;
+        return go_idle(task, hash).await;
+    }
+    let Some(at) = lost.seen.as_ref().filter(|o| o.hash == *hash).map(|o| o.at) else {
+        // Never heard there: it may be loading.
+        return false;
+    };
+    let effects = task.state.lock().await.reload_paused(hash, at);
+    if effects.is_empty() {
+        return false;
+    }
+    warn!("The audio source lost {hash} (did it restart?): loading it again at {at}, paused");
+    match execute_effects(effects, &task.audio, &task.event_pub, &task.acid_client).await {
+        Ok(()) => lost.reloaded = Some(hash.clone()),
+        Err(e @ ServerError::Refused(_)) => {
+            warn!("The audio source refused to load {hash} again: {e}; playback is idle");
+            go_idle(task, hash).await;
+        }
+        Err(e @ ServerError::Unreachable { .. }) => {
+            warn!("Could not load {hash} again: {e}; trying again once the source answers");
+        }
+        Err(e) => {
+            // The source may hold it: the next poll tells.
+            warn!("Loading {hash} again may have failed: {e}");
+            lost.reloaded = Some(hash.clone());
+        }
+    }
+    // A load drops the source's preload: send it again.
+    task.seek_epoch.bump();
+    true
+}
+
+/// The source lost `hash` for good: playback is idle and announces it.
+async fn go_idle(task: &PollTask, hash: &CanonicalHash) -> bool {
+    let effects = task.state.lock().await.track_lost(hash);
+    if effects.is_empty() {
+        return false;
+    }
+    if let Err(e) = execute_effects(effects, &task.audio, &task.event_pub, &task.acid_client).await
+    {
+        warn!("Announcing that {hash} was lost failed: {e}");
+    }
+    true
 }
 
 /// One tick of the poll task (see [`auto_advance_task`]); a function of its
@@ -1562,7 +1653,7 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
         mute_cache,
         seek_epoch,
     } = task;
-    let PollState { tick, book } = poll;
+    let PollState { tick, book, lost } = poll;
     *tick = tick.wrapping_add(1);
 
     // Every 5th tick (~1 s) broadcast a position update while playing, a
@@ -1580,6 +1671,8 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
     let Some(current) = state_item(&snapshot) else {
         // Stopped: the source dropped its preload; make sure we re-send later.
         book.idle();
+        // Nothing to lose: what the source held is history.
+        *lost = LostTrack::default();
         // The output keeps running while Idle, so its health stays
         // meaningful: keep watching it (~1 s).
         if tick.is_multiple_of(5) {
@@ -1593,25 +1686,33 @@ async fn poll_once(task: &PollTask, poll: &mut PollState) {
     book.observe(&current, seek_epoch.current());
 
     let polled = refresh_output(audio, event_pub, output_cache, mute_cache).await;
-    let (finished, heard, reported_next, position_ms, duration_ms) =
-        match polled.map(|(info, _)| info) {
-            Ok(Some(ref info)) => (
-                matches!(info.state, StreamPlaybackState::Finished),
-                heard_of(info),
-                // A hash the source reports that is not canonical is not one
-                // we queued, so it is as good as not reported.
-                info.preloaded
-                    .clone()
-                    .and_then(|h| CanonicalHash::try_from(h).ok()),
-                info.position_ms,
-                info.duration_ms,
-            ),
-            Ok(None) => (false, None, None, None, None),
-            Err(e) => {
-                warn!("Failed to poll audio source: {e}");
-                (false, None, None, None, None)
-            }
-        };
+    let report = polled.map(|(info, _)| info);
+    if let Ok(info) = &report {
+        lost.reported(info.as_ref());
+    }
+    // The source answered that it holds nothing: it may have lost the track.
+    // One that does not answer is restarting: wait for it.
+    if matches!(report, Ok(None)) && reload_lost_track(task, &snapshot, lost).await {
+        return;
+    }
+    let (finished, heard, reported_next, position_ms, duration_ms) = match report {
+        Ok(Some(ref info)) => (
+            matches!(info.state, StreamPlaybackState::Finished),
+            heard_of(info),
+            // A hash the source reports that is not canonical is not one
+            // we queued, so it is as good as not reported.
+            info.preloaded
+                .clone()
+                .and_then(|h| CanonicalHash::try_from(h).ok()),
+            info.position_ms,
+            info.duration_ms,
+        ),
+        Ok(None) => (false, None, None, None, None),
+        Err(e) => {
+            warn!("Failed to poll audio source: {e}");
+            (false, None, None, None, None)
+        }
+    };
     remember_next(&mut book.known, reported_next.as_ref());
     // Both branches below act on `finished` for the audible track only.
     let finished = finished_current(finished, heard.as_ref(), &current);
@@ -5046,5 +5147,290 @@ mod tests {
         );
         assert_eq!(heard_of(&info(Some(short()), None)), None);
         assert_eq!(heard_of(&info(None, None)), None);
+    }
+
+    // -------------------------------------------------------------------------
+    // A source that restarts under playback (#310)
+    // -------------------------------------------------------------------------
+
+    /// What a [`FakeSource`] holds and how it behaves.
+    #[derive(Default)]
+    struct FakeSourceState {
+        /// The track it holds and where in it; nothing after a restart.
+        holds: Option<(ContentHash, u64)>,
+        /// It is restarting: every request fails.
+        down: bool,
+        /// It refuses every load, in its own words.
+        refuses_loads: Option<&'static str>,
+        /// It answers a load `Ok` and still holds nothing.
+        forgets_loads: bool,
+    }
+
+    /// A source with a memory, as mdma-audio: a load holds the track paused at
+    /// its start, a seek moves it, and Play with nothing loaded is refused.
+    #[derive(Clone, Default)]
+    struct FakeSource(Arc<std::sync::Mutex<FakeSourceState>>);
+
+    impl FakeSource {
+        fn holding(label: &str, at_ms: u64) -> Self {
+            let source = Self::default();
+            source.with(|s| s.holds = Some((full(label), at_ms)));
+            source
+        }
+
+        /// The source restarts: it is down and has forgotten its track.
+        fn restart(&self) {
+            self.with(|s| {
+                s.holds = None;
+                s.down = true;
+            });
+        }
+
+        fn come_up(&self) {
+            self.with(|s| s.down = false);
+        }
+
+        fn with(&self, change: impl FnOnce(&mut FakeSourceState)) {
+            change(&mut self.0.lock().unwrap());
+        }
+
+        fn reply(&self, command: &StreamCommand) -> StreamResponse {
+            let refused = |message: &str| StreamResponse::Error {
+                message: message.to_string(),
+            };
+            let mut state = self.0.lock().unwrap();
+            if state.down {
+                return refused("restarting");
+            }
+            match command {
+                StreamCommand::Loaded => StreamResponse::Loaded {
+                    info: state.holds.clone().map(|(hash, at)| StreamTrackInfo {
+                        state: StreamPlaybackState::Playing,
+                        content_hash: Some(hash),
+                        title: None,
+                        artist: None,
+                        album: None,
+                        position_ms: Some(at),
+                        duration_ms: Some(240_000),
+                        preloaded: None,
+                        recording: None,
+                    }),
+                    output: None,
+                    muted: None,
+                },
+                StreamCommand::Load { content_hash, .. } => match state.refuses_loads {
+                    Some(message) => refused(message),
+                    None => {
+                        if !state.forgets_loads {
+                            state.holds = Some((content_hash.clone(), 0));
+                        }
+                        StreamResponse::Ok
+                    }
+                },
+                StreamCommand::Seek { position_ms } => match state.holds.as_mut() {
+                    Some((_, at)) => {
+                        *at = position_ms.as_millis();
+                        StreamResponse::Ok
+                    }
+                    None => refused("nothing loaded"),
+                },
+                StreamCommand::Play => match state.holds {
+                    Some(_) => StreamResponse::Ok,
+                    None => refused("nothing loaded"),
+                },
+                _ => StreamResponse::Ok,
+            }
+        }
+    }
+
+    fn harness_over(source: &FakeSource) -> Harness {
+        let source = source.clone();
+        make_harness(move |command| source.reply(command))
+    }
+
+    /// The loads, seeks and plays the source was sent.
+    fn transport_sent(harness: &Harness) -> Vec<StreamCommand> {
+        harness
+            .sent()
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    StreamCommand::Load { .. } | StreamCommand::Seek { .. } | StreamCommand::Play
+                )
+            })
+            .collect()
+    }
+
+    /// `a` at 1:30 in the source, and playback holding it playing, or paused
+    /// when `paused`, after one poll has seen it there.
+    async fn a_at_1_30_seen(paused: bool) -> (FakeSource, Harness, PollTask, PollState) {
+        let source = FakeSource::holding("a", 90_000);
+        let harness = harness_over(&source);
+        start(&harness.server, "a").await;
+        if paused {
+            harness.server.state.lock().await.pause();
+        }
+        let task = harness.server.poll_task();
+        let mut poll = PollState::default();
+        poll_once(&task, &mut poll).await;
+        (source, harness, task, poll)
+    }
+
+    /// While the source restarts nobody can tell what it holds: playback waits.
+    /// Once it answers that it holds nothing, the track is loaded again where
+    /// it was, paused, and only once.
+    async fn a_restart_reloads_a_at_its_position_paused(paused: bool) {
+        let (source, harness, task, mut poll) = a_at_1_30_seen(paused).await;
+        let events = harness.subscribe();
+
+        source.restart();
+        poll_once(&task, &mut poll).await;
+        assert_eq!(
+            transport_sent(&harness),
+            vec![],
+            "nothing is sent while it is down"
+        );
+
+        source.come_up();
+        for _ in 0..3 {
+            poll_once(&task, &mut poll).await;
+        }
+
+        assert_eq!(
+            transport_sent(&harness),
+            vec![
+                load_of("a"),
+                StreamCommand::Seek {
+                    position_ms: PositionMs::new(90_000)
+                }
+            ],
+            "a is loaded again at 1:30, not played, and only once"
+        );
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Paused { hash: h("a") }
+        );
+        let paused_events: Vec<_> = drain_events(&events)
+            .into_iter()
+            .filter(|e| matches!(e, PlaybackEvent::TrackPaused { .. }))
+            .collect();
+        assert_eq!(
+            paused_events.len(),
+            usize::from(!paused),
+            "a playing track is announced paused: {paused_events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_restarted_under_a_playing_track_gets_it_back_at_its_position_paused() {
+        a_restart_reloads_a_at_its_position_paused(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_source_restarted_under_a_paused_track_gets_it_back_at_its_position_paused() {
+        a_restart_reloads_a_at_its_position_paused(true).await;
+    }
+
+    /// The source refuses the reload: playback is idle and says so, and does
+    /// not ask again.
+    #[tokio::test]
+    async fn a_reload_the_restarted_source_refuses_ends_idle_and_is_not_retried() {
+        let (source, harness, task, mut poll) = a_at_1_30_seen(false).await;
+        let events = harness.subscribe();
+        source.restart();
+        source.with(|s| s.refuses_loads = Some("no output"));
+        source.come_up();
+
+        for _ in 0..3 {
+            poll_once(&task, &mut poll).await;
+        }
+
+        assert_eq!(transport_sent(&harness), vec![load_of("a")]);
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Idle
+        );
+        assert!(
+            drain_events(&events).iter().any(
+                |e| matches!(e, PlaybackEvent::TrackStopped { hash, .. } if *hash == full("a"))
+            ),
+            "the end of a is announced"
+        );
+    }
+
+    /// A source that takes the reload and still holds nothing gets one reload:
+    /// then playback is idle, no reload storm.
+    #[tokio::test]
+    async fn a_source_that_loses_the_reloaded_track_again_leaves_playback_idle() {
+        let (source, harness, task, mut poll) = a_at_1_30_seen(false).await;
+        source.restart();
+        source.with(|s| s.forgets_loads = true);
+        source.come_up();
+
+        for _ in 0..4 {
+            poll_once(&task, &mut poll).await;
+        }
+
+        let loads = transport_sent(&harness)
+            .into_iter()
+            .filter(|c| matches!(c, StreamCommand::Load { .. }))
+            .count();
+        assert_eq!(loads, 1);
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Idle
+        );
+    }
+
+    /// A track the source never reported is not lost: it may be loading.
+    #[tokio::test]
+    async fn a_track_the_source_never_held_is_not_reloaded() {
+        let source = FakeSource::default();
+        let harness = harness_over(&source);
+        start(&harness.server, "a").await;
+        let task = harness.server.poll_task();
+        let mut poll = PollState::default();
+
+        poll_once(&task, &mut poll).await;
+
+        assert_eq!(transport_sent(&harness), vec![]);
+        assert_eq!(
+            harness.server.state.lock().await.state(),
+            &PlaybackState::Playing { hash: h("a") }
+        );
+    }
+
+    /// Resume, Play and PlayQueue on a paused track the source no longer
+    /// holds answer the source's refusal, and the track stays paused.
+    #[tokio::test]
+    async fn a_resume_the_source_refuses_is_an_error_and_the_track_stays_paused() {
+        for command in [
+            Command::Resume {
+                deck: media_protocol::Deck::A,
+            },
+            Command::Play {
+                deck: media_protocol::Deck::A,
+            },
+            Command::PlayQueue,
+        ] {
+            let source = FakeSource::default();
+            let harness = harness_over(&source);
+            start(&harness.server, "a").await;
+            harness.server.state.lock().await.pause();
+            let name = format!("{command:?}");
+
+            let response = harness.server.handle_command(command).await;
+
+            assert!(
+                matches!(&response, Response::Err { message } if message == "nothing loaded"),
+                "{name}: {response:?}"
+            );
+            assert_eq!(
+                harness.server.state.lock().await.state(),
+                &PlaybackState::Paused { hash: h("a") },
+                "{name}"
+            );
+        }
     }
 }

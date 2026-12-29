@@ -688,6 +688,69 @@ impl PlaybackStateMachine {
         }
     }
 
+    /// The source refused to play what [`Self::resume`] resumed, `item`: it
+    /// is paused as before. Nothing is announced, since the resume never was.
+    /// Nothing happens if playback has moved on from `item`.
+    pub fn resume_refused(&mut self, item: &PlayRef) {
+        match &mut self.state {
+            PlaybackState::Playing { hash } if PlayRef::Track(hash.clone()) == *item => {
+                self.state = PlaybackState::Paused { hash: hash.clone() };
+            }
+            PlaybackState::Previewing {
+                item: audible,
+                transport,
+                ..
+            } if audible == item => *transport = Transport::Paused,
+            _ => {}
+        }
+    }
+
+    /// The source lost `hash`, which it held (it restarted, #310): load it
+    /// again at `at`, paused. Paused is playback's state from now on, and a
+    /// playing track is announced as paused. Nothing happens unless `hash` is
+    /// the playing or paused track.
+    pub fn reload_paused(&mut self, hash: &CanonicalHash, at: PositionMs) -> Vec<PlaybackEffect> {
+        let was_playing = match &self.state {
+            PlaybackState::Playing { hash: h } if h == hash => true,
+            PlaybackState::Paused { hash: h } if h == hash => false,
+            _ => return vec![],
+        };
+        self.state = PlaybackState::Paused { hash: hash.clone() };
+        let mut effects = vec![PlaybackEffect::LoadAt {
+            item: LoadItem::track(hash.clone()),
+            at,
+            then: Transport::Paused,
+        }];
+        if was_playing {
+            effects.push(PlaybackEffect::EmitEvent(PlaybackEvent::TrackPaused {
+                hash: hash.clone().into(),
+                deck: self.deck,
+            }));
+        }
+        effects
+    }
+
+    /// The source lost `hash` and did not take it back: playback is idle and
+    /// announces the track's end and the session's. No stop fact is written:
+    /// nobody asked for the stop, and the track did not end. Nothing is sent
+    /// to the source, which holds nothing. Nothing happens unless `hash` is the
+    /// playing or paused track.
+    pub fn track_lost(&mut self, hash: &CanonicalHash) -> Vec<PlaybackEffect> {
+        if !matches!(
+            &self.state,
+            PlaybackState::Playing { hash: h } | PlaybackState::Paused { hash: h } if h == hash
+        ) {
+            return vec![];
+        }
+        self.state = PlaybackState::Idle;
+        let mut effects = vec![PlaybackEffect::EmitEvent(PlaybackEvent::TrackStopped {
+            hash: hash.clone().into(),
+            deck: self.deck,
+        })];
+        self.maybe_end_session(&mut effects);
+        effects
+    }
+
     /// Called when the engine switched to the preloaded next track on its own
     /// (gapless advance). Emits the same facts/events as `track_ended` with a
     /// next track, but no engine effect: the engine is already playing `next`.
@@ -2457,6 +2520,45 @@ mod tests {
             }
         ));
         assert!(resumed.contains(&PlaybackEffect::PlayEngine));
+    }
+
+    #[test]
+    fn a_refused_resume_of_the_preview_leaves_it_paused_and_what_it_holds() {
+        let mut sm = previewing_over_a(Transport::Playing);
+        sm.pause();
+        sm.resume();
+
+        sm.resume_refused(&PlayRef::Track(hash_a()));
+        assert!(
+            matches!(
+                sm.state(),
+                PlaybackState::Previewing {
+                    transport: Transport::Playing,
+                    ..
+                }
+            ),
+            "a refusal about another item changes nothing"
+        );
+
+        sm.resume_refused(&PlayRef::Track(hash_b()));
+        assert_eq!(
+            sm.state(),
+            &PlaybackState::Previewing {
+                item: PlayRef::Track(hash_b()),
+                transport: Transport::Paused,
+                back_to: held(hash_a(), 90_000, Transport::Playing),
+            }
+        );
+    }
+
+    #[test]
+    fn a_track_lost_while_previewing_is_not_the_preview_and_changes_nothing() {
+        let mut sm = previewing_over_a(Transport::Playing);
+        let before = sm.state().clone();
+
+        assert_eq!(sm.reload_paused(&hash_a(), PositionMs::new(5)), vec![]);
+        assert_eq!(sm.track_lost(&hash_a()), vec![]);
+        assert_eq!(sm.state(), &before);
     }
 
     #[test]
