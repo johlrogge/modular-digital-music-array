@@ -14,9 +14,9 @@ use library_ipc_client::{
     FileMatch, GridBy, GridStep, IdentityBackfillScope, IdentityBackfillStart,
     IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem, IngestResult,
     IngestSettings, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
-    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName,
-    ProtocolError, RecordingId, RecordingInfo, ResolveError, ServiceFactList, ServiceKey,
-    ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PhraseStarts, PlaylistEntry,
+    PlaylistName, ProtocolError, RecordingId, RecordingInfo, ResolveError, SectionEdit,
+    ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -444,12 +444,34 @@ impl LibraryBackend {
         step: GridStep,
         expect: Option<&BeatGridInfo>,
         seen: &[CueInfo],
+        sections: &PhraseStarts,
     ) -> Result<UserGrid, ClientError> {
         interpret_user_grid_set(self.request(&LibraryRequest::StepUserGrid {
             hash: hash.clone(),
             step,
             expect: expect.copied(),
             seen: seen.to_vec(),
+            sections: sections.clone(),
+        })?)
+    }
+
+    /// Edit the user's phrase sections (#305): push or pull the end of the phrase at a position,
+    /// if the grid shown now is the lattice `expect` and the phrase starts shown now are
+    /// `sections`. Answers like [`set_user_grid`](Self::set_user_grid); a stale grid is
+    /// `ProtocolError::GridChanged`, stale starts `SectionsChanged`, a phrase that would vanish
+    /// `WouldCross`, the last phrase `NoPhraseEnd`, a track with no grid `NoGrid`.
+    pub fn edit_sections(
+        &self,
+        hash: &ContentHash,
+        edit: SectionEdit,
+        expect: Option<&BeatGridInfo>,
+        sections: &PhraseStarts,
+    ) -> Result<UserGrid, ClientError> {
+        interpret_user_grid_set(self.request(&LibraryRequest::EditSections {
+            hash: hash.clone(),
+            edit,
+            expect: expect.copied(),
+            sections: sections.clone(),
         })?)
     }
 
@@ -924,6 +946,8 @@ pub struct UserGrid {
     pub cues: Vec<CueInfo>,
     /// Whose the cues are (#250 C4); none from a library that predates it.
     pub cue_owner: Option<CueOwner>,
+    /// Where the user's phrases start (#305); none from a library that predates them.
+    pub sections: PhraseStarts,
 }
 
 fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, ClientError> {
@@ -933,11 +957,13 @@ fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, Client
             by,
             cues,
             cue_owner,
+            sections,
         } => Ok(UserGrid {
             shown,
             by,
             cues,
             cue_owner,
+            sections,
         }),
         LibraryResponse::Error(e) => Err(ClientError::Protocol(e)),
         _ => Err(unexpected("SetUserGrid")),
@@ -1147,6 +1173,7 @@ mod tests {
             by: None,
             cues: vec![],
             cue_owner: Some(CueOwner::Imported),
+            sections: PhraseStarts::default(),
         });
         assert_eq!(
             got.unwrap(),
@@ -1155,6 +1182,7 @@ mod tests {
                 by: None,
                 cues: vec![],
                 cue_owner: Some(CueOwner::Imported),
+                sections: PhraseStarts::default(),
             }
         );
         assert!(matches!(
@@ -1163,6 +1191,7 @@ mod tests {
                 by: None,
                 cues: vec![],
                 cue_owner: None,
+                sections: PhraseStarts::default(),
             })),
             Err(ClientError::Protocol(ProtocolError::GridChanged { .. }))
         ));

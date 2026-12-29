@@ -1,4 +1,5 @@
 use crate::primitives::*;
+use crate::sections::Sections;
 use chrono::{DateTime, NaiveDate, Utc};
 use music_primitives::{Bpm, EnergyLevel, Key, NanoBpm, TrackRole};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -611,6 +612,12 @@ music_value_enum! {
     /// show; retracting it (a revert) shows the source's cues again.
     CuesAdopted(CuesAdoption),
 
+    /// The user's own phrase sections (#305, ADR-067 §5): where each phrase starts, as a lattice
+    /// index, so a start follows its beat as a cue does. Written whole as the user's, the old one
+    /// retracted; the latest live one shows, and no sections is its retract. Older readers see an
+    /// unknown attribute (ADR-053).
+    Sections(Sections),
+
     // ========================================================================
     // Cue Points
     // ========================================================================
@@ -911,6 +918,7 @@ impl MusicValue {
         "BeatGrid",
         "UserGridStep",
         "CuesAdopted",
+        "Sections",
         "MemoryCue",
         "CueOnBeat",
     ];
@@ -971,6 +979,7 @@ impl MusicValue {
             MusicValue::BeatGrid(_) => "BeatGrid",
             MusicValue::UserGridStep(_) => "UserGridStep",
             MusicValue::CuesAdopted(_) => "CuesAdopted",
+            MusicValue::Sections(_) => "Sections",
             MusicValue::MemoryCue { .. } => "MemoryCue",
             MusicValue::CueOnBeat { .. } => "CueOnBeat",
         }
@@ -1119,6 +1128,7 @@ impl fmt::Display for MusicValue {
             MusicValue::CuesAdopted(adoption) => {
                 write!(f, "Cues adopted from {} at {}", adoption.from, adoption.at)
             }
+            MusicValue::Sections(sections) => write!(f, "{sections}"),
             MusicValue::CueOnBeat {
                 beat,
                 kind,
@@ -1183,6 +1193,7 @@ mod tests {
             | MusicValue::BeatGrid(_)
             | MusicValue::UserGridStep(_)
             | MusicValue::CuesAdopted(_)
+            | MusicValue::Sections(_)
             | MusicValue::MemoryCue { .. }
             | MusicValue::CueOnBeat { .. }
             | MusicValue::Isrc(_)
@@ -1266,6 +1277,7 @@ mod tests {
                 offset_ms: 0,
                 loop_end_offset_ms: 0,
             },
+            MusicValue::Sections(serde_json::from_str(r#"[{"beat":272}]"#).unwrap()),
             MusicValue::Isrc(Isrc::new("x")),
             MusicValue::Label("l".into()),
             MusicValue::RecordingYear(Year::new(2020)),
@@ -1773,6 +1785,33 @@ mod tests {
         assert_eq!(v.display_name(), "CuesAdopted");
         assert_eq!("cuesadopted".parse::<FactKind>().unwrap(), v.kind());
         assert_fact_value_format!(v);
+    }
+
+    /// #305: the user's phrase sections, a list of beats in order; an empty, repeated or unsorted
+    /// list is no `Sections` fact.
+    #[test]
+    fn sections_roundtrip_and_a_bad_list_is_no_fact() {
+        let line = r#"{"t":"Sections","v":[{"beat":272},{"beat":336}]}"#;
+        let v: MusicValue = serde_json::from_str(line).unwrap();
+        let MusicValue::Sections(sections) = &v else {
+            panic!("not sections: {v:?}");
+        };
+        assert_eq!(sections.starts().iter().collect::<Vec<_>>(), vec![272, 336]);
+        assert_eq!(serde_json::to_string(&v).unwrap(), line);
+        assert_eq!(v.display_name(), "Sections");
+        assert_eq!(v.to_string(), "Sections on beats 272, 336");
+        assert_eq!("sections".parse::<FactKind>().unwrap(), v.kind());
+        assert_fact_value_format!(v);
+        for bad in [
+            r#"{"t":"Sections","v":[]}"#,
+            r#"{"t":"Sections","v":[{"beat":272},{"beat":272}]}"#,
+            r#"{"t":"Sections","v":[{"beat":336},{"beat":272}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<MusicValue>(bad).is_err(),
+                "{bad} was read"
+            );
+        }
     }
 
     #[test]

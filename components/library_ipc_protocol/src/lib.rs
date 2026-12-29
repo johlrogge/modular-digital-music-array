@@ -14,7 +14,7 @@ pub use music_facts::{
 pub use music_facts::{BitDepth, Channels, CueOrigin, CuesAdoption};
 pub use music_primitives::{
     AudioHash, BarsPerPhrase, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode,
-    PcmHash, TrackRole,
+    PcmHash, PhraseStarts, Phrasing, TrackRole,
 };
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
@@ -691,6 +691,10 @@ pub enum ProtocolError {
         /// Whose the cues are (#250 C4); absent from a library that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cue_owner: Option<CueOwner>,
+        /// Where the user's phrases start (#305); absent when none, and from a library that
+        /// predates them.
+        #[serde(default, skip_serializing_if = "PhraseStarts::is_empty")]
+        sections: PhraseStarts,
     },
 
     /// An `EditUserCue` whose `seen` is not the cues shown now: someone else changed them. Nothing was written; the rest is what shows now, as in `GridChanged`.
@@ -702,7 +706,37 @@ pub enum ProtocolError {
         /// Whose the cues are (#250 C4); absent from a library that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cue_owner: Option<CueOwner>,
+        /// Where the user's phrases start (#305); absent when none, and from a library that
+        /// predates them.
+        #[serde(default, skip_serializing_if = "PhraseStarts::is_empty")]
+        sections: PhraseStarts,
     },
+
+    /// An `EditSections` or a `StepUserGrid` whose `sections` are not the phrase starts shown
+    /// now (#305): someone else changed them. Nothing was written; the rest is what shows now,
+    /// as in `GridChanged`.
+    #[error("the phrase starts changed under the edit")]
+    SectionsChanged {
+        shown: Option<BeatGridInfo>,
+        by: Option<GridBy>,
+        cues: Vec<CueInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_owner: Option<CueOwner>,
+        #[serde(default)]
+        sections: PhraseStarts,
+    },
+
+    /// An `EditSections` push or pull that would move the next phrase's start onto or before
+    /// the start of the cursor's phrase, onto or past the start of the phrase after it, or past
+    /// the end of the track (#305): a phrase ends where the next one starts or the track ends,
+    /// so a phrase would vanish. Nothing was written.
+    #[error("that would move the next phrase onto the one after it, onto this one, or past the end of the track")]
+    WouldCross,
+
+    /// An `EditSections` push or pull in the last phrase, which runs to the end of the track
+    /// (#305): no phrase starts after it. Nothing was written.
+    #[error("this is the last phrase: it runs to the end of the track, so there is no next phrase to move")]
+    NoPhraseEnd,
 
     /// An `AdoptCues` of a track whose cues that show are all the user's already (adopted, or
     /// never imported). Nothing was written.
@@ -1595,6 +1629,27 @@ pub enum LibraryRequest {
         expect: Option<BeatGridInfo>,
         #[serde(default)]
         seen: Vec<CueInfo>,
+        /// The phrase starts the client shows (#305), compared after the cues
+        /// (`SectionsChanged`); absent is none, as a client that predates them sends.
+        #[serde(default)]
+        sections: PhraseStarts,
+    },
+
+    /// Edit the user's phrase sections (#305, ADR-067 §5), as the user's. `Tail` moves the end
+    /// of the phrase the beat nearest `position_ms` is in by `bars`: that end is the next
+    /// phrase's start, which moves if it is one of the user's, or becomes one, `bars` from the
+    /// line of the size it was. `expect` is the grid the client shows (`GridChanged`) and
+    /// `sections` the phrase starts it shows (`SectionsChanged`), checked in that order, and
+    /// nothing is written on a mismatch. Refused with `NoGrid` on a track with no grid,
+    /// `WouldCross` when a phrase would vanish, `NoPhraseEnd` in the last phrase.
+    /// Answered with `LibraryResponse::UserGridSet`.
+    EditSections {
+        hash: ContentHash,
+        edit: SectionEdit,
+        #[serde(default)]
+        expect: Option<BeatGridInfo>,
+        #[serde(default)]
+        sections: PhraseStarts,
     },
 
     /// Make the cues that show the user's own (#250 C4): every cue that shows and is not the
@@ -1969,6 +2024,10 @@ pub enum LibraryResponse {
         /// Whose the cues are (#250 C4); absent from a library that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cue_owner: Option<CueOwner>,
+        /// Where the user's phrases start (#305), lattice indices of `shown`; absent when none,
+        /// and from a library that predates them.
+        #[serde(default, skip_serializing_if = "PhraseStarts::is_empty")]
+        sections: PhraseStarts,
     },
 
     /// Fact written successfully.
@@ -2206,6 +2265,18 @@ pub enum CueEdit {
     Delete(DeleteTarget),
 }
 
+/// What an `EditSections` does (#305).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionEdit {
+    /// Push (`bars` > 0) or pull the end of the phrase the beat nearest `position_ms` is in.
+    Tail {
+        // newtype: ms of audio, as EditUserCue's position_ms
+        position_ms: u32,
+        bars: std::num::NonZeroI32,
+    },
+}
+
 /// Which of the user's cues a `CueEdit::Delete` removes (ADR-059 §3). Imported cues are never
 /// deleted; what is deleted is what shows.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2278,6 +2349,18 @@ pub struct AudioProperties {
     pub channels: Option<Channels>,
 }
 
+impl AudioProperties {
+    /// The track's length in milliseconds: the exact `duration_ms` when it is known, else the
+    /// whole `seconds` times 1000. `None` when neither is known. The one rule of a track's
+    /// length ([`TrackInfo::length_ms`], the projection's).
+    // newtype: ms, as TrackInfo::length_ms has always answered
+    pub fn length_ms(&self, seconds: Option<DurationSeconds>) -> Option<u64> {
+        self.duration_ms
+            .map(DurationMs::value)
+            .or_else(|| seconds.map(|d| u64::from(d.value()) * 1000))
+    }
+}
+
 impl TrackInfo {
     /// A track with only its hash known: everything else is `None` or empty.
     pub fn new(content_hash: ContentHash) -> Self {
@@ -2305,6 +2388,7 @@ impl TrackInfo {
             rekordbox_grids: Vec::new(),
             rekordbox_cues: Vec::new(),
             user_cues_on_beat: None,
+            sections: PhraseStarts::default(),
             cue_owner: None,
             role: None,
             energy: None,
@@ -2328,10 +2412,7 @@ impl TrackInfo {
     /// For MP3 the exact value is the tag reader's estimate (Xing/VBRI header, or the
     /// bitrate for CBR), so it can be off by tens of milliseconds.
     pub fn length_ms(&self) -> Option<u64> {
-        self.audio
-            .duration_ms
-            .map(DurationMs::value)
-            .or_else(|| self.duration.map(|d| u64::from(d.value()) * 1000))
+        self.audio.length_ms(self.duration)
     }
 }
 
@@ -2405,6 +2486,10 @@ pub struct TrackInfo {
     /// from nodes that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cue_owner: Option<CueOwner>,
+    /// Where the user's own phrases start (#305), lattice indices of `beat_grid`. Absent when
+    /// there are none, and from nodes that predate them.
+    #[serde(default, skip_serializing_if = "PhraseStarts::is_empty")]
+    pub sections: PhraseStarts,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -3591,6 +3676,7 @@ mod tests {
                 by: Some(GridBy::User),
                 cues: vec![],
                 cue_owner: Some(CueOwner::Imported),
+                sections: Default::default(),
             },
             ProtocolError::NoGrid,
         ] {
@@ -3600,6 +3686,61 @@ mod tests {
                 LibraryResponse::Error(ProtocolError::GridChanged { .. } | ProtocolError::NoGrid)
             ));
         }
+    }
+
+    /// #305: a push of a phrase's end travels with the grid and the starts the client shows,
+    /// and its refusals decode; an older client's undo, without `sections`, still reads.
+    #[test]
+    fn edit_sections_travels_and_its_refusals_decode() {
+        let starts: PhraseStarts = [272, 336].into_iter().collect();
+        let json = serde_json::to_string(&LibraryRequest::EditSections {
+            hash: ContentHash::new("sha256:aa"),
+            edit: SectionEdit::Tail {
+                position_ms: 88_600,
+                bars: std::num::NonZeroI32::new(4).unwrap(),
+            },
+            expect: None,
+            sections: starts.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"EditSections","hash":"sha256:aa","edit":{"tail":{"position_ms":88600,"bars":4}},"expect":null,"sections":[272,336]}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+            LibraryRequest::EditSections { sections, .. } if sections == starts
+        ));
+        let no_bars = r#"{"type":"EditSections","hash":"sha256:aa","edit":{"tail":{"position_ms":0,"bars":0}}}"#;
+        assert!(serde_json::from_str::<LibraryRequest>(no_bars).is_err());
+        let decoded = |error: ProtocolError| {
+            let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+            serde_json::from_str::<LibraryResponse>(&json).unwrap()
+        };
+        assert!(matches!(
+            decoded(ProtocolError::WouldCross),
+            LibraryResponse::Error(ProtocolError::WouldCross)
+        ));
+        assert!(matches!(
+            decoded(ProtocolError::NoPhraseEnd),
+            LibraryResponse::Error(ProtocolError::NoPhraseEnd)
+        ));
+        assert!(matches!(
+            decoded(ProtocolError::SectionsChanged {
+                shown: None,
+                by: None,
+                cues: vec![],
+                cue_owner: None,
+                sections: starts.clone(),
+            }),
+            LibraryResponse::Error(ProtocolError::SectionsChanged { sections, .. }) if sections == starts
+        ));
+        // A reply carries the starts; one from a library that predates them has none.
+        let old = r#"{"type":"UserGridSet","data":{"shown":null,"by":null}}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(old).unwrap(),
+            LibraryResponse::UserGridSet { sections, .. } if sections.is_empty()
+        ));
     }
 
     #[test]
@@ -3614,6 +3755,7 @@ mod tests {
                 label: None,
                 index: None,
             }],
+            sections: PhraseStarts::default(),
         })
         .unwrap();
         assert!(json.contains(r#""step":"undo""#), "{json}");
@@ -3631,7 +3773,8 @@ mod tests {
         assert!(
             matches!(
                 serde_json::from_str::<LibraryRequest>(old),
-                Ok(LibraryRequest::StepUserGrid { seen, .. }) if seen.is_empty()
+                Ok(LibraryRequest::StepUserGrid { seen, sections, .. })
+                    if seen.is_empty() && sections.is_empty()
             ),
             "{old}"
         );
@@ -3725,6 +3868,7 @@ mod tests {
             by: Some(GridBy::User),
             cues: vec![cue],
             cue_owner: None,
+            sections: Default::default(),
         }))
         .unwrap();
         assert!(matches!(
@@ -3812,6 +3956,7 @@ mod tests {
             by: Some(GridBy::User),
             cues: vec![cue.clone()],
             cue_owner: Some(CueOwner::Yours { adopted: None }),
+            sections: Default::default(),
         };
         let json = serde_json::to_string(&set).unwrap();
         let LibraryResponse::UserGridSet { cues, .. } = serde_json::from_str(&json).unwrap() else {

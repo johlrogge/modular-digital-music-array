@@ -2502,7 +2502,18 @@ impl LibraryService {
                 step,
                 expect,
                 seen,
-            } => match self.step_user_grid(&hash, step, expect, seen) {
+                sections,
+            } => match self.step_user_grid(&hash, step, expect, seen, &sections) {
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::EditSections {
+                hash,
+                edit,
+                expect,
+                sections,
+            } => match self.edit_sections(&hash, edit, expect, &sections) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -8716,7 +8727,63 @@ mod tests {
             step,
             expect,
             seen,
+            sections: Default::default(),
         })
+    }
+
+    /// #305 through the real write path: a push of a phrase's end writes the user's sections,
+    /// a reload of the log shows them, `u` takes them back, and a stale request writes nothing.
+    #[test]
+    fn a_push_of_a_phrase_end_is_written_shown_after_a_reload_and_undone() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "sections_g", 0);
+        let response = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::DurationMs(crate::ipc::DurationMs::new(200_000)).into(),
+            source: None,
+            layer: LayerName::Library,
+        });
+        assert!(matches!(response, LibraryResponse::FactWritten));
+        let tail = |bars: i32, sections: crate::ipc::PhraseStarts| {
+            service.handle_request(LibraryRequest::EditSections {
+                hash: hash.clone(),
+                // 128 BPM: beat 10 is at 4 688 ms, in the phrase from beat 0 to beat 64.
+                edit: crate::ipc::SectionEdit::Tail {
+                    position_ms: 4_688,
+                    bars: std::num::NonZeroI32::new(bars).unwrap(),
+                },
+                expect: Some(bar_grid(0)),
+                sections,
+            })
+        };
+        let pushed = tail(4, Default::default());
+        assert!(
+            matches!(&pushed, LibraryResponse::UserGridSet { sections, .. } if sections.iter().eq([80])),
+            "{pushed:?}"
+        );
+        // Stale starts: refused, nothing written.
+        assert!(matches!(
+            tail(1, Default::default()),
+            LibraryResponse::Error(ProtocolError::SectionsChanged { .. })
+        ));
+        let reloaded = restart_service(&addrs);
+        let LibraryResponse::Track(track) =
+            reloaded.handle_request(LibraryRequest::GetTrack { hash: hash.clone() })
+        else {
+            panic!("no track");
+        };
+        assert!(track.sections.iter().eq([80]), "{:?}", track.sections);
+        let undone = service.handle_request(LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step: crate::ipc::GridStep::Undo,
+            expect: Some(bar_grid(0)),
+            seen: vec![],
+            sections: [80].into_iter().collect(),
+        });
+        assert!(
+            matches!(&undone, LibraryResponse::UserGridSet { sections, .. } if sections.is_empty()),
+            "{undone:?}"
+        );
     }
 
     /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and

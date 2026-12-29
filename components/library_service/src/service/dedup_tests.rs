@@ -621,6 +621,27 @@ fn a_user_cue_of_the_loser_is_not_carried_to_a_survivor_with_another_grid() {
     );
 }
 
+/// The user's phrase starts are beats of the loser's grid, as its cues are (#305): a merge does
+/// not carry them to the survivor.
+#[test]
+fn the_losers_phrase_starts_are_not_carried_to_the_survivor() {
+    let (service, _d, _acid) = make_empty_service();
+    let sections = MusicValue::Sections(serde_json::from_str(r#"[{"beat":272}]"#).unwrap());
+    seed(
+        &service,
+        "old",
+        [base(1, Some("p1"), 1), vec![usr(sections.clone())]].concat(),
+    );
+    let new = seed(&service, "new", base(1, Some("p1"), 2));
+
+    apply(&service);
+
+    let tracks = service.tracks.lock().unwrap();
+    let t = tracks.iter().find(|t| t.content_hash == new).unwrap();
+    assert!(t.sections.is_none(), "{:?}", t.sections);
+    assert_eq!(count_in_acid(&service, &new, &sections), 0);
+}
+
 #[test]
 fn file_derived_facts_are_never_copied_from_the_loser() {
     let (service, _d, _acid) = make_empty_service();

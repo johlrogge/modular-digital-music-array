@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU8};
 
-use crate::{Bpm, NanoBpm};
+use crate::{Bpm, NanoBpm, Phrasing};
 
 /// Nanoseconds in a millisecond.
 const NS_PER_MS: i64 = 1_000_000;
@@ -208,7 +208,7 @@ impl BeatGrid {
     /// is in the track (ADR-059 §1): a beat at or after 0 ms, or less than [`BEAT_TOLERANCE_NS`]
     /// before it, which is the track's first beat within rekordbox's own rounding (Gloria's
     /// bar 1 at -0.54 ms, #250). Such a beat shows at 0 ms.
-    fn first_beat_in_track(&self) -> i64 {
+    pub(crate) fn first_beat_in_track(&self) -> i64 {
         let reach = -i128::from(BEAT_TOLERANCE_NS) * self.nano();
         let mut beat = self.nearest_beat_number_at(0).saturating_sub(2);
         while beat.unsigned_abs() <= MAX_BEAT_NUMBER.unsigned_abs()
@@ -431,11 +431,53 @@ impl BeatGrid {
         self.lines(duration_ms, NonZeroU32::from(self.beats_per_bar))
     }
 
-    /// The phrase lines within `0..=duration_ms`: every `bars_per_phrase` bars.
-    pub fn phrases(&self, duration_ms: u64, bars_per_phrase: BarsPerPhrase) -> Vec<u64> {
-        let beats = NonZeroU32::from(self.beats_per_bar)
-            .saturating_mul(NonZeroU32::from(bars_per_phrase.get()));
-        self.lines(duration_ms, beats)
+    /// The phrase lines within `0..=duration_ms` (#305, the rule is in `phrasing`'s docs): every
+    /// `phrasing.size` bars from beat 1 up to the first of the user's starts, then from each
+    /// start up to the next, a line before a start kept only if a whole phrase fits before it.
+    /// Without starts, every `phrasing.size` bars from beat 1.
+    pub fn phrases(&self, duration_ms: u64, phrasing: &Phrasing) -> Vec<u64> {
+        self.phrase_beats(duration_ms, phrasing)
+            .into_iter()
+            .map(|n| self.beat_ms(n).max(0) as u64)
+            .collect()
+    }
+
+    /// The lattice indices of [`phrases`](Self::phrases), in order.
+    // newtype: ms and lattice indices, as lines() takes and beat_ms() reads them
+    pub(crate) fn phrase_beats(&self, duration_ms: u64, phrasing: &Phrasing) -> Vec<i64> {
+        let every = i64::from(self.beats_per_bar.get()) * i64::from(phrasing.size.get().get());
+        let in_track = self.first_beat_in_track();
+        let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
+        // Each segment counts from its origin and runs up to the next start: beat 1's from the
+        // start of the track, then each start's from itself.
+        let starts: Vec<i64> = phrasing.starts.iter().map(i64::from).collect();
+        let origins = std::iter::once((i64::from(self.beat_one), in_track))
+            .chain(starts.iter().map(|&s| (s, s)));
+        let untils = starts.iter().map(|&s| Some(s)).chain(std::iter::once(None));
+        let mut beats = Vec::new();
+        for ((origin, from), until) in origins.zip(untils) {
+            let low = from.max(in_track);
+            // The first line of the segment at or after `low`.
+            let mut n = origin.saturating_add(
+                (low.saturating_sub(origin))
+                    .saturating_add(every - 1)
+                    .div_euclid(every)
+                    .saturating_mul(every),
+            );
+            while until.is_none_or(|u| n < u) && self.beat_ms(n) <= end {
+                // The segment's start is a line; any other only if a whole phrase fits before
+                // the next start (a shorter remainder joins the phrase before it).
+                if n == origin || until.is_none_or(|u| n.saturating_add(every) <= u) {
+                    beats.push(n);
+                }
+                let next = n.saturating_add(every);
+                if next == n {
+                    break;
+                }
+                n = next;
+            }
+        }
+        beats
     }
 }
 
@@ -746,8 +788,11 @@ mod tests {
         NonZeroU32::new(n).unwrap()
     }
 
-    fn phrase_of(bars: u8) -> BarsPerPhrase {
-        BarsPerPhrase::new(NonZeroU8::new(bars).unwrap())
+    fn phrase_of(bars: u8) -> Phrasing {
+        Phrasing {
+            size: BarsPerPhrase::new(NonZeroU8::new(bars).unwrap()),
+            ..Phrasing::default()
+        }
     }
 
     #[test]
@@ -771,7 +816,7 @@ mod tests {
     fn a_line_within_the_beat_tolerance_before_the_track_is_at_zero() {
         let gloria = grid(461, 130, 4).with_beat_one(-1);
         assert_eq!(gloria.beat_one_ms(), -1);
-        let phrases = gloria.phrases(60_000, BarsPerPhrase::DEFAULT);
+        let phrases = gloria.phrases(60_000, &Phrasing::default());
         assert_eq!(phrases, vec![0, 29_538, 59_076]);
         assert_eq!(gloria.bars(2_000), vec![0, 1_846]);
         assert_eq!(gloria.lines(500, every(1)), vec![0, 461]);
@@ -864,7 +909,7 @@ mod tests {
 
     #[test]
     fn the_default_phrase_is_sixteen_bars() {
-        assert_eq!(BarsPerPhrase::default(), phrase_of(16));
+        assert_eq!(BarsPerPhrase::default(), phrase_of(16).size);
         assert_eq!(BarsPerPhrase::DEFAULT.get().get(), 16);
     }
 
@@ -872,8 +917,8 @@ mod tests {
     fn phrases_are_every_bars_per_phrase_bars() {
         // 120 BPM in 4/4: a bar is 2 000 ms, a 2-bar phrase 4 000 ms.
         let g = grid_120();
-        assert_eq!(g.phrases(9_000, phrase_of(2)), vec![100, 4_100, 8_100]);
-        assert_eq!(g.phrases(9_000, phrase_of(1)), g.bars(9_000));
+        assert_eq!(g.phrases(9_000, &phrase_of(2)), vec![100, 4_100, 8_100]);
+        assert_eq!(g.phrases(9_000, &phrase_of(1)), g.bars(9_000));
     }
 
     #[test]
@@ -881,7 +926,7 @@ mod tests {
         // 32 000 ms per 16-bar phrase.
         let g = grid_120();
         assert_eq!(
-            g.phrases(100_000, BarsPerPhrase::DEFAULT),
+            g.phrases(100_000, &Phrasing::default()),
             vec![100, 32_100, 64_100, 96_100]
         );
     }
@@ -1014,7 +1059,7 @@ mod tests {
         // 120 BPM, 4/4, beat 0 at 100: beat 3 is at 1 600.
         let g = grid_120().with_beat_one(3);
         assert_eq!(g.bars(6_000), vec![1_600, 3_600, 5_600]);
-        assert_eq!(g.phrases(9_000, phrase_of(2)), vec![1_600, 5_600]);
+        assert_eq!(g.phrases(9_000, &phrase_of(2)), vec![1_600, 5_600]);
         assert!(g.is_bar_start(3) && g.is_bar_start(-1) && !g.is_bar_start(0));
         // Bar starts every 4 beats from beat 3: -1 (-400 ms, before the track), 3 (1 600 ms).
         assert_eq!(g.first_bar_start_ms(), 1_600);
@@ -1050,7 +1095,7 @@ mod tests {
         let g = grid_120().with_phrase_start_at(37);
         assert_eq!(g.beat_one(), 37);
         assert!(g
-            .phrases(60_000, phrase_of(2))
+            .phrases(60_000, &phrase_of(2))
             .contains(&g.beat_ms(37).try_into().unwrap()));
     }
 
@@ -1085,7 +1130,7 @@ mod tests {
             let at = g.beat_ms(k);
             prop_assume!(at >= 0);
             let edited = g.with_phrase_start_at(k);
-            let lines = edited.phrases(at as u64 + 10, phrase_of(bars));
+            let lines = edited.phrases(at as u64 + 10, &phrase_of(bars));
             prop_assert!(lines.contains(&(at as u64)));
         }
 
@@ -1435,7 +1480,7 @@ mod tests {
         ) {
             let beats = g.lines(duration, every(1));
             let bar_lines = g.bars(duration);
-            let phrases = g.phrases(duration, phrase_of(bars));
+            let phrases = g.phrases(duration, &phrase_of(bars));
             prop_assert!(phrases.iter().all(|p| bar_lines.binary_search(p).is_ok()));
             prop_assert!(bar_lines.iter().all(|b| beats.binary_search(b).is_ok()));
         }

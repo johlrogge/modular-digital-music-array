@@ -973,7 +973,7 @@ mod tests {
         assert_eq!((grid.first_beat_ms, grid.beat_one), (1_846, -4));
         let lattice = grid.grid().expect("a lattice");
         assert!(lattice.beat_one_ms().abs() <= 1, "{grid}");
-        let phrases = lattice.phrases(180_000, music_primitives::BarsPerPhrase::DEFAULT);
+        let phrases = lattice.phrases(180_000, &music_primitives::Phrasing::default());
         assert!(phrases[0] <= 1, "{phrases:?}");
     }
 

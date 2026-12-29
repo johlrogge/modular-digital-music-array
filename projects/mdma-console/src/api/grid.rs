@@ -3,7 +3,7 @@
 //! nudged`) and the library writes the whole new grid as the user's claim; the browser only
 //! says what it saw (`expect`) and what it wants.
 
-use super::timeline::{ApiCue, ApiGrid};
+use super::timeline::{phrasing, ApiCue, ApiGrid, ApiSection};
 use super::{lib, library_failed, reply_response, track_path_failed, Reply};
 use crate::AppState;
 use axum::{
@@ -14,7 +14,8 @@ use axum::{
 };
 use library_ipc_client::{
     same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind, CueOwner,
-    DeleteTarget, FineLattice, GridBy, GridStep, HotSlot, NanoBpm, ProtocolError, TrackInfo,
+    DeleteTarget, FineLattice, GridBy, GridStep, HotSlot, NanoBpm, PhraseStarts, ProtocolError,
+    SectionEdit, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
 use serde::Deserialize;
@@ -100,6 +101,9 @@ pub enum GridEdit {
         expect: Option<ExpectedGrid>,
         #[serde(default)]
         seen: Vec<SeenCue>,
+        /// The phrase starts the browser shows, as beats (#305); absent is none.
+        #[serde(default)]
+        sections: PhraseStarts,
     },
     /// Redo the edit undone last.
     Redo {
@@ -107,6 +111,8 @@ pub enum GridEdit {
         expect: Option<ExpectedGrid>,
         #[serde(default)]
         seen: Vec<SeenCue>,
+        #[serde(default)]
+        sections: PhraseStarts,
     },
 }
 
@@ -123,8 +129,9 @@ enum Shift {
 /// 1234, "expect": ...}` (phrase start here), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
 /// `{"op": "redo"}` (the node reads its own history, ADR-059 §6), `expect` being the grid as the
 /// timeline gave it. An undo or a redo also says the cues the browser shows, `"seen": [<the cues
-/// shown, as the timeline gives them>]`: it is computed from the grid and the cues, so both are
-/// compared with what shows now.
+/// shown, as the timeline gives them>]`, and the phrase starts it shows, `"sections": [<beats>]`
+/// (#305): it is computed from the grid, the cues and the starts, so all are compared with what
+/// shows now (409 `sections_changed` for the starts).
 ///
 /// Replies:
 /// - 200 `{grid, cues}`: the grid the track shows now, as the timeline gives it (with `by`); null
@@ -349,6 +356,79 @@ fn edit_cue(backend: &LibraryBackend, hash: &ContentHash, body: CueBody) -> Repl
     grid_reply(&track, written)
 }
 
+/// The body of `POST /api/tracks/{hash}/sections` (#305).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum SectionsBody {
+    /// Push (`bars` > 0) or pull the end of the phrase the cursor (`at_ms`) is in by `bars`; 0
+    /// does not parse (422). `expect` is the grid and `sections` the starts (beats) the browser
+    /// shows.
+    Tail {
+        // newtype: the wire's at_ms, as every cue edit's
+        at_ms: u32,
+        bars: std::num::NonZeroI32,
+        #[serde(default)]
+        expect: Option<ExpectedGrid>,
+        #[serde(default)]
+        sections: PhraseStarts,
+    },
+}
+
+/// `POST /api/tracks/{hash}/sections` with `{"op": "tail", "at_ms": 88600, "bars": 4, "expect":
+/// <grid>, "sections": [<beats>]}` (#305, `4>`; `"bars": -4` is `4<`): the end of the phrase
+/// the cursor is in moves by the bars. That end is the next phrase's start: one of yours moves;
+/// a line of the 16 bars becomes yours, the bars from where it was, and the cursor's own phrase
+/// start is kept as yours.
+///
+/// Replies:
+/// - 200 `{grid, cues, cue_owner, sections}`: what shows now, as the timeline gives it, with
+///   `sections: [{beat, at_ms}]` and the phrase lines that follow them;
+/// - 409 `{error, reason: "grid_changed" | "sections_changed", grid, cues, cue_owner,
+///   sections}`: the grid or the starts are not what the browser saw; what shows now, and
+///   nothing was written;
+/// - 422 `{error, reason: "no_grid"}` for a track with no grid, `"would_cross"` when the next
+///   phrase's start would land on or before the cursor's phrase's, on or past the one after it,
+///   or past the end of the track, `"no_phrase_end"` in the last phrase, which runs to the end;
+/// - 422 for a body that is not one of the edits (or an `expect` with no usable tempo);
+/// - 404 for a track the library does not know; otherwise the library failure's status.
+pub async fn sections(
+    State(state): State<Arc<AppState>>,
+    // newtype: the path's hash, parsed as ContentHash below as every route does
+    Path(hash): Path<String>,
+    Json(body): Json<SectionsBody>,
+) -> Response {
+    let hash = ContentHash::new(hash);
+    match lib(&state, move |backend| edit_sections(backend, &hash, body)).await {
+        Ok(reply) => reply_response(reply),
+        Err(response) => response,
+    }
+}
+
+fn edit_sections(backend: &LibraryBackend, hash: &ContentHash, body: SectionsBody) -> Reply {
+    let SectionsBody::Tail {
+        at_ms,
+        bars,
+        expect,
+        sections,
+    } = body;
+    let expect = match expect.map(ExpectedGrid::info).transpose() {
+        Ok(expect) => expect,
+        Err(message) => return super::error_reply(StatusCode::UNPROCESSABLE_ENTITY, message),
+    };
+    let track = match backend.get_track(hash) {
+        Ok(track) => track,
+        Err(e) => return track_path_failed(&e),
+    };
+    let edit = SectionEdit::Tail {
+        position_ms: at_ms,
+        bars,
+    };
+    grid_reply(
+        &track,
+        backend.edit_sections(hash, edit, expect.as_ref(), &sections),
+    )
+}
+
 /// What the node is asked to write for an edit.
 #[derive(Debug, Clone)]
 enum Write {
@@ -358,18 +438,32 @@ enum Write {
     Revert,
     /// Undo or redo: the node reads its own history (ADR-059 §6), against the cues the browser
     /// shows as well as its grid.
-    Step(GridStep, Vec<CueInfo>),
+    Step(GridStep, Vec<CueInfo>, PhraseStarts),
 }
 
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
-    let step = |step, seen: &[SeenCue]| Ok(Write::Step(step, seen_cues(seen.to_vec())?));
+    let step = |step, seen: &[SeenCue], sections: &PhraseStarts| {
+        Ok(Write::Step(
+            step,
+            seen_cues(seen.to_vec())?,
+            sections.clone(),
+        ))
+    };
     let (expect, write) = match edit {
         GridEdit::Nudge { ms, expect } => (expect, Ok(Write::Shift(Shift::Nudge(*ms)))),
         GridEdit::Bar { at_ms, expect } => (expect, Ok(Write::Shift(Shift::Bar(*at_ms)))),
         GridEdit::Phrase { at_ms, expect } => (expect, Ok(Write::Shift(Shift::Phrase(*at_ms)))),
         GridEdit::Revert { expect } => (expect, Ok(Write::Revert)),
-        GridEdit::Undo { expect, seen } => (expect, step(GridStep::Undo, seen)),
-        GridEdit::Redo { expect, seen } => (expect, step(GridStep::Redo, seen)),
+        GridEdit::Undo {
+            expect,
+            seen,
+            sections,
+        } => (expect, step(GridStep::Undo, seen, sections)),
+        GridEdit::Redo {
+            expect,
+            seen,
+            sections,
+        } => (expect, step(GridStep::Redo, seen, sections)),
     };
     let write: Write = match write {
         Ok(write) => write,
@@ -387,10 +481,10 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
     let (new, expect) = match write {
         // The node decides what an undo or a redo writes, against the grid and the cues the
         // browser saw.
-        Write::Step(step, seen) => {
+        Write::Step(step, seen, sections) => {
             return grid_reply(
                 &track,
-                backend.step_user_grid(hash, step, expect.as_ref(), &seen),
+                backend.step_user_grid(hash, step, expect.as_ref(), &seen, &sections),
             );
         }
         Write::Revert => (None, expect),
@@ -406,6 +500,7 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                     by: track.beat_grid_by,
                     cues: track.memory_cues.clone(),
                     cue_owner: track.cue_owner,
+                    sections: track.sections.clone(),
                 };
                 return refused(&track, &ClientError::Protocol(changed));
             }
@@ -427,8 +522,9 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
 }
 
 /// The reply to a grid write: what the library says now shows, with the lines of the track as
-/// it was read, and the cues as the library shows them with that grid (they follow their
-/// beats, ADR-059 §3); a refusal as [`refused`] says it.
+/// it was read, the cues as the library shows them with that grid (they follow their beats,
+/// ADR-059 §3) and the user's phrase starts (#305, the phrase lines follow them); a refusal as
+/// [`refused`] says it.
 fn grid_reply(track: &TrackInfo, written: Result<UserGrid, ClientError>) -> Reply {
     match written {
         Ok(UserGrid {
@@ -436,16 +532,35 @@ fn grid_reply(track: &TrackInfo, written: Result<UserGrid, ClientError>) -> Repl
             by,
             cues,
             cue_owner,
+            sections,
         }) => (
             StatusCode::OK,
-            serde_json::json!({
-                "grid": shown.as_ref().and_then(|g| ApiGrid::of_grid(g, by, track.length_ms())),
-                "cues": ApiCue::of_cues(&cues),
-                "cue_owner": cue_owner,
-            }),
+            shown_body(track, &shown, by, &cues, &cue_owner, &sections),
         ),
         Err(e) => refused(track, &e),
     }
+}
+
+/// What shows, as every grid, cue and sections reply says it: `{grid, cues, cue_owner,
+/// sections}`, the grid's lines within the track as it was read and its phrase lines by the
+/// user's starts.
+fn shown_body(
+    track: &TrackInfo,
+    shown: &Option<BeatGridInfo>,
+    by: Option<GridBy>,
+    cues: &[CueInfo],
+    cue_owner: &Option<CueOwner>,
+    sections: &PhraseStarts,
+) -> serde_json::Value {
+    let grid = shown
+        .as_ref()
+        .and_then(|g| ApiGrid::of_grid(g, by, track.length_ms(), &phrasing(sections)));
+    serde_json::json!({
+        "grid": grid,
+        "cues": ApiCue::of_cues(cues),
+        "cue_owner": cue_owner,
+        "sections": ApiSection::of_starts(sections, shown.as_ref()),
+    })
 }
 
 /// The reply for a failed edit: the typed grid refusals say why and, for a changed grid, what
@@ -460,18 +575,18 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
         (status, body)
     };
     // A write refused because what the browser saw is not what shows: the reason, and what
-    // shows now (the grid, and the cues as they show with it).
+    // shows now (the grid, the cues as they show with it, and the phrase starts).
     let changed = |reason: &str,
                    shown: &Option<BeatGridInfo>,
                    by: &Option<GridBy>,
                    cues: &[CueInfo],
-                   cue_owner: &Option<CueOwner>| {
-        let grid = shown
-            .as_ref()
-            .and_then(|g| ApiGrid::of_grid(g, *by, track.length_ms()));
-        let (status, mut body) = with_reason(reason, Some(serde_json::json!(grid)));
-        body["cues"] = serde_json::json!(ApiCue::of_cues(cues));
-        body["cue_owner"] = serde_json::json!(cue_owner);
+                   cue_owner: &Option<CueOwner>,
+                   sections: &PhraseStarts| {
+        let (status, mut body) = with_reason(reason, None);
+        let now = shown_body(track, shown, *by, cues, cue_owner, sections);
+        for key in ["grid", "cues", "cue_owner", "sections"] {
+            body[key] = now[key].clone();
+        }
         (status, body)
     };
     match error {
@@ -480,13 +595,24 @@ fn refused(track: &TrackInfo, error: &ClientError) -> Reply {
             by,
             cues,
             cue_owner,
-        }) => changed("grid_changed", shown, by, cues, cue_owner),
+            sections,
+        }) => changed("grid_changed", shown, by, cues, cue_owner, sections),
         ClientError::Protocol(ProtocolError::CueChanged {
             shown,
             by,
             cues,
             cue_owner,
-        }) => changed("cue_changed", shown, by, cues, cue_owner),
+            sections,
+        }) => changed("cue_changed", shown, by, cues, cue_owner, sections),
+        ClientError::Protocol(ProtocolError::SectionsChanged {
+            shown,
+            by,
+            cues,
+            cue_owner,
+            sections,
+        }) => changed("sections_changed", shown, by, cues, cue_owner, sections),
+        ClientError::Protocol(ProtocolError::WouldCross) => with_reason("would_cross", None),
+        ClientError::Protocol(ProtocolError::NoPhraseEnd) => with_reason("no_phrase_end", None),
         ClientError::Protocol(ProtocolError::NoGrid) => with_reason("no_grid", None),
         ClientError::Protocol(ProtocolError::NoCueHere) => with_reason("no_cue_here", None),
         ClientError::Protocol(ProtocolError::EmptyLoop) => with_reason("empty_loop", None),
@@ -608,6 +734,7 @@ mod tests {
             by: None,
             cues: vec![],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         }
     }
 
@@ -629,6 +756,7 @@ mod tests {
             by: Some(by),
             cues: vec![moved_cue()],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         }
     }
 
@@ -652,6 +780,7 @@ mod tests {
                 index: Some(0),
             }],
             cue_owner: Some(CueOwner::Yours { adopted: None }),
+            sections: Default::default(),
         }
     }
 
@@ -687,6 +816,7 @@ mod tests {
                 },
             ],
             cue_owner: Some(CueOwner::Yours { adopted: None }),
+            sections: Default::default(),
         };
         let (gw, sent) = library(Some(grid_at(100)), answer);
         for (body, edit) in [
@@ -868,6 +998,7 @@ mod tests {
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         for body in [
@@ -911,6 +1042,7 @@ mod tests {
             by: Some(GridBy::Rekordbox),
             cues: vec![moved_cue()],
             cue_owner: Some(owner),
+            sections: Default::default(),
         };
         let (gw, sent) = library(Some(grid_at(100)), adopted);
         let res = post_cue(&gw, json!({"op": "adopt", "seen": shown_json()})).await;
@@ -949,6 +1081,7 @@ mod tests {
                 by: Some(GridBy::User),
                 cues: vec![],
                 cue_owner: Some(owner),
+                sections: Default::default(),
             };
             let (gw, _) = library(Some(grid_at(100)), answer);
             let res = post(&gw, "sha256:aa", json!({"op": "undo", "expect": seen(100)})).await;
@@ -967,6 +1100,7 @@ mod tests {
             by: Some(GridBy::Rekordbox),
             cues: vec![moved_cue()],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         for op in ["adopt", "revert"] {
@@ -1229,6 +1363,7 @@ mod tests {
             by: Some(GridBy::Rekordbox),
             cues: vec![moved_cue()],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let res = post(&gw, "sha256:aa", json!({"op": "revert", "expect": seen(7)})).await;
@@ -1330,6 +1465,7 @@ mod tests {
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let res = post(&gw, "sha256:aa", json!({"op": "undo", "expect": seen(7)})).await;
@@ -1347,6 +1483,7 @@ mod tests {
             by: Some(GridBy::User),
             cues: vec![moved_cue()],
             cue_owner: Some(CueOwner::Imported),
+            sections: Default::default(),
         });
         let (gw, _) = library(Some(grid_at(100)), changed);
         let body = json!({"op": "undo", "expect": seen(100), "seen": []});
@@ -1391,5 +1528,220 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert!(sent.lock().unwrap().is_empty());
+    }
+
+    // ---- #305: your own phrase starts ------------------------------------------------------
+
+    /// Gloria-like: 130 BPM, beat 1 on beat 0 at 0 ms, 185 s long.
+    fn gloria_grid() -> BeatGridInfo {
+        BeatGridInfo::new(0, Bpm::from_u32(130).unwrap(), 4)
+    }
+
+    fn gloria_seen() -> serde_json::Value {
+        json!({"first_beat_ms": 0, "bpm_hundredths": 13000, "beats_per_bar": 4})
+    }
+
+    fn starts(beats: &[i32]) -> PhraseStarts {
+        beats.iter().copied().collect()
+    }
+
+    /// A library holding Gloria, its starts `shown`; `answer` answers every `EditSections` and
+    /// `StepUserGrid` (and is told what was sent).
+    fn gloria_library(
+        shown: &[i32],
+        answer: LibraryResponse,
+    ) -> (FakeGateway, Arc<Mutex<Vec<LibraryRequest>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&sent);
+        let mut track = track_with(Some(gloria_grid()), Some(GridBy::Rekordbox));
+        track.duration = Some(DurationSeconds::new(185));
+        track.sections = starts(shown);
+        let gw = FakeGateway::start(move |req| match req {
+            GatewayRequest::Library {
+                request: LibraryRequest::GetTrack { .. },
+            } => library_ok(LibraryResponse::Track(Box::new(track.clone()))),
+            GatewayRequest::Library {
+                request:
+                    request
+                    @ (LibraryRequest::EditSections { .. } | LibraryRequest::StepUserGrid { .. }),
+            } => {
+                record.lock().unwrap().push(request.clone());
+                library_ok(answer.clone())
+            }
+            other => GatewayResponse::Error {
+                message: format!("unexpected {other:?}"),
+            },
+        });
+        (gw, sent)
+    }
+
+    fn gloria_shown(beats: &[i32]) -> LibraryResponse {
+        LibraryResponse::UserGridSet {
+            shown: Some(gloria_grid()),
+            by: Some(GridBy::Rekordbox),
+            cues: vec![],
+            cue_owner: Some(CueOwner::Imported),
+            sections: starts(beats),
+        }
+    }
+
+    async fn post_sections(gw: &FakeGateway, body: serde_json::Value) -> Response {
+        send_post_json(
+            test_app_with(gw.addr()),
+            "/api/tracks/sha256:aa/sections",
+            &body,
+        )
+        .await
+    }
+
+    /// The done-check of #305 on Gloria: `4>` from the phrase at 1:28.6 sends the cursor, the
+    /// bars and what the browser shows; the answer's lines follow the starts the node gives: a
+    /// line at 125 538 and 155 077 ms, the one at 118 154 gone.
+    #[tokio::test]
+    async fn a_push_sends_what_the_browser_shows_and_answers_the_lines_of_the_new_starts() {
+        let (gw, sent) = gloria_library(&[], gloria_shown(&[192, 272]));
+        let res = post_sections(
+            &gw,
+            json!({"op": "tail", "at_ms": 88_600, "bars": 4, "expect": gloria_seen(), "sections": []}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(
+            body["sections"],
+            json!([{"beat": 192, "at_ms": 88_615}, {"beat": 272, "at_ms": 125_538}])
+        );
+        let phrases: Vec<u64> = serde_json::from_value(body["grid"]["phrases_ms"].clone()).unwrap();
+        assert!(phrases.contains(&125_538), "{phrases:?}");
+        assert!(phrases.contains(&155_077), "{phrases:?}");
+        assert!(!phrases.contains(&118_154), "{phrases:?}");
+        // Bars stay on the lattice.
+        let bars: Vec<u64> = serde_json::from_value(body["grid"]["bars_ms"].clone()).unwrap();
+        assert!(bars.contains(&118_154), "a bar line stays where it is");
+        assert_eq!(body["cue_owner"], json!({"by": "imported"}));
+        let sent = sent.lock().unwrap();
+        let [LibraryRequest::EditSections {
+            edit: SectionEdit::Tail { position_ms, bars },
+            expect: Some(expect),
+            sections,
+            ..
+        }] = sent.as_slice()
+        else {
+            panic!("one EditSections, got {sent:?}");
+        };
+        assert_eq!((*position_ms, bars.get()), (88_600, 4));
+        assert_eq!(expect.bpm, Bpm::from_u32(130).unwrap());
+        assert!(sections.is_empty());
+    }
+
+    /// The starts the browser shows travel as beats, and a pull is a negative count.
+    #[tokio::test]
+    async fn a_pull_sends_the_starts_shown_as_beats() {
+        let (gw, sent) = gloria_library(&[192, 272], gloria_shown(&[192, 268]));
+        let res = post_sections(
+            &gw,
+            json!({"op": "tail", "at_ms": 100_000, "bars": -1, "expect": gloria_seen(), "sections": [192, 272]}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let sent = sent.lock().unwrap();
+        assert!(matches!(
+            sent.as_slice(),
+            [LibraryRequest::EditSections { edit: SectionEdit::Tail { bars, .. }, sections, .. }]
+                if bars.get() == -1 && *sections == starts(&[192, 272])
+        ));
+    }
+
+    /// Every refusal has its status and its code in `reason`, never a 200; a change says what
+    /// shows now, its starts with it.
+    #[tokio::test]
+    async fn every_refusal_of_a_tail_has_its_status_and_reason() {
+        let changed = |sections| ProtocolError::SectionsChanged {
+            shown: Some(gloria_grid()),
+            by: Some(GridBy::Rekordbox),
+            cues: vec![],
+            cue_owner: Some(CueOwner::Imported),
+            sections,
+        };
+        let grid_changed = ProtocolError::GridChanged {
+            shown: Some(gloria_grid()),
+            by: Some(GridBy::User),
+            cues: vec![],
+            cue_owner: None,
+            sections: starts(&[272]),
+        };
+        for (error, status, reason) in [
+            (
+                changed(starts(&[272])),
+                StatusCode::CONFLICT,
+                "sections_changed",
+            ),
+            (grid_changed, StatusCode::CONFLICT, "grid_changed"),
+            (
+                ProtocolError::NoGrid,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_grid",
+            ),
+            (
+                ProtocolError::WouldCross,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "would_cross",
+            ),
+            (
+                ProtocolError::NoPhraseEnd,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_phrase_end",
+            ),
+        ] {
+            let (gw, _) = gloria_library(&[], LibraryResponse::Error(error));
+            let res = post_sections(
+                &gw,
+                json!({"op": "tail", "at_ms": 88_600, "bars": 4, "expect": gloria_seen()}),
+            )
+            .await;
+            assert_eq!(res.status(), status, "{reason}");
+            let body = body_json(res).await;
+            assert_eq!(body["reason"], reason);
+            assert!(body["error"].is_string(), "{body}");
+            if status == StatusCode::CONFLICT {
+                assert_eq!(
+                    body["sections"],
+                    json!([{"beat": 272, "at_ms": 125_538}]),
+                    "{reason}"
+                );
+                let phrases: Vec<u64> =
+                    serde_json::from_value(body["grid"]["phrases_ms"].clone()).unwrap();
+                assert!(phrases.contains(&155_077), "{reason}: {phrases:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tail_of_no_bars_or_of_no_op_is_422_and_sends_nothing() {
+        let (gw, sent) = gloria_library(&[], gloria_shown(&[]));
+        for body in [
+            json!({"op": "tail", "at_ms": 88_600, "bars": 0}),
+            json!({"op": "tail", "at_ms": 88_600}),
+            json!({"op": "name", "at_ms": 88_600}),
+        ] {
+            let res = post_sections(&gw, body.clone()).await;
+            assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        }
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    /// `u` and `U` are computed from the starts too: the browser's travel with the step.
+    #[tokio::test]
+    async fn undo_sends_the_starts_shown() {
+        let (gw, sent) = gloria_library(&[192, 272], gloria_shown(&[]));
+        let body =
+            json!({"op": "undo", "expect": gloria_seen(), "seen": [], "sections": [192, 272]});
+        let res = post(&gw, "sha256:aa", body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_json(res).await["sections"], json!([]));
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [LibraryRequest::StepUserGrid { sections, .. }] if *sections == starts(&[192, 272])
+        ));
     }
 }

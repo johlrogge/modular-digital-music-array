@@ -389,6 +389,8 @@ pub struct ShownGrid {
     pub cues: Vec<library_ipc_protocol::CueInfo>,
     /// Whose the cues are (#250 C4).
     pub cue_owner: library_ipc_protocol::CueOwner,
+    /// Where the user's phrases start (#305), lattice indices of `shown`.
+    pub sections: music_primitives::PhraseStarts,
 }
 
 impl From<ShownGrid> for library_ipc_protocol::LibraryResponse {
@@ -400,12 +402,14 @@ impl From<ShownGrid> for library_ipc_protocol::LibraryResponse {
             by,
             cues,
             cue_owner,
+            sections,
         } = shown;
         Self::UserGridSet {
             shown,
             by,
             cues,
             cue_owner: Some(cue_owner),
+            sections,
         }
     }
 }
@@ -530,19 +534,21 @@ pub enum EditMove {
 /// What the user's editing holds: the user's grid (`None` for "no user grid"), the user's
 /// cues that show, each `CueOnBeat` as stored (what a retract names): a memory cue, and the
 /// cue that shows in each hot slot (an older one the user's later cue hides is not held), and
-/// the live adoption (#250 C4), which decides whether the imported cues show beside them.
-/// The cues are a set: their order says nothing.
+/// the live adoption (#250 C4), which decides whether the imported cues show beside them, and
+/// the user's phrase sections (#305). The cues are a set: their order says nothing.
 #[derive(Debug, Clone, Default)]
 pub struct UserEditor {
     pub grid: Option<music_facts::BeatGrid>,
     pub cues: Vec<MusicValue>,
     pub adopted: Option<music_facts::CuesAdoption>,
+    pub sections: Option<music_facts::Sections>,
 }
 
 impl PartialEq for UserEditor {
     fn eq(&self, other: &Self) -> bool {
         self.grid == other.grid
             && self.adopted == other.adopted
+            && self.sections == other.sections
             && self.cues.len() == other.cues.len()
             && self.cues.iter().all(|c| other.cues.contains(c))
     }
@@ -623,6 +629,8 @@ pub struct IndexedTrackInfo {
     pub beat_grid: Option<music_facts::BeatGrid>,
     /// Memory/hot cue and loop points stored as typed structs.
     pub memory_cues: Vec<IndexedCue>,
+    /// The user's phrase sections (#305): the latest live `Sections` fact.
+    pub sections: Option<music_facts::Sections>,
     /// The user's editor history (ADR-059 §6): what the user's editing held (grid and cues)
     /// after each fact that changed it, oldest first, each with how it came to be. The track
     /// starts with no user grid and no user cues, so the first state is the first edit.
@@ -867,6 +875,7 @@ impl IndexedTrackInfo {
             by,
             cues: self.shown_cues(),
             cue_owner: self.cue_owner(),
+            sections: self.phrase_starts(),
         }
     }
 
@@ -1073,6 +1082,7 @@ impl IndexedTrackInfo {
             by: self.beat_grid_by(),
             cues: self.shown_cues(),
             cue_owner: Some(self.cue_owner()),
+            sections: self.phrase_starts(),
         })
     }
 
@@ -1131,10 +1141,12 @@ impl IndexedTrackInfo {
         step: music_facts::GridStep,
         expect: Option<music_facts::BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
+        sections: &music_primitives::PhraseStarts,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<UserEdit, ProtocolError> {
         self.expect_shown(expect)?;
         self.expect_seen(&seen)?;
+        self.expect_sections(sections)?;
         let steps = self.history_steps();
         let (target, nothing) = match step {
             music_facts::GridStep::Undo => (steps.undo, ProtocolError::NothingToUndo),
@@ -1144,9 +1156,11 @@ impl IndexedTrackInfo {
             grid,
             cues,
             adopted,
+            sections,
         } = target.ok_or(nothing)?;
         let mut edit = self.grid_write(grid)?;
         self.cue_write(&mut edit, &cues, adopted);
+        self.sections_write(&mut edit, sections);
         // The step is marked only when it writes something: there is no state to mark otherwise.
         // `at` (the caller's clock) makes two steps of one kind two facts.
         let mark =
@@ -1345,7 +1359,125 @@ impl IndexedTrackInfo {
             by: self.beat_grid_by(),
             cues: self.shown_cues(),
             cue_owner: Some(self.cue_owner()),
+            sections: self.phrase_starts(),
         }
+    }
+
+    /// The compare-and-set of every write computed from the phrase starts (#305): `seen`, the
+    /// starts the client shows, must be the ones shown now, else `SectionsChanged` with what
+    /// shows now.
+    fn expect_sections(&self, seen: &music_primitives::PhraseStarts) -> Result<(), ProtocolError> {
+        if *seen == self.phrase_starts() {
+            return Ok(());
+        }
+        Err(ProtocolError::SectionsChanged {
+            shown: self.beat_grid,
+            by: self.beat_grid_by(),
+            cues: self.shown_cues(),
+            cue_owner: Some(self.cue_owner()),
+            sections: self.phrase_starts(),
+        })
+    }
+
+    /// Where the user's phrases start (#305): the shown `Sections`' beats, none without one.
+    pub fn phrase_starts(&self) -> music_primitives::PhraseStarts {
+        self.sections
+            .as_ref()
+            .map(music_facts::Sections::starts)
+            .unwrap_or_default()
+    }
+
+    /// How the track is cut into phrases (#305): 16 bars and the user's starts. What every
+    /// line of a phrase is drawn and jumped by.
+    pub fn phrasing(&self) -> music_primitives::Phrasing {
+        music_primitives::Phrasing {
+            starts: self.phrase_starts(),
+            ..music_primitives::Phrasing::default()
+        }
+    }
+
+    /// The track's length in ms, by the one rule of it (`AudioProperties::length_ms`).
+    // newtype: ms, as TrackInfo::length_ms answers
+    pub fn length_ms(&self) -> Option<u64> {
+        self.audio
+            .length_ms(self.duration_seconds.map(music_facts::DurationSeconds::new))
+    }
+
+    /// The distinct `Sections` facts the user has live, as stored (what a retract names), oldest
+    /// first: the last is the one that shows.
+    fn live_user_sections(&self) -> Vec<music_facts::Sections> {
+        let mut live: Vec<music_facts::Sections> = Vec::new();
+        for (value, source) in &self.provenance {
+            if let MusicValue::Sections(sections) = value {
+                if library_ipc_protocol::is_user_source(source) && !live.contains(sections) {
+                    live.push(sections.clone());
+                }
+            }
+        }
+        // The latest assertion shows, so it goes last.
+        if let Some(shown) = &self.sections {
+            if let Some(at) = live.iter().position(|s| s == shown) {
+                let shown = live.remove(at);
+                live.push(shown);
+            }
+        }
+        live
+    }
+
+    /// Add to `edit` what leads the user's sections to `sections` (none: no sections), as
+    /// `grid_write` does for a grid: the new one asserted unless it is live, the live ones it is
+    /// not retracted.
+    fn sections_write(&self, edit: &mut UserEdit, sections: Option<music_facts::Sections>) {
+        let live = self.live_user_sections();
+        edit.assert.extend(
+            sections
+                .iter()
+                .filter(|s| !live.contains(s))
+                .cloned()
+                .map(MusicValue::Sections),
+        );
+        edit.retract.extend(
+            live.into_iter()
+                .filter(|s| sections.as_ref() != Some(s))
+                .map(MusicValue::Sections),
+        );
+    }
+
+    /// What an `EditSections` tail does (#305): moves the end of the phrase the beat of the shown
+    /// grid nearest `position_ms` is in by `bars`, by `music_primitives::Phrasing::tail`, and
+    /// writes the whole new sections as the user's (the old ones retracted), one state of the
+    /// editor history.
+    ///
+    /// Refused, in this order and with nothing written: `NoGrid` (and `InvalidFact` for a grid
+    /// of zero beats per bar), `GridChanged` when `expect` is not the grid shown, `SectionsChanged`
+    /// when `seen` is not the starts shown, `InvalidFact` when the track's length is not known,
+    /// then `WouldCross` and `NoPhraseEnd`.
+    pub fn plan_section_tail(
+        &self,
+        // newtype: ms of audio, as every edit's position (EditUserCue's position_ms)
+        position_ms: u32,
+        bars: std::num::NonZeroI32,
+        expect: Option<music_facts::BeatGrid>,
+        seen: &music_primitives::PhraseStarts,
+    ) -> Result<UserEdit, ProtocolError> {
+        let grid = self.shown_lattice()?;
+        self.expect_shown(expect)?;
+        self.expect_sections(seen)?;
+        let duration = self.length_ms().ok_or_else(|| ProtocolError::InvalidFact {
+            reason: "the track's length is not known, so neither are its phrases".to_owned(),
+        })?;
+        let cursor = i64::from(nearest_beat_index(&grid, position_ms));
+        let phrase_move = self
+            .phrasing()
+            .tail(&grid, cursor, bars, duration)
+            .map_err(|refusal| match refusal {
+                music_primitives::TailRefusal::WouldCross => ProtocolError::WouldCross,
+                music_primitives::TailRefusal::NoPhraseEnd => ProtocolError::NoPhraseEnd,
+            })?;
+        let new = music_facts::Sections::moved(self.sections.as_ref(), phrase_move);
+        let mut edit = UserEdit::default();
+        self.sections_write(&mut edit, Some(new));
+        Ok(edit)
     }
 
     /// The user's `CueOnBeat` that shows in hot slot `slot`, as stored: the latest assertion
@@ -1408,6 +1540,7 @@ impl IndexedTrackInfo {
             grid,
             cues,
             adopted: live_adoption(&self.provenance),
+            sections: self.live_user_sections().pop(),
         }
     }
 
@@ -1440,7 +1573,10 @@ impl IndexedTrackInfo {
     fn note_editor_history(&mut self, value: &MusicValue, at: chrono::DateTime<chrono::Utc>) {
         if !matches!(
             value,
-            MusicValue::BeatGrid(_) | MusicValue::CueOnBeat { .. } | MusicValue::CuesAdopted(_)
+            MusicValue::BeatGrid(_)
+                | MusicValue::CueOnBeat { .. }
+                | MusicValue::CuesAdopted(_)
+                | MusicValue::Sections(_)
         ) {
             return;
         }
@@ -1516,6 +1652,7 @@ impl IndexedTrackInfo {
             energy: None,
             beat_grid: None,
             memory_cues: vec![],
+            sections: None,
             editor_states: Vec::new(),
             provenance: Vec::new(),
             raw_file_path: None,
@@ -2178,6 +2315,7 @@ fn apply_assert_scalar(
         MusicValue::BeatGrid(grid) => {
             entry.beat_grid = Some(*grid);
         }
+        MusicValue::Sections(sections) => entry.sections = Some(sections.clone()),
         MusicValue::MemoryCue { .. } => {
             if let Some(cue) = IndexedCue::of(value) {
                 push_unique(&mut entry.memory_cues, cue);
@@ -2388,6 +2526,12 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
         MusicValue::BeatGrid(_) => {
             entry.beat_grid = last_surviving_map(&entry.provenance, |v| match v {
                 MusicValue::BeatGrid(grid) => Some(*grid),
+                _ => None,
+            });
+        }
+        MusicValue::Sections(_) => {
+            entry.sections = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::Sections(sections) => Some(sections.clone()),
                 _ => None,
             });
         }
@@ -4651,7 +4795,13 @@ mod tests {
         let track = reloaded(log);
         // The mark's own time is the log's (a step of one kind is a fact of its own).
         let at = last_stamp(log) + chrono::Duration::seconds(1);
-        let plan = track.plan_grid_step(step, track.beat_grid, track.shown_cues(), at)?;
+        let plan = track.plan_grid_step(
+            step,
+            track.beat_grid,
+            track.shown_cues(),
+            &track.phrase_starts(),
+            at,
+        )?;
         write_plan(log, plan);
         Ok(())
     }
@@ -4661,7 +4811,13 @@ mod tests {
         track: &IndexedTrackInfo,
         step: library_ipc_protocol::GridStep,
     ) -> Result<UserEdit, ProtocolError> {
-        track.plan_grid_step(step, track.beat_grid, track.shown_cues(), ts(20))
+        track.plan_grid_step(
+            step,
+            track.beat_grid,
+            track.shown_cues(),
+            &track.phrase_starts(),
+            ts(20),
+        )
     }
 
     fn shown_ms(log: &[MusicFact]) -> Option<i32> {
@@ -4900,7 +5056,7 @@ mod tests {
         for step in [Undo, Redo] {
             assert!(
                 matches!(
-                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), ts(20)),
+                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), &track.phrase_starts(), ts(20)),
                     Err(ProtocolError::GridChanged { shown: Some(g), .. }) if g.first_beat_ms == 110
                 ),
                 "{step:?}"
@@ -6421,6 +6577,7 @@ mod tests {
             grid: None,
             cues,
             adopted: None,
+            sections: None,
         };
         assert_eq!(editor(vec![cue(1), cue(2)]), editor(vec![cue(2), cue(1)]));
         assert_ne!(editor(vec![cue(1), cue(2)]), editor(vec![cue(1)]));
@@ -6431,6 +6588,7 @@ mod tests {
                 grid: Some(plain_grid(100)),
                 cues: vec![cue(1)],
                 adopted: None,
+                sections: None,
             }
         );
     }
@@ -7037,7 +7195,13 @@ mod tests {
         set_cue(&mut log, 0, 3_100).unwrap();
         let track = reloaded(&log);
         assert!(matches!(
-            track.plan_grid_step(Undo, Some(plain_grid(5)), track.shown_cues(), ts(20)),
+            track.plan_grid_step(
+                Undo,
+                Some(plain_grid(5)),
+                track.shown_cues(),
+                &track.phrase_starts(),
+                ts(20)
+            ),
             Err(ProtocolError::GridChanged { .. })
         ));
     }
@@ -7052,7 +7216,13 @@ mod tests {
         let track = reloaded(&log);
         let stale = vec![hot(1_100, 0)];
         for step in [Undo, Redo] {
-            let refused = track.plan_grid_step(step, track.beat_grid, stale.clone(), ts(20));
+            let refused = track.plan_grid_step(
+                step,
+                track.beat_grid,
+                stale.clone(),
+                &track.phrase_starts(),
+                ts(20),
+            );
             assert!(
                 matches!(
                     &refused,
@@ -7064,7 +7234,13 @@ mod tests {
         }
         // Both wrong: the grid is the first refusal.
         assert!(matches!(
-            track.plan_grid_step(Undo, Some(plain_grid(5)), stale, ts(20)),
+            track.plan_grid_step(
+                Undo,
+                Some(plain_grid(5)),
+                stale,
+                &track.phrase_starts(),
+                ts(20)
+            ),
             Err(ProtocolError::GridChanged { .. })
         ));
         // Both right, but nothing to redo: the end of the history comes after the compare.
@@ -7078,7 +7254,7 @@ mod tests {
         let mut shown = track.shown_cues();
         shown.reverse();
         assert!(track
-            .plan_grid_step(Undo, track.beat_grid, shown, ts(20))
+            .plan_grid_step(Undo, track.beat_grid, shown, &track.phrase_starts(), ts(20))
             .is_ok());
     }
 
@@ -9576,5 +9752,222 @@ mod tests {
             reloaded(&log).cue_owner(),
             library_ipc_protocol::CueOwner::Imported
         );
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // #305: your own phrase starts (`>`/`<`), one state of the editor history.
+    // ------------------------------------------------------------------------------------------
+
+    /// The history log (120 BPM, beat 0 at 100 ms: a phrase every 64 beats, 32 s) on a track
+    /// 200 s long.
+    fn sections_log() -> Vec<MusicFact> {
+        let mut log = history_log();
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::DurationMs(music_facts::DurationMs::new(200_000)),
+            1,
+            &src("ingest", "1.0.0"),
+        ));
+        log
+    }
+
+    fn starts_of(track: &IndexedTrackInfo) -> Vec<i32> {
+        track.phrase_starts().iter().collect()
+    }
+
+    /// Push (`bars` > 0) or pull the end of the phrase at `position_ms` the way the console does:
+    /// naming the grid and the starts shown.
+    fn tail(log: &mut Vec<MusicFact>, position_ms: u32, bars: i32) -> Result<(), ProtocolError> {
+        let track = reloaded(log);
+        let plan = track.plan_section_tail(
+            position_ms,
+            std::num::NonZeroI32::new(bars).unwrap(),
+            track.beat_grid,
+            &track.phrase_starts(),
+        )?;
+        write_plan(log, plan);
+        Ok(())
+    }
+
+    #[test]
+    fn a_push_is_one_state_and_moves_the_lines() {
+        let mut log = sections_log();
+        // Beat 10 (5 100 ms) is in the phrase from beat 0 to beat 64; `4>` makes a start at 80.
+        tail(&mut log, 5_100, 4).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(starts_of(&track), vec![80]);
+        assert_eq!(track.editor_states.len(), 1);
+        assert_eq!(
+            track.editor_states[0]
+                .editor
+                .sections
+                .as_ref()
+                .map(|s| s.starts().iter().collect::<Vec<_>>()),
+            Some(vec![80])
+        );
+        let grid = track.beat_grid.unwrap().grid().unwrap();
+        assert_eq!(
+            grid.phrases(200_000, &track.phrasing())[..3],
+            [100, 40_100, 72_100]
+        );
+        // `>` again moves that start: the new sections are asserted, the old retracted, one
+        // state.
+        tail(&mut log, 5_100, 1).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(starts_of(&track), vec![84]);
+        assert_eq!(track.editor_states.len(), 2);
+        assert_eq!(track.live_user_sections().len(), 1);
+        // The answer of the write carries them.
+        assert_eq!(
+            track
+                .shown_grid_and_cues()
+                .sections
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![84]
+        );
+    }
+
+    #[test]
+    fn undo_retracts_a_push_and_redo_restores_it() {
+        let mut log = sections_log();
+        tail(&mut log, 5_100, 4).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(starts_of(&track), Vec::<i32>::new());
+        assert!(track.sections.is_none());
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
+        // The grid was never touched.
+        assert_eq!(shown_ms(&log), Some(100));
+    }
+
+    #[test]
+    fn a_push_and_a_cue_edit_undo_in_the_order_they_were_made() {
+        let mut log = sections_log();
+        tail(&mut log, 5_100, 4).unwrap();
+        set_cue(&mut log, 0, 3_100).unwrap();
+        edit_to(&mut log, 110);
+        step_log(&mut log, Undo).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(shown_ms(&log), Some(100));
+        assert_eq!((starts_of(&track), track.shown_cues().len()), (vec![80], 1));
+        step_log(&mut log, Undo).unwrap();
+        let track = reloaded(&log);
+        assert_eq!((starts_of(&track), track.shown_cues().len()), (vec![80], 0));
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), Vec::<i32>::new());
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
+    }
+
+    #[test]
+    fn the_bulk_fold_and_the_incremental_one_agree_on_the_sections() {
+        let mut log = sections_log();
+        tail(&mut log, 5_100, 4).unwrap();
+        tail(&mut log, 5_100, -2).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        let mut tracks = Vec::new();
+        let mut positions = HashMap::new();
+        let mut index = HashMap::new();
+        for fact in &log {
+            apply_fact(&mut tracks, &mut positions, &mut index, fact);
+        }
+        let fresh = reloaded(&log);
+        assert_eq!(starts_of(&fresh), vec![80]);
+        assert_eq!(tracks[0].sections, fresh.sections);
+        assert_eq!(tracks[0].editor_states, fresh.editor_states);
+    }
+
+    #[test]
+    fn a_pull_pins_the_phrases_own_start_in_one_state() {
+        let mut log = sections_log();
+        // Beat 70 (35 100 ms) is in the phrase from 64 to 128: `4<` makes 112 and pins 64.
+        tail(&mut log, 35_100, -4).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(starts_of(&track), vec![64, 112]);
+        assert_eq!(track.editor_states.len(), 1);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn a_stale_grid_or_stale_starts_write_nothing() {
+        let mut log = sections_log();
+        tail(&mut log, 5_100, 4).unwrap();
+        let track = reloaded(&log);
+        let four = std::num::NonZeroI32::new(4).unwrap();
+        assert!(matches!(
+            track.plan_section_tail(5_100, four, Some(plain_grid(5)), &track.phrase_starts()),
+            Err(ProtocolError::GridChanged { sections, .. }) if sections.iter().eq([80])
+        ));
+        let none = music_primitives::PhraseStarts::default();
+        assert!(matches!(
+            track.plan_section_tail(5_100, four, track.beat_grid, &none),
+            Err(ProtocolError::SectionsChanged { sections, .. }) if sections.iter().eq([80])
+        ));
+        // An undo is computed from the starts too.
+        assert!(matches!(
+            track.plan_grid_step(Undo, track.beat_grid, track.shown_cues(), &none, ts(20)),
+            Err(ProtocolError::SectionsChanged { .. })
+        ));
+    }
+
+    #[test]
+    fn the_refusals_of_a_tail() {
+        let mut log = sections_log();
+        let track = reloaded(&log);
+        let bars = |n| std::num::NonZeroI32::new(n).unwrap();
+        let none = music_primitives::PhraseStarts::default();
+        // `16<` would put the next start on the phrase's own.
+        assert!(matches!(
+            track.plan_section_tail(5_100, bars(-16), track.beat_grid, &none),
+            Err(ProtocolError::WouldCross)
+        ));
+        // The last phrase (from beat 384, 192 100 ms) runs to the end.
+        assert!(matches!(
+            track.plan_section_tail(195_000, bars(1), track.beat_grid, &none),
+            Err(ProtocolError::NoPhraseEnd)
+        ));
+        // Past the end of the track.
+        assert!(matches!(
+            track.plan_section_tail(170_000, bars(15), track.beat_grid, &none),
+            Err(ProtocolError::WouldCross)
+        ));
+        // A track with no grid.
+        log.retain(|f| !matches!(f.value(), MusicValue::BeatGrid(_)));
+        let track = reloaded(&log);
+        assert!(matches!(
+            track.plan_section_tail(5_100, bars(1), None, &none),
+            Err(ProtocolError::NoGrid)
+        ));
+    }
+
+    /// Y (the cue revert) and a grid revert leave the starts (Joakim, 1849; #314 decides).
+    #[test]
+    fn a_cue_revert_and_a_grid_revert_leave_the_starts() {
+        let mut log = rekordbox_cues_log(plain_grid(100));
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::DurationMs(music_facts::DurationMs::new(200_000)),
+            1,
+            &src("ingest", "1.0.0"),
+        ));
+        adopt(&mut log).unwrap();
+        tail(&mut log, 5_100, 4).unwrap();
+        revert(&mut log).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
+        edit_to(&mut log, 110);
+        let track = reloaded(&log);
+        write_plan(
+            &mut log,
+            track.plan_user_grid(None, track.beat_grid).unwrap(),
+        );
+        assert_eq!(shown_ms(&log), Some(100));
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
     }
 }

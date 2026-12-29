@@ -35,9 +35,25 @@ impl LibraryService {
         step: GridStep,
         expect: Option<BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
+        sections: &library_ipc_protocol::PhraseStarts,
     ) -> Result<ShownGrid, ProtocolError> {
         self.write_user_edit(hash, |t| {
-            t.plan_grid_step(step, expect, seen, chrono::Utc::now())
+            t.plan_grid_step(step, expect, seen, sections, chrono::Utc::now())
+        })
+    }
+
+    /// Edit the user's phrase sections (#305): the projection's plan (`plan_section_tail`),
+    /// written as any edit is.
+    pub(super) fn edit_sections(
+        &self,
+        hash: &ContentHash,
+        edit: library_ipc_protocol::SectionEdit,
+        expect: Option<BeatGrid>,
+        sections: &library_ipc_protocol::PhraseStarts,
+    ) -> Result<ShownGrid, ProtocolError> {
+        let library_ipc_protocol::SectionEdit::Tail { position_ms, bars } = edit;
+        self.write_user_edit(hash, |t| {
+            t.plan_section_tail(position_ms, bars, expect, sections)
         })
     }
 

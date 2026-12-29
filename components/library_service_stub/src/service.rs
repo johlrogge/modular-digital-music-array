@@ -801,7 +801,18 @@ impl LibraryService {
                 step,
                 expect,
                 seen,
-            } => match self.step_user_grid(&hash, step, expect, seen) {
+                sections,
+            } => match self.step_user_grid(&hash, step, expect, seen, &sections) {
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::EditSections {
+                hash,
+                edit,
+                expect,
+                sections,
+            } => match self.edit_sections(&hash, edit, expect, &sections) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -1300,9 +1311,25 @@ impl LibraryService {
         step: library_ipc_protocol::GridStep,
         expect: Option<music_facts::BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
+        sections: &library_ipc_protocol::PhraseStarts,
     ) -> Result<library_projection::ShownGrid, ProtocolError> {
         self.write_user_edit(hash, |t| {
-            t.plan_grid_step(step, expect, seen, chrono::Utc::now())
+            t.plan_grid_step(step, expect, seen, sections, chrono::Utc::now())
+        })
+    }
+
+    /// The user's edit of their phrase sections (#305): the projection's plan
+    /// (`plan_section_tail`), written like any edit.
+    fn edit_sections(
+        &self,
+        hash: &ContentHash,
+        edit: library_ipc_protocol::SectionEdit,
+        expect: Option<music_facts::BeatGrid>,
+        sections: &library_ipc_protocol::PhraseStarts,
+    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+        let library_ipc_protocol::SectionEdit::Tail { position_ms, bars } = edit;
+        self.write_user_edit(hash, |t| {
+            t.plan_section_tail(position_ms, bars, expect, sections)
         })
     }
 
@@ -2957,6 +2984,7 @@ mod tests {
             step,
             expect,
             seen,
+            sections: Default::default(),
         })
     }
 

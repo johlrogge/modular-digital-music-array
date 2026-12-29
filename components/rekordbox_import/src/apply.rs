@@ -2889,7 +2889,7 @@ mod enrich_tests {
         let lattice = shown.grid().unwrap();
         assert_eq!(lattice.beat_base_shift(&before.grid().unwrap()), 0);
         assert!(lattice.beat_one_ms().abs() <= 1, "{shown}");
-        let phrases = lattice.phrases(185_000, music_primitives::BarsPerPhrase::DEFAULT);
+        let phrases = lattice.phrases(185_000, &music_primitives::Phrasing::default());
         assert_eq!(phrases.first(), Some(&0), "{phrases:?}");
 
         let writes = lib.write_count();
