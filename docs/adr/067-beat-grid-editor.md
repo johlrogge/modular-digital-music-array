@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm). Amended 2026-12-28 (§9: hot cue slots are capitals after every prefix, and `ml` likes; Joakim decided, Ludwig 1688). Amended 2026-12-28 by #250 C4 (rekordbox's cues become yours, docs/design/250-c4-adopt-cues.md, Joakim's answers in Ludwig 1701): §3 the off-beat offset exists, for adopted cues; §9 the adopt offer and the revert key, `y` and `Y`; open question 4 is answered.
 
+Amended 2026-12-29 by #305 S1 (your own phrase starts, docs/design/305-s1-phrase-starts.md, Joakim's answers in Ludwig 1718 and 1849): §5 the user's phrase starts, the one rule of the lines, and `>`/`<`; §6 phrase jumps follow the lines.
+
 - **Priority:** above every open issue (#221 rekordbox export date in the plan, #222 console extension JS tests in the baseline, #223 USB copy inbox-name error, #224 stick drop reads as cancelled, #225 same-named stick playlists). ROADMAP Priority 20 M4 and the structure half of M9, moved first.
 - **Builds on:** ADR-054 (spectrum and display profiles), ADR-063 (per-source claims), ADR-057 (rekordbox stick import), ADR-031 (preview hold and seek), ADR-040 (JS views, Rust view models), ADR-045 (CDJ stick export), ADR-056 (tests in memory).
 - **Split:**
@@ -84,10 +86,16 @@ ADR-059 must store positions so they survive renumbering.
 
   The draft is a `…ByRekordbox` claim; accepting it writes the user claim. cdj-media reads the analysis (MDMA never parses ANLZ). The mapping lives in `rekordbox_import`.
 - **Proposed storage.** One value per claimant (the ordered phrases): latest within a claimant, tiered across claimants. Folded only in `library_projection`.
+- **Your own phrase starts (#305 S1, 2026-12-29).** Built ahead of naming and blocks:
+  - **The fact.** One `Sections` fact per track, written as the user's: an ordered, non-empty map from a lattice index (a beat, as a `CueOnBeat`'s) to a section, unnamed in S1 (a block comes later as an optional field). Wire `{"t":"Sections","v":[{"beat":272},…]}`; an empty, repeated or unsorted list is refused when read, and no starts is the retract. It is written whole, the old one retracted, and the latest live one shows. A start sits on its beat as a cue does, so a nudge moves it; `p`/`tp` move only bar 1. A merge does not carry it (#242), a rekordbox import never touches it, and it is not exported: the starts are markers that cues exported to a stick hang on, and the phrases are music structure, which phrase types will colour later (Joakim, 1849).
+  - **One rule for the lines** (`music_primitives::Phrasing`, `BeatGrid::phrases`). A phrase ends where the next one starts or the track ends; there is no end marker (1718). Lines are counted every 16 bars from the previous start, or from beat 1 before the first start. A start is always a line, and so is beat 1. Any other line is kept only if a whole 16-bar phrase fits between it and the next start: a shorter remainder joins the phrase before it, so a pushed phrase gets longer and nothing short is left behind. With no starts the lines are exactly the grid's every 16 bars. Beats, bars, the metronome and the exports stay on the lattice.
+  - **`>` and `<`** push or pull the end of the cursor's phrase by a bar; a count multiplies (`4>`). The cursor's phrase runs from the line at or before it (a cursor on a line is in the phrase that starts there) to the next line. If that line is one of the user's starts it moves; if it is a 16-bar line, a start is made the bars from it. The cursor's own phrase start is kept as a start too (unless it is beat 1 or one already), so a pull leaves that phrase where it is: two starts in one edit, still one fact and one `u`. This replaces "lengthening a block shifts every later block": only the next start moves.
+  - **Refused:** a move that puts the next start on or before the cursor's phrase start, on or past the start after it, or past the end of the track ("that would move the next phrase onto the one after it": a phrase would vanish), and a move in the last phrase, which runs to the end. A start pulled onto a 16-bar line stays a start (1849).
+  - **Y and a grid revert leave the starts;** #314 decides for the grid and the starts together.
 
 ### 6. Navigation
 
-By beat, bar, phrase and section. Without a structure, a phrase is the phrase size counted from the grid's beat 0.
+By beat, bar, phrase and section. Without a structure, a phrase is the phrase size counted from the grid's beat 0. With the user's starts (#305), the phrase jumps (`h`/`l` in the zoomed view, the deck's PgUp/PgDn) follow the lines of §5.
 
 ### 7. Cues, by hand and by pattern
 
