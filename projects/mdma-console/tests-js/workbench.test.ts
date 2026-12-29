@@ -109,6 +109,7 @@ const player = await import("../static/js/player.js");
 const timeline = await import("../static/js/timeline.js");
 const workbench = await import("../static/js/workbench.js");
 const { placeholderTrack, trackTitle } = await import("../static/js/logic.js");
+const { NO_POSITION } = timeline;
 const { emptyHint } = await import("../static/js/relativeLogic.js");
 core.init();
 narrow.init();
@@ -334,6 +335,25 @@ test("the timeline keys seek the previewed track: beats, bars and phrases both w
     { to_ms: 32_000, placement: "free", hash: A },
     { to_ms: 0, placement: "free", hash: A },
   ]);
+});
+
+test("while the node has not said where the preview is, bar and phrase steps seek nothing and say so; beat steps, counted by the node, go (#250)", async () => {
+  // As on stage2 without speakers: the preview plays (output absent) and no position ever comes.
+  await playing(A);
+  Object.assign(store.player, { output: "absent" });
+  core.emit("player");
+  await drawn();
+  const said: string[] = [];
+  for (const [k, held] of [["ArrowRight", { shiftKey: true }], ["PageDown", {}], ["ArrowLeft", { shiftKey: true }], ["ArrowRight", {}]] as const) {
+    key(k, held);
+    await drawn();
+    said.push(toastText());
+  }
+  assertEquals([seeks(), said.slice(0, 3)], [[{ by_beats: 8, hash: A }], [NO_POSITION, NO_POSITION, NO_POSITION]]);
+  at(A, 21_000); // once it says, steps go from there
+  key("ArrowRight", { shiftKey: true });
+  await drawn();
+  assertEquals(seeks().at(-1), { to_ms: 22_000, placement: "free", hash: A });
 });
 
 test("bar and phrase steps that land a sample short go on from where they landed, both ways", async () => {

@@ -157,7 +157,8 @@ export type TlAction =
   /** The seek to `ms` is over: the node did it, refused it, or a newer seek stood in for it. */
   | Of<{ readonly type: "sought"; readonly ms: number }>
   /** A preview key as keyAction tells it, at `pos` ms. */
-  | { readonly type: "key"; readonly press: PreviewKey; readonly repeat: boolean; readonly pos: number }
+  /** `pos`: where the track is (player.js position().at), null while the node has not said. */
+  | { readonly type: "key"; readonly press: PreviewKey; readonly repeat: boolean; readonly pos: number | null }
   | { readonly type: "profile"; readonly id: string }
   | { readonly type: "compute" }
   /** The node's answer to Compute waveform; null when it failed or wasn't understood (said already). */
@@ -217,6 +218,9 @@ function recheck(s: TlState, attempt: number): Step<TlState, TlEffect> {
 /** A seek to `ms` with the step cursor `aim`: a bar or phrase step's mark, or null for any other seek. */
 const seekOf = (s: TlState, ms: number, aim: number | null = null): Step<TlState, TlEffect> => ({ state: { ...s, aim }, effects: [{ type: "seek", ...visitOf(s), ms }] });
 
+/** What a bar or phrase step says while neither the node nor a step out says where the track is: it seeks nothing. */
+export const NO_POSITION = "Where the track is isn't known yet";
+
 /** What a preview key does with the timeline `l` at `pos` (a ' waits for its letter in the key wiring: init). A held key repeats a step or a mark, but says a miss once and changes n or jumps once. */
 function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type: "key" }): Step<TlState, TlEffect> {
   const same = { state: s, effects: [] };
@@ -225,7 +229,9 @@ function keyed(s: TlState, l: Loaded, { press, repeat, pos }: TlAction & { type:
   if ("move" in press) {
     if (!grid) return repeat ? same : say(NO_GRID);
     if (press.move === "beat") return tlUpdate(s, { type: "beats", dir: press.dir });
-    const to = markTarget(grid[press.move === "bar" ? "bars_ms" : "phrases_ms"], s.aim ?? pos, press.dir);
+    const from = s.aim ?? pos;
+    if (from === null) return repeat ? same : say(NO_POSITION); // never from 0:00 for a place not known
+    const to = markTarget(grid[press.move === "bar" ? "bars_ms" : "phrases_ms"], from, press.dir);
     return to === null ? same : seekOf(s, to, to);
   }
   if (repeat || "prefix" in press) return same;
@@ -306,8 +312,8 @@ function previewKey(e: { key: string; shiftKey: boolean; repeat: boolean }, arme
   return transportKey(e) ?? (!e.shiftKey && /^[1-8]$/.test(key) ? { slot: hotCueLetter(Number(key) - 1)! } : null);
 }
 
-/** The action of a preview key at `pos` ms (previewKey), `armed` after a ', or null for another key. */
-export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }, pos: number, armed = false): (TlAction & { type: "key" }) | null {
+/** The action of a preview key at `pos` ms (previewKey; null while the node has not said), `armed` after a ', or null for another key. */
+export function keyAction(e: { key: string; shiftKey: boolean; repeat: boolean }, pos: number | null, armed = false): (TlAction & { type: "key" }) | null {
   const press = previewKey(e, armed);
   return press ? { type: "key", press, repeat: e.repeat, pos } : null;
 }
@@ -557,7 +563,7 @@ export function init(): void {
     to.armed = false;
     // A key a row already took (a list's PageUp and PageDown page its rows) is not the timeline's too.
     if (e.defaultPrevented || !store.player.preview || !noModifiers(e) || typing() || !to.loaded()) return;
-    const a = keyAction(e, position().pos, armed);
+    const a = keyAction(e, position().at, armed);
     if (!a) return;
     e.preventDefault(); // ' too: Firefox's quick find
     if (armed) e.stopPropagation(); // the letter after ' is the deck's alone: 'b never goes back (player.js), 'G never to the last row

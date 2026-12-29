@@ -137,12 +137,13 @@ export const PREVIOUS_RESTARTS_AFTER_MS = 3000;
 
 /**
  * What Previous does `posMs` into the audible track or recording: "restart" (seek to 0:00) once more
- * than PREVIOUS_RESTARTS_AFTER_MS in, else "previous" (the track before it).
- * @param {number} posMs
+ * than PREVIOUS_RESTARTS_AFTER_MS in, else "previous" (the track before it). Null (the node has not said
+ * where it is: player.js position().at) restarts: the harmless choice, never taken for the first 3 s.
+ * @param {number | null} posMs
  * @returns {"restart" | "previous"}
  */
 export function previousAction(posMs) {
-  return posMs > PREVIOUS_RESTARTS_AFTER_MS ? "restart" : "previous";
+  return posMs === null || posMs > PREVIOUS_RESTARTS_AFTER_MS ? "restart" : "previous";
 }
 
 /**

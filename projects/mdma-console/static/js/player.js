@@ -219,8 +219,8 @@ function flipShown(mark = LIKED) {
 
 /**
  * Where the audible track is by the local clock, and how long it is, in ms. `at` is null when idle or while the node
- * has not said where it is (a track just loaded, or no output to play it): nothing to follow then. `pos` is `at`, or
- * 0 for a bar drawn from the start; `dur` is 0 when unknown.
+ * has not said where it is (a track just loaded, or no output to play it): nothing to follow or step from then. `pos`
+ * is `at`, or 0, only for drawing (a bar drawn from the start); `dur` is 0 when unknown.
  * @returns {{ idle: boolean, dur: number, at: number | null, pos: number }}
  */
 export function position() {
@@ -269,12 +269,12 @@ const online = async (send) => {
 };
 
 /**
- * Previous (#300): more than 3 s into what is audible, back to exactly 0:00 (not the nearest beat).
+ * Previous (#300): more than 3 s into what is audible, or before the node has said where it is, back to exactly 0:00 (not the nearest beat).
  * Within them the track before it, which playback cannot go to yet (no command for it), so the toast
  * says so and nothing else happens.
  */
 function previous() {
-  if (previousAction(position().pos) === "restart") return online(() => seekTo(0));
+  if (previousAction(position().at) === "restart") return online(() => seekTo(0));
   toast("No previous track yet: playback can't go back a track");
 }
 
