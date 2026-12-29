@@ -1453,6 +1453,20 @@ mod tests {
         assert_eq!(body_json(res).await, json!({"error": "boom"}));
     }
 
+    /// A resume the audio source refused reaches the page as playback's refusal (#310).
+    #[tokio::test]
+    async fn a_refused_resume_is_409_with_playbacks_words() {
+        let gw = FakeGateway::start(|req| match req {
+            GatewayRequest::Playback {
+                request: Command::Resume { .. },
+            } => playback_err("nothing loaded"),
+            _ => playback_ok(None),
+        });
+        let res = send_post_json(test_app_with(gw.addr()), "/api/resume", &json!({})).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(body_json(res).await, json!({"error": "nothing loaded"}));
+    }
+
     #[tokio::test]
     async fn an_unreadable_pause_answer_is_502() {
         let gw = FakeGateway::start_unreadable_when(
