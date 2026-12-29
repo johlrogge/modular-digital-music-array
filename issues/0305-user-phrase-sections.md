@@ -12,3 +12,5 @@ Joakim OK'd it for v0.70.0, after v0.69.0 (Ludwig 1718). The design is `docs/des
 - Lines: from beat 1 (`p`) before the first section, then each section start and every 16 bars inside; `h`/`l` and PgUp/PgDn follow them.
 
 Done when, on Gloria on stage2, `rd` at beat 272 puts the cue at 336 on a line, `l` and PgDn land there, and `u` takes it back.
+
+Joakim (1787, 2026-12-29): "we need to be able to place multiple phrases soon, not just line up the first beat in the first phrase. Gloria seems to be a good example where the phrases do not end up on even 16s." First after v0.69.0.
