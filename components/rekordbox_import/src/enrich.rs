@@ -70,38 +70,75 @@ impl EnrichReport {
     }
 }
 
+/// Add `from`'s counts to `to`'s. Every field is named (no `..`), so a field added to the tally
+/// does not compile until it is summed here too.
 fn add_tally(
     to: &mut rekordbox_import_report::FactTally,
     from: &rekordbox_import_report::FactTally,
 ) {
-    to.applied += from.applied;
-    to.unchanged += from.unchanged;
-    to.kept_local += from.kept_local;
-    to.kept_mdma_edit += from.kept_mdma_edit;
-    to.kept_adopted += from.kept_adopted;
-    to.failed += from.failed;
-    to.unknown_source += from.unknown_source;
+    let rekordbox_import_report::FactTally {
+        applied,
+        unchanged,
+        kept_local,
+        kept_mdma_edit,
+        failed,
+        unknown_source,
+        bar_one_late,
+        kept_adopted,
+    } = *from;
+    to.applied += applied;
+    to.unchanged += unchanged;
+    to.kept_local += kept_local;
+    to.kept_mdma_edit += kept_mdma_edit;
+    to.failed += failed;
+    to.unknown_source += unknown_source;
+    to.bar_one_late += bar_one_late;
+    to.kept_adopted += kept_adopted;
 }
 
 impl EnrichReport {
-    /// Add what `other` did: the tallies sum, the changes and warnings follow.
+    /// Add what `other` did: the tallies sum, the changes and warnings follow. Every field is
+    /// named (no `..`), so a field added to the report or its tallies does not compile until
+    /// it is carried here too.
     pub fn absorb(&mut self, other: EnrichReport) {
-        let (to, from) = (&mut self.facts, &other.facts);
-        add_tally(&mut to.bpm, &from.bpm);
-        add_tally(&mut to.key, &from.key);
-        add_tally(&mut to.beat_grid, &from.beat_grid);
-        add_tally(&mut to.cues, &from.cues);
-        add_tally(&mut to.metadata, &from.metadata);
-        to.energy.applied += from.energy.applied;
-        to.energy.cleared += from.energy.cleared;
-        to.energy.kept_local += from.energy.kept_local;
-        to.energy.unchanged += from.energy.unchanged;
-        to.energy.failed += from.energy.failed;
-        self.changes.extend(other.changes);
-        self.warnings.extend(other.warnings);
-        self.grid_rows.extend(other.grid_rows);
+        let EnrichReport {
+            facts:
+                FactTallies {
+                    bpm,
+                    key,
+                    beat_grid,
+                    cues,
+                    energy,
+                    metadata,
+                },
+            changes,
+            warnings,
+            grid_rows,
+            transient,
+        } = other;
+        let to = &mut self.facts;
+        add_tally(&mut to.bpm, &bpm);
+        add_tally(&mut to.key, &key);
+        add_tally(&mut to.beat_grid, &beat_grid);
+        add_tally(&mut to.cues, &cues);
+        add_tally(&mut to.metadata, &metadata);
+        let rekordbox_import_report::EnergyTally {
+            applied,
+            cleared,
+            kept_local,
+            unchanged,
+            failed,
+        } = energy;
+        to.energy.applied += applied;
+        to.energy.cleared += cleared;
+        to.energy.kept_local += kept_local;
+        to.energy.unchanged += unchanged;
+        to.energy.failed += failed;
+        self.changes.extend(changes);
+        self.warnings.extend(warnings);
+        self.grid_rows.extend(grid_rows);
         if self.transient.is_none() {
-            self.transient = other.transient;
+            self.transient = transient;
         }
     }
 
@@ -1050,6 +1087,82 @@ impl Enricher<'_> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use rekordbox_import_report::{EnergyTally, FactTallies, FactTally};
+
+    /// A tally with every count set, each to another number from `base` on. Named field by
+    /// field (no `..`), so a field added to the tally does not compile until it is set here.
+    fn every_count(base: usize) -> FactTally {
+        FactTally {
+            applied: base,
+            unchanged: base + 1,
+            kept_local: base + 2,
+            kept_mdma_edit: base + 3,
+            failed: base + 4,
+            unknown_source: base + 5,
+            bar_one_late: base + 6,
+            kept_adopted: base + 7,
+        }
+    }
+
+    /// Every tally of a report with every count set, each section to other numbers.
+    fn every_tally() -> FactTallies {
+        FactTallies {
+            bpm: every_count(1),
+            key: every_count(11),
+            beat_grid: every_count(21),
+            cues: every_count(31),
+            metadata: every_count(41),
+            energy: EnergyTally {
+                applied: 51,
+                cleared: 52,
+                kept_local: 53,
+                unchanged: 54,
+                failed: 55,
+            },
+        }
+    }
+
+    /// The reports of a stick import's tracks are added up (`absorb`): no count is dropped
+    /// (#250: `bar_one_late` was), and the sum of two is each count doubled.
+    #[test]
+    fn absorbing_a_report_carries_every_count() {
+        let report = super::EnrichReport {
+            facts: every_tally(),
+            ..super::EnrichReport::default()
+        };
+        let mut sum = super::EnrichReport::default();
+        sum.absorb(report.clone());
+        assert_eq!(sum.facts, report.facts);
+
+        sum.absorb(report);
+        let doubled = |t: FactTally| FactTally {
+            applied: 2 * t.applied,
+            unchanged: 2 * t.unchanged,
+            kept_local: 2 * t.kept_local,
+            kept_mdma_edit: 2 * t.kept_mdma_edit,
+            failed: 2 * t.failed,
+            unknown_source: 2 * t.unknown_source,
+            bar_one_late: 2 * t.bar_one_late,
+            kept_adopted: 2 * t.kept_adopted,
+        };
+        assert_eq!(
+            sum.facts,
+            FactTallies {
+                bpm: doubled(every_count(1)),
+                key: doubled(every_count(11)),
+                beat_grid: doubled(every_count(21)),
+                cues: doubled(every_count(31)),
+                metadata: doubled(every_count(41)),
+                energy: EnergyTally {
+                    applied: 102,
+                    cleared: 104,
+                    kept_local: 106,
+                    unchanged: 108,
+                    failed: 110,
+                },
+            }
+        );
+    }
 
     /// A retract cancels every equal assertion of the source, the one just written too: a
     /// superseded grid that equals the new one is not retracted.

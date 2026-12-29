@@ -3439,14 +3439,11 @@ mod enrich_tests {
         assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
     }
 
-    /// #250, #304: a rekordbox grid whose bar 1 is late but which the library numbers from
-    /// another beat 0 is not re-read (its cues on beats would move): it is counted, in the dry
-    /// run and in the import, and nothing is written.
-    #[test]
-    fn a_late_bar_one_on_another_beat_base_is_counted_not_re_read() {
+    /// The library track with Gloria's rekordbox grid anchored a bar later, with bar 1 on that
+    /// anchor (a bar late), on another beat base than the stick's.
+    fn library_of_gloria_a_bar_late() -> FakeLibrary {
         let (now, _) = gloria_grids();
         let lattice = now.grid().unwrap();
-        // the same lattice anchored a bar later, with bar 1 on that anchor (a bar late)
         let later = BeatGrid {
             method: Some(GridMethod::RekordboxStick),
             ..BeatGrid::from_lattice(
@@ -3458,6 +3455,15 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         seed_the_library_track(&lib);
         seed_rekordbox(&lib, later);
+        lib
+    }
+
+    /// #250, #304: a rekordbox grid whose bar 1 is late but which the library numbers from
+    /// another beat 0 is not re-read (its cues on beats would move): it is counted, in the dry
+    /// run and in the import, and nothing is written.
+    #[test]
+    fn a_late_bar_one_on_another_beat_base_is_counted_not_re_read() {
+        let lib = library_of_gloria_a_bar_late();
 
         let dry = import_gloria(&lib, true);
         assert_eq!(dry.facts.beat_grid.bar_one_late, 1, "{dry:?}");
@@ -3470,6 +3476,23 @@ mod enrich_tests {
         let run = import_gloria(&lib, false);
         assert_eq!(run.facts.beat_grid.bar_one_late, 1);
         assert_eq!(lib.write_count(), 0);
+    }
+
+    /// The same through a stick import, whose job adds up the reports of its tracks: the late
+    /// bar 1 is still counted and said.
+    #[test]
+    fn a_stick_import_says_a_late_bar_one_on_another_beat_base() {
+        let lib = library_of_gloria_a_bar_late();
+        let (_, gloria) = library_of_gloria();
+
+        let run = import_stick_of(&lib, &gloria);
+        assert!(
+            run.out
+                .contains("    1 with bar 1 left late (beat base differs)"),
+            "{}\n{}",
+            run.out,
+            run.err
+        );
     }
 
     /// The cues the library shows now, in its order.
