@@ -671,11 +671,8 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
     if user > 0 {
         line.push_str(&format!("; {user} with a grid of the user's, left alone"));
     }
-    let late = report.facts.map_or(0, |facts| facts.beat_grid.bar_one_late);
-    if late > 0 {
-        line.push_str(&format!(
-            "; {late} with bar 1 left late (beat base differs)"
-        ));
+    if let Some(late) = bar_one_late(report.facts.as_ref()) {
+        line.push_str(&format!("; {late}"));
     }
     let noted = report
         .grid_rows
@@ -930,12 +927,12 @@ fn bar_one_count(report: &ImportReport) -> Option<String> {
     (count > 0).then(|| format!("    of which {count} with bar 1 re-read"))
 }
 
-/// `    3 with bar 1 left late (beat base differs)`: the grids whose bar 1 is not rekordbox's
-/// and is left so, because a re-read would renumber their beats and move the cues on them
-/// (#250, #304). None when there are none.
+/// `3 with bar 1 left late (beat base differs)`: the grids whose bar 1 is not rekordbox's and
+/// is left so, because a re-read would renumber their beats and move the cues on them (#250,
+/// #304). None when there are none. The one wording of the import's line and the re-read's.
 fn bar_one_late(facts: Option<&rekordbox_import_report::FactTallies>) -> Option<String> {
     let late = facts.map_or(0, |facts| facts.beat_grid.bar_one_late);
-    (late > 0).then(|| format!("    {late} with bar 1 left late (beat base differs)"))
+    (late > 0).then(|| format!("{late} with bar 1 left late (beat base differs)"))
 }
 
 fn enrichment(
@@ -967,7 +964,9 @@ fn enrichment(
         .out
         .push(describe_tally("Beat grid", &facts.beat_grid, dry_run));
     lines.out.extend(bar_one_count(report));
-    lines.out.extend(bar_one_late(Some(facts)));
+    lines
+        .out
+        .extend(bar_one_late(Some(facts)).map(|late| format!("    {late}")));
     lines.out.extend(
         report
             .changes
