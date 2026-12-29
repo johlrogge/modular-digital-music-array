@@ -1,0 +1,3 @@
+# ast-grep's project file: its rules live in lints/. `just lint` runs them.
+ruleDirs:
+  - lints

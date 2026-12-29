@@ -19,15 +19,30 @@ check-prereqs:
 check: console-js-check
     cargo polylith cargo --profile dev check
 
-# Run the workspace tests (dev profile) and the console's JS unit tests
+# Run the workspace tests (dev profile), the console's JS unit tests and the newtype ratchet's tests
 [group('test')]
-test: console-js-test
+test: console-js-test test-newtypes
     cargo polylith cargo --profile dev test
 
-# Lint the workspace and its tests with clippy (dev profile); any warning fails
+# Lint the workspace and its tests with clippy (dev profile), then the newtype ratchet; any warning fails
 [group('build')]
-lint:
+lint: && newtypes-check
     cargo polylith cargo --profile dev clippy --all-targets -- -D warnings
+
+# Hold each file's primitives-where-a-newtype-belongs to its count in lints/newtypes.baseline
+[group('build')]
+newtypes-check:
+    lints/newtypes.sh check
+
+# Lower lints/newtypes.baseline to today's counts (never raises one); --moved takes moves between files
+[group('build')]
+newtypes-baseline *args:
+    lints/newtypes.sh baseline {{args}}
+
+# Run the newtype ratchet's tests (lints/newtypes_test.sh) on a fixture crate
+[group('test')]
+test-newtypes:
+    lints/newtypes_test.sh
 
 # List the local issues in issues/
 issues:

@@ -292,6 +292,13 @@ jobs:
     - name: Deploy guard's address tests
       run: devenv shell -- just node-address-test
 
+    - name: Newtype ratchet
+      # `just lint` runs this after clippy; CI runs no clippy, so the ratchet and its
+      # tests run here on their own (lints/newtypes.yml, lints/newtypes.baseline).
+      run: |
+        devenv shell -- just test-newtypes
+        devenv shell -- just newtypes-check
+
     - uses: actions/cache@v4
       with:
         path: |
