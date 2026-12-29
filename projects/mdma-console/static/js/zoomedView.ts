@@ -10,8 +10,8 @@
 // The pages are rendered at the canvas's size in device pixels once a resize has settled for RESIZE_MS; meanwhile
 // the last picture is stretched over the canvas, as the browser stretched the old bitmap before. The cursor has the
 // colour of the overview's head (--ed-cursor of .editor), the playhead --ed-playhead, beat 1 --ed-beat-one and the
-// selection --ed-selection, read once when the view starts, and so are your phrases' tints, --phrase-<type> (the theme's
-// tokens, #305). The cue colours are waveformDraw.js CUE_COLOUR.
+// selection --ed-selection, read once when the view starts, and so are your phrases' tints, --phrase-<type>, and the
+// colour of their names, --phrase-name (the theme's tokens, #305; one missing is an error). The cue colours are waveformDraw.js CUE_COLOUR.
 import type { Step } from "./ui/app.js";
 import { paint, type Size, type View, viewsOf } from "./ui/view.js";
 import { pageWorld } from "./pageFrames.js";
@@ -238,8 +238,9 @@ export interface Colours {
   readonly playhead: string;
   readonly beatOne: string;
   readonly selection: string;
-  /** Each phrase type's tint. */
+  /** Each phrase type's tint, and the colour of a phrase's name. */
   readonly phrases: Readonly<Record<ApiSectionKind, string>>;
+  readonly phraseName: string;
 }
 
 /**
@@ -261,6 +262,7 @@ export const frameDraw = (colours: Colours, ratio: () => number) => (g: CanvasRe
     beatOne: scene.beatOne && { x: scene.beatOne.x, colour: colours.beatOne },
     selection: scene.selection && { ...scene.selection, colour: colours.selection },
     phrases: scene.phrases.map((p) => ({ x: p.x, endX: p.endX, colour: colours.phrases[p.kind], name: p.name, labelX: p.labelX })),
+    phraseName: colours.phraseName,
     pages: [...f.pages],
     lines: scene.lines,
     cues: scene.cues,
@@ -359,9 +361,14 @@ export function zoomedView(o: ZoomOptions, world: ZoomWorld = browserZoom()) {
     start() {
       const css = getComputedStyle(el);
       const colour = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
-      // A phrase type the theme gives no tint is drawn plain, as a band of no colour.
-      const phrases = Object.fromEntries(PHRASE_KINDS.map((k) => [k.kind, colour("--phrase-" + k.kind, "transparent")])) as Record<ApiSectionKind, string>;
-      const colours = { cursor: colour("--ed-cursor", "#00e5ff"), playhead: colour("--ed-playhead", "#ff9100"), beatOne: colour("--ed-beat-one", "#c06bff"), selection: colour("--ed-selection", "rgba(0,229,255,0.22)"), phrases };
+      // The phrases' tokens have no stand-in: a theme without one is a fault of the page, said as its other missing pieces are.
+      const token = (name: string) => {
+        const value = css.getPropertyValue(name).trim();
+        if (!value) throw new Error("the theme has no " + name + " (app.css)");
+        return value;
+      };
+      const phrases = Object.fromEntries(PHRASE_KINDS.map((k) => [k.kind, token("--phrase-" + k.kind)])) as Record<ApiSectionKind, string>;
+      const colours = { cursor: colour("--ed-cursor", "#00e5ff"), playhead: colour("--ed-playhead", "#ff9100"), beatOne: colour("--ed-beat-one", "#c06bff"), selection: colour("--ed-selection", "rgba(0,229,255,0.22)"), phrases, phraseName: token("--phrase-name") };
       const init = zoomInitial({ data: o.data, url, profile: o.profile, view: o.view, durationMs: o.span() || 0 });
       root.start({ init: { state: init, effects: [] }, update: zoomUpdate, view: zoomView(frameDraw(colours, ratio)) }, run);
     },

@@ -277,15 +277,15 @@ const sectionsOf = (s: State) => (typeof s.load === "object" ? s.load.timeline.s
 
 Deno.test("pd places a Drop on the cursor's bar and dp removes the cursor's phrase start, with the starts seen; a count is ignored", () => {
   const placed = run(loaded(PLACED), at(5_000), ...keys("3pd"));
-  assertEquals(sends(placed), [{ type: "send", what: "place the Drop start", path: "sections", body: { op: "place", at_ms: 5_000, kind: "drop", expect: EXPECT, sections: [0, 32] }, effect: { sections: "place", kind: "drop" }, theirs: false }]);
+  assertEquals(sends(placed), [{ type: "send", what: "place the Drop start", path: "sections", body: { op: "place", at_ms: 5_000, kind: "drop", expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 32, kind: "drop" }] }, effect: { sections: "place", kind: "drop" }, theirs: false }]);
   const removed = run(loaded(PLACED), at(20_000), ...keys("dp"));
-  assertEquals(sends(removed), [{ type: "send", what: "remove the phrase's start", path: "sections", body: { op: "remove", at_ms: 20_000, expect: EXPECT, sections: [0, 32] }, effect: { sections: "remove" }, theirs: false }]);
+  assertEquals(sends(removed), [{ type: "send", what: "remove the phrase's start", path: "sections", body: { op: "remove", at_ms: 20_000, expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 32, kind: "drop" }] }, effect: { sections: "remove" }, theirs: false }]);
   assertEquals(run(loaded(PLACED), ...keys("px")).types.includes("send"), false); // any other key cancels
 });
 
 Deno.test("4> moves the next start after the cursor; the answer's starts and guides show, l stops on the new guide, and u sends the starts seen", () => {
   const pushed = run(loaded(PLACED), at(5_000), ...keys("4>"));
-  assertEquals(sends(pushed), [{ type: "send", what: "move the next phrase's start", path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect: EXPECT, sections: [0, 32] }, effect: { sections: "tail", dir: 1, n: 4 }, theirs: false }]);
+  assertEquals(sends(pushed), [{ type: "send", what: "move the next phrase's start", path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 32, kind: "drop" }] }, effect: { sections: "tail", dir: 1, n: 4 }, theirs: false }]);
   const done = run(pushed.s, { type: "sent", sent: { ok: true, value: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } } });
   // Kept for the deck (timeline.ts storeTimeline) with the new guides, which the overview and the zoomed view draw.
   assertEquals([sectionsOf(done.s), done.last[0]], [PUSHED_SECTIONS, { type: "timeline", grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS }]);
@@ -294,11 +294,11 @@ Deno.test("4> moves the next start after the cursor; the answer's starts and gui
   assertEquals([cursor(forward.s), cursor(run(forward.s, key("l")).s), cursor(run(forward.s, key("l"), key("h")).s)], [24_000, 40_000, 24_000]);
   assertEquals(cursor(run(done.s, press("PageDown")).s), 24_000); // the deck's phrase key in the editor too
   // u and U are computed from the starts too: they ride along as the beats seen.
-  const undo = sends(run(done.s, key("u")))[0] as { path: string; body: { op: string; sections: number[] } };
-  assertEquals([undo.path, undo.body.op, undo.body.sections], ["grid", "undo", [0, 48]]);
-  const redo = sends(run(done.s, key("U")))[0] as { body: { op: string; sections: number[] } };
-  assertEquals([redo.body.op, redo.body.sections], ["redo", [0, 48]]);
-  assertEquals((sends(run(done.s, at(30_000), key("<")))[0] as { body: unknown }).body, { op: "tail", at_ms: 30_000, bars: -1, expect: EXPECT, sections: [0, 48] });
+  const undo = sends(run(done.s, key("u")))[0] as { path: string; body: { op: string; sections: unknown } };
+  assertEquals([undo.path, undo.body.op, undo.body.sections], ["grid", "undo", [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }]]);
+  const redo = sends(run(done.s, key("U")))[0] as { body: { op: string; sections: unknown } };
+  assertEquals([redo.body.op, redo.body.sections], ["redo", [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }]]);
+  assertEquals((sends(run(done.s, at(30_000), key("<")))[0] as { body: unknown }).body, { op: "tail", at_ms: 30_000, bars: -1, expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }] });
 });
 
 Deno.test("> works in grid mode, queues behind an edit in flight, and a 409 shows the starts the node has now; a refusal shows nothing new", () => {
@@ -319,16 +319,10 @@ Deno.test("an edit's answer without sections can't be read: it says so as for an
   const unread = run(pushed.s, { type: "sent", sent: { ok: true, value: { grid: PUSHED, cues: [], cue_owner: { by: "imported" } } } });
   assertEquals(unread.last.filter((e) => e.type === "toast"), [{ type: "toast", text: "Couldn't move the next phrase's start: The node's answer could not be read." }]);
   assertEquals([unread.types.includes("timeline"), sectionsOf(unread.s), typeof unread.s.load === "object" && unread.s.load.timeline.grid?.phrases_ms[1]], [false, PUSHED_SECTIONS, 16_000]);
-  assertEquals((sends(unread)[0] as { body: { op: string; sections: number[] } }).body.sections, [0, 48]); // the u queued behind it still goes, from what shows
+  assertEquals((sends(unread)[0] as { body: { op: string; sections: unknown } }).body.sections, [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }]); // the u queued behind it still goes, from what shows
   // A 409 without them is no more readable than a 200: the grid edits' answers too.
   const nudged = run(loaded(), ...keys("Tl"));
   const conflict = run(nudged.s, { type: "sent", sent: { ok: false, error: { body: { reason: "grid_changed", grid: grid(7), cues: [] } } } });
   assertEquals([conflict.types, conflict.last], [["toast"], [{ type: "toast", text: "Couldn't shift the grid: The node's answer could not be read." }]]);
 });
 
-Deno.test("a timeline without sections can't be read: the editor says the timeline is unavailable, as for any unreadable one", () => {
-  const init = edInitial("sha256:a", "Alpha", 16, IDLE);
-  const { sections: _, ...unread } = TIMELINE;
-  const out = edUpdate(init.state, { type: "loaded", data: unread as ApiTimeline, spec: { meta: null }, profile: null });
-  assertEquals([out.state.load, out.effects.map((e) => e.type)], ["failed", []]);
-});

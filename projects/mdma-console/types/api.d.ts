@@ -155,7 +155,8 @@ export type ApiSectionKind = "intro" | "buildup" | "breakdown" | "drop" | "main"
 
 /**
  * A phrase of yours (#305 S1): it starts on lattice beat `beat` (as a cue sits on its beat, a nudge moves it), at
- * `at_ms`, and runs to the next start or the track's end. Every timeline, `/grid`, `/cue` and `/sections` reply carries
+ * `at_ms` (signed: a nudged grid may put the first start before the track, as `first_beat_ms`), and runs to the next
+ * start or the track's end. Every timeline, `/grid`, `/cue` and `/sections` reply carries
  * them, top level, as `sections`, in beat order.
  */
 export interface ApiSection {
@@ -164,18 +165,21 @@ export interface ApiSection {
   kind: ApiSectionKind;
 }
 
+/** A start on screen as an edit echoes it (`sections` of a /sections or an undo/redo body): the node compares both. */
+export type ApiSectionSeen = Pick<ApiSection, "beat" | "kind">;
+
 /** The grid on screen as an edit names it (`expect`): the exact tempo and anchor (ADR-069) and beat 1; null without a grid. */
 export type ApiGridExpect = Pick<ApiGrid, "first_beat_ms" | "bpm_hundredths" | "nano_bpm" | "first_beat_ns" | "beats_per_bar" | "beat_one"> | null;
 
 /**
  * The body of POST /api/tracks/{hash}/sections (editorLogic sectionsEdit, #305 S1), at the cursor `at_ms`: `place` a start
  * of `kind` on its bar (a start there already changes its type), `remove` the start of its phrase, or move the next start
- * after it `bars` bars (`tail`: > later, < earlier). `expect` is the grid on screen and `sections` the beats of your starts
- * on screen. Replies 200 `{grid, cues, cue_owner, sections}`; 409 `{error, reason: "grid_changed" | "sections_changed",
+ * after it `bars` bars (`tail`: > later, < earlier). `expect` is the grid on screen and `sections` your starts on screen,
+ * their beats and types (empty: none). Replies 200 `{grid, cues, cue_owner, sections}`; 409 `{error, reason: "grid_changed" | "sections_changed",
  * grid, cues, cue_owner, sections}` (what shows now); 422 `{error, reason: "no_grid" | "would_cross" | "no_next_start" |
  * "no_phrase" | "no_length"}`.
  */
-export type ApiSectionsEdit = { at_ms: number; expect: ApiGridExpect; sections: number[] } & (
+export type ApiSectionsEdit = { at_ms: number; expect: ApiGridExpect; sections: ApiSectionSeen[] } & (
   | { op: "place"; kind: ApiSectionKind }
   | { op: "remove" }
   | { op: "tail"; bars: number }

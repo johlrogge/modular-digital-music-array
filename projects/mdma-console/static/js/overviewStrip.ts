@@ -182,8 +182,8 @@ export const stripView = (frame: StripFrame, draw: PictureDraw) => (s: StripStat
     frame.waveform
       ? v("canvas", { class: "tl-canvas", paint: paint(draw, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
       : v("div", { class: "tl-fill", style: { "--w": pct(s.played) } }),
-    // A phrase of yours is a tint in its type's colour (.tl-sec-<type>, the theme's --phrase-<type>), its name at its start.
-    s.marks.sections.map((p) => v("i", { class: "tl-sec tl-sec-" + p.kind, "aria-hidden": "true", "data-text": p.name, style: { "--at": pct(p.at), "--w": pct(p.end - p.at) } })),
+    // A phrase of yours is a tint in its type's colour (the theme's --phrase-<type>), its name at its start.
+    s.marks.sections.map((p) => v("i", { class: "tl-sec", "aria-hidden": "true", "data-text": p.name, style: { "--sec": "var(--phrase-" + p.kind + ")", "--at": pct(p.at), "--w": pct(p.end - p.at) } })),
     s.marks.phrases.map((at) => v("i", { class: "tl-phrase", "aria-hidden": "true", style: { "--at": pct(at) } })),
     // A hot cue's (or hot loop's) marker sits at the top, the others' at the bottom; a loop is a band from its start to its end under it.
     s.marks.cues.flatMap((c) => {

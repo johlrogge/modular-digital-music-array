@@ -6,12 +6,14 @@
 // for its own pages; a drag scrubs, a click picks, the wheel adds up until it goes idle; a stopped view draws and
 // asks nothing. The update is plain data.
 import { Browser, type El, install } from "./fakeBrowser.ts";
+import { setPhraseTokens } from "./themeTokens.ts";
 import { assertEquals, clock, settle } from "./fakeNode.ts";
 import { frames } from "../static/js/ui/frame.ts";
 import type { WaveformProfiles } from "../types/api.d.ts";
 
 const doc = new Browser();
 install(doc);
+await setPhraseTokens(doc.body); // the theme's phrase tints, as app.css gives every page
 const { zoomedView, zoomInitial, zoomUpdate } = await import("../static/js/zoomedView.ts");
 const { RESIZE_MS } = await import("../static/js/overview.js");
 const { WHEEL_IDLE_MS } = await import("../static/js/editorLogic.js");
@@ -251,21 +253,34 @@ Deno.test("the preview's playhead and the selection band are drawn in their colo
   assertEquals([after("rgba(0,229,255,0.22)"), after("#ff9100")], [["fillRect", 50, 0, 50, 60], ["fillRect", 149, 0, 2, 60]]);
 });
 
-Deno.test("a phrase of yours is tinted in its type's theme colour from its start to the end, with its name at its start; none before it (#305)", async () => {
-  doc.body.style.setProperty("--phrase-drop", "rgba(255,64,64,0.2)");
+Deno.test("a phrase of yours is tinted in its type's theme colour from its start to the end, its name at its start in the name's; none before it (#305)", async () => {
+  const token = (name: string) => getComputedStyle(doc.body as never).getPropertyValue(name);
+  const [drop, name] = [token("--phrase-drop"), token("--phrase-name")];
+  const { zv, canvas } = zoomed(SPEC, 1);
+  await sized(canvas(), 200, 60);
+  drawnSince(canvas());
+  zv.setTimeline({ grid: GRID, cues: [], sections: [{ beat: 8, at_ms: 4_000, kind: "drop" }] });
+  doc.tick();
+  const record = drawnSince(canvas());
+  const after = (style: string) => record[record.findIndex((d) => d[0] === "fillStyle" && d[1] === style) + 1];
+  // 0 to 16 s over 200 px: the Drop from 4 s (50 px) runs past the window's end; nothing is tinted before it.
+  assertEquals([drop !== "", after(drop)], [true, ["fillRect", 50, 0, 150, 60]]);
+  assertEquals([name !== "", after(name)?.slice(0, 2)], [true, ["fillText", "Drop"]]);
+});
+
+Deno.test("a phrase token the theme lacks is an error when the view starts, never a tint of no colour", () => {
+  const was = getComputedStyle(doc.body as never).getPropertyValue("--phrase-outro");
+  doc.body.style.removeProperty("--phrase-outro");
   try {
-    const { zv, canvas } = zoomed(SPEC, 1);
-    await sized(canvas(), 200, 60);
-    drawnSince(canvas());
-    zv.setTimeline({ grid: GRID, cues: [], sections: [{ beat: 8, at_ms: 4_000, kind: "drop" }] });
-    doc.tick();
-    const record = drawnSince(canvas());
-    const after = (style: string) => record[record.findIndex((d) => d[0] === "fillStyle" && d[1] === style) + 1];
-    // 0 to 16 s over 200 px: the Drop from 4 s (50 px) runs past the window's end; nothing is tinted before it.
-    assertEquals(after("rgba(255,64,64,0.2)"), ["fillRect", 50, 0, 150, 60]);
-    assertEquals(record.filter((d) => d[0] === "fillText").map((d) => d[1]), ["Drop"]);
+    let thrown: unknown = null;
+    try {
+      zoomed(SPEC, 1);
+    } catch (e) {
+      thrown = e;
+    }
+    assertEquals(thrown instanceof Error ? thrown.message : thrown, "the theme has no --phrase-outro (app.css)");
   } finally {
-    doc.body.style.removeProperty("--phrase-drop");
+    doc.body.style.setProperty("--phrase-outro", was);
   }
 });
 

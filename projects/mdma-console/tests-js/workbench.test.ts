@@ -8,6 +8,7 @@
 // of it too: its order, reorder, Remove (Delete on every line), the insertion cursor's cases (ADR-062 §2),
 // the focus after each edit, Undo and Redo, and a 409.
 import { Browser, type El, install } from "./fakeBrowser.ts";
+import { setPhraseTokens } from "./themeTokens.ts";
 import { assertEquals, fakeNode, markup, settle } from "./fakeNode.ts";
 import type { ApiTimeline, ApiTrack } from "../types/api.d.ts";
 
@@ -22,6 +23,7 @@ Object.defineProperty(globalThis, "localStorage", {
 
 const doc = new Browser();
 install(doc);
+await setPhraseTokens(doc.body); // the theme's phrase tints, as app.css gives every page
 g.setInterval = () => 0; // player.js's progress tick: a position event draws it here
 g.innerWidth = 1280;
 // The window's listeners (the editor takes its keys there, in the capture phase, before any other).
@@ -596,6 +598,23 @@ test("E on a row opens the beat grid editor; a hot cue set there is in the deck 
   key("8");
   await drawn();
   assertEquals(seeks(), [{ to_ms: 0, placement: "free", hash: A }]);
+});
+
+test("a phrase placed in the editor is tinted on the deck's strip once it closes (#305)", async () => {
+  await playing(A);
+  const sections = [{ beat: 0, at_ms: 0, kind: "drop" }];
+  node.answers["POST /api/tracks/" + encodeURIComponent(A) + "/sections"] = { status: 200, body: { grid: GRID, cues: HOT, sections } };
+  viewRoot.querySelector('[data-pane="pl"] .trow[data-mid="' + A + '"]')!.focus();
+  key("e");
+  await drawn();
+  windowKey("p");
+  windowKey("d");
+  await drawn();
+  doc.body.querySelector(".editor")!.querySelector(".ed-head .btn")!.click();
+  await drawn();
+  const tints = tl().querySelectorAll(".tl-sec").map((t) => [t.getAttribute("data-text"), t.style.getPropertyValue("--sec"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
+  assertEquals([doc.body.querySelector(".editor"), tints], [null, [["Drop", "var(--phrase-drop)", "0%", "100%"]]]);
+  delete node.answers["POST /api/tracks/" + encodeURIComponent(A) + "/sections"];
 });
 
 /* ------------------------------------------------------------ the library pane (#274 S4.2) */

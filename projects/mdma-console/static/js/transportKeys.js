@@ -44,7 +44,7 @@ export const isModifierKey = (key) => MODIFIER_KEYS.has(key);
 export const TRANSPORT = [
   { keys: ["ArrowLeft", "ArrowRight"], label: "←/→", text: "n beats back or forward (n: , and .); a count multiplies n", group: "Move", short: "n beats", go: "beat" },
   { keys: ["Shift+ArrowLeft", "Shift+ArrowRight"], label: "Shift+←/→", text: "A bar back or forward (J K)", group: "Move", short: "bar", go: "bar" },
-  { keys: ["PageUp", "PageDown"], label: "PgUp/PgDn", text: "A phrase back or forward (h l)", group: "Move", short: "phrase", go: "phrase" },
+  { keys: ["PageUp", "PageDown"], label: "PgUp/PgDn", text: "16 bars back or forward, to the guides (h l)", group: "Move", short: "16 bars", go: "phrase" },
   { keys: [",", "."], label: ", .", text: "n one size down or up: " + STEPS.join(", ") + " beats", group: "Move", short: "step size", go: "cycle" },
   { keys: ["'"], label: "'", text: SLOT_THEN + ": jump to that hot cue", group: "Cues", short: "jump to cue", go: "'" },
 ];

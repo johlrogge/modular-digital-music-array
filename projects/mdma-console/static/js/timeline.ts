@@ -19,7 +19,8 @@
 import type { Dispatch, Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
 import type { HostElement } from "./ui/reconcile.js";
-import { api, cachedPromise, call, enc, loadCatalogue, on, plural, store } from "./core.js";
+import { api, ApiError, cachedPromise, call, enc, loadCatalogue, on, plural, store } from "./core.js";
+import { UNREADABLE } from "./errors.js";
 import { typing } from "./dom.js";
 import { toast } from "./toast.js";
 import { clockText, fmtMs } from "./format.js";
@@ -48,7 +49,15 @@ export const stepNow = (): number => Number(stepPref.read());
 
 // One request per track while it is previewed; a failed one is asked again next time.
 const timelines = new Map<string, Promise<ApiTimeline>>();
-const timelineOf = (hash: string): Promise<ApiTimeline> => cachedPromise(timelines, hash, () => api("/api/tracks/" + enc(hash) + "/timeline"));
+/**
+ * A timeline as the node answers it, for the editor and the deck both. One without your phrases (`sections`, #305) can't
+ * be read, as a 2xx that is no JSON (errors.js answerOf): it fails, and never reads as "no phrases".
+ */
+const readable = (t: ApiTimeline): ApiTimeline => {
+  if (!Array.isArray(t?.sections)) throw new ApiError(200, { error: UNREADABLE });
+  return t;
+};
+const timelineOf = (hash: string): Promise<ApiTimeline> => cachedPromise(timelines, hash, () => api("/api/tracks/" + enc(hash) + "/timeline").then(readable));
 
 /** What a timeline knows of the track's spectrum: { meta, url, profiles }, { meta: null } (none) or { error }. Never rejects. */
 async function spectrumOf(t: Pick<ApiTrack, "spectrum_url">): Promise<Spec> {

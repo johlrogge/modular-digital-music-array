@@ -616,3 +616,12 @@ Deno.test("the help and the keymap list the phrase keys in their own group, in b
   same(flat(keymapOf(press("d").state)).includes("Then:dp"), true);
   same(TRANSPORT.some((r) => r.keys.some((key) => [">", "<", "p", "B"].includes(key))), false);
 });
+
+Deno.test("h, l, PgUp and PgDn walk the 16-bar guides and say so: the phrases are your starts, not the lines (Ludwig 1854)", () => {
+  const row = (key) => KEYMAP.find((r) => r.keys[0] === key && !r.mode);
+  same([row("h").text, row("l").text, row("h").short, row("l").short], ["16 bars back", "16 bars forward (to the next guide)", "16 bars back", "16 bars fwd"]);
+  same([row("h").effect, row("l").effect], [{ move: "phrase", dir: -1 }, { move: "phrase", dir: 1 }]); // the same move
+  const pages = TRANSPORT.find((r) => r.keys[0] === "PageUp");
+  same([pages.text, pages.short], ["16 bars back or forward, to the guides (h l)", "16 bars"]);
+  for (const r of [...KEYMAP, ...TRANSPORT].filter((r) => r.group === "Move")) same([r.keys[0], /phrase/i.test(r.text + r.short)], [r.keys[0], false]);
+});

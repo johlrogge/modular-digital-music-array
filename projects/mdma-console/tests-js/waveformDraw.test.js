@@ -6,7 +6,6 @@ import {
   DIM,
   LINE_STYLE,
   LOOP_FILL,
-  PHRASE_NAME,
   lineLeft,
   paintScroll,
   PROFILE_KEY,
@@ -209,14 +208,14 @@ Deno.test("paintScroll: a phrase is a tint in its type's colour over the wavefor
   const ctx = fakeCtx();
   ctx.fillText = (...a) => ctx.ops.push(["fillText", ctx.fillStyle, ctx.textAlign, ctx.textBaseline, ...a]);
   const phrases = [{ x: 20.4, endX: 120, colour: "#ff000033", name: "Drop", labelX: 20.4 }, { x: 120, endX: 200, colour: "#0000ff33", name: "Outro", labelX: null }];
-  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: null, pages: [{ surface: "P0", x: 0 }], phrases, lines: [{ x: 50, kind: "beat" }], cues: [] });
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: null, pages: [{ surface: "P0", x: 0 }], phrases, phraseName: "#eeeeee", lines: [{ x: 50, kind: "beat" }], cues: [] });
   eq(ctx.ops, [
     ["fillRect", BG, 0, 0, 200, 100],
     ["drawImage", 0, 0],
     ["fillRect", "#ff000033", 20, 0, 100, 100],
     ["fillRect", "#0000ff33", 120, 0, 80, 100],
     ["fillRect", LINE_STYLE.beat.colour, 50, 0, 1, 100],
-    ["fillText", PHRASE_NAME, "left", "top", "Drop", 24, 18], // the start of the Outro is out of the window: no name
+    ["fillText", "#eeeeee", "left", "top", "Drop", 24, 18], // the start of the Outro is out of the window: no name
   ]);
 });
 

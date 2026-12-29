@@ -452,6 +452,37 @@ Deno.test("a timeline that can't be fetched says so; shown again, it is asked fo
   }
 });
 
+Deno.test("the deck's strip tints your phrases by type from their start to the next start or the end, their names at their start (#305)", async () => {
+  const path = "GET /api/tracks/" + enc(A) + "/timeline";
+  // The Intro starts before the track (a nudged grid's start may): drawn from where the track starts, never dropped.
+  node.answers[path] = { status: 200, body: { ...TIMELINE, sections: [{ beat: 0, at_ms: -120, kind: "intro" }, { beat: 96, at_ms: 120_000, kind: "drop" }] } };
+  previewing(C); // another preview first: A's kept timeline is forgotten, and asked for anew
+  const d = await deck(TRACK_A);
+  try {
+    const tints = d.qa(".tl-strip .tl-sec").map((t) => [t.getAttribute("data-text"), t.style.getPropertyValue("--sec"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
+    assertEquals(tints, [["Intro", "var(--phrase-intro)", "0%", "50%"], ["Drop", "var(--phrase-drop)", "50%", "50%"]]);
+  } finally {
+    d.stop();
+    node.answers[path] = { status: 200, body: TIMELINE };
+    previewing(C); // and the next test asks for A's own again
+  }
+});
+
+Deno.test("a timeline without sections can't be read: the deck says it is unavailable, as for any timeline it can't read, and draws no strip", async () => {
+  const path = "GET /api/tracks/" + enc(A) + "/timeline";
+  const { sections: _, ...unread } = TIMELINE;
+  node.answers[path] = { status: 200, body: unread };
+  previewing(C);
+  const d = await deck(TRACK_A);
+  try {
+    assertEquals([d.q(".tl")!.textContent, d.qa(".tl-strip .tl-bar").length], ["Timeline unavailable", 0]);
+  } finally {
+    d.stop();
+    node.answers[path] = { status: 200, body: TIMELINE };
+    previewing(C); // and the next test asks for A's own again
+  }
+});
+
 Deno.test("an edit stored is what the deck shows once released, and the kept timeline is a new object", async () => {
   const d = await deck(TRACK_A);
   try {

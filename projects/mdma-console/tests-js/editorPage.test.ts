@@ -8,6 +8,7 @@
 // (Space, and closing stops only the editor's own), the metronome, zooming, the overview, the profile, a timeline
 // that fails, and the keymap and help.
 import { Browser, type El, install } from "./fakeBrowser.ts";
+import { setPhraseTokens } from "./themeTokens.ts";
 import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import type { ApiGrid, ApiTimeline, ApiTrack } from "../types/api.d.ts";
 
@@ -21,6 +22,7 @@ Object.defineProperty(globalThis, "localStorage", {
 
 const doc = new Browser();
 install(doc);
+await setPhraseTokens(doc.body); // the theme's phrase tints, as app.css gives every page
 // player.js's progress tick, run only when a test says (progressTick).
 const intervals: (() => void)[] = [];
 g.setInterval = (f: () => void) => (intervals.push(f), 0);
@@ -303,6 +305,17 @@ test("a timeline that can't be fetched says so", async () => {
   assertEquals(node.posts(), []);
 });
 
+test("a timeline without sections can't be read: the editor says the timeline is unavailable, as for one it can't fetch (#305)", async () => {
+  const { sections: _, ...unread } = TIMELINE;
+  node.answers["GET " + path(A, "timeline")] = { status: 200, body: unread };
+  try {
+    const ed = await open();
+    assertEquals([ed.textContent.includes("Timeline unavailable"), ed.querySelector(".ed-canvas")], [true, null]);
+  } finally {
+    node.answers["GET " + path(A, "timeline")] = { status: 200, body: TIMELINE };
+  }
+});
+
 /* ------------------------------------------------------------ edits */
 
 test("grid edits go to the node one after the other, each against the grid the one before left", async () => {
@@ -583,7 +596,7 @@ const SECTIONS_POST = "POST " + path(A, "sections");
 const PUSHED = grid({ by: "user", phrases_ms: [0, ...Array.from({ length: 14 }, (_, i) => 24_000 + i * 16_000)] });
 const PUSHED_SECTIONS = [{ beat: 48, at_ms: 24_000, kind: "drop" as const }];
 /** The overview's phrase tints: type, name and where. */
-const tints = () => editor()!.querySelectorAll(".ed-overview .tl-sec").map((t) => [t.getAttribute("class"), t.getAttribute("data-text"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
+const tints = () => editor()!.querySelectorAll(".ed-overview .tl-sec").map((t) => [t.getAttribute("class"), t.getAttribute("data-text"), t.style.getPropertyValue("--sec"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
 
 test("4> moves the next start: the node is asked, l lands on the new guide, the overview tints the phrase, and the deck keeps it after Esc", async () => {
   node.answers[SECTIONS_POST] = { status: 200, body: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } };
@@ -595,7 +608,7 @@ test("4> moves the next start: the node is asked, l lands on the new guide, the 
   const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
   assertEquals(posts(path(A, "sections")), [{ op: "tail", at_ms: 0, bars: 4, expect, sections: [] }]);
   // The Drop runs from 24 s to the end (240 s); the bars before it get no tint.
-  assertEquals(tints(), [["tl-sec tl-sec-drop", "Drop", "10%", "90%"]]);
+  assertEquals(tints(), [["tl-sec", "Drop", "var(--phrase-drop)", "10%", "90%"]]);
   typed("l");
   await drawn();
   assertEquals(time(), "0:24 / 4:00");
@@ -613,14 +626,14 @@ test("pd asks the node for a Drop on the cursor's bar, and dp to remove the curs
   typed("dp");
   await drawn();
   const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
-  assertEquals(posts(path(A, "sections")), [{ op: "place", at_ms: 0, kind: "drop", expect, sections: [] }, { op: "remove", at_ms: 0, expect, sections: [0] }]);
+  assertEquals(posts(path(A, "sections")), [{ op: "place", at_ms: 0, kind: "drop", expect, sections: [] }, { op: "remove", at_ms: 0, expect, sections: [{ beat: 0, kind: "drop" }] }]);
   delete node.answers[SECTIONS_POST];
 });
 
 test("a refused phrase edit says why", async () => {
   for (const [reason, keys, want] of [
-    ["would_cross", ">", "That would move the next phrase's start onto or past another phrase's start, or past the track's end"],
-    ["would_cross", "<", "That would move the next phrase's start onto or past another phrase's start, or past the track's end"],
+    ["would_cross", ">", "That would move the next phrase's start onto or past the start after it, or past the track's end"],
+    ["would_cross", "<", "That would move the next phrase's start onto or before the start before it, or before the track's start"],
     ["no_next_start", ">", "No phrase starts after the cursor"],
     ["no_phrase", "dp", "The cursor isn't in a phrase of yours"],
     ["no_length", ">", "The track's length isn't known yet, so its phrases can't be moved"],

@@ -339,8 +339,6 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
   const r = readyOf(s);
   switch (a.type) {
     case "loaded": {
-      // Every timeline carries your phrase starts: one without them can't be read, as one that is no JSON (never "no starts").
-      if (!Array.isArray(a.data.sections)) return none({ ...s, load: "failed" });
       const ready: Ready = { timeline: a.data, spec: a.spec, profile: a.profile, cursorMs: 0, viewMs: 0, back: null };
       const next = { ...s, load: ready, keys: { ...s.keys, selection: selectionAnchor(s.keys.selection, a.data.grid) } };
       return { state: next, effects: [{ type: "views", ready, view: zoomOf(next, ready) }] };

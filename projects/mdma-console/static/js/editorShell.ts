@@ -16,7 +16,7 @@ import { actions, api, call, enc, marksOf, on, store } from "./core.js";
 import { $$ } from "./dom.js";
 import { toast } from "./toast.js";
 import { confirmDlg } from "./overlays.js";
-import { DEFAULT_ZOOM, gridRefusal, playheadMs, WHEEL_IDLE_MS, ZOOMS } from "./editorLogic.js";
+import { DEFAULT_ZOOM, editCall, playheadMs, WHEEL_IDLE_MS, ZOOMS } from "./editorLogic.js";
 import { keyOf, keyRoute } from "./editorKeys.js";
 import { debounce } from "./flow.js";
 import { isPreviewOf, trackTitle } from "./logic.js";
@@ -165,7 +165,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
       case "foot":
         return foot?.dispatch({ type: "show", foot: e.foot });
       case "send":
-        return void call(e.what, () => api("/api/tracks/" + enc(hash) + "/" + e.path, { body: e.body }), { reasons: (err: { body?: { reason?: string } } | null) => gridRefusal(err, e.effect, e.theirs) }).then(
+        return void call(e.what, () => api("/api/tracks/" + enc(hash) + "/" + e.path, { body: e.body }), editCall(e.effect, e.theirs)).then(
           (sent: Sent) => act({ type: "sent", sent }),
           () => act({ type: "sent", sent: { ok: false } }), // a failure inside one edit must not stop the chain
         );
