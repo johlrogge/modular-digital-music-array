@@ -1,5 +1,5 @@
 ---
-status: doing
+status: done
 roadmap: playback
 ---
 
@@ -16,3 +16,5 @@ Two faults:
 Done when restarting mdma-audio under a playing or paused playback leads to a track that plays again (or an honest idle), proved by a test with the source restarted under playback, and on stage2 with `sv restart mdma-audio`; and a refused Play reaches the console as an error.
 
 Joakim (1778): in v0.69.0; when audio has lost the track, playback reloads it at its position, paused.
+
+Done (develop de56d0fe, stage2 2026-12-29): with a track playing at 12.9 s, `sv restart mdma-audio` left it paused at 13.8 s two seconds later ("The audio source lost … loading it again at 13815ms, paused"), and Resume played on. With mdma-audio stopped, Resume on the paused track answered 409 with playback's words. Follow-ups: #312 (a Stop then Play inside one poll tick), #313 (previews aren't reloaded).
