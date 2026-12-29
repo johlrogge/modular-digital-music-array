@@ -839,6 +839,9 @@ fn dry_run_line(change: &Change) -> String {
             let who = &track.who;
             let new = new.as_deref().unwrap_or_default();
             match (kind, action) {
+                (FactKind::Cue, ChangeAction::KeptMdma) => {
+                    format!("[dry-run] Would keep MDMA's cues for {who} (adopted)")
+                }
                 (FactKind::Cue, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
                     let old = old.as_deref().unwrap_or_default();
                     format!(
@@ -935,6 +938,14 @@ fn bar_one_late(facts: Option<&rekordbox_import_report::FactTallies>) -> Option<
     (late > 0).then(|| format!("{late} with bar 1 left late (beat base differs)"))
 }
 
+/// `3 tracks kept MDMA cues (adopted)`: the tracks whose cues the user adopted, which the import
+/// left alone (#250 C4). None when there are none.
+fn kept_adopted(tracks: usize, dry_run: bool) -> Option<String> {
+    let noun = if tracks == 1 { "track" } else { "tracks" };
+    let kept = if dry_run { "would keep" } else { "kept" };
+    (tracks > 0).then(|| format!("{tracks} {noun} {kept} MDMA cues (adopted)"))
+}
+
 fn enrichment(
     report: &ImportReport,
     facts: &rekordbox_import_report::FactTallies,
@@ -977,6 +988,9 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Memory cues", &facts.cues, dry_run));
+    lines
+        .out
+        .extend(kept_adopted(facts.cues.kept_adopted, dry_run).map(|kept| format!("    {kept}")));
     // Only an import that applied the metadata kind says anything of it.
     if facts.metadata != FactTally::default() {
         lines
@@ -1313,6 +1327,38 @@ mod tests {
             },
             row("Who", GridVerdict::NotIdentified),
         ]
+    }
+
+    /// #250 C4: the summary says how many tracks kept MDMA's cues because the user adopted
+    /// them, under the cue tally, and nothing when none did.
+    #[test]
+    fn the_summary_counts_the_tracks_that_kept_mdmas_cues() {
+        let said = |kept_adopted: usize, dry_run: bool| {
+            let mut facts = rekordbox_import_report::FactTallies::default();
+            facts.cues.kept_adopted = kept_adopted;
+            render(&ImportReport {
+                dry_run,
+                facts: Some(facts),
+                ..ImportReport::default()
+            })
+            .out
+        };
+        let after_cues = |out: Vec<String>| {
+            let at = out
+                .iter()
+                .position(|line| line.starts_with("  Memory cues"))
+                .expect("the cue tally");
+            out.get(at + 1).cloned().unwrap_or_default()
+        };
+        assert_eq!(
+            after_cues(said(2, false)),
+            "    2 tracks kept MDMA cues (adopted)"
+        );
+        assert_eq!(
+            after_cues(said(2, true)),
+            "    2 tracks would keep MDMA cues (adopted)"
+        );
+        assert!(!said(0, false).join("\n").contains("MDMA cues"));
     }
 
     /// #250: the re-read says how many tracks had bar 1 re-read, and how many keep a late bar 1

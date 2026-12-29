@@ -78,6 +78,7 @@ fn add_tally(
     to.unchanged += from.unchanged;
     to.kept_local += from.kept_local;
     to.kept_mdma_edit += from.kept_mdma_edit;
+    to.kept_adopted += from.kept_adopted;
     to.failed += from.failed;
     to.unknown_source += from.unknown_source;
 }
@@ -325,6 +326,16 @@ fn is_current_cue(
     })
 }
 
+/// Did the user adopt `track`'s cues (#250 C4)? As the projection says it (`cue_owner`, from
+/// its one predicate of the user's live `CuesAdopted`). A library that does not say is read as
+/// not adopted: no adoption predates the field.
+fn cues_adopted(track: &TrackInfo) -> bool {
+    matches!(
+        track.cue_owner,
+        Some(library_ipc_client::CueOwner::Yours { adopted: Some(_) })
+    )
+}
+
 /// The cues the library shows, but for the ones whose rekordbox claim is `retired` (and still
 /// live: a claim already retracted is not shown any more).
 fn shown_without(track: &TrackInfo, retired: &[ClaimedCue]) -> Vec<CueInfo> {
@@ -514,9 +525,16 @@ impl Enricher<'_> {
                     Reading::of(&self.input, existing),
                 )
             };
+            // An adopted track's cues are the user's: none of rekordbox's is restated or
+            // retracted (ADR-059 §5). The track is counted by its first copy, so once however
+            // its copies arrive.
+            let cues_kept = existing.is_some_and(cues_adopted) && self.mode.includes(Section::Cue);
+            if cues_kept && at == 0 {
+                self.keep_adopted_cues(report, entity, &group);
+            }
             // Rekordbox's cues are restated once per library track, by its first fresh copy,
             // against the cues of all copies; the later copies see them as retracted.
-            if at == settled {
+            if at == settled && !cues_kept {
                 retired = self.retire_cues(report, entity, &group, existing, &grid_action, copies);
             }
             self.track(
@@ -524,7 +542,7 @@ impl Enricher<'_> {
                 entity,
                 existing,
                 grid_action,
-                &retired,
+                (!cues_kept).then_some(retired.as_slice()),
                 &group,
                 report,
             );
@@ -553,7 +571,7 @@ impl Enricher<'_> {
         hash: &ContentHash,
         existing: Option<&TrackInfo>,
         grid_action: GridAction,
-        retired: &[ClaimedCue],
+        retired: Option<&[ClaimedCue]>,
         group: &TrackRef,
         report: &mut EnrichReport,
     ) {
@@ -621,6 +639,11 @@ impl Enricher<'_> {
 
         self.beat_grid(hash, group, existing, grid_action, report);
 
+        // An adopted track's cues are left alone (none `retired`): no cue of rekordbox's is
+        // stated.
+        let Some(retired) = retired else {
+            return;
+        };
         // Guard: a cue that already exists in the projection is not written. An incoming
         // cue without a label matches whatever label the existing cue has (USB sticks
         // carry no cue names). The cues about to be retracted do not count as existing.
@@ -701,6 +724,22 @@ impl Enricher<'_> {
             self.retract_cue(report, hash, who, &claim.claimed);
         }
         stale
+    }
+
+    /// Count `hash`, a library track whose cues the user adopted, as one whose cues are kept,
+    /// and list it: the import writes and retracts none of its cues (ADR-059 §5, the named
+    /// exception to ADR-063 §4.4). Once per library track; a dry run counts it the same.
+    fn keep_adopted_cues(&self, report: &mut EnrichReport, hash: &ContentHash, who: &TrackRef) {
+        report.facts.cues.kept_adopted += 1;
+        report.changes.push(Change::Value {
+            track: who.clone(),
+            entity: hash.as_str().to_string(),
+            kind: FactKind::Cue,
+            action: ChangeAction::KeptMdma,
+            old: None,
+            new: None,
+            why: None,
+        });
     }
 
     /// Retract `claim`, rekordbox's cue, and list it; a dry run lists it once.

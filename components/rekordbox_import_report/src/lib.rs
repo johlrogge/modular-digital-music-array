@@ -769,6 +769,11 @@ pub struct FactTally {
     /// them (#250, #304). Reports from before it have none.
     #[serde(default)]
     pub bar_one_late: usize,
+    /// Of cues: the tracks whose cues the user adopted (#250 C4, ADR-059 §5), whose cues the
+    /// import neither wrote nor retracted. Counted per track, not per cue, and in none of the
+    /// five counts. Reports from before it have none.
+    #[serde(default)]
+    pub kept_adopted: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1393,6 +1398,7 @@ mod tests {
             "energy":{"applied":0,"cleared":0,"kept_local":0,"unchanged":0,"failed":0}}"#;
         let tallies: FactTallies = serde_json::from_str(old).expect("decodes");
         assert_eq!(tallies.metadata, FactTally::default());
+        assert_eq!(tallies.cues.kept_adopted, 0, "no track kept MDMA's cues");
         assert_eq!(tallies.applied(), 1);
     }
 

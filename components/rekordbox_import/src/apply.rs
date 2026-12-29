@@ -2938,12 +2938,7 @@ mod enrich_tests {
         seed_the_library_track(&lib);
         seed_rekordbox(&lib, before);
         let user = library_ipc_client::user_fact_source("0");
-        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
-            "from": music_facts::CueOrigin::Rekordbox,
-            "at": "2026-12-28T12:00:00Z",
-        }))
-        .unwrap();
-        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
+        lib.seed(&hash(), adoption(), user.clone());
         for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
             lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
         }
@@ -3129,18 +3124,211 @@ mod enrich_tests {
     /// positions they show at.
     fn adopt_cues_on_beats(lib: &FakeLibrary) -> Vec<u32> {
         let user = library_ipc_client::user_fact_source("0");
-        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
-            "from": music_facts::CueOrigin::Rekordbox,
-            "at": "2026-12-28T12:00:00Z",
-        }))
-        .unwrap();
-        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
+        lib.seed(&hash(), adoption(), user.clone());
         for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
             lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
         }
         let shown = shown_positions(lib);
         assert_eq!(shown.len(), 3, "{shown:?}");
         shown
+    }
+
+    /// The user's adoption of the track's cues from rekordbox (#250 C4): the marker.
+    fn adoption() -> MusicValue {
+        MusicValue::CuesAdopted(
+            serde_json::from_value(serde_json::json!({
+                "from": music_facts::CueOrigin::Rekordbox,
+                "at": "2026-12-28T12:00:00Z",
+            }))
+            .unwrap(),
+        )
+    }
+
+    // ── #250 C4 S2: a re-import leaves an adopted track's cues alone ─────────────────────
+
+    /// The user's copy of the adopted cue: a memory cue on beat 64.
+    fn adopted_copy() -> MusicValue {
+        MusicValue::CueOnBeat {
+            beat: 64,
+            kind: CueKind::Memory,
+            label: Some("Drop".into()),
+            index: None,
+            loop_beats: None,
+            offset_ms: 0,
+            loop_end_offset_ms: 0,
+        }
+    }
+
+    /// The user adopts the track's cues: the marker and the copy, as the user's.
+    fn adopt(lib: &FakeLibrary) {
+        let user = library_ipc_client::user_fact_source("0");
+        lib.seed(&hash(), adoption(), user.clone());
+        lib.seed(&hash(), adopted_copy(), user);
+    }
+
+    /// The user reverts the adoption: the marker and the copy go, as the revert writes it.
+    fn revert(lib: &FakeLibrary) {
+        let user = library_ipc_client::user_fact_source("0");
+        lib.unseed(&hash(), adoption(), &user);
+        lib.unseed(&hash(), adopted_copy(), &user);
+    }
+
+    /// The writes and retracts of a cue the library was sent after the first `since` requests.
+    fn cue_facts_since(lib: &FakeLibrary, since: usize) -> usize {
+        use library_ipc_client::OpenMusicValue;
+        lib.writes()[since..]
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    LibraryRequest::WriteFact {
+                        fact: OpenMusicValue::Known(MusicValue::MemoryCue { .. }),
+                        ..
+                    } | LibraryRequest::RetractFact {
+                        fact: OpenMusicValue::Known(MusicValue::MemoryCue { .. }),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// The XML rekordbox gave the track's cue in (`Drop`, a memory cue at 32 s), imported.
+    fn library_with_rekordbox_drop() -> FakeLibrary {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb_cue("Drop")], false);
+        lib
+    }
+
+    /// The XML after the user changed the cues and the BPM in rekordbox: the memory cue
+    /// relabelled `Break` and moved to 40 s, a hot cue A at 12 s, a loop at 50 s, and 129 BPM.
+    fn rb_changed_in_rekordbox() -> RekordboxTrack {
+        let mut track = rb_cue("Drop");
+        track.average_bpm = Some(129.0);
+        track.cues = rekordbox_xml::Cues::Stated(vec![
+            PositionMark {
+                name: "Break".to_string(),
+                ..cue_mark(-1, 40.0)
+            },
+            cue_mark(0, 12.0),
+            PositionMark {
+                end_seconds: Some(52.0),
+                ..cue_mark(-1, 50.0)
+            },
+        ]);
+        track
+    }
+
+    /// The changed XML imported, a dry run first: both reports, and the cue facts the real run
+    /// sent.
+    fn reimport_changed(lib: &FakeLibrary) -> (EnrichReport, EnrichReport, usize) {
+        let before = lib.write_count();
+        let dry = lib.enrich(&[rb_changed_in_rekordbox()], true);
+        assert_eq!(lib.write_count(), before, "a dry run writes nothing");
+        let run = lib.enrich(&[rb_changed_in_rekordbox()], false);
+        (dry, run, cue_facts_since(lib, before))
+    }
+
+    /// #250 C4 (ADR-059 §5, ADR-063 §4.4): an adopted track re-imported with cues changed in
+    /// rekordbox writes and retracts no cue, and the dry run and the import count it and say
+    /// so. The BPM is written as on any track, and the cues show as before.
+    #[test]
+    fn a_reimport_of_an_adopted_track_writes_no_cue_and_says_so() {
+        let lib = library_with_rekordbox_drop();
+        adopt(&lib);
+        let shown = shown_cues(&lib);
+        assert_eq!(shown.len(), 1, "only the user's copy shows: {shown:?}");
+
+        let (dry, run, cue_facts) = reimport_changed(&lib);
+        assert_eq!(cue_facts, 0, "{run:?}");
+        assert_eq!(
+            run.facts.cues,
+            Tally {
+                kept_adopted: 1,
+                ..Tally::default()
+            }
+        );
+        assert_eq!(run.facts.bpm, tally(1, 0), "the other facts as before");
+        assert_eq!(
+            dry.facts, run.facts,
+            "the dry run counts what the import does"
+        );
+        assert_eq!(shown_cues(&lib), shown);
+        let out = said(&run, false).out;
+        assert!(
+            out.contains(&"    1 track kept MDMA cues (adopted)".to_string()),
+            "{out:#?}"
+        );
+        let dry_out = said(&dry, true).out;
+        assert!(
+            dry_out.contains(&"    1 track would keep MDMA cues (adopted)".to_string()),
+            "{dry_out:#?}"
+        );
+        assert!(
+            dry_out.contains(
+                &"[dry-run] Would keep MDMA's cues for Someone - Sunrise (adopted)".to_string()
+            ),
+            "{dry_out:#?}"
+        );
+    }
+
+    /// A track that is not adopted is restated as before: the old claim retracted, the three
+    /// new ones written, and no track is said to keep MDMA's cues.
+    #[test]
+    fn a_reimport_of_a_track_that_is_not_adopted_restates_rekordboxs_cues() {
+        let lib = library_with_rekordbox_drop();
+        let (dry, run, cue_facts) = reimport_changed(&lib);
+        assert_eq!(cue_facts, 4, "{run:?}");
+        assert_eq!(run.facts.cues, tally(4, 0));
+        assert_eq!(dry.facts, run.facts);
+        let out = said(&run, false).out.join("\n");
+        assert!(!out.contains("MDMA cues"), "{out}");
+    }
+
+    /// After a revert the next import restates rekordbox's cues as on a track never adopted.
+    #[test]
+    fn after_a_revert_a_reimport_restates_rekordboxs_cues() {
+        let lib = library_with_rekordbox_drop();
+        adopt(&lib);
+        revert(&lib);
+        let (dry, run, cue_facts) = reimport_changed(&lib);
+        assert_eq!(cue_facts, 4, "{run:?}");
+        assert_eq!(run.facts.cues, tally(4, 0));
+        assert_eq!(dry.facts, run.facts);
+    }
+
+    /// From a stick too: an adopted track whose stick states other cues writes nothing, and
+    /// the import's summary says it kept MDMA's cues.
+    #[test]
+    fn a_stick_import_of_an_adopted_track_writes_no_cue() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        lib.seed(
+            &hash(),
+            adoption(),
+            library_ipc_client::user_fact_source("0"),
+        );
+        let other = library_with_rekordbox_grid(500);
+        other.seed(
+            &hash(),
+            MusicValue::MemoryCue {
+                position_ms: 2_020,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            rekordbox_source("0"),
+        );
+        let shown = shown_cues(&lib);
+
+        let run = import_stick_of(&lib, &other);
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert_eq!(shown_cues(&lib), shown);
+        assert!(
+            run.out.contains("    1 track kept MDMA cues (adopted)"),
+            "{}",
+            run.out
+        );
     }
 
     /// #308, pinned as it is today (#309): a stick MDMA exported of Gloria before
