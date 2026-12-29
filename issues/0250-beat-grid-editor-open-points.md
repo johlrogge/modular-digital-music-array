@@ -31,6 +31,8 @@ After the release: slices 3 (structure), 4 (cues from structure, export flags), 
 Dropped: the ×2 and ÷2 buttons ("it is rare").
 Open: whether grid comparison must include absolute bar phase (asked, Ludwig, explained after 1503). Nothing else is needed (part 8: "no").
 
-Where it stands (2026-12-28): L0, L1 (loops and selection) and the L2 bar-phase report are in develop. Waiting for Joakim's hand checks of L0 and the loops on stage2, and for a bar-phase run on the JOHLYROGER stick (MDMA_TEST's export had one track); then the release, then #262 S2.
+Where it stands (2026-12-29): in develop and on stage2: the deck focus, deck steps, hot cue capitals and `ml`, the shared transport keymap, cue adoption (C4 S1 and S3, `y`/`Y`), and the phrase anchor fix (dry-run on JOHLYROGER: 151 tracks get bar 1 re-read; Gloria is not identified, #303). In review or gate: #308 (MDMA's stick lists rekordbox's beats). Next: C4 S2 (a re-import leaves adopted tracks alone). Then Joakim's hand checks, and the v0.69.0 release. Rekordbox phrase import is dropped (Ludwig 1713); user sections are #305, for v0.70.0.
+
+Release notes for v0.69.0 must say: re-export an MDMA stick made before v0.69.0 before importing it (#309).
 
 Hand check (Joakim, Ludwig 1684, 1688, 1696; 2026-12-28): hot cue slots are capitals after `m`, `'` and `d`, and `ml` likes. In the deck, back always goes to the previous bar or phrase. The deck keeps the focus across a track change (merged 48b75216). One keymap for the deck and the editor. Rekordbox's cues become the user's (C4, `docs/design/250-c4-adopt-cues.md`). Imported phrase lines are one bar late (`docs/design/250-phrase-anchor.md`). The JOHLYROGER bar-phase run found 0 of 572 same-grid tracks shifted, so grid comparison needs no bar-phase rule. All of it gates v0.69.0 (1688).
