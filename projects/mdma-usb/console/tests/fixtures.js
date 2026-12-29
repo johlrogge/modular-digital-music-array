@@ -56,6 +56,7 @@ import pagePlaylistTracks from "../../../../components/usb_protocol/tests/fixtur
 import pageOrphaned from "../../../../components/usb_protocol/tests/fixtures/page_orphaned.json" with { type: "json" };
 import pageChanges from "../../../../components/usb_protocol/tests/fixtures/page_changes.json" with { type: "json" };
 import pageChangesMetadata from "../../../../components/usb_protocol/tests/fixtures/page_changes_metadata.json" with { type: "json" };
+import pageChangesCues from "../../../../components/usb_protocol/tests/fixtures/page_changes_cues.json" with { type: "json" };
 import pageBucket from "../../../../components/usb_protocol/tests/fixtures/page_bucket.json" with { type: "json" };
 import pageUnlisted from "../../../../components/usb_protocol/tests/fixtures/page_unlisted_audio.json" with { type: "json" };
 import pagePastTheEnd from "../../../../components/usb_protocol/tests/fixtures/page_past_the_end.json" with { type: "json" };
@@ -82,6 +83,7 @@ export {
   pageOrphaned,
   pageChanges,
   pageChangesMetadata,
+  pageChangesCues,
   pageBucket,
   pageUnlisted,
   pagePastTheEnd,

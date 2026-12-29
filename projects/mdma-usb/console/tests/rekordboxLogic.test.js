@@ -39,6 +39,7 @@ import {
   pageBucket,
   pageChanges,
   pageChangesMetadata,
+  pageChangesCues,
   pageOrphaned,
   pagePastTheEnd,
   pagePlaylistTracks,
@@ -260,6 +261,10 @@ Deno.test("rows: changes old → new, with the action and a conflict's copies", 
   same(changeView(pageChanges.rows.items[0]), { who: "Artist - Title", detail: "grid: first beat 156 ms, 128.00 bpm, 4/bar → first beat 0 ms, 128.00 bpm, 4/bar" });
   same(pageChangesMetadata.rows.items.map(changeView).map((c) => c.detail), ["album artist: none → Various", "comment: Nice → none (conflict: nothing written) (2 copies disagree)"]);
   same(pageUnlisted.rows.items[0], { path: "Contents/Stray/loose.mp3", bytes: 7340032 });
+});
+
+Deno.test("rows: a track whose adopted cues the import keeps says so, not none → none", () => {
+  same(pageChangesCues.rows.items.map(changeView).map((c) => c.detail), ["cue: none → Cue Memory @1000ms", "kept MDMA's cues (adopted)"]);
 });
 
 // ---- the selection ------------------------------------------------------------------------------------
