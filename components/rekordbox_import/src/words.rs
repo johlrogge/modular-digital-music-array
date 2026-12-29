@@ -899,8 +899,13 @@ fn warning_line(warning: &Warning) -> Option<String> {
             format!("Failed to write the energy of {who}: {error}")
         }
         WarningKind::FactReadFailed { section, error } => format!(
-            "Failed to read {who} from the library: {error}; its {} was left alone",
-            section_name(*section)
+            "Failed to read {who} from the library: {error}; its {} {} left alone",
+            section_name(*section),
+            if *section == Section::Cue {
+                "were"
+            } else {
+                "was"
+            }
         ),
         // Said with the playlists.
         WarningKind::PlaylistNameChanged { .. } | WarningKind::PlaylistWriteFailed { .. } => {
@@ -939,10 +944,20 @@ fn bar_one_late(facts: Option<&rekordbox_import_report::FactTallies>) -> Option<
 }
 
 /// `3 tracks kept MDMA cues (adopted)`: the tracks whose cues the user adopted, which the import
-/// left alone (#250 C4). None when there are none.
-fn kept_adopted(tracks: usize, dry_run: bool) -> Option<String> {
+/// left alone (#250 C4), counted from the changes, each library track once. None when there are
+/// none.
+fn kept_adopted(report: &ImportReport) -> Option<String> {
+    let mut entities: Vec<&str> = report
+        .changes
+        .iter()
+        .filter(|change| change.keeps_adopted_cues())
+        .map(Change::entity)
+        .collect();
+    entities.sort_unstable();
+    entities.dedup();
+    let tracks = entities.len();
     let noun = if tracks == 1 { "track" } else { "tracks" };
-    let kept = if dry_run { "would keep" } else { "kept" };
+    let kept = if report.dry_run { "would keep" } else { "kept" };
     (tracks > 0).then(|| format!("{tracks} {noun} {kept} MDMA cues (adopted)"))
 }
 
@@ -990,7 +1005,7 @@ fn enrichment(
         .push(describe_tally("Memory cues", &facts.cues, dry_run));
     lines
         .out
-        .extend(kept_adopted(facts.cues.kept_adopted, dry_run).map(|kept| format!("    {kept}")));
+        .extend(kept_adopted(report).map(|kept| format!("    {kept}")));
     // Only an import that applied the metadata kind says anything of it.
     if facts.metadata != FactTally::default() {
         lines
@@ -1330,19 +1345,35 @@ mod tests {
     }
 
     /// #250 C4: the summary says how many tracks kept MDMA's cues because the user adopted
-    /// them, under the cue tally, and nothing when none did.
+    /// them, under the cue tally, each library track once (counted from the changes), and
+    /// nothing when none did.
     #[test]
     fn the_summary_counts_the_tracks_that_kept_mdmas_cues() {
-        let said = |kept_adopted: usize, dry_run: bool| {
-            let mut facts = rekordbox_import_report::FactTallies::default();
-            facts.cues.kept_adopted = kept_adopted;
+        let kept = |entity: &str| Change::Value {
+            track: rekordbox_import_report::TrackRef {
+                who: "A - T".into(),
+                artist: Some("A".into()),
+                title: "T".into(),
+                rekordbox_id: 1,
+                location: String::new(),
+            },
+            entity: entity.into(),
+            kind: FactKind::Cue,
+            action: ChangeAction::KeptMdma,
+            old: None,
+            new: None,
+            why: None,
+        };
+        let said = |entities: &[&str], dry_run: bool| {
             render(&ImportReport {
                 dry_run,
-                facts: Some(facts),
+                facts: Some(rekordbox_import_report::FactTallies::default()),
+                changes: entities.iter().map(|e| kept(e)).collect(),
                 ..ImportReport::default()
             })
             .out
         };
+        let two = ["sha256:aa", "sha256:bb", "sha256:aa"];
         let after_cues = |out: Vec<String>| {
             let at = out
                 .iter()
@@ -1351,14 +1382,18 @@ mod tests {
             out.get(at + 1).cloned().unwrap_or_default()
         };
         assert_eq!(
-            after_cues(said(2, false)),
+            after_cues(said(&two, false)),
             "    2 tracks kept MDMA cues (adopted)"
         );
         assert_eq!(
-            after_cues(said(2, true)),
+            after_cues(said(&two, true)),
             "    2 tracks would keep MDMA cues (adopted)"
         );
-        assert!(!said(0, false).join("\n").contains("MDMA cues"));
+        assert_eq!(
+            after_cues(said(&["sha256:aa"], false)),
+            "    1 track kept MDMA cues (adopted)"
+        );
+        assert!(!said(&[], false).join("\n").contains("MDMA cues"));
     }
 
     /// #250: the re-read says how many tracks had bar 1 re-read, and how many keep a late bar 1

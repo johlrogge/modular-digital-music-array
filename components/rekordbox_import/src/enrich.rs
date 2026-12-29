@@ -84,7 +84,6 @@ fn add_tally(
         failed,
         unknown_source,
         bar_one_late,
-        kept_adopted,
     } = *from;
     to.applied += applied;
     to.unchanged += unchanged;
@@ -93,10 +92,22 @@ fn add_tally(
     to.failed += failed;
     to.unknown_source += unknown_source;
     to.bar_one_late += bar_one_late;
-    to.kept_adopted += kept_adopted;
 }
 
 impl EnrichReport {
+    /// List `change`. A library track's adopted cues kept (#250 C4) are listed once, however
+    /// many of its copies, or batches of them, saw it adopted.
+    fn list(&mut self, change: Change) {
+        let listed = change.keeps_adopted_cues()
+            && self
+                .changes
+                .iter()
+                .any(|c| c.keeps_adopted_cues() && c.entity() == change.entity());
+        if !listed {
+            self.changes.push(change);
+        }
+    }
+
     /// Add what `other` did: the tallies sum, the changes and warnings follow. Every field is
     /// named (no `..`), so a field added to the report or its tallies does not compile until
     /// it is carried here too.
@@ -134,7 +145,9 @@ impl EnrichReport {
         to.energy.kept_local += kept_local;
         to.energy.unchanged += unchanged;
         to.energy.failed += failed;
-        self.changes.extend(changes);
+        for change in changes {
+            self.list(change);
+        }
         self.warnings.extend(warnings);
         self.grid_rows.extend(grid_rows);
         if self.transient.is_none() {
@@ -525,7 +538,8 @@ impl Enricher<'_> {
             energy.note_copies(copies.iter().map(|track| (*track, entity)));
         }
         for (at, rb_track) in copies.iter().enumerate().skip(settled) {
-            // The current facts; when they cannot be fetched everything is written.
+            // The current facts; when they cannot be fetched everything but the cues is
+            // written.
             let fetched = self.library.get_track(entity);
             let existing = fetched.as_ref().ok();
             // Copies of the track that are one grid within 2 ms: the one the library already
@@ -562,16 +576,29 @@ impl Enricher<'_> {
                     Reading::of(&self.input, existing),
                 )
             };
-            // An adopted track's cues are the user's: none of rekordbox's is restated or
-            // retracted (ADR-059 §5). The track is counted by its first copy, so once however
-            // its copies arrive.
-            let cues_kept = existing.is_some_and(cues_adopted) && self.mode.includes(Section::Cue);
-            if cues_kept && at == 0 {
-                self.keep_adopted_cues(report, entity, &group);
-            }
+            // Rekordbox's cues are restated only on a track the library gave and whose cues
+            // the user did not adopt (ADR-059 §5); else they are left alone and it is said.
+            let restate_cues = self.mode.includes(Section::Cue)
+                && match &fetched {
+                    Ok(track) if cues_adopted(track) => {
+                        self.keep_adopted_cues(report, entity, &group);
+                        false
+                    }
+                    Ok(_) => true,
+                    Err(e) => {
+                        report.warnings.push(Warning {
+                            track: Some(track_ref(rb_track)),
+                            kind: WarningKind::FactReadFailed {
+                                section: Section::Cue,
+                                error: e.to_string(),
+                            },
+                        });
+                        false
+                    }
+                };
             // Rekordbox's cues are restated once per library track, by its first fresh copy,
             // against the cues of all copies; the later copies see them as retracted.
-            if at == settled && !cues_kept {
+            if at == settled && restate_cues {
                 retired = self.retire_cues(report, entity, &group, existing, &grid_action, copies);
             }
             self.track(
@@ -579,7 +606,7 @@ impl Enricher<'_> {
                 entity,
                 existing,
                 grid_action,
-                (!cues_kept).then_some(retired.as_slice()),
+                restate_cues.then_some(retired.as_slice()),
                 &group,
                 report,
             );
@@ -600,7 +627,8 @@ impl Enricher<'_> {
     }
 
     /// The facts of one matched rekordbox track. `existing` is the library track as it is
-    /// now (none when it could not be fetched: everything is then written).
+    /// now (none when it could not be fetched: everything but the cues is then written).
+    /// `retired` is none when rekordbox's cues are not restated on the track.
     #[allow(clippy::too_many_arguments)]
     fn track(
         &self,
@@ -676,8 +704,8 @@ impl Enricher<'_> {
 
         self.beat_grid(hash, group, existing, grid_action, report);
 
-        // An adopted track's cues are left alone (none `retired`): no cue of rekordbox's is
-        // stated.
+        // Cues not restated (none `retired`: adopted, or the track unread): no cue of
+        // rekordbox's is stated.
         let Some(retired) = retired else {
             return;
         };
@@ -763,12 +791,12 @@ impl Enricher<'_> {
         stale
     }
 
-    /// Count `hash`, a library track whose cues the user adopted, as one whose cues are kept,
-    /// and list it: the import writes and retracts none of its cues (ADR-059 §5, the named
-    /// exception to ADR-063 §4.4). Once per library track; a dry run counts it the same.
+    /// List `hash`, a library track whose cues the user adopted, as one whose cues are kept:
+    /// the import writes and retracts none of its cues (ADR-059 §5, the named
+    /// exception to ADR-063 §4.4). Listed once per library track, by every batch of its copies
+    /// that sees it adopted (the report keeps one); a dry run lists it the same.
     fn keep_adopted_cues(&self, report: &mut EnrichReport, hash: &ContentHash, who: &TrackRef) {
-        report.facts.cues.kept_adopted += 1;
-        report.changes.push(Change::Value {
+        report.list(Change::Value {
             track: who.clone(),
             entity: hash.as_str().to_string(),
             kind: FactKind::Cue,
@@ -1100,7 +1128,6 @@ mod tests {
             failed: base + 4,
             unknown_source: base + 5,
             bar_one_late: base + 6,
-            kept_adopted: base + 7,
         }
     }
 
@@ -1143,7 +1170,6 @@ mod tests {
             failed: 2 * t.failed,
             unknown_source: 2 * t.unknown_source,
             bar_one_late: 2 * t.bar_one_late,
-            kept_adopted: 2 * t.kept_adopted,
         };
         assert_eq!(
             sum.facts,

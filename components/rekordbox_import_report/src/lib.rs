@@ -769,11 +769,6 @@ pub struct FactTally {
     /// them (#250, #304). Reports from before it have none.
     #[serde(default)]
     pub bar_one_late: usize,
-    /// Of cues: the tracks whose cues the user adopted (#250 C4, ADR-059 §5), whose cues the
-    /// import neither wrote nor retracted. Counted per track, not per cue, and in none of the
-    /// five counts. Reports from before it have none.
-    #[serde(default)]
-    pub kept_adopted: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1125,6 +1120,19 @@ impl Change {
             Self::Value { kind, .. } => *kind,
         }
     }
+
+    /// The library track the change is for.
+    pub fn entity(&self) -> &str {
+        match self {
+            Self::Grid { entity, .. } | Self::Value { entity, .. } => entity,
+        }
+    }
+
+    /// Is this a library track's cues left alone because the user adopted them (#250 C4): its
+    /// cues, MDMA's kept? One per library track; what the count of them is made from.
+    pub fn keeps_adopted_cues(&self) -> bool {
+        self.kind() == FactKind::Cue && self.action() == ChangeAction::KeptMdma
+    }
 }
 
 /// A rating that differs from a local energy that changed too: MDMA's is kept.
@@ -1398,8 +1406,17 @@ mod tests {
             "energy":{"applied":0,"cleared":0,"kept_local":0,"unchanged":0,"failed":0}}"#;
         let tallies: FactTallies = serde_json::from_str(old).expect("decodes");
         assert_eq!(tallies.metadata, FactTally::default());
-        assert_eq!(tallies.cues.kept_adopted, 0, "no track kept MDMA's cues");
         assert_eq!(tallies.applied(), 1);
+    }
+
+    /// A tally written while it counted the tracks that kept MDMA's cues (`kept_adopted`, now
+    /// counted from the changes, #250 C4) still reads.
+    #[test]
+    fn a_tally_with_the_kept_adopted_count_still_decodes() {
+        let old = r#"{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,
+            "unknown_source":0,"bar_one_late":0,"kept_adopted":2}"#;
+        let tally: FactTally = serde_json::from_str(old).expect("decodes");
+        assert_eq!(tally, FactTally::default());
     }
 
     #[test]
