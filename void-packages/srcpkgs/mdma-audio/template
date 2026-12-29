@@ -1,8 +1,8 @@
 # Package metadata for mdma-audio (not an xbps-src build template; see
 # void-packages/srcpkgs/beacon/template for the contract).
 pkgname=mdma-audio
-version=0.68.1
-revision=2
+version=0.69.0
+revision=1
 archs="aarch64"
 depends="pipewire wireplumber libspa-alsa alsa-pipewire"
 # Void's pipewire ships no /etc/sv/pipewire; this package does, in files/rootfs/

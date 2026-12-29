@@ -4,6 +4,47 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.69.0] — 2026-12-29
+
+### Upgrade note
+
+Use "Update all" on the node so all mdma-* packages are on 0.69.0 together: the console, gateway, library, playback and audio service use new requests (adopting cues, playing a recording on the node) and fail against an older one. Update the CLI with `mdma self-update`. **Re-export an MDMA stick made before v0.69.0 before importing it (#309):** an older MDMA stick re-imports as another grid and moves adopted cues a bar earlier. The next rekordbox stick import re-reads bar 1 from rekordbox's first beat (a dry run on a real stick counted 151 tracks). Run the dry run first, `mdma rekordbox import --dry-run <stick>`, then again without `--dry-run`.
+
+### Added
+
+- **Make rekordbox's cues yours in the editor.** While the cues shown are the import's, `y` (or the button in the editor's head) adopts them: they become your cues, on their beats. Once adopted, `Y` asks first, then goes back to rekordbox's cues. The head says whose the cues are: "cues: rekordbox's" or "cues: yours, from rekordbox · 28 Dec". Opening a track changes nothing.
+- **Re-imports keep adopted cues.** A stick or XML import leaves the cues of an adopted track alone and still updates its grid, BPM, key and tags. The summary says "N tracks kept MDMA cues (adopted)", the dry run lists each, and the Drives page reads "kept MDMA's cues (adopted)". After going back, the next import brings rekordbox's cues again.
+- **One transport keymap for the deck and the editor.** Arrows step n beats, Shift+arrows a bar and PgUp/PgDn a phrase in both; `,` and `.` change n for both. On the deck `'A`-`'H` jump to a hot cue.
+- **Loops in the editor.** `v` starts a selection on the cursor's beat; `mm` turns it into a memory loop and `mA`-`mH` into a hot loop. Loops follow their beats through grid edits, and imported rekordbox loops are drawn too. A trackpad pinch zooms the editor, and the wheel over its overview moves the cursor.
+- **Play a recording on the node.** Each recording has a Play that plays it through the node's speakers; the bar says "Playing recording · Back to <track>", and the track you were on comes back when it ends. Listen along follows a recording across its parts without a gap, and the TUI shows its title.
+- **Listen along goes from track to track without a gap:** it loads the next track in Up next during the last 20 s.
+- **A Back to start button** in every transport, the narrow player bar too.
+- The grids-only report says how many beats a stick numbers its beats apart from the shown grid, and how many of your cues that would move.
+
+### Changed
+
+- **Hot cue slots are capitals after `m`, `'` and `d`** (`mA`-`mH` set, `'A`-`'H` jump, `dA`-`dH` delete); a lower-case slot says "Hot cues are A-H". `ml` likes the editor's track.
+- Previous restarts the track after its first 3 s. The player bar has one set of controls: the transport is centred, and the speaker button never hides.
+- The beat grid editor, the deck's timeline and the Recordings page run on utsikt; the whole console does now.
+- An untitled recording is named by its date, as in the CLI and TUI.
+- **The beacon takes its data partitions from the node profiles.** It protects every partition whose label is not `boot`, `root` or `var`, binds each wipe to the drive's identity, and offers to wipe a drive the plan does not use, on its own confirmation.
+
+### Fixed
+
+- **Bar 1 is the bar of rekordbox's first beat.** Imported bars and phrases were a bar late on tracks whose first listed beat isn't beat 1; XML and stick imports agree on it, and MDMA's XML and stick exports name it the same way.
+- **MDMA's stick lists rekordbox's beats (#308):** a grid whose first downbeat is off a whole ms reads back as the same grid, and a track too short for a beat keeps its tempo.
+- The editor's view no longer jumps back to 0:00 while a preview plays without a known position, and the deck's bar and phrase steps no longer go from 0:00 when the node gives no position ("Where the track is isn't known yet").
+- The editor steps back to 0:00 past the first beat, bar or phrase.
+- **Playback reloads a track paused after mdma-audio restarts (#310)**, at its last position, instead of saying it plays. A refused Play is an error in the source's words, and the track stays paused.
+- A load or preview the audio source refuses leaves the audible track playing, and playback no longer stays stuck previewing (#293, #294). A recording whose next part can't load ends there.
+- The deck: it keeps the focus when the preview moves to another track; bar and phrase steps move on to the next or previous mark, paused or playing; a seek that never lands no longer moves later steps.
+- The console hears library events again, so the catalogue refreshes after a sync or ingest, also after a gateway restart.
+- The narrow player bar has its speaker button again, so a muted node can be unmuted (#298).
+- A key refused before the editor's timeline loads says why.
+- The reboot and missing-ffmpeg errors say their cause.
+
+---
+
 ## [0.68.1] — 2026-12-28
 
 ### Fixed
