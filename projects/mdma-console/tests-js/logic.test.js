@@ -161,6 +161,7 @@ Deno.test("mute button: named Mute, pressed while muted, the crossed speaker and
 
 Deno.test("previous: more than 3 s in goes back to the start; at 3 s or before, to the previous track", () => {
   eq(JSON.stringify([0, 2999, PREVIOUS_RESTARTS_AFTER_MS, 3001, 200000].map(previousAction)), JSON.stringify(["previous", "previous", "previous", "restart", "restart"]));
+  eq(previousAction(null), "restart"); // where it is not known yet: restarting is the harmless choice (#250)
 });
 
 Deno.test("output warning: a down output links to the speakers; offline, idle or a running output does not", () => {

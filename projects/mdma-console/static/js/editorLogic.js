@@ -23,10 +23,11 @@ import { slotIndex } from "./transportKeys.js";
 
 /**
  * Where the preview's playhead is in track `hash`: `posMs` while that track is the one previewing, else null (the
- * cursor is not a playhead: without a preview there is none).
+ * cursor is not a playhead: without a preview there is none). `posMs` is null while the node has not said where the
+ * preview is (player.js position().at): then there is no playhead either, and nothing leads the view.
  * @param {{ now?: string | null, preview?: unknown } | null | undefined} player
  * @param {string} hash
- * @param {number} posMs
+ * @param {number | null} posMs
  */
 export const playheadMs = (player, hash, posMs) => (isPreviewOf(hash, player) ? posMs : null);
 

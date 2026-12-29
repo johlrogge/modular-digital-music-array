@@ -801,6 +801,7 @@ Deno.test("playhead: the preview's position while this track is the one previewi
   eq(playheadMs(player("a", null), "a", 4200), null); // playing, not previewing
   eq(playheadMs(player("b", { back_to: null }), "a", 4200), null); // another track previews
   eq(playheadMs(null, "a", 4200), null);
+  eq(playheadMs(player("a", { back_to: null }), "a", null), null); // previewing, but the node has not said where
 });
 
 Deno.test("smoothPlayhead: the first frame is the prediction; no target draws nothing", () => {

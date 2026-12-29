@@ -89,6 +89,8 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
   let taken = false; // the key just dispatched was the editor's
   const tell: Dispatch<EdAction> = (a) => app?.dispatch(a);
   const pinchIdle = debounce(() => tell({ type: "pinchIdle" }), WHEEL_IDLE_MS);
+  /** The preview's playhead in this track: null when it is not this track's, or while the node has not said where it is. */
+  const headNow = () => playheadMs(store.player, hash, position().at);
 
   /** Mount the strip and the zoomed view on `ready`, in place of the ones shown. */
   const mountViews = (ready: Ready, view: Parameters<typeof zoomedView>[0]["view"]) => {
@@ -196,7 +198,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
       case "wake":
         frame = requestAnimationFrame((t) => {
           frame = 0;
-          act({ type: "frame", t, target: playheadMs(store.player, hash, position().pos), paused: playerOf(hash).paused });
+          act({ type: "frame", t, target: headNow(), paused: playerOf(hash).paused });
         });
         return;
       case "close":
@@ -221,7 +223,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
     tell({ type: "pinch", deltaY: e.deltaY, deltaMode: e.deltaMode, widthPx: host.clientWidth });
   };
 
-  const stopProgress = onProgress(() => tell({ type: "progress", target: playheadMs(store.player, hash, position().pos) }));
+  const stopProgress = onProgress(() => tell({ type: "progress", target: headNow() }));
   const stopPlayer = on("player", () => tell({ type: "player", player: playerOf(hash) }));
   const prior = $$(BEHIND).map((n: HTMLElement) => [n, n.inert] as const); // put back exactly: something may have been inert already
   for (const [n] of prior) n.inert = true;

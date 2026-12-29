@@ -440,6 +440,14 @@ Deno.test("Previous in the first 3 s seeks nothing and says the previous track i
   assertEquals([seeks, toastSays()], [[], "No previous track yet: playback can't go back a track"]);
 });
 
+Deno.test("Previous before the node has said where the track is restarts it: no position is not the first 3 s (#250)", () => {
+  // A track just loaded, or one with no output to play it (stage2 without speakers): no position has come.
+  const fresh = "sha256:" + "f".repeat(64);
+  given({ now: fresh, position_ms: undefined });
+  prev(400)[0]!.click();
+  assertEquals([seeks, toastSays()], [[{ to_ms: 0, placement: "free", hash: fresh }], ""]);
+});
+
 Deno.test("with nothing playing Previous is disabled and sends nothing", () => {
   given({ state: "idle", now: null, queue: [A] });
   const button = prev(400)[0]!;

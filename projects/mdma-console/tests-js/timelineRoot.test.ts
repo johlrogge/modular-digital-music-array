@@ -192,6 +192,7 @@ Deno.test("a pin seeks exactly to its hot cue, naming the track", async () => {
 
 Deno.test("a step whose seek the node refused leaves no cursor: the next step goes from the playhead", async () => {
   const d = await deck(TRACK_A);
+  core.handleServerEvent({ type: "PositionUpdate", hash: A, position_ms: 0, duration_ms: 240_000 }); // the playhead the steps go from once no cursor holds
   const kept = node.answers[SEEK]!;
   try {
     node.answers[SEEK] = { status: 409, body: { error: "Not now" } };
@@ -209,6 +210,7 @@ Deno.test("a step whose seek the node refused leaves no cursor: the next step go
 
 Deno.test("a step's seek that another seek stood in for leaves no cursor; one still out keeps it", async () => {
   const d = await deck(TRACK_A);
+  core.handleServerEvent({ type: "PositionUpdate", hash: A, position_ms: 0, duration_ms: 240_000 }); // the playhead the steps go from once no cursor holds
   HELD.push(SEEK);
   try {
     doc.press("PageDown"); // sent, and held: the cursor is on 16 s

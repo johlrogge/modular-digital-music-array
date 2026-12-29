@@ -26,9 +26,6 @@ let clock = nodeClock();
 
 const nowMs = () => performance.now();
 
-function localPosition() {
-  return clockMs(clock, nowMs()) ?? 0;
-}
 
 function currentTrack() {
   const p = store.player;
@@ -220,12 +217,19 @@ function flipShown(mark = LIKED) {
   if (shown) actions.flip(shown.track.hash, trackTitle(shown.track), shown.marks, mark);
 }
 
-/** Where the audible track is by the local clock, and how long it is, in ms (0 when idle or unknown). */
+/**
+ * Where the audible track is by the local clock, and how long it is, in ms. `at` is null when idle or while the node
+ * has not said where it is (a track just loaded, or no output to play it): nothing to follow or step from then. `pos`
+ * is `at`, or 0, only for drawing (a bar drawn from the start); `dur` is 0 when unknown.
+ * @returns {{ idle: boolean, dur: number, at: number | null, pos: number }}
+ */
 export function position() {
   const p = store.player;
   const dur = durationMs();
   const idle = isIdle(p) || !p.now;
-  return { idle, dur, pos: idle ? 0 : Math.min(Math.max(0, localPosition()), dur || Infinity) };
+  const ms = idle ? null : clockMs(clock, nowMs());
+  const at = ms === null ? null : Math.min(Math.max(0, ms), dur || Infinity);
+  return { idle, dur, at, pos: at ?? 0 };
 }
 
 // Drawn alongside the bar's progress, so the workbench's timeline runs on the same clock.
@@ -265,12 +269,12 @@ const online = async (send) => {
 };
 
 /**
- * Previous (#300): more than 3 s into what is audible, back to exactly 0:00 (not the nearest beat).
+ * Previous (#300): more than 3 s into what is audible, or before the node has said where it is, back to exactly 0:00 (not the nearest beat).
  * Within them the track before it, which playback cannot go to yet (no command for it), so the toast
  * says so and nothing else happens.
  */
 function previous() {
-  if (previousAction(position().pos) === "restart") return online(() => seekTo(0));
+  if (previousAction(position().at) === "restart") return online(() => seekTo(0));
   toast("No previous track yet: playback can't go back a track");
 }
 

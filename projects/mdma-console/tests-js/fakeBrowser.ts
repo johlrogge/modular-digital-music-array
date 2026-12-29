@@ -270,7 +270,7 @@ export class Browser extends FakeDocument {
   /** The root element: its font size is a browser's default, 16px, unless a test says otherwise (a larger text size). */
   readonly documentElement: El = Object.assign(new El(this, "html"), { computedStyle: { display: "block", visibility: "visible", fontSize: "16px" } });
   /** What the page asked requestAnimationFrame for; utsikt's own `frame` and `tick` (autoscroll) are dom.ts's. */
-  readonly animations: (() => void)[] = [];
+  readonly animations: ((t: number) => void)[] = [];
   readonly watchers = new Set<() => void>();
   /** The observers told of changes as they happen (`{ mutations: "recorded" }`): each node it watches, and what to tell. */
   readonly recorders = new Set<{ target: FakeElement; changed: (node: FakeElement) => void }>();
@@ -335,7 +335,8 @@ export class Browser extends FakeDocument {
   }
   /** Runs the animation frames asked for until now: one frame of the page's. */
   step(): void {
-    this.animations.splice(0).forEach((f) => f());
+    const t = performance.now(); // as a browser, the frame's time: the page's clock
+    this.animations.splice(0).forEach((f) => f(t));
   }
   /** Tells the page watchers that the page changed, then runs the frames. */
   mutated(): void {
@@ -410,7 +411,7 @@ export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } 
   g.document = doc;
   g.Node = FakeNodeClass;
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
-  g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
+  g.requestAnimationFrame = (f: (t: number) => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};
   g.getComputedStyle = (e: El) => Object.assign(Object.create(e.computedStyle), { getPropertyValue: (name: string) => inherited(e, name) });
   g.setTimeout = () => 0;
