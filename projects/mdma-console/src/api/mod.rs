@@ -635,13 +635,15 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::NotRekordbox
             | ProtocolError::NotAdopted
             | ProtocolError::WouldCross
-            | ProtocolError::NoPhraseEnd,
+            | ProtocolError::NoNextStart
+            | ProtocolError::NoPhrase
+            | ProtocolError::NoLength,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }
-            | ProtocolError::GridChanged { .. }
-            | ProtocolError::CueChanged { .. }
-            | ProtocolError::SectionsChanged { .. }
+            | ProtocolError::GridChanged(_)
+            | ProtocolError::CueChanged(_)
+            | ProtocolError::SectionsChanged(_)
             | ProtocolError::FactKindTooNew { .. }
             | ProtocolError::UnknownFactKind { .. }
             | ProtocolError::TrackNotBinned { .. }

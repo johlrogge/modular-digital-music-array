@@ -10,13 +10,13 @@ use library_ipc_client::{
     interpret_playlist_entries, interpret_recording, interpret_recordings,
     interpret_tracks_resolved, resolve_full_hashes, ArchiveEmptyReport, ArchiveListing,
     BeatGridInfo, CanonicalHash, ClientError, ContentHash, CoverSweepReport, CueEdit, CueInfo,
-    CueOwner, DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity,
-    FileMatch, GridBy, GridStep, IdentityBackfillScope, IdentityBackfillStart,
-    IdentityBackfillStatus, IdentityPriority, InboxPath, IngestAllItem, IngestResult,
-    IngestSettings, IngestSource, LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark,
-    MarkFilter, MarkWrite, MusicValue, OpaqueValue, OrphanInfo, PhraseStarts, PlaylistEntry,
-    PlaylistName, ProtocolError, RecordingId, RecordingInfo, ResolveError, SectionEdit,
-    ServiceFactList, ServiceKey, ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    DedupApplyReport, DedupScanReport, EnergyLevel, FactSource, FactType, FileIdentity, FileMatch,
+    GridStep, IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus,
+    IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSettings, IngestSource,
+    LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
+    MusicValue, OpaqueValue, OrphanInfo, PhraseStarts, PlaylistEntry, PlaylistName, ProtocolError,
+    RecordingId, RecordingInfo, ResolveError, SectionEdit, ServiceFactList, ServiceKey,
+    ServiceStatus, TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -937,18 +937,10 @@ fn interpret_track_unmarked(response: LibraryResponse) -> Result<Unmark, ClientE
     }
 }
 
-/// The grid a `SetUserGrid` leaves showing, who it is by, and the cues as they show with it
-/// (they follow their beats, ADR-059 §3).
-#[derive(Debug, Clone, PartialEq)]
-pub struct UserGrid {
-    pub shown: Option<BeatGridInfo>,
-    pub by: Option<GridBy>,
-    pub cues: Vec<CueInfo>,
-    /// Whose the cues are (#250 C4); none from a library that predates it.
-    pub cue_owner: Option<CueOwner>,
-    /// Where the user's phrases start (#305); none from a library that predates them.
-    pub sections: PhraseStarts,
-}
+/// What a user edit leaves showing (the grid, who it is by, the cues as they show with it, whose
+/// they are and the phrase starts; ADR-059 §3): the one `ShownNow`, as a refusal of a stale
+/// write carries it too.
+pub type UserGrid = library_ipc_client::ShownNow;
 
 fn interpret_user_grid_set(response: LibraryResponse) -> Result<UserGrid, ClientError> {
     match response {
@@ -1028,6 +1020,7 @@ fn interpret_orphans_list(response: LibraryResponse) -> Result<Vec<OrphanInfo>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use library_ipc_client::CueOwner;
 
     #[test]
     fn content_to_hashes_parses_one_per_line() {
@@ -1173,7 +1166,7 @@ mod tests {
             by: None,
             cues: vec![],
             cue_owner: Some(CueOwner::Imported),
-            sections: PhraseStarts::default(),
+            sections: None,
         });
         assert_eq!(
             got.unwrap(),
@@ -1182,18 +1175,20 @@ mod tests {
                 by: None,
                 cues: vec![],
                 cue_owner: Some(CueOwner::Imported),
-                sections: PhraseStarts::default(),
+                sections: None,
             }
         );
         assert!(matches!(
-            interpret_user_grid_set(LibraryResponse::Error(ProtocolError::GridChanged {
-                shown: None,
-                by: None,
-                cues: vec![],
-                cue_owner: None,
-                sections: PhraseStarts::default(),
-            })),
-            Err(ClientError::Protocol(ProtocolError::GridChanged { .. }))
+            interpret_user_grid_set(LibraryResponse::Error(ProtocolError::GridChanged(
+                Box::new(library_ipc_client::ShownNow {
+                    shown: None,
+                    by: None,
+                    cues: vec![],
+                    cue_owner: None,
+                    sections: None,
+                })
+            ))),
+            Err(ClientError::Protocol(ProtocolError::GridChanged(_)))
         ));
         let err = interpret_user_grid_set(LibraryResponse::Pong).unwrap_err();
         assert!(err.to_string().contains("SetUserGrid"), "{err}");

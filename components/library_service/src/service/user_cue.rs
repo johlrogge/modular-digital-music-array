@@ -10,7 +10,7 @@
 //! one state of the editor history.
 
 use super::*;
-use library_projection::ShownGrid;
+use library_projection::ShownNow;
 
 impl LibraryService {
     /// Edit the user's cues on the beat nearest `position_ms`, if `seen` is the cues shown now.
@@ -21,7 +21,7 @@ impl LibraryService {
         edit: library_ipc_protocol::CueEdit,
         position_ms: u32,
         seen: Vec<library_ipc_protocol::CueInfo>,
-    ) -> Result<ShownGrid, ProtocolError> {
+    ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_user_cue(edit, position_ms, seen))
     }
 
@@ -31,7 +31,7 @@ impl LibraryService {
         &self,
         hash: &ContentHash,
         seen: Vec<library_ipc_protocol::CueInfo>,
-    ) -> Result<ShownGrid, ProtocolError> {
+    ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_cue_adoption(seen, chrono::Utc::now()))
     }
 
@@ -41,7 +41,7 @@ impl LibraryService {
         &self,
         hash: &ContentHash,
         seen: Vec<library_ipc_protocol::CueInfo>,
-    ) -> Result<ShownGrid, ProtocolError> {
+    ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_cue_revert(seen))
     }
 }

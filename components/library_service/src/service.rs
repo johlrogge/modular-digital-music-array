@@ -8382,7 +8382,7 @@ mod tests {
         });
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+            LibraryResponse::Error(ProtocolError::CueChanged(_))
         ));
         assert_eq!(
             owner(&service),
@@ -8493,8 +8493,8 @@ mod tests {
         let stale = set_user_cue(&service, &hash, 0, beat(7), vec![rekordbox_a]);
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
-                if cues == vec![hot_cue_info(beat(5), 0)]
+            LibraryResponse::Error(ProtocolError::CueChanged(now))
+                if now.cues == vec![hot_cue_info(beat(5), 0)]
         ));
 
         // Replaced, not added: still one cue in the slot, on the new beat.
@@ -8561,8 +8561,8 @@ mod tests {
         });
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
-                if cues == vec![memory(beat(3))]
+            LibraryResponse::Error(ProtocolError::CueChanged(now))
+                if now.cues == vec![memory(beat(3))]
         ));
         let deleted = edit_user_cues(&service, &hash, DELETE, beat(3));
         assert!(matches!(
@@ -8643,14 +8643,15 @@ mod tests {
         let stale = set_user_grid(&service, &hash, Some(bar_grid(5)), Some(bar_grid(99)));
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), by: Some(crate::ipc::GridBy::Rekordbox), .. })
-                if g.first_beat_ms == 100
+            LibraryResponse::Error(ProtocolError::GridChanged(now))
+                if now.shown.is_some_and(|g| g.first_beat_ms == 100)
+                    && now.by == Some(crate::ipc::GridBy::Rekordbox)
         ));
         // Expecting no grid when there is one is as stale.
         let none = set_user_grid(&service, &hash, Some(bar_grid(5)), None);
         assert!(matches!(
             none,
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
         assert_eq!(shown_grid(&service, &hash).0, Some(100));
     }
@@ -8731,10 +8732,10 @@ mod tests {
         })
     }
 
-    /// #305 through the real write path: a push of a phrase's end writes the user's sections,
-    /// a reload of the log shows them, `u` takes them back, and a stale request writes nothing.
+    /// #305 through the real write path: a placed start and a push write the user's sections, a
+    /// reload of the log shows them, `u` takes the push back, and a stale request writes nothing.
     #[test]
-    fn a_push_of_a_phrase_end_is_written_shown_after_a_reload_and_undone() {
+    fn placed_and_pushed_phrases_are_written_shown_after_a_reload_and_undone() {
         let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
         let hash = track_with_rekordbox_grid(&service, "sections_g", 0);
         let response = service.handle_request(LibraryRequest::WriteFact {
@@ -8744,27 +8745,44 @@ mod tests {
             layer: LayerName::Library,
         });
         assert!(matches!(response, LibraryResponse::FactWritten));
-        let tail = |bars: i32, sections: crate::ipc::PhraseStarts| {
+        let edit = |edit, sections: &[i32]| {
             service.handle_request(LibraryRequest::EditSections {
                 hash: hash.clone(),
-                // 128 BPM: beat 10 is at 4 688 ms, in the phrase from beat 0 to beat 64.
-                edit: crate::ipc::SectionEdit::Tail {
+                edit,
+                expect: Some(bar_grid(0)),
+                sections: sections.iter().copied().collect(),
+            })
+        };
+        let starts = |response: &LibraryResponse| match response {
+            LibraryResponse::UserGridSet {
+                sections: Some(s), ..
+            } => s.starts().iter().collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        // 128 BPM: a beat is 468.75 ms; beat 82 (38 438 ms) is in the bar from 80.
+        let placed = edit(
+            crate::ipc::SectionEdit::Place {
+                position_ms: 38_438,
+                kind: crate::ipc::SectionKind::Drop,
+            },
+            &[],
+        );
+        assert_eq!(starts(&placed), vec![80]);
+        // From beat 10 (4 688 ms), `4>` moves it to 96.
+        let tail = |bars, sections: &[i32]| {
+            edit(
+                crate::ipc::SectionEdit::Tail {
                     position_ms: 4_688,
                     bars: std::num::NonZeroI32::new(bars).unwrap(),
                 },
-                expect: Some(bar_grid(0)),
                 sections,
-            })
+            )
         };
-        let pushed = tail(4, Default::default());
-        assert!(
-            matches!(&pushed, LibraryResponse::UserGridSet { sections, .. } if sections.iter().eq([80])),
-            "{pushed:?}"
-        );
+        assert_eq!(starts(&tail(4, &[80])), vec![96]);
         // Stale starts: refused, nothing written.
         assert!(matches!(
-            tail(1, Default::default()),
-            LibraryResponse::Error(ProtocolError::SectionsChanged { .. })
+            tail(1, &[80]),
+            LibraryResponse::Error(ProtocolError::SectionsChanged(_))
         ));
         let reloaded = restart_service(&addrs);
         let LibraryResponse::Track(track) =
@@ -8772,18 +8790,18 @@ mod tests {
         else {
             panic!("no track");
         };
-        assert!(track.sections.iter().eq([80]), "{:?}", track.sections);
+        assert_eq!(
+            serde_json::to_string(&track.sections).unwrap(),
+            r#"[{"beat":96,"kind":"drop"}]"#
+        );
         let undone = service.handle_request(LibraryRequest::StepUserGrid {
             hash: hash.clone(),
             step: crate::ipc::GridStep::Undo,
             expect: Some(bar_grid(0)),
             seen: vec![],
-            sections: [80].into_iter().collect(),
+            sections: [96].into_iter().collect(),
         });
-        assert!(
-            matches!(&undone, LibraryResponse::UserGridSet { sections, .. } if sections.is_empty()),
-            "{undone:?}"
-        );
+        assert_eq!(starts(&undone), vec![80]);
     }
 
     /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and
@@ -8819,7 +8837,7 @@ mod tests {
         assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
         assert!(matches!(
             step_user_grid(&service, &hash, Redo, Some(bar_grid(5))),
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
 
         set_user_grid(&service, &hash, Some(bar_grid(110)), Some(bar_grid(101)));
@@ -9069,8 +9087,8 @@ mod tests {
             assert!(
                 matches!(
                     &refused,
-                    LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
-                        if *cues == vec![hot_cue_info(beat(5), 0)]
+                    LibraryResponse::Error(ProtocolError::CueChanged(now))
+                        if now.cues == vec![hot_cue_info(beat(5), 0)]
                 ),
                 "{step:?}: {refused:?}"
             );
@@ -9079,7 +9097,7 @@ mod tests {
         let both = step_user_grid_seeing(&service, &hash, Undo, Some(bar_grid(5)), vec![]);
         assert!(matches!(
             both,
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
         assert_eq!(owned_stream(&addrs).0.len(), before);
     }

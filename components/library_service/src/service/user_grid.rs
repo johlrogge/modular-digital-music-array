@@ -12,7 +12,7 @@
 
 use super::*;
 use library_ipc_protocol::GridStep;
-use library_projection::{IndexedTrackInfo, ShownGrid, UserEdit};
+use library_projection::{IndexedTrackInfo, ShownNow, UserEdit};
 use music_facts::BeatGrid;
 
 impl LibraryService {
@@ -23,7 +23,7 @@ impl LibraryService {
         hash: &ContentHash,
         grid: Option<BeatGrid>,
         expect: Option<BeatGrid>,
-    ) -> Result<ShownGrid, ProtocolError> {
+    ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_user_grid(grid, expect))
     }
 
@@ -36,13 +36,13 @@ impl LibraryService {
         expect: Option<BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
         sections: &library_ipc_protocol::PhraseStarts,
-    ) -> Result<ShownGrid, ProtocolError> {
+    ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| {
             t.plan_grid_step(step, expect, seen, sections, chrono::Utc::now())
         })
     }
 
-    /// Edit the user's phrase sections (#305): the projection's plan (`plan_section_tail`),
+    /// Edit the user's phrase sections (#305): the projection's plan (`plan_sections`),
     /// written as any edit is.
     pub(super) fn edit_sections(
         &self,
@@ -50,11 +50,8 @@ impl LibraryService {
         edit: library_ipc_protocol::SectionEdit,
         expect: Option<BeatGrid>,
         sections: &library_ipc_protocol::PhraseStarts,
-    ) -> Result<ShownGrid, ProtocolError> {
-        let library_ipc_protocol::SectionEdit::Tail { position_ms, bars } = edit;
-        self.write_user_edit(hash, |t| {
-            t.plan_section_tail(position_ms, bars, expect, sections)
-        })
+    ) -> Result<ShownNow, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_sections(edit, expect, sections))
     }
 
     /// Write what `plan` decides for the track (a grid edit, a revert, a history step, or a hot
@@ -65,7 +62,7 @@ impl LibraryService {
         &self,
         hash: &ContentHash,
         plan: impl FnOnce(&IndexedTrackInfo) -> Result<UserEdit, ProtocolError>,
-    ) -> Result<ShownGrid, ProtocolError> {
+    ) -> Result<ShownNow, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
         // The compare-and-set covers writers that go through this library's IPC loop (which is
         // single-threaded, so nothing of theirs lands between this plan and the batch); a

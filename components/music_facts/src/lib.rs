@@ -19,7 +19,7 @@ pub use open::{
     OpenMusicValue, UnknownKind,
 };
 pub use primitives::*;
-pub use sections::{Section, Sections, SectionsError};
+pub use sections::{Section, SectionKind, Sections, SectionsError};
 pub use service::{
     OpaqueValue, OpaqueValueError, OpaqueValueTooLarge, ServiceKey, ServiceKeyError, ServiceValue,
 };

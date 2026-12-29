@@ -147,7 +147,7 @@ pub fn track_info(t: &IndexedTrackInfo, covers: &AlbumCovers) -> TrackInfo {
         rekordbox_cues: t.claimed_cues_of(&library_ipc_protocol::rekordbox_source("")),
         user_cues_on_beat: Some(t.user_cues_on_beat()),
         cue_owner: Some(t.cue_owner()),
-        sections: t.phrase_starts(),
+        sections: t.sections.clone(),
         role: t.role,
         energy: t.energy,
         genre: t.genre.clone(),

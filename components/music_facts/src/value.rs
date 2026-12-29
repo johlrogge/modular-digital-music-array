@@ -1277,7 +1277,7 @@ mod tests {
                 offset_ms: 0,
                 loop_end_offset_ms: 0,
             },
-            MusicValue::Sections(serde_json::from_str(r#"[{"beat":272}]"#).unwrap()),
+            MusicValue::Sections(serde_json::from_str(r#"[{"beat":272,"kind":"drop"}]"#).unwrap()),
             MusicValue::Isrc(Isrc::new("x")),
             MusicValue::Label("l".into()),
             MusicValue::RecordingYear(Year::new(2020)),
@@ -1791,7 +1791,8 @@ mod tests {
     /// list is no `Sections` fact.
     #[test]
     fn sections_roundtrip_and_a_bad_list_is_no_fact() {
-        let line = r#"{"t":"Sections","v":[{"beat":272},{"beat":336}]}"#;
+        let line =
+            r#"{"t":"Sections","v":[{"beat":272,"kind":"drop"},{"beat":336,"kind":"drop"}]}"#;
         let v: MusicValue = serde_json::from_str(line).unwrap();
         let MusicValue::Sections(sections) = &v else {
             panic!("not sections: {v:?}");
@@ -1799,13 +1800,16 @@ mod tests {
         assert_eq!(sections.starts().iter().collect::<Vec<_>>(), vec![272, 336]);
         assert_eq!(serde_json::to_string(&v).unwrap(), line);
         assert_eq!(v.display_name(), "Sections");
-        assert_eq!(v.to_string(), "Sections on beats 272, 336");
+        assert_eq!(
+            v.to_string(),
+            "Sections: drop on beat 272, drop on beat 336"
+        );
         assert_eq!("sections".parse::<FactKind>().unwrap(), v.kind());
         assert_fact_value_format!(v);
         for bad in [
             r#"{"t":"Sections","v":[]}"#,
-            r#"{"t":"Sections","v":[{"beat":272},{"beat":272}]}"#,
-            r#"{"t":"Sections","v":[{"beat":336},{"beat":272}]}"#,
+            r#"{"t":"Sections","v":[{"beat":272,"kind":"drop"},{"beat":272,"kind":"drop"}]}"#,
+            r#"{"t":"Sections","v":[{"beat":336,"kind":"drop"},{"beat":272,"kind":"drop"}]}"#,
         ] {
             assert!(
                 serde_json::from_str::<MusicValue>(bad).is_err(),

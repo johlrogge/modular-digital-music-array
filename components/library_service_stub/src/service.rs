@@ -1299,7 +1299,7 @@ impl LibraryService {
         hash: &ContentHash,
         grid: Option<music_facts::BeatGrid>,
         expect: Option<music_facts::BeatGrid>,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_user_grid(grid, expect))
     }
 
@@ -1312,25 +1312,22 @@ impl LibraryService {
         expect: Option<music_facts::BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
         sections: &library_ipc_protocol::PhraseStarts,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| {
             t.plan_grid_step(step, expect, seen, sections, chrono::Utc::now())
         })
     }
 
     /// The user's edit of their phrase sections (#305): the projection's plan
-    /// (`plan_section_tail`), written like any edit.
+    /// (`plan_sections`), written like any edit.
     fn edit_sections(
         &self,
         hash: &ContentHash,
         edit: library_ipc_protocol::SectionEdit,
         expect: Option<music_facts::BeatGrid>,
         sections: &library_ipc_protocol::PhraseStarts,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
-        let library_ipc_protocol::SectionEdit::Tail { position_ms, bars } = edit;
-        self.write_user_edit(hash, |t| {
-            t.plan_section_tail(position_ms, bars, expect, sections)
-        })
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
+        self.write_user_edit(hash, |t| t.plan_sections(edit, expect, sections))
     }
 
     /// The user's cue edit (a hot or memory cue, or a delete) on a beat: the projection's plan
@@ -1341,7 +1338,7 @@ impl LibraryService {
         edit: library_ipc_protocol::CueEdit,
         position_ms: u32,
         seen: Vec<library_ipc_protocol::CueInfo>,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_user_cue(edit, position_ms, seen))
     }
 
@@ -1351,7 +1348,7 @@ impl LibraryService {
         &self,
         hash: &ContentHash,
         seen: Vec<library_ipc_protocol::CueInfo>,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_cue_adoption(seen, chrono::Utc::now()))
     }
 
@@ -1361,7 +1358,7 @@ impl LibraryService {
         &self,
         hash: &ContentHash,
         seen: Vec<library_ipc_protocol::CueInfo>,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_cue_revert(seen))
     }
 
@@ -1371,7 +1368,7 @@ impl LibraryService {
         &self,
         hash: &ContentHash,
         plan: impl FnOnce(&IndexedTrackInfo) -> Result<library_projection::UserEdit, ProtocolError>,
-    ) -> Result<library_projection::ShownGrid, ProtocolError> {
+    ) -> Result<library_projection::ShownNow, ProtocolError> {
         let full_hash = self.resolve_hash(hash)?;
         let library_projection::UserEdit {
             assert,
@@ -2813,7 +2810,7 @@ mod tests {
         assert_eq!(cues(set(4_100, vec![hot(3_100, 0)])), vec![hot(4_100, 0)]);
         assert!(matches!(
             set(5_100, vec![]),
-            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+            LibraryResponse::Error(ProtocolError::CueChanged(_))
         ));
         // A memory cue and a delete go the same way.
         let memory = library_ipc_protocol::CueInfo {
@@ -2834,7 +2831,7 @@ mod tests {
         );
         assert!(matches!(
             edit(del, 4_100, vec![]),
-            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+            LibraryResponse::Error(ProtocolError::CueChanged(_))
         ));
         // Put the hot cue back, and delete the memory cue: the hot cue alone follows its beat.
         assert_eq!(cues(set(4_100, vec![memory.clone()])).len(), 2);
@@ -2912,7 +2909,7 @@ mod tests {
                 hash: hash(),
                 seen: vec![],
             }),
-            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+            LibraryResponse::Error(ProtocolError::CueChanged(_))
         ));
         let (cues, owner) = answer(svc.handle_request(LibraryRequest::RevertCues {
             hash: hash(),
@@ -2935,8 +2932,8 @@ mod tests {
         let stale = set_user_grid(&svc, GRID_TRACK, Some(grid_at(5)), Some(grid_at(99)));
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), .. })
-                if g.first_beat_ms == 100
+            LibraryResponse::Error(ProtocolError::GridChanged(now))
+                if now.shown.is_some_and(|g| g.first_beat_ms == 100)
         ));
         let track = svc.get_track(&ContentHash::new(GRID_TRACK)).unwrap();
         assert_eq!(track.beat_grid.map(|g| g.first_beat_ms), Some(100));
@@ -3010,7 +3007,7 @@ mod tests {
         assert_eq!(shown_by(redone), (Some(101), Some(GridBy::User)));
         assert!(matches!(
             step_user_grid(&svc, Redo, Some(grid_at(5))),
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
         set_user_grid(&svc, GRID_TRACK, Some(grid_at(110)), Some(grid_at(101)));
         assert!(matches!(

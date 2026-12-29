@@ -626,7 +626,8 @@ fn a_user_cue_of_the_loser_is_not_carried_to_a_survivor_with_another_grid() {
 #[test]
 fn the_losers_phrase_starts_are_not_carried_to_the_survivor() {
     let (service, _d, _acid) = make_empty_service();
-    let sections = MusicValue::Sections(serde_json::from_str(r#"[{"beat":272}]"#).unwrap());
+    let sections =
+        MusicValue::Sections(serde_json::from_str(r#"[{"beat":272,"kind":"drop"}]"#).unwrap());
     seed(
         &service,
         "old",

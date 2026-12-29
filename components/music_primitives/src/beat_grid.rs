@@ -154,6 +154,15 @@ impl BeatGrid {
         self.with_beat_one(clamp_index(i64::from(self.beat_one) + shift))
     }
 
+    /// The first beat of the bar that holds lattice index `k`, counted from beat 1: where a
+    /// phrase start placed in that bar sits (#305).
+    // newtype: lattice indices, as beat_ms() takes them
+    pub fn bar_of(&self, k: i64) -> i64 {
+        let bar = i64::from(self.beats_per_bar.get());
+        let one = i64::from(self.beat_one);
+        one + (k - one).div_euclid(bar) * bar
+    }
+
     /// Phrase start here (ADR-059 §4): beat 1 is lattice index `k`. No beat moves.
     pub fn with_phrase_start_at(&self, k: i64) -> Self {
         self.with_beat_one(clamp_index(k))
@@ -431,10 +440,10 @@ impl BeatGrid {
         self.lines(duration_ms, NonZeroU32::from(self.beats_per_bar))
     }
 
-    /// The phrase lines within `0..=duration_ms` (#305, the rule is in `phrasing`'s docs): every
-    /// `phrasing.size` bars from beat 1 up to the first of the user's starts, then from each
-    /// start up to the next, a line before a start kept only if a whole phrase fits before it.
-    /// Without starts, every `phrasing.size` bars from beat 1.
+    /// The phrase guides within `0..=duration_ms` (#305, `phrasing`'s docs): every
+    /// `phrasing.size` bars from bar 1 up to the first of the user's starts, then one at each
+    /// start and every `phrasing.size` bars from it up to the next. Without starts, every
+    /// `phrasing.size` bars from bar 1, as always.
     pub fn phrases(&self, duration_ms: u64, phrasing: &Phrasing) -> Vec<u64> {
         self.phrase_beats(duration_ms, phrasing)
             .into_iter()
@@ -448,8 +457,8 @@ impl BeatGrid {
         let every = i64::from(self.beats_per_bar.get()) * i64::from(phrasing.size.get().get());
         let in_track = self.first_beat_in_track();
         let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
-        // Each segment counts from its origin and runs up to the next start: beat 1's from the
-        // start of the track, then each start's from itself.
+        // Before the first start, guides every phrase from bar 1 (from the start of the track);
+        // then one at each start and every phrase from it, up to the next start.
         let starts: Vec<i64> = phrasing.starts.iter().map(i64::from).collect();
         let origins = std::iter::once((i64::from(self.beat_one), in_track))
             .chain(starts.iter().map(|&s| (s, s)));
@@ -465,11 +474,7 @@ impl BeatGrid {
                     .saturating_mul(every),
             );
             while until.is_none_or(|u| n < u) && self.beat_ms(n) <= end {
-                // The segment's start is a line; any other only if a whole phrase fits before
-                // the next start (a shorter remainder joins the phrase before it).
-                if n == origin || until.is_none_or(|u| n.saturating_add(every) <= u) {
-                    beats.push(n);
-                }
+                beats.push(n);
                 let next = n.saturating_add(every);
                 if next == n {
                     break;
@@ -777,6 +782,26 @@ mod tests {
     fn bars_include_the_ones_before_a_late_anchor() {
         let g = grid(2_500, 120, 4);
         assert_eq!(g.bars(5_000), vec![500, 2_500, 4_500]);
+    }
+
+    /// #305: a start is placed on the first beat of the bar that holds the cursor.
+    #[test]
+    fn the_bar_of_a_beat_starts_on_its_first_beat_counted_from_beat_one() {
+        let g = grid_120();
+        assert_eq!(
+            (g.bar_of(0), g.bar_of(3), g.bar_of(4), g.bar_of(-1)),
+            (0, 0, 4, -4)
+        );
+        let late = g.with_beat_one(2);
+        assert_eq!(
+            (
+                late.bar_of(1),
+                late.bar_of(2),
+                late.bar_of(5),
+                late.bar_of(6)
+            ),
+            (-2, 2, 2, 6)
+        );
     }
 
     #[test]
