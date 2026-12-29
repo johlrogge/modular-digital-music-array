@@ -463,8 +463,8 @@ impl BeatGrid {
     }
 
     /// The first bar start at or after 0 ms (see `music_primitives::BeatGrid::first_bar_start_ms`):
-    /// the one rule every export (XML, PQTZ) writes by (ADR-059 §8). A grid of zero beats per
-    /// bar (no lattice) is at its anchor, floored at 0.
+    /// the first downbeat a format lists, as a row shows it. A grid of zero beats per bar (no
+    /// lattice) is at its anchor, floored at 0.
     pub fn first_bar_start_ms(&self) -> u32 {
         self.grid().map_or_else(
             || u32::try_from(self.first_beat_ms.max(0)).unwrap_or(0),

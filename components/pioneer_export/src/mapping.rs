@@ -1,8 +1,8 @@
 //! MDMA's track to cdj-media's `NewTrack` (ADR-045 item 3). Pure: the written file's audio
 //! properties come in as an [`AiffAudio`].
 
-use cdj_media::anlz::{CueSpan, HotCueSlot};
-use cdj_media::encoding::{Bpm, Millis};
+use cdj_media::anlz::{Beat, BeatGrid, CueSpan, HotCueSlot};
+use cdj_media::encoding::{BeatInBar, Bpm, Millis};
 use cdj_media::export::{AudioFormat, ExportDate, Grid, NewTrack, Waveform};
 use library_ipc_protocol::{BeatGridInfo, CueInfo, CueKind};
 use rekordbox_roundtrip::Stars;
@@ -49,7 +49,7 @@ pub fn map_track(
         u32::try_from(audio.file_size).map_err(|_| SkipReason::TooLarge(audio.file_size))?;
     let duration_ms = u32::try_from(audio.duration_ms())
         .map_err(|_| SkipReason::Refused("the track is too long".into()))?;
-    let (grid, grid_dropped) = map_grid(info.beat_grid.as_ref());
+    let (grid, grid_dropped) = map_grid(info.beat_grid.as_ref(), duration_ms);
     let cues = map_cues(&info.memory_cues, duration_ms);
     let tags = stick_tags(source);
     let name = if tags.title.is_empty() {
@@ -128,24 +128,28 @@ pub(crate) fn export_date(day: Day) -> ExportDate {
         .unwrap_or_else(|| ExportDate::new(2000, 1, 1).expect("a valid date"))
 }
 
-/// A constant grid for a 4/4 grid fact; none otherwise (a wrong grid is worse than none). The
-/// bool says a grid was dropped for not being 4/4.
+/// The beats of a 4/4 grid fact; none otherwise (a wrong grid is worse than none). The bool
+/// says a grid was dropped for not being 4/4.
 ///
-/// The first beat is the first bar start at or after 0 ms (ADR-059 §8): the anchor itself unless
-/// beat 0 lies before the track. cdj-media counts the beats before it back to 0 ms, with their
-/// place in the bar, so the beats before the first bar survive.
-fn map_grid(grid: Option<&BeatGridInfo>) -> (Grid, bool) {
-    match grid {
-        None => (Grid::None, false),
-        Some(grid) if grid.beats_per_bar != 4 => (Grid::None, true),
-        Some(grid) => (
-            Grid::Constant {
-                first_beat: Millis::new(grid.first_bar_start_ms()),
-                tempo: Bpm::from_centi(grid.bpm.as_hundredths()),
-            },
-            false,
-        ),
-    }
+/// The beats are those rekordbox's own PQTZ lists (ADR-059 §8, #308): from the first beat a
+/// format can list, at or after 0 ms, each at the lattice's whole ms with its place in the bar,
+/// until the end of the track (`BeatGrid::listed_beats`). A constant grid from a whole-ms
+/// downbeat would be rounded twice, and count a beat a fraction of a ms before 0 onto 0 ms.
+fn map_grid(grid: Option<&BeatGridInfo>, duration_ms: u32) -> (Grid, bool) {
+    let lattice = match grid.map(BeatGridInfo::grid) {
+        None => return (Grid::None, false),
+        Some(Some(lattice)) if lattice.beats_per_bar().get() == 4 => lattice,
+        Some(_) => return (Grid::None, true),
+    };
+    let tempo = Bpm::from_centi(lattice.bpm().as_hundredths());
+    let beats = lattice
+        .listed_beats(duration_ms)
+        .map(|(place, ms)| {
+            let place = BeatInBar::new(u16::from(place)).expect("a place in a 4/4 bar is 1 to 4");
+            Beat::new(place, tempo, Millis::new(ms))
+        })
+        .collect();
+    (Grid::Beats(BeatGrid::new(beats)), false)
 }
 
 #[derive(Debug, Default)]
@@ -374,69 +378,103 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_4_4_grid_is_constant_at_hundredths_of_a_bpm() {
-        let (got, dropped) = map_grid(Some(&grid(241, 123.456, 4)));
+    /// The beats `map_grid` lists for `grid` in a track of `duration_ms`, as (place, ms), and
+    /// their one tempo in hundredths.
+    fn listed(grid: &BeatGridInfo, duration_ms: u32) -> (Vec<(u16, u32)>, Vec<u32>) {
+        let (got, dropped) = map_grid(Some(grid), duration_ms);
         assert!(!dropped);
-        assert_eq!(
-            got,
-            Grid::Constant {
-                first_beat: Millis::new(241),
-                tempo: Bpm::from_centi(12_346),
-            }
-        );
+        let Grid::Beats(beats) = got else {
+            panic!("a 4/4 grid lists its beats: {got:?}");
+        };
+        let mut tempos: Vec<u32> = beats.beats().iter().map(|b| b.tempo().centi()).collect();
+        tempos.dedup();
+        let beats = beats
+            .beats()
+            .iter()
+            .map(|b| (b.bar_position().number(), b.time().get()))
+            .collect();
+        (beats, tempos)
     }
 
     #[test]
-    fn a_negative_anchor_is_constant_from_its_first_bar_start_after_zero() {
-        // 120 BPM: beats at -100, 400, ...; the bar starts are -100, 1 900. cdj-media counts
-        // the beats before 1 900 back to 0 ms (see the PQTZ round trip in pioneer_import).
-        let (got, dropped) = map_grid(Some(&grid(-100, 120.0, 4)));
-        assert!(!dropped);
-        assert_eq!(
-            got,
-            Grid::Constant {
-                first_beat: Millis::new(1_900),
-                tempo: Bpm::from_centi(12_000),
-            }
-        );
+    fn a_4_4_grid_lists_its_beats_at_hundredths_of_a_bpm() {
+        // 123.46 BPM: 485.98… ms a beat, each rounded from the lattice.
+        let (beats, tempos) = listed(&grid(241, 123.456, 4), 1_500);
+        assert_eq!(beats, [(1, 241), (2, 727), (3, 1_213)]);
+        assert_eq!(tempos, [12_346]);
     }
 
     #[test]
-    fn the_first_beat_is_the_first_bar_start_counted_from_beat_one() {
-        // 120 BPM, beat 0 at 100 ms, 500 ms a beat; beat 1 on beat 3 (1 600 ms): the bar starts
-        // are 1 600, 3 600, ... and, before it, -400: so the first from zero is 1 600.
+    fn a_negative_anchor_lists_its_beats_from_the_first_at_or_after_zero() {
+        // 120 BPM: beats at -100, 400, ...; the bar starts are -100, 1 900.
+        let (beats, _) = listed(&grid(-100, 120.0, 4), 2_000);
+        assert_eq!(beats, [(2, 400), (3, 900), (4, 1_400), (1, 1_900)]);
+    }
+
+    #[test]
+    fn the_places_in_the_bar_count_from_beat_one() {
+        // 120 BPM, beat 0 at 100 ms, 500 ms a beat; beat 1 on beat 3 (1 600 ms).
         let on_three = BeatGridInfo {
             beat_one: 3,
             ..grid(100, 120.0, 4)
         };
-        assert_eq!(
-            map_grid(Some(&on_three)).0,
-            Grid::Constant {
-                first_beat: Millis::new(1_600),
-                tempo: Bpm::from_centi(12_000),
-            }
-        );
-        // Beat 1 a beat before beat 0 (-400 ms is not it; beat -1 is): bar starts at -1, 3.
+        let (beats, _) = listed(&on_three, 2_000);
+        assert_eq!(beats, [(2, 100), (3, 600), (4, 1_100), (1, 1_600)]);
+        // Beat 1 a beat before beat 0.
         let before = BeatGridInfo {
             beat_one: -1,
             ..grid(100, 120.0, 4)
         };
+        assert_eq!(listed(&before, 2_000).0, beats);
+        // A grid whose beat 1 is its beat 0 starts on it.
+        let (beats, _) = listed(&grid(100, 120.0, 4), 1_000);
+        assert_eq!(beats, [(1, 100), (2, 600)]);
+    }
+
+    /// #308: Gloria's grid (beat 0 on the first downbeat at 1 845.6 ms, 130 BPM, bar 1 at
+    /// -0.54 ms) lists rekordbox's beats, from 461 ms on beat 2; none at 0 ms.
+    #[test]
+    fn a_bar_one_a_fraction_of_a_ms_before_the_track_is_not_listed_at_zero() {
+        let lattice = library_ipc_protocol::BeatGrid::from_fine(
+            1_845_600_000,
+            library_ipc_protocol::NanoBpm::from(MdmaBpm::from_f32(130.0).unwrap()),
+            std::num::NonZeroU8::new(4).unwrap(),
+        )
+        .with_beat_one(-4);
+        let (beats, tempos) = listed(&BeatGridInfo::from_lattice(&lattice), 2_400);
         assert_eq!(
-            map_grid(Some(&before)).0,
-            Grid::Constant {
-                first_beat: Millis::new(1_600),
-                tempo: Bpm::from_centi(12_000),
-            }
+            beats,
+            [(2, 461), (3, 923), (4, 1_384), (1, 1_846), (2, 2_307)]
         );
-        // A grid whose beat 1 is its beat 0 is as before.
-        assert_eq!(
-            map_grid(Some(&grid(100, 120.0, 4))).0,
-            Grid::Constant {
-                first_beat: Millis::new(100),
-                tempo: Bpm::from_centi(12_000),
+        assert_eq!(tempos, [13_000]);
+    }
+
+    /// The bytes of a legacy grid (whole ms, hundredths of a BPM) whose anchor is its first bar
+    /// start in the track, the common case, are what the constant grid from that bar start gave
+    /// before #308: the same beats, places and tempo.
+    #[test]
+    fn a_legacy_grid_anchored_on_its_first_bar_lists_what_the_constant_grid_did() {
+        use cdj_media::anlz::ConstantGrid;
+        for centi in [6_000, 12_000, 12_346, 12_800, 13_000, 17_499, 20_000] {
+            let bar_ms = 4 * 6_000_000 / centi;
+            for anchor in (0..i32::try_from(bar_ms).unwrap()).step_by(7) {
+                let fact = BeatGridInfo::new(anchor, MdmaBpm::try_from(centi).unwrap(), 4);
+                assert_eq!(fact.first_bar_start_ms(), anchor.unsigned_abs());
+                let duration = 30_000;
+                let (got, _) = map_grid(Some(&fact), duration);
+                let constant = ConstantGrid::new(
+                    Millis::new(anchor.unsigned_abs()),
+                    Bpm::from_centi(centi),
+                    Millis::new(duration),
+                )
+                .unwrap();
+                assert_eq!(
+                    got,
+                    Grid::Beats(BeatGrid::constant_tempo(&constant)),
+                    "{anchor} ms at {centi}"
+                );
             }
-        );
+        }
     }
 
     #[test]
@@ -465,8 +503,11 @@ mod tests {
 
     #[test]
     fn no_grid_and_a_grid_that_is_not_4_4_both_give_none_but_only_the_latter_is_noted() {
-        assert_eq!(map_grid(None), (Grid::None, false));
-        assert_eq!(map_grid(Some(&grid(0, 120.0, 3))), (Grid::None, true));
+        assert_eq!(map_grid(None, 1_000), (Grid::None, false));
+        assert_eq!(
+            map_grid(Some(&grid(0, 120.0, 3)), 1_000),
+            (Grid::None, true)
+        );
         let mut info = info();
         info.beat_grid = Some(grid(0, 120.0, 6));
         let mapped =

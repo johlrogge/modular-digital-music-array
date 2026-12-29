@@ -3040,6 +3040,122 @@ mod enrich_tests {
         }
     }
 
+    /// The library track with Gloria's grid as the stick import gives it, and its tempo as the
+    /// track's BPM (as a library whose BPM came from that grid has it).
+    fn library_of_gloria() -> (BeatGrid, FakeLibrary) {
+        let (now, _) = gloria_grids();
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        lib.seed(
+            &hash(),
+            MusicValue::Bpm(now.bpm),
+            library_ipc_client::user_fact_source("0"),
+        );
+        seed_rekordbox(&lib, now);
+        (now, lib)
+    }
+
+    /// The beats MDMA's stick export lists for the library track, as (bar position, ms).
+    fn exported_beats(lib: &FakeLibrary) -> Vec<(u16, u32)> {
+        let track = stick_track_of_library(lib, |_| {});
+        let cdj_media::export::Grid::Beats(grid) = track.grid else {
+            panic!("the export lists beats: {:?}", track.grid);
+        };
+        grid.beats()
+            .iter()
+            .map(|b| (b.bar_position().number(), b.time().get()))
+            .collect()
+    }
+
+    /// #308: MDMA's stick of Gloria (first downbeat at 1 845.6 ms, bar 1 at -0.54 ms) lists the
+    /// beats rekordbox does, from 461 ms on beat 2, with none at 0 ms; imported back, it is the
+    /// same grid and nothing is written.
+    #[test]
+    fn an_mdma_stick_of_gloria_imports_back_as_nothing() {
+        let (now, lib) = library_of_gloria();
+        assert_eq!(lib.backend.get_track(&hash()).unwrap().beat_grid, Some(now));
+        let beats = exported_beats(&lib);
+        assert_eq!(
+            beats[..5],
+            [(2, 461), (3, 923), (4, 1_384), (1, 1_846), (2, 2_307)]
+        );
+        let rekordbox: Vec<(u16, u32)> = match gloria().tempo {
+            rekordbox_xml::xml::GridEvidence::Beats(beats) => beats
+                .iter()
+                .map(|b| (u16::from(b.bar_position), b.time_ms))
+                .collect(),
+            other => panic!("Gloria lists beats: {other:?}"),
+        };
+        assert_eq!(
+            beats[..rekordbox.len()],
+            rekordbox[..],
+            "rekordbox's own beats"
+        );
+
+        let (stick, states) = stick_of_library(&lib);
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert_eq!(lib.backend.get_track(&hash()).unwrap().beat_grid, Some(now));
+    }
+
+    /// #308: a track whose cues were adopted keeps its `CueOnBeat`s where they show after its
+    /// stick is imported back.
+    #[test]
+    fn an_mdma_stick_of_an_adopted_gloria_moves_no_cue() {
+        let (now, lib) = library_of_gloria();
+        let user = library_ipc_client::user_fact_source("0");
+        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
+            "from": music_facts::CueOrigin::Rekordbox,
+            "at": "2026-12-28T12:00:00Z",
+        }))
+        .unwrap();
+        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
+        for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
+            lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
+        }
+        let before_cues = shown_positions(&lib);
+        assert_eq!(before_cues.len(), 3, "{before_cues:?}");
+
+        let (stick, states) = stick_of_library(&lib);
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        let track = lib.backend.get_track(&hash()).unwrap();
+        assert_eq!(track.beat_grid, Some(now));
+        assert_eq!(shown_positions(&lib), before_cues);
+    }
+
+    /// #308: a grid whose first downbeat is on a whole ms, and whose bar 1 is in the track, is
+    /// listed from the first beat at or after 0 ms and imports back as nothing.
+    #[test]
+    fn an_mdma_stick_of_a_whole_ms_downbeat_imports_back_as_nothing() {
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        seed_rekordbox_grid(&lib, 1_000);
+        // 128 BPM: 468.75 ms a beat, so beats at 62.5 (63) and 531.25 (531) before 1 000.
+        assert_eq!(exported_beats(&lib)[..3], [(3, 63), (4, 531), (1, 1_000)]);
+        let (stick, states) = stick_of_library(&lib);
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+    }
+
     /// #250, #304: a rekordbox grid whose bar 1 is late but which the library numbers from
     /// another beat 0 is not re-read (its cues on beats would move): it is counted, in the dry
     /// run and in the import, and nothing is written.
