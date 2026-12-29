@@ -44,3 +44,10 @@ In the editor, `>` and `<` push or pull the end of the cursor's phrase by one ba
 3. A start pulled onto a 16-bar line stays a start.
 4. Y and grid revert leave the starts; #314 decides both.
 5. Starts aren't exported: "the starts are just markers onto which you can attach cue points that will be exported to a stick. The phrases are music structure, and the different phrase types will color the background differently." (Phrase types and colours come with naming, a later slice.)
+
+## The line rule, made precise (2026-12-29, found while building)
+
+"Every 16 bars from beat 1 up to the first start" alone would leave a short phrase behind a push: on Gloria, a start at beat 272 would keep the line at 256, leaving a 4-bar phrase. Following 1718 ("pushing a phrase's end means pushing the following phrase's start"), the rule is:
+- lines go every 16 bars from the previous start (or bar 1);
+- a lattice line is kept only if a whole 16-bar phrase fits before the next start; a shorter remainder joins the phrase before it, so the pushed phrase gets longer;
+- a push or pull also pins the cursor's own phrase start, so pulling a phrase's end keeps that phrase where it starts. That's two starts in one edit, and one `u`.
