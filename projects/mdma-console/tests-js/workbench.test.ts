@@ -74,7 +74,7 @@ const GRID = {
 } as unknown as ApiTimeline["grid"];
 /** Hot cues on pads 1 to 7 (index 0 to 6), every 10 s from 30 s; pad 8 has none. */
 const HOT = Array.from({ length: 7 }, (_, i) => ({ at_ms: 30_000 + i * 10_000, kind: "hot" as const, label: null, index: i }));
-const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID };
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID, sections: [] };
 const SPECTRUM_A = "/api/tracks/" + encodeURIComponent(A) + "/spectrum";
 const SPECTRUM_B = "/api/tracks/" + encodeURIComponent(B) + "/spectrum";
 const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
@@ -578,7 +578,7 @@ test("the controls stay while the next track's timeline loads; its answer after 
 test("E on a row opens the beat grid editor; a hot cue set there is in the deck once it closes", async () => {
   await playing(A);
   const cue = { at_ms: 0, kind: "hot", label: null, index: 7 };
-  node.answers["POST /api/tracks/" + encodeURIComponent(A) + "/cue"] = { status: 200, body: { grid: GRID, cues: [...HOT, cue] } };
+  node.answers["POST /api/tracks/" + encodeURIComponent(A) + "/cue"] = { status: 200, body: { grid: GRID, cues: [...HOT, cue], sections: [] } };
   viewRoot.querySelector('[data-pane="pl"] .trow[data-mid="' + A + '"]')!.focus();
   key("e");
   await drawn();

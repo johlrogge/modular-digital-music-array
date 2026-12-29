@@ -36,7 +36,7 @@ const GRID = {
   beats_ms: Array.from({ length: 480 }, (_, i) => i * 500),
 } as unknown as ApiTimeline["grid"];
 const HOT = [{ at_ms: 30_000, kind: "hot" as const, label: null, index: 0 }, { at_ms: 60_000, kind: "hot" as const, label: "Drop", index: 1 }];
-const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID };
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID, sections: [] };
 const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
 const profile = (id: string, name: string) => ({ id, name, builtin: true, normalise: "partition", silence_floor: 0, zoom_headroom: 1, bands: [], weights: [] });
 const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), profile("blue", "Blue")] };
@@ -456,7 +456,7 @@ Deno.test("an edit stored is what the deck shows once released, and the kept tim
   const d = await deck(TRACK_A);
   try {
     const before = await timeline.loadTimeline(TRACK_A);
-    timeline.storeTimeline(A, { grid: GRID, cues: [...HOT, { at_ms: 90_000, kind: "hot", label: null, index: 2 }] });
+    timeline.storeTimeline(A, { grid: GRID, cues: [...HOT, { at_ms: 90_000, kind: "hot", label: null, index: 2 }], sections: [] });
     const unreleased = d.qa(".tl-pin").length;
     timeline.releaseTimeline(A);
     await drawn();

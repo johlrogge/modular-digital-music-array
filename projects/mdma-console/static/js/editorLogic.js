@@ -8,6 +8,7 @@
 // smoothPlayhead's, so it moves smoothly and the track scrolls continuously): the window is `zoom` seconds wide
 // with that time at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
+import { failure, UNREADABLE } from "./errors.js";
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
 import { cueOnTop, cueText, isLoop, isMemoryCue } from "./waveformDraw.js";
@@ -526,10 +527,10 @@ export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, gr
  * when that is no longer the grid shown). An undo or a redo is computed from the grid and the cues, so it also says `seen`, the cues on screen, echoed as they
  * are (409 when they are no longer what shows, the grid checked first), and `sections`, the beats of your phrase starts on
  * screen (#305 S1: the history holds pushes too). Null when the effect is no grid edit.
- * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs] @param {import("../../types/api.d.ts").ApiCue[]} [cues]
- * @param {readonly import("../../types/api.d.ts").ApiSection[]} [sections]
+ * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} cursorMs @param {import("../../types/api.d.ts").ApiCue[]} cues
+ * @param {readonly import("../../types/api.d.ts").ApiSection[]} sections required: a missing list is never read as no starts
  */
-export function gridEdit(effect, grid, cursorMs = 0, cues = [], sections = []) {
+export function gridEdit(effect, grid, cursorMs, cues, sections) {
   const expect = expectOf(grid);
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n * effect.step, expect }; // the key's step (1 or 10 ms) times the count
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
@@ -566,11 +567,11 @@ export function sectionsEdit(effect, grid, cursorMs, sections) {
  * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" }` (mm) is
  * op "memory"; either with a `loop` ({ fromMs, toMs }, a selection: editorKeys) saves a loop, from `at_ms` its start to `to_ms` its end, `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
  * with 409 when they are no longer what shows. A > or < (`{ sections: "tail", dir, n }`) goes to the sections route (`sectionsEdit`).
- * Null when the effect is no edit. `sections` are your phrase starts on screen (none when the timeline has none).
- * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[], sections?: readonly import("../../types/api.d.ts").ApiSection[] }} shown what is on screen @param {number} cursorMs
+ * Null when the effect is no edit. `sections` are your phrase starts on screen, as the timeline says them (always: never assumed none).
+ * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[], sections: readonly import("../../types/api.d.ts").ApiSection[] }} shown what is on screen @param {number} cursorMs
  * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | { path: "sections", body: import("../../types/api.d.ts").ApiSectionsEdit } | null}
  */
-export function editRequest(effect, { grid, cues, sections = [] }, cursorMs) {
+export function editRequest(effect, { grid, cues, sections }, cursorMs) {
   const tail = sectionsEdit(effect, grid, cursorMs, sections);
   if (tail) return { path: "sections", body: tail };
   if (effect?.cueEdit === "adopt" || effect?.cueEdit === "revert") return { path: "cue", body: { op: effect.cueEdit, seen: cues } };
@@ -650,7 +651,7 @@ export function gridRefusal(e, effect, theirs) {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
     sections_changed: "The phrases changed elsewhere; shown now",
-    would_cross: Number(effect.dir) > 0 ? "That would move the next phrase onto the one after it, or past the track's end" : "That would move the next phrase onto this one's start",
+    would_cross: Number(effect.dir) > 0 ? "That would move the next phrase's start onto the one after it, or past the track's end: a phrase ends where the next one starts or the track ends" : "That would move the next phrase onto this one's start",
     no_phrase_end: "The last phrase runs to the end of the track",
     no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
     nothing_to_adopt: "No rekordbox cues to make yours",
@@ -670,13 +671,22 @@ export function gridRefusal(e, effect, theirs) {
  * What shows after a grid edit, from the node's answer to it (the 200, or the 409 that says what shows now): the grid
  * (undefined when the answer has none: nothing to redraw; null is no grid) and the cues, which follow their beats and
  * which the node resolves and sends with the grid, and your phrase starts (#305 S1), whose lines the grid's phrases_ms has.
+ * Every answer that shows a grid carries the starts: one without them is `unreadable` (never "no starts"), as a 2xx
+ * that is no JSON is (errors.js answerOf), and shows nothing (editUnreadable says so).
  * @param {{ ok: boolean, value?: any, error?: { body?: any } | null }} sent
- * @returns {{ grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined, sections: import("../../types/api.d.ts").ApiSection[] | undefined }}
+ * @returns {{ unreadable: true } | { unreadable: false, grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined, sections: import("../../types/api.d.ts").ApiSection[] | undefined }}
  */
 export function editShown(sent) {
   const body = sent.ok ? sent.value : sent.error?.body;
-  return { grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner, sections: body?.sections };
+  if (body?.grid !== undefined && !Array.isArray(body.sections)) return { unreadable: true };
+  return { unreadable: false, grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner, sections: body?.sections };
 }
+
+/**
+ * What an edit whose answer can't be read (editShown) says: "Couldn't <what>: The node's answer could not be read.", as
+ * the toast of any answer nobody can read (errors.js answerOf, failure). @param {Parameters<typeof gridEditWhat>[0]} effect
+ */
+export const editUnreadable = (effect) => failure(gridEditWhat(effect), { status: 200, body: { error: UNREADABLE } });
 
 /**
  * Whether a preview that plays starts again from the cursor after a grid edit: only when the click is on (without it

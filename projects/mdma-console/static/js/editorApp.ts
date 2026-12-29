@@ -20,7 +20,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOfMode, pendingText } from "./editorKeys.js";
 import {
   ADOPT_KEY, adoptable, adopted, cueOwnerText, NOT_ADOPTED, REVERT_KEY, theirsAt,
-  afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionMiss, motionStops,
+  afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, editUnreadable, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionMiss, motionStops,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
 import { clockText, plural } from "./format.js";
@@ -339,6 +339,8 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
   const r = readyOf(s);
   switch (a.type) {
     case "loaded": {
+      // Every timeline carries your phrase starts: one without them can't be read, as one that is no JSON (never "no starts").
+      if (!Array.isArray(a.data.sections)) return none({ ...s, load: "failed" });
       const ready: Ready = { timeline: a.data, spec: a.spec, profile: a.profile, cursorMs: 0, viewMs: 0, back: null };
       const next = { ...s, load: ready, keys: { ...s.keys, selection: selectionAnchor(s.keys.selection, a.data.grid) } };
       return { state: next, effects: [{ type: "views", ready, view: zoomOf(next, ready) }] };
@@ -412,9 +414,14 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
       const shown = editShown(a.sent as Parameters<typeof editShown>[0]);
       const heard = s.edits.heard || (a.sent.ok && changesGrid(edit.effect)); // a hot cue changes nothing a click along the grid can hear
       const answered = { ...s, edits: { ...s.edits, heard } };
+      if (shown.unreadable) {
+        // An answer without the starts is no answer: said, nothing new shown, and the next edit goes from what shows.
+        const after = next(answered);
+        return { state: after.state, effects: [{ type: "toast", text: editUnreadable(edit.effect) }, ...after.effects] };
+      }
       if (!r || shown.grid === undefined) return next(answered);
       // The cues moved with their beats (or a cue was set): the node resolves them, with the grid.
-      const timeline = { ...r.timeline, grid: shown.grid, cues: shown.cues ?? [], cue_owner: shown.cue_owner, sections: shown.sections ?? [] };
+      const timeline = { ...r.timeline, grid: shown.grid, cues: shown.cues ?? [], cue_owner: shown.cue_owner, sections: shown.sections! }; // editShown read them
       const edited = { ...withReady(answered, { ...r, timeline }), keys: { ...s.keys, selection: selectionAnchor(s.keys.selection, shown.grid) } };
       const after = next(edited);
       return { state: after.state, effects: [{ type: "timeline", grid: timeline.grid, cues: timeline.cues, cue_owner: timeline.cue_owner, sections: timeline.sections }, ...after.effects] };

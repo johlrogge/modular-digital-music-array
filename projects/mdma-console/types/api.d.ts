@@ -146,8 +146,8 @@ export interface ApiTimeline {
   grid: ApiGrid | null;
   /** Whose the cues are; absent from a node before #250 C4. */
   cue_owner?: ApiCueOwner;
-  /** Your phrase starts, in beat order (`grid.phrases_ms` already has their lines); absent from a node before #305 S1. */
-  sections?: ApiSection[];
+  /** Your phrase starts, in beat order (`grid.phrases_ms` already has their lines). Always there: a timeline without them can't be read. */
+  sections: ApiSection[];
 }
 
 /**
