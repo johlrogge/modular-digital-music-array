@@ -4,6 +4,14 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.69.1] — 2026-12-29
+
+### Fixed
+
+- CI's test baseline includes the node profile crate; the 0.69.0 packages never built.
+
+---
+
 ## [0.69.0] — 2026-12-29
 
 ### Upgrade note
