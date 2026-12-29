@@ -1,19 +1,19 @@
 {
-  "measured_at": "2026-12-08",
-  "commit": "0d1c35db",
+  "measured_at": "2026-12-29",
+  "commit": "a6048ad7",
   "coverage_commit": "0d1c35db",
-  "console_js_tests": 461,
+  "console_js_tests": 2581,
   "crates": {
     "acid-client": {
-      "tests": 21,
+      "tests": 25,
       "line_coverage_pct": 97.08
     },
     "acid-protocol": {
-      "tests": 44,
+      "tests": 49,
       "line_coverage_pct": 97.6
     },
     "acid-service": {
-      "tests": 17,
+      "tests": 14,
       "line_coverage_pct": 91.24
     },
     "admin-ipc-protocol": {
@@ -21,11 +21,11 @@
       "line_coverage_pct": 99.14
     },
     "audio-decoder": {
-      "tests": 31,
+      "tests": 32,
       "line_coverage_pct": 91.14
     },
     "audio-fixtures": {
-      "tests": 30,
+      "tests": 31,
       "line_coverage_pct": 99.33
     },
     "audio-format": {
@@ -33,7 +33,7 @@
       "line_coverage_pct": 99.5
     },
     "audio-hash": {
-      "tests": 197,
+      "tests": 206,
       "line_coverage_pct": 98.72
     },
     "audio-metadata": {
@@ -41,7 +41,7 @@
       "line_coverage_pct": 98.39
     },
     "audio-output": {
-      "tests": 76,
+      "tests": 99,
       "line_coverage_pct": 80.1
     },
     "audio-resampler": {
@@ -49,7 +49,7 @@
       "line_coverage_pct": 96.77
     },
     "audio-transcoder": {
-      "tests": 207,
+      "tests": 209,
       "line_coverage_pct": 99.13
     },
     "audio-types": {
@@ -61,7 +61,7 @@
       "line_coverage_pct": 85.26
     },
     "bandcamp-api": {
-      "tests": 62,
+      "tests": 67,
       "line_coverage_pct": 67.5
     },
     "bdd-runner": {
@@ -93,15 +93,15 @@
       "line_coverage_pct": 100
     },
     "client-facts": {
-      "tests": 80,
+      "tests": 85,
       "line_coverage_pct": 95.24
     },
     "console-extension": {
-      "tests": 63,
+      "tests": 64,
       "line_coverage_pct": 98.82
     },
     "cover-store": {
-      "tests": 24,
+      "tests": 25,
       "line_coverage_pct": 95.94
     },
     "date-expression": {
@@ -113,7 +113,7 @@
       "line_coverage_pct": 97.42
     },
     "event-protocol": {
-      "tests": 40,
+      "tests": 47,
       "line_coverage_pct": 99.15
     },
     "fact-replica": {
@@ -121,19 +121,19 @@
       "line_coverage_pct": 98.11
     },
     "fact-store": {
-      "tests": 14,
+      "tests": 38,
       "line_coverage_pct": 99.22
     },
     "fact-store-contract": {
-      "tests": 11,
+      "tests": 22,
       "line_coverage_pct": 100
     },
     "gateway-client": {
-      "tests": 17,
+      "tests": 18,
       "line_coverage_pct": 88.09
     },
     "gateway-protocol": {
-      "tests": 31,
+      "tests": 36,
       "line_coverage_pct": 96.52
     },
     "http-server": {
@@ -141,43 +141,43 @@
       "line_coverage_pct": 79.25
     },
     "inbox-utils": {
-      "tests": 53,
+      "tests": 59,
       "line_coverage_pct": 97.2
     },
     "library-ingestion": {
-      "tests": 123,
+      "tests": 124,
       "line_coverage_pct": 97.29
     },
     "library-ipc-client": {
-      "tests": 23,
+      "tests": 24,
       "line_coverage_pct": 64.9
     },
     "library-ipc-protocol": {
-      "tests": 171,
+      "tests": 221,
       "line_coverage_pct": 97.41
     },
     "library-projection": {
-      "tests": 181,
+      "tests": 337,
       "line_coverage_pct": 99.42
     },
     "library-scan": {
-      "tests": 71,
+      "tests": 84,
       "line_coverage_pct": 97.99
     },
     "library-search": {
-      "tests": 229,
+      "tests": 367,
       "line_coverage_pct": 95.66
     },
     "library-service": {
-      "tests": 527,
+      "tests": 721,
       "line_coverage_pct": 96.11
     },
     "library-service-stub": {
-      "tests": 84,
+      "tests": 113,
       "line_coverage_pct": 90.73
     },
     "lossless-encoder": {
-      "tests": 164,
+      "tests": 169,
       "line_coverage_pct": 92.75
     },
     "mdma-acid": {
@@ -185,23 +185,23 @@
       "line_coverage_pct": 0
     },
     "mdma-admin": {
-      "tests": 75,
+      "tests": 80,
       "line_coverage_pct": 85.11
     },
     "mdma-audio": {
-      "tests": 29,
+      "tests": 53,
       "line_coverage_pct": 80.66
     },
     "mdma-bandcamp": {
-      "tests": 184,
+      "tests": 186,
       "line_coverage_pct": 86.54
     },
     "mdma-bdd": {
-      "tests": 3,
+      "tests": 4,
       "line_coverage_pct": 74.61
     },
     "mdma-beacon": {
-      "tests": 453,
+      "tests": 531,
       "line_coverage_pct": 65.43
     },
     "mdma-capture": {
@@ -209,71 +209,75 @@
       "line_coverage_pct": 87.31
     },
     "mdma-cli": {
-      "tests": 877,
+      "tests": 962,
       "line_coverage_pct": 85.11
     },
     "mdma-client": {
-      "tests": 125,
+      "tests": 152,
       "line_coverage_pct": 83.41
     },
     "mdma-console": {
-      "tests": 601,
+      "tests": 816,
       "line_coverage_pct": 94.28
     },
     "mdma-gateway": {
-      "tests": 44,
+      "tests": 50,
       "line_coverage_pct": 91.64
     },
     "mdma-library": {
-      "tests": 0,
+      "tests": 3,
       "line_coverage_pct": 0
     },
     "mdma-playback": {
-      "tests": 179,
+      "tests": 241,
       "line_coverage_pct": 92.96
     },
     "mdma-tui": {
-      "tests": 261,
+      "tests": 272,
       "line_coverage_pct": 73.02
     },
     "mdma-usb": {
-      "tests": 420,
+      "tests": 477,
       "line_coverage_pct": 94.3
     },
     "media-client": {
-      "tests": 1,
+      "tests": 6,
       "line_coverage_pct": 53.67
     },
     "media-protocol": {
-      "tests": 30,
+      "tests": 40,
       "line_coverage_pct": 96.78
     },
     "music-facts": {
-      "tests": 212,
+      "tests": 249,
       "line_coverage_pct": 97.86
     },
     "music-primitives": {
-      "tests": 229,
+      "tests": 349,
       "line_coverage_pct": 99.37
     },
     "nng-transport": {
-      "tests": 39,
+      "tests": 45,
       "line_coverage_pct": 93.31
     },
     "node-discovery": {
       "tests": 89,
       "line_coverage_pct": 94.12
     },
+    "node-profile": {
+      "tests": 24,
+      "line_coverage_pct": null
+    },
     "panel-protocol": {
       "tests": 30,
       "line_coverage_pct": 95.07
     },
     "pioneer-export": {
-      "tests": 86,
+      "tests": 112,
       "line_coverage_pct": 95.89
     },
     "pioneer-import": {
-      "tests": 39,
+      "tests": 68,
       "line_coverage_pct": 89.4
     },
     "pipewire-dump": {
@@ -281,27 +285,27 @@
       "line_coverage_pct": 96.15
     },
     "playback-engine": {
-      "tests": 130,
+      "tests": 195,
       "line_coverage_pct": 94.85
     },
     "playback-primitives": {
-      "tests": 52,
+      "tests": 60,
       "line_coverage_pct": 96.65
     },
     "playback-probe": {
-      "tests": 13,
+      "tests": 15,
       "line_coverage_pct": 99.34
     },
     "playlist-edit": {
-      "tests": 57,
+      "tests": 71,
       "line_coverage_pct": 98.04
     },
     "playlist-import": {
-      "tests": 54,
+      "tests": 55,
       "line_coverage_pct": 98.53
     },
     "private-file": {
-      "tests": 8,
+      "tests": 9,
       "line_coverage_pct": 95.1
     },
     "recorder-import": {
@@ -317,31 +321,31 @@
       "line_coverage_pct": 98.35
     },
     "recordings-protocol": {
-      "tests": 31,
+      "tests": 33,
       "line_coverage_pct": 99.91
     },
     "recordings-view": {
-      "tests": 79,
+      "tests": 84,
       "line_coverage_pct": 99.62
     },
     "rekordbox-import": {
-      "tests": 104,
+      "tests": 428,
       "line_coverage_pct": 93.47
     },
     "rekordbox-import-report": {
-      "tests": 2,
+      "tests": 29,
       "line_coverage_pct": 100
     },
     "rekordbox-roundtrip": {
-      "tests": 94,
+      "tests": 98,
       "line_coverage_pct": 97.69
     },
     "rekordbox-xml": {
-      "tests": 100,
+      "tests": 117,
       "line_coverage_pct": 99.21
     },
     "removable-media": {
-      "tests": 70,
+      "tests": 93,
       "line_coverage_pct": 98.18
     },
     "retry": {
@@ -357,15 +361,15 @@
       "line_coverage_pct": 100
     },
     "service": {
-      "tests": 4,
+      "tests": 11,
       "line_coverage_pct": 86.11
     },
     "source-protocol": {
-      "tests": 74,
+      "tests": 76,
       "line_coverage_pct": 97.92
     },
     "spectrum-store": {
-      "tests": 19,
+      "tests": 21,
       "line_coverage_pct": 96.9
     },
     "stick-files": {
@@ -373,11 +377,11 @@
       "line_coverage_pct": 99.56
     },
     "storage_primitives": {
-      "tests": 29,
+      "tests": 59,
       "line_coverage_pct": 93.45
     },
     "stream-source-protocol": {
-      "tests": 33,
+      "tests": 39,
       "line_coverage_pct": 97.34
     },
     "tag-vocabulary": {
@@ -385,15 +389,15 @@
       "line_coverage_pct": 99.15
     },
     "take-store": {
-      "tests": 74,
+      "tests": 80,
       "line_coverage_pct": 97.58
     },
     "track-formatter": {
-      "tests": 34,
+      "tests": 44,
       "line_coverage_pct": 98.07
     },
     "track-matcher": {
-      "tests": 34,
+      "tests": 48,
       "line_coverage_pct": 100
     },
     "track-spectrum": {
@@ -405,7 +409,7 @@
       "line_coverage_pct": 57.32
     },
     "usb-protocol": {
-      "tests": 28,
+      "tests": 45,
       "line_coverage_pct": 99.1
     },
     "usb-view": {
@@ -413,15 +417,15 @@
       "line_coverage_pct": 98.89
     },
     "wav-parts": {
-      "tests": 42,
+      "tests": 45,
       "line_coverage_pct": 98.73
     },
     "waveform": {
-      "tests": 23,
+      "tests": 84,
       "line_coverage_pct": 99.05
     },
     "waveform-profile": {
-      "tests": 22,
+      "tests": 26,
       "line_coverage_pct": 99.09
     },
     "wifi-config": {
