@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 roadmap: playback
 ---
 
@@ -14,3 +14,5 @@ Two faults:
 - Resume answers Ok when audio refused (`projects/mdma-playback/src/server.rs:524-530`, through `execute_effects`): an error reported as success.
 
 Done when restarting mdma-audio under a playing or paused playback leads to a track that plays again (or an honest idle), proved by a test with the source restarted under playback, and on stage2 with `sv restart mdma-audio`; and a refused Play reaches the console as an error.
+
+Joakim (1778): in v0.69.0; when audio has lost the track, playback reloads it at its position, paused.
