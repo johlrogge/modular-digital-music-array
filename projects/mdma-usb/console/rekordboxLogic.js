@@ -262,6 +262,9 @@ export const CHANGE_ACTIONS = Object.freeze(
 /** A change (`Change`): who, which field, old → new. @param {any} c */
 export function changeView(c) {
   const who = typeof c?.track?.who === "string" ? c.track.who : "?";
+  // a track whose cues the user adopted: the import left them alone (#250 C4,
+  // `Change::keeps_adopted_cues`); it has no old or new value to show
+  if (c?.change === "value" && c?.kind === "cue" && c?.action === "kept_mdma") return { who, detail: "kept MDMA's cues (adopted)" };
   const field = c?.change === "grid" ? "grid" : typeof c?.kind === "string" ? c.kind.replace(/_/g, " ") : "";
   const old = typeof c?.old === "string" ? c.old : "none";
   const now = typeof c?.new === "string" ? c.new : "none";

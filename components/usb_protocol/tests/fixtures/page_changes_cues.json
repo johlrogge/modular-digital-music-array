@@ -1,0 +1,30 @@
+{
+  "op": "Page",
+  "plan_id": 7,
+  "section": {"changes": "cue"},
+  "offset": 0,
+  "rows": {
+    "section": "changes",
+    "total": 2,
+    "items": [
+      {
+        "change": "value",
+        "track": {"who": "Artist - Title", "artist": "Artist", "title": "Title", "rekordbox_id": 11, "location": "/Contents/Artist/title.flac"},
+        "entity": "sha256:aa",
+        "kind": "cue",
+        "action": "write",
+        "old": null,
+        "new": "Cue Memory @1000ms"
+      },
+      {
+        "change": "value",
+        "track": {"who": "Artist - Title", "artist": "Artist", "title": "Title", "rekordbox_id": 11, "location": "/Contents/Artist/title.flac"},
+        "entity": "sha256:bb",
+        "kind": "cue",
+        "action": "kept_mdma",
+        "old": null,
+        "new": null
+      }
+    ]
+  }
+}

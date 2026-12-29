@@ -298,6 +298,38 @@ fn every_section_answers_with_its_fixture() {
             }),
         ),
     );
+    // #250 C4: a cue written, and a track whose adopted cues the import left alone.
+    check(
+        "cue changes",
+        include_str!("fixtures/page_changes_cues.json"),
+        page(
+            PlanSection::Changes(Section::Cue),
+            0,
+            PlanRows::Changes(Page {
+                total: 2,
+                items: vec![
+                    Change::Value {
+                        track: title(),
+                        entity: "sha256:aa".into(),
+                        kind: FactKind::Cue,
+                        action: ChangeAction::Write,
+                        old: None,
+                        new: Some("Cue Memory @1000ms".into()),
+                        why: None,
+                    },
+                    Change::Value {
+                        track: title(),
+                        entity: "sha256:bb".into(),
+                        kind: FactKind::Cue,
+                        action: ChangeAction::KeptMdma,
+                        old: None,
+                        new: None,
+                        why: None,
+                    },
+                ],
+            }),
+        ),
+    );
     check(
         "bucket",
         include_str!("fixtures/page_bucket.json"),

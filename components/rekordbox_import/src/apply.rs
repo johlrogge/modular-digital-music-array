@@ -2938,12 +2938,7 @@ mod enrich_tests {
         seed_the_library_track(&lib);
         seed_rekordbox(&lib, before);
         let user = library_ipc_client::user_fact_source("0");
-        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
-            "from": music_facts::CueOrigin::Rekordbox,
-            "at": "2026-12-28T12:00:00Z",
-        }))
-        .unwrap();
-        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
+        lib.seed(&hash(), adoption(), user.clone());
         for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
             lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
         }
@@ -3129,18 +3124,351 @@ mod enrich_tests {
     /// positions they show at.
     fn adopt_cues_on_beats(lib: &FakeLibrary) -> Vec<u32> {
         let user = library_ipc_client::user_fact_source("0");
-        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
-            "from": music_facts::CueOrigin::Rekordbox,
-            "at": "2026-12-28T12:00:00Z",
-        }))
-        .unwrap();
-        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
+        lib.seed(&hash(), adoption(), user.clone());
         for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
             lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
         }
         let shown = shown_positions(lib);
         assert_eq!(shown.len(), 3, "{shown:?}");
         shown
+    }
+
+    /// The user's adoption of the track's cues from rekordbox (#250 C4): the marker.
+    fn adoption() -> MusicValue {
+        MusicValue::CuesAdopted(
+            serde_json::from_value(serde_json::json!({
+                "from": music_facts::CueOrigin::Rekordbox,
+                "at": "2026-12-28T12:00:00Z",
+            }))
+            .unwrap(),
+        )
+    }
+
+    // ── #250 C4 S2: a re-import leaves an adopted track's cues alone ─────────────────────
+
+    /// The user's copy of the adopted cue: a memory cue on beat 64.
+    fn adopted_copy() -> MusicValue {
+        MusicValue::CueOnBeat {
+            beat: 64,
+            kind: CueKind::Memory,
+            label: Some("Drop".into()),
+            index: None,
+            loop_beats: None,
+            offset_ms: 0,
+            loop_end_offset_ms: 0,
+        }
+    }
+
+    /// The user adopts the track's cues: the marker and the copy, as the user's.
+    fn adopt(lib: &FakeLibrary) {
+        let user = library_ipc_client::user_fact_source("0");
+        lib.seed(&hash(), adoption(), user.clone());
+        lib.seed(&hash(), adopted_copy(), user);
+    }
+
+    /// The user reverts the adoption: the marker and the copy go, as the revert writes it.
+    fn revert(lib: &FakeLibrary) {
+        let user = library_ipc_client::user_fact_source("0");
+        lib.unseed(&hash(), adoption(), &user);
+        lib.unseed(&hash(), adopted_copy(), &user);
+    }
+
+    /// The writes and retracts of a cue the library was sent after the first `since` requests.
+    fn cue_facts_since(lib: &FakeLibrary, since: usize) -> usize {
+        use library_ipc_client::OpenMusicValue;
+        lib.writes()[since..]
+            .iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    LibraryRequest::WriteFact {
+                        fact: OpenMusicValue::Known(MusicValue::MemoryCue { .. }),
+                        ..
+                    } | LibraryRequest::RetractFact {
+                        fact: OpenMusicValue::Known(MusicValue::MemoryCue { .. }),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// The XML rekordbox gave the track's cue in (`Drop`, a memory cue at 32 s), imported.
+    fn library_with_rekordbox_drop() -> FakeLibrary {
+        let lib = FakeLibrary::new();
+        lib.enrich(&[rb_cue("Drop")], false);
+        lib
+    }
+
+    /// The XML after the user changed the cues and the BPM in rekordbox: the memory cue
+    /// relabelled `Break` and moved to 40 s, a hot cue A at 12 s, a loop at 50 s, and 129 BPM.
+    fn rb_changed_in_rekordbox() -> RekordboxTrack {
+        let mut track = rb_cue("Drop");
+        track.average_bpm = Some(129.0);
+        track.cues = rekordbox_xml::Cues::Stated(vec![
+            PositionMark {
+                name: "Break".to_string(),
+                ..cue_mark(-1, 40.0)
+            },
+            cue_mark(0, 12.0),
+            PositionMark {
+                end_seconds: Some(52.0),
+                ..cue_mark(-1, 50.0)
+            },
+        ]);
+        track
+    }
+
+    /// The changed XML imported, a dry run first: both reports, and the cue facts the real run
+    /// sent.
+    fn reimport_changed(lib: &FakeLibrary) -> (EnrichReport, EnrichReport, usize) {
+        let before = lib.write_count();
+        let dry = lib.enrich(&[rb_changed_in_rekordbox()], true);
+        assert_eq!(lib.write_count(), before, "a dry run writes nothing");
+        let run = lib.enrich(&[rb_changed_in_rekordbox()], false);
+        (dry, run, cue_facts_since(lib, before))
+    }
+
+    /// #250 C4 (ADR-059 §5, ADR-063 §4.4): an adopted track re-imported with cues changed in
+    /// rekordbox writes and retracts no cue, and the dry run and the import count it and say
+    /// so. The BPM is written as on any track, and the cues show as before.
+    #[test]
+    fn a_reimport_of_an_adopted_track_writes_no_cue_and_says_so() {
+        let lib = library_with_rekordbox_drop();
+        adopt(&lib);
+        let shown = shown_cues(&lib);
+        assert_eq!(shown.len(), 1, "only the user's copy shows: {shown:?}");
+
+        let (dry, run, cue_facts) = reimport_changed(&lib);
+        assert_eq!(cue_facts, 0, "{run:?}");
+        assert_eq!(run.facts.cues, Tally::default());
+        assert_eq!(run.facts.bpm, tally(1, 0), "the other facts as before");
+        assert_eq!(
+            (dry.facts, &dry.changes),
+            (run.facts, &run.changes),
+            "the dry run counts and lists what the import does"
+        );
+        assert_eq!(shown_cues(&lib), shown);
+        let out = said(&run, false).out;
+        assert!(
+            out.contains(&"    1 track kept MDMA cues (adopted)".to_string()),
+            "{out:#?}"
+        );
+        let dry_out = said(&dry, true).out;
+        assert!(
+            dry_out.contains(&"    1 track would keep MDMA cues (adopted)".to_string()),
+            "{dry_out:#?}"
+        );
+        assert!(
+            dry_out.contains(
+                &"[dry-run] Would keep MDMA's cues for Someone - Sunrise (adopted)".to_string()
+            ),
+            "{dry_out:#?}"
+        );
+    }
+
+    /// A track that is not adopted is restated as before: the old claim retracted, the three
+    /// new ones written, and no track is said to keep MDMA's cues.
+    #[test]
+    fn a_reimport_of_a_track_that_is_not_adopted_restates_rekordboxs_cues() {
+        let lib = library_with_rekordbox_drop();
+        let (dry, run, cue_facts) = reimport_changed(&lib);
+        assert_eq!(cue_facts, 4, "{run:?}");
+        assert_eq!(run.facts.cues, tally(4, 0));
+        assert_eq!(dry.facts, run.facts);
+        let out = said(&run, false).out.join("\n");
+        assert!(!out.contains("MDMA cues"), "{out}");
+    }
+
+    /// `track` imported from an XML with every kind, metadata and energy too: the report and
+    /// the energy's.
+    fn import_every_kind(
+        lib: &FakeLibrary,
+        track: &RekordboxTrack,
+    ) -> (EnrichReport, crate::EnergyReport) {
+        let mut energy = fresh_energy(false);
+        let report = crate::enrich::apply_entity(
+            &lib.backend,
+            ImportInput::xml(env!("CARGO_PKG_VERSION")),
+            false,
+            data::Mode::Import(data::Kinds::default()),
+            Some(&mut energy),
+            &hash(),
+            &[],
+            &[track],
+        );
+        (report, energy.finish().0)
+    }
+
+    /// The exception is the cues alone (ADR-063 §4.4): an adopted track re-imported with a
+    /// changed grid, key, BPM, title and rating gets every one of them as a track that is not
+    /// adopted does, the grid rewritten too.
+    #[test]
+    fn an_adopted_track_takes_every_change_of_rekordboxs_but_the_cues() {
+        let changed = RekordboxTrack {
+            name: "Sunset".to_string(),
+            tonality: Some("9A".to_string()),
+            tempo: TempoSet::single(crate::test_support::tempo_on_downbeat(520, 128.0)).into(),
+            rating: 204,
+            ..rb_changed_in_rekordbox()
+        };
+        let import = |adopted: bool| {
+            let lib = library_with_rekordbox_drop();
+            if adopted {
+                adopt(&lib);
+            }
+            let before = lib.backend.get_track(&hash()).unwrap();
+            let (report, energy) = import_every_kind(&lib, &changed);
+            let after = lib.backend.get_track(&hash()).unwrap();
+            assert_ne!(after.beat_grid, before.beat_grid, "adopted {adopted}");
+            assert_ne!(after.key, before.key, "adopted {adopted}");
+            (report, energy, (after.beat_grid, after.key, after.title))
+        };
+        let (adopted, adopted_energy, adopted_track) = import(true);
+        let (plain, plain_energy, plain_track) = import(false);
+
+        let but_cues = |report: &EnrichReport| data::FactTallies {
+            cues: Tally::default(),
+            ..report.facts
+        };
+        assert_eq!(but_cues(&adopted), but_cues(&plain));
+        assert_eq!(
+            (adopted.facts.beat_grid.applied, adopted.facts.key.applied),
+            (1, 1),
+            "{adopted:?}"
+        );
+        assert!(adopted.facts.metadata.applied > 0, "{adopted:?}");
+        assert_eq!(adopted_energy, plain_energy);
+        assert!(adopted_energy.tally.applied > 0, "{adopted_energy:?}");
+        assert_eq!(adopted_track, plain_track);
+        let not_cues = |report: &EnrichReport| -> Vec<data::Change> {
+            report
+                .changes
+                .iter()
+                .filter(|c| c.kind() != data::FactKind::Cue)
+                .cloned()
+                .collect()
+        };
+        assert_eq!(not_cues(&adopted), not_cues(&plain));
+        assert_eq!(plain.facts.cues.applied, 4, "{plain:?}");
+        assert_eq!(adopted.facts.cues, Tally::default());
+    }
+
+    /// The job applies a track's copies in batches. A track the user adopts between them is
+    /// counted and listed by the batch that sees it adopted, and once however many do.
+    #[test]
+    fn a_track_adopted_between_batches_of_its_copies_is_counted_once() {
+        let lib = FakeLibrary::new();
+        let copy = |n: u32, label: &str| RekordboxTrack {
+            location: format!("file://localhost/copy{n}.mp3"),
+            ..rb_cue(label)
+        };
+        let (first, second, third) = (copy(1, "Drop"), copy(2, "Break"), copy(3, "Break"));
+        let apply = |settled: &[&RekordboxTrack], fresh: &[&RekordboxTrack]| {
+            crate::enrich::apply_entity(
+                &lib.backend,
+                ImportInput::xml(env!("CARGO_PKG_VERSION")),
+                false,
+                data::Mode::Import(kinds_without_metadata()),
+                None,
+                &hash(),
+                settled,
+                fresh,
+            )
+        };
+        let mut report = apply(&[], &[&first]);
+        assert!(!report.changes.iter().any(data::Change::keeps_adopted_cues));
+        adopt(&lib);
+        let before = lib.write_count();
+        report.absorb(apply(&[&first], &[&second]));
+        report.absorb(apply(&[&first, &second], &[&third]));
+
+        assert_eq!(cue_facts_since(&lib, before), 0, "{report:?}");
+        let kept: Vec<_> = report
+            .changes
+            .iter()
+            .filter(|c| c.keeps_adopted_cues())
+            .collect();
+        assert_eq!(kept.len(), 1, "listed once: {kept:?}");
+        let out = said(&report, false).out;
+        assert!(
+            out.contains(&"    1 track kept MDMA cues (adopted)".to_string()),
+            "{out:#?}"
+        );
+    }
+
+    /// A track the library does not give (it may be adopted) gets none of rekordbox's cues,
+    /// and the report says its cues were left alone.
+    #[test]
+    fn a_track_the_library_does_not_give_gets_no_cue_and_a_warning() {
+        let lib = library_with_rekordbox_drop();
+        lib.answer(|request| match request {
+            LibraryRequest::GetTrack { .. } => Some(library_ipc_client::LibraryResponse::Error(
+                library_ipc_client::ProtocolError::Internal {
+                    message: "busy".into(),
+                },
+            )),
+            _ => None,
+        });
+        let before = lib.write_count();
+        let run = lib.enrich(&[rb_changed_in_rekordbox()], false);
+        assert_eq!(cue_facts_since(&lib, before), 0, "{run:?}");
+        assert_eq!(run.facts.cues, Tally::default());
+        assert_eq!(run.facts.bpm.applied, 1, "the other facts are written");
+        let said = said(&run, false);
+        let lines = [said.out, said.err].concat();
+        assert!(
+            lines.iter().any(|line| line
+                .starts_with("Failed to read Someone - Sunrise from the library: ")
+                && line.ends_with("; its memory cues were left alone")),
+            "{lines:#?}"
+        );
+    }
+
+    /// After a revert the next import restates rekordbox's cues as on a track never adopted.
+    #[test]
+    fn after_a_revert_a_reimport_restates_rekordboxs_cues() {
+        let lib = library_with_rekordbox_drop();
+        adopt(&lib);
+        revert(&lib);
+        let (dry, run, cue_facts) = reimport_changed(&lib);
+        assert_eq!(cue_facts, 4, "{run:?}");
+        assert_eq!(run.facts.cues, tally(4, 0));
+        assert_eq!(dry.facts, run.facts);
+    }
+
+    /// From a stick too: an adopted track whose stick states other cues writes nothing, and
+    /// the import's summary says it kept MDMA's cues.
+    #[test]
+    fn a_stick_import_of_an_adopted_track_writes_no_cue() {
+        let lib = library_with_rekordbox_grid(500);
+        seed_rekordbox_cues(&lib);
+        lib.seed(
+            &hash(),
+            adoption(),
+            library_ipc_client::user_fact_source("0"),
+        );
+        let other = library_with_rekordbox_grid(500);
+        other.seed(
+            &hash(),
+            MusicValue::MemoryCue {
+                position_ms: 2_020,
+                kind: CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            rekordbox_source("0"),
+        );
+        let shown = shown_cues(&lib);
+
+        let run = import_stick_of(&lib, &other);
+        assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
+        assert_eq!(shown_cues(&lib), shown);
+        assert!(
+            run.out.contains("    1 track kept MDMA cues (adopted)"),
+            "{}",
+            run.out
+        );
     }
 
     /// #308, pinned as it is today (#309): a stick MDMA exported of Gloria before
@@ -3251,14 +3579,11 @@ mod enrich_tests {
         assert_eq!(lib.write_count(), 0, "{}\n{}", run.out, run.err);
     }
 
-    /// #250, #304: a rekordbox grid whose bar 1 is late but which the library numbers from
-    /// another beat 0 is not re-read (its cues on beats would move): it is counted, in the dry
-    /// run and in the import, and nothing is written.
-    #[test]
-    fn a_late_bar_one_on_another_beat_base_is_counted_not_re_read() {
+    /// The library track with Gloria's rekordbox grid anchored a bar later, with bar 1 on that
+    /// anchor (a bar late), on another beat base than the stick's.
+    fn library_of_gloria_a_bar_late() -> FakeLibrary {
         let (now, _) = gloria_grids();
         let lattice = now.grid().unwrap();
-        // the same lattice anchored a bar later, with bar 1 on that anchor (a bar late)
         let later = BeatGrid {
             method: Some(GridMethod::RekordboxStick),
             ..BeatGrid::from_lattice(
@@ -3270,6 +3595,15 @@ mod enrich_tests {
         let lib = FakeLibrary::new();
         seed_the_library_track(&lib);
         seed_rekordbox(&lib, later);
+        lib
+    }
+
+    /// #250, #304: a rekordbox grid whose bar 1 is late but which the library numbers from
+    /// another beat 0 is not re-read (its cues on beats would move): it is counted, in the dry
+    /// run and in the import, and nothing is written.
+    #[test]
+    fn a_late_bar_one_on_another_beat_base_is_counted_not_re_read() {
+        let lib = library_of_gloria_a_bar_late();
 
         let dry = import_gloria(&lib, true);
         assert_eq!(dry.facts.beat_grid.bar_one_late, 1, "{dry:?}");
@@ -3282,6 +3616,23 @@ mod enrich_tests {
         let run = import_gloria(&lib, false);
         assert_eq!(run.facts.beat_grid.bar_one_late, 1);
         assert_eq!(lib.write_count(), 0);
+    }
+
+    /// The same through a stick import, whose job adds up the reports of its tracks: the late
+    /// bar 1 is still counted and said.
+    #[test]
+    fn a_stick_import_says_a_late_bar_one_on_another_beat_base() {
+        let lib = library_of_gloria_a_bar_late();
+        let (_, gloria) = library_of_gloria();
+
+        let run = import_stick_of(&lib, &gloria);
+        assert!(
+            run.out
+                .contains("    1 with bar 1 left late (beat base differs)"),
+            "{}\n{}",
+            run.out,
+            run.err
+        );
     }
 
     /// The cues the library shows now, in its order.

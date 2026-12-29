@@ -70,37 +70,88 @@ impl EnrichReport {
     }
 }
 
+/// Add `from`'s counts to `to`'s. Every field is named (no `..`), so a field added to the tally
+/// does not compile until it is summed here too.
 fn add_tally(
     to: &mut rekordbox_import_report::FactTally,
     from: &rekordbox_import_report::FactTally,
 ) {
-    to.applied += from.applied;
-    to.unchanged += from.unchanged;
-    to.kept_local += from.kept_local;
-    to.kept_mdma_edit += from.kept_mdma_edit;
-    to.failed += from.failed;
-    to.unknown_source += from.unknown_source;
+    let rekordbox_import_report::FactTally {
+        applied,
+        unchanged,
+        kept_local,
+        kept_mdma_edit,
+        failed,
+        unknown_source,
+        bar_one_late,
+    } = *from;
+    to.applied += applied;
+    to.unchanged += unchanged;
+    to.kept_local += kept_local;
+    to.kept_mdma_edit += kept_mdma_edit;
+    to.failed += failed;
+    to.unknown_source += unknown_source;
+    to.bar_one_late += bar_one_late;
 }
 
 impl EnrichReport {
-    /// Add what `other` did: the tallies sum, the changes and warnings follow.
+    /// List `change`. A library track's adopted cues kept (#250 C4) are listed once, however
+    /// many of its copies, or batches of them, saw it adopted.
+    fn list(&mut self, change: Change) {
+        let listed = change.keeps_adopted_cues()
+            && self
+                .changes
+                .iter()
+                .any(|c| c.keeps_adopted_cues() && c.entity() == change.entity());
+        if !listed {
+            self.changes.push(change);
+        }
+    }
+
+    /// Add what `other` did: the tallies sum, the changes and warnings follow. Every field is
+    /// named (no `..`), so a field added to the report or its tallies does not compile until
+    /// it is carried here too.
     pub fn absorb(&mut self, other: EnrichReport) {
-        let (to, from) = (&mut self.facts, &other.facts);
-        add_tally(&mut to.bpm, &from.bpm);
-        add_tally(&mut to.key, &from.key);
-        add_tally(&mut to.beat_grid, &from.beat_grid);
-        add_tally(&mut to.cues, &from.cues);
-        add_tally(&mut to.metadata, &from.metadata);
-        to.energy.applied += from.energy.applied;
-        to.energy.cleared += from.energy.cleared;
-        to.energy.kept_local += from.energy.kept_local;
-        to.energy.unchanged += from.energy.unchanged;
-        to.energy.failed += from.energy.failed;
-        self.changes.extend(other.changes);
-        self.warnings.extend(other.warnings);
-        self.grid_rows.extend(other.grid_rows);
+        let EnrichReport {
+            facts:
+                FactTallies {
+                    bpm,
+                    key,
+                    beat_grid,
+                    cues,
+                    energy,
+                    metadata,
+                },
+            changes,
+            warnings,
+            grid_rows,
+            transient,
+        } = other;
+        let to = &mut self.facts;
+        add_tally(&mut to.bpm, &bpm);
+        add_tally(&mut to.key, &key);
+        add_tally(&mut to.beat_grid, &beat_grid);
+        add_tally(&mut to.cues, &cues);
+        add_tally(&mut to.metadata, &metadata);
+        let rekordbox_import_report::EnergyTally {
+            applied,
+            cleared,
+            kept_local,
+            unchanged,
+            failed,
+        } = energy;
+        to.energy.applied += applied;
+        to.energy.cleared += cleared;
+        to.energy.kept_local += kept_local;
+        to.energy.unchanged += unchanged;
+        to.energy.failed += failed;
+        for change in changes {
+            self.list(change);
+        }
+        self.warnings.extend(warnings);
+        self.grid_rows.extend(grid_rows);
         if self.transient.is_none() {
-            self.transient = other.transient;
+            self.transient = transient;
         }
     }
 
@@ -325,6 +376,16 @@ fn is_current_cue(
     })
 }
 
+/// Did the user adopt `track`'s cues (#250 C4)? As the projection says it (`cue_owner`, from
+/// its one predicate of the user's live `CuesAdopted`). A library that does not say is read as
+/// not adopted: no adoption predates the field.
+fn cues_adopted(track: &TrackInfo) -> bool {
+    matches!(
+        track.cue_owner,
+        Some(library_ipc_client::CueOwner::Yours { adopted: Some(_) })
+    )
+}
+
 /// The cues the library shows, but for the ones whose rekordbox claim is `retired` (and still
 /// live: a claim already retracted is not shown any more).
 fn shown_without(track: &TrackInfo, retired: &[ClaimedCue]) -> Vec<CueInfo> {
@@ -477,7 +538,8 @@ impl Enricher<'_> {
             energy.note_copies(copies.iter().map(|track| (*track, entity)));
         }
         for (at, rb_track) in copies.iter().enumerate().skip(settled) {
-            // The current facts; when they cannot be fetched everything is written.
+            // The current facts; when they cannot be fetched everything but the cues is
+            // written.
             let fetched = self.library.get_track(entity);
             let existing = fetched.as_ref().ok();
             // Copies of the track that are one grid within 2 ms: the one the library already
@@ -514,9 +576,29 @@ impl Enricher<'_> {
                     Reading::of(&self.input, existing),
                 )
             };
+            // Rekordbox's cues are restated only on a track the library gave and whose cues
+            // the user did not adopt (ADR-059 §5); else they are left alone and it is said.
+            let restate_cues = self.mode.includes(Section::Cue)
+                && match &fetched {
+                    Ok(track) if cues_adopted(track) => {
+                        self.keep_adopted_cues(report, entity, &group);
+                        false
+                    }
+                    Ok(_) => true,
+                    Err(e) => {
+                        report.warnings.push(Warning {
+                            track: Some(track_ref(rb_track)),
+                            kind: WarningKind::FactReadFailed {
+                                section: Section::Cue,
+                                error: e.to_string(),
+                            },
+                        });
+                        false
+                    }
+                };
             // Rekordbox's cues are restated once per library track, by its first fresh copy,
             // against the cues of all copies; the later copies see them as retracted.
-            if at == settled {
+            if at == settled && restate_cues {
                 retired = self.retire_cues(report, entity, &group, existing, &grid_action, copies);
             }
             self.track(
@@ -524,7 +606,7 @@ impl Enricher<'_> {
                 entity,
                 existing,
                 grid_action,
-                &retired,
+                restate_cues.then_some(retired.as_slice()),
                 &group,
                 report,
             );
@@ -545,7 +627,8 @@ impl Enricher<'_> {
     }
 
     /// The facts of one matched rekordbox track. `existing` is the library track as it is
-    /// now (none when it could not be fetched: everything is then written).
+    /// now (none when it could not be fetched: everything but the cues is then written).
+    /// `retired` is none when rekordbox's cues are not restated on the track.
     #[allow(clippy::too_many_arguments)]
     fn track(
         &self,
@@ -553,7 +636,7 @@ impl Enricher<'_> {
         hash: &ContentHash,
         existing: Option<&TrackInfo>,
         grid_action: GridAction,
-        retired: &[ClaimedCue],
+        retired: Option<&[ClaimedCue]>,
         group: &TrackRef,
         report: &mut EnrichReport,
     ) {
@@ -621,6 +704,11 @@ impl Enricher<'_> {
 
         self.beat_grid(hash, group, existing, grid_action, report);
 
+        // Cues not restated (none `retired`: adopted, or the track unread): no cue of
+        // rekordbox's is stated.
+        let Some(retired) = retired else {
+            return;
+        };
         // Guard: a cue that already exists in the projection is not written. An incoming
         // cue without a label matches whatever label the existing cue has (USB sticks
         // carry no cue names). The cues about to be retracted do not count as existing.
@@ -701,6 +789,22 @@ impl Enricher<'_> {
             self.retract_cue(report, hash, who, &claim.claimed);
         }
         stale
+    }
+
+    /// List `hash`, a library track whose cues the user adopted, as one whose cues are kept:
+    /// the import writes and retracts none of its cues (ADR-059 §5, the named
+    /// exception to ADR-063 §4.4). Listed once per library track, by every batch of its copies
+    /// that sees it adopted (the report keeps one); a dry run lists it the same.
+    fn keep_adopted_cues(&self, report: &mut EnrichReport, hash: &ContentHash, who: &TrackRef) {
+        report.list(Change::Value {
+            track: who.clone(),
+            entity: hash.as_str().to_string(),
+            kind: FactKind::Cue,
+            action: ChangeAction::KeptMdma,
+            old: None,
+            new: None,
+            why: None,
+        });
     }
 
     /// Retract `claim`, rekordbox's cue, and list it; a dry run lists it once.
@@ -1011,6 +1115,80 @@ impl Enricher<'_> {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use rekordbox_import_report::{EnergyTally, FactTallies, FactTally};
+
+    /// A tally with every count set, each to another number from `base` on. Named field by
+    /// field (no `..`), so a field added to the tally does not compile until it is set here.
+    fn every_count(base: usize) -> FactTally {
+        FactTally {
+            applied: base,
+            unchanged: base + 1,
+            kept_local: base + 2,
+            kept_mdma_edit: base + 3,
+            failed: base + 4,
+            unknown_source: base + 5,
+            bar_one_late: base + 6,
+        }
+    }
+
+    /// Every tally of a report with every count set, each section to other numbers.
+    fn every_tally() -> FactTallies {
+        FactTallies {
+            bpm: every_count(1),
+            key: every_count(11),
+            beat_grid: every_count(21),
+            cues: every_count(31),
+            metadata: every_count(41),
+            energy: EnergyTally {
+                applied: 51,
+                cleared: 52,
+                kept_local: 53,
+                unchanged: 54,
+                failed: 55,
+            },
+        }
+    }
+
+    /// The reports of a stick import's tracks are added up (`absorb`): no count is dropped
+    /// (#250: `bar_one_late` was), and the sum of two is each count doubled.
+    #[test]
+    fn absorbing_a_report_carries_every_count() {
+        let report = super::EnrichReport {
+            facts: every_tally(),
+            ..super::EnrichReport::default()
+        };
+        let mut sum = super::EnrichReport::default();
+        sum.absorb(report.clone());
+        assert_eq!(sum.facts, report.facts);
+
+        sum.absorb(report);
+        let doubled = |t: FactTally| FactTally {
+            applied: 2 * t.applied,
+            unchanged: 2 * t.unchanged,
+            kept_local: 2 * t.kept_local,
+            kept_mdma_edit: 2 * t.kept_mdma_edit,
+            failed: 2 * t.failed,
+            unknown_source: 2 * t.unknown_source,
+            bar_one_late: 2 * t.bar_one_late,
+        };
+        assert_eq!(
+            sum.facts,
+            FactTallies {
+                bpm: doubled(every_count(1)),
+                key: doubled(every_count(11)),
+                beat_grid: doubled(every_count(21)),
+                cues: doubled(every_count(31)),
+                metadata: doubled(every_count(41)),
+                energy: EnergyTally {
+                    applied: 102,
+                    cleared: 104,
+                    kept_local: 106,
+                    unchanged: 108,
+                    failed: 110,
+                },
+            }
+        );
+    }
 
     /// A retract cancels every equal assertion of the source, the one just written too: a
     /// superseded grid that equals the new one is not retracted.

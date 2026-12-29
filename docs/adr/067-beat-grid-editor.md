@@ -165,4 +165,4 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 1. Where patterns live: per node, as there is no per-DJ identity yet.
 2. The memory-cue limit per player (to be measured).
 3. The exact position encoding (ADR-059).
-4. ~~Once MDMA exports user memory cues to a stick, re-importing that stick would add rekordbox `MemoryCue` duplicates of them: a rule is needed before export ships.~~ Answered by #250 C4: a re-import leaves an adopted track's cues alone and reports "kept MDMA cues" (ADR-059 §5, built in S2).
+4. ~~Once MDMA exports user memory cues to a stick, re-importing that stick would add rekordbox `MemoryCue` duplicates of them: a rule is needed before export ships.~~ Answered by #250 C4: a re-import leaves an adopted track's cues alone and reports "kept MDMA cues" (ADR-059 §5).

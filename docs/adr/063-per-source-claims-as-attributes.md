@@ -24,7 +24,7 @@ Accepted, 2026-12-11 (Joakim approved the direction).
   - ADR-021 (epochs), ADR-053 (tolerant readers), ADR-056 (tests prefer memory);
   - stainless-facts ADR-001, ADR-002, ADR-004, ADR-005, and ADR-007 decision 9 as reaffirmed on 2026-12-11 (johlrogge/stainless_facts#25).
 - **Issues:** #203 (expose sources).
-- **Amended by #250 C4 (rekordbox's cues become yours, docs/design/250-c4-adopt-cues.md), 2026-12-28:** §4.4, a named exception for adopted cues (built in S2).
+- **Amended by #250 C4 (rekordbox's cues become yours, docs/design/250-c4-adopt-cues.md), 2026-12-28:** §4.4, a named exception for adopted cues.
 
 ## Context
 
@@ -134,7 +134,7 @@ Accepted, 2026-12-11 (Joakim approved the direction).
    - **Priority 20, "MDMA user edits win":** the User tier is on top.
      - A rekordbox import always writes its own claim. That is what rekordbox says, and it is needed for the next comparison, for #203 and for a later revert.
      - The import reports "kept MDMA edit" when a live User claim outranks it. It never skips a write to protect an edit.
-     - **Exception: adopted cues (#250 C4, built in S2).** On a track whose cues the user adopted (a live `CuesAdopted`, ADR-059 §3), the import writes and retracts no cue claim of rekordbox's, and reports "kept MDMA cues". The adoption made the cues the user's and hid every other source's; MDMA's cues are what is exported, so a re-import of the stick MDMA wrote would otherwise state the user's own cues back as rekordbox claims. Rekordbox's claims from before the adoption stay in the log as the record of origin. Grids, BPM and key are not part of the exception.
+     - **Exception: adopted cues (#250 C4).** On a track whose cues the user adopted (a live `CuesAdopted`, ADR-059 §3), the import writes and retracts no cue claim of rekordbox's, and reports "kept MDMA cues". The adoption made the cues the user's and hid every other source's; MDMA's cues are what is exported, so a re-import of the stick MDMA wrote would otherwise state the user's own cues back as rekordbox claims. Rekordbox's claims from before the adoption stay in the log as the record of origin. Grids, BPM and key are not part of the exception.
    - **ADR-057 decisions 7 and 8 (rekordbox is master for BPM, key and grid):**
      - Within the Rekordbox claimant, the import being run replaces Rekordbox's earlier claim, compared at the incoming precision.
      - Over File and Analysis, rekordbox wins by tier.
