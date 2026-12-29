@@ -576,21 +576,26 @@ test("a hot cue set in the editor is the timeline the deck shows after Esc, with
   assertEquals([kept.data.cues, node.sent.filter((s) => s.path === path(A, "timeline")).length], [[cue], 1]);
 });
 
-/* ------------------------------------------------------------ your own phrase starts (#305 S1) */
+/* ------------------------------------------------------------ your own phrases (#305 S1, Ludwig 1854, 1855, 1858) */
 
 const SECTIONS_POST = "POST " + path(A, "sections");
-/** GRID after 4> in its first phrase: a start at beat 48 (24 s), the lines 16 bars from it. */
+/** GRID after 4>: the Drop at beat 48 (24 s), the guides 16 bars from it. */
 const PUSHED = grid({ by: "user", phrases_ms: [0, ...Array.from({ length: 14 }, (_, i) => 24_000 + i * 16_000)] });
-const PUSHED_SECTIONS = [{ beat: 48, at_ms: 24_000 }];
+const PUSHED_SECTIONS = [{ beat: 48, at_ms: 24_000, kind: "drop" as const }];
+/** The overview's phrase tints: type, name and where. */
+const tints = () => editor()!.querySelectorAll(".ed-overview .tl-sec").map((t) => [t.getAttribute("class"), t.getAttribute("data-text"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
 
-test("4> pushes the phrase's end: the node is asked, l lands on the new line, and the deck keeps the starts and lines after Esc", async () => {
+test("4> moves the next start: the node is asked, l lands on the new guide, the overview tints the phrase, and the deck keeps it after Esc", async () => {
   node.answers[SECTIONS_POST] = { status: 200, body: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } };
   await nodeSays("playing", A); // a preview from a list: the deck keeps its timeline
   await open();
+  assertEquals(tints(), []); // no starts, no tint
   typed("4>");
   await drawn();
   const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
   assertEquals(posts(path(A, "sections")), [{ op: "tail", at_ms: 0, bars: 4, expect, sections: [] }]);
+  // The Drop runs from 24 s to the end (240 s); the bars before it get no tint.
+  assertEquals(tints(), [["tl-sec tl-sec-drop", "Drop", "10%", "90%"]]);
   typed("l");
   await drawn();
   assertEquals(time(), "0:24 / 4:00");
@@ -600,14 +605,26 @@ test("4> pushes the phrase's end: the node is asked, l lands on the new line, an
   delete node.answers[SECTIONS_POST];
 });
 
-test("a refused push says why in Joakim's words: the next phrase onto the one after it, the last phrase, no grid", async () => {
+test("pd asks the node for a Drop on the cursor's bar, and dp to remove the cursor's phrase start", async () => {
+  node.answers[SECTIONS_POST] = { status: 200, body: { grid: GRID, cues: [], sections: [{ beat: 0, at_ms: 0, kind: "drop" }] } };
+  await open();
+  typed("pd");
+  await drawn();
+  typed("dp");
+  await drawn();
+  const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
+  assertEquals(posts(path(A, "sections")), [{ op: "place", at_ms: 0, kind: "drop", expect, sections: [] }, { op: "remove", at_ms: 0, expect, sections: [0] }]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("a refused phrase edit says why", async () => {
   for (const [reason, keys, want] of [
-    ["would_cross", ">", "That would move the next phrase's start onto the one after it, or past the track's end: a phrase ends where the next one starts or the track ends"],
-    ["would_cross", "<", "That would move the next phrase onto this one's start"],
-    ["no_phrase_end", ">", "The last phrase runs to the end of the track"],
-    ["bar_one", "<", "Bar 1 starts the first phrase; move it with p"],
+    ["would_cross", ">", "That would move the next phrase's start onto or past another phrase's start, or past the track's end"],
+    ["would_cross", "<", "That would move the next phrase's start onto or past another phrase's start, or past the track's end"],
+    ["no_next_start", ">", "No phrase starts after the cursor"],
+    ["no_phrase", "dp", "The cursor isn't in a phrase of yours"],
     ["no_length", ">", "The track's length isn't known yet, so its phrases can't be moved"],
-    ["no_grid", ">", "No beat grid to move a phrase on"],
+    ["no_grid", "pi", "No beat grid for phrases"],
   ]) {
     node.answers[SECTIONS_POST] = { status: 422, body: { error: "refused", reason } };
     await open();
@@ -634,16 +651,17 @@ test("an answer without sections can't be read: it says so and shows nothing new
   await drawn();
   typed("l");
   await drawn();
-  assertEquals([toastText(), time()], ["Couldn't push the phrase's end: The node's answer could not be read.", "0:16 / 4:00"]);
+  assertEquals([toastText(), time()], ["Couldn't move the next phrase's start: The node's answer could not be read.", "0:16 / 4:00"]);
   delete node.answers[SECTIONS_POST];
 });
 
-test("the help lists > and <", async () => {
+test("the help lists p, dp, > and <, and grid mode's B for bar 1", async () => {
   await open();
   typed("?");
   await drawn();
   const terms = editor()!.querySelectorAll(".ed-help dt").map((dt) => dt.textContent);
-  assertEquals([terms.includes(">"), terms.includes("<")], [true, true]);
+  assertEquals(["p", "dp", ">", "<", "B (grid mode)"].map((t) => terms.includes(t)), [true, true, true, true, true]);
+  assertEquals(terms.includes("p (grid mode)"), false);
 });
 
 test("an edit heard while the editor's preview plays with the click on starts it again from the cursor", async () => {

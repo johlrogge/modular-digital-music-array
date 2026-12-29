@@ -1,6 +1,6 @@
 // The overview strip of a track (ADR-054 section 5, ADR-067 section 2) as an utsikt root on its canvas paint
 // (ADR-068 §2, #262 S5.9): the waveform when the track has a spectrum, else a plain bar, with phrase lines, cue
-// markers (coloured and lettered like the scrolling view's) and a head (the playhead of a preview, the cursor of
+// markers (coloured and lettered like the scrolling view's), your phrases tinted by type (#305) and a head (the playhead of a preview, the cursor of
 // the editor), and the visible window when one is given. Never beats or bars: those belong to a zoomed-in view.
 // The preview deck's timeline (timeline.ts) and the editor (editorShell.ts) both use it. In the editor the wheel scrolls
 // it too (`onScroll`, at the strip's scale); the deck's strip leaves the wheel to the page. The phrase lines and the
@@ -21,7 +21,8 @@ import { wheelPx } from "./wheel.js";
 import { makeSurface } from "./overview.js";
 // The settling, the stretch and the spectrum's hold are shared with the editor's zoomed view (zoomedView.ts).
 import { settles, stretch, waveformRoot, type WaveformWorld } from "./waveformRoot.js";
-import type { ApiCue, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
+import { phraseSpans } from "./editorLogic.js";
+import type { ApiCue, ApiSection, ApiSectionKind, WaveformProfile, WaveformProfiles } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
 /** What a strip knows of the track's spectrum (timeline.ts spectrumOf): its meta, address and the node's profiles, none, or an error. */
@@ -77,8 +78,8 @@ export type StripEffect =
   /** Scroll to `frac` along the strip. */
   | { readonly type: "scroll"; readonly frac: number };
 
-/** No phrase lines and no cues. */
-export const NO_MARKS: StripMarks = { phrases: [], cues: [] };
+/** No phrase lines, no cues and no phrases of yours. */
+export const NO_MARKS: StripMarks = { phrases: [], cues: [], sections: [] };
 
 export const stripInitial = (profile: Profile | null, marks: StripMarks = NO_MARKS): StripState => ({ head: 0, played: 0, window: null, selection: null, profile, marks, size: null, asked: 0, picture: null });
 
@@ -143,6 +144,8 @@ export interface StripMarks {
   readonly phrases: readonly number[];
   /** A loop has its `end` too; `top` puts the marker where the pads are (waveformDraw cueOnTop). */
   readonly cues: readonly { readonly at: number; readonly end?: number; readonly kind: string; readonly text: string; readonly top: boolean }[];
+  /** Your phrases (#305): each from its start `at` to the next start or the end `end`, with its type and name. */
+  readonly sections: readonly { readonly at: number; readonly end: number; readonly kind: ApiSectionKind; readonly name: string }[];
 }
 
 /** What a strip draws that never changes: its title, and whether it has a waveform and the wheel scrolls it. */
@@ -179,6 +182,8 @@ export const stripView = (frame: StripFrame, draw: PictureDraw) => (s: StripStat
     frame.waveform
       ? v("canvas", { class: "tl-canvas", paint: paint(draw, s.picture), watch: { resized: (size) => ({ type: "sized", size }) } })
       : v("div", { class: "tl-fill", style: { "--w": pct(s.played) } }),
+    // A phrase of yours is a tint in its type's colour (.tl-sec-<type>, the theme's --phrase-<type>), its name at its start.
+    s.marks.sections.map((p) => v("i", { class: "tl-sec tl-sec-" + p.kind, "aria-hidden": "true", "data-text": p.name, style: { "--at": pct(p.at), "--w": pct(p.end - p.at) } })),
     s.marks.phrases.map((at) => v("i", { class: "tl-phrase", "aria-hidden": "true", style: { "--at": pct(at) } })),
     // A hot cue's (or hot loop's) marker sits at the top, the others' at the bottom; a loop is a band from its start to its end under it.
     s.marks.cues.flatMap((c) => {
@@ -207,6 +212,8 @@ const browserStrip = (): StripWorld => ({
 export interface StripOptions {
   readonly phrases_ms: readonly number[];
   readonly cues: readonly ApiCue[];
+  /** Your phrases, tinted by type. */
+  readonly sections: readonly ApiSection[];
   /** The one duration (ms) of waveform, lines and click. */
   readonly span: () => number;
   readonly spec: Spec;
@@ -224,10 +231,11 @@ export interface StripOptions {
   readonly onScroll?: (ms: number) => void;
 }
 
-/** The marks of phrase starts `phrases_ms` and `cues` along `span` ms. */
-const marksOf = (phrases_ms: readonly number[], cues: readonly ApiCue[], span: number): StripMarks => ({
+/** The marks of the 16-bar lines `phrases_ms`, `cues` and your phrases `sections` along `span` ms. */
+const marksOf = (phrases_ms: readonly number[], cues: readonly ApiCue[], sections: readonly ApiSection[], span: number): StripMarks => ({
   phrases: phrases_ms.map((ms) => fracOf(ms, span)),
   cues: cues.map((c) => ({ at: fracOf(c.at_ms, span), ...(isLoop(c) ? { end: fracOf(c.end_ms, span) } : {}), kind: c.kind, text: cueText(c), top: cueOnTop(c) })),
+  sections: phraseSpans(sections, span).map((p) => ({ at: fracOf(p.fromMs, span), end: fracOf(p.toMs, span), kind: p.kind, name: p.name })),
 });
 
 /**
@@ -262,7 +270,7 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
   return {
     el,
     start() {
-      root.start({ init: { state: stripInitial(profile, marksOf(o.phrases_ms, o.cues, o.span())), effects: [] }, update: stripUpdate, view: stripView(frame, draw) }, run);
+      root.start({ init: { state: stripInitial(profile, marksOf(o.phrases_ms, o.cues, o.sections, o.span())), effects: [] }, update: stripUpdate, view: stripView(frame, draw) }, run);
     },
     paint({ head, played }: { head: number; played: number }, visible: { from_ms: number; to_ms: number } | null = null, selected: { fromMs: number; toMs: number } | null = null) {
       const frac = (fromMs: number, toMs: number) => ({ from: fracOf(fromMs, o.span()), to: fracOf(toMs, o.span()) });
@@ -272,9 +280,9 @@ export function overview(o: StripOptions, world: StripWorld = browserStrip()) {
       profile = p;
       root.dispatch({ type: "profile", profile: p });
     },
-    /** Draw the phrase starts `phrases_ms` and `cues` (an edit moved them) over the same canvas. */
-    setMarks(phrases_ms: readonly number[], cues: readonly ApiCue[]) {
-      root.dispatch({ type: "marks", marks: marksOf(phrases_ms, cues, o.span()) });
+    /** Draw the 16-bar lines `phrases_ms`, `cues` and your phrases `sections` (an edit moved them) over the same canvas. */
+    setMarks(phrases_ms: readonly number[], cues: readonly ApiCue[], sections: readonly ApiSection[]) {
+      root.dispatch({ type: "marks", marks: marksOf(phrases_ms, cues, sections, o.span()) });
     },
     profile: () => profile,
     stop: root.stop,

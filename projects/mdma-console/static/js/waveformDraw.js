@@ -155,6 +155,8 @@ export const cueOnTop = isHotCue;
  */
 export const lineLeft = (x, w) => Math.round(x - w / 2);
 const MARKER_PX = 16; // css px: the side of a cue marker
+/** The colour of a phrase's name on its tint (#305): light, as every mark on the always-dark strip. */
+export const PHRASE_NAME = "rgba(255,255,255,0.9)";
 const BEAT_ONE_PX = 4; // css px: the width of the beat 1 marker, wider than any grid line
 
 /**
@@ -164,11 +166,13 @@ const BEAT_ONE_PX = 4; // css px: the width of the beat 1 marker, wider than any
  * the window, the preview playhead `head` when there is one and the cursor, in the colour `cursor`, at `cursorX` (null: out of the window, not drawn).
  * The selection (`selection`, from `x` to `endX`) is a band in its own (translucent) colour over the waveform and under the lines, and so
  * is a loop (a cue with a `span`), in LOOP_FILL. A cue's marker is at the top when `top` (a hot cue or loop), else at the bottom.
+ * Your phrases (`phrases`, #305) are tints in their type's colour from `x` to `endX`, under everything but the waveform, each
+ * with its name at `labelX` (its start; null: out of the window, no name), under the hot cues' markers, in PHRASE_NAME.
  * `width` and `height` are device pixels, `dpr` the ratio the css sizes (line widths, markers) scale by; every `x` is in device pixels.
  * @param {any} ctx a 2D context
- * @param {{ width: number, height: number, dpr: number, cursor: string, cursorX: number | null, head?: { x: number, colour: string } | null, beatOne?: { x: number, colour: string } | null, selection?: { x: number, endX: number, colour: string } | null, pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string, top?: boolean, span?: { x: number, endX: number } }[] }} frame
+ * @param {{ width: number, height: number, dpr: number, cursor: string, cursorX: number | null, head?: { x: number, colour: string } | null, beatOne?: { x: number, colour: string } | null, selection?: { x: number, endX: number, colour: string } | null, phrases?: { x: number, endX: number, colour: string, name: string, labelX: number | null }[], pages: { surface: any, x: number }[], lines: { x: number, kind: keyof typeof LINE_STYLE }[], cues: { x: number, kind: keyof typeof CUE_COLOUR, text: string, top?: boolean, span?: { x: number, endX: number } }[] }} frame
  */
-export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = null, beatOne = null, selection = null, pages, lines, cues }) {
+export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = null, beatOne = null, selection = null, phrases = [], pages, lines, cues }) {
   const px = (/** @type {number} */ css) => Math.max(1, Math.round(css * dpr));
   /** A full-height line `cssWidth` wide centred on `x`. @param {number} x @param {string} colour @param {number} cssWidth */
   const stripe = (x, colour, cssWidth) => {
@@ -184,12 +188,20 @@ export function paintScroll(ctx, { width, height, dpr, cursor, cursorX, head = n
     ctx.fillStyle = colour;
     ctx.fillRect(Math.round(x), 0, Math.round(endX) - Math.round(x), height);
   };
+  for (const { x, endX, colour } of phrases) band(x, endX, colour);
   for (const { span } of cues) if (span) band(span.x, span.endX, LOOP_FILL);
   if (selection) band(selection.x, selection.endX, selection.colour);
   for (const { x, kind } of lines) stripe(x, LINE_STYLE[kind].colour, LINE_STYLE[kind].width);
   if (beatOne) stripe(beatOne.x, beatOne.colour, BEAT_ONE_PX);
   const box = px(MARKER_PX);
   ctx.font = px(11) + "px sans-serif";
+  for (const { name, labelX } of phrases) {
+    if (labelX === null) continue;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillStyle = PHRASE_NAME;
+    ctx.fillText(name, Math.round(labelX) + px(4), box + px(2));
+  }
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   for (const { x, kind, text, top: onTop } of cues) {

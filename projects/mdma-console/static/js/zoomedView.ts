@@ -10,19 +10,20 @@
 // The pages are rendered at the canvas's size in device pixels once a resize has settled for RESIZE_MS; meanwhile
 // the last picture is stretched over the canvas, as the browser stretched the old bitmap before. The cursor has the
 // colour of the overview's head (--ed-cursor of .editor), the playhead --ed-playhead, beat 1 --ed-beat-one and the
-// selection --ed-selection, read once when the view starts. The cue colours are waveformDraw.js CUE_COLOUR.
+// selection --ed-selection, read once when the view starts, and so are your phrases' tints, --phrase-<type> (the theme's
+// tokens, #305). The cue colours are waveformDraw.js CUE_COLOUR.
 import type { Step } from "./ui/app.js";
 import { paint, type Size, type View, viewsOf } from "./ui/view.js";
 import { pageWorld } from "./pageFrames.js";
 import { emptyHost } from "./pageRoots.js";
 import { debounce } from "./flow.js";
-import { gridLines, grabStep, msAt, NO_GRAB, NO_WHEEL, neighbourPages, sceneOf, WHEEL_IDLE_MS, wheelStep, windowOf } from "./editorLogic.js";
+import { gridLines, grabStep, msAt, NO_GRAB, NO_WHEEL, neighbourPages, PHRASE_KINDS, phraseSpans, sceneOf, WHEEL_IDLE_MS, wheelStep, windowOf } from "./editorLogic.js";
 import { makeSurface } from "./overview.js";
 import { settles, stretch, waveformRoot, type WaveformWorld } from "./waveformRoot.js";
 import type { Spec } from "./overviewStrip.js";
 import { preparePage } from "./waveform.js";
 import { devicePx, paintScroll } from "./waveformDraw.js";
-import type { ApiCue, WaveformProfile } from "../../types/api.d.ts";
+import type { ApiCue, ApiSection, ApiSectionKind, WaveformProfile } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
 type Grab = typeof NO_GRAB;
@@ -38,10 +39,11 @@ export interface ZoomView {
   readonly selection?: { readonly fromMs: number; readonly toMs: number } | null;
 }
 
-/** What of a timeline body the view draws: the grid's lines (none without a grid) and the cues. */
+/** What of a timeline body the view draws: the grid's lines (none without a grid), the cues and your phrases. */
 export interface Timeline {
   readonly grid: Lines | null;
   readonly cues: readonly ApiCue[];
+  readonly sections: readonly ApiSection[];
 }
 
 /** The canvas's settled size in device pixels, and the ratio it was read at. */
@@ -65,6 +67,7 @@ export interface ZoomState {
   readonly url: string | null;
   readonly lines: Lines;
   readonly cues: readonly ApiCue[];
+  readonly sections: readonly ApiSection[];
   readonly durationMs: number;
   /** The canvas's size as last observed (CSS px), and the size its pages are rendered at. */
   readonly seen: Size | null;
@@ -113,6 +116,7 @@ export const zoomInitial = ({ data, url, profile, view, durationMs }: { data: Ti
   url,
   lines: gridLines(data),
   cues: data.cues,
+  sections: data.sections,
   durationMs,
   seen: null,
   size: null,
@@ -137,7 +141,7 @@ function planned(s: ZoomState, effects: readonly ZoomEffect[] = []): Step<ZoomSt
   const size = s.size;
   if (!size) return { state: s, effects };
   const shown = shownOf(s);
-  const scene = sceneOf({ win: windowOf(shown), widthPx: size.width, dpr: size.dpr, durationMs: s.durationMs, grid: s.lines, cues: [...s.cues], playheadMs: shown.playheadMs ?? null, cursorMs: shown.cursorMs, selection: s.view.selection ?? null });
+  const scene = sceneOf({ win: windowOf(shown), widthPx: size.width, dpr: size.dpr, durationMs: s.durationMs, grid: s.lines, cues: [...s.cues], playheadMs: shown.playheadMs ?? null, cursorMs: shown.cursorMs, selection: s.view.selection ?? null, phrases: phraseSpans(s.sections, s.durationMs) });
   const keyOf = (p: { startSec: number; endSec: number }) => [s.profile?.id, size.width, size.height, p.startSec, p.endSec].join("|");
   const visible = new Map(scene.pages.map((p) => [keyOf(p), p]));
   const near = new Map<string, { startSec: number; endSec: number }>([...visible, ...neighbourPages(scene.pages, s.durationMs).map((p) => [keyOf(p), p] as const)]);
@@ -177,7 +181,7 @@ export function zoomUpdate(s: ZoomState, a: ZoomAction): Step<ZoomState, ZoomEff
     case "profile":
       return a.profile === s.profile ? none(s) : planned({ ...s, profile: a.profile });
     case "timeline":
-      return planned({ ...s, lines: gridLines(a.data), cues: a.data.cues });
+      return planned({ ...s, lines: gridLines(a.data), cues: a.data.cues, sections: a.data.sections });
     case "sized": {
       if (s.seen && a.size.width === s.seen.width && a.size.height === s.seen.height) return none(s);
       const state = { ...s, seen: a.size };
@@ -234,6 +238,8 @@ export interface Colours {
   readonly playhead: string;
   readonly beatOne: string;
   readonly selection: string;
+  /** Each phrase type's tint. */
+  readonly phrases: Readonly<Record<ApiSectionKind, string>>;
 }
 
 /**
@@ -254,6 +260,7 @@ export const frameDraw = (colours: Colours, ratio: () => number) => (g: CanvasRe
     head: scene.head && { x: scene.head.x, colour: colours.playhead },
     beatOne: scene.beatOne && { x: scene.beatOne.x, colour: colours.beatOne },
     selection: scene.selection && { ...scene.selection, colour: colours.selection },
+    phrases: scene.phrases.map((p) => ({ x: p.x, endX: p.endX, colour: colours.phrases[p.kind], name: p.name, labelX: p.labelX })),
     pages: [...f.pages],
     lines: scene.lines,
     cues: scene.cues,
@@ -352,7 +359,9 @@ export function zoomedView(o: ZoomOptions, world: ZoomWorld = browserZoom()) {
     start() {
       const css = getComputedStyle(el);
       const colour = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
-      const colours = { cursor: colour("--ed-cursor", "#00e5ff"), playhead: colour("--ed-playhead", "#ff9100"), beatOne: colour("--ed-beat-one", "#c06bff"), selection: colour("--ed-selection", "rgba(0,229,255,0.22)") };
+      // A phrase type the theme gives no tint is drawn plain, as a band of no colour.
+      const phrases = Object.fromEntries(PHRASE_KINDS.map((k) => [k.kind, colour("--phrase-" + k.kind, "transparent")])) as Record<ApiSectionKind, string>;
+      const colours = { cursor: colour("--ed-cursor", "#00e5ff"), playhead: colour("--ed-playhead", "#ff9100"), beatOne: colour("--ed-beat-one", "#c06bff"), selection: colour("--ed-selection", "rgba(0,229,255,0.22)"), phrases };
       const init = zoomInitial({ data: o.data, url, profile: o.profile, view: o.view, durationMs: o.span() || 0 });
       root.start({ init: { state: init, effects: [] }, update: zoomUpdate, view: zoomView(frameDraw(colours, ratio)) }, run);
     },
@@ -363,6 +372,7 @@ export function zoomedView(o: ZoomOptions, world: ZoomWorld = browserZoom()) {
     setProfile(profile: Profile) {
       root.dispatch({ type: "profile", profile });
     },
+    /** Draw another grid, other cues or other phrases (an edit). */
     setTimeline(data: Timeline) {
       root.dispatch({ type: "timeline", data });
     },

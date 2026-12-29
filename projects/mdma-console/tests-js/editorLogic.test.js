@@ -3,6 +3,7 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, motionStops, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
+import { PHRASE_KINDS, phraseSpans } from "../static/js/editorLogic.js";
 import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, theirsAt, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { wheelPx } from "../static/js/wheel.js";
@@ -722,39 +723,60 @@ Deno.test("gridRefusal: the words for each refusal of the node, none for others"
   eq(gridRefusal({ body: { error: "boom" } }, nudge), null);
   eq(gridRefusal(null, nudge), null);
   eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
-  eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set the phrase start"]);
+  // B (grid mode) makes the cursor's beat beat 1: bar 1, which has nothing to do with phrases (Ludwig 1858).
+  eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set bar 1"]);
   eq(gridRefusal({ body: { reason: "no_grid" } }, { grid: "bar" }), "No beat grid to set a start on");
 });
 
-/* ------------------------------------------------------------ your own phrase starts (#305 S1) */
+/* ------------------------------------------------------------ your own phrases (#305 S1, Ludwig 1854, 1855, 1858) */
 
-Deno.test("editRequest: > and < go to the sections route, at the cursor, by bars, with the grid as expect and the starts on screen as beats", () => {
+Deno.test("editRequest: place, remove and move go to the sections route, at the cursor, with the grid as expect and the starts on screen as beats", () => {
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
-  const sections = [{ beat: 48, at_ms: 22_656 }];
+  const sections = [{ beat: 48, at_ms: 22_656, kind: "drop" }];
+  eq(editRequest({ sections: "place", kind: "intro" }, { grid, cues, sections }, 5_000.4), { path: "sections", body: { op: "place", at_ms: 5_000, kind: "intro", expect, sections: [48] } });
+  eq(editRequest({ sections: "remove" }, { grid, cues, sections }, 23_000), { path: "sections", body: { op: "remove", at_ms: 23_000, expect, sections: [48] } });
   eq(editRequest({ sections: "tail", dir: 1, n: 4 }, { grid, cues, sections }, 5_000.4), { path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect, sections: [48] } });
   eq(editRequest({ sections: "tail", dir: -1, n: 1 }, { grid, cues, sections }, 30_000), { path: "sections", body: { op: "tail", at_ms: 30_000, bars: -1, expect, sections: [48] } });
-  // No starts of yours yet: none seen. No grid: the node says so (422 no_grid).
-  eq(editRequest({ sections: "tail", dir: 1, n: 1 }, { grid, cues, sections: [] }, 0).body.sections, []);
   eq(editRequest({ sections: "tail", dir: 1, n: 1 }, { grid: null, cues: [], sections: [] }, 0).body, { op: "tail", at_ms: 0, bars: 1, expect: null, sections: [] });
-  eq(changesGrid({ sections: "tail", dir: 1, n: 1 }), false); // no beat moves: a click hears nothing new
+  for (const e of [{ sections: "place", kind: "drop" }, { sections: "remove" }, { sections: "tail", dir: 1, n: 1 }]) eq(changesGrid(e), false); // no beat moves: a click hears nothing new
 });
 
-Deno.test("a push's words: what it is called, and why the node refused it, in Joakim's terms (Ludwig 1849)", () => {
-  const push = { sections: "tail", dir: 1, n: 4 };
-  const pull = { sections: "tail", dir: -1, n: 1 };
-  eq([gridEditWhat(push), gridEditWhat(pull)], ["push the phrase's end", "pull the phrase's end"]);
-  // A phrase ends where the next one starts or the track ends: moving that start onto the one after it, or past the end, would end a phrase.
-  eq(gridRefusal({ body: { reason: "would_cross" } }, push), "That would move the next phrase's start onto the one after it, or past the track's end: a phrase ends where the next one starts or the track ends");
-  eq(gridRefusal({ body: { reason: "would_cross" } }, pull), "That would move the next phrase onto this one's start");
-  eq(gridRefusal({ body: { reason: "no_phrase_end" } }, push), "The last phrase runs to the end of the track");
-  // The cursor in the intro: its end is bar 1, which p moves. A track of no known length has no end to measure from.
-  for (const e of [push, pull]) eq(gridRefusal({ body: { reason: "bar_one" } }, e), "Bar 1 starts the first phrase; move it with p");
-  eq(gridRefusal({ body: { reason: "no_length" } }, push), "The track's length isn't known yet, so its phrases can't be moved");
-  eq(gridRefusal({ body: { reason: "no_grid" } }, push), "No beat grid to move a phrase on");
-  eq(gridRefusal({ body: { reason: "sections_changed" } }, push), "The phrases changed elsewhere; shown now");
-  eq(gridRefusal({ body: { reason: "grid_changed" } }, pull), "The grid changed elsewhere; shown now");
+Deno.test("a phrase edit's words: what it is called, and why the node refused it", () => {
+  const move = { sections: "tail", dir: 1, n: 4 };
+  const back = { sections: "tail", dir: -1, n: 1 };
+  const place = { sections: "place", kind: "breakdown" };
+  const remove = { sections: "remove" };
+  eq([gridEditWhat(move), gridEditWhat(back), gridEditWhat(place), gridEditWhat(remove)], ["move the next phrase's start", "move the next phrase's start", "place the Breakdown start", "remove the phrase's start"]);
+  for (const e of [move, back]) eq(gridRefusal({ body: { reason: "would_cross" } }, e), "That would move the next phrase's start onto or past another phrase's start, or past the track's end");
+  eq(gridRefusal({ body: { reason: "no_next_start" } }, move), "No phrase starts after the cursor");
+  eq(gridRefusal({ body: { reason: "no_phrase" } }, remove), "The cursor isn't in a phrase of yours");
+  eq(gridRefusal({ body: { reason: "no_length" } }, move), "The track's length isn't known yet, so its phrases can't be moved");
+  for (const e of [move, place, remove]) eq(gridRefusal({ body: { reason: "no_grid" } }, e), "No beat grid for phrases");
+  eq(gridRefusal({ body: { reason: "sections_changed" } }, place), "The phrases changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, back), "The grid changed elsewhere; shown now");
+  // Reasons of the earlier model are gone: the generic words say them.
+  for (const reason of ["bar_one", "no_phrase_end"]) eq(gridRefusal({ body: { reason } }, move), null);
+});
+
+Deno.test("the phrase types: seven, each with its letter after p and its name", () => {
+  eq(PHRASE_KINDS.map((k) => [k.key, k.kind, k.name]), [["i", "intro", "Intro"], ["u", "buildup", "Buildup"], ["k", "breakdown", "Breakdown"], ["d", "drop", "Drop"], ["m", "main", "Main"], ["b", "break", "Break"], ["o", "outro", "Outro"]]);
+});
+
+Deno.test("phraseSpans: each phrase runs from its start to the next start or the track's end; nothing before the first", () => {
+  const sections = [{ beat: 32, at_ms: 16_000, kind: "intro" }, { beat: 96, at_ms: 48_000, kind: "drop" }];
+  eq(phraseSpans(sections, 240_000), [{ fromMs: 16_000, toMs: 48_000, kind: "intro", name: "Intro" }, { fromMs: 48_000, toMs: 240_000, kind: "drop", name: "Drop" }]);
+  eq(phraseSpans([], 240_000), []);
+});
+
+Deno.test("scene: a phrase is a band cut to the window with its type, and its name sits at its start when that is in the window", () => {
+  const phrases = phraseSpans([{ beat: 2, at_ms: 1_000, kind: "drop" }, { beat: 8, at_ms: 4_000, kind: "outro" }], 5_000);
+  const at = (cursorMs) => sceneOf({ win: viewWindow(cursorMs, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], phrases }).phrases;
+  // The window is -900..3100 ms over 2000 px: half a px per ms.
+  eq(at(1100), [{ x: 950, endX: 2000, kind: "drop", name: "Drop", labelX: 950 }]);
+  eq(at(3900).map((p) => [p.kind, p.labelX === null]), [["drop", true], ["outro", false]]);
+  eq(sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [] }).phrases, []);
 });
 
 Deno.test("editShown: the phrase starts the node says show after an edit ride along, from a 200 or a 409", () => {

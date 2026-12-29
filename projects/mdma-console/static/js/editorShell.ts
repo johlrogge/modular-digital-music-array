@@ -104,6 +104,7 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
     strip = overview({
       phrases_ms: phrasesOf(ready.timeline),
       cues: ready.timeline.cues,
+      sections: ready.timeline.sections,
       span,
       spec: ready.spec,
       profile: ready.profile,
@@ -157,8 +158,8 @@ export function openEditor(track: ApiTrack, returnFocus: (follow: boolean) => vo
         // Kept by timeline.ts: the edit shows in the deck once the editor closes, and when it opens again. Both views
         // keep their nodes: neither flashes.
         storeTimeline(hash, { grid: e.grid, cues: [...e.cues], cue_owner: e.cue_owner, sections: [...e.sections] });
-        zoom?.setTimeline({ grid: e.grid, cues: e.cues });
-        return strip?.setMarks(phrasesOf(e), e.cues);
+        zoom?.setTimeline({ grid: e.grid, cues: e.cues, sections: e.sections });
+        return strip?.setMarks(phrasesOf(e), e.cues, e.sections);
       case "profile":
         return showProfile(e.profile, strip, zoom);
       case "foot":

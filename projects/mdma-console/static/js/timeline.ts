@@ -450,6 +450,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
       strip = overview({
         phrases_ms: phrasesOf(data),
         cues: data.cues.filter((c) => c.kind !== "hot"), // the hot cues are the pins
+        sections: data.sections,
         span,
         spec,
         profile,

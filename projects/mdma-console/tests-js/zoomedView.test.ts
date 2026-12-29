@@ -21,7 +21,7 @@ const PROFILES = { active: "rgb", profiles: [{ id: "rgb" }, { id: "blue" }] } as
 const [RGB, BLUE] = [PROFILES.profiles[0]!, PROFILES.profiles[1]!];
 const SPEC = { meta: { version: 1 }, url: "/spectra/a", profiles: PROFILES };
 const GRID = { beats_ms: [], bars_ms: [], phrases_ms: [8_000] };
-const DATA = { grid: GRID, cues: [] };
+const DATA = { grid: GRID, cues: [], sections: [] };
 /** The cursor at 8 s, 16 s in view: the window is 0 to 16 s, one page wide. */
 const VIEW = { cursorMs: 8_000, zoomSec: 16, viewMs: 8_000 };
 const CURSOR = "#00e5ff";
@@ -251,11 +251,29 @@ Deno.test("the preview's playhead and the selection band are drawn in their colo
   assertEquals([after("rgba(0,229,255,0.22)"), after("#ff9100")], [["fillRect", 50, 0, 50, 60], ["fillRect", 149, 0, 2, 60]]);
 });
 
+Deno.test("a phrase of yours is tinted in its type's theme colour from its start to the end, with its name at its start; none before it (#305)", async () => {
+  doc.body.style.setProperty("--phrase-drop", "rgba(255,64,64,0.2)");
+  try {
+    const { zv, canvas } = zoomed(SPEC, 1);
+    await sized(canvas(), 200, 60);
+    drawnSince(canvas());
+    zv.setTimeline({ grid: GRID, cues: [], sections: [{ beat: 8, at_ms: 4_000, kind: "drop" }] });
+    doc.tick();
+    const record = drawnSince(canvas());
+    const after = (style: string) => record[record.findIndex((d) => d[0] === "fillStyle" && d[1] === style) + 1];
+    // 0 to 16 s over 200 px: the Drop from 4 s (50 px) runs past the window's end; nothing is tinted before it.
+    assertEquals(after("rgba(255,64,64,0.2)"), ["fillRect", 50, 0, 150, 60]);
+    assertEquals(record.filter((d) => d[0] === "fillText").map((d) => d[1]), ["Drop"]);
+  } finally {
+    doc.body.style.removeProperty("--phrase-drop");
+  }
+});
+
 Deno.test("a new timeline draws its lines without a new view; a track without a spectrum draws its lines and asks for nothing", async () => {
   const { zv, canvas } = zoomed(SPEC, 1);
   await sized(canvas(), 200, 60);
   drawnSince(canvas());
-  zv.setTimeline({ grid: { ...GRID, phrases_ms: [4_000] }, cues: [] });
+  zv.setTimeline({ grid: { ...GRID, phrases_ms: [4_000] }, cues: [], sections: [] });
   doc.tick();
   const moved = phrases(canvas());
   const plain = zoomed({ meta: null }, 1);
