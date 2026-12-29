@@ -16,8 +16,8 @@
 //! latest one, so asserting the stick's would hide it, and there are no source tiers until
 //! ADR-063 R1.
 
-use crate::grid::{last_import_grid, plan_grid_action, GridAction, GridCase};
-use crate::precision::Precision;
+use crate::grid::{last_import_grid, plan_grid_action, GridAction, GridCase, Reading};
+use crate::precision::ImportInput;
 use crate::report::GridChoice;
 use library_ipc_client::{ContentHash, GridBy, TrackInfo};
 use music_facts::{BeatGrid, GridPrecision};
@@ -31,7 +31,7 @@ pub(crate) fn plan(
     hash: &ContentHash,
     choice: &GridChoice<'_>,
     existing: Option<&TrackInfo>,
-    precision: Precision,
+    input: &ImportInput,
 ) -> Option<(GridAction, GridVerdict)> {
     if decided.contains(hash) {
         return None;
@@ -43,15 +43,15 @@ pub(crate) fn plan(
     };
     // The one decision path of the import, with the grid the library really shows: a shown grid
     // that is not rekordbox's (the user's edit, another source's) is the three-way rule's
-    // `KeepMdma` or a replacement, never an upgrade: the shown grid is the latest one, so
-    // asserting the stick's would hide it (ADR-059 §5).
+    // `KeepMdma` or a replacement, never a re-read: the shown grid is the latest one, so
+    // asserting the stick's would hide it (ADR-059 §5, `Reading`).
     let action = plan_grid_action(
         decided,
         hash,
         choice,
         last_import_grid(Some(existing)).as_ref(),
         existing.beat_grid.as_ref(),
-        precision,
+        Reading::of(input, Some(existing)),
     );
     // The gate: only an upgrade of the grid this copy produced (a), or a track with no grid
     // (b; the host found its file probable), is written. Everything else is only listed.
@@ -59,33 +59,24 @@ pub(crate) fn plan(
         (GridChoice::Keep, _) => (GridAction::Nothing, GridVerdict::NoGridOnStick),
         (GridChoice::Conflict(_), _) => (GridAction::Nothing, GridVerdict::Conflict),
         (GridChoice::Variable(_), _) => (GridAction::Nothing, GridVerdict::NowVariable),
-        (_, GridAction::Unchanged) => (GridAction::Unchanged, GridVerdict::Unchanged),
-        // (an upgrade replaces rekordbox's own shown grid: a user's grid that merely equals it
-        // would be hidden by it, so it is listed instead)
+        (_, action @ (GridAction::Unchanged | GridAction::BarOneLate)) => {
+            (action, GridVerdict::Unchanged)
+        }
+        // the re-reads of rekordbox's own shown grid (the decision makes them over no other)
         (
             _,
             action @ GridAction::Write {
                 case: GridCase::FinerPrecision,
                 ..
             },
-        ) if crate::grid::shown_by_rekordbox(Some(existing)) => {
-            (action, GridVerdict::FinerPrecision)
-        }
-        // rekordbox's bar 1 re-read (#250): over its own shown grid only, like an upgrade; a
-        // user's grid that has the same beats is the user's to move (`p`), so it is unchanged
+        ) => (action, GridVerdict::FinerPrecision),
         (
             _,
             action @ GridAction::Write {
                 case: GridCase::BarOne,
                 ..
             },
-        ) => {
-            if crate::grid::shown_by_rekordbox(Some(existing)) {
-                (action, GridVerdict::BarOne)
-            } else {
-                (GridAction::Unchanged, GridVerdict::Unchanged)
-            }
-        }
+        ) => (action, GridVerdict::BarOne),
         (
             _,
             action @ GridAction::Write {
@@ -391,7 +382,7 @@ mod tests {
         })
         .out
         .join("\n");
-        assert!(said.contains("1 bar 1 re-read"), "{said}");
+        assert!(said.contains("1 with bar 1 re-read"), "{said}");
         assert!(said.contains("1 would be written"), "{said}");
 
         let first = reread(&lib, &track, false);
@@ -530,6 +521,9 @@ mod tests {
     }
 
     #[test]
+    /// The one gate of the re-reads (`grid::Reading`): over a user's grid shown above rekordbox's
+    /// the import makes none, so the track is the same grid as before, listed as unchanged with
+    /// the user's grid marked (as the import says of it too).
     fn a_user_grid_that_equals_rekordboxs_legacy_grid_is_listed_not_upgraded() {
         let lib = FakeLibrary::new();
         lib.seed(&hash('d'), MusicValue::BeatGrid(legacy()), rekordbox());
@@ -543,7 +537,7 @@ mod tests {
 
         let report = reread(&lib, &track, false);
 
-        assert_eq!(verdicts(&report), [GridVerdict::Differs]);
+        assert_eq!(verdicts(&report), [GridVerdict::Unchanged]);
         assert!(report.grid_rows[0].user_grid);
         assert_eq!(lib.write_count(), 0);
     }

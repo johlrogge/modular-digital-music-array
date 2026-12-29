@@ -423,6 +423,17 @@ pub fn rb(name: &str, rating: u32) -> RekordboxTrack {
     }
 }
 
+/// A rekordbox `<TEMPO>` on a downbeat (`Battito` 1) at `first_beat_ms`, 4/4 at `bpm`: what a
+/// rekordbox XML says of a grid whose first beat is a downbeat.
+pub fn tempo_on_downbeat(first_beat_ms: i32, bpm: f32) -> rekordbox_xml::xml::TempoAnchor {
+    rekordbox_xml::xml::TempoAnchor {
+        inizio_seconds: f64::from(first_beat_ms) / 1000.0,
+        bpm: Some(bpm),
+        metro_numerator: std::num::NonZeroU8::new(4),
+        battito: Some(1),
+    }
+}
+
 /// `n` stars (0 to 5).
 pub fn stars(n: u8) -> Stars {
     Stars::new(n).unwrap()

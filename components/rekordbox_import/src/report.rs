@@ -2114,7 +2114,7 @@ mod tests {
                     &choice,
                     Some(&stored),
                     Some(&stored),
-                    precision,
+                    crate::grid::Reading::over_rekordbox(precision),
                 );
                 assert_eq!(action, crate::grid::GridAction::Unchanged, "{centi}");
             }

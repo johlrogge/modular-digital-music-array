@@ -853,12 +853,8 @@ mod enrich_tests {
             total_time: 300,
             average_bpm: Some(128.0),
             tonality: Some("8A".to_string()),
-            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(&BeatGrid::new(
-                first_beat_ms,
-                Bpm::from_f32(128.0).unwrap(),
-                4,
-            )))
-            .into(),
+            tempo: TempoSet::single(crate::test_support::tempo_on_downbeat(first_beat_ms, 128.0))
+                .into(),
             cues: rekordbox_xml::Cues::Stated(vec![PositionMark {
                 name: String::new(),
                 mark_type: 0,
@@ -1113,11 +1109,7 @@ mod enrich_tests {
     /// variable tempo, whose first-anchor grid at `first_beat_ms` is only a truncation.
     fn rb_variable(first_beat_ms: i32) -> RekordboxTrack {
         let mut track = rb("Someone", first_beat_ms);
-        let first = rekordbox_roundtrip::tempo_from_grid(&BeatGrid::new(
-            first_beat_ms,
-            Bpm::from_f32(128.0).unwrap(),
-            4,
-        ));
+        let first = crate::test_support::tempo_on_downbeat(first_beat_ms, 128.0);
         let mut second = first.clone();
         second.inizio_seconds += 60.1;
         track.tempo = TempoSet::new(vec![first, second]).into();
@@ -2462,10 +2454,9 @@ mod enrich_tests {
         assert_eq!(downbeat_ms(after.beat_grid), Some(520));
     }
 
-    /// Where the grid's beat 1 is: what a stick or an XML says of a grid (the first beat of
-    /// the stick's grid is a bar start, the import keeps the beat before it).
-    /// The grid's first downbeat in the track (its first bar start at or after 0 ms), whichever
-    /// bar it counts as bar 1.
+    /// The grid's first downbeat in the track (its first bar start from the first beat a stick
+    /// lists, `first_bar_start_ms`), whichever bar it counts as bar 1: where a stick or an XML
+    /// puts its bars, compared without bar 1, which a re-read may move by whole bars (#250).
     fn downbeat_ms(grid: Option<BeatGrid>) -> Option<i64> {
         grid.and_then(|g| g.grid())
             .map(|g| i64::from(g.first_bar_start_ms()))
@@ -2878,13 +2869,13 @@ mod enrich_tests {
             .collect();
         assert_eq!(whys, [data::ChangeWhy::BarOne]);
         let out = said(&dry, true).out.join("\n");
-        assert!(out.contains("    of which bar 1 re-read (#250) 1"), "{out}");
+        assert!(out.contains("    of which 1 with bar 1 re-read"), "{out}");
         assert!(out.contains("(bar 1 re-read: "), "{out}");
 
         let run = import_gloria(&lib, false);
         assert_eq!(run.facts.beat_grid.applied, 1, "{run:?}");
         let out = said(&run, false).out.join("\n");
-        assert!(out.contains("    of which bar 1 re-read (#250) 1"), "{out}");
+        assert!(out.contains("    of which 1 with bar 1 re-read"), "{out}");
         let track = lib.backend.get_track(&hash()).unwrap();
         let shown = track.beat_grid.expect("a grid");
         assert_eq!(shown, now);
@@ -2963,6 +2954,123 @@ mod enrich_tests {
         let track = lib.backend.get_track(&hash()).unwrap();
         assert_eq!(track.beat_grid, Some(now), "the re-read is written");
         assert_eq!(shown_positions(&lib), before_cues);
+    }
+
+    /// Gloria as a rekordbox XML with one `<TEMPO>`.
+    fn gloria_xml(tempo: rekordbox_xml::xml::TempoAnchor) -> RekordboxTrack {
+        RekordboxTrack {
+            tempo: TempoSet::single(tempo).into(),
+            ..gloria()
+        }
+    }
+
+    fn import_xml(lib: &FakeLibrary, track: RekordboxTrack) -> EnrichReport {
+        lib.enrich_from(&[track], false, ImportInput::xml(env!("CARGO_PKG_VERSION")))
+    }
+
+    /// The ping-pong of #250's review: an XML naming the first downbeat with `Battito` 1 (MDMA's
+    /// export before #307) and a stick of the same grid say bar 1 a bar apart. Neither re-reads
+    /// the other's: in either order, after the first grid nothing is written but the stick's one
+    /// precision upgrade of an XML's legacy grid.
+    #[test]
+    fn xml_and_stick_imports_of_one_grid_do_not_take_turns_at_bar_one() {
+        let downbeat_xml = || gloria_xml(crate::test_support::tempo_on_downbeat(1_846, 130.0));
+        // the stick first
+        let (now, _) = gloria_grids();
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        seed_rekordbox(&lib, now);
+        for _ in 0..2 {
+            let xml = import_xml(&lib, downbeat_xml());
+            let stick = import_gloria(&lib, false);
+            assert_eq!(lib.write_count(), 0, "{xml:?}\n{stick:?}");
+        }
+        assert_eq!(lib.backend.get_track(&hash()).unwrap().beat_grid, Some(now));
+
+        // the XML first
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        import_xml(&lib, downbeat_xml());
+        let upgrade = import_gloria(&lib, false);
+        assert_eq!(
+            upgrade
+                .grid_changes()
+                .filter_map(|change| match change {
+                    data::Change::Grid { why, .. } => Some(*why),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [data::ChangeWhy::PrecisionUpgrade]
+        );
+        let writes = lib.write_count();
+        for _ in 0..2 {
+            import_xml(&lib, downbeat_xml());
+            import_gloria(&lib, false);
+        }
+        assert_eq!(lib.write_count(), writes);
+    }
+
+    /// #307: MDMA's XML export of a grid, imported back, writes nothing: the stick's grid of
+    /// Gloria, and an XML's, whose first beat is not a downbeat.
+    #[test]
+    fn an_mdma_xml_export_reimported_writes_nothing() {
+        let (now, _) = gloria_grids();
+        let rekordbox_xml = rekordbox_roundtrip::grid_from_tempo(
+            &rekordbox_xml::xml::TempoAnchor {
+                inizio_seconds: 0.461,
+                bpm: Some(130.0),
+                metro_numerator: std::num::NonZeroU8::new(4),
+                battito: Some(2),
+            },
+            None,
+        )
+        .unwrap();
+        let from_xml = BeatGrid {
+            method: Some(GridMethod::RekordboxXml),
+            ..rekordbox_xml
+        };
+        for shown in [now, from_xml] {
+            let lib = FakeLibrary::new();
+            seed_the_library_track(&lib);
+            seed_rekordbox(&lib, shown);
+            let export = rekordbox_roundtrip::tempo_from_grid(&shown);
+            assert_eq!((export.inizio_seconds, export.battito), (0.461, Some(2)));
+            let run = import_xml(&lib, gloria_xml(export));
+            assert_eq!(lib.write_count(), 0, "{shown}: {run:?}");
+        }
+    }
+
+    /// #250, #304: a rekordbox grid whose bar 1 is late but which the library numbers from
+    /// another beat 0 is not re-read (its cues on beats would move): it is counted, in the dry
+    /// run and in the import, and nothing is written.
+    #[test]
+    fn a_late_bar_one_on_another_beat_base_is_counted_not_re_read() {
+        let (now, _) = gloria_grids();
+        let lattice = now.grid().unwrap();
+        // the same lattice anchored a bar later, with bar 1 on that anchor (a bar late)
+        let later = BeatGrid {
+            method: Some(GridMethod::RekordboxStick),
+            ..BeatGrid::from_lattice(
+                &lattice
+                    .with_first_beat_ns(lattice.first_beat_ns() + 4 * 461_538_462)
+                    .with_beat_one(0),
+            )
+        };
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        seed_rekordbox(&lib, later);
+
+        let dry = import_gloria(&lib, true);
+        assert_eq!(dry.facts.beat_grid.bar_one_late, 1, "{dry:?}");
+        let out = said(&dry, true).out.join("\n");
+        assert!(
+            out.contains("    1 with bar 1 left late (beat base differs)"),
+            "{out}"
+        );
+        assert!(!out.contains('#'), "no issue numbers: {out}");
+        let run = import_gloria(&lib, false);
+        assert_eq!(run.facts.beat_grid.bar_one_late, 1);
+        assert_eq!(lib.write_count(), 0);
     }
 
     /// The cues the library shows now, in its order.

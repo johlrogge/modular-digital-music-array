@@ -174,17 +174,22 @@ pub fn grid_from_constant(constant: &ConstantGrid) -> BeatGrid {
 /// The `<TEMPO>` anchor an MDMA `BeatGrid` is written as on export: the exact
 /// inverse of [`grid_from_tempo`] for a single-anchor grid.
 ///
-/// `Inizio` is the grid's first bar start (counted from its beat 1) at or after 0 ms, in
-/// seconds, exactly as the lattice has it, and `Battito` is 1 (ADR-059 §8): a reader then has
-/// the downbeat itself in whole ms, not one rebuilt from an earlier beat, which can be 1 ms
-/// from the lattice's. `Bpm` is the grid's; `Metro` is `beats_per_bar/4` (0 beats per bar
-/// leaves `Metro` unset, which is written as 4/4).
+/// `Inizio` is the grid's first beat a format can list (the first in the track at whole ms
+/// from 0, `first_listed_beat`), in seconds, exactly as the lattice has it, and `Battito` is its
+/// place in the shown grid's bars (ADR-059 §8 as amended by #250): rekordbox's own XML says
+/// the same, and a reader takes bar 1 as the bar that beat sits in (rule A), so the bars and,
+/// when bar 1 is the bar the track starts in, the phrases read back. `Bpm` is the grid's;
+/// `Metro` is `beats_per_bar/4` (0 beats per bar leaves `Metro` unset, which is written as 4/4).
 pub fn tempo_from_grid(grid: &BeatGrid) -> TempoAnchor {
+    let (inizio_ms, battito) = grid.grid().map_or((0, 1), |lattice| {
+        let first = lattice.first_listed_beat();
+        (lattice.beat_ms(first).max(0), lattice.place_in_bar(first))
+    });
     TempoAnchor {
-        inizio_seconds: f64::from(grid.first_bar_start_ms()) / 1000.0,
+        inizio_seconds: inizio_ms as f64 / 1000.0,
         bpm: Some(grid.bpm.as_f32()),
         metro_numerator: NonZeroU8::new(grid.beats_per_bar),
-        battito: Some(1),
+        battito: Some(battito),
     }
 }
 
@@ -620,14 +625,15 @@ mod tests {
     // ── tempo_from_grid ───────────────────────────────────────────────────────
 
     #[test]
-    fn tempo_to_grid_to_tempo_is_the_identity_for_a_single_anchor_downbeat() {
-        for (inizio, bpm, metro) in [
-            (0.018, 128.0, 4),
-            (1.234, 127.57, 4),
-            (0.0, 174.0, 3),
-            (2.5, 99.99, 6),
+    fn tempo_to_grid_to_tempo_is_the_identity_for_an_anchor_on_the_first_beat() {
+        // Each anchor is the first beat in the track (less than a beat from 0), on any place.
+        for (inizio, bpm, metro, battito) in [
+            (0.018, 128.0, 4, 1),
+            (0.234, 127.57, 4, 2),
+            (0.0, 174.0, 3, 1),
+            (0.5, 99.99, 6, 4),
         ] {
-            let anchor = tempo(inizio, Some(bpm), Some(metro), Some(1));
+            let anchor = tempo(inizio, Some(bpm), Some(metro), Some(battito));
             let Some(grid) = grid_from_tempo(&anchor, None) else {
                 panic!("no grid for {anchor:?}");
             };
@@ -640,17 +646,17 @@ mod tests {
     }
 
     #[test]
-    fn a_beat_one_off_the_anchor_is_exported_as_the_first_bar_start_and_reads_back() {
-        // 120 BPM: beat 0 at 100 ms, beat 1 on beat 3 (1 600 ms): the first bar start in the
-        // track is 1 600 ms, a downbeat.
+    fn a_beat_one_off_the_anchor_is_exported_as_the_first_beat_on_its_place_and_reads_back() {
+        // 120 BPM: beat 0 at 100 ms, beat 1 on beat 3 (1 600 ms): the first beat in the track
+        // (100 ms) is beat 2 of its bar.
         let grid = BeatGrid {
             beat_one: 3,
             ..plain(100, Bpm::from_u32(120).unwrap())
         };
         let anchor = tempo_from_grid(&grid);
-        assert_eq!((anchor.inizio_seconds, anchor.battito), (1.6, Some(1)));
+        assert_eq!((anchor.inizio_seconds, anchor.battito), (0.1, Some(2)));
         let back = grid_from_tempo(&anchor, None).expect("a grid");
-        assert_eq!((back.first_beat_ms, back.beat_one), (1_600, 0));
+        assert_eq!((back.first_beat_ms, back.beat_one), (100, -1));
         assert!(back.same_bar_phase_as(&grid));
         // Beat 1 a beat before beat 0: the same bars, so the same export.
         let late = BeatGrid {
@@ -668,15 +674,35 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_anchor_is_exported_at_its_first_bar_start_from_zero_and_reads_back_as_the_lattice(
-    ) {
-        // 120 BPM in 4/4: beats at -100, 400, ...; bar starts at -100, 1 900.
+    fn a_negative_anchor_is_exported_at_its_first_beat_in_the_track_and_reads_back_as_the_lattice()
+    {
+        // 120 BPM in 4/4: beats at -100, 400, ...; bar starts at -100, 1 900. The first beat in
+        // the track (400 ms) is beat 2 of the bar from -100 ms, bar 1.
         let grid = plain(-100, Bpm::from_u32(120).unwrap());
         let anchor = tempo_from_grid(&grid);
-        assert_eq!((anchor.inizio_seconds, anchor.battito), (1.9, Some(1)));
+        assert_eq!((anchor.inizio_seconds, anchor.battito), (0.4, Some(2)));
         let back = grid_from_tempo(&anchor, None).expect("a grid");
-        assert_eq!((back.first_beat_ms, back.beat_one), (1_900, 0));
-        assert!(back.same_bar_phase_as(&grid), "the same bars");
+        assert_eq!((back.first_beat_ms, back.beat_one), (400, -1));
+        assert_eq!(back.grid().unwrap().beat_one_ms(), -100, "the same bar 1");
+    }
+
+    /// #250, #307: Gloria's grid as the stick import gives it (beat 0 on the first downbeat at
+    /// 1 846 ms, bar 1 at -0.54 ms) is exported as rekordbox's own XML has it, its first beat at
+    /// 461 ms on beat 2, and reads back with bar 1 where it was.
+    #[test]
+    fn gloria_is_exported_as_rekordbox_states_it_and_keeps_bar_one() {
+        let lattice = music_primitives::BeatGrid::from_fine(
+            1_845_615_385,
+            music_primitives::NanoBpm::new(130_000_000_000).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        )
+        .with_beat_one(-4);
+        let grid = BeatGrid::from_lattice(&lattice);
+        let anchor = tempo_from_grid(&grid);
+        assert_eq!((anchor.inizio_seconds, anchor.battito), (0.461, Some(2)));
+        let back = grid_from_tempo(&anchor, None).expect("a grid");
+        assert_eq!((back.first_beat_ms, back.beat_one), (461, -1));
+        assert_eq!(back.grid().unwrap().beat_one_ms(), lattice.beat_one_ms());
     }
 
     #[test]

@@ -484,22 +484,18 @@ pub mod xml {
             return variable(i, DeviationCause::BarPosition, None);
         }
         // Bar 1 is the bar of the first beat the stick lists (#250), which may precede the
-        // run: its index counts back from the run's first beat, gaps included.
-        let (listed_index, listed) = beats
+        // run: its index counts back from the run's first beat, gaps included. The bars are the
+        // run's (from its first beat's place), so a listed beat whose own place disagrees with
+        // them still has a bar of the run; it does not make the grid variable.
+        let listed_index = beats
             .iter()
-            .enumerate()
-            .find(|(_, b)| b.tempo_centi != 0)
-            .unwrap_or((first_index, first));
+            .position(|b| b.tempo_centi != 0)
+            .unwrap_or(first_index);
         let four = std::num::NonZeroU8::new(4).unwrap_or(std::num::NonZeroU8::MIN);
-        let bar_one = bar_one_index(
-            listed_index as i64 - first_index as i64,
-            listed.bar_position,
-            four,
-        );
-        // (its bar position runs on into the run's, or bar 1 would not be a bar start of it)
-        if (bar_one - bar_one_index(0, first.bar_position, four)).rem_euclid(4) != 0 {
-            return variable(listed_index, DeviationCause::BarPosition, None);
-        }
+        let run_bar = i64::from(bar_one_index(0, first.bar_position, four));
+        let listed = listed_index as i64 - first_index as i64;
+        let bar_one =
+            i32::try_from(run_bar + (listed - run_bar).div_euclid(4) * 4).unwrap_or(i32::MIN);
         // Beat numbers are the PQTZ's, from the first of the run: a beat with no tempo is a gap.
         let samples: Vec<(i64, i64)> = run
             .iter()
@@ -1330,6 +1326,29 @@ pub mod xml {
                 .lattice
                 .phrases(180_000, music_primitives::BarsPerPhrase::DEFAULT);
             assert!(phrases[0] <= 1, "{phrases:?}");
+        }
+
+        /// A stick whose beats before the first downbeat state places that do not run on into it
+        /// stays the constant grid it is (it used to be): bar 1 is the run's bar holding the first
+        /// listed beat, whatever place that beat states.
+        #[test]
+        fn a_first_beat_on_an_inconsistent_place_keeps_the_grid_constant() {
+            // 120 BPM; the downbeat at 1 500 ms is the 4th beat, so the first should be on 2.
+            let mut beats: Vec<StickBeat> = (0..16u32)
+                .map(|n| StickBeat {
+                    time_ms: n * 500,
+                    bar_position: ((n + 1) % 4 + 1) as u8,
+                    tempo_centi: 12_000,
+                })
+                .collect();
+            beats[0].bar_position = 4;
+            let TempoKind::Constant(grid) = GridEvidence::Beats(beats).classify(None) else {
+                panic!("constant expected");
+            };
+            assert_eq!(
+                (grid.lattice.first_beat_ms(), grid.lattice.beat_one()),
+                (1_500, -4)
+            );
         }
 
         /// A stick whose first listed beat is a downbeat keeps beat 1 on it.

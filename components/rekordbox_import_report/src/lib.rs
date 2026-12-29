@@ -764,6 +764,11 @@ pub struct FactTally {
     /// A dry run could not tell whether a retract would find its fact (a grid stored without
     /// a method, which may be another source's): see [`ChangeAction::RetractIfImported`].
     pub unknown_source: usize,
+    /// Of `unchanged`, the grids whose bar 1 is not rekordbox's and is left so, because the
+    /// library numbers their beats from another beat 0 and a re-read would move the cues on
+    /// them (#250, #304). Reports from before it have none.
+    #[serde(default)]
+    pub bar_one_late: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

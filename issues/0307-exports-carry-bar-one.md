@@ -1,5 +1,5 @@
 ---
-status: open
+status: done
 roadmap: grid-editor
 ---
 
@@ -10,3 +10,5 @@ Found building the #250 phrase anchor fix (2026-12-29, ADR-059 §7 as amended). 
 So a re-import of MDMA's own export re-reads bar 1 once (`BarOne`) over a rekordbox grid that is shown, and rekordbox, given MDMA's XML, counts its bars from the later bar start. A user grid is not touched.
 
 Done when the XML writes `Inizio` at the first beat in the track with the `Battito` of its place in the shown grid's bars (as rekordbox's own XML does), the stick export lists its beats the same way, and a test shows that an export of a grid whose bar 1 is the bar touching 0 ms reads back with the same `beat_one` from either format.
+
+Done in feature/phrase-anchor (2026-12-29): `tempo_from_grid` writes the first listed beat and its place; the import compares an incoming grid where it is anchored. The stick export already lists its beats back to 0 ms with their places; its read-back of a grid whose first downbeat is a fraction of a ms off whole ms is #308.
