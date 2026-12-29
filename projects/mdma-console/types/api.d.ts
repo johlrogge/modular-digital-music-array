@@ -166,7 +166,7 @@ export type ApiGridExpect = Pick<ApiGrid, "first_beat_ms" | "bpm_hundredths" | "
  * The body of POST /api/tracks/{hash}/sections (editorLogic sectionsEdit, #305 S1): the end of the phrase at `at_ms` (the
  * cursor) moves `bars` bars (> later, < earlier). `expect` is the grid on screen and `sections` the beats of your starts on
  * screen. Replies 200 `{grid, cues, cue_owner, sections}`; 409 `{error, reason: "grid_changed" | "sections_changed", grid,
- * cues, cue_owner, sections}` (what shows now); 422 `{error, reason: "no_grid" | "would_cross" | "no_phrase_end"}`.
+ * cues, cue_owner, sections}` (what shows now); 422 `{error, reason: "no_grid" | "would_cross" | "no_phrase_end" | "bar_one" | "no_length"}`.
  */
 export interface ApiSectionsEdit {
   op: "tail";

@@ -641,7 +641,8 @@ export const gridEditWhat = (effect) => (effect.sections ? (Number(effect.dir) >
  * A delete refused where a cue not yours shows (`theirs`, theirsAt) says how to make the cues yours.
  * A push or pull (> <) is refused in Joakim's terms (Ludwig 1849): a phrase ends where the next one starts or the track
  * ends, so `would_cross` is the next start moved onto the one after it or past the end (>), or onto the phrase's own
- * start (<), and `no_phrase_end` is the last phrase, which runs to the end.
+ * start (<), `no_phrase_end` is the last phrase, which runs to the end, `bar_one` a phrase that ends at bar 1 (the intro;
+ * p moves bar 1) and `no_length` a track whose length the node does not know.
  * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown, sections?: string, dir?: number }} effect the edit that was refused
  * @param {boolean} [theirs]
  */
@@ -653,6 +654,8 @@ export function gridRefusal(e, effect, theirs) {
     sections_changed: "The phrases changed elsewhere; shown now",
     would_cross: Number(effect.dir) > 0 ? "That would move the next phrase's start onto the one after it, or past the track's end: a phrase ends where the next one starts or the track ends" : "That would move the next phrase onto this one's start",
     no_phrase_end: "The last phrase runs to the end of the track",
+    bar_one: "Bar 1 starts the first phrase; move it with p",
+    no_length: "The track's length isn't known yet, so its phrases can't be moved",
     no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
     nothing_to_adopt: "No rekordbox cues to make yours",
     not_rekordbox: "These cues aren't all rekordbox's, so they can't be adopted",

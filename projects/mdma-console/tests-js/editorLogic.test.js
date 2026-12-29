@@ -749,6 +749,9 @@ Deno.test("a push's words: what it is called, and why the node refused it, in Jo
   eq(gridRefusal({ body: { reason: "would_cross" } }, push), "That would move the next phrase's start onto the one after it, or past the track's end: a phrase ends where the next one starts or the track ends");
   eq(gridRefusal({ body: { reason: "would_cross" } }, pull), "That would move the next phrase onto this one's start");
   eq(gridRefusal({ body: { reason: "no_phrase_end" } }, push), "The last phrase runs to the end of the track");
+  // The cursor in the intro: its end is bar 1, which p moves. A track of no known length has no end to measure from.
+  for (const e of [push, pull]) eq(gridRefusal({ body: { reason: "bar_one" } }, e), "Bar 1 starts the first phrase; move it with p");
+  eq(gridRefusal({ body: { reason: "no_length" } }, push), "The track's length isn't known yet, so its phrases can't be moved");
   eq(gridRefusal({ body: { reason: "no_grid" } }, push), "No beat grid to move a phrase on");
   eq(gridRefusal({ body: { reason: "sections_changed" } }, push), "The phrases changed elsewhere; shown now");
   eq(gridRefusal({ body: { reason: "grid_changed" } }, pull), "The grid changed elsewhere; shown now");

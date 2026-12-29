@@ -605,6 +605,8 @@ test("a refused push says why in Joakim's words: the next phrase onto the one af
     ["would_cross", ">", "That would move the next phrase's start onto the one after it, or past the track's end: a phrase ends where the next one starts or the track ends"],
     ["would_cross", "<", "That would move the next phrase onto this one's start"],
     ["no_phrase_end", ">", "The last phrase runs to the end of the track"],
+    ["bar_one", "<", "Bar 1 starts the first phrase; move it with p"],
+    ["no_length", ">", "The track's length isn't known yet, so its phrases can't be moved"],
     ["no_grid", ">", "No beat grid to move a phrase on"],
   ]) {
     node.answers[SECTIONS_POST] = { status: 422, body: { error: "refused", reason } };
