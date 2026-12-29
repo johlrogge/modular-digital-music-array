@@ -174,19 +174,20 @@ pub fn grid_from_constant(constant: &ConstantGrid) -> BeatGrid {
 /// The `<TEMPO>` anchor an MDMA `BeatGrid` is written as on export: the exact
 /// inverse of [`grid_from_tempo`] for a single-anchor grid.
 ///
-/// `Inizio` is the grid's first beat a format can list (the first in the track at whole ms
-/// from 0, `first_listed_beat`), in seconds, exactly as the lattice has it, and `Battito` is its
+/// `Inizio` is the grid's first beat a format can list (the first of `listed_beats`, as the
+/// stick's PQTZ starts), in seconds, exactly as the lattice has it, and `Battito` is its
 /// place in the shown grid's bars (ADR-059 §8 as amended by #250): rekordbox's own XML says
 /// the same, and a reader takes bar 1 as the bar that beat sits in (rule A), so the bars and,
 /// when bar 1 is the bar the track starts in, the phrases read back. `Bpm` is the grid's;
 /// `Metro` is `beats_per_bar/4` (0 beats per bar leaves `Metro` unset, which is written as 4/4).
 pub fn tempo_from_grid(grid: &BeatGrid) -> TempoAnchor {
-    let (inizio_ms, battito) = grid.grid().map_or((0, 1), |lattice| {
-        let first = lattice.first_listed_beat();
-        (lattice.beat_ms(first).max(0), lattice.place_in_bar(first))
-    });
+    // The first of the beats a format lists (`listed_beats`, the PQTZ's too), wherever it is.
+    let (battito, inizio_ms) = grid
+        .grid()
+        .and_then(|lattice| lattice.listed_beats(u32::MAX).next())
+        .unwrap_or((1, 0));
     TempoAnchor {
-        inizio_seconds: inizio_ms as f64 / 1000.0,
+        inizio_seconds: f64::from(inizio_ms) / 1000.0,
         bpm: Some(grid.bpm.as_f32()),
         metro_numerator: NonZeroU8::new(grid.beats_per_bar),
         battito: Some(battito),

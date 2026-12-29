@@ -135,6 +135,11 @@ pub(crate) fn export_date(day: Day) -> ExportDate {
 /// format can list, at or after 0 ms, each at the lattice's whole ms with its place in the bar,
 /// until the end of the track (`BeatGrid::listed_beats`). A constant grid from a whole-ms
 /// downbeat would be rounded twice, and count a beat a fraction of a ms before 0 onto 0 ms.
+///
+/// A track too short for any beat gets the constant grid from its first bar start instead,
+/// which cdj-media expands to no beats too: cdj-media 0.5.0 takes the row's tempo from a beat
+/// list's first beat, so an empty list would give the row tempo 0, and the constant grid keeps
+/// the grid's tempo on the row.
 fn map_grid(grid: Option<&BeatGridInfo>, duration_ms: u32) -> (Grid, bool) {
     let lattice = match grid.map(BeatGridInfo::grid) {
         None => return (Grid::None, false),
@@ -142,13 +147,17 @@ fn map_grid(grid: Option<&BeatGridInfo>, duration_ms: u32) -> (Grid, bool) {
         Some(_) => return (Grid::None, true),
     };
     let tempo = Bpm::from_centi(lattice.bpm().as_hundredths());
-    let beats = lattice
+    let beats: Vec<Beat> = lattice
         .listed_beats(duration_ms)
         .map(|(place, ms)| {
             let place = BeatInBar::new(u16::from(place)).expect("a place in a 4/4 bar is 1 to 4");
             Beat::new(place, tempo, Millis::new(ms))
         })
         .collect();
+    if beats.is_empty() {
+        let first_beat = Millis::new(lattice.first_bar_start_ms());
+        return (Grid::Constant { first_beat, tempo }, false);
+    }
     (Grid::Beats(BeatGrid::new(beats)), false)
 }
 
@@ -402,6 +411,22 @@ mod tests {
         let (beats, tempos) = listed(&grid(241, 123.456, 4), 1_500);
         assert_eq!(beats, [(1, 241), (2, 727), (3, 1_213)]);
         assert_eq!(tempos, [12_346]);
+    }
+
+    /// No beat in the track: the constant grid from the first bar start, so the row keeps the
+    /// grid's tempo (cdj-media gives an empty beat list the tempo 0).
+    #[test]
+    fn a_track_too_short_for_a_beat_gets_the_constant_grid() {
+        assert_eq!(
+            map_grid(Some(&grid(200, 126.0, 4)), 100),
+            (
+                Grid::Constant {
+                    first_beat: Millis::new(200),
+                    tempo: Bpm::from_centi(12_600),
+                },
+                false
+            )
+        );
     }
 
     #[test]

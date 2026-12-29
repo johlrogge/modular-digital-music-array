@@ -3109,18 +3109,7 @@ mod enrich_tests {
     #[test]
     fn an_mdma_stick_of_an_adopted_gloria_moves_no_cue() {
         let (now, lib) = library_of_gloria();
-        let user = library_ipc_client::user_fact_source("0");
-        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
-            "from": music_facts::CueOrigin::Rekordbox,
-            "at": "2026-12-28T12:00:00Z",
-        }))
-        .unwrap();
-        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
-        for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
-            lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
-        }
-        let before_cues = shown_positions(&lib);
-        assert_eq!(before_cues.len(), 3, "{before_cues:?}");
+        let before_cues = adopt_cues_on_beats(&lib);
 
         let (stick, states) = stick_of_library(&lib);
         let run = crate::test_support::run_stick(
@@ -3134,6 +3123,112 @@ mod enrich_tests {
         let track = lib.backend.get_track(&hash()).unwrap();
         assert_eq!(track.beat_grid, Some(now));
         assert_eq!(shown_positions(&lib), before_cues);
+    }
+
+    /// The track's cues adopted, with the user's `CueOnBeat`s on beats -3, 64 and 128: the
+    /// positions they show at.
+    fn adopt_cues_on_beats(lib: &FakeLibrary) -> Vec<u32> {
+        let user = library_ipc_client::user_fact_source("0");
+        let adoption: music_facts::CuesAdoption = serde_json::from_value(serde_json::json!({
+            "from": music_facts::CueOrigin::Rekordbox,
+            "at": "2026-12-28T12:00:00Z",
+        }))
+        .unwrap();
+        lib.seed(&hash(), MusicValue::CuesAdopted(adoption), user.clone());
+        for (beat, index) in [(-3, 0), (64, 1), (128, 2)] {
+            lib.seed(&hash(), user_cue_on_beat(beat, index), user.clone());
+        }
+        let shown = shown_positions(lib);
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        shown
+    }
+
+    /// #308, pinned as it is today (#309): a stick MDMA exported of Gloria before
+    /// v0.69.0, a constant grid from the whole-ms downbeat (1 846 ms), lists a beat at 0 ms on
+    /// bar position 1, so the import reads another grid, writes it, and the cues on beats move.
+    #[test]
+    fn an_mdma_stick_of_gloria_from_before_v0_69_re_imports_as_another_grid() {
+        let (now, lib) = library_of_gloria();
+        let before_cues = adopt_cues_on_beats(&lib);
+        let (stick, states) = stick_of_library_with(&lib, |track| {
+            track.grid = cdj_media::export::Grid::Constant {
+                first_beat: cdj_media::encoding::Millis::new(1_846),
+                tempo: cdj_media::encoding::Bpm::from_centi(13_000),
+            };
+        });
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        // Today: the old grid retracted and the stick's written, with beat 0 at the beat it lists
+        // at 0 ms (-0.15 ms) and bar 1 there.
+        assert_eq!(lib.write_count(), 2, "{}\n{}", run.out, run.err);
+        assert!(
+            run.out.contains("Beat grid    applied 1, unchanged 0"),
+            "{}",
+            run.out
+        );
+        let shown = lib.backend.get_track(&hash()).unwrap().beat_grid.unwrap();
+        assert_ne!(shown, now);
+        assert_eq!((shown.first_beat_ms, shown.beat_one), (0, 0));
+        // The cues on beats move a bar (4 beats, 1 846 ms) earlier; beat -3 is now before the
+        // track, so its cue shows at 0.
+        assert_eq!(before_cues, [461, 31_384, 60_923]);
+        assert_eq!(shown_positions(&lib), [0, 29_538, 59_077]);
+    }
+
+    /// #308: bar 1 0.3 ms before 0 rounds onto 0 ms. Rekordbox lists it there, on beat 1; the
+    /// import of rekordbox's stick takes that grid, and MDMA's stick of it lists the same beats
+    /// and imports back as nothing.
+    #[test]
+    fn an_mdma_stick_of_a_bar_one_just_before_zero_imports_back_as_nothing() {
+        let beat_ms = 60_000.0 / 130.0;
+        let beats = (0..400u32)
+            .map(|n| rekordbox_xml::xml::StickBeat {
+                time_ms: (-0.3 + f64::from(n) * beat_ms).round().max(0.0) as u32,
+                bar_position: (n % 4 + 1) as u8,
+                tempo_centi: 13_000,
+            })
+            .collect::<Vec<_>>();
+        let rekordbox: Vec<(u16, u32)> = beats
+            .iter()
+            .map(|b| (u16::from(b.bar_position), b.time_ms))
+            .collect();
+        assert_eq!(rekordbox[..3], [(1, 0), (2, 461), (3, 923)]);
+        let track = RekordboxTrack {
+            tempo: rekordbox_xml::xml::GridEvidence::Beats(beats),
+            ..gloria()
+        };
+        let lib = FakeLibrary::new();
+        seed_the_library_track(&lib);
+        lib.seed(
+            &hash(),
+            MusicValue::Bpm(Bpm::from_f32(130.0).unwrap()),
+            library_ipc_client::user_fact_source("0"),
+        );
+        let first = lib.enrich_from(
+            &[track],
+            false,
+            ImportInput::stick(env!("CARGO_PKG_VERSION")),
+        );
+        assert_eq!(first.facts.beat_grid.applied, 1, "{first:?}");
+        let shown = lib.backend.get_track(&hash()).unwrap().beat_grid;
+        assert_eq!(exported_beats(&lib)[..rekordbox.len()], rekordbox[..]);
+
+        let writes = lib.write_count();
+        let (stick, states) = stick_of_library(&lib);
+        let run = crate::test_support::run_stick(
+            &lib,
+            &stick,
+            &states,
+            ladder,
+            data::Selection::default(),
+        );
+        assert_eq!(lib.write_count(), writes, "{}\n{}", run.out, run.err);
+        assert_eq!(lib.backend.get_track(&hash()).unwrap().beat_grid, shown);
     }
 
     /// #308: a grid whose first downbeat is on a whole ms, and whose bar 1 is in the track, is

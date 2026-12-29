@@ -252,8 +252,11 @@ impl BeatGrid {
     /// The beats a format lists, as rekordbox's PQTZ does (ADR-059 §8): from the
     /// [first listed beat](Self::first_listed_beat) to the last one before `duration_ms`, each
     /// at its own whole ms of the lattice, with its [place in the bar](Self::place_in_bar).
-    /// No beat before 0 ms is listed, nor one rounded onto it, so a format that reads the list
-    /// back finds this lattice (Gloria: from 461 ms on beat 2, #308).
+    /// A beat that rounds below 0 ms is not listed (Gloria's at -0.54 ms: the list starts at
+    /// 461 ms on beat 2, #308); one less than half a ms before 0 rounds to 0 and is listed there,
+    /// on its own place, as rekordbox lists it. Each beat is the lattice's own rounding, never a
+    /// beat counted from another one, so a format that reads the list back finds this lattice.
+    /// What an XML names (`Inizio`, `Battito`) is the first of them.
     pub fn listed_beats(&self, duration_ms: u32) -> impl Iterator<Item = (u8, u32)> + '_ {
         (self.first_listed_beat()..)
             .map(|n| (n, self.beat_ms(n)))
@@ -826,6 +829,14 @@ mod tests {
         let listed: Vec<(u8, u32)> = grid(0, 120, 4).listed_beats(1_000).collect();
         assert_eq!(listed, [(1, 0), (2, 500)]);
         assert_eq!(grid(0, 120, 4).listed_beats(0).count(), 0);
+        // Bar 1 0.3 ms before 0 rounds to 0: listed at 0 ms, as beat 1 of its bar.
+        let early = BeatGrid::from_fine(
+            -300_000,
+            NanoBpm::from(Bpm::from_u32(130).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        );
+        let listed: Vec<(u8, u32)> = early.listed_beats(1_000).collect();
+        assert_eq!(listed, [(1, 0), (2, 461), (3, 923)]);
     }
 
     /// The place of a beat in its bar, from 1, counted from beat 1: what a `Battito` says.

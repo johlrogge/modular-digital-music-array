@@ -1428,6 +1428,21 @@ mod tests {
         assert_eq!(row.tempo(), cdj_media::encoding::Bpm::from_centi(12_600));
     }
 
+    /// A track too short for a beat of its grid (0.1 s, the first beat at 200 ms) still has the
+    /// grid's tempo on its row, as before #308 (cdj-media takes a beat list's tempo from its first
+    /// beat, so an empty list would give 0).
+    #[test]
+    fn a_track_too_short_for_a_beat_has_the_grids_tempo() {
+        let mut t = track("aaaa1111", "One");
+        t.info.beat_grid = Some(BeatGridInfo::new(200, Bpm::from_f32(126.0).unwrap(), 4));
+        let (root, _) = stick_of(&t, &options());
+        let db = read_db(root.path());
+        assert_eq!(
+            db.tracks().next().unwrap().tempo(),
+            cdj_media::encoding::Bpm::from_centi(12_600)
+        );
+    }
+
     #[test]
     fn the_warnings_are_known_before_the_first_stage_call() {
         let root = tempfile::tempdir().unwrap();
