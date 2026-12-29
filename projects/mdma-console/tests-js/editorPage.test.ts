@@ -21,7 +21,11 @@ Object.defineProperty(globalThis, "localStorage", {
 
 const doc = new Browser();
 install(doc);
-g.setInterval = () => 0; // player.js's progress tick
+// player.js's progress tick, run only when a test says (progressTick).
+const intervals: (() => void)[] = [];
+g.setInterval = (f: () => void) => (intervals.push(f), 0);
+/** The progress tick player.js runs every 500 ms: the bar and the editor's playhead hear it. */
+const progressTick = () => intervals.forEach((f) => f());
 g.innerWidth = 1280;
 // player.js's clock, still unless a test moves it: a preview's playhead settles, so the page's frames end.
 Object.defineProperty(globalThis.performance, "now", { configurable: true, value: () => 0 });
@@ -516,6 +520,40 @@ test("closing leaves a preview started elsewhere playing, and a move does not se
   press("Escape");
   await drawn();
   assertEquals(node.posts(), []);
+});
+
+test("a preview the node gives no position for has no playhead: the view stays on the cursor as it moves (#250)", async () => {
+  // As on stage2 without speakers: the preview plays (output absent) and the node never says where it is.
+  const noPosition = { ...playerBody("playing", A), output: "absent" };
+  core.applyPlayer(noPosition);
+  await drawn();
+  const ed = await open();
+  const strip = ed.querySelector(".ed-overview .tl-bar")!;
+  const at = (cls: string) => strip.querySelector("." + cls)?.style.getPropertyValue("--at") ?? null;
+  const seen: (string | null)[][] = [];
+  for (const k of ["K", "K", "l", "PageDown"]) {
+    press(k, { shift: k === "K" });
+    progressTick(); // wakes the editor's frame, as every 500 ms while it plays
+    await drawn();
+    seen.push([time(), at("tl-head"), at("tl-win")]);
+  }
+  const pct = (ms: number) => (ms / 240_000) * 100 + "%";
+  // A 16 s window centred on the cursor; never back at the start.
+  assertEquals(seen, [
+    ["0:02 / 4:00", pct(2_000), "0%"],
+    ["0:04 / 4:00", pct(4_000), "0%"],
+    ["0:16 / 4:00", pct(16_000), pct(8_000)],
+    ["0:32 / 4:00", pct(32_000), pct(24_000)],
+  ]);
+});
+
+test("the player's position is none until the node says where it is, then that; the bar still draws from 0", async () => {
+  core.applyPlayer(playerBody("playing", A));
+  const unsaid = player.position();
+  core.applyPlayer(playerBody("playing", A, 5_000));
+  const said = player.position();
+  core.applyPlayer(playerBody("idle", null));
+  assertEquals([unsaid.at, unsaid.pos, said.at, said.pos, player.position().at], [null, 0, 5_000, 5_000, null]);
 });
 
 test("a refused edit says the node's words: a loop of no beats (422 empty_loop)", async () => {
