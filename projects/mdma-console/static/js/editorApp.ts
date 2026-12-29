@@ -20,7 +20,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOfMode, pendingText } from "./editorKeys.js";
 import {
   ADOPT_KEY, adoptable, adopted, cueOwnerText, NOT_ADOPTED, REVERT_KEY, theirsAt,
-  afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionLines, motionMiss,
+  afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionMiss, motionStops,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
 import { clockText, plural } from "./format.js";
@@ -319,7 +319,7 @@ function keyed(s: EdState, effect: KeyEffect, repeat: boolean): Step<EdState, Ed
     return s.edits.inFlight ? none({ ...s, edits: { ...s.edits, queued: [...s.edits.queued, edit] } }) : send(s, r, edit, []);
   }
   if (effect.move) {
-    const lines = motionLines(r.timeline, effect.move);
+    const lines = motionStops(r.timeline, effect.move, spanAt(r));
     const to = motionTarget(lines, r.cursorMs, effect.dir, effect.n);
     if (to !== null) return (isJumpKind(effect.move) ? jump : moveTo)(s, r, to);
     return repeat ? none(s) : { state: s, effects: [{ type: "toast", text: motionMiss(r.timeline, effect.move, lines) }] };

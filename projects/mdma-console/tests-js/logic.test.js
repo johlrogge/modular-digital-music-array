@@ -406,6 +406,8 @@ Deno.test("previous bar with none before is the track start", () => {
   eq(markTarget(bars, 150, -1), 0);
   eq(markTarget(bars, 50, -1), 0);
   eq(markTarget([], 900, -1), 0);
+  eq(markTarget(bars, 0, -1), 0); // at the start already: it stays there
+  eq(markTarget([0, 2000], 1000, -1), 0); // in a first bar at 0: back is the start
 });
 
 const phrases = [100, 32100, 64100];
