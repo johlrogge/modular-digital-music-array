@@ -524,17 +524,40 @@ export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, gr
  * `{ grid: "bar" }`, `{ grid: "phrase" }`, `{ grid: "revert" }`, `{ grid: "undo" }` or `{ grid: "redo" }`): the op (in ms for a nudge: `dir * n * step`,
  * at the cursor `cursorMs` for a bar or phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
  * when that is no longer the grid shown). An undo or a redo is computed from the grid and the cues, so it also says `seen`, the cues on screen, echoed as they
- * are (409 when they are no longer what shows, the grid checked first). Null when the effect is no grid edit.
+ * are (409 when they are no longer what shows, the grid checked first), and `sections`, the beats of your phrase starts on
+ * screen (#305 S1: the history holds pushes too). Null when the effect is no grid edit.
  * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs] @param {import("../../types/api.d.ts").ApiCue[]} [cues]
+ * @param {readonly import("../../types/api.d.ts").ApiSection[]} [sections]
  */
-export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
-  // The exact tempo and anchor (ADR-069) always ride along, so a fine grid compares exactly.
-  const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, nano_bpm: grid.nano_bpm, first_beat_ns: grid.first_beat_ns, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
+export function gridEdit(effect, grid, cursorMs = 0, cues = [], sections = []) {
+  const expect = expectOf(grid);
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n * effect.step, expect }; // the key's step (1 or 10 ms) times the count
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
   if (effect?.grid === "revert") return { op: effect.grid, expect };
-  if (effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect, seen: cues }; // the node reads its own history
+  if (effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect, seen: cues, sections: sectionBeats(sections) }; // the node reads its own history
   return null;
+}
+
+/**
+ * The grid on screen as an edit names it (`expect`): the exact tempo and anchor (ADR-069) always ride along, so a fine
+ * grid compares exactly. Null without a grid. @param {import("../../types/api.d.ts").ApiGrid | null} grid
+ */
+const expectOf = (grid) => grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, nano_bpm: grid.nano_bpm, first_beat_ns: grid.first_beat_ns, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
+
+/** Your phrase starts on screen as an edit echoes them: their beats (#305 S1). @param {readonly import("../../types/api.d.ts").ApiSection[]} sections */
+const sectionBeats = (sections) => sections.map((s) => s.beat);
+
+/**
+ * The body of `POST /api/tracks/{hash}/sections` for > or < (`{ sections: "tail", dir, n }`, #305 S1): the end of the
+ * phrase at the cursor `cursorMs` (the node finds the phrase) moves `dir * n` bars, against the grid on screen
+ * (`expect`) and your starts on screen (`sections`, their beats): 409 `grid_changed` or `sections_changed` when either
+ * is no longer what shows. Null when the effect is no such edit.
+ * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} cursorMs @param {readonly import("../../types/api.d.ts").ApiSection[]} sections
+ * @returns {import("../../types/api.d.ts").ApiSectionsEdit | null}
+ */
+export function sectionsEdit(effect, grid, cursorMs, sections) {
+  if (effect?.sections !== "tail") return null;
+  return { op: "tail", at_ms: Math.round(cursorMs), bars: effect.dir * effect.n, expect: expectOf(grid), sections: sectionBeats(sections) };
 }
 
 
@@ -542,11 +565,14 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
  * The request of an edit key: where it goes and what it says (a cue's body is an ApiCueEdit). A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
  * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" }` (mm) is
  * op "memory"; either with a `loop` ({ fromMs, toMs }, a selection: editorKeys) saves a loop, from `at_ms` its start to `to_ms` its end, `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
- * with 409 when they are no longer what shows. Null when the effect is no edit.
- * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
- * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | null}
+ * with 409 when they are no longer what shows. A > or < (`{ sections: "tail", dir, n }`) goes to the sections route (`sectionsEdit`).
+ * Null when the effect is no edit. `sections` are your phrase starts on screen (none when the timeline has none).
+ * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[], sections?: readonly import("../../types/api.d.ts").ApiSection[] }} shown what is on screen @param {number} cursorMs
+ * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | { path: "sections", body: import("../../types/api.d.ts").ApiSectionsEdit } | null}
  */
-export function editRequest(effect, { grid, cues }, cursorMs) {
+export function editRequest(effect, { grid, cues, sections = [] }, cursorMs) {
+  const tail = sectionsEdit(effect, grid, cursorMs, sections);
+  if (tail) return { path: "sections", body: tail };
   if (effect?.cueEdit === "adopt" || effect?.cueEdit === "revert") return { path: "cue", body: { op: effect.cueEdit, seen: cues } };
   const loop = effect?.loop;
   const at = loop ? { at_ms: Math.round(loop.fromMs), to_ms: Math.round(loop.toMs), seen: cues } : { at_ms: Math.round(cursorMs), seen: cues };
@@ -555,7 +581,7 @@ export function editRequest(effect, { grid, cues }, cursorMs) {
     const target = effect.target && typeof effect.target === "object" ? { hot: slotIndex(effect.target.hot) } : effect.target;
     return { path: "cue", body: { op: effect.cueEdit, ...(target !== undefined && { target }), ...at } };
   }
-  const body = gridEdit(effect, grid, cursorMs, cues);
+  const body = gridEdit(effect, grid, cursorMs, cues, sections);
   return body && { path: "grid", body };
 }
 
@@ -606,13 +632,16 @@ export function theirsAt(effect, { grid, cues }, atMs) {
 /** @type {Record<string, string>} */
 const OWNER_WHAT = { adopt: "make the cues yours", revert: "go back to rekordbox's cues" };
 
-/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? OWNER_WHAT[effect.cueEdit] ?? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown, sections?: string, dir?: number }} effect */
+export const gridEditWhat = (effect) => (effect.sections ? (Number(effect.dir) > 0 ? "push the phrase's end" : "pull the phrase's end") : effect.cueEdit ? OWNER_WHAT[effect.cueEdit] ?? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
  * A delete refused where a cue not yours shows (`theirs`, theirsAt) says how to make the cues yours.
- * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect the edit that was refused
+ * A push or pull (> <) is refused in Joakim's terms (Ludwig 1849): a phrase ends where the next one starts or the track
+ * ends, so `would_cross` is the next start moved onto the one after it or past the end (>), or onto the phrase's own
+ * start (<), and `no_phrase_end` is the last phrase, which runs to the end.
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown, sections?: string, dir?: number }} effect the edit that was refused
  * @param {boolean} [theirs]
  */
 export function gridRefusal(e, effect, theirs) {
@@ -620,11 +649,14 @@ export function gridRefusal(e, effect, theirs) {
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
+    sections_changed: "The phrases changed elsewhere; shown now",
+    would_cross: Number(effect.dir) > 0 ? "That would move the next phrase onto the one after it, or past the track's end" : "That would move the next phrase onto this one's start",
+    no_phrase_end: "The last phrase runs to the end of the track",
     no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
     nothing_to_adopt: "No rekordbox cues to make yours",
     not_rekordbox: "These cues aren't all rekordbox's, so they can't be adopted",
     not_adopted: NOT_ADOPTED,
-    no_grid: effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
+    no_grid: effect.sections ? "No beat grid to move a phrase on" : effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",
@@ -637,13 +669,13 @@ export function gridRefusal(e, effect, theirs) {
 /**
  * What shows after a grid edit, from the node's answer to it (the 200, or the 409 that says what shows now): the grid
  * (undefined when the answer has none: nothing to redraw; null is no grid) and the cues, which follow their beats and
- * which the node resolves and sends with the grid.
+ * which the node resolves and sends with the grid, and your phrase starts (#305 S1), whose lines the grid's phrases_ms has.
  * @param {{ ok: boolean, value?: any, error?: { body?: any } | null }} sent
- * @returns {{ grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined }}
+ * @returns {{ grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined, sections: import("../../types/api.d.ts").ApiSection[] | undefined }}
  */
 export function editShown(sent) {
   const body = sent.ok ? sent.value : sent.error?.body;
-  return { grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner };
+  return { grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner, sections: body?.sections };
 }
 
 /**

@@ -71,12 +71,12 @@ export interface Loaded {
 export const loadTimeline = (t: Pick<ApiTrack, "hash" | "spectrum_url">): Promise<Loaded> => Promise.all([timelineOf(t.hash), spectrumOf(t)]).then(([data, spec]) => ({ data, spec }));
 
 /**
- * The grid and cues of `hash` as an edit left them (the editor): the timeline kept for it from now on, a new object.
+ * The grid, cues and phrase starts of `hash` as an edit left them (the editor): the timeline kept for it from now on, a new object.
  * One not kept (the preview moved on) is fetched again when next asked for, and the node has the edit.
  */
-export function storeTimeline(hash: string, { grid, cues, cue_owner }: Pick<ApiTimeline, "grid" | "cues" | "cue_owner">): void {
+export function storeTimeline(hash: string, { grid, cues, cue_owner, sections }: Pick<ApiTimeline, "grid" | "cues" | "cue_owner" | "sections">): void {
   const was = timelines.get(hash);
-  if (was) timelines.set(hash, was.then((data) => ({ ...data, grid, cues, cue_owner })));
+  if (was) timelines.set(hash, was.then((data) => ({ ...data, grid, cues, cue_owner, sections })));
 }
 
 /** The decks that show a timeline, told when the one of a hash they may show was released. */

@@ -227,7 +227,7 @@ Deno.test("opening a track with rekordbox's cues writes nothing; y sends the ado
   const adopt = run(s, key("y"));
   assertEquals(sends(adopt), [{ type: "send", what: "make the cues yours", path: "cue", body: { op: "adopt", seen: HOT_B }, effect: { cueEdit: "adopt" }, theirs: false }]);
   const done = run(adopt.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: ADOPTED } } });
-  assertEquals([owner(done.s), done.last[0]], [ADOPTED, { type: "timeline", grid: grid(), cues: HOT_B, cue_owner: ADOPTED }]);
+  assertEquals([owner(done.s), done.last[0]], [ADOPTED, { type: "timeline", grid: grid(), cues: HOT_B, cue_owner: ADOPTED, sections: [] }]);
   assertEquals(run(s, { type: "do", effect: { cueEdit: "adopt" } }).types, ["send"]); // the button does what y does
 });
 
@@ -262,4 +262,42 @@ Deno.test("the foot is drawn anew only for another spectrum, profile or keymap m
   assertEquals([counted.types.includes("foot"), grid.types.includes("foot")], [false, true]);
   assertEquals(footUpdate(f, { type: "show", foot: footOf(counted.s) }).state === f, true);
   assertEquals(footUpdate(f, { type: "pick", id: "blue" }).effects, [{ type: "pick", id: "blue" }]);
+});
+
+/* ------------------------------------------------------------ your own phrase starts (#305 S1) */
+
+/** TIMELINE's grid after 4> in its first phrase: the 16-bar line at 16 s became a start 4 bars later, at beat 48 (24 s), and the lines run 16 bars from it. */
+const PUSHED_SECTIONS = [{ beat: 48, at_ms: 24_000 }];
+const PUSHED = { ...grid(), by: "user" as const, phrases_ms: [0, ...Array.from({ length: 14 }, (_, i) => 24_000 + i * 16_000)] };
+const sectionsOf = (s: State) => (typeof s.load === "object" ? s.load.timeline.sections : null);
+
+Deno.test("4> sends the push at the cursor; the answer's starts and lines show, l stops on the new line, and u sends the starts seen", () => {
+  const pushed = run(loaded(), at(5_000), ...keys("4>"));
+  assertEquals(sends(pushed), [{ type: "send", what: "push the phrase's end", path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect: { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 }, sections: [] }, effect: { sections: "tail", dir: 1, n: 4 }, theirs: false }]);
+  const done = run(pushed.s, { type: "sent", sent: { ok: true, value: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } } });
+  // Kept for the deck (timeline.ts storeTimeline) with the new lines, which the overview and the zoomed view draw.
+  assertEquals([sectionsOf(done.s), done.last[0]], [PUSHED_SECTIONS, { type: "timeline", grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS }]);
+  // h and l walk the new lines: from 5 s the next is 24 s (16 s is gone), then 40 s; back from 40 s is 24 s.
+  const forward = run(done.s, key("l"));
+  assertEquals([cursor(forward.s), cursor(run(forward.s, key("l")).s), cursor(run(forward.s, key("l"), key("h")).s)], [24_000, 40_000, 24_000]);
+  assertEquals(cursor(run(done.s, press("PageDown")).s), 24_000); // the deck's phrase key in the editor too
+  // u and U are computed from the starts too: they ride along as the beats seen.
+  const undo = sends(run(done.s, key("u")))[0] as { path: string; body: { op: string; sections: number[] } };
+  assertEquals([undo.path, undo.body.op, undo.body.sections], ["grid", "undo", [48]]);
+  const redo = sends(run(done.s, key("U")))[0] as { body: { op: string; sections: number[] } };
+  assertEquals([redo.body.op, redo.body.sections], ["redo", [48]]);
+  // Pushed again, the starts now shown are the ones the node is told it pushes from.
+  assertEquals((sends(run(done.s, at(30_000), key("<")))[0] as { body: unknown }).body, { op: "tail", at_ms: 30_000, bars: -1, expect: { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 }, sections: [48] });
+});
+
+Deno.test("> works in grid mode, queues behind an edit in flight, and a 409 shows the starts the node has now; a refusal shows nothing new", () => {
+  const queued = run(loaded(), ...keys("Tl>"));
+  assertEquals([queued.types.filter((t) => t === "send").length, queued.s.edits.queued.map((e) => e.effect)], [1, [{ sections: "tail", dir: 1, n: 1 }]]);
+  const next = run(queued.s, { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [] } } });
+  assertEquals((sends(next)[0] as { path: string; body: { expect: { first_beat_ms: number } } }).body.expect.first_beat_ms, 1); // built from the grid the nudge left
+  const pushed = run(loaded(), key(">")).s;
+  const changed = run(pushed, { type: "sent", sent: { ok: false, error: { body: { reason: "sections_changed", grid: PUSHED, cues: [], sections: PUSHED_SECTIONS } } } });
+  assertEquals([changed.types, sectionsOf(changed.s)], [["timeline", "paint"], PUSHED_SECTIONS]);
+  const refused = run(pushed, { type: "sent", sent: { ok: false, error: { body: { reason: "would_cross" } } } });
+  assertEquals([refused.types, sectionsOf(refused.s), refused.s.edits.inFlight], [[], undefined, null]);
 });

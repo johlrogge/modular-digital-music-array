@@ -17,7 +17,7 @@ import { isModifierKey, SLOT_RANGE, slotAfter, TRANSPORT, cycleStep, transportKe
  * `label` names the keys in the help when they do not show (Space).
  * The keymap shown under the editor (keymapOf) is drawn from the same rows: `group` (Move, Cues, Play, Grid, Edit, View)
  * and `short` (a few words) name a row in it. `always` rows show in every mode.
- * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { cueEdit: string } | { grid: string, dir?: number, step?: number } }[]}
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { cueEdit: string } | { grid: string, dir?: number, step?: number } | { sections: "tail", dir: number } }[]}
  */
 export const KEYMAP = [
   { keys: ["j"], text: "Beat back", group: "Move", short: "beat back", effect: { move: "beat", dir: -1 } },
@@ -56,6 +56,8 @@ export const KEYMAP = [
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", group: "Grid", short: "bar start", effect: { grid: "bar" } },
   { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", group: "Grid", short: "phrase start", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", group: "Grid", short: "revert", effect: { grid: "revert" } },
+  { keys: [">"], text: "Push the end of the cursor's phrase 1 bar later: the next phrase starts there (a count multiplies: 4> is 4 bars). A phrase ends where the next one starts or the track ends; the lines run 16 bars from each start. In grid mode too; u undoes it", group: "Grid", short: "phrase end later", effect: { sections: "tail", dir: 1 } },
+  { keys: ["<"], text: "Pull the end of the cursor's phrase 1 bar earlier: the next phrase starts there (a count multiplies)", group: "Grid", short: "phrase end earlier", effect: { sections: "tail", dir: -1 } },
   { keys: ["u"], text: "Undo the last edit, as far back as the node remembers it, in or out of grid mode; u undoes grid and cue edits (cues you set or deleted too) in one history", group: "Edit", short: "undo", effect: { grid: "undo" } },
   { keys: ["U"], text: "Redo the grid or cue edit undone, until you make a new edit (U redoes grid and cue edits in order)", group: "Edit", short: "redo", effect: { grid: "redo" } },
   { keys: ["Esc"], text: "Clear a count, leave the selection, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
@@ -144,7 +146,8 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
  * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", "select" (the selection
  * started or was left: state.selection says which), { move: "beat" | "bar" | "phrase" | "memory", dir: 1 | -1, n },
  * { jump: "A".."H" | "back" }, { cue: "A".."H" } (m then the capital), "like" (ml: like the track, or unlike it),
- * { stepSize: n } (, or .: the step size n becomes this) or
+ * { stepSize: n } (, or .: the step size n becomes this), { sections: "tail", dir: 1 | -1, n } (> or <: the end of the
+ * cursor's phrase n bars later or earlier, in grid mode too) or
  * { refuse: words } (nothing done; the editor says why, as for a slot typed in lower case).
  * The keys that move the play position are transportKeys.js's: ← and → move n beats (`step`, the deck's step size,
  * times the count). A held key repeats only moves. A selection is kept through every other key (moves extend it) until Esc.

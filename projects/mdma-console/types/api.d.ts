@@ -146,6 +146,34 @@ export interface ApiTimeline {
   grid: ApiGrid | null;
   /** Whose the cues are; absent from a node before #250 C4. */
   cue_owner?: ApiCueOwner;
+  /** Your phrase starts, in beat order (`grid.phrases_ms` already has their lines); absent from a node before #305 S1. */
+  sections?: ApiSection[];
+}
+
+/**
+ * A phrase start of yours (#305 S1): on lattice beat `beat` (as a cue sits on its beat, a nudge moves it), at `at_ms`.
+ * Every timeline, `/grid`, `/cue` and `/sections` reply carries them, top level, as `sections`.
+ */
+export interface ApiSection {
+  beat: number;
+  at_ms: number;
+}
+
+/** The grid on screen as an edit names it (`expect`): the exact tempo and anchor (ADR-069) and beat 1; null without a grid. */
+export type ApiGridExpect = Pick<ApiGrid, "first_beat_ms" | "bpm_hundredths" | "nano_bpm" | "first_beat_ns" | "beats_per_bar" | "beat_one"> | null;
+
+/**
+ * The body of POST /api/tracks/{hash}/sections (editorLogic sectionsEdit, #305 S1): the end of the phrase at `at_ms` (the
+ * cursor) moves `bars` bars (> later, < earlier). `expect` is the grid on screen and `sections` the beats of your starts on
+ * screen. Replies 200 `{grid, cues, cue_owner, sections}`; 409 `{error, reason: "grid_changed" | "sections_changed", grid,
+ * cues, cue_owner, sections}` (what shows now); 422 `{error, reason: "no_grid" | "would_cross" | "no_phrase_end"}`.
+ */
+export interface ApiSectionsEdit {
+  op: "tail";
+  at_ms: number;
+  bars: number;
+  expect: ApiGridExpect;
+  sections: number[];
 }
 
 /**

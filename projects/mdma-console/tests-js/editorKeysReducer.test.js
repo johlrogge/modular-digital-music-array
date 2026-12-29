@@ -554,3 +554,34 @@ Deno.test("y makes rekordbox's cues yours and Y asks to go back to them, in and 
   same(KEYMAP.filter((r) => r.keys.includes("y") || r.keys.includes("Y")).length, 2);
   same(TRANSPORT.some((r) => r.keys.includes("y") || r.keys.includes("Y")), false);
 });
+
+/* ------------------------------------------------------------ your own phrase starts (#305 S1) */
+
+Deno.test("> and < push or pull the end of the cursor's phrase by a bar; a count multiplies; they work in grid mode too", () => {
+  same(press(">").last, { sections: "tail", dir: 1, n: 1 });
+  same(press("<").last, { sections: "tail", dir: -1, n: 1 });
+  same(press("4>").last, { sections: "tail", dir: 1, n: 4 });
+  same(press("12<").last, { sections: "tail", dir: -1, n: 12 });
+  // Grid mode does not take them over: the same push, and a sticky mode stays while a one-shot one is over.
+  same([press("T4>").last, press("T4>").state.grid], [{ sections: "tail", dir: 1, n: 4 }, "sticky"]);
+  same([press("t<").last, press("t<").state.grid], [{ sections: "tail", dir: -1, n: 1 }, null]);
+  same(press("4T>").last, { sections: "tail", dir: 1, n: 4 }); // a count typed before T carries on
+  // Typed with AltGr on a layout that needs it, < and > are what was typed.
+  same(editorKey(initialKeys(), keyOf({ key: ">", shiftKey: true, ctrlKey: true, altKey: true, getModifierState: () => true })).effect, { sections: "tail", dir: 1, n: 1 });
+  // A held key pushes once, as an edit does.
+  same(editorKey(initialKeys(), { key: ">", repeat: true }).effect, "consumed");
+});
+
+Deno.test("the help and the keymap say what > and < do, in both modes; no other row and no transport key takes them", () => {
+  const rows = KEYMAP.filter((r) => r.keys.includes(">") || r.keys.includes("<"));
+  same(rows.map((r) => [r.keys, r.mode ?? null, r.group]), [[[">"], null, "Grid"], [["<"], null, "Grid"]]);
+  const [push, pull] = rows;
+  same([/end of the cursor's phrase/.test(push.text), /later/.test(push.text), /4>/.test(push.text), /grid mode/.test(push.text), /\bu\b/.test(push.text)], [true, true, true, true, true]);
+  same([/end of the cursor's phrase/.test(pull.text), /earlier/.test(pull.text)], [true, true]);
+  same([push.short, pull.short], ["phrase end later", "phrase end earlier"]);
+  for (const mode of ["", "T"]) {
+    const keys = flat(keymapOf(press(mode).state));
+    same([mode, keys.includes("Grid:>"), keys.includes("Grid:<")], [mode, true, true]);
+  }
+  same(TRANSPORT.some((r) => r.keys.includes(">") || r.keys.includes("<")), false);
+});

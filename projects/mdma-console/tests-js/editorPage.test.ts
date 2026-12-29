@@ -576,6 +576,63 @@ test("a hot cue set in the editor is the timeline the deck shows after Esc, with
   assertEquals([kept.data.cues, node.sent.filter((s) => s.path === path(A, "timeline")).length], [[cue], 1]);
 });
 
+/* ------------------------------------------------------------ your own phrase starts (#305 S1) */
+
+const SECTIONS_POST = "POST " + path(A, "sections");
+/** GRID after 4> in its first phrase: a start at beat 48 (24 s), the lines 16 bars from it. */
+const PUSHED = grid({ by: "user", phrases_ms: [0, ...Array.from({ length: 14 }, (_, i) => 24_000 + i * 16_000)] });
+const PUSHED_SECTIONS = [{ beat: 48, at_ms: 24_000 }];
+
+test("4> pushes the phrase's end: the node is asked, l lands on the new line, and the deck keeps the starts and lines after Esc", async () => {
+  node.answers[SECTIONS_POST] = { status: 200, body: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } };
+  await nodeSays("playing", A); // a preview from a list: the deck keeps its timeline
+  await open();
+  typed("4>");
+  await drawn();
+  const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
+  assertEquals(posts(path(A, "sections")), [{ op: "tail", at_ms: 0, bars: 4, expect, sections: [] }]);
+  typed("l");
+  await drawn();
+  assertEquals(time(), "0:24 / 4:00");
+  press("Escape");
+  const kept = await timeline.loadTimeline(ALPHA);
+  assertEquals([kept.data.sections, kept.data.grid?.phrases_ms.slice(0, 3)], [PUSHED_SECTIONS, [0, 24_000, 40_000]]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("a refused push says why in Joakim's words: the next phrase onto the one after it, the last phrase, no grid", async () => {
+  for (const [reason, keys, want] of [
+    ["would_cross", ">", "That would move the next phrase onto the one after it, or past the track's end"],
+    ["would_cross", "<", "That would move the next phrase onto this one's start"],
+    ["no_phrase_end", ">", "The last phrase runs to the end of the track"],
+    ["no_grid", ">", "No beat grid to move a phrase on"],
+  ]) {
+    node.answers[SECTIONS_POST] = { status: 422, body: { error: "refused", reason } };
+    await open();
+    typed(keys);
+    await drawn();
+    assertEquals([reason, keys, toastText()], [reason, keys, want]);
+    press("Escape");
+    await drawn();
+  }
+  node.answers[SECTIONS_POST] = { status: 409, body: { error: "changed", reason: "sections_changed", grid: PUSHED, cues: [], sections: PUSHED_SECTIONS } };
+  await open();
+  typed(">");
+  await drawn();
+  typed("l");
+  await drawn();
+  assertEquals([toastText(), time()], ["The phrases changed elsewhere; shown now", "0:24 / 4:00"]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("the help lists > and <", async () => {
+  await open();
+  typed("?");
+  await drawn();
+  const terms = editor()!.querySelectorAll(".ed-help dt").map((dt) => dt.textContent);
+  assertEquals([terms.includes(">"), terms.includes("<")], [true, true]);
+});
+
 test("an edit heard while the editor's preview plays with the click on starts it again from the cursor", async () => {
   node.answers["POST /api/preview"] = { status: 200, body: playerBody("playing", A, 0) };
   await open();

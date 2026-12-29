@@ -596,10 +596,15 @@ Deno.test("gridEdit: undo and redo name the grid and the cues on screen; the nod
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
-  eq(gridEdit({ grid: "undo" }, grid, 0, cues), { op: "undo", expect, seen: cues });
-  eq(gridEdit({ grid: "redo" }, grid, 0, cues), { op: "redo", expect, seen: cues });
-  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null, seen: [] });
-  eq(editRequest({ grid: "undo" }, { grid, cues }, 10), { path: "grid", body: { op: "undo", expect, seen: cues } });
+  eq(gridEdit({ grid: "undo" }, grid, 0, cues), { op: "undo", expect, seen: cues, sections: [] });
+  eq(gridEdit({ grid: "redo" }, grid, 0, cues), { op: "redo", expect, seen: cues, sections: [] });
+  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null, seen: [], sections: [] });
+  eq(editRequest({ grid: "undo" }, { grid, cues }, 10), { path: "grid", body: { op: "undo", expect, seen: cues, sections: [] } });
+  // The phrase starts on screen ride along as their beats (#305 S1): an undo or redo is computed from them too.
+  const sections = [{ beat: 48, at_ms: 22_656 }, { beat: 112, at_ms: 52_656 }];
+  eq(gridEdit({ grid: "undo" }, grid, 0, cues, sections), { op: "undo", expect, seen: cues, sections: [48, 112] });
+  eq(editRequest({ grid: "redo" }, { grid, cues, sections }, 10), { path: "grid", body: { op: "redo", expect, seen: cues, sections: [48, 112] } });
+  eq(editRequest({ grid: "nudge", dir: 1, n: 1, step: 1 }, { grid, cues, sections }, 10), { path: "grid", body: { op: "nudge", ms: 1, expect } }); // only the history's ops say them
   eq(gridRefusal({ body: { reason: "nothing_to_undo" } }, { grid: "undo" }), "Nothing to undo");
   eq(gridRefusal({ body: { reason: "nothing_to_redo" } }, { grid: "redo" }), "Nothing to redo");
   eq(gridRefusal({ body: { reason: "grid_changed" } }, { grid: "undo" }), "The grid changed elsewhere; shown now");
@@ -719,6 +724,41 @@ Deno.test("gridRefusal: the words for each refusal of the node, none for others"
   eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
   eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set the phrase start"]);
   eq(gridRefusal({ body: { reason: "no_grid" } }, { grid: "bar" }), "No beat grid to set a start on");
+});
+
+/* ------------------------------------------------------------ your own phrase starts (#305 S1) */
+
+Deno.test("editRequest: > and < go to the sections route, at the cursor, by bars, with the grid as expect and the starts on screen as beats", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  const sections = [{ beat: 48, at_ms: 22_656 }];
+  eq(editRequest({ sections: "tail", dir: 1, n: 4 }, { grid, cues, sections }, 5_000.4), { path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect, sections: [48] } });
+  eq(editRequest({ sections: "tail", dir: -1, n: 1 }, { grid, cues, sections }, 30_000), { path: "sections", body: { op: "tail", at_ms: 30_000, bars: -1, expect, sections: [48] } });
+  // No starts of yours yet: none seen. No grid: the node says so (422 no_grid).
+  eq(editRequest({ sections: "tail", dir: 1, n: 1 }, { grid, cues }, 0).body.sections, []);
+  eq(editRequest({ sections: "tail", dir: 1, n: 1 }, { grid: null, cues: [] }, 0).body, { op: "tail", at_ms: 0, bars: 1, expect: null, sections: [] });
+  eq(changesGrid({ sections: "tail", dir: 1, n: 1 }), false); // no beat moves: a click hears nothing new
+});
+
+Deno.test("a push's words: what it is called, and why the node refused it, in Joakim's terms (Ludwig 1849)", () => {
+  const push = { sections: "tail", dir: 1, n: 4 };
+  const pull = { sections: "tail", dir: -1, n: 1 };
+  eq([gridEditWhat(push), gridEditWhat(pull)], ["push the phrase's end", "pull the phrase's end"]);
+  // A phrase ends where the next one starts or the track ends: moving that start onto the one after it, or past the end, would end a phrase.
+  eq(gridRefusal({ body: { reason: "would_cross" } }, push), "That would move the next phrase onto the one after it, or past the track's end");
+  eq(gridRefusal({ body: { reason: "would_cross" } }, pull), "That would move the next phrase onto this one's start");
+  eq(gridRefusal({ body: { reason: "no_phrase_end" } }, push), "The last phrase runs to the end of the track");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, push), "No beat grid to move a phrase on");
+  eq(gridRefusal({ body: { reason: "sections_changed" } }, push), "The phrases changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, pull), "The grid changed elsewhere; shown now");
+});
+
+Deno.test("editShown: the phrase starts the node says show after an edit ride along, from a 200 or a 409", () => {
+  const sections = [{ beat: 48, at_ms: 24_000 }];
+  eq(editShown({ ok: true, value: { grid: null, cues: [], sections } }).sections, sections);
+  eq(editShown({ ok: false, error: { body: { reason: "sections_changed", grid: null, cues: [], sections } } }).sections, sections);
+  eq(editShown({ ok: false, error: null }).sections, undefined);
 });
 
 Deno.test("barBeat: with beat 1 off the anchor the node's first_beat_number counts from beat 1, so the readout is 1.1 on it", () => {
