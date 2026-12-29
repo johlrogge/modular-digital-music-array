@@ -1,5 +1,5 @@
 ---
-status: doing
+status: done
 roadmap: grid-editor
 ---
 
@@ -32,6 +32,8 @@ Dropped: the ×2 and ÷2 buttons ("it is rare").
 Open: whether grid comparison must include absolute bar phase (asked, Ludwig, explained after 1503). Nothing else is needed (part 8: "no").
 
 Where it stands (2026-12-29): in develop and on stage2: the deck focus, deck steps, hot cue capitals and `ml`, the shared transport keymap, cue adoption (C4 S1 and S3, `y`/`Y`), and the phrase anchor fix (dry-run on JOHLYROGER: 151 tracks get bar 1 re-read; Gloria is not identified, #303). In review or gate: #308 (MDMA's stick lists rekordbox's beats). Next: C4 S2 (a re-import leaves adopted tracks alone). Then Joakim's hand checks, and the v0.69.0 release. Rekordbox phrase import is dropped (Ludwig 1713); user sections are #305, for v0.70.0.
+
+Released (2026-12-29) in v0.69.1 (v0.69.0 never published: CI's baseline lacked node-profile). Joakim checked on stage2 (1773, 1787): the editor steps to 0:00, cue adoption, phrase lines with `tp`, playback on the Q6. Fixed on the way: the editor's view jumping to 0:00 with no position, the deck stepping from 0:00, the back step stopping at beat 2, and #310 (playback stale after an audio restart). Follow-ups: #305 (user phrase sections, first in v0.70.0), #311, #312, #313, #314.
 
 Release notes for v0.69.0 must say: re-export an MDMA stick made before v0.69.0 before importing it (#309).
 
