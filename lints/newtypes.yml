@@ -1,0 +1,141 @@
+# Newtypes over primitives. A struct or enum field, a fn parameter or a fn return type
+# whose type is or holds a primitive (String, str, bool, char, the integers and floats)
+# says nothing of what the value is: give it a newtype. That counts a reference to one, a
+# tuple or array of them, and one as a type argument of any generic (Option<u32>,
+# Result<String, E>, Box<str>, impl Into<String>); each such type is one finding.
+# Where a primitive is right, say why with `// newtype: <why>`, a trailing comment on
+# that line or a comment alone on the line before; it silences every finding on that
+# line. Not checked: primitives in a Vec, a slice or a callback's signature (Fn(&str));
+# the field of a one-field tuple struct (the newtype itself); methods in `impl Trait for`,
+# whose signatures the trait decides; test code and examples. So a newtype's constructor
+# and accessors go through From, FromStr, AsRef and Display; an inherent `new(String)` or
+# `as_str() -> &str` is flagged. A ratchet, not a gate here: lints/newtypes.sh, run by
+# `just lint`, holds each file to its count in lints/newtypes.baseline, which only
+# shrinks (`just newtypes-baseline`).
+id: newtypes
+language: rust
+severity: warning
+message: "A primitive where a newtype belongs (Vec and slices are not checked)"
+note: "Give the value a newtype, or put `// newtype: <why>` on this line or alone on the one before."
+ignores:
+  - "**/*_tests.rs"
+  - "**/tests.rs"
+  - "**/test_*.rs"
+  - "**/tests/**"
+  - "**/examples/**"
+utils:
+  # Not a type: what else sits in a tuple struct's field list.
+  decoration:
+    any:
+      - kind: visibility_modifier
+      - kind: attribute_item
+      - kind: line_comment
+      - kind: block_comment
+  bare:
+    any:
+      - kind: primitive_type
+      - kind: type_identifier
+        regex: ^String$
+      - kind: scoped_type_identifier
+        regex: ::String$
+  # Where a primitive is fine: in a Vec, a slice, or a callback's signature.
+  exempt:
+    any:
+      - kind: generic_type
+        has:
+          field: type
+          regex: (^|::)Vec$
+      - kind: array_type
+        not:
+          has:
+            field: length
+            regex: .
+      - kind: function_type
+  primitive:
+    any:
+      - matches: bare
+      - has:
+          stopBy: end
+          matches: bare
+          not:
+            inside:
+              stopBy: end
+              matches: exempt
+  # A struct or variant field, a fn parameter, a fn return type.
+  position:
+    any:
+      - inside:
+          kind: field_declaration
+          field: type
+      - inside:
+          kind: ordered_field_declaration_list
+      - inside:
+          kind: parameter
+          field: type
+          inside:
+            kind: parameters
+            inside:
+              any:
+                - kind: function_item
+                - kind: function_signature_item
+      - inside:
+          any:
+            - kind: function_item
+            - kind: function_signature_item
+          field: return_type
+  # Code built only for tests: under #[cfg(test)], #[cfg(all(test, ...))] and the like.
+  test_only:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        all:
+          - regex: cfg\(.*\btest\b
+          - not:
+              regex: not\(\s*test\b
+        stopBy:
+          not:
+            matches: decoration
+  # The field of a one-field tuple struct: the newtype itself.
+  newtype_field:
+    inside:
+      kind: ordered_field_declaration_list
+      not:
+        has:
+          nthChild:
+            position: 2
+            ofRule:
+              not:
+                matches: decoration
+      inside:
+        kind: struct_item
+  trait_impl:
+    inside:
+      stopBy: end
+      kind: impl_item
+      has:
+        field: trait
+        regex: .
+rule:
+  any:
+    - kind: primitive_type
+    - kind: type_identifier
+    - kind: scoped_type_identifier
+    - kind: reference_type
+    - kind: pointer_type
+    - kind: generic_type
+    - kind: tuple_type
+    - kind: array_type
+    - kind: abstract_type
+    - kind: dynamic_type
+  matches: position
+  all:
+    - matches: primitive
+    - not:
+        matches: exempt
+    - not:
+        matches: test_only
+    - not:
+        matches: newtype_field
+    - not:
+        matches: trait_impl

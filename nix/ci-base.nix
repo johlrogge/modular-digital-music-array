@@ -32,6 +32,8 @@ in
     cargo-polylith-pkg  # every build goes through `cargo polylith cargo --profile ...`
     deno             # console JS tests (projects/mdma-console/tests-js), run in CI
     esbuild           # TypeScript to JS for the console, per file (ADR-068 S0)
+    ast-grep          # the newtype ratchet (lints/newtypes.yml), run by `just lint`
+    jq                # lints/newtypes.sh reads ast-grep's JSON with it
 
     # Rust build dependencies (bindgen)
     clang
