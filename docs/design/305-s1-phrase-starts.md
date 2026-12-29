@@ -1,0 +1,38 @@
+# #305 S1: your own phrase starts (`>`/`<`, lines, `u`)
+
+Plan for v0.70.0, from the architect (2026-12-29). Waiting for Joakim's OK. Later slices: naming sections (`r`+letter, `dr`), blocks, labels, export.
+
+## What you get
+
+In the editor, `>` and `<` push or pull the end of the cursor's phrase by one bar; a count multiplies (`4>`). The end is the next phrase start: if it is one you made, it moves; if it is a 16-bar line, a start is made there plus or minus the bars. A phrase runs until the next start or the track's end, with no end marker (1718). Lines: every 16 bars from bar 1 (`p`/`tp`) up to the first start, then every 16 bars from each start until the next. `h`/`l`, the zoomed view, the overview and the deck's PgUp/PgDn follow the new lines. `u`/`U` undo and redo a push, in the one editor history with grid and cue edits.
+
+## How
+
+- **Fact:** one `Sections` fact per track, written as yours: an ordered, non-empty map from beat (a lattice index) to a section, unnamed in S1. It is written whole, and the latest live one shows; "no starts" retracts it. A start sits on its beat as a cue does, so a nudge moves it; `p`/`tp` move only bar 1. Merges don't carry it, rekordbox imports never touch it, and it isn't exported.
+- **One rule for lines:** `BeatGrid::phrases` takes a `Phrasing` (16 bars plus the starts); with no starts it gives exactly today's lines.
+- **Projection, IPC, console:** a new edit request with compare-and-set on the grid and the starts (409 when either changed). Refusals: crossing the next start or the track's end, and pushing the last phrase, which runs to the end, are 422s. Every timeline, grid and cue reply carries `sections`, and `phrases_ms` comes from them.
+- **Deploy:** library, gateway (it re-encodes library replies) and console.
+- **ADR:** amends ADR-067 §5 and ADR-059 §3/§6.
+
+## Built as
+
+- **R (Rust, about 1.5 days):** primitives, fact, projection, IPC, services, console API, with the tests.
+- **J (JS, about half a day, in parallel):** the keys, requests, replies and toasts, tested against canned replies.
+- Then a review of each, and the full gate on the tip.
+
+## Done-check on Gloria, stage2
+
+1. With the cursor in the phrase at 1:28.6, press `4>`. Expected:
+   - a line at 2:05.5, on the cue at beat 272;
+   - the next line at 2:35.1, on the cue at 336;
+   - the 1:58.2 line gone;
+   - `l` and the deck's PgDn both land on 2:35.1.
+2. Press `u`: it's back as before. Press `U`: the push is back. A reload keeps it.
+3. A `Sections` line is in stage2's fact log.
+
+## Decisions (recommended first)
+
+1. Pushing onto or past the next start is refused, rather than merging the two or pushing the next one along.
+2. A start pulled back onto where a 16-bar line would be anyway stays a start.
+3. Y and grid revert leave the starts; #314 decides for the grid and the starts together.
+4. Exporting the starts to the stick comes later.
