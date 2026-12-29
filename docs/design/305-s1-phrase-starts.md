@@ -36,3 +36,11 @@ In the editor, `>` and `<` push or pull the end of the cursor's phrase by one ba
 2. A start pulled back onto where a 16-bar line would be anyway stays a start.
 3. Y and grid revert leave the starts; #314 decides for the grid and the starts together.
 4. Exporting the starts to the stick comes later.
+
+## Joakim's answers (Ludwig 1849, 2026-12-29)
+
+1. Build it.
+2. "How can something be pushing onto the next phrases start? By definition a phrase ends where the next start or the track ends." So `>` moves the next start, and the only refusal is moving it onto or past the start after it (that phrase would vanish) or past the track's end. Say it in those words in the toast.
+3. A start pulled onto a 16-bar line stays a start.
+4. Y and grid revert leave the starts; #314 decides both.
+5. Starts aren't exported: "the starts are just markers onto which you can attach cue points that will be exported to a stick. The phrases are music structure, and the different phrase types will color the background differently." (Phrase types and colours come with naming, a later slice.)
