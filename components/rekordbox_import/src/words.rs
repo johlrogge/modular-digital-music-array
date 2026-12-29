@@ -571,6 +571,10 @@ pub fn grid_line(change: &Change) -> Option<String> {
             "{who}: {old} \u{2192} {new} (precision upgrade: the stick's exact grid replaces \
              the one stored in hundredths)"
         ),
+        ChangeWhy::BarOne => format!(
+            "{who}: {old} \u{2192} {new} (bar 1 re-read: the bar rekordbox's first beat is in; \
+             the phrases move, the beats and cues stay)"
+        ),
         ChangeWhy::CopiesDisagree { copies } => {
             format!("{who}: {copies} rekordbox tracks have different grids; MDMA's stays")
         }
@@ -591,6 +595,7 @@ pub fn grid_case_name(verdict: GridVerdict) -> &'static str {
         GridVerdict::Unread => "Unread",
         GridVerdict::Differs => "Differs",
         GridVerdict::Conflict => "Conflict",
+        GridVerdict::BarOne => "BarOne",
     }
 }
 
@@ -606,6 +611,7 @@ fn grid_case_words(verdict: GridVerdict) -> &'static str {
         GridVerdict::Unread => "library unreadable, FAILED",
         GridVerdict::Differs => "differs, left as it is",
         GridVerdict::Conflict => "copies disagree, left as it is",
+        GridVerdict::BarOne => "with bar 1 re-read",
     }
 }
 
@@ -645,9 +651,7 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
         || {
             counts
                 .iter()
-                .filter(|(verdict, _)| {
-                    matches!(verdict, GridVerdict::FinerPrecision | GridVerdict::New)
-                })
+                .filter(|(verdict, _)| verdict.writes())
                 .map(|(_, n)| n)
                 .sum()
         },
@@ -666,6 +670,9 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
     );
     if user > 0 {
         line.push_str(&format!("; {user} with a grid of the user's, left alone"));
+    }
+    if let Some(late) = bar_one_late(report.facts.as_ref()) {
+        line.push_str(&format!("; {late}"));
     }
     let noted = report
         .grid_rows
@@ -718,10 +725,7 @@ fn beat_base_total(report: &ImportReport, lines: &mut Lines) {
         "Beat base: {} of {compared} tracks the import counts as the same grid number their beats differently",
         shifting.len()
     );
-    let written: Vec<_> = shifting
-        .iter()
-        .filter(|row| row.verdict == GridVerdict::FinerPrecision)
-        .collect();
+    let written: Vec<_> = shifting.iter().filter(|row| row.verdict.writes()).collect();
     if !written.is_empty() {
         line.push_str(&format!(
             "; {} {}",
@@ -902,6 +906,35 @@ fn warning_line(warning: &Warning) -> Option<String> {
     })
 }
 
+/// `    of which 3 with bar 1 re-read`: how many of the grids written only move beat 1 to the
+/// bar rekordbox's first beat is in (#250). None when no grid does (the grid lines say why
+/// each is).
+fn bar_one_count(report: &ImportReport) -> Option<String> {
+    let count = report
+        .changes
+        .iter()
+        .filter(|change| {
+            matches!(
+                change,
+                Change::Grid {
+                    action: ChangeAction::Write,
+                    why: ChangeWhy::BarOne,
+                    ..
+                }
+            )
+        })
+        .count();
+    (count > 0).then(|| format!("    of which {count} with bar 1 re-read"))
+}
+
+/// `3 with bar 1 left late (beat base differs)`: the grids whose bar 1 is not rekordbox's and
+/// is left so, because a re-read would renumber their beats and move the cues on them (#250,
+/// #304). None when there are none. The one wording of the import's line and the re-read's.
+fn bar_one_late(facts: Option<&rekordbox_import_report::FactTallies>) -> Option<String> {
+    let late = facts.map_or(0, |facts| facts.beat_grid.bar_one_late);
+    (late > 0).then(|| format!("{late} with bar 1 left late (beat base differs)"))
+}
+
 fn enrichment(
     report: &ImportReport,
     facts: &rekordbox_import_report::FactTallies,
@@ -930,6 +963,10 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Beat grid", &facts.beat_grid, dry_run));
+    lines.out.extend(bar_one_count(report));
+    lines
+        .out
+        .extend(bar_one_late(Some(facts)).map(|late| format!("    {late}")));
     lines.out.extend(
         report
             .changes
@@ -1276,6 +1313,32 @@ mod tests {
             },
             row("Who", GridVerdict::NotIdentified),
         ]
+    }
+
+    /// #250: the re-read says how many tracks had bar 1 re-read, and how many keep a late bar 1
+    /// because their beats are numbered from another beat 0, in words, without issue numbers.
+    #[test]
+    fn the_grids_only_summary_counts_the_bar_one_re_reads_and_the_late_ones() {
+        let mut facts = rekordbox_import_report::FactTallies::default();
+        facts.beat_grid.applied = 1;
+        facts.beat_grid.unchanged = 1;
+        facts.beat_grid.bar_one_late = 1;
+        let report = ImportReport {
+            dry_run: true,
+            facts: Some(facts),
+            grid_rows: vec![
+                row("Gloria", GridVerdict::BarOne),
+                row("Late", GridVerdict::Unchanged),
+            ],
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            grids_line(&report).as_deref(),
+            Some(
+                "Grids: 2 tracks (1 with bar 1 re-read, 1 unchanged); 1 would be written; \
+                 1 with bar 1 left late (beat base differs)"
+            )
+        );
     }
 
     #[test]

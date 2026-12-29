@@ -7,9 +7,7 @@
 //! library track, so a grid, a dry-run plan and an energy are each decided once per track.
 
 use crate::backfill;
-use crate::grid::{
-    describe, last_import_grid, plan_grid_action, shown_by_rekordbox, GridAction, GridCase,
-};
+use crate::grid::{describe, last_import_grid, plan_grid_action, GridAction, Reading};
 use crate::metadata::{self, Fact};
 use crate::precision::{ImportInput, Precision};
 use crate::report::track_ref;
@@ -494,13 +492,7 @@ impl Enricher<'_> {
 
             let grid_action = if self.mode.is_grids_only() {
                 // The grids-only re-read: the evidence gate decides, and the row says what.
-                match backfill::plan(
-                    &mut grid_decided,
-                    entity,
-                    choice,
-                    existing,
-                    self.input.precision,
-                ) {
+                match backfill::plan(&mut grid_decided, entity, choice, existing, &self.input) {
                     Some((action, verdict)) => {
                         if verdict == rekordbox_import_report::GridVerdict::Unread {
                             report.facts.beat_grid.failed += 1;
@@ -513,21 +505,14 @@ impl Enricher<'_> {
                     None => GridAction::Nothing,
                 }
             } else {
-                match plan_grid_action(
+                plan_grid_action(
                     &mut grid_decided,
                     entity,
                     choice,
                     last_import_grid(existing).as_ref(),
                     existing.and_then(|t| t.beat_grid.as_ref()),
-                    self.input.precision,
-                ) {
-                    // equal to a grid that is not rekordbox's: nothing to upgrade, as before
-                    GridAction::Write {
-                        case: GridCase::FinerPrecision,
-                        ..
-                    } if !shown_by_rekordbox(existing) => GridAction::Unchanged,
-                    action => action,
-                }
+                    Reading::of(&self.input, existing),
+                )
             };
             // Rekordbox's cues are restated once per library track, by its first fresh copy,
             // against the cues of all copies; the later copies see them as retracted.
@@ -945,8 +930,11 @@ impl Enricher<'_> {
                     }
                 }
             }
-            GridAction::Unchanged => {
+            unchanged @ (GridAction::Unchanged | GridAction::BarOneLate) => {
                 report.facts.beat_grid.unchanged += 1;
+                if unchanged == GridAction::BarOneLate {
+                    report.facts.beat_grid.bar_one_late += 1;
+                }
                 // The grids-only re-read finishes a run cut between the assert and the retract:
                 // every other grid the rekordbox source still has live (whatever its method,
                 // bar or rebuild: the library lists them all) goes, beneath the exact one it

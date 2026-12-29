@@ -368,6 +368,30 @@ mod tests {
         assert_eq!(grid.first_beat_number, Some(-3));
     }
 
+    /// #250, Gloria: the grid the stick import gives (beat 0 on the first downbeat, 1 846 ms;
+    /// bar 1 four beats before it, the bar rekordbox's first beat at 461 ms sits in). Beat 1 is
+    /// at about 0 ms, and so are the first bar and phrase lines; cues on beats 0, 64 and 128
+    /// counted from 0 ms are on phrase lines.
+    #[test]
+    fn gloria_has_its_first_phrase_line_at_zero() {
+        let lattice = music_primitives::BeatGrid::from_fine(
+            1_845_615_385,
+            music_primitives::NanoBpm::new(130_000_000_000).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        )
+        .with_beat_one(-4);
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(185));
+        t.beat_grid = Some(BeatGridInfo::from_lattice(&lattice));
+        let grid = ApiTimeline::from(&t).grid.unwrap();
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_846, -4));
+        assert!(grid.beat_one_ms.abs() <= 1, "{}", grid.beat_one_ms);
+        assert_eq!(grid.bars_ms[..2], [0, 1_846]);
+        assert_eq!(grid.phrases_ms[..3], [0, 29_538, 59_076]);
+        assert_eq!(grid.beats_ms[..2], [0, 461]);
+        assert_eq!(grid.first_beat_number, Some(0));
+    }
+
     #[test]
     fn a_negative_anchor_is_carried_signed_and_the_lines_stay_inside_the_track() {
         let mut t = gridded();

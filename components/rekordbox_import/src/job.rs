@@ -2611,14 +2611,8 @@ mod tests {
             artist: "Someone".to_string(),
             total_time: 300,
             average_bpm: Some(128.0),
-            tempo: TempoSet::single(rekordbox_roundtrip::tempo_from_grid(
-                &music_facts::BeatGrid::new(
-                    first_beat_ms,
-                    library_ipc_client::Bpm::from_f32(128.0).unwrap(),
-                    4,
-                ),
-            ))
-            .into(),
+            tempo: TempoSet::single(crate::test_support::tempo_on_downbeat(first_beat_ms, 128.0))
+                .into(),
             ..RekordboxTrack::default()
         }
     }

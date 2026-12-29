@@ -332,6 +332,17 @@ pub enum GridVerdict {
     Differs,
     /// Rekordbox copies of the library track disagree: left as it is.
     Conflict,
+    /// The library's rekordbox grid is the stick's but for beat 1, a whole number of bars away:
+    /// bar 1 is the bar rekordbox's first beat sits in (#250), and the grid is re-read (written).
+    /// Its beats, and so the cues on them, stay.
+    BarOne,
+}
+
+impl GridVerdict {
+    /// Whether the re-read writes the stick's grid for a track in this case.
+    pub fn writes(self) -> bool {
+        matches!(self, Self::FinerPrecision | Self::New | Self::BarOne)
+    }
 }
 
 /// A grid as a row of the grids-only report shows it.
@@ -753,6 +764,11 @@ pub struct FactTally {
     /// A dry run could not tell whether a retract would find its fact (a grid stored without
     /// a method, which may be another source's): see [`ChangeAction::RetractIfImported`].
     pub unknown_source: usize,
+    /// Of `unchanged`, the grids whose bar 1 is not rekordbox's and is left so, because the
+    /// library numbers their beats from another beat 0 and a re-read would move the cues on
+    /// them (#250, #304). Reports from before it have none.
+    #[serde(default)]
+    pub bar_one_late: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1042,6 +1058,9 @@ pub enum ChangeWhy {
     /// The grid was the stick's at legacy precision: the exact grid replaces it (ADR-069). Not
     /// an edit in rekordbox.
     PrecisionUpgrade,
+    /// The library's rekordbox grid differed only in beat 1, by whole bars: bar 1 is re-read as
+    /// the bar rekordbox's first beat sits in (#250). Not an edit in rekordbox.
+    BarOne,
     /// `copies` rekordbox tracks of one library track state different grids (or, for a
     /// metadata field, different values of it).
     CopiesDisagree {
@@ -1811,6 +1830,7 @@ mod tests {
             ChangeWhy::EditedInMdma,
             ChangeWhy::VariableTempo,
             ChangeWhy::PrecisionUpgrade,
+            ChangeWhy::BarOne,
             ChangeWhy::CopiesDisagree { copies: 2 },
         ] {
             round_trips(&why);
