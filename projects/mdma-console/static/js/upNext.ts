@@ -17,6 +17,7 @@ import { note, sleeve } from "./listViews.js";
 import { plural } from "./format.js";
 import { isIdle, moveToNext, removeAt, reorder, trackTitle } from "./logic.js";
 import { reorderAllowed } from "./trackListLogic.js";
+import { audibleRecording } from "./recordingsLogic.js";
 import type { ColAct, SortAct } from "./columnHead.js";
 import type { TrackIn } from "./trackRow.js";
 import {
@@ -230,15 +231,20 @@ export function panelView(s: State): View<ViewAction>[] {
 function nowPlaying(s: State): View<ViewAction>[] {
   const hash = s.player.now;
   if (isIdle(s.player) || !hash) return [];
-  const t = s.tracks.get(hash) ?? null;
-  const cover = t?.cover_url && s.nowCoverFailed !== hash ? { src: t.cover_url, failed: { type: "now-cover-failed", hash } as const } : null;
+  // A recording is named as the bar names it (recordingsLogic's audibleRecording); a track by the catalogue.
+  const rec = audibleRecording(s.player);
+  const t = rec ? null : (s.tracks.get(hash) ?? null);
+  const shown = rec
+    ? { title: rec.title, artist: rec.says, art: rec.title, cover_url: rec.cover_url }
+    : { title: trackTitle(t), artist: t?.artist ?? "", art: t ? t.album || t.title || "?" : "?", cover_url: t?.cover_url ?? null };
+  const cover = shown.cover_url && s.nowCoverFailed !== hash ? { src: shown.cover_url, failed: { type: "now-cover-failed", hash } as const } : null;
   return [
     v("div", { class: "q-label" }, "Now playing"),
     v(
       "div",
       { class: "qnow" },
-      sleeve<ViewAction>(t ? t.album || t.title || "?" : "?", cover),
-      v("div", {}, v("div", { class: "t" }, trackTitle(t)), v("div", { class: "m" }, t?.artist ?? "")),
+      sleeve<ViewAction>(shown.art, cover),
+      v("div", {}, v("div", { class: "t" }, shown.title), v("div", { class: "m" }, shown.artist)),
       v("span", { class: "eq", "aria-hidden": "true" }, v("i", {}), v("i", {}), v("i", {})),
     ),
   ];

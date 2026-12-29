@@ -11,8 +11,12 @@ post)
     mkdir -p /etc/mdma
 
     # Install default conf if not already present
+    # (without it the service does not start: a failed copy fails the install)
     if [ ! -f /etc/mdma/bandcamp.conf ]; then
-        cp /etc/mdma/bandcamp.conf.example /etc/mdma/bandcamp.conf
+        if ! cp /etc/mdma/bandcamp.conf.example /etc/mdma/bandcamp.conf; then
+            echo "mdma-bandcamp: cannot install the default conf /etc/mdma/bandcamp.conf" >&2
+            exit 1
+        fi
         echo "mdma-bandcamp: installed default conf at /etc/mdma/bandcamp.conf"
         echo "  The username is empty: set it in the Bandcamp settings"
     fi

@@ -6,7 +6,7 @@ use crate::playlist_pane::PlaylistPane;
 use crossterm::event::{KeyCode, KeyEvent};
 use mdma_client::{
     playback_error_text, upgrade_node_text, ContentHash, Deck, LibraryClientError, Mark, MarkWrite,
-    PlaybackBackend, PlaybackClientError, PlaylistName, QueuePlace, SourceName, UpNext,
+    PlayRef, PlaybackBackend, PlaybackClientError, PlaylistName, QueuePlace, SourceName, UpNext,
 };
 
 /// Status line text for the outcome of marking the playing track with `mark`.
@@ -211,15 +211,9 @@ fn handle_normal(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Char('A') => {
             // Add the currently-playing track to the focused pane (queue or playlist).
-            let hash: Option<ContentHash> = match &app.now_playing.status {
-                PlaybackStatus::Playing { track, .. } | PlaybackStatus::Paused { track, .. } => {
-                    Some(track.clone())
-                }
-                PlaybackStatus::Stopped => None,
-            };
-            match hash {
-                None => app.set_status("Nothing playing"),
-                Some(h) => {
+            match playing_track(app) {
+                Err(why) => app.set_status(why),
+                Ok(h) => {
                     let target = app.active_pane().add_playing_target();
                     match target {
                         AddPlayingTarget::Queue => {
@@ -412,6 +406,16 @@ fn handle_filter(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// The library track that is shown as playing, or why there is none to act on: nothing plays, or a
+/// recording does (it is no library track).
+fn playing_track(app: &App) -> Result<ContentHash, &'static str> {
+    match app.now_playing.status.track() {
+        None => Err("Nothing playing"),
+        Some(PlayRef::Track(hash)) => Ok(hash.into()),
+        Some(PlayRef::Recording(_)) => Err("A recording is playing, not a library track"),
+    }
+}
+
 fn handle_playback(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('p') | KeyCode::Char(' ') => {
@@ -425,25 +429,17 @@ fn handle_playback(app: &mut App, key: KeyEvent) {
         KeyCode::Char('s') => transport(app, "Stopped", |playback| playback.stop(Deck::A)),
         KeyCode::Char('n') => transport(app, "Skipped", PlaybackBackend::skip),
         KeyCode::Char('c') => transport(app, "Queue cleared", PlaybackBackend::queue_clear),
-        KeyCode::Char('b') => {
-            let hash: Option<ContentHash> = match &app.now_playing.status {
-                PlaybackStatus::Playing { track, .. } | PlaybackStatus::Paused { track, .. } => {
-                    Some(track.clone())
-                }
-                PlaybackStatus::Stopped => None,
-            };
-            match hash {
-                None => app.set_status("Nothing playing"),
-                Some(h) => {
-                    let mark = Mark::Default;
-                    let status = match app.link.library() {
-                        Ok(library) => mark_status(&mark, library.write_mark(&h, &mark)),
-                        Err(e) => format!("Mark failed: {e}"),
-                    };
-                    app.set_status(status);
-                }
+        KeyCode::Char('b') => match playing_track(app) {
+            Err(why) => app.set_status(why),
+            Ok(h) => {
+                let mark = Mark::Default;
+                let status = match app.link.library() {
+                    Ok(library) => mark_status(&mark, library.write_mark(&h, &mark)),
+                    Err(e) => format!("Mark failed: {e}"),
+                };
+                app.set_status(status);
             }
-        }
+        },
         KeyCode::Esc => {
             app.mode = InputMode::Normal;
         }

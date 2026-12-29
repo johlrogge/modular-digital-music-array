@@ -267,8 +267,9 @@ pub mod xml {
     /// millisecond on the lattice (`BeatGrid::beat_ms`).
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct ConstantGrid {
-        /// The lattice. Beat 0 is the first listed anchor or beat, so a `CueOnBeat` index
-        /// names the same beat as before; beat 1 is the first downbeat at or after it.
+        /// The lattice. Beat 0 is the first listed anchor or the stick's first downbeat, so a
+        /// `CueOnBeat` index names the same beat as before; beat 1 starts the bar the first
+        /// listed beat sits in ([`bar_one_index`], #250), and may lie before 0 ms.
         pub lattice: music_primitives::BeatGrid,
         /// Whether the evidence states sub-millisecond anchors and tempos (a stick lists
         /// every beat) or only the XML's whole ms and hundredths.
@@ -432,6 +433,22 @@ pub mod xml {
         pub battito: u8,
     }
 
+    /// Rekordbox's bar 1 (ADR-059 §1, #250): the bar its first listed beat or anchor sits in.
+    /// The lattice index of beat 1, from that beat's index (`first_listed_index`, from beat 0)
+    /// and its place in the bar (`bar_position`, `Battito`, from 1):
+    /// `first_listed_index - (bar_position - 1)`. It may lie before 0 ms; beat 0 is not moved,
+    /// so no `CueOnBeat` index changes. A place past the bar's `beats_per_bar` wraps into it.
+    /// The one rule of the stick and the XML readers alike.
+    pub fn bar_one_index(
+        first_listed_index: i64,
+        bar_position: u8,
+        beats_per_bar: std::num::NonZeroU8,
+    ) -> i32 {
+        let place = (i64::from(bar_position) - 1).rem_euclid(i64::from(beats_per_bar.get()));
+        let index = first_listed_index - place;
+        i32::try_from(index).unwrap_or(if index < 0 { i32::MIN } else { i32::MAX })
+    }
+
     /// An anchor's `Inizio`, in whole ms.
     fn anchor_ms(anchor: &TempoAnchor) -> i64 {
         (anchor.inizio_seconds * 1000.0).round() as i64
@@ -466,21 +483,30 @@ pub mod xml {
         if let Some(&(i, _)) = run.iter().find(|(i, b)| b.bar_position != position(*i)) {
             return variable(i, DeviationCause::BarPosition, None);
         }
+        // Bar 1 is the bar of the first beat the stick lists (#250), which may precede the
+        // run: its index counts back from the run's first beat, gaps included. The bars are the
+        // run's (from its first beat's place), so a listed beat whose own place disagrees with
+        // them still has a bar of the run; it does not make the grid variable.
+        let listed_index = beats
+            .iter()
+            .position(|b| b.tempo_centi != 0)
+            .unwrap_or(first_index);
+        let four = std::num::NonZeroU8::new(4).unwrap_or(std::num::NonZeroU8::MIN);
+        let run_bar = i64::from(bar_one_index(0, first.bar_position, four));
+        let listed = listed_index as i64 - first_index as i64;
+        let bar_one =
+            i32::try_from(run_bar + (listed - run_bar).div_euclid(4) * 4).unwrap_or(i32::MIN);
         // Beat numbers are the PQTZ's, from the first of the run: a beat with no tempo is a gap.
         let samples: Vec<(i64, i64)> = run
             .iter()
             .map(|&(i, b)| ((i - first_index) as i64, i64::from(b.time_ms)))
             .collect();
         match music_primitives::fit_beats_stated(&samples, stated) {
-            Ok(fit) => {
-                let beats_per_bar = std::num::NonZeroU8::new(4).unwrap_or(std::num::NonZeroU8::MIN);
-                let to_downbeat = (5 - i32::from(first.bar_position)).rem_euclid(4);
-                TempoKind::Constant(ConstantGrid {
-                    lattice: fit.into_grid(beats_per_bar).with_beat_one(to_downbeat),
-                    exact: true,
-                    earlier_beat,
-                })
-            }
+            Ok(fit) => TempoKind::Constant(ConstantGrid {
+                lattice: fit.into_grid(four).with_beat_one(bar_one),
+                exact: true,
+                earlier_beat,
+            }),
             Err(not_constant) => variable(
                 first_index + usize::try_from(not_constant.worst_index).unwrap_or(0),
                 DeviationCause::OffGrid,
@@ -596,10 +622,12 @@ pub mod xml {
                 }
             }
             let beats_per_bar = std::num::NonZeroU8::new(bar).unwrap_or(std::num::NonZeroU8::MIN);
-            let to_downbeat =
-                (i32::from(bar) + 1 - i32::from(first.beat_in_bar())).rem_euclid(i32::from(bar));
             TempoKind::Constant(ConstantGrid {
-                lattice: fit.into_grid(beats_per_bar).with_beat_one(to_downbeat),
+                lattice: fit.into_grid(beats_per_bar).with_beat_one(bar_one_index(
+                    0,
+                    first.beat_in_bar(),
+                    beats_per_bar,
+                )),
                 exact: false,
                 earlier_beat: None,
             })
@@ -1237,12 +1265,108 @@ pub mod xml {
             assert_eq!(grid.lattice.first_beat_ns(), 18_000_000);
             assert_eq!(grid.lattice.bpm().as_hundredths(), 12_800);
             assert!(!grid.exact, "an XML states whole ms and hundredths only");
-            // On a later beat of the bar: beat 1 is the next downbeat.
+            // On a later beat of the bar: beat 1 starts the bar the anchor is in (#250, rule A).
             assert_eq!(
                 constant(&TempoSet::single(at(1.0, 128.0, 4, 3)), None)
                     .lattice
                     .beat_one(),
-                2
+                -2
+            );
+        }
+
+        /// #250, rule A: rekordbox's bar 1 is the bar its first beat sits in, so beat 1 is
+        /// `first_listed_index - (bar_position - 1)`, and beat 0 stays the first listed beat.
+        #[test]
+        fn bar_one_is_the_bar_of_the_first_listed_beat() {
+            let bar = |n| std::num::NonZeroU8::new(n).unwrap();
+            assert_eq!(bar_one_index(0, 1, bar(4)), 0);
+            assert_eq!(bar_one_index(0, 2, bar(4)), -1);
+            assert_eq!(bar_one_index(0, 4, bar(4)), -3);
+            assert_eq!(bar_one_index(-3, 2, bar(4)), -4);
+            assert_eq!(bar_one_index(-1, 4, bar(4)), -4);
+            // A place past the bar wraps into it: Battito 4 in 3/4 is its beat 1.
+            assert_eq!(bar_one_index(0, 4, bar(3)), 0);
+            assert_eq!(bar_one_index(0, 2, bar(3)), -1);
+        }
+
+        /// Gloria (Ludwig 1696): rekordbox's first beat at 461 ms on Battito 2, 130 BPM. Bar 1
+        /// starts about 0 ms, not on the first downbeat at 1846 ms; beat 0 is still 461 ms.
+        #[test]
+        fn a_first_anchor_on_battito_two_puts_beat_one_a_beat_before_it() {
+            let grid = constant(&TempoSet::single(at(0.461, 130.0, 4, 2)), None);
+            assert_eq!(grid.lattice.first_beat_ms(), 461);
+            assert_eq!(grid.lattice.beat_one(), -1);
+            assert!(grid.lattice.beat_one_ms().abs() <= 1, "{grid:?}");
+            let phrases = grid
+                .lattice
+                .phrases(400_000, music_primitives::BarsPerPhrase::DEFAULT);
+            assert!(phrases[0] <= 1, "{phrases:?}");
+        }
+
+        /// Gloria as a stick lists it: the run starts on the first downbeat (1846 ms), the beats
+        /// before it on bar positions 2 to 4. Bar 1 is the bar of the first listed beat.
+        #[test]
+        fn a_stick_whose_first_beat_is_on_battito_two_has_bar_one_before_it() {
+            let beat_ms = 60_000.0 / 130.0;
+            let beats: Vec<StickBeat> = (0..400u32)
+                .map(|n| StickBeat {
+                    time_ms: (461.0 + f64::from(n) * beat_ms).round() as u32,
+                    bar_position: ((n + 1) % 4 + 1) as u8,
+                    tempo_centi: 13_000,
+                })
+                .collect();
+            let TempoKind::Constant(grid) = GridEvidence::Beats(beats).classify(None) else {
+                panic!("constant expected");
+            };
+            // Beat 0 is the first downbeat, as before: no CueOnBeat index moves.
+            assert_eq!(grid.lattice.first_beat_ms(), 1_846);
+            assert_eq!(grid.lattice.beat_one(), -4);
+            assert!(grid.lattice.beat_one_ms().abs() <= 1, "{grid:?}");
+            let phrases = grid
+                .lattice
+                .phrases(180_000, music_primitives::BarsPerPhrase::DEFAULT);
+            assert!(phrases[0] <= 1, "{phrases:?}");
+        }
+
+        /// A stick whose beats before the first downbeat state places that do not run on into it
+        /// stays the constant grid it is (it used to be): bar 1 is the run's bar holding the first
+        /// listed beat, whatever place that beat states.
+        #[test]
+        fn a_first_beat_on_an_inconsistent_place_keeps_the_grid_constant() {
+            // 120 BPM; the downbeat at 1 500 ms is the 4th beat, so the first should be on 2.
+            let mut beats: Vec<StickBeat> = (0..16u32)
+                .map(|n| StickBeat {
+                    time_ms: n * 500,
+                    bar_position: ((n + 1) % 4 + 1) as u8,
+                    tempo_centi: 12_000,
+                })
+                .collect();
+            beats[0].bar_position = 4;
+            let TempoKind::Constant(grid) = GridEvidence::Beats(beats).classify(None) else {
+                panic!("constant expected");
+            };
+            assert_eq!(
+                (grid.lattice.first_beat_ms(), grid.lattice.beat_one()),
+                (1_500, -4)
+            );
+        }
+
+        /// A stick whose first listed beat is a downbeat keeps beat 1 on it.
+        #[test]
+        fn a_stick_that_starts_on_a_downbeat_has_bar_one_there() {
+            let beats: Vec<StickBeat> = (0..16u32)
+                .map(|n| StickBeat {
+                    time_ms: 100 + n * 500,
+                    bar_position: (n % 4 + 1) as u8,
+                    tempo_centi: 12_000,
+                })
+                .collect();
+            let TempoKind::Constant(grid) = GridEvidence::Beats(beats).classify(None) else {
+                panic!("constant expected");
+            };
+            assert_eq!(
+                (grid.lattice.first_beat_ms(), grid.lattice.beat_one()),
+                (100, 0)
             );
         }
 

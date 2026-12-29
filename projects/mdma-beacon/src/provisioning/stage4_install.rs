@@ -20,7 +20,7 @@ use crate::mounts::is_device_mounted;
 use crate::provisioning::stage5_configure::get_partuuid;
 use crate::provisioning::types::{
     ConfiguredFstab, FilesystemType, FormattedSystem, FstabPlan, InstallPlan, InstallState,
-    InstalledPackages, MountPlan, MountPoint, MountState, MountedPartitions, Partition,
+    InstalledPackages, MountPlan, MountPoint, MountState, MountedPartitions, OsMount, Partition,
 };
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
@@ -161,7 +161,7 @@ async fn check_if_mounted(device: &str) -> Result<bool> {
 async fn mount_partition(mount_root: &std::path::Path, partition: &Partition) -> Result<()> {
     // Determine target mount path
     let target_path = match partition.mount_point {
-        MountPoint::Root => mount_root.to_path_buf(),
+        MountPoint::Os(OsMount::Root) => mount_root.to_path_buf(),
         _ => mount_root.join(partition.mount_point.as_path().strip_prefix("/").unwrap()),
     };
 
@@ -640,8 +640,8 @@ struct FstabEntry {
 
 /// fstab mount options: data partitions and the boot partition are `nofail`
 /// so a missing disk never blocks boot; root and /var must mount.
-fn fstab_options(mount_point: MountPoint) -> &'static str {
-    if mount_point == MountPoint::Boot || mount_point.is_data() {
+fn fstab_options(mount_point: &MountPoint) -> &'static str {
+    if *mount_point == MountPoint::Os(OsMount::Boot) || mount_point.is_data() {
         "defaults,nofail"
     } else {
         "defaults"
@@ -649,8 +649,8 @@ fn fstab_options(mount_point: MountPoint) -> &'static str {
 }
 
 /// fsck pass: root is checked first, everything else second.
-fn fstab_pass(mount_point: MountPoint) -> u8 {
-    if mount_point == MountPoint::Root {
+fn fstab_pass(mount_point: &MountPoint) -> u8 {
+    if *mount_point == MountPoint::Os(OsMount::Root) {
         1
     } else {
         2
@@ -675,8 +675,8 @@ fn render_fstab(entries: &[FstabEntry]) -> String {
             entry.partuuid,
             entry.mount_point.as_str(),
             fs_type,
-            fstab_options(entry.mount_point),
-            fstab_pass(entry.mount_point)
+            fstab_options(&entry.mount_point),
+            fstab_pass(&entry.mount_point)
         ));
     }
     content
@@ -695,7 +695,7 @@ async fn write_fstab(mount_root: &std::path::Path, partitions: &[Partition]) -> 
     for partition in &ordered {
         entries.push(FstabEntry {
             partuuid: get_partuuid(partition.device.as_str()).await?,
-            mount_point: partition.mount_point,
+            mount_point: partition.mount_point.clone(),
         });
     }
 
@@ -839,6 +839,7 @@ impl Action<FormattedSystem, InstallationPlan, ConfiguredFstab> for InstallSyste
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_profiles::mdma_data;
     use crate::provisioning::types::{DevicePath, PartitionSize};
 
     fn part(mount_point: MountPoint, device: &str) -> Partition {
@@ -859,22 +860,22 @@ mod tests {
     #[test]
     fn root_is_mounted_before_boot() {
         let mut parts = vec![
-            part(MountPoint::Boot, "/dev/nvme0n1p1"),
-            part(MountPoint::Music, "/dev/nvme1n1p1"),
-            part(MountPoint::Root, "/dev/nvme0n1p2"),
+            part(MountPoint::Os(OsMount::Boot), "/dev/nvme0n1p1"),
+            part(mdma_data("music"), "/dev/nvme1n1p1"),
+            part(MountPoint::Os(OsMount::Root), "/dev/nvme0n1p2"),
         ];
         sort_for_mounting(&mut parts);
-        assert_eq!(parts[0].mount_point, MountPoint::Root);
+        assert_eq!(parts[0].mount_point, MountPoint::Os(OsMount::Root));
     }
 
     #[test]
     fn render_fstab_golden() {
         let content = render_fstab(&[
-            entry("aaaa-02", MountPoint::Root),
-            entry("aaaa-01", MountPoint::Boot),
-            entry("aaaa-03", MountPoint::Var),
-            entry("aaaa-04", MountPoint::Metadata),
-            entry("bbbb-01", MountPoint::Music),
+            entry("aaaa-02", MountPoint::Os(OsMount::Root)),
+            entry("aaaa-01", MountPoint::Os(OsMount::Boot)),
+            entry("aaaa-03", MountPoint::Os(OsMount::Var)),
+            entry("aaaa-04", mdma_data("metadata")),
+            entry("bbbb-01", mdma_data("music")),
         ]);
         let expected = "\
 # /etc/fstab - MDMA system partition table

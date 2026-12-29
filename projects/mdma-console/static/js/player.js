@@ -4,7 +4,8 @@
 // store.tracks by hash. Nothing here starts or stops audio except an explicit click on a transport
 // button: play/pause toggles pause/resume, and Play while idle goes through actions.start() (the
 // server's idle guard). While previewing, Back (button or B) takes Next's place.
-import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning } from "./logic.js";
+import { isIdle, outputDown, trackTitle, metaLine, coverUrlOf, artKey, LIKED, likeView, markKeyAction, clockRuns, nodeClock, clockMs, clockTick, clockSync, clockAt, clockForget, muteButton, outputWarning, previousAction } from "./logic.js";
+import { toast } from "./toast.js";
 import { artBg, setArt, setCover } from "./art.js";
 import { fmtMs, remainingText } from "./format.js";
 import { actions, artistHref, goToItems, keyText, marksOf, on, refreshPlayer, store } from "./core.js";
@@ -13,6 +14,7 @@ import { openMenu } from "./overlays.js";
 import { pageWorld } from "./pageFrames.js";
 import { startMarks } from "./playerMarks.js";
 import { noModifiers } from "./keys.js";
+import { audibleRecording } from "./recordingsLogic.js";
 
 const DESKTOP = 1024; // px, matches the CSS breakpoint
 
@@ -24,9 +26,6 @@ let clock = nodeClock();
 
 const nowMs = () => performance.now();
 
-function localPosition() {
-  return clockMs(clock, nowMs()) ?? 0;
-}
 
 function currentTrack() {
   const p = store.player;
@@ -73,10 +72,28 @@ function previewLabel(pv) {
   return { sub: "Back to " + held + " · " + fmtMs(pv.back_at_ms), back: "Back to " + held };
 }
 
+/**
+ * What the bar and the player show while a recording plays on the node (a held listen, ADR-065):
+ * recordingsLogic's audibleRecording, its sleeve, and "Playing recording · Back to <held> · m:ss"
+ * under the title. Null unless a recording is audible.
+ */
+function recordingView(p, pv) {
+  const rec = audibleRecording(p);
+  if (!rec) return null;
+  return {
+    title: rec.title,
+    artist: rec.artist,
+    says: rec.says,
+    sub: [rec.says, pv && pv.sub].filter(Boolean).join(" · "),
+    sleeve: { hash: p.now, title: rec.title, cover_url: rec.cover_url },
+  };
+}
+
 function render() {
   const p = store.player;
   const idle = isIdle(p);
   const pv = p.preview && previewLabel(p.preview);
+  const rec = recordingView(p, pv);
   $("#app").classList.toggle("paused", p.state !== "playing");
   const b = bar();
   if (idle && !p.queue.length) {
@@ -98,10 +115,12 @@ function render() {
     title = "Ready to play";
     sub = barTrack ? [trackTitle(barTrack), barTrack.artist].filter(Boolean).join(" · ") : "";
   } else {
-    title = track ? trackTitle(track) : "Now playing";
-    sub = p.offline ? "Reconnecting…" : outputDown(p) ? "No audio output" : pv ? pv.sub : track ? track.artist || "" : "";
+    title = rec ? rec.title : track ? trackTitle(track) : "Now playing";
+    sub = p.offline ? "Reconnecting…" : outputDown(p) ? "No audio output" : rec ? rec.sub : pv ? pv.sub : track ? track.artist || "" : "";
+    if (rec) barTrack = rec.sleeve;
   }
-  $("#bar-kick").hidden = !pv;
+  // "Previewing" over a track; a recording says what it is in the line under its title.
+  $("#bar-kick").hidden = !pv || !!rec;
   $("#bar-title").textContent = title || "";
   // The output warning is the template's link, shown in place of the line under the title.
   const warning = idle ? null : outputWarning(p);
@@ -114,7 +133,18 @@ function render() {
   $("#bar-sub").textContent = warning ? "" : sub || "";
   paintArt($("#bar-art"), barTrack);
 
-  if (!idle) {
+  if (!idle && rec) {
+    $("#p-title").textContent = rec.title;
+    const a = $("#p-artist");
+    a.textContent = rec.artist;
+    a.setAttribute("href", "#/recordings");
+    const dur = durationMs();
+    $("#p-meta").textContent = dur ? fmtMs(dur, "round") : "";
+    $("#p-kick").textContent = rec.says;
+    $("#p-from").textContent = pv ? pv.sub : "";
+    paintArt($("#p-art"), rec.sleeve);
+    $("#p-tint").style.backgroundImage = artBg(rec.title);
+  } else if (!idle) {
     $("#p-title").textContent = track ? trackTitle(track) : "Now playing";
     const a = $("#p-artist");
     a.textContent = track ? track.artist || "" : "";
@@ -153,7 +183,7 @@ function render() {
     paintToggle(btn, mute);
   });
   const seekOn = !p.offline && !idle;
-  $$("[data-seek]").forEach((r) => {
+  $$("[data-seek],[data-prev]").forEach((r) => {
     r.disabled = !seekOn;
   });
   renderProgress();
@@ -184,15 +214,22 @@ function renderMarks(track) {
 
 /** Mark the shown track with `mark`, or unmark it when the painted marks have it. */
 function flipShown(mark = LIKED) {
-  if (shown) (shown.marks.includes(mark) ? actions.unmark : actions.mark)(shown.track.hash, trackTitle(shown.track), mark);
+  if (shown) actions.flip(shown.track.hash, trackTitle(shown.track), shown.marks, mark);
 }
 
-/** Where the audible track is by the local clock, and how long it is, in ms (0 when idle or unknown). */
+/**
+ * Where the audible track is by the local clock, and how long it is, in ms. `at` is null when idle or while the node
+ * has not said where it is (a track just loaded, or no output to play it): nothing to follow or step from then. `pos`
+ * is `at`, or 0, only for drawing (a bar drawn from the start); `dur` is 0 when unknown.
+ * @returns {{ idle: boolean, dur: number, at: number | null, pos: number }}
+ */
 export function position() {
   const p = store.player;
   const dur = durationMs();
   const idle = isIdle(p) || !p.now;
-  return { idle, dur, pos: idle ? 0 : Math.min(Math.max(0, localPosition()), dur || Infinity) };
+  const ms = idle ? null : clockMs(clock, nowMs());
+  const at = ms === null ? null : Math.min(Math.max(0, ms), dur || Infinity);
+  return { idle, dur, at, pos: at ?? 0 };
 }
 
 // Drawn alongside the bar's progress, so the workbench's timeline runs on the same clock.
@@ -232,12 +269,23 @@ const online = async (send) => {
 };
 
 /**
- * Seek the track `hash` (default: what the bar shows playing) to `ms`, `placement` "snap" (the node
- * moves it to the nearest beat) or "free" (exactly there). It moves nothing if another track is
- * audible by the time it arrives. The one seek of the console: the local clock forgets its position
- * (the next one legitimately jumps).
+ * Previous (#300): more than 3 s into what is audible, or before the node has said where it is, back to exactly 0:00 (not the nearest beat).
+ * Within them the track before it, which playback cannot go to yet (no command for it), so the toast
+ * says so and nothing else happens.
  */
-export function seekTo(ms, { placement = "free", hash = store.player.now } = {}) {
+function previous() {
+  if (previousAction(position().at) === "restart") return online(() => seekTo(0));
+  toast("No previous track yet: playback can't go back a track");
+}
+
+/**
+ * Seek the track `hash` (default: what the bar shows playing, a track or a recording, as the node
+ * named it: store.player.ref) to `ms`, `placement` "snap" (the node moves it to the nearest beat) or
+ * "free" (exactly there). It moves nothing if another item is audible by the time it arrives. The
+ * one seek of the console: the local clock forgets its position (the next one legitimately jumps).
+ * @param {number} ms @param {{ placement?: "free" | "snap", hash?: import("../../types/api.d.ts").PlayRef | null }} [opts]
+ */
+export function seekTo(ms, { placement = "free", hash = store.player.ref } = {}) {
   clock = clockForget(clock);
   return actions.seek({ to_ms: Math.round(ms), placement, hash });
 }
@@ -248,8 +296,11 @@ export function seekBeats(beats, hash) {
   return actions.seek({ by_beats: beats, hash });
 }
 
-/** Seek to the fraction `frac` (0..1) of the audible track, snapped to the beat unless `free`. */
-export function seekAt(frac, free, hash = store.player.now, dur = durationMs()) {
+/**
+ * Seek to the fraction `frac` (0..1) of the audible track, snapped to the beat unless `free`.
+ * @param {number} frac @param {boolean} free @param {import("../../types/api.d.ts").PlayRef | null} [hash] @param {number} [dur]
+ */
+export function seekAt(frac, free, hash = store.player.ref, dur = durationMs()) {
   return dur ? seekTo(frac * dur, { placement: free ? "free" : "snap", hash }) : Promise.resolve();
 }
 
@@ -325,6 +376,9 @@ export function init() {
     } else if (t.hasAttribute("data-mute")) {
       e.stopPropagation();
       if (!muteButton(store.player).disabled) online(() => actions.mute(!store.player.muted));
+    } else if (t.hasAttribute("data-prev")) {
+      e.stopPropagation();
+      if (!isIdle(store.player)) previous();
     } else if (t.hasAttribute("data-back")) {
       e.stopPropagation();
       online(actions.back);

@@ -247,12 +247,18 @@ impl Mixer {
         self.publish_ids();
     }
 
-    /// Drop the current track but keep the pending next (it is not promoted
-    /// while there is no current). Used to cut to a preloaded track: after
-    /// this the mixer produces nothing until [`Mixer::promote_next`].
-    pub fn clear_current(&mut self) {
+    /// Drop the current track if the pending next is `next`, and keep that
+    /// (it is not promoted while there is no current). Used to cut to a
+    /// preloaded track: after this the mixer produces nothing until
+    /// [`Mixer::promote_next`]. Returns whether it dropped it; it does not
+    /// when the next was promoted already (or is another).
+    pub fn clear_current_before(&mut self, next: u64) -> bool {
+        if !self.next.as_ref().is_some_and(|s| s.id == next) {
+            return false;
+        }
         self.current = None;
         self.publish_ids();
+        true
     }
 
     /// Make the pending next (if it has this id) the current track, without
@@ -701,11 +707,24 @@ mod tests {
         let (b, _pb) = slot(2, 100, 2.0, true);
         mixer.register_current(a);
         mixer.register_next(b);
-        mixer.clear_current();
+        assert!(mixer.clear_current_before(2));
         assert_eq!((status.current_id(), status.next_id()), (0, 2));
         let mut output = vec![0.0f32; 64];
         mixer.mix(&mut output, 64).unwrap();
         assert_eq!(out_c.len(), 0);
+    }
+
+    /// The next it was to be cut to was promoted already: what plays is left.
+    #[test]
+    fn clear_current_before_another_next_drops_nothing() {
+        let (mut mixer, _out_c) = make_mixer(4096);
+        let status = mixer.status();
+        let (a, _pa) = slot(1, 100, 1.0, true);
+        let (b, _pb) = slot(2, 100, 2.0, true);
+        mixer.register_current(a);
+        mixer.register_next(b);
+        assert!(!mixer.clear_current_before(3));
+        assert_eq!((status.current_id(), status.next_id()), (1, 2));
     }
 
     #[test]
@@ -718,7 +737,7 @@ mod tests {
         let mut output = vec![0.0f32; 64];
         mixer.mix(&mut output, 64).unwrap();
         mixer.register_next(b);
-        mixer.clear_current();
+        assert!(mixer.clear_current_before(2));
         assert_eq!(mixer.promote_next(9), None);
         assert_eq!(mixer.promote_next(2), Some(50));
         assert_eq!((status.current_id(), status.next_id()), (2, 0));

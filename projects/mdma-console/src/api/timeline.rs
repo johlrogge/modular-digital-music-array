@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use library_ipc_client::{
-    BarsPerPhrase, ContentHash, CueInfo, CueKind, GridBy, GridMethod, TrackInfo,
+    BarsPerPhrase, ContentHash, CueInfo, CueKind, CueOwner, GridBy, GridMethod, TrackInfo,
 };
 use serde::Serialize;
 use std::num::NonZeroU32;
@@ -25,27 +25,35 @@ pub enum ApiCueKind {
     Loop,
 }
 
-/// One cue: where it is, what kind, and its label and pad index when it has them (hot cues; pads
-/// count from 0).
+/// One cue: where it is, what kind, and its label and pad index when it has them (hot cues and
+/// hot loops; pads count from 0). A loop says where it ends (`end_ms`, absent for a point cue):
+/// with an index it is a hot loop, without one a memory loop (#250).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiCue {
     pub at_ms: u32,
     pub kind: ApiCueKind,
     pub label: Option<String>,
     pub index: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u32>,
 }
 
 impl From<&CueInfo> for ApiCue {
     fn from(cue: &CueInfo) -> Self {
+        let (kind, end_ms) = match cue.kind {
+            CueKind::Memory => (ApiCueKind::Memory, None),
+            CueKind::Hot => (ApiCueKind::Hot, None),
+            CueKind::Loop { length_ms } => (
+                ApiCueKind::Loop,
+                Some(cue.position_ms.saturating_add(length_ms)),
+            ),
+        };
         Self {
             at_ms: cue.position_ms,
-            kind: match cue.kind {
-                CueKind::Memory => ApiCueKind::Memory,
-                CueKind::Hot => ApiCueKind::Hot,
-                CueKind::Loop { .. } => ApiCueKind::Loop,
-            },
+            kind,
             label: cue.label.clone(),
             index: cue.index,
+            end_ms,
         }
     }
 }
@@ -156,12 +164,15 @@ impl ApiGrid {
 
 /// The body of `GET /api/tracks/{hash}/timeline`. `grid` is null for a track with no beat grid;
 /// `duration_ms` is null when the library does not know how long the track is (then there are no
-/// bar or phrase lines either).
+/// bar or phrase lines either). `cue_owner` says whose the cues are (#250 C4): `{"by":
+/// "imported"}`, `{"by": "user"}` or `{"by": "user", "from": "rekordbox", "at_ms": ...}`; null
+/// from a library that predates it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ApiTimeline {
     pub duration_ms: Option<u64>,
     pub cues: Vec<ApiCue>,
     pub grid: Option<ApiGrid>,
+    pub cue_owner: Option<CueOwner>,
 }
 
 impl ApiCue {
@@ -178,6 +189,7 @@ impl From<&TrackInfo> for ApiTimeline {
             duration_ms: t.length_ms(),
             cues: ApiCue::of_cues(&t.memory_cues),
             grid: ApiGrid::of(t),
+            cue_owner: t.cue_owner,
         }
     }
 }
@@ -217,6 +229,7 @@ mod tests {
         t.duration = Some(DurationSeconds::new(5));
         t.beat_grid = Some(BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4));
         t.beat_grid_by = Some(GridBy::Rekordbox);
+        t.cue_owner = Some(CueOwner::Imported);
         t.memory_cues = vec![
             CueInfo {
                 position_ms: 3000,
@@ -227,6 +240,18 @@ mod tests {
             CueInfo {
                 position_ms: 1000,
                 kind: CueKind::Memory,
+                label: None,
+                index: None,
+            },
+            CueInfo {
+                position_ms: 1100,
+                kind: CueKind::Loop { length_ms: 2000 },
+                label: None,
+                index: Some(1),
+            },
+            CueInfo {
+                position_ms: 600,
+                kind: CueKind::Loop { length_ms: 500 },
                 label: None,
                 index: None,
             },
@@ -267,7 +292,12 @@ mod tests {
                 "cues": [
                     {"at_ms": 3000, "kind": "hot", "label": "Drop", "index": 0},
                     {"at_ms": 1000, "kind": "memory", "label": null, "index": null},
+                    // A loop says where it ends: a hot loop with its pad, a memory loop without.
+                    {"at_ms": 1100, "kind": "loop", "label": null, "index": 1, "end_ms": 3100},
+                    {"at_ms": 600, "kind": "loop", "label": null, "index": null, "end_ms": 1100},
                 ],
+                // Whose the cues are (#250 C4), as the library says.
+                "cue_owner": {"by": "imported"},
                 "grid": {
                     "bpm": 120.0,
                     "bpm_hundredths": 12000,
@@ -336,6 +366,30 @@ mod tests {
         assert_eq!(grid.phrases_ms, vec![1600, 33_600, 65_600]);
         // The first line (100 ms, beat 0) is three beats before beat 1.
         assert_eq!(grid.first_beat_number, Some(-3));
+    }
+
+    /// #250, Gloria: the grid the stick import gives (beat 0 on the first downbeat, 1 846 ms;
+    /// bar 1 four beats before it, the bar rekordbox's first beat at 461 ms sits in). Beat 1 is
+    /// at about 0 ms, and so are the first bar and phrase lines; cues on beats 0, 64 and 128
+    /// counted from 0 ms are on phrase lines.
+    #[test]
+    fn gloria_has_its_first_phrase_line_at_zero() {
+        let lattice = music_primitives::BeatGrid::from_fine(
+            1_845_615_385,
+            music_primitives::NanoBpm::new(130_000_000_000).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        )
+        .with_beat_one(-4);
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(185));
+        t.beat_grid = Some(BeatGridInfo::from_lattice(&lattice));
+        let grid = ApiTimeline::from(&t).grid.unwrap();
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_846, -4));
+        assert!(grid.beat_one_ms.abs() <= 1, "{}", grid.beat_one_ms);
+        assert_eq!(grid.bars_ms[..2], [0, 1_846]);
+        assert_eq!(grid.phrases_ms[..3], [0, 29_538, 59_076]);
+        assert_eq!(grid.beats_ms[..2], [0, 461]);
+        assert_eq!(grid.first_beat_number, Some(0));
     }
 
     #[test]

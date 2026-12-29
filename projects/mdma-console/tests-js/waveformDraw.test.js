@@ -5,6 +5,7 @@ import {
   CUE_COLOUR,
   DIM,
   LINE_STYLE,
+  LOOP_FILL,
   lineLeft,
   paintScroll,
   PROFILE_KEY,
@@ -19,6 +20,8 @@ import {
   computeNote,
   outcomeOf,
   devicePx,
+  isMemoryCue,
+  isHotCue,
 } from "../static/js/waveformDraw.js";
 import { sceneOf, scrollOf } from "../static/js/editorLogic.js";
 import { KEEP_PAGES, loadSpectrum, pageCount, preparePage, prepareSurface, forgetSpectra, releaseSpectrum, requestWaveform, retainSpectrum, surfaceCount } from "../static/js/waveform.js";
@@ -165,7 +168,7 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
     cursorX: 100,
     pages: [{ surface: "P0", x: -50 }, { surface: "P1", x: 150 }],
     lines: [{ x: 10, kind: "beat" }, { x: 50, kind: "bar" }, { x: 90, kind: "phrase" }],
-    cues: [{ x: 120, kind: "hot", text: "B" }, { x: 160, kind: "memory", text: "" }],
+    cues: [{ x: 120, kind: "hot", text: "B", top: true }, { x: 160, kind: "memory", text: "", top: false }],
   });
   eq(ctx.ops, [
     ["fillRect", BG, 0, 0, 200, 100],
@@ -181,6 +184,39 @@ Deno.test("paintScroll: background, pages, lines weakest to strongest as given, 
     ["fillRect", CUE_COLOUR.memory, 160, 84, 16, 16],
     ["fillRect", "#123456", 99, 0, 2, 100],
   ]);
+});
+
+Deno.test("paintScroll: a loop is a band in LOOP_FILL from its start to its end under the lines, and its marker at its start (a hot loop's at the top)", () => {
+  const ctx = fakeCtx();
+  ctx.fillText = (...a) => ctx.ops.push(["fillText", ctx.fillStyle, ...a]);
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: null, pages: [], lines: [{ x: 50, kind: "beat" }], cues: [{ x: 20, kind: "loop", text: "A", top: true, span: { x: 20, endX: 80.4 } }, { x: 120, kind: "loop", text: "L", top: false, span: { x: 120, endX: 200 } }] });
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 200, 100],
+    ["fillRect", LOOP_FILL, 20, 0, 60, 100],
+    ["fillRect", LOOP_FILL, 120, 0, 80, 100],
+    ["fillRect", LINE_STYLE.beat.colour, 50, 0, 1, 100],
+    ["fillRect", CUE_COLOUR.loop, 20, 0, 1, 100],
+    ["fillRect", CUE_COLOUR.loop, 20, 0, 16, 16],
+    ["fillText", BG, "A", 28, 8],
+    ["fillRect", CUE_COLOUR.loop, 120, 0, 1, 100],
+    ["fillRect", CUE_COLOUR.loop, 120, 84, 16, 16],
+    ["fillText", BG, "L", 128, 92],
+  ]);
+});
+
+Deno.test("paintScroll: a selection is a band in its colour over the waveform, under the lines, snapped to whole px; none without one", () => {
+  const ctx = fakeCtx();
+  paintScroll(ctx, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, selection: { x: 20.4, endX: 80.6, colour: "#00ffff33" }, pages: [{ surface: "P0", x: 0 }], lines: [{ x: 50, kind: "beat" }], cues: [] });
+  eq(ctx.ops, [
+    ["fillRect", BG, 0, 0, 200, 100],
+    ["drawImage", 0, 0],
+    ["fillRect", "#00ffff33", 20, 0, 61, 100],
+    ["fillRect", LINE_STYLE.beat.colour, 50, 0, 1, 100],
+    ["fillRect", "#123456", 99, 0, 2, 100],
+  ]);
+  const plain = fakeCtx();
+  paintScroll(plain, { width: 200, height: 100, dpr: 1, cursor: "#123456", cursorX: 100, selection: null, pages: [], lines: [], cues: [] });
+  eq(plain.ops.length, 2);
 });
 
 Deno.test("lineLeft: a line is snapped by its centre, within half a pixel of its place, and a whole x keeps its old edge", () => {
@@ -582,4 +618,11 @@ Deno.test("requestWaveform POSTs /api/tracks/<hash>/waveform", async () => {
   } finally {
     globalThis.fetch = saved;
   }
+});
+
+Deno.test("a memory cue is a memory cue or a loop without a pad (a memory loop); a hot cue and a hot loop are not", () => {
+  const cue = (kind, index) => ({ at_ms: 0, kind, label: null, index });
+  eq([cue("memory", null), cue("loop", null), cue("hot", 0), cue("loop", 2)].map(isMemoryCue), [true, true, false, false]);
+  // A hot cue is the other kind: a hot cue (even one without a pad) or a loop with a pad.
+  eq([cue("memory", null), cue("loop", null), cue("hot", 0), cue("hot", null), cue("loop", 2)].map(isHotCue), [false, false, true, true, true]);
 });

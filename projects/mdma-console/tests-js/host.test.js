@@ -1,8 +1,9 @@
 // The host a console extension gets: how a refused request becomes a HostRequestError, what host.request
 // sends, the wording of host.failure, and what the host is made of. Fetch and the console's functions
-// are injected, so nothing here needs a page.
-import { HostRequestError, createHost, createRequest, hostFailure, requestErrorFrom } from "../static/js/host.js";
+// are injected, so nothing here needs a page; `h` is given an in-memory document.
+import { HostRequestError, createHost, createRequest, h, hostFailure, requestErrorFrom } from "../static/js/host.js";
 import { fakeHost, refusal } from "./fixtures/fakeHost.js";
+import { Browser, FakeNodeClass } from "./fakeBrowser.ts";
 
 function same(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -220,6 +221,41 @@ Deno.test("host.h: drops an html attribute (plugin text goes in as text), keeps 
   host.h("p", null, "x");
   same(c.hCalls.slice(1).map((x) => x.attrs), [undefined, null]);
 });
+
+// host.js's `h` is the console's one element builder (#262 S5.10): host v1's plugin DOM. Pages are utsikt views.
+/** Runs `fn` with the page's `Node` the fake's, as a page has it, and puts the global back. */
+function withNode(fn) {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "Node");
+  globalThis.Node = FakeNodeClass;
+  try {
+    fn();
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "Node", saved);
+    else delete globalThis.Node;
+  }
+}
+
+Deno.test("h: an element with its text, handlers and attributes, the kids in order, null and false skipped", () => withNode(() => {
+  const doc = new Browser();
+  const pressed = [];
+  const e = h("button", { class: "btn", text: "Go", title: null, hidden: false, "data-n": 0, onclick: () => pressed.push("go") }, null, doc);
+  same([e.tag, e.getAttribute("class"), e.textContent, e.getAttribute("title"), e.getAttribute("hidden"), e.getAttribute("data-n")], ["button", "btn", "Go", null, null, "0"]);
+  e.click();
+  same(pressed, ["go"]);
+  const box = h("div", {}, [h("i", { text: "k" }, null, doc), null, false, undefined, 0, "", "t"], doc);
+  same(box.children.map((c) => c.tag ?? c.data), ["i", "0", "", "t"]);
+  same(h("p", null, null, doc).children.length, 0);
+}));
+
+Deno.test("h: a kid that is no node, an object too, is drawn as its text", () => withNode(() => {
+  const box = h("div", {}, [{ toString: () => "told" }, true], new Browser());
+  same(box.children.map((c) => c.data), ["told", "true"]);
+}));
+
+Deno.test("h: an html attribute is an attribute, never markup", () => withNode(() => {
+  const e = h("div", { html: "<b>x</b>" }, null, new Browser());
+  same([e.children.length, e.getAttribute("html")], [0, "<b>x</b>"]);
+}));
 
 /** Counts of the stops the core's items got. */
 function countingCore() {

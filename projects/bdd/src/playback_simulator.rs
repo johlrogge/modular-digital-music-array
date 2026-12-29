@@ -3,7 +3,9 @@
 //! Implements the media_protocol Command/Response contract with an in-memory
 //! queue. No PipeWire, no audio hardware — just queue management and now_playing state.
 
-use media_protocol::{Command, ContentHash, Response, ResponseData, SourceName};
+use media_protocol::{
+    CanonicalHash, Command, ContentHash, PlayRef, Response, ResponseData, SourceName,
+};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -142,8 +144,20 @@ fn handle_command(cmd: Command, state: &Arc<Mutex<PlaybackState>>) -> Response {
             s.now_playing = None;
             ok_response()
         }
-        Command::NowPlaying => Response::Ok {
-            data: Some(ResponseData::NowPlaying(s.now_playing.clone())),
+        // Playback holds full hashes only: a simulator holding another says so, it does not
+        // answer "nothing".
+        Command::NowPlaying => match s
+            .now_playing
+            .clone()
+            .map(CanonicalHash::try_from)
+            .transpose()
+        {
+            Ok(now) => Response::Ok {
+                data: Some(ResponseData::NowPlaying(now.map(PlayRef::Track))),
+            },
+            Err(e) => Response::Err {
+                message: e.to_string(),
+            },
         },
         _ => Response::Err {
             message: format!("Unsupported command in simulator: {:?}", cmd),

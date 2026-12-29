@@ -10,9 +10,10 @@ import { bpmText, plural } from "./format.js";
 import { classify, nodeWords, reason } from "./errors.js";
 import { insertOps } from "./cursorLogic.js";
 import { noModifiers, typedKey } from "./keys.js";
+import { isHotCue } from "./waveformDraw.js";
 
 /** @typedef {import("../../types/api.d.ts").ApiTrack} Track */
-/** @typedef {import("../../types/api.d.ts").ApiPlayer} Player */
+/** @typedef {import("../../types/api.d.ts").StorePlayer} Player */
 /** @typedef {import("../../types/api.d.ts").InboxFileView} InboxFile */
 /** @typedef {import("../../types/api.d.ts").InboxView} InboxView */
 /** @typedef {import("../../types/api.d.ts").ApiPlaylist} Playlist */
@@ -69,6 +70,29 @@ export function trackTitle(t) {
 }
 
 /**
+ * The one string key of what is audible, made where the node's `now` and a PositionUpdate's `hash`
+ * enter the store: a track is its hash, as before; a recording (`{ recording: uuid }`, ADR-065 §4)
+ * is "recording:<uuid>", as playback names it. So every `===` on `store.player.now` keeps
+ * working, and a recording never equals a track. Null (nothing audible) stays null.
+ * @param {import("../../types/api.d.ts").PlayRef | null | undefined} ref
+ * @returns {string | null}
+ */
+export function itemKey(ref) {
+  if (ref == null) return null;
+  return isRecordingRef(ref) ? "recording:" + ref.recording : ref;
+}
+
+/**
+ * Whether `ref` (the node's raw `now`, store.player.ref) names a recording: the one place that knows a
+ * PlayRef's shape (a track is a bare hash string, a recording `{ recording: uuid }`).
+ * @param {import("../../types/api.d.ts").PlayRef | null | undefined} ref
+ * @returns {ref is { recording: string }}
+ */
+export function isRecordingRef(ref) {
+  return ref != null && typeof ref === "object" && typeof ref.recording === "string";
+}
+
+/**
  * True when the audible track is a preview and it is `hash` (every row of that track, whoever started it).
  * @param {string} hash
  * @param {{ now?: string | null, preview?: unknown } | null | undefined} player
@@ -106,6 +130,20 @@ export function metaLine(track, keyLabel, durationText) {
 export function speakerRows(outputs, config) {
   const cur = (config && config.device_name) || null;
   return (Array.isArray(outputs) ? outputs : []).map((s) => ({ name: s.name, label: s.description || s.name, current: cur !== null && s.name === cur }));
+}
+
+/** Past this far into what is audible, Previous goes back to its start (Joakim, Ludwig 1554). */
+export const PREVIOUS_RESTARTS_AFTER_MS = 3000;
+
+/**
+ * What Previous does `posMs` into the audible track or recording: "restart" (seek to 0:00) once more
+ * than PREVIOUS_RESTARTS_AFTER_MS in, else "previous" (the track before it). Null (the node has not said
+ * where it is: player.js position().at) restarts: the harmless choice, never taken for the first 3 s.
+ * @param {number | null} posMs
+ * @returns {"restart" | "previous"}
+ */
+export function previousAction(posMs) {
+  return posMs === null || posMs > PREVIOUS_RESTARTS_AFTER_MS ? "restart" : "previous";
 }
 
 /**
@@ -1074,21 +1112,32 @@ export function isNarrowedBy(text, f) {
 /** What a step along the beat grid says on a track without one. */
 export const NO_GRID = "No beat grid for this track";
 
-/** How far past a mark still counts as "on" it when stepping back a mark (ms). */
-export const MARK_TOLERANCE_MS = 150;
+/** How far short of a mark (a bar start, a phrase start) a position still counts as on it, ms: a seek lands 0-1 ms short, as the engine floors to samples. */
+export const ON_MARK_MS = 20;
 
 /**
- * Where a step to the next or previous mark (a bar start, a phrase start) from `pos` (ms) lands, given
- * the ascending mark positions `marks` (ms). Forward (dir > 0) is the first mark after `pos`, or null
- * when there is none. Back is the last mark more than `tol` before `pos`, so a position just past a mark
- * goes to the mark before it and repeated presses keep moving; with none before, the start of the track (0).
+ * The mark of the ascending `marks` (ms) that `pos` (ms) is in: the last one at or before it, a position up to
+ * ON_MARK_MS short of a mark counting as on it. Null before the first mark.
  * @param {number[]} marks
  * @param {number} pos
- * @param {number} dir
- * @param {number} [tol]
  */
-export function markTarget(marks, pos, dir, tol = MARK_TOLERANCE_MS) {
-  return dir > 0 ? motionTarget(marks, pos, 1, 1) : motionTarget(marks, pos - tol, -1, 1) ?? 0;
+function markIn(marks, pos) {
+  return marks.findLast((m) => m <= pos + ON_MARK_MS) ?? null;
+}
+
+/**
+ * Where a step to the next or previous mark (a bar start, a phrase start) from `pos` (ms) lands, given the
+ * ascending mark positions `marks` (ms). The step goes from the mark `pos` is in (markIn), so on a mark and between
+ * it and the next the rule is one: forward is the next mark, back the one before (never a restart of the bar or
+ * phrase you are in: Joakim, Ludwig 1688). Forward past the last mark is null; back with no mark before is the
+ * start of the track (0).
+ * @param {number[]} marks
+ * @param {number} pos
+ * @param {1 | -1} dir
+ */
+export function markTarget(marks, pos, dir) {
+  const to = motionTarget(marks, markIn(marks, pos) ?? pos, dir, 1);
+  return dir > 0 ? to : (to ?? 0);
 }
 
 /**
@@ -1112,16 +1161,8 @@ export function motionTarget(marks, pos, dir, n) {
  */
 export const hotCueMs = (cues, index) => hotCue(cues, index)?.at_ms ?? null;
 
-/** The hot cue shown in pad `index` (0 is A), or null: each slot shows one cue, whoever it is by. @param {{ at_ms: number, kind: string, index: number | null, label?: string | null }[]} cues @param {number} index */
-export const hotCue = (cues, index) => cues.find((c) => c.kind === "hot" && c.index === index) ?? null;
-
-/**
- * Which way a key cycles the beat-step size: "," back, "." forward, anything else null. Unshifted on
- * Swedish and US layouts (no [ ] keys: they need AltGr on Swedish ones).
- * @param {string} key
- * @returns {-1 | 1 | null}
- */
-export const stepKeyDir = (key) => (key === "," ? -1 : key === "." ? 1 : null);
+/** The hot cue shown in pad `index` (0 is A), or null: each slot shows one cue, whoever it is by. A hot loop (a loop with a pad) holds its pad like a hot cue. @param {{ at_ms: number, kind: string, index: number | null, label?: string | null }[]} cues @param {number} index */
+export const hotCue = (cues, index) => cues.find((c) => isHotCue(c) && c.index === index) ?? null;
 
 /**
  * Queue edits by index. All return new arrays; the input is never mutated.

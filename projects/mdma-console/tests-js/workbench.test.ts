@@ -2,7 +2,7 @@
 // Deno.test's types; deno.json leaves deno.ns out so browser code can't use Deno
 // The playlist workbench (workbench.js) on an in-memory page (fakeBrowser.ts) behind a faked node, through
 // the page's own wiring: the router, player and position events, the bars' answers, clicks and keys. #274 S4.1:
-// the preview deck, one per workbench, holds the timeline (timeline.js) of whatever the node previews; no row
+// the preview deck, one per workbench, holds the timeline (timeline.ts) of whatever the node previews; no row
 // holds one. #274 S4.2: the library pane, a root of the track list model (workbenchRows.ts): preview rows,
 // Add at the insertion cursor, and the relative filters (ADR-062 §3). #274 S4.3: the playlist pane, a root
 // of it too: its order, reorder, Remove (Delete on every line), the insertion cursor's cases (ADR-062 §2),
@@ -24,21 +24,6 @@ const doc = new Browser();
 install(doc);
 g.setInterval = () => 0; // player.js's progress tick: a position event draws it here
 g.innerWidth = 1280;
-// The observers of a size: told when the test says (`resized`).
-const resizers: { target: unknown; seen: () => void }[] = [];
-g.ResizeObserver = class {
-  #seen: () => void;
-  constructor(seen: () => void) {
-    this.#seen = seen;
-  }
-  observe(target: unknown) {
-    resizers.push({ target, seen: this.#seen });
-  }
-  disconnect() {
-    for (let i = resizers.length - 1; i >= 0; i--) if (resizers[i]!.seen === this.#seen) resizers.splice(i, 1);
-  }
-};
-const resized = (target: El) => resizers.filter((r) => r.target === target).forEach((r) => r.seen());
 // The window's listeners (the editor takes its keys there, in the capture phase, before any other).
 const onWindow: { type: string; listener: (e: unknown) => void }[] = [];
 Object.assign(g.window as object, {
@@ -50,7 +35,7 @@ Object.assign(g.window as object, {
 });
 /** A key as the window hears it first. */
 function windowKey(key: string): void {
-  const e = { key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, repeat: false, target: doc.activeElement, defaultPrevented: false, preventDefault() {
+  const e = { key, shiftKey: key !== key.toLowerCase(), ctrlKey: false, metaKey: false, altKey: false, repeat: false, target: doc.activeElement, defaultPrevented: false, preventDefault() {
     this.defaultPrevented = true;
   }, stopPropagation() {} };
   for (const l of [...onWindow]) if (l.type === "keydown") l.listener(e);
@@ -77,6 +62,8 @@ g.location = {
 };
 
 const A = "sha256:a", B = "sha256:b", C = "sha256:c";
+/** A track outside the catalogue whose timeline the node answers only when released. */
+const D = "sha256:d";
 const PLAYLIST = "Set";
 const timelinePath = (h: string) => "GET /api/tracks/" + encodeURIComponent(h) + "/timeline";
 /** Every 2 s a bar, every 16 s a phrase, over 240 s. */
@@ -110,7 +97,8 @@ const node = fakeNode({
   // The frame's tests (#262 S5.9): a playlist that loads only when released, and one whose edits wait.
   [HELD_GET]: OPENED,
   [SLOW_GET]: OPENED,
-}, [HELD_GET, SLOW_EDIT]);
+  [timelinePath(D)]: { status: 200, body: { ...TIMELINE, cues: [] } }, // no pins: a late answer shown would take A's
+}, [HELD_GET, SLOW_EDIT, timelinePath(D)]);
 
 const core = await import("../static/js/core.js");
 const layer = await import("../static/js/overlays.ts");
@@ -121,6 +109,7 @@ const player = await import("../static/js/player.js");
 const timeline = await import("../static/js/timeline.js");
 const workbench = await import("../static/js/workbench.js");
 const { placeholderTrack, trackTitle } = await import("../static/js/logic.js");
+const { NO_POSITION } = timeline;
 const { emptyHint } = await import("../static/js/relativeLogic.js");
 core.init();
 narrow.init();
@@ -266,10 +255,13 @@ test("the deck shows the preview when narrowing hides the track's rows", async (
   assertEquals([viewRoot.querySelectorAll('.trow[data-mid="' + A + '"]').length, deck().hidden, timelines().length], [0, false, 1]);
 });
 
+/** The box over the whole deck (workbenchFrame.ts deckHeadViews), as utsikt's watch tells its size. */
+const deckSize = () => deck().querySelector(".wb-deck-size")!;
+
 test("while the deck shows the page keeps rows clear of it: the class, and the deck's height", async () => {
   await playing(A);
-  deck().offsetHeight = 180;
-  resized(deck());
+  doc.resize(deckSize(), { width: 600, height: 180 });
+  await drawn();
   const showing = [html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h")];
   await playing(null);
   assertEquals([showing, html.classList.contains("wb-decked")], [[true, "180px"], false]);
@@ -277,11 +269,14 @@ test("while the deck shows the page keeps rows clear of it: the class, and the d
 
 test("leaving the workbench during a preview takes the deck's class and height off the page", async () => {
   await playing(A);
-  const gone = deck();
-  gone.offsetHeight = 180;
-  resized(gone);
+  const gone = deckSize();
+  doc.resize(gone, { width: 600, height: 180 });
+  await drawn();
   await go("#/settings");
-  assertEquals([html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h"), resizers.some((r) => r.target === gone)], [false, "", false]);
+  const left = [html.classList.contains("wb-decked"), html.style.getPropertyValue("--wb-deck-h")];
+  doc.resize(gone, { width: 600, height: 240 }); // the stopped root watches it no more
+  await drawn();
+  assertEquals([left, html.style.getPropertyValue("--wb-deck-h"), doc.watching], [[false, ""], "", 0]); // no root of the page left watches a size
 });
 
 /* ------------------------------------------------------------ drawn again when out of date */
@@ -322,10 +317,11 @@ test("a timeline that failed to load is asked for again at the next player event
 
 /* ------------------------------------------------------------ the timeline's keys and controls */
 
-test("the timeline keys seek the previewed track: beats, bars and phrases both ways", async () => {
+test("the timeline keys seek the previewed track: beats, bars and phrases both ways, each from 21 s", async () => {
   await playing(A);
-  // From 21 s, told before each key: a seek makes the clock forget where it was. One key at a time: a seek
-  // sent while another is out replaces the one waiting (core.js lane).
+  // From 21 s, told before each key: a seek makes the clock forget where it was. Back goes to the bar or phrase
+  // before the one 21 s is in, never to its start. One key at a time: a seek sent while another is out replaces
+  // the one waiting (core.js lane).
   for (const [k, held] of [["ArrowRight", {}], ["ArrowLeft", {}], ["ArrowRight", { shiftKey: true }], ["ArrowLeft", { shiftKey: true }], ["PageDown", {}], ["PageUp", {}]] as const) {
     at(A, 21_000);
     assertEquals(key(k, held).defaultPrevented, true);
@@ -335,27 +331,113 @@ test("the timeline keys seek the previewed track: beats, bars and phrases both w
     { by_beats: 8, hash: A },
     { by_beats: -8, hash: A },
     { to_ms: 22_000, placement: "free", hash: A },
-    { to_ms: 20_000, placement: "free", hash: A },
+    { to_ms: 18_000, placement: "free", hash: A },
     { to_ms: 32_000, placement: "free", hash: A },
-    { to_ms: 16_000, placement: "free", hash: A },
+    { to_ms: 0, placement: "free", hash: A },
   ]);
 });
 
-test("1 to 7 jump to their hot cues; 8, with none, says so and seeks nothing", async () => {
+test("while the node has not said where the preview is, bar and phrase steps seek nothing and say so; beat steps, counted by the node, go (#250)", async () => {
+  // As on stage2 without speakers: the preview plays (output absent) and no position ever comes.
+  await playing(A);
+  Object.assign(store.player, { output: "absent" });
+  core.emit("player");
+  await drawn();
+  const said: string[] = [];
+  for (const [k, held] of [["ArrowRight", { shiftKey: true }], ["PageDown", {}], ["ArrowLeft", { shiftKey: true }], ["ArrowRight", {}]] as const) {
+    key(k, held);
+    await drawn();
+    said.push(toastText());
+  }
+  assertEquals([seeks(), said.slice(0, 3)], [[{ by_beats: 8, hash: A }], [NO_POSITION, NO_POSITION, NO_POSITION]]);
+  at(A, 21_000); // once it says, steps go from there
+  key("ArrowRight", { shiftKey: true });
+  await drawn();
+  assertEquals(seeks().at(-1), { to_ms: 22_000, placement: "free", hash: A });
+});
+
+test("bar and phrase steps that land a sample short go on from where they landed, both ways", async () => {
+  await playing(A);
+  at(A, 21_000);
+  // The node says the playhead is where each seek went, a sample short of the mark (the engine floors to samples).
+  for (const [k, held] of [["ArrowRight", { shiftKey: true }], ["ArrowRight", { shiftKey: true }], ["ArrowLeft", { shiftKey: true }], ["PageDown", {}], ["PageDown", {}], ["PageUp", {}], ["PageUp", {}]] as const) {
+    key(k, held);
+    await drawn();
+    at(A, (seeks().at(-1) as { to_ms: number }).to_ms - 1);
+  }
+  assertEquals(seeks().map((b) => (b as { to_ms: number }).to_ms), [22_000, 24_000, 22_000, 32_000, 48_000, 32_000, 16_000]);
+});
+
+test("1 to 7 jump to their hot cues A to G; 8, H with none, says so and seeks nothing", async () => {
   await playing(A);
   for (const k of ["1", "2", "3", "4", "5", "6", "7", "8"]) {
     assertEquals(key(k).defaultPrevented, true);
     await drawn();
   }
-  assertEquals([seeks().map((s) => (s as { to_ms: number }).to_ms), toastText()], [[30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000], "No hot cue 8"]);
+  assertEquals([seeks().map((s) => (s as { to_ms: number }).to_ms), toastText()], [[30_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000], "No hot cue H"]);
+});
+
+const backs = () => node.posts().filter((s) => s.path === "/api/preview/back").length;
+const lastRow = () => (doc.activeElement as El | null)?.closest("li")?.dataset.at ?? null;
+
+test("the letter after ' is the deck's alone: 'b says the slots are capitals and never goes back, 'G seeks G and never moves to the last row", async () => {
+  await reopen([line(A), line(B), line(C)]);
+  await playing(A);
+  doc.activeElement = null;
+  key("'");
+  key("b");
+  await drawn();
+  const said = [toastText(), backs()];
+  key("'");
+  key("G", { shiftKey: true });
+  await drawn();
+  assertEquals([said, seeks().map((s) => (s as { to_ms: number }).to_ms), doc.activeElement, backs()], [["Hot cues are A-H", 0], [90_000], null, 0]);
+});
+
+test("a ' lets go when the focus moves: ', into a field and back, then G seeks nothing and goes to the last row", async () => {
+  await reopen([line(A), line(B), line(C)]);
+  await playing(A);
+  doc.activeElement = null;
+  key("'");
+  (viewRoot.querySelector('[data-pane="lib"] input') as El).focus();
+  doc.activeElement = null;
+  key("G", { shiftKey: true });
+  await drawn();
+  assertEquals([seeks(), lastRow()], [[], "2"]);
+});
+
+test("a ' lets go on a click, and on a key it does not act on: then B does nothing", async () => {
+  await playing(A);
+  doc.activeElement = null;
+  key("'");
+  doc.dispatch(doc.body, "pointerdown", {});
+  const clicked = key("B", { shiftKey: true }).defaultPrevented;
+  key("'");
+  key("x", { ctrlKey: true }); // a shortcut: not the deck's, and the ' is over
+  const chord = key("B", { shiftKey: true }).defaultPrevented;
+  await drawn();
+  assertEquals([clicked, chord, seeks()], [false, false, []]);
+});
+
+test("'A to 'G jump to their hot cues on the deck, as in the editor; the ' takes no quick find", async () => {
+  await playing(A);
+  const quotes: boolean[] = [];
+  for (const l of "AG") {
+    quotes.push(key("'").defaultPrevented);
+    assertEquals(key(l, { shiftKey: true }).defaultPrevented, true);
+    await drawn();
+  }
+  assertEquals([quotes, seeks().map((s) => (s as { to_ms: number }).to_ms)], [[true, true], [30_000, 90_000]]);
 });
 
 test("the step keys change the step size the timeline shows", async () => {
   await playing(A);
   const pressed = () => tl().querySelectorAll("[data-n]").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.dataset.n);
   key(".");
+  await drawn();
   const up = pressed();
   key(",");
+  await drawn();
   assertEquals([up, pressed()], [["16"], ["8"]]);
 });
 
@@ -374,6 +456,17 @@ test("a click on the overview seeks there on the beat, and with Alt exactly ther
   doc.dispatch(bar, "click", { clientX: 150, altKey: true });
   await drawn();
   assertEquals(seeks(), [{ to_ms: 60_000, placement: "snap", hash: B }, { to_ms: 180_000, placement: "free", hash: B }]);
+});
+
+test("after the preview moves in the same deck, a click on the overview seeks the new track", async () => {
+  await playing(A);
+  const was = tl();
+  await playing(B);
+  const bar = tl().querySelector(".tl-bar")!;
+  bar.rect = { x: 0, y: 0, width: 200, height: 56 };
+  doc.dispatch(bar, "click", { clientX: 50, altKey: true });
+  await drawn();
+  assertEquals([tl() === was, seeks()], [true, [{ to_ms: 60_000, placement: "free", hash: B }]]);
 });
 
 /* The overview strip on utsikt's canvas paint (#262 S5.9, overviewStrip.ts; its painting is overviewStrip.test.ts's). */
@@ -441,14 +534,43 @@ test("a profile picked is kept, and the timeline drawn again shows it", async ()
   kept.delete("mdma-waveform-profile");
 });
 
-test("the focused timeline control keeps the focus when the deck draws the timeline again", async () => {
+test("the focused timeline control keeps its node, and the focus, when the deck shows the timeline again (#262 S2b)", async () => {
   await playing(A);
-  tl().querySelector('[data-beats="1"]')!.focus();
-  doc.activeElement = null; // the redraw takes the old control, and the focus with it
-  timeline.releaseTimeline(A);
+  const step = tl().querySelector('[data-beats="1"]')!;
+  step.focus();
+  timeline.releaseTimeline(A); // the timeline kept for it is shown again, as when the editor closes
   await drawn();
-  const now = doc.activeElement as El | null;
-  assertEquals([now?.dataset.beats, deck().contains(now)], ["1", true]);
+  key(".");
+  await drawn();
+  assertEquals([doc.activeElement === step, step.isConnected, step.textContent], [true, true, "+16"]);
+});
+
+/** The preview moved from outside the page (the CLI, another browser): the control focused on A keeps its node and the focus, and the deck shows B. */
+async function keepsFocusOnMove(control: string): Promise<void> {
+  await playing(A);
+  const was = tl();
+  const focused = tl().querySelector(control)!;
+  focused.focus();
+  await playing(B);
+  assertEquals(
+    [tl() === was, focused.isConnected, doc.activeElement === focused, tl().querySelector(control) === focused, deckHead(), pins(), tl().hasAttribute("aria-busy")],
+    [true, true, true, true, "Previewing “Bravo” · Bob", 0, false],
+  );
+}
+
+test("a focused step button keeps its node and the focus when the preview moves to another track", () => keepsFocusOnMove('[data-beats="1"]'));
+
+test("a focused n button keeps its node and the focus when the preview moves to another track", () => keepsFocusOnMove('[data-n="16"]'));
+
+test("the controls stay while the next track's timeline loads; its answer after the preview moved on changes nothing", async () => {
+  await playing(D);
+  const loading = [tl().querySelectorAll("[data-beats]").map((b) => b.getAttribute("aria-disabled")), pins(), tl().getAttribute("aria-busy")];
+  await playing(A);
+  const shown = [pins(), strip()];
+  node.release(timelinePath(D));
+  await drawn();
+  assertEquals(loading, [["true", "true"], 0, "true"]);
+  assertEquals([pins(), strip() === shown[1], strip().isConnected, timelines().length], [7, true, true, 1]);
 });
 
 /* ------------------------------------------------------------ the editor */
@@ -462,10 +584,12 @@ test("E on a row opens the beat grid editor; a hot cue set there is in the deck 
   await drawn();
   const editor = doc.body.querySelector(".editor");
   assertEquals([editor?.getAttribute("aria-label"), pins()], ["Beat grid editor: Alpha", 7]);
+  const zoomed = editor!.querySelector(".ed-canvas");
   windowKey("m");
-  windowKey("h"); // hot cue H (pad 8) on the cursor's beat
+  windowKey("H"); // hot cue H (pad 8) on the cursor's beat
   await drawn();
   assertEquals(node.posts().map((s) => [s.path, (s.body as { slot: number }).slot]), [["/api/tracks/" + encodeURIComponent(A) + "/cue", 7]]);
+  assertEquals([!!zoomed, editor!.querySelector(".ed-canvas") === zoomed], [true, true]); // the edit kept the zoomed view: no blank frame
   editor!.querySelector(".ed-head .btn")!.click();
   await drawn();
   assertEquals([doc.body.querySelector(".editor"), timelines().length, pins()], [null, 1, 8]);

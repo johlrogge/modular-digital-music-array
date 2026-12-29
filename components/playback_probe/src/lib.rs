@@ -174,7 +174,11 @@ mod tests {
     fn loaded(transport: Transport, preview: Option<PreviewStatus>) -> TransportStatus {
         TransportStatus::Loaded {
             transport,
-            now: ContentHash::new("abc"),
+            now: media_client::PlayRef::Track(
+                ContentHash::new(format!("sha256:{}", "ab".repeat(32)))
+                    .try_into()
+                    .unwrap(),
+            ),
             position_ms: None,
             duration_ms: None,
             preview,

@@ -2,7 +2,7 @@
 //! signatures (`blkid`). Read-only; shared by the provisioning stages and the
 //! network fallback, so neither depends on the other.
 
-use crate::types::MountPoint;
+use crate::types::{DriveIdentity, OsMount};
 use serde::Deserialize;
 use std::process::Command;
 
@@ -54,6 +54,14 @@ pub(crate) struct OnDiskPartition {
 }
 
 impl OnDiskPartition {
+    /// How it is named among a drive's data: its GPT name, or "unnamed partition <node>".
+    pub(crate) fn data_name(&self) -> String {
+        match self.name.as_deref() {
+            Some(name) => name.to_string(),
+            None => format!("unnamed partition {}", self.node),
+        }
+    }
+
     /// One-line description for logs and the confirmation page.
     pub(crate) fn describe(&self) -> String {
         let size = self
@@ -108,16 +116,33 @@ impl OnDiskTable {
         }
     }
 
-    /// Names of the data partitions (music/metadata/cache) on this drive.
-    pub(crate) fn data_labels(&self) -> Vec<String> {
+    /// What on this drive is data to protect (ADR-007 §8, Joakim, 1115 and 1135): every
+    /// partition not named with an OS label, by its name; an unnamed one (on GPT, or on an MBR
+    /// or other table, which has no names) as "unnamed partition <node>"; and a whole-disk
+    /// signature without a table. Only a drive with no table and no signature holds none.
+    pub(crate) fn protected(&self) -> Vec<String> {
         match self {
-            OnDiskTable::NoTable | OnDiskTable::Unrecognised { .. } => Vec::new(),
+            OnDiskTable::NoTable => Vec::new(),
+            OnDiskTable::Unrecognised { signature } => {
+                vec![format!("whole-disk signature: {signature}")]
+            }
             OnDiskTable::Table { partitions, .. } => partitions
                 .iter()
-                .filter_map(|p| p.name.as_deref())
-                .filter(|n| MountPoint::is_data_label(n))
-                .map(str::to_string)
+                .filter(|p| !p.name.as_deref().is_some_and(OsMount::is_os_label))
+                .map(OnDiskPartition::data_name)
                 .collect(),
+        }
+    }
+
+    /// Everything on a drive the plan does not use: every partition is data, OS-named ones
+    /// included (an old system drive is someone's), and so is a whole-disk signature (ADR-007
+    /// §8, Joakim, 1149).
+    pub(crate) fn all_data(&self) -> Vec<String> {
+        match self {
+            OnDiskTable::NoTable | OnDiskTable::Unrecognised { .. } => self.protected(),
+            OnDiskTable::Table { partitions, .. } => {
+                partitions.iter().map(OnDiskPartition::data_name).collect()
+            }
         }
     }
 }
@@ -127,6 +152,9 @@ impl OnDiskTable {
 pub(crate) struct ScannedDrive {
     pub device: String,
     pub table: OnDiskTable,
+    /// Who the drive is (sysfs WWID and serial), read with its table. `None`: it has no
+    /// identity, and it is never fingerprinted.
+    pub identity: Option<DriveIdentity>,
 }
 
 /// Interpret the result of `sfdisk --json <device>`.
@@ -254,6 +282,14 @@ pub(crate) fn is_nvme_disk_name(name: &str) -> bool {
     digits(controller) && digits(namespace)
 }
 
+/// Who the disk `/dev/<name>` is: `/sys/block/<name>/wwid` and `/sys/block/<name>/device/serial`.
+/// Read every time its table is read, so a drive that moved to another path is noticed.
+pub(crate) fn read_identity(device: &str) -> Option<DriveIdentity> {
+    let name = device.strip_prefix("/dev/")?;
+    let read = |file: &str| std::fs::read_to_string(format!("/sys/block/{name}/{file}")).ok();
+    DriveIdentity::from_sysfs(read("wwid").as_deref(), read("device/serial").as_deref())
+}
+
 /// Read the tables of every NVMe drive in the machine plus the given targets.
 /// Aborts if any of them cannot be read.
 pub(crate) fn scan_nvme_drives(targets: &[String]) -> Result<Vec<ScannedDrive>, ReadError> {
@@ -276,7 +312,12 @@ pub(crate) fn scan_nvme_drives(targets: &[String]) -> Result<Vec<ScannedDrive>, 
         .into_iter()
         .map(|device| {
             let table = read_table(&device)?;
-            Ok(ScannedDrive { device, table })
+            let identity = read_identity(&device);
+            Ok(ScannedDrive {
+                device,
+                table,
+                identity,
+            })
         })
         .collect()
 }

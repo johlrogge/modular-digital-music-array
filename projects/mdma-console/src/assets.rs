@@ -139,7 +139,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     /// Budgets are for what goes over the wire: gzipped bytes.
-    const CSS_BUDGET_GZ: usize = 15 * 1024;
+    // Raised 15 to 16 KiB with the player bar's one control set laid out by width (#298, #299, #300) and the editor's loop and selection spans (#250); measured 15365 B
+    const CSS_BUDGET_GZ: usize = 16 * 1024;
     // Raised deliberately (89 to 92 KiB) for Step 1b of the console test-debt plan (ADR-040): errors.js and
     // poll.js each pay their own gzip and import cost. Raised again, 92 to 184 KiB, on Joakim's decision
     // (2026-12-01, "double the JS budget") to make room for the recordings and devices views. Raised
@@ -222,7 +223,15 @@ mod tests {
     // Raised 195 to 198 KiB with the router, toast, askText and page heads as roots (#262 S5.8: core.js 1054 to 754 lines); measured 202457 B
     // Raised 198 to 200 KiB with the workbench frame, the deck's head and the overview strip on utsikt's canvas paint (#262 S5.9: workbenchFrame.ts, overviewStrip.ts); measured 204586 B
     // Raised 200 to 202 KiB with how lossless files are stored on Add music (#290, ADR-074: losslessStorage.ts as a root of its own); measured 205848 B
-    const JS_BUDGET_GZ: usize = 202 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 202 to 203 KiB with the Recordings page as utsikt roots (#262 S5.6: recordings.ts; recordings.js, domPage.js and art() deleted) and #237's console Play and listen-along chain; measured 207602 B
+    // Raised 203 to 204 KiB with listen-along preloading the next track (#295: gaplessChain.js follow/join, listenLogic nextOf) and the console naming recordings from the row; measured 208536 B
+    // Raised 204 to 207 KiB with the editor's selection and loops (#250 L1-J: v selects, mm and ma-mh save a loop, spans in both views, the pinch zoom, wheel.js); measured 210984 B
+    // Raised 207 to 208 KiB with the editor's zoomed view as an utsikt root (#262 S2a: zoomedView.ts; editorView.js and holdStrip deleted; waveformRoot.ts shared with the strip); measured 212732 B
+    // Raised 208 to 211 KiB with the deck's timeline as an utsikt root (#262 S2b: timeline.ts, waveformParts.ts; the deck's head watches its height); measured 215139 B
+    // Raised 211 to 213 KiB with the beat grid editor as an utsikt App (#262 S2c: editorApp.ts, editorShell.ts; editor.js and overview.js's picker, legend and row deleted; the strip's marks action); measured 217396 B
+    // Raised 213 to 215 KiB with one transport keymap for the deck and the editor (#250 F4: transportKeys.js; hot cue slots are capitals, pins lettered A-H); measured 219239 B
+    // Raised 215 to 216 KiB with making rekordbox's cues yours in the editor (#250 C4 S3: y adopts, Y reverts, the cue owner readout); measured 220500 B
+    const JS_BUDGET_GZ: usize = 216 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()

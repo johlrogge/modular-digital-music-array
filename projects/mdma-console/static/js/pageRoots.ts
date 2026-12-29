@@ -5,7 +5,7 @@
 // later action and draw. What mountRoot adds is what the root's effects started outside utsikt (a poll, a
 // job followed): `onStop` hands it over, and the root's stop releases it, even when utsikt's stop
 // throws. `mountPage` makes one empty host per part of a page, in order, and stops them all when the route
-// leaves.
+// leaves. `emptyHost` is the one place the console makes an element to host a root or a part made elsewhere.
 import { type App, type Dispatch, start } from "./ui/app.js";
 import { type HostDocument, type HostElement, renderer } from "./ui/reconcile.js";
 import { type Frames } from "./ui/frame.js";
@@ -13,7 +13,7 @@ import type { Tagged, View } from "./ui/view.js";
 
 /** What a root needs from around it, so that tests can supply it. */
 export interface RootWorld {
-  readonly doc: HostDocument;
+  readonly doc: MakingDocument;
   /** The page's frame queue (pageFrames.ts): the renderer's frames, and when the app draws. */
   readonly frames: Frames;
   /** Gets what an update, view or draw threw. */
@@ -107,6 +107,26 @@ function runAll(calls: readonly (() => void)[]): void {
   if (errors.length) throw errors[0];
 }
 
+/** A document a host can be made in: utsikt's, which makes elements in a namespace, and an HTML one. */
+export type MakingDocument = HostDocument & { createElement(tag: string): HostElement };
+
+/** What emptyHost makes: its tag, attributes and namespace. */
+type Made = { readonly tag?: string | undefined; readonly attrs?: Readonly<Record<string, string>>; readonly ns?: string | null };
+
+/**
+ * An empty element, not yet on the page: the host of a root, or the box of a part made elsewhere (a bar's
+ * root host, a plugin's panel slot, a dialog). The one place the console makes one (#262 S5.10): a `div`
+ * unless `tag` says, with `attrs`; an HTML element, or one in the namespace `ns` when given (the parent's,
+ * for a host put inside it).
+ */
+export function emptyHost(doc: Document, made?: Made): HTMLElement;
+export function emptyHost(doc: MakingDocument, made?: Made): HostElement;
+export function emptyHost(doc: MakingDocument, { tag = "div", attrs = {}, ns }: Made = {}): HostElement {
+  const host = ns === undefined ? doc.createElement(tag) : doc.createElementNS(ns, tag);
+  for (const [name, value] of Object.entries(attrs)) host.setAttribute(name, value);
+  return host;
+}
+
 /** A part of a page: it runs on the empty host it is given, and returns how to stop it, if it stops. Its host is a `div` unless it names a `tag` (`classed`). */
 export type Part = ((host: HostElement) => (() => void) | void) & { readonly tag?: string };
 
@@ -115,10 +135,10 @@ export type Part = ((host: HostElement) => (() => void) | void) & { readonly tag
  * how to stop them all: the router calls it when the route leaves. A stop that throws stops none of
  * the others; the first error is thrown after them all.
  */
-export function mountPage(view: HostElement, parts: readonly Part[], doc: HostDocument): () => void {
+export function mountPage(view: HostElement, parts: readonly Part[], doc: MakingDocument): () => void {
   const stops: (() => void)[] = [];
   for (const part of parts) {
-    const host = doc.createElementNS(view.namespaceURI, part.tag ?? "div");
+    const host = emptyHost(doc, { tag: part.tag, ns: view.namespaceURI });
     view.insertBefore(host, null);
     const stop = part(host);
     if (stop) stops.push(stop);

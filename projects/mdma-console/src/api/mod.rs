@@ -274,9 +274,15 @@ pub fn package_failure(e: &crate::packages::PackageError) -> Response {
     fail(package_status(e), e.to_string())
 }
 
-/// 503 `{error: "Gateway not available"}`: the one reply for a gateway that cannot be reached.
+/// The status and words for a gateway that cannot be reached: the one place they are said.
+pub const GATEWAY_UNAVAILABLE: (StatusCode, &str) =
+    (StatusCode::SERVICE_UNAVAILABLE, "Gateway not available");
+
+/// 503 `{error: "Gateway not available"}`: the JSON reply for a gateway that cannot be reached
+/// ([`GATEWAY_UNAVAILABLE`]).
 pub fn gateway_unavailable() -> Reply {
-    error_reply(StatusCode::SERVICE_UNAVAILABLE, "Gateway not available")
+    let (status, words) = GATEWAY_UNAVAILABLE;
+    error_reply(status, words)
 }
 
 /// Why a playback command did not give its answer.
@@ -619,9 +625,13 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::InvalidFact { .. }
             | ProtocolError::NoGrid
             | ProtocolError::NoCueHere
+            | ProtocolError::EmptyLoop
             | ProtocolError::NothingBeneath
             | ProtocolError::NothingToUndo
-            | ProtocolError::NothingToRedo,
+            | ProtocolError::NothingToRedo
+            | ProtocolError::NothingToAdopt
+            | ProtocolError::NotRekordbox
+            | ProtocolError::NotAdopted,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }

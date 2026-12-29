@@ -1,5 +1,5 @@
 ---
-status: doing
+status: open
 roadmap: onboarding
 ---
 
@@ -79,6 +79,64 @@ S2 merged (2026-12-25, develop 2eeaf642). For S4 to check on a card, from the re
 
 "Make sure the beacon changes go in a separate release. We need the UI revamp done and released on prod before changing the beacon." S1 and S2 were merged into develop and then reverted there (the reverts of c25d0e5e and 2eeaf642). The work lives on `feature/beacon-profiles` (develop as of 8603a512, both merges included); S3 and later slices merge into that branch, not develop. After the UI revamp's release reaches production, `feature/beacon-profiles` comes back into develop (reverting the two reverts) for a release of its own. The stage2 packages from S1 (mdma-audio and mdma-library 0.67.1_2, Ludwig question 1054) stay installed there; they hold the same bytes as before.
 
+## S3 built (2026-12-25, `feature/profile-partitions`, not merged)
+
+Joakim moved the beacon work to a release of its own, after the UI revamp is on production (1081): S1 and S2 are reverted on develop (0a7e3022) and live on `feature/beacon-profiles`. S3 is based on develop at 8603a512 (S2 included) and merges into `feature/beacon-profiles`, not develop.
+
+- Format (ADR-071 §9): `[[partition]]` with `label`, `mount` and either `fixed_gb = N` or `rest = { min_gb = N }`; unknown fields refused. Typed in `node_profile` as `DataPartition { PartitionLabel, MountPath, DataSize }`. A mount is one top-level directory, never a system one (`/usr`, `/var`, `/boot`, ...); a label is what ext4 allows (16 bytes).
+- Merging refuses, typed: one label twice, one mount twice (also within one profile), two rest partitions, and the beacon's OS labels `boot`, `root`, `var` (reserved, like `admin`). Fixed partitions come in profile-name and file order, the rest partition last.
+- The beacon: `MountPoint = Os(Boot | Root | Var) | Data(DataPartition)`. Stage 2's action takes the profiles' partitions (`PartitionDrivesAction { data }`, from the `NodeInstall`); the data-on-another-drive scan and stage 3's "OS partition carries a data label" use the plan's data labels instead of a fixed list. A test (`the_disk_stages_name_no_data_partition`) reads the non-test code of stages 1-4 and 6, the shared types and `block_devices.rs`: none says music, metadata, cache or 303. The index page and the layout errors say "the data partitions".
+- `mdma.toml` declares `metadata` (12 GB, `/metadata`) then `music` (rest, min 200 GB, `/music`). The partition-table tests (`two_drive_size_based_assignment`, `single_drive_partitioning`, `music_capacity_at_threshold`, `just_below_threshold_keeps_dedicated`, `realistic_scenario_equal_drives`), the reconcile tests, `render_fstab_golden` and `root_is_mounted_before_boot` take the shipped profile as input; none of their expected tables or lines changed.
+- MDMA-303 removed (986): `UnitType::Mdma303`, its stage 1 arm and stage 2 layout (root, var, cache), the `cache` mount point, its form option, and the tests that existed only for it (`cache_label_counts_as_data`, the cache cases of the mount-point and role tests). Under the 1115 rule (after review, below) a "cache" label still counts as data: on another drive it stops provisioning, and an OS partition labelled "cache" is never reformatted.
+- Open, kept as before: `min_gb` is checked only on a single drive (0.67.1 checked its 200 GB only there); a two-drive node with a small rest partition is not refused. The boot partition is not counted when sizing the rest partition, as before. A profile without a rest partition leaves the rest of the drive, and any second drive, unpartitioned. No SD-only unit exists in the beacon (stage 1 requires NVMe), so a profile's partitions never land on an SD card.
+
+After review (same branch, 2026-12-26):
+
+- Protect every non-OS label on any drive (Joakim, Ludwig question 1115; ADR-007 §5 and §8 amended, decided). Any partition whose GPT name is not `boot`, `root` or `var` counts as data: found on another NVMe it stops the run, `WipeAll` included. Stage 3 never formats an OS partition whose filesystem label is not an OS label. An unnamed partition, or a filesystem with no label, carries no label and is treated as before. The `WipeAll` confirmation now says "Data that will be lost on <drive>: <labels>". This replaces S3's "the plan's data labels" (the helper is gone, so no plan-label method was needed). One decide-format row changed with it: an OS partition labelled "oops" now aborts where it was reformatted. The "cache" row aborts again.
+- The source scan cut each file at its first `#[cfg(test)]`, and in `types.rs` that is a test helper at line 257. It now cuts at the test module and checks that more than 50 lines were scanned. Shown: a "Music" put into `OsMount`'s docs made it fail ("types.rs names music"). Stage 5's scan uses the same cut.
+- `beacon` (revision 3) depends on `mdma-node-profile>=0.67.1_2` (revision 2, the first with `[[partition]]`). `verify-packages.sh` fails when the minimum isn't the profile package's current version and revision.
+- `/home` is refused as a mount.
+- ADR-071 §9 records that a later profile whose name sorts first and declares a fixed partition reorders the layout; an existing node then gets a Mismatch refusal.
+
+Joakim, Ludwig question 1135 (same branch, 2026-12-26; ADR-007 §8 and the new §11, decided):
+
+- Protect unnamed partitions too. Data is now every partition not named boot, root or var: unnamed GPT partitions ("unnamed partition <node>"), every partition of an MBR or other non-GPT table (sfdisk gives those no name), and a whole-disk signature without a table. They count in the cross-drive scan and in the "data that will be lost" lists. An unreadable table still aborts. Only a drive with no table and no signature holds no data. Data on a planned drive where the plan doesn't expect it (an unnamed partition, say) is refused as `UnexpectedData`, which Wipe all of that drive resolves; before, it came out as `DataOnOtherDrive` with no wipe offered.
+- Offer to wipe that drive too, after its own confirmation. When data on a drive the plan doesn't use stops the run, the refusal page gets one more confirmation block, `#wipe-other`. It lists that drive's partitions and its data that will be lost, and the user types WIPE in its own field. It posts `wipe_other_device` and `wipe_other_fingerprint` (that drive's fingerprint) and re-posts the user's own policy. Without the confirmation the run stays refused, and Wipe all alone never covers that drive.
+  - Stage 2 refuses it for a planned drive (`WipeOfPlannedDrive`) and for a drive that changed (`WipeConfirmationStale`). It checks when planning, and again in `apply` before any drive is written, after re-reading the table.
+  - The wipe is Wipe all's own `wipe_signatures`: `wipefs -a` on each partition, then on the disk. That erases the filesystem signatures and the partition table. No new table is written, so the drive is left blank.
+  - The form fields re-posted by both blocks moved into `templates/repost_fields.html`.
+  - The "Data that will be lost" line appears only for the drives that a wipe repartitions (`repartitioned_drives`, which shares stage 2's rest-on-secondary rule).
+
+After the 1135 review, and Joakim's 1149 (same branch, 2026-12-26):
+
+- "On a drive the plan doesn't use, every partition is data" (Joakim, 1149; ADR-007 §8). On an unused drive, `boot`, `root` and `var` count as data too, so an old MDMA system drive in the unused slot stops even a Wipe all. The page offers it for a wipe of its own, listing all of its partitions as lost. An empty drive in that slot still passes. On the planned drives the 1115/1135 rules are unchanged.
+- The fingerprint now holds each drive's identity: the sysfs `wwid` and `device/serial`, read every time the table is read. `NvmeDrive` has the field too. A drive with neither is refused (`NoIdentity`) and never fingerprinted. Two drives that are identical except for their identity get different fingerprints, and a confirmation for one is refused on its twin at the same path.
+- `apply` decides every change first (`decide_writes`): it re-reads the planned drives and the other drive and checks them all, then makes the changes, re-checking each drive right before its own change. A planned drive that is no longer writable refuses the run before the other drive is wiped.
+- `OtherDriveWipe` holds parsed types: `NvmeDisk` (a whole NVMe disk only) and `DrivesFingerprint` (16 hex digits).
+- `repartitioned_drives` builds the plan (`plan_layout`) and reads its drives, so the drive-choice rule lives only in stage 2. When no plan can be made, it reports none.
+- Final review fixes:
+  - A Wipe all refused because the scan failed (for example, a drive with no identity) now shows the scan's reason as its notice, not "the drives changed".
+  - Stage 2 binds Wipe all to the user's fingerprint as well (`wipe_all_fingerprint` in the config). It checks it when planning and in `apply` before any change; each step then rechecks its own drive's contents and identity.
+  - The identity is read only with each table (the `NvmeDrive` field is gone).
+
+## S3 merged into `feature/beacon-profiles` (2026-12-26, 98127ae2)
+
+Left for later, from the last review: `decide_writes` reads the drives again, apart from the scan `check_wipe_all` just compared, so a change in the microseconds between those two reads would become the decided state. Deriving the steps from that same scan closes it; not reachable today (no hot-plug, no other writer). For S4 on stage2 (Joakim's yes needed): a read-only `cat /sys/block/nvme0n1/wwid`, the INSTALL lines in the provisioning log, and the two xbps exit statuses noted above.
+
 ## Checked on stage2 (2026-12-27, Joakim, Ludwig message 1419)
 
 Joakim checked #276 on stage2. The work stays on `feature/beacon-profiles` until the UI revamp's release reaches production (1081), then comes back into develop for a release of its own.
+
+Where it stands (2026-12-28): checked on stage2 (1419) and held by Joakim's 1081 until the UI revamp's release is on production. That release is 0.68.1 (0.68.0 never built). Once production runs 0.68.1, `feature/beacon-profiles` comes back into develop (reverting the reverts, then S3/S4) for a release of its own; the coordinator does that merge.
+
+## Back in develop (2026-12-28, Joakim, Ludwig 1578)
+
+Production runs 0.68.1, so S1 and S2 come back into develop on `feature/beacon-profiles-return`: the revert 0a7e3022 is reverted. Templates follow today's 0.68.1: beacon, mdma-audio, mdma-bandcamp and mdma-library at 0.68.1_2 (their package contents change again), mdma-node-profile new at 0.68.1_1; mdma-capture and mdma-usb change only a comment and stay 0.68.1_1. S3 (on `feature/beacon-profiles`) and S4 are not in this branch.
+
+## S3 back in develop (2026-12-28, `feature/beacon-partitions-return`)
+
+S3 comes back into develop by merging `feature/beacon-profiles` (0d041f3c..2311819e, with the merge 98127ae2 of `feature/profile-partitions`) into a branch off develop. S1 and S2 keep develop's 0.68.1 state. S3 changes the contents of two packages again, so they go past develop's revisions: beacon 0.68.1_3, mdma-node-profile 0.68.1_2 (the first at 0.68.1 with `[[partition]]`); beacon depends on `mdma-node-profile>=0.68.1_2` (the 0.67.1_2 minimum above was the old branch's).
+
+Where it stands (2026-12-28): S1, S2 and S3 are in develop at 0.68.1 (beacon _3, mdma-node-profile _2; mdma-audio, mdma-bandcamp, mdma-library _2). Left: S4 (a provisioning log on stage2 showing the packages' INSTALL lines; the exit codes of `xbps-query -o` with no match and `xbps-install -n -u` when up to date; a read-only `cat /sys/block/nvme0n1/wwid`), and the `decide_writes` re-read noted under S3's merge. Joakim's 1419 check on stage2 ran S1+S2 only (Ludwig 1618), so S3 has not run on hardware; S4 covers it. Merged into develop as 78269e9e.
+
+S4 order (Joakim, Ludwig 1660): finish #250 and the utsikt migration (#262) first and release that; then Joakim builds a new beacon card and stage2 is reprovisioned from it.

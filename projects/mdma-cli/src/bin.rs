@@ -10,7 +10,7 @@ use crate::ctx::Ctx;
 use crate::library::Yes;
 use crate::output::{library_error, unexpected_response};
 use crate::playlist::restore_playlist;
-use crate::recording_bin::{bin_weight, name_of};
+use crate::recording_bin::bin_weight;
 use crate::recording_set::RecordingIdPrefix;
 use crate::recordings::JsonArg;
 use crate::source::source_with;
@@ -24,6 +24,7 @@ use library_ipc_client::{
 };
 use mdma_client::LibraryBackend;
 use recordings_protocol::PURGE_TIMEOUT;
+use recordings_view::recording_name;
 use recordings_view::{plural, short_id};
 use source_protocol::Capability;
 use std::str::FromStr;
@@ -121,7 +122,7 @@ impl Item {
                 (None, None) => "(untitled)".to_string(),
             },
             Item::Playlist(p) => p.id.name().to_string(),
-            Item::Recording(r) => name_of(r),
+            Item::Recording(r) => recording_name(r),
         }
     }
 
@@ -351,7 +352,7 @@ pub(crate) fn json_of(items: &[Item]) -> serde_json::Value {
         Item::Recording(r) => serde_json::json!({
             "kind": "recording",
             "id": r.id.to_string(),
-            "name": name_of(r),
+            "name": recording_name(r),
             "state": r.state,
         }),
     });

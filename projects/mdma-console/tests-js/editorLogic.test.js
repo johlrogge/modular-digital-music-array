@@ -1,10 +1,12 @@
 // The editor's scrolling view as pure rules (ADR-067 section 2): the window of a cursor, the zoom steps, the
 // pages, the lines classified and thinned, the cue letters and the overview's window rect. No DOM, no timers.
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
-import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
+import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, motionStops, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
-import { DRAG_PX, NO_GRAB, NO_WHEEL, dragTarget, grabStep, isDrag, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
-import { cueText, hotCueLetter } from "../static/js/waveformDraw.js";
+import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, theirsAt, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
+import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
+import { wheelPx } from "../static/js/wheel.js";
+import { cueOnTop, cueText, hotCueLetter } from "../static/js/waveformDraw.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -59,11 +61,11 @@ Deno.test("motion: no lines is null both ways", () => {
   eq(motionTarget([], 500, -1, 3), null);
 });
 
-Deno.test("memory cues: only the memory kind, in time order; hot cues and loops are not", () => {
-  eq(memoryCues(CUES), [300, 900]);
+Deno.test("memory cues: the memory kind and memory loops (a loop without a pad), in time order; hot cues are not", () => {
+  eq(memoryCues(CUES), [300, 700, 900]);
   eq(memoryCues([]), []);
-  eq(memoryCues(CUES.filter((c) => c.kind !== "memory")), []);
-  eq(motionTarget(memoryCues(CUES), 300, 1, 1), 900);
+  eq(memoryCues(CUES.filter((c) => c.kind === "hot")), []);
+  eq(motionTarget(memoryCues(CUES), 300, 1, 1), 700);
   eq(motionTarget(memoryCues(CUES), 500, -1, 1), 300);
 });
 
@@ -73,9 +75,20 @@ Deno.test("motionLines: each kind walks its own list, memory the cues, no grid n
   eq(motionLines(data, "beat"), [1, 2, 3]);
   eq(motionLines(data, "bar"), [1, 3]);
   eq(motionLines(data, "phrase"), [1]);
-  eq(motionLines(data, "memory"), [300, 900]);
+  eq(motionLines(data, "memory"), [300, 700, 900]);
   eq(motionLines({ grid: null, cues: [] }, "beat"), []);
   eq(motionLines({ grid: null, cues: [] }, "memory"), []);
+});
+
+Deno.test("motionStops: a grid step also stops at the start of the track, a beat step at its end; memory cues and no lines stay as they are", () => {
+  const grid = { beats_ms: [460, 922], bars_ms: [0, 922], phrases_ms: [922] };
+  const data = { grid, cues: CUES };
+  eq(motionStops(data, "beat", 1_000), [0, 460, 922, 1_000]);
+  eq(motionStops(data, "beat", 922), [0, 460, 922]);
+  eq(motionStops(data, "bar", 1_000), [0, 922]); // a line at 0 already: no second stop there
+  eq(motionStops(data, "phrase", 1_000), [0, 922]);
+  eq(motionStops(data, "memory", 1_000), [300, 700, 900]);
+  eq(motionStops({ grid: null, cues: [] }, "beat", 1_000), []);
 });
 
 Deno.test("hot cues are found by pad; no cue, or a cue without a pad, is null", () => {
@@ -104,7 +117,7 @@ Deno.test("a miss says why: at the end, no memory cues, no grid, or no lines of 
 Deno.test("memory cue moves are jumps, grid steps are not: '' returns from an H or L", () => {
   eq(["beat", "bar", "phrase", "memory"].map(isJumpKind), [false, false, false, true]);
   const to = motionTarget(memoryCues(CUES), 500, 1, 1);
-  eq(jumpTo(500, to), { cursorMs: 900, back: 500 });
+  eq(jumpTo(500, to), { cursorMs: 700, back: 500 });
 });
 
 Deno.test("jumps keep one place back: '' returns to it and is itself a jump", () => {
@@ -139,6 +152,38 @@ Deno.test("wheel: a vertical or horizontal delta moves the cursor by its pixels 
   eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 16, 1000, 60000), 11600);
   eq(wheelTarget({ ...WHEEL, deltaX: -50 }, 10000, 16, 1000, 60000), 9200);
   eq(wheelTarget({ ...WHEEL, deltaY: 100 }, 10000, 4, 1000, 60000), 10400); // zoomed in, the same swipe goes less far
+});
+
+Deno.test("zoom: more than one step at a time stays within the steps", () => {
+  eq([zoomBy(16, 2), zoomBy(16, -2), zoomBy(16, 5), zoomBy(16, -5), zoomBy(16, 0)], [4, 64, 4, 64, 16]);
+});
+
+Deno.test("wheelPx: the larger axis in css px, a line 16 px and a page the width", () => {
+  eq([wheelPx({ ...WHEEL, deltaY: -30, deltaX: 10 }, 500), wheelPx({ ...WHEEL, deltaX: 2, deltaMode: 1 }, 500), wheelPx({ ...WHEEL, deltaY: 1, deltaMode: 2 }, 500)], [-30, 32, 500]);
+});
+
+/** Feed pinch events (Ctrl+wheel deltas, or "idle") to pinchStep, keeping its state; the zoom steps of each. */
+function pinching(events) {
+  let state = NO_PINCH;
+  return events.map((event) => {
+    const out = pinchStep(state, event === "idle" ? { type: "idle" } : { type: "wheel", deltaY: event, deltaMode: 0, widthPx: 1000 });
+    state = out.state;
+    return out.steps;
+  });
+}
+
+Deno.test("pinch: spreading (Ctrl+wheel up) zooms in a step per PINCH_STEP_PX, pinching zooms out; small deltas add up", () => {
+  eq(PINCH_STEP_PX, 70);
+  eq(pinching([-30, -30, -30, -30, -30]), [0, 0, 1, 0, 1]);
+  eq(pinching([40, 40]), [0, -1]);
+  eq(pinching([-300]), [4]); // one big delta is several steps
+});
+
+Deno.test("pinch: turning back starts over, and so does a pause (idle); a mouse's Ctrl+wheel notch is a step", () => {
+  eq(pinching([-60, 20, 60]), [0, 0, -1]); // the 60 towards zooming in is dropped when it turns back
+  eq(pinching([-60, "idle", -60]), [0, 0, 0]);
+  eq(pinching([100, 100]), [-1, -1]);
+  eq(pinchStep(NO_PINCH, { type: "wheel", deltaY: -5, deltaMode: 1, widthPx: 1000 }).steps, 1); // lines count 16 px
 });
 
 Deno.test("wheel: the larger axis wins, so a diagonal swipe does not add up", () => {
@@ -416,8 +461,40 @@ Deno.test("scene: the pages, lines and cues of a cursor, placed in device px, wi
   const scene = sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid, cues });
   eq(scene.pages, [{ startSec: 0, endSec: 4, x: 450 }]); // 0 s is 0.9 s into a 4 s window: 450 px of 2000
   eq(scene.lines, [{ x: 500, kind: "phrase" }, { x: 750, kind: "beat" }, { x: 1000, kind: "beat" }, { x: 1250, kind: "beat" }, { x: 1500, kind: "bar" }]);
-  eq(scene.cues, [{ x: 1000, kind: "hot", text: "B" }, { x: 1250, kind: "memory", text: "" }]); // the cue at 30 s is out of the window
+  eq(scene.cues, [{ x: 1000, kind: "hot", text: "B", top: true }, { x: 1250, kind: "memory", text: "", top: false }]); // the cue at 30 s is out of the window
   eq(scene.head, null); // no preview
+});
+
+Deno.test("scene: a selection is a span placed like the lines, cut to the window; none, or one out of the window, is null", () => {
+  const view = (selection) => sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 50000, grid: NO_LINES, cues: [], selection }).selection;
+  eq(view({ fromMs: 600, toMs: 2100 }), { x: 750, endX: 1500 });
+  eq(view({ fromMs: 2100, toMs: 9000 }), { x: 1500, endX: 2000 }); // runs on past the window's end (3.1 s)
+  eq(view({ fromMs: -5000, toMs: 9000 }), { x: 0, endX: 2000 });
+  eq([view({ fromMs: 4000, toMs: 9000 }), view(null), view(undefined)], [null, null, null]);
+});
+
+const BEATS = { beats_ms: [100, 600, 1100, 1600, 2100], bars_ms: [100], phrases_ms: [100], beats_per_bar: 4 };
+
+Deno.test("beatAt: the cursor's beat is the nearest beat, as the node places a cue; none without a grid or beats", () => {
+  eq([beatAt(BEATS, 0), beatAt(BEATS, 349), beatAt(BEATS, 351), beatAt(BEATS, 1100), beatAt(BEATS, 9000)], [100, 100, 600, 1100, 2100]);
+  eq([beatAt(null, 500), beatAt({ ...BEATS, beats_ms: [] }, 500)], [null, null]);
+});
+
+Deno.test("a selection spans its anchor beat to the cursor's beat, either way round", () => {
+  eq([selectionSpan(600, 2100), selectionSpan(2100, 600), selectionSpan(600, 600)], [{ fromMs: 600, toMs: 2100 }, { fromMs: 600, toMs: 2100 }, { fromMs: 600, toMs: 600 }]);
+});
+
+Deno.test("selectedSpan: what shows of a selection is its anchor to the beat nearest the cursor; none without a selection or a grid", () => {
+  eq([selectedSpan({ anchorMs: 1600 }, BEATS, 640), selectedSpan({ anchorMs: 600 }, BEATS, 2000), selectedSpan(null, BEATS, 640), selectedSpan({ anchorMs: 600 }, null, 640)], [{ fromMs: 600, toMs: 1600 }, { fromMs: 600, toMs: 2100 }, null, null]);
+});
+
+Deno.test("selectionText: the status says how many beats are selected, and the bars when they are whole", () => {
+  eq([selectionText({ fromMs: 600, toMs: 1100 }, BEATS), selectionText({ fromMs: 100, toMs: 2100 }, BEATS), selectionText({ fromMs: 600, toMs: 600 }, BEATS), selectionText({ fromMs: 100, toMs: 1600 }, BEATS)], ["SEL 1 beat", "SEL 4 beats (1 bar)", "SEL 0 beats", "SEL 3 beats"]);
+  eq(selectionText({ fromMs: 100, toMs: 4100 }, { ...BEATS, beats_ms: [100, 600, 1100, 1600, 2100, 2600, 3100, 3600, 4100], beats_per_bar: 4 }), "SEL 8 beats (2 bars)");
+});
+
+Deno.test("selectionAnchor: after a grid edit the anchor is on the nearest beat of the grid shown; without a grid there is no selection", () => {
+  eq([selectionAnchor({ anchorMs: 590 }, BEATS), selectionAnchor({ anchorMs: 600 }, BEATS), selectionAnchor({ anchorMs: 600 }, null), selectionAnchor(null, BEATS)], [{ anchorMs: 600 }, { anchorMs: 600 }, null, null]);
 });
 
 Deno.test("scene: the preview playhead is placed like a line when it is in the window, else not at all", () => {
@@ -547,6 +624,52 @@ Deno.test("editRequest: a grid key goes to the grid route, every cue key to the 
   eq(editRequest({ cueEdit: "delete", target: { hot: "H" } }, { grid, cues }, 7), { path: "cue", body: { op: "delete", target: { hot: 7 }, at_ms: 7, seen: cues } });
 });
 
+Deno.test("editRequest: a loop is the cue request with its end, to_ms, from the selection's start (at_ms); a point cue has none", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const cues = [{ at_ms: 900, kind: "loop", label: null, index: null, end_ms: 2775 }];
+  const loop = { fromMs: 1094.4, toMs: 2969.6 };
+  eq(editRequest({ cueEdit: "memory", loop }, { grid, cues }, 2969.6), { path: "cue", body: { op: "memory", at_ms: 1094, to_ms: 2970, seen: cues } });
+  eq(editRequest({ cue: "B", loop }, { grid, cues }, 2969.6), { path: "cue", body: { op: "hot", slot: 1, at_ms: 1094, to_ms: 2970, seen: cues } });
+  eq(editRequest({ cueEdit: "memory" }, { grid, cues }, 2969.6), { path: "cue", body: { op: "memory", at_ms: 2970, seen: cues } });
+});
+
+Deno.test("a loop's words: what it is called, and why it was refused (a selection of no beats)", () => {
+  const loop = { fromMs: 0, toMs: 500 };
+  eq([gridEditWhat({ cueEdit: "memory", loop }), gridEditWhat({ cue: "C", loop })], ["set the memory loop", "set the hot loop"]);
+  eq([gridRefusal({ body: { reason: "empty_loop" } }, { cueEdit: "memory", loop }), gridRefusal({ body: { reason: "empty_loop" } }, { cue: "C", loop })], [EMPTY_LOOP, EMPTY_LOOP]);
+  eq(EMPTY_LOOP, "A loop needs at least one beat");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { cue: "C", loop }), "No beat grid to set a cue on");
+  // A page from before loops echoes a loop without its end: the node refuses it as stale.
+  for (const effect of [{ cueEdit: "memory" }, { grid: "undo" }]) eq(gridRefusal({ body: { reason: "stale_page" } }, effect), "Reload the page: it was opened before loops");
+});
+
+Deno.test("loops: a memory loop (no pad) is visited by H and L like a memory cue; a hot loop (a pad) is jumped to by its letter and says it", () => {
+  const cues = [
+    { at_ms: 900, kind: "memory", label: null, index: null },
+    { at_ms: 400, kind: "loop", label: null, index: null, end_ms: 800 },
+    { at_ms: 1500, kind: "loop", label: null, index: 2, end_ms: 2500 },
+  ];
+  eq(memoryCues(cues), [400, 900]);
+  eq([hotCueMs(cues, 2), jumpTarget(cues, null, "C")], [1500, 1500]);
+  eq([cueText(cues[1]), cueText(cues[2])], ["L", "C"]);
+  eq([cueOnTop(cues[0]), cueOnTop(cues[1]), cueOnTop(cues[2]), cueOnTop({ at_ms: 0, kind: "hot", label: null, index: 0 })], [false, false, true, true]);
+});
+
+Deno.test("scene: a loop is a span from its start to its end_ms, cut to the window, there while any of it is; its marker is at its start", () => {
+  const cues = [
+    { at_ms: -2000, kind: "loop", label: null, index: null, end_ms: 600 }, // starts before the window, ends in it
+    { at_ms: 1600, kind: "loop", label: null, index: 0, end_ms: 9000 }, // a hot loop, runs on past it
+    { at_ms: 1100, kind: "memory", label: null, index: null },
+    { at_ms: 5000, kind: "loop", label: null, index: null, end_ms: 6000 }, // out of the window
+  ];
+  const scene = sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 50000, grid: NO_LINES, cues });
+  eq(scene.cues, [
+    { x: -550, kind: "loop", text: "L", top: false, span: { x: 0, endX: 750 } },
+    { x: 1250, kind: "loop", text: "A", top: true, span: { x: 1250, endX: 2000 } },
+    { x: 1000, kind: "memory", text: "", top: false },
+  ]);
+});
+
 Deno.test("the words of mm and the d prefix: what they are called and why they were refused", () => {
   const [beat, memory, hotC] = [{ cueEdit: "delete", target: "beat" }, { cueEdit: "delete", target: "memory" }, { cueEdit: "delete", target: { hot: "C" } }];
   eq([gridEditWhat({ cueEdit: "memory" }), gridEditWhat(beat), gridEditWhat(memory), gridEditWhat(hotC)], ["set the memory cue", "delete your cue", "delete your memory cue", "delete your hot cue C"]);
@@ -579,6 +702,9 @@ Deno.test("editShown: the grid and the cues the node says show after an edit, fr
   eq(editShown({ ok: true, value: { grid: null, cues: [] } }), { grid: null, cues: [] }); // no grid is a grid to draw
   eq(editShown({ ok: false, error: { body: { error: "boom" } } }).grid, undefined); // nothing to redraw
   eq(editShown({ ok: false, error: null }).grid, undefined);
+  // Whose the cues are rides along on every answer (#250 C4), a 409's too.
+  eq(editShown({ ok: true, value: { grid: null, cues: [], cue_owner: { by: "user" } } }).cue_owner, { by: "user" });
+  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: null, cues: [], cue_owner: { by: "imported" } } } }).cue_owner, { by: "imported" });
 });
 
 Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
@@ -686,6 +812,7 @@ Deno.test("playhead: the preview's position while this track is the one previewi
   eq(playheadMs(player("a", null), "a", 4200), null); // playing, not previewing
   eq(playheadMs(player("b", { back_to: null }), "a", 4200), null); // another track previews
   eq(playheadMs(null, "a", 4200), null);
+  eq(playheadMs(player("a", { back_to: null }), "a", null), null); // previewing, but the node has not said where
 });
 
 Deno.test("smoothPlayhead: the first frame is the prediction; no target draws nothing", () => {
@@ -741,7 +868,7 @@ Deno.test("followPlayhead: only a playing preview writes the view's centre", () 
   eq(followPlayhead(30000, undefined, false), 30000);
 });
 
-/** The editor's view state: viewMs is the one centre; scrolls write it, the playhead only while it plays (editor.js does the same). */
+/** The editor's view state: viewMs is the one centre; scrolls write it, the playhead only while it plays (editorApp.ts does the same). */
 function scrolling() {
   const s = { cursorMs: 10000, viewMs: 10000, head: /** @type {number | null} */ (10000), playing: false, wheel: NO_WHEEL };
   const centre = () => s.viewMs;
@@ -817,4 +944,57 @@ Deno.test("scene: the cursor is placed where it is in the window, and not when t
   eq(at(1100, 1100), { x: 1000 }); // not previewing: the middle, as before
   eq(at(9000, 1100), null); // the view follows the playhead far from the cursor
   eq(at(1500, 1100)?.x < 1000, true);
+});
+
+/* ------------------------------------------------------------ rekordbox's cues become yours (#250 C4 S3) */
+
+const IMPORTED = { by: "imported" };
+const ADOPTED = { by: "user", from: "rekordbox", at_ms: Date.UTC(2026, 11, 28, 12) };
+const HOT_B = [{ at_ms: 1000, kind: "hot", label: null, index: 1 }];
+
+Deno.test("adopt and revert go to the cue route with only the op and the cues seen", () => {
+  const shown = { grid: null, cues: HOT_B };
+  eq(editRequest({ cueEdit: "adopt" }, shown, 1234), { path: "cue", body: { op: "adopt", seen: HOT_B } });
+  eq(editRequest({ cueEdit: "revert" }, shown, 1234), { path: "cue", body: { op: "revert", seen: HOT_B } });
+  eq([changesGrid({ cueEdit: "adopt" }), changesGrid({ cueEdit: "revert" })], [false, false]);
+  eq([gridEditWhat({ cueEdit: "adopt" }), gridEditWhat({ cueEdit: "revert" })], ["make the cues yours", "go back to rekordbox's cues"]);
+});
+
+Deno.test("the offer shows on imported cues, the revert on adopted ones; neither on a node that does not say", () => {
+  eq([adoptable({ cue_owner: IMPORTED, cues: HOT_B }), adoptable({ cue_owner: IMPORTED, cues: [] }), adoptable({ cue_owner: ADOPTED, cues: HOT_B }), adoptable({ cues: HOT_B })], [true, false, false, false]);
+  eq([adopted({ cue_owner: ADOPTED, cues: [] }), adopted({ cue_owner: { by: "user" }, cues: HOT_B }), adopted({ cue_owner: IMPORTED, cues: HOT_B }), adopted({ cues: [] })], [true, false, false, false]);
+});
+
+Deno.test("the readout says whose the cues are and where yours came from, on the day of the time zone given", () => {
+  eq(cueOwnerText({ cue_owner: IMPORTED, cues: HOT_B }, "UTC"), "cues: rekordbox's");
+  eq(cueOwnerText({ cue_owner: ADOPTED, cues: HOT_B }, "UTC"), "cues: yours, from rekordbox · 28 Dec");
+  eq(cueOwnerText({ cue_owner: { ...ADOPTED, at_ms: Date.UTC(2026, 8, 3, 12) }, cues: [] }, "UTC"), "cues: yours, from rekordbox · 3 Sep");
+  // Late on the 28th in UTC is the 29th in Kiritimati (UTC+14): the viewer's own day.
+  const late = { cue_owner: { ...ADOPTED, at_ms: Date.UTC(2026, 11, 28, 23, 30) }, cues: [] };
+  eq([cueOwnerText(late, "UTC"), cueOwnerText(late, "Pacific/Kiritimati")], ["cues: yours, from rekordbox · 28 Dec", "cues: yours, from rekordbox · 29 Dec"]);
+  eq(cueOwnerText({ cue_owner: { by: "user" }, cues: HOT_B }, "UTC"), "cues: yours");
+  eq([cueOwnerText({ cue_owner: IMPORTED, cues: [] }), cueOwnerText({ cues: HOT_B })], ["", ""]); // no cues, or a node that does not say
+});
+
+Deno.test("an adopt or a revert refused says why in plain words; a refused delete of rekordbox's cue says how to make it yours", () => {
+  const [adopt, revert] = [{ cueEdit: "adopt" }, { cueEdit: "revert" }];
+  eq(gridRefusal({ body: { reason: "nothing_to_adopt" } }, adopt), "No rekordbox cues to make yours");
+  eq(gridRefusal({ body: { reason: "not_rekordbox" } }, adopt), "These cues aren't all rekordbox's, so they can't be adopted");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, adopt), "No beat grid for cues");
+  eq(gridRefusal({ body: { reason: "not_adopted" } }, revert), NOT_ADOPTED);
+  eq(gridRefusal({ body: { reason: "cue_changed" } }, adopt), "The cue changed elsewhere; shown now");
+  const hotB = { cueEdit: "delete", target: { hot: "B" } };
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, true), `No hot cue B of yours: these cues are rekordbox's; ${ADOPT_KEY} makes them yours`);
+  eq(gridRefusal({ body: { reason: "no_cue_here" } }, hotB, false), "No hot cue B of yours");
+  eq(ADOPT_KEY, "y");
+});
+
+Deno.test("a delete refused for no cue of yours names y only when a cue not yours shows where it aimed", () => {
+  const shown = { grid: { beats_ms: [0, 500, 1000, 1500] }, cues: [{ at_ms: 1013, kind: "hot", label: null, index: 1 }, { at_ms: 488, kind: "memory", label: null, index: null }] };
+  const del = (target) => ({ cueEdit: "delete", target });
+  // The node said none of yours is there, so a cue that shows there is someone else's (rekordbox's).
+  eq([theirsAt(del({ hot: "B" }), shown, 0), theirsAt(del({ hot: "C" }), shown, 0)], [true, false]); // a slot, wherever it is
+  eq([theirsAt(del("beat"), shown, 1000), theirsAt(del("beat"), shown, 1500)], [true, false]); // rekordbox's cue a few ms off the beat
+  eq([theirsAt(del("memory"), shown, 500), theirsAt(del("memory"), shown, 1000)], [true, false]); // a hot cue is no memory cue
+  eq(theirsAt({ cue: "B" }, shown, 0), false); // not a delete
 });

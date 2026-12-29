@@ -101,15 +101,22 @@ mod tests {
         assert!(drift >= 10, "81.22 drifts {drift} ms");
     }
 
-    /// Fed back in, the canonical lattice gives the same lattice (a re-run is idempotent).
+    /// Fed back in, the canonical lattice gives the same lattice (a re-run is idempotent): its
+    /// beats from the first in the track, each on its place in the bar from beat 1.
     #[test]
     fn understandings_canonical_form_is_stable_when_fed_back_in() {
         let spec = understanding();
         let TempoKind::Constant(first) = classify(&spec) else {
             panic!("constant expected");
         };
-        let again: Vec<(u32, u16, u32)> = (0..360)
-            .map(|n| (first.lattice.beat_ms(n) as u32, (n as u16) % 4 + 1, 8_122))
+        // Bar 1 is the bar of the first listed beat (520 ms, bar position 3), #250.
+        assert_eq!(first.lattice.beat_one(), -4);
+        let one = i64::from(first.lattice.beat_one());
+        let again: Vec<(u32, u16, u32)> = (-2..360)
+            .map(|n: i64| {
+                let place = (n - one).rem_euclid(4) as u16 + 1;
+                (first.lattice.beat_ms(n) as u32, place, 8_122)
+            })
             .collect();
         let TempoKind::Constant(second) = classify(&again) else {
             panic!("constant expected");
@@ -148,9 +155,9 @@ mod tests {
     /// that has every listed beat on its very millisecond.
     #[rstest]
     #[case::constant_tempo(&[(100, 1, 12_000), (600, 2, 12_000), (1_100, 3, 12_000), (1_600, 4, 12_000), (2_100, 1, 12_000)], 100, 0)]
-    #[case::first_beat_on_beat_two(&[(250, 2, 12_800), (719, 3, 12_800), (1_188, 4, 12_800), (1_656, 1, 12_800)], 1_656, 0)]
-    #[case::beats_before_the_downbeat_are_not_the_grid(&[(0, 3, 12_000), (500, 4, 12_000), (1_000, 1, 12_000), (1_500, 2, 12_000)], 1_000, 0)]
-    #[case::no_downbeat_starts_at_the_first_beat(&[(0, 3, 12_000), (500, 4, 12_000)], 0, 2)]
+    #[case::first_beat_on_beat_two(&[(250, 2, 12_800), (719, 3, 12_800), (1_188, 4, 12_800), (1_656, 1, 12_800)], 1_656, -4)]
+    #[case::beats_before_the_downbeat_are_not_the_grid(&[(0, 3, 12_000), (500, 4, 12_000), (1_000, 1, 12_000), (1_500, 2, 12_000)], 1_000, -4)]
+    #[case::no_downbeat_starts_at_the_first_beat(&[(0, 3, 12_000), (500, 4, 12_000)], 0, -2)]
     fn constant_beats_are_one_lattice(
         #[case] spec: &[(u32, u16, u32)],
         #[case] anchor_ms: i64,
@@ -209,9 +216,10 @@ mod tests {
         let TempoKind::Constant(constant) = evidence.classify(None) else {
             panic!("constant expected");
         };
-        // The run starts at its first beat (no downbeat): beat 1 is the one after 3 more.
+        // The run starts at its first beat (no downbeat), on bar position 2: bar 1 starts a beat
+        // before it (#250).
         assert_eq!(constant.lattice.first_beat_ms(), 500);
-        assert_eq!(constant.lattice.beat_one(), 3);
+        assert_eq!(constant.lattice.beat_one(), -1);
     }
 
     #[test]

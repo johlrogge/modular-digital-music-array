@@ -6,10 +6,11 @@ use crate::now_playing::NowPlaying;
 use crate::pane::{Pane, PaneAction, PaneKind};
 use crate::playlists_pane::PlaylistsPane;
 use crate::queue_pane::QueuePane;
+use crate::recording_title::{RecordingTitles, Shown};
 use crate::search_pane::SearchPane;
 use crate::theme::ColorMode;
 use event_protocol::PlaybackEvent;
-use mdma_client::{ContentHash, PlaylistName, TransportStatus};
+use mdma_client::{ContentHash, PlayRef, PlaylistName, TransportStatus};
 use std::process::Child;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -69,6 +70,8 @@ pub struct App {
     pub active_side: Side,
     pub mode: InputMode,
     pub now_playing: NowPlaying,
+    /// The name of the recording last shown, read once per recording.
+    recording_titles: RecordingTitles,
     pub status_message: Option<String>,
     pub filter_input: String,
     /// Tracks whether a live (in-progress) filter has been pushed onto the active
@@ -140,6 +143,7 @@ impl App {
             active_side: Side::Left,
             mode: InputMode::Normal,
             now_playing: NowPlaying::new(),
+            recording_titles: RecordingTitles::default(),
             status_message: None,
             filter_input: String::new(),
             live_filter_active: false,
@@ -379,10 +383,26 @@ impl App {
             return;
         };
         let (title, artist) = match &status {
-            TransportStatus::Loaded { now, .. } => match self.link.node_track(now) {
+            TransportStatus::Loaded {
+                now: PlayRef::Track(hash),
+                ..
+            } => match self.link.node_track(hash.as_content_hash()) {
                 Ok(t) => (t.title, t.artist),
                 Err(_) => (None, None),
             },
+            TransportStatus::Loaded {
+                now: PlayRef::Recording(id),
+                ..
+            } => {
+                let link = &self.link;
+                let Shown { title, artist } = self.recording_titles.shown(id, |id| {
+                    link.library()
+                        .map_err(|e| e.to_string())?
+                        .get_recording(id)
+                        .map_err(|e| e.to_string())
+                });
+                (Some(title), artist)
+            }
             TransportStatus::Idle => (None, None),
         };
         self.now_playing.set_track_metadata(title, artist);
@@ -829,6 +849,71 @@ mod tests {
         assert!(app.event_rx.is_none());
         assert!(app.source_text().unwrap().ends_with("no live updates"));
         assert!(app.status_message.unwrap().contains("gone"));
+    }
+
+    /// A recording held as a listen is shown by its name and artist from the library, once
+    /// the preview's start makes the TUI ask the node what is audible.
+    #[test]
+    fn a_recording_held_as_a_listen_shows_its_title() {
+        use crate::events::AppEvent;
+        use crate::test_support::{Services, NODE_RECORDING};
+        let world = World::new(Some(catalog()));
+        let services = Services::start(&world);
+        services.hold_recording();
+        let pane = || -> Box<dyn Pane> { Box::new(StubPane::new("Pane", 0)) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(pane(), pane(), world.link(), Some(rx), ColorMode::TrueColor);
+
+        tx.send(AppEvent::Playback(PlaybackEvent::PreviewStarted {
+            hash: PlayRef::Recording(NODE_RECORDING.parse().unwrap()),
+            back_to: None,
+            deck: app.now_playing.deck(),
+        }))
+        .unwrap();
+        app.drain_events();
+
+        let shown = render_text(&app);
+        assert!(shown.contains("Node DJ  —  Node Recording"), "{shown}");
+        assert!(!shown.contains(NODE_RECORDING), "{shown}");
+    }
+
+    /// When the listen ends, the bar shows the track it held again: the end makes the TUI ask the
+    /// node what is audible, and the node says the track.
+    #[test]
+    fn the_held_track_is_shown_again_when_the_listen_ends() {
+        use crate::events::AppEvent;
+        use crate::test_support::{node_hash, Services, NODE_RECORDING};
+        let world = World::new(Some(catalog()));
+        let services = Services::start(&world);
+        let pane = || -> Box<dyn Pane> { Box::new(StubPane::new("Pane", 0)) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(pane(), pane(), world.link(), Some(rx), ColorMode::TrueColor);
+        let recording = || PlayRef::Recording(NODE_RECORDING.parse().unwrap());
+        let deck = app.now_playing.deck();
+
+        services.hold_recording();
+        tx.send(AppEvent::Playback(PlaybackEvent::PreviewStarted {
+            hash: recording(),
+            back_to: Some(node_hash()),
+            deck,
+        }))
+        .unwrap();
+        app.drain_events();
+        let during = render_text(&app);
+
+        services.play_track();
+        tx.send(AppEvent::Playback(PlaybackEvent::PreviewEnded {
+            hash: recording(),
+            resumed: Some(node_hash()),
+            deck,
+        }))
+        .unwrap();
+        app.drain_events();
+        let after = render_text(&app);
+
+        assert!(during.contains("Node DJ  —  Node Recording"), "{during}");
+        assert!(after.contains("Node Artist  —  Node Title"), "{after}");
+        assert!(!after.contains("Node Recording"), "{after}");
     }
 
     #[test]

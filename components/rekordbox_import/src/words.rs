@@ -7,9 +7,9 @@
 
 use playlist_import::format_write_outcome;
 use rekordbox_import_report::{
-    Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind, FactTally,
-    GridVerdict, GridView, ImportReport, MetadataField, MissingReason, PlaylistTally, Problem,
-    Section, SkipKind, UnresolvedEntries, Warning, WarningKind,
+    BeatBaseShift, Buckets, Change, ChangeAction, ChangeWhy, EnergyConflict, EnergyTally, FactKind,
+    FactTally, GridVerdict, GridView, ImportReport, MetadataField, MissingReason, PlaylistTally,
+    Problem, Section, SkipKind, UnresolvedEntries, Warning, WarningKind,
 };
 use std::io::Write;
 
@@ -571,6 +571,10 @@ pub fn grid_line(change: &Change) -> Option<String> {
             "{who}: {old} \u{2192} {new} (precision upgrade: the stick's exact grid replaces \
              the one stored in hundredths)"
         ),
+        ChangeWhy::BarOne => format!(
+            "{who}: {old} \u{2192} {new} (bar 1 re-read: the bar rekordbox's first beat is in; \
+             the phrases move, the beats and cues stay)"
+        ),
         ChangeWhy::CopiesDisagree { copies } => {
             format!("{who}: {copies} rekordbox tracks have different grids; MDMA's stays")
         }
@@ -591,6 +595,7 @@ pub fn grid_case_name(verdict: GridVerdict) -> &'static str {
         GridVerdict::Unread => "Unread",
         GridVerdict::Differs => "Differs",
         GridVerdict::Conflict => "Conflict",
+        GridVerdict::BarOne => "BarOne",
     }
 }
 
@@ -606,6 +611,7 @@ fn grid_case_words(verdict: GridVerdict) -> &'static str {
         GridVerdict::Unread => "library unreadable, FAILED",
         GridVerdict::Differs => "differs, left as it is",
         GridVerdict::Conflict => "copies disagree, left as it is",
+        GridVerdict::BarOne => "with bar 1 re-read",
     }
 }
 
@@ -645,9 +651,7 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
         || {
             counts
                 .iter()
-                .filter(|(verdict, _)| {
-                    matches!(verdict, GridVerdict::FinerPrecision | GridVerdict::New)
-                })
+                .filter(|(verdict, _)| verdict.writes())
                 .map(|(_, n)| n)
                 .sum()
         },
@@ -667,6 +671,9 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
     if user > 0 {
         line.push_str(&format!("; {user} with a grid of the user's, left alone"));
     }
+    if let Some(late) = bar_one_late(report.facts.as_ref()) {
+        line.push_str(&format!("; {late}"));
+    }
     let noted = report
         .grid_rows
         .iter()
@@ -678,6 +685,93 @@ fn grid_rows(report: &ImportReport, lines: &mut Lines) {
         ));
     }
     lines.out.push(line);
+    beat_base_total(report, lines);
+}
+
+/// `+4 (1 bar)`, `-3`, `0`: a beat base shift in beats, and in bars when it is whole bars.
+pub(crate) fn beat_base_shift_words(shift: &BeatBaseShift) -> String {
+    let bar = i64::from(shift.beats_per_bar);
+    let beats = shift.beats;
+    let sign = if beats > 0 { "+" } else { "" };
+    if beats == 0 || bar == 0 || beats % bar != 0 {
+        return format!("{sign}{beats}");
+    }
+    let bars = beats / bar;
+    let unit = if bars.abs() == 1 { "bar" } else { "bars" };
+    format!("{sign}{beats} ({bars} {unit})")
+}
+
+/// The total of the beat base shifts (#250, bar phase (a)). Of the tracks the import counts as
+/// the same grid, how many number their beats differently; of those, the upgrades
+/// (`FinerPrecision`) are written, and how many of them have user cues on beats, which move with
+/// the write. A shifting `Unchanged` track writes nothing: it has a line of its own. Said
+/// whenever a track was compared, so a zero is seen to be measured. A user-cue count the library
+/// did not give is said to be unknown, never counted as none.
+fn beat_base_total(report: &ImportReport, lines: &mut Lines) {
+    let compared = report
+        .grid_rows
+        .iter()
+        .filter(|row| row.beat_base_shift.is_some())
+        .count();
+    if compared == 0 {
+        return;
+    }
+    let shifting: Vec<_> = report
+        .grid_rows
+        .iter()
+        .filter(|row| row.beat_base_shift.is_some_and(|shift| shift.beats != 0))
+        .collect();
+    let mut line = format!(
+        "Beat base: {} of {compared} tracks the import counts as the same grid number their beats differently",
+        shifting.len()
+    );
+    let written: Vec<_> = shifting.iter().filter(|row| row.verdict.writes()).collect();
+    if !written.is_empty() {
+        line.push_str(&format!(
+            "; {} {}",
+            written.len(),
+            if report.dry_run {
+                "would be written"
+            } else {
+                "written"
+            }
+        ));
+        let unknown = written
+            .iter()
+            .filter(|row| row.user_cues_on_beat.is_none())
+            .count();
+        let with_cues = written
+            .iter()
+            .filter(|row| row.user_cues_on_beat.is_some_and(|n| n > 0))
+            .count();
+        if with_cues > 0 {
+            line.push_str(&format!(
+                "; {with_cues} {} user cues on beats that {} with the write",
+                if with_cues == 1 { "has" } else { "have" },
+                if report.dry_run {
+                    "would move"
+                } else {
+                    "moved"
+                }
+            ));
+        }
+        if unknown > 0 {
+            line.push_str(&format!(
+                "; user cues on beats could not be counted for {unknown} (the library predates the count)"
+            ));
+        }
+    }
+    lines.out.push(line);
+    let unchanged = shifting
+        .iter()
+        .filter(|row| row.verdict == GridVerdict::Unchanged)
+        .count();
+    if unchanged > 0 {
+        lines.out.push(format!(
+            "Beat base: {unchanged} unchanged {} numbered differently from the stick, not written",
+            if unchanged == 1 { "track" } else { "tracks" }
+        ));
+    }
 }
 
 /// The `grid:` line of a change the summary lists: a grid written, retracted or kept.
@@ -745,6 +839,9 @@ fn dry_run_line(change: &Change) -> String {
             let who = &track.who;
             let new = new.as_deref().unwrap_or_default();
             match (kind, action) {
+                (FactKind::Cue, ChangeAction::KeptMdma) => {
+                    format!("[dry-run] Would keep MDMA's cues for {who} (adopted)")
+                }
                 (FactKind::Cue, ChangeAction::Retract | ChangeAction::RetractIfImported) => {
                     let old = old.as_deref().unwrap_or_default();
                     format!(
@@ -802,14 +899,66 @@ fn warning_line(warning: &Warning) -> Option<String> {
             format!("Failed to write the energy of {who}: {error}")
         }
         WarningKind::FactReadFailed { section, error } => format!(
-            "Failed to read {who} from the library: {error}; its {} was left alone",
-            section_name(*section)
+            "Failed to read {who} from the library: {error}; its {} {} left alone",
+            section_name(*section),
+            if *section == Section::Cue {
+                "were"
+            } else {
+                "was"
+            }
         ),
         // Said with the playlists.
         WarningKind::PlaylistNameChanged { .. } | WarningKind::PlaylistWriteFailed { .. } => {
             return None
         }
     })
+}
+
+/// `    of which 3 with bar 1 re-read`: how many of the grids written only move beat 1 to the
+/// bar rekordbox's first beat is in (#250). None when no grid does (the grid lines say why
+/// each is).
+fn bar_one_count(report: &ImportReport) -> Option<String> {
+    let count = report
+        .changes
+        .iter()
+        .filter(|change| {
+            matches!(
+                change,
+                Change::Grid {
+                    action: ChangeAction::Write,
+                    why: ChangeWhy::BarOne,
+                    ..
+                }
+            )
+        })
+        .count();
+    (count > 0).then(|| format!("    of which {count} with bar 1 re-read"))
+}
+
+/// `3 with bar 1 left late (beat base differs)`: the grids whose bar 1 is not rekordbox's and
+/// is left so, because a re-read would renumber their beats and move the cues on them (#250,
+/// #304). None when there are none. The one wording of the import's line and the re-read's.
+fn bar_one_late(facts: Option<&rekordbox_import_report::FactTallies>) -> Option<String> {
+    let late = facts.map_or(0, |facts| facts.beat_grid.bar_one_late);
+    (late > 0).then(|| format!("{late} with bar 1 left late (beat base differs)"))
+}
+
+/// `3 tracks kept MDMA cues (adopted)`: the tracks whose cues the user adopted, which the import
+/// left alone (#250 C4), counted from the changes, each library track once. None when there are
+/// none.
+fn kept_adopted(report: &ImportReport) -> Option<String> {
+    let mut entities: Vec<&str> = report
+        .changes
+        .iter()
+        .filter(|change| change.keeps_adopted_cues())
+        .map(Change::entity)
+        .collect();
+    entities.sort_unstable();
+    entities.dedup();
+    let tracks = entities.len();
+    let noun = if tracks == 1 { "track" } else { "tracks" };
+    let kept = if report.dry_run { "would keep" } else { "kept" };
+    (tracks > 0).then(|| format!("{tracks} {noun} {kept} MDMA cues (adopted)"))
 }
 
 fn enrichment(
@@ -840,6 +989,10 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Beat grid", &facts.beat_grid, dry_run));
+    lines.out.extend(bar_one_count(report));
+    lines
+        .out
+        .extend(bar_one_late(Some(facts)).map(|late| format!("    {late}")));
     lines.out.extend(
         report
             .changes
@@ -850,6 +1003,9 @@ fn enrichment(
     lines
         .out
         .push(describe_tally("Memory cues", &facts.cues, dry_run));
+    lines
+        .out
+        .extend(kept_adopted(report).map(|kept| format!("    {kept}")));
     // Only an import that applied the metadata kind says anything of it.
     if facts.metadata != FactTally::default() {
         lines
@@ -1137,12 +1293,24 @@ mod tests {
             user_grid: false,
             cues_on_beat: 0,
             cue_shift_ms: 0,
+            beat_base_shift: None,
+            user_cues_on_beat: None,
             note: None,
         }
     }
 
-    /// A mixed fixture: an upgrade (with a user's grid and a cue that moves), two unchanged, one
-    /// the library cannot identify.
+    /// A beat base shift of `beats` in bars of 4.
+    fn shift(beats: i64) -> Option<BeatBaseShift> {
+        Some(BeatBaseShift {
+            beats,
+            beats_per_bar: 4,
+        })
+    }
+
+    /// A mixed fixture: an upgrade (with a user's grid, a cue that moves, and its numbering a
+    /// bar off with two user cues on beats), two unchanged (one numbered alike, one 3 beats
+    /// off with five user cues on beats, never written), one the library cannot identify (its
+    /// user cues unknown).
     fn mixed_rows() -> Vec<GridRow> {
         let view = |bpm: &str, fine| GridView {
             bpm: bpm.into(),
@@ -1157,13 +1325,101 @@ mod tests {
                 user_grid: true,
                 cues_on_beat: 3,
                 cue_shift_ms: 7,
+                beat_base_shift: shift(4),
+                user_cues_on_beat: Some(2),
                 note: None,
                 ..row("Understanding", GridVerdict::FinerPrecision)
             },
-            row("Same", GridVerdict::Unchanged),
-            row("Same again", GridVerdict::Unchanged),
+            GridRow {
+                beat_base_shift: shift(0),
+                user_cues_on_beat: Some(1),
+                ..row("Same", GridVerdict::Unchanged)
+            },
+            GridRow {
+                beat_base_shift: shift(-3),
+                user_cues_on_beat: Some(5),
+                ..row("Same again", GridVerdict::Unchanged)
+            },
             row("Who", GridVerdict::NotIdentified),
         ]
+    }
+
+    /// #250 C4: the summary says how many tracks kept MDMA's cues because the user adopted
+    /// them, under the cue tally, each library track once (counted from the changes), and
+    /// nothing when none did.
+    #[test]
+    fn the_summary_counts_the_tracks_that_kept_mdmas_cues() {
+        let kept = |entity: &str| Change::Value {
+            track: rekordbox_import_report::TrackRef {
+                who: "A - T".into(),
+                artist: Some("A".into()),
+                title: "T".into(),
+                rekordbox_id: 1,
+                location: String::new(),
+            },
+            entity: entity.into(),
+            kind: FactKind::Cue,
+            action: ChangeAction::KeptMdma,
+            old: None,
+            new: None,
+            why: None,
+        };
+        let said = |entities: &[&str], dry_run: bool| {
+            render(&ImportReport {
+                dry_run,
+                facts: Some(rekordbox_import_report::FactTallies::default()),
+                changes: entities.iter().map(|e| kept(e)).collect(),
+                ..ImportReport::default()
+            })
+            .out
+        };
+        let two = ["sha256:aa", "sha256:bb", "sha256:aa"];
+        let after_cues = |out: Vec<String>| {
+            let at = out
+                .iter()
+                .position(|line| line.starts_with("  Memory cues"))
+                .expect("the cue tally");
+            out.get(at + 1).cloned().unwrap_or_default()
+        };
+        assert_eq!(
+            after_cues(said(&two, false)),
+            "    2 tracks kept MDMA cues (adopted)"
+        );
+        assert_eq!(
+            after_cues(said(&two, true)),
+            "    2 tracks would keep MDMA cues (adopted)"
+        );
+        assert_eq!(
+            after_cues(said(&["sha256:aa"], false)),
+            "    1 track kept MDMA cues (adopted)"
+        );
+        assert!(!said(&[], false).join("\n").contains("MDMA cues"));
+    }
+
+    /// #250: the re-read says how many tracks had bar 1 re-read, and how many keep a late bar 1
+    /// because their beats are numbered from another beat 0, in words, without issue numbers.
+    #[test]
+    fn the_grids_only_summary_counts_the_bar_one_re_reads_and_the_late_ones() {
+        let mut facts = rekordbox_import_report::FactTallies::default();
+        facts.beat_grid.applied = 1;
+        facts.beat_grid.unchanged = 1;
+        facts.beat_grid.bar_one_late = 1;
+        let report = ImportReport {
+            dry_run: true,
+            facts: Some(facts),
+            grid_rows: vec![
+                row("Gloria", GridVerdict::BarOne),
+                row("Late", GridVerdict::Unchanged),
+            ],
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            grids_line(&report).as_deref(),
+            Some(
+                "Grids: 2 tracks (1 with bar 1 re-read, 1 unchanged); 1 would be written; \
+                 1 with bar 1 left late (beat base differs)"
+            )
+        );
     }
 
     #[test]
@@ -1174,7 +1430,7 @@ mod tests {
             ..ImportReport::default()
         };
         assert_eq!(
-            render(&report).out.last().map(String::as_str),
+            grids_line(&report).as_deref(),
             Some(
                 "Grids: 4 tracks (1 precision upgrade, 2 unchanged, 1 not identified); \
                  1 would be written; 1 with a grid of the user's, left alone"
@@ -1184,7 +1440,94 @@ mod tests {
             dry_run: false,
             ..report
         };
-        assert!(render(&done).out.last().unwrap().contains("; 1 written;"));
+        assert!(grids_line(&done).unwrap().contains("; 1 written;"));
+    }
+
+    /// The `Grids:` line of `report`'s summary.
+    fn grids_line(report: &ImportReport) -> Option<String> {
+        render(report)
+            .out
+            .into_iter()
+            .find(|line| line.starts_with("Grids: "))
+    }
+
+    /// The `Beat base:` lines of `report`'s summary.
+    fn beat_base_lines(report: &ImportReport) -> Vec<String> {
+        render(report)
+            .out
+            .into_iter()
+            .filter(|line| line.starts_with("Beat base: "))
+            .collect()
+    }
+
+    /// #250 bar phase (a): the total of the beat base shifts, after the count line. A track
+    /// numbered alike, or not compared, does not shift; only a written (upgraded) track's user
+    /// cues move, and a shifting unchanged track has its own line.
+    #[test]
+    fn the_grids_only_summary_totals_the_beat_base_shifts() {
+        let report = ImportReport {
+            dry_run: true,
+            grid_rows: mixed_rows(),
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            beat_base_lines(&report),
+            [
+                "Beat base: 2 of 3 tracks the import counts as the same grid number their beats \
+                 differently; 1 would be written; 1 has user cues on beats that would move with \
+                 the write",
+                "Beat base: 1 unchanged track numbered differently from the stick, not written",
+            ]
+        );
+        let done = ImportReport {
+            dry_run: false,
+            ..report
+        };
+        assert!(beat_base_lines(&done)[0]
+            .ends_with("; 1 written; 1 has user cues on beats that moved with the write"));
+        let alike = ImportReport {
+            grid_rows: vec![GridRow {
+                beat_base_shift: shift(0),
+                ..row("Same", GridVerdict::Unchanged)
+            }],
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            beat_base_lines(&alike),
+            [
+                "Beat base: 0 of 1 tracks the import counts as the same grid number their beats \
+              differently"
+            ]
+        );
+    }
+
+    /// A library that predates the count gives no user cues on beats: the total says they could
+    /// not be counted, not that there are none.
+    #[test]
+    fn the_beat_base_total_says_when_the_user_cues_could_not_be_counted() {
+        let report = ImportReport {
+            dry_run: true,
+            grid_rows: vec![GridRow {
+                beat_base_shift: shift(4),
+                user_cues_on_beat: None,
+                ..row("Old library", GridVerdict::FinerPrecision)
+            }],
+            ..ImportReport::default()
+        };
+        assert_eq!(
+            beat_base_lines(&report),
+            [
+                "Beat base: 1 of 1 tracks the import counts as the same grid number their beats \
+              differently; 1 would be written; user cues on beats could not be counted for 1 \
+              (the library predates the count)"
+            ]
+        );
+        let tsv = crate::report::grid_report_tsv(&report.grid_rows);
+        assert!(tsv
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("\t+4 (1 bar)\tunknown\t"));
     }
 
     #[test]
@@ -1195,10 +1538,18 @@ mod tests {
         assert_eq!(
             lines[1],
             "Artist\tUnderstanding\tFinerPrecision\t81.2200 bpm, first downbeat 520 ms, hundredths\t\
-             81.2166 bpm, first downbeat 520 ms, exact\t11\tyes\t3\t7\t"
+             81.2166 bpm, first downbeat 520 ms, exact\t11\tyes\t3\t7\t+4 (1 bar)\t2\t"
         );
-        assert_eq!(lines[4], "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0\t");
-        assert!(lines[0].ends_with("\tmax_cue_shift_ms\tnote"));
+        assert_eq!(lines[2], "Artist\tSame\tUnchanged\t\t\t\tno\t0\t0\t0\t1\t");
+        assert_eq!(
+            lines[3],
+            "Artist\tSame again\tUnchanged\t\t\t\tno\t0\t0\t-3\t5\t"
+        );
+        assert_eq!(
+            lines[4],
+            "Artist\tWho\tNotIdentified\t\t\t\tno\t0\t0\t\tunknown\t"
+        );
+        assert!(lines[0].ends_with("\tmax_cue_shift_ms\tbeat_base_shift\tuser_cues_on_beat\tnote"));
     }
 
     #[test]
@@ -1210,16 +1561,12 @@ mod tests {
             .lines()
             .nth(1)
             .unwrap()
-            .ends_with("\t7\t2 copies within 2 ms, kept #451"));
+            .ends_with("\t7\t+4 (1 bar)\t2\t2 copies within 2 ms, kept #451"));
         let report = ImportReport {
             grid_rows: rows,
             ..ImportReport::default()
         };
-        assert!(render(&report)
-            .out
-            .last()
-            .unwrap()
-            .contains("; 1 with a note"));
+        assert!(grids_line(&report).unwrap().contains("; 1 with a note"));
     }
 
     #[test]

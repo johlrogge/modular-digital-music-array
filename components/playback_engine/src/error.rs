@@ -30,6 +30,16 @@ pub enum PlaybackError {
     #[error("Task cancelled")]
     TaskCancelled,
 
+    /// No output opened for a new track, not even the silent one: the one
+    /// before is closed, and nothing plays until an output opens.
+    #[error("The output is gone, nothing plays: {0}")]
+    OutputGone(#[source] Box<PlaybackError>),
+
+    /// The mixer did not answer the promotion of the preloaded track it was
+    /// cut to: the old track is cut and the new one may not play.
+    #[error("The mixer did not take the preloaded track, and the old one is cut")]
+    NotPromoted,
+
     #[error(transparent)]
     Resampler(#[from] audio_resampler::ResamplerError),
 }

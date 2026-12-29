@@ -1,7 +1,7 @@
 // @ts-check
 // The beat grid editor's scrolling view as pure rules (ADR-067 section 2, ADR-040 section 4): which window the
 // cursor shows, which zoom steps there are, which waveform pages and which lines and cues fall in the window and
-// where, and where the overview marks it. No page, no network, no timers; editor.js draws what `sceneOf` places.
+// where, and where the overview marks it. No page, no network, no timers; zoomedView.ts draws what `sceneOf` places.
 // The node says where every line and cue is (the lists of the timeline); this only chooses which to show.
 //
 // The view is centred on the cursor, or on the preview playhead while one plays (windowOf; the playhead is
@@ -10,7 +10,9 @@
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
-import { cueText } from "./waveformDraw.js";
+import { cueOnTop, cueText, isLoop, isMemoryCue } from "./waveformDraw.js";
+import { wheelPx } from "./wheel.js";
+import { slotIndex } from "./transportKeys.js";
 
 /**
  * @typedef {{ fromMs: number, toMs: number }} Window the span of track time the view shows
@@ -21,10 +23,11 @@ import { cueText } from "./waveformDraw.js";
 
 /**
  * Where the preview's playhead is in track `hash`: `posMs` while that track is the one previewing, else null (the
- * cursor is not a playhead: without a preview there is none).
+ * cursor is not a playhead: without a preview there is none). `posMs` is null while the node has not said where the
+ * preview is (player.js position().at): then there is no playhead either, and nothing leads the view.
  * @param {{ now?: string | null, preview?: unknown } | null | undefined} player
  * @param {string} hash
- * @param {number} posMs
+ * @param {number | null} posMs
  */
 export const playheadMs = (player, hash, posMs) => (isPreviewOf(hash, player) ? posMs : null);
 
@@ -134,18 +137,16 @@ export const NO_LINES = /** @type {GridLines} */ ({ beats_ms: [], bars_ms: [], p
 export const gridLines = (data) => data.grid || NO_LINES;
 
 /**
- * The zoom one step in (`dir` 1, fewer seconds) or out (-1, more), kept within ZOOMS. A zoom that is not a step
+ * The zoom `dir` steps in (positive, fewer seconds) or out (negative, more), kept within ZOOMS. A zoom that is not a step
  * counts as the nearest one.
  * @param {number} zoom
- * @param {1 | -1} dir
+ * @param {number} dir a whole number of steps: 1 or -1 for + and -, more for a wide pinch
  */
 export function zoomBy(zoom, dir) {
   const nearest = ZOOMS.reduce((best, z) => (Math.abs(z - zoom) < Math.abs(best - zoom) ? z : best));
   const at = ZOOMS.indexOf(nearest) - dir;
   return ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, at))];
 }
-
-const WHEEL_LINE_PX = 16; // css px a wheel "line" is worth (deltaMode 1)
 
 /** How long (ms) the wheel must be quiet for a scroll to be over: the next event starts from what the view shows again. */
 export const WHEEL_IDLE_MS = 150;
@@ -171,12 +172,35 @@ export function wheelStep(state, event) {
  * Where the cursor goes when the wheel or trackpad scrolls: `cursorMs` moved by the scroll's pixels at the zoom (a view
  * `widthPx` wide shows `zoomSec` seconds), within the track. Vertical and horizontal deltas both scroll time (the larger
  * axis counts, so a diagonal swipe does not add up; Shift+wheel arrives as a horizontal delta); a line delta counts
- * `WHEEL_LINE_PX` and a page delta the view's width. No snapping: it is a scroll, not a beat step.
+ * wheel.js `WHEEL_LINE_PX` and a page delta the view's width (wheelPx). No snapping: it is a scroll, not a beat step.
  * @param {{ deltaX: number, deltaY: number, deltaMode: number }} wheel @param {number} cursorMs @param {number} zoomSec @param {number} widthPx @param {number} durationMs
  */
-export function wheelTarget({ deltaX, deltaY, deltaMode }, cursorMs, zoomSec, widthPx, durationMs) {
-  const delta = Math.abs(deltaX) > Math.abs(deltaY) ? deltaX : deltaY;
-  return scrubTarget(cursorMs, delta * (deltaMode === 1 ? WHEEL_LINE_PX : deltaMode === 2 ? widthPx : 1), zoomSec, widthPx, durationMs);
+export const wheelTarget = (wheel, cursorMs, zoomSec, widthPx, durationMs) => scrubTarget(cursorMs, wheelPx(wheel, widthPx), zoomSec, widthPx, durationMs);
+
+/**
+ * How far (css px of Ctrl+wheel) a pinch goes for one zoom step. A trackpad pinch arrives as a Ctrl+wheel whose deltaY is about
+ * -100 ln(scale) in Chromium, so a doubling (one step of ZOOMS) is about 70; a mouse's Ctrl+wheel notch (about 100) is one step.
+ */
+export const PINCH_STEP_PX = 70;
+
+/** No pinch going on. @type {{ px: number }} */
+export const NO_PINCH = { px: 0 };
+
+/**
+ * A trackpad pinch (or Ctrl+wheel) inside the editor as a reducer: the zoom steps it makes (`steps`, positive in, negative out, 0 none).
+ * Spreading the fingers (deltaY below 0) zooms in. Small deltas add up to PINCH_STEP_PX a step; turning back drops what was
+ * gathered the other way, and "idle" (the wheel quiet for WHEEL_IDLE_MS) ends the gesture.
+ * @param {{ px: number }} state
+ * @param {{ type: "wheel", deltaY: number, deltaMode: number, widthPx: number } | { type: "idle" }} event
+ * @returns {{ state: { px: number }, steps: number }}
+ */
+export function pinchStep(state, event) {
+  if (event.type === "idle") return { state: NO_PINCH, steps: 0 };
+  const inward = -wheelPx({ deltaX: 0, deltaY: event.deltaY, deltaMode: event.deltaMode }, event.widthPx);
+  if (!inward) return { state, steps: 0 };
+  const px = (Math.sign(inward) === Math.sign(state.px) ? state.px : 0) + inward;
+  const steps = Math.trunc(px / PINCH_STEP_PX);
+  return { state: { px: px - steps * PINCH_STEP_PX }, steps };
 }
 
 /**
@@ -242,7 +266,7 @@ export const viewWindow = (cursorMs, zoomSec) => ({ fromMs: cursorMs - zoomSec *
 
 /**
  * The window the scrolling view shows: centred on `viewMs`, the one centre of the scrolling view, the overview's box and the
- * next scroll gesture. Readers never choose between sources; the writers keep it (editor.js: a scroll, a drag, a cursor move or
+ * next scroll gesture. Readers never choose between sources; the writers keep it (editorApp.ts: a scroll, a drag, a cursor move or
  * jump sets it, and followPlayhead while a preview plays). The cursor is drawn where it is, in the window or not.
  * @param {{ viewMs: number, zoomSec: number }} view
  * @returns {Window}
@@ -271,13 +295,29 @@ export const msAt = (x, win, widthPx, durationMs) => Math.min(Math.max(0, durati
 export const overviewRect = (win, durationMs) => ({ from_ms: Math.max(0, win.fromMs), to_ms: Math.min(durationMs, win.toMs) });
 
 
-/** The memory cues' times, in time order: the ones a CDJ's memory prev/next walks (hot cues and loops are not). @param {Cue[]} cues */
-export const memoryCues = (cues) => cues.filter((c) => c.kind === "memory").map((c) => c.at_ms).sort((a, b) => a - b);
+/** The memory cues' and memory loops' times (a loop without a pad), in time order: the ones a CDJ's memory prev/next walks (hot cues and hot loops are not). @param {Cue[]} cues */
+export const memoryCues = (cues) => cues.filter(isMemoryCue).map((c) => c.at_ms).sort((a, b) => a - b);
 
 const LINE_LISTS = /** @type {const} */ ({ beat: "beats_ms", bar: "bars_ms", phrase: "phrases_ms" });
 
 /** The sorted times a motion of `kind` ("beat", "bar", "phrase", "memory") walks along: a grid's lines or the memory cues. @param {{ grid: GridLines | null, cues: Cue[] }} data @param {"beat" | "bar" | "phrase" | "memory"} kind */
 export const motionLines = (data, kind) => (kind === "memory" ? memoryCues(data.cues) : gridLines(data)[LINE_LISTS[kind]]);
+
+/**
+ * The stops a motion of `kind` walks in a track of `endMs`: its lines (motionLines), and for a step along the grid
+ * also the start of the track (0, unless a line is there already), so back with no line before always reaches 0:00
+ * wherever the first beat, bar or phrase is (Joakim, Ludwig 1779), as the deck's steps do (logic.js markTarget, the
+ * node's beat steps). For beats also the end, as the deck's beat steps clamp to it; a bar or phrase step past the
+ * last line stays, as the deck's does. Memory cues are jumps to cues: only the cues. No lines, no stops (motionMiss
+ * says why).
+ * @param {{ grid: GridLines | null, cues: Cue[] }} data @param {"beat" | "bar" | "phrase" | "memory"} kind @param {number} endMs
+ */
+export function motionStops(data, kind, endMs) {
+  const lines = motionLines(data, kind);
+  if (isJumpKind(kind) || !lines.length) return lines;
+  const stops = lines[0] > 0 ? [0, ...lines] : lines;
+  return kind === "beat" && endMs > stops[stops.length - 1] ? [...stops, endMs] : stops;
+}
 
 /**
  * What a motion that found no target says: "No more that way" when there are lines (the cursor is at the end),
@@ -306,7 +346,7 @@ export const jumpTo = (cursorMs, to) => ({ cursorMs: to, back: cursorMs });
  * @param {number | null} back
  * @param {string} jump
  */
-export const jumpTarget = (cues, back, jump) => (jump === "back" ? back : hotCueMs(cues, jump.charCodeAt(0) - 65));
+export const jumpTarget = (cues, back, jump) => (jump === "back" ? back : hotCueMs(cues, slotIndex(jump)));
 
 /**
  * The fixed time pages the window touches within the track, as wide as the view (the window's width): page p is
@@ -398,6 +438,9 @@ export function visibleLines(grid, win, widthPx, minGapPx = MIN_BEAT_GAP_PX) {
 /** The exact x (see scrollOf) of a time that is in the window, else null (also for no time). @param {number | null | undefined} ms @param {Window} win @param {{ at: (ms: number) => number }} scroll */
 const placed = (ms, win, scroll) => (typeof ms === "number" && ms >= win.fromMs && ms <= win.toMs ? { x: scroll.at(ms) } : null);
 
+/** The exact x and end x (see scrollOf) of a span that reaches into the window, cut to it; else null. @param {number} fromMs @param {number} toMs @param {Window} win @param {{ at: (ms: number) => number }} scroll */
+const spanPlaced = (fromMs, toMs, win, scroll) => (toMs >= win.fromMs && fromMs <= win.toMs ? { x: scroll.at(Math.max(fromMs, win.fromMs)), endX: scroll.at(Math.min(toMs, win.toMs)) } : null);
+
 /**
  * Where the cursor is in the grid, as "bar.beat" (bar 1 beat 1 is the grid's beat 1): the beat it is in, counted
  * from the node's own lines (`beats_ms`; `first_beat_number` is the musical number of the first of them counted
@@ -412,6 +455,56 @@ export function barBeat(cursorMs, { beats_ms: beats, first_beat_number: first, b
   if (first === null || !beats.length) return null;
   const beat = beats.filter((ms) => ms <= cursorMs).length - 1 + first;
   return Math.floor(beat / perBar) + 1 + "." + ((((beat % perBar) + perBar) % perBar) + 1);
+}
+
+/**
+ * The cursor's beat: the beat (ms) of the grid shown nearest `ms`, as the node places a cue (`nearest_beat_index`). Null
+ * without a grid or beats. What a selection's ends are, and what v anchors.
+ * @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms"> | null} grid @param {number} ms
+ * @returns {number | null}
+ */
+export function beatAt(grid, ms) {
+  const beats = grid ? grid.beats_ms : [];
+  let best = null;
+  for (const b of beats) if (best === null || Math.abs(b - ms) < Math.abs(best - ms)) best = b;
+  return best;
+}
+
+/**
+ * A selection's span: from its anchor beat to the cursor's beat, either way round (both ms, as beatAt gives them).
+ * @param {number} anchorMs @param {number} beatMs
+ * @returns {{ fromMs: number, toMs: number }}
+ */
+export const selectionSpan = (anchorMs, beatMs) => ({ fromMs: Math.min(anchorMs, beatMs), toMs: Math.max(anchorMs, beatMs) });
+
+/**
+ * The span shown for a selection with the cursor at `cursorMs`: its anchor to the cursor's beat (beatAt); null without a selection or a grid.
+ * @param {{ anchorMs: number } | null} selection @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms"> | null} grid @param {number} cursorMs
+ */
+export function selectedSpan(selection, grid, cursorMs) {
+  const beat = selection && beatAt(grid, cursorMs);
+  return beat === null ? null : selectionSpan(/** @type {{ anchorMs: number }} */ (selection).anchorMs, beat);
+}
+
+/**
+ * What the status line says of a selection: its beats (the grid's beats from its start up to its end), and its bars when
+ * they are whole: "SEL 16 beats (4 bars)".
+ * @param {{ fromMs: number, toMs: number }} span @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms" | "beats_per_bar">} grid
+ */
+export function selectionText({ fromMs, toMs }, grid) {
+  const n = grid.beats_ms.filter((b) => b >= fromMs && b < toMs).length;
+  const bars = n / grid.beats_per_bar;
+  return `SEL ${n} beat${n === 1 ? "" : "s"}` + (n && Number.isInteger(bars) ? ` (${bars} bar${bars === 1 ? "" : "s"})` : "");
+}
+
+/**
+ * The selection once a grid edit has drawn another grid: its anchor on the nearest beat of the grid shown (a nudge moved the beats
+ * under it), none when there is no grid left to select on.
+ * @param {{ anchorMs: number } | null} selection @param {Pick<import("../../types/api.d.ts").ApiGrid, "beats_ms"> | null} grid
+ */
+export function selectionAnchor(selection, grid) {
+  const anchorMs = selection && beatAt(grid, selection.anchorMs);
+  return anchorMs === null ? null : { anchorMs };
 }
 
 /** What the grid's `source` says in the readout. @type {Record<import("../../types/api.d.ts").ApiGridSource, string>} */
@@ -444,18 +537,19 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
   return null;
 }
 
-/** The hot cue slot a letter names, 0 for A to 7 for H: the node's number. @param {string} letter */
-const slotIndex = (letter) => letter.charCodeAt(0) - 65;
 
 /**
- * The request of an edit key: where it goes and what it says. A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
+ * The request of an edit key: where it goes and what it says (a cue's body is an ApiCueEdit). A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
  * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" }` (mm) is
- * op "memory", `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
+ * op "memory"; either with a `loop` ({ fromMs, toMs }, a selection: editorKeys) saves a loop, from `at_ms` its start to `to_ms` its end, `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
  * with 409 when they are no longer what shows. Null when the effect is no edit.
  * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
+ * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | null}
  */
 export function editRequest(effect, { grid, cues }, cursorMs) {
-  const at = { at_ms: Math.round(cursorMs), seen: cues };
+  if (effect?.cueEdit === "adopt" || effect?.cueEdit === "revert") return { path: "cue", body: { op: effect.cueEdit, seen: cues } };
+  const loop = effect?.loop;
+  const at = loop ? { at_ms: Math.round(loop.fromMs), to_ms: Math.round(loop.toMs), seen: cues } : { at_ms: Math.round(cursorMs), seen: cues };
   if (typeof effect?.cue === "string") return { path: "cue", body: { op: "hot", slot: slotIndex(effect.cue), ...at } };
   if (typeof effect?.cueEdit === "string") {
     const target = effect.target && typeof effect.target === "object" ? { hot: slotIndex(effect.target.hot) } : effect.target;
@@ -468,22 +562,74 @@ export function editRequest(effect, { grid, cues }, cursorMs) {
 /** Whether an edit key changes the grid (a preview with the click on is then restarted): a hot cue moves no beat. @param {{ grid?: string }} effect */
 export const changesGrid = (effect) => !!effect.grid;
 
-/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : "set the memory cue") : effect.cue ? "set the hot cue" : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+/** What a selection of no beats says when it is to be a loop (editorKeys refuses it up front; the node's 422 `empty_loop` says the same). */
+export const EMPTY_LOOP = "A loop needs at least one beat";
+
+/* ------------------------------------------------------------ whose the cues are (#250 C4) */
+
+/** The keys that make rekordbox's cues yours and go back to them (editorKeys KEYMAP; a refused delete names the first). */
+export const ADOPT_KEY = "y";
+export const REVERT_KEY = "Y";
+/** What a revert of cues that are not adopted says (up front, and as the node's 422 `not_adopted`). */
+export const NOT_ADOPTED = "These cues aren't from rekordbox: nothing to go back to";
+/** @typedef {{ cue_owner?: import("../../types/api.d.ts").ApiCueOwner, cues: readonly unknown[] }} Owned */
+/** The cues shown are the import's, and there are some: the editor offers to make them yours. @param {Owned} t */
+export const adoptable = (t) => t.cue_owner?.by === "imported" && t.cues.length > 0;
+/** The cues are yours, adopted from rekordbox: the editor offers to go back. @param {Owned} t */
+export const adopted = (t) => t.cue_owner?.by === "user" && !!t.cue_owner.from;
+const MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+/** "28 Dec": the day of `atMs` in `timeZone` (undefined: the viewer's own). @param {number} atMs @param {string} [timeZone] */
+const dayText = (atMs, timeZone) => {
+  const part = (/** @type {string} */ type) => Number(new Intl.DateTimeFormat("en", { day: "numeric", month: "numeric", timeZone }).formatToParts(atMs).find((p) => p.type === type)?.value);
+  return part("day") + " " + MONTHS[part("month") - 1];
+};
+/**
+ * The readout of whose the cues are: "cues: rekordbox's", "cues: yours, from rekordbox · 28 Dec", "cues: yours"; "" without cues or an owner.
+ * The day is in `timeZone` (the page leaves it out: the viewer's own). @param {Owned} t @param {string} [timeZone]
+ */
+export function cueOwnerText(t, timeZone) {
+  const o = t.cue_owner;
+  if (!o || o.by === "imported") return adoptable(t) ? "cues: rekordbox's" : "";
+  return "cues: yours" + (o.from ? ", from " + o.from + (o.at_ms === undefined ? "" : " · " + dayText(o.at_ms, timeZone)) : "");
+}
+/**
+ * Whether a cue that shows is where the delete `effect` aimed (its slot; a cue, or a memory cue or loop, on the beat of
+ * `atMs`). The node refused it for no cue of yours there, so such a cue is someone else's: the refusal names y.
+ * @param {any} effect @param {{ grid: { beats_ms: number[] } | null, cues: readonly import("../../types/api.d.ts").ApiCue[] }} shown @param {number} atMs
+ */
+export function theirsAt(effect, { grid, cues }, atMs) {
+  if (effect?.cueEdit !== "delete") return false;
+  const t = effect.target;
+  const beat = beatAt(grid, atMs);
+  return cues.some((c) => (typeof t === "object" ? c.index === slotIndex(t.hot) : beatAt(grid, c.at_ms) === beat && (t === "beat" || isMemoryCue(c))));
+}
+/** @type {Record<string, string>} */
+const OWNER_WHAT = { adopt: "make the cues yours", revert: "go back to rekordbox's cues" };
+
+/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect */
+export const gridEditWhat = (effect) => (effect.cueEdit ? OWNER_WHAT[effect.cueEdit] ?? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
- * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any }} effect the edit that was refused
+ * A delete refused where a cue not yours shows (`theirs`, theirsAt) says how to make the cues yours.
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect the edit that was refused
+ * @param {boolean} [theirs]
  */
-export function gridRefusal(e, effect) {
+export function gridRefusal(e, effect, theirs) {
+  const hint = theirs ? `: these cues are rekordbox's; ${ADOPT_KEY} makes them yours` : "";
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
-    no_cue_here: effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here",
-    no_grid: effect.cueEdit === "delete" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
+    no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
+    nothing_to_adopt: "No rekordbox cues to make yours",
+    not_rekordbox: "These cues aren't all rekordbox's, so they can't be adopted",
+    not_adopted: NOT_ADOPTED,
+    no_grid: effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",
+    empty_loop: EMPTY_LOOP,
+    stale_page: "Reload the page: it was opened before loops",
   };
   return say[/** @type {keyof typeof say} */ (e?.body?.reason)] ?? null;
 }
@@ -493,11 +639,11 @@ export function gridRefusal(e, effect) {
  * (undefined when the answer has none: nothing to redraw; null is no grid) and the cues, which follow their beats and
  * which the node resolves and sends with the grid.
  * @param {{ ok: boolean, value?: any, error?: { body?: any } | null }} sent
- * @returns {{ grid: any, cues: any[] | undefined }}
+ * @returns {{ grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined }}
  */
 export function editShown(sent) {
   const body = sent.ok ? sent.value : sent.error?.body;
-  return { grid: body?.grid, cues: body?.cues };
+  return { grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner };
 }
 
 /**
@@ -512,17 +658,25 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * and the cues in the window. Lines are judged by css px: `dpr` scales device px to them.
  * `playheadMs` (the preview's position, see playheadMs) is placed too, `head` null when there is none or it is out of the window;
  * so is the grid's beat 1 (`beatOne`, from `grid.beat_one_ms` when the grid has one), and the cursor (`cursor`, from the
- * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead).
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null }} view
+ * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead), and
+ * the selection (`selection`, a span { fromMs, toMs }, as `{ x, endX }` cut to the window; null when none or out of it). A cue says
+ * whether its marker is at the `top` (waveformDraw cueOnTop); a loop (a cue with `end_ms`) has its `span` too, placed like the selection.
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null, selection?: { fromMs: number, toMs: number } | null }} view
  */
-export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null }) {
+export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null, selection = null }) {
   const scroll = scrollOf(win, widthPx); // the one rounding of the scroll; every x below is relative to it and exact (paintScroll snaps each by its centre)
   return {
     head: placed(head, win, scroll),
     cursor: placed(cursorMs, win, scroll),
+    selection: selection && spanPlaced(selection.fromMs, selection.toMs, win, scroll),
     beatOne: placed(grid.beat_one_ms, win, scroll),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),
-    cues: cues.filter((c) => c.at_ms >= win.fromMs && c.at_ms <= win.toMs).map((c) => ({ x: scroll.at(c.at_ms), kind: c.kind, text: cueText(c) })),
+    cues: cues.flatMap((c) => {
+      const span = isLoop(c) ? spanPlaced(c.at_ms, c.end_ms, win, scroll) : null; // a loop is there while any of it is
+      if (!span && !placed(c.at_ms, win, scroll)) return [];
+      const cue = { x: scroll.at(c.at_ms), kind: c.kind, text: cueText(c), top: cueOnTop(c) };
+      return [span ? { ...cue, span } : cue];
+    }),
   };
 }

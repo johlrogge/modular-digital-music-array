@@ -1070,20 +1070,26 @@ pub fn count_verdict(
 
 /// The report file of the grids-only re-read, tab-separated, one row per track: the artist and
 /// title, the case, the old and the new grid, the largest drift of a beat, whether a user's grid
-/// exists, and the cues on beats with the largest shift. The same data as the lines of
+/// exists, the cues on beats with the largest shift, and the beat base shift with the user's cues
+/// on beats it would move (#250). The same data as the lines of
 /// [`crate::words::render`], for a person to read through.
 pub fn grid_report_tsv(rows: &[rekordbox_import_report::GridRow]) -> String {
-    use crate::words::{grid_case_name, grid_view_words};
+    use crate::words::{beat_base_shift_words, grid_case_name, grid_view_words};
     let view = |view: &Option<rekordbox_import_report::GridView>| {
         view.as_ref().map(grid_view_words).unwrap_or_default()
     };
     let mut tsv = String::from(
-        "artist\ttitle\tcase\told_grid\tnew_grid\tmax_drift_ms\tuser_grid\tcues_on_beat\tmax_cue_shift_ms\tnote\n",
+        "artist\ttitle\tcase\told_grid\tnew_grid\tmax_drift_ms\tuser_grid\tcues_on_beat\tmax_cue_shift_ms\tbeat_base_shift\tuser_cues_on_beat\tnote\n",
     );
     for row in rows {
         let drift = row.drift_ms.map(|ms| ms.to_string()).unwrap_or_default();
+        let shift = row
+            .beat_base_shift
+            .as_ref()
+            .map(beat_base_shift_words)
+            .unwrap_or_default();
         tsv.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{drift}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{drift}\t{}\t{}\t{}\t{shift}\t{}\t{}\n",
             cell(row.track.artist.as_deref().unwrap_or_default()),
             cell(&row.track.title),
             grid_case_name(row.verdict),
@@ -1092,6 +1098,8 @@ pub fn grid_report_tsv(rows: &[rekordbox_import_report::GridRow]) -> String {
             if row.user_grid { "yes" } else { "no" },
             row.cues_on_beat,
             row.cue_shift_ms,
+            row.user_cues_on_beat
+                .map_or_else(|| "unknown".to_string(), |n| n.to_string()),
             cell(row.note.as_deref().unwrap_or_default())
         ));
     }
@@ -2106,7 +2114,7 @@ mod tests {
                     &choice,
                     Some(&stored),
                     Some(&stored),
-                    precision,
+                    crate::grid::Reading::over_rekordbox(precision),
                 );
                 assert_eq!(action, crate::grid::GridAction::Unchanged, "{centi}");
             }

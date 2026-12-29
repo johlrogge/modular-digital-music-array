@@ -15,16 +15,6 @@ import {
   clearedText,
   purgeText,
   BIN_REFUSALS,
-  partLengths,
-  locate,
-  globalPosition,
-  clock,
-  progressText,
-  PRELOAD_MS,
-  HANDOFF_LEAD_MS,
-  nextPart,
-  preloadPart,
-  handoffDelay,
   pendingRow,
   pendingVerdict,
   pendingResolved,
@@ -102,7 +92,7 @@ Deno.test("what is shown after an answer is what the answer lists", () => {
 const apiError = (status, body) => Object.assign(new Error("api"), { status, body });
 const preset = (key) => ({ key, label: key.toUpperCase(), format: {}, normalize: "peak:-1" });
 const part = { name: "a.flac", duration: "1:02:06", format: "FLAC", size: "1.4 GB" };
-const row = (o = {}) => ({ id: "abc", short_id: "ab", title: "Set", artist: "DJ", genre: null, description: null, recorded: "2026-03-14 23:11 (recorder clock)", length: "2h04m", parts: [part], device: "DR-40X", cut_short: false, state: "active", cover_url: null, ...o });
+const row = (o = {}) => ({ id: "abc", short_id: "ab", name: "Set", title: "Set", artist: "DJ", genre: null, description: null, recorded: "2026-03-14 23:11 (recorder clock)", length: "2h04m", parts: [part], device: "DR-40X", cut_short: false, state: "active", cover_url: null, ...o });
 const render = (o = {}) => ({ state: "running", phase: null, percent: null, eta_seconds: null, text: null, finished: null, failed: null, download_name: null, preset: "share", normalize: "peak:-1", status_url: "/s", download_url: null, ...o });
 const importing = (o = {}) => ({ state: "running", restoring: true, phase: null, percent: null, takes_done: null, takes_total: null, bytes_done: null, bytes_total: null, eta_seconds: null, text: null, finished: null, stopped: null, failed: null, failures: [], ...o });
 
@@ -205,7 +195,9 @@ Deno.test("lost jobs are explained by why and what", () => {
 });
 
 Deno.test("rows: title, parts and the line under the title", () => {
-  same(titleOf(row({ title: null })), "Untitled recording");
+  // The name is the console's answer (the CLI's and the TUI's rule), never a rule of the page's.
+  same(titleOf(row({ title: null, name: "2026-03-14" })), "2026-03-14");
+  same(titleOf(row({ title: "Set", name: "ab" })), "ab");
   same(titleOf(row()), "Set");
   same(partsText(row()), "1 part · FLAC · 1.4 GB");
   same(partsText(row({ parts: [part, part] })), "2 parts");
@@ -245,75 +237,3 @@ Deno.test("import view: an idle node has no such restore (lost, missing)", () =>
   same(importView(importing({ state: "idle" })), { kind: "lost", text: lostText("missing", "restore") });
 });
 
-Deno.test("listen: part lengths count an unknown duration as 0", () => {
-  same(partLengths([{ duration_ms: 1000 }, { duration_ms: null }, { duration_ms: 250 }]), [1000, 0, 250]);
-});
-
-Deno.test("listen: a global position falls in the part that holds it, at the offset into it", () => {
-  const lengths = [1000, 2500, 500];
-  same(locate(lengths, 0), { index: 0, offset: 0 });
-  same(locate(lengths, 999), { index: 0, offset: 999 });
-  same(locate(lengths, 1000), { index: 1, offset: 0 });
-  same(locate(lengths, 3499), { index: 1, offset: 2499 });
-  same(locate(lengths, 3500), { index: 2, offset: 0 });
-});
-
-Deno.test("listen: a position before the start or past the end is clamped", () => {
-  const lengths = [1000, 2500];
-  same(locate(lengths, -50), { index: 0, offset: 0 });
-  same(locate(lengths, 99999), { index: 1, offset: 2500 });
-  same(locate([], 5), { index: 0, offset: 0 });
-});
-
-Deno.test("listen: a part of unknown length is skipped over by a seek", () => {
-  same(locate([0, 2000], 0), { index: 1, offset: 0 });
-  same(locate([1000, 0, 2000], 1000), { index: 2, offset: 0 });
-});
-
-Deno.test("listen: the global position is the parts before plus the offset", () => {
-  const lengths = [1000, 2500, 500];
-  same(globalPosition(lengths, 0, 300), 300);
-  same(globalPosition(lengths, 2, 100), 3600);
-  same(globalPosition(lengths, 1, 0), locate(lengths, 1000).offset + 1000);
-});
-
-Deno.test("listen: the clock reads m:ss, and h:mm:ss from an hour, rounding down", () => {
-  same(clock(0), "0:00");
-  same(clock(999), "0:00");
-  same(clock(187_000), "3:07");
-  same(clock(3_726_000), "1:02:06");
-  same(clock(-5), "0:00");
-});
-
-Deno.test("gapless: the next part is the one after, and none after the last", () => {
-  same(nextPart(3, 0), 1);
-  same(nextPart(3, 1), 2);
-  same(nextPart(3, 2), null);
-  same(nextPart(1, 0), null);
-});
-
-Deno.test("gapless: the next part is loaded once the current one is near its end, and only once", () => {
-  same(preloadPart(3, 0, null, PRELOAD_MS + 1), null);
-  same(preloadPart(3, 0, null, PRELOAD_MS), 1);
-  same(preloadPart(3, 0, null, 0), 1);
-  same(preloadPart(3, 0, 1, 100), null);
-  same(preloadPart(3, 1, 1, 100), 2); // what the spare holds is the part just played, not the next
-  same(preloadPart(3, 2, null, 100), null);
-});
-
-Deno.test("gapless: the hand-off is timed to start the next part a lead before the end, never in the past", () => {
-  same(handoffDelay(5000), 5000 - HANDOFF_LEAD_MS);
-  same(handoffDelay(HANDOFF_LEAD_MS), 0);
-  same(handoffDelay(3), 0);
-  same(handoffDelay(-20), 0);
-});
-
-Deno.test("gapless: the lead is short, so the overlap at a join stays small and the tail is not cut", () => {
-  same(HANDOFF_LEAD_MS, 20);
-  const lengths = [1000, 2500];
-  same(globalPosition(lengths, 1, 0), lengths[0]); // the next part starts where the last one ended
-});
-
-Deno.test("listen: the progress line is elapsed over the sum of the parts", () => {
-  same(progressText([60_000, 3_666_000], 62_000), "1:02 / 1:02:06");
-});

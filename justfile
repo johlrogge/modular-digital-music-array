@@ -82,8 +82,8 @@ console-js-test:
     shopt -s nullglob
     # Plugin tests live in projects/<pkg>/console/tests/ (ADR-049 section 9); there may be none yet.
     # The console's deno.json turns on sloppy imports, so `./x.js` finds `x.ts` (ADR-068 D3). tests-js/ is
-    # scanned for .js and .ts tests alike. check-host.sh is read for the library measurement's production names.
-    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static,scripts/deploy/check-host.sh projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
+    # scanned for .js and .ts tests alike. templates/ is read for app.html's markup; check-host.sh is read for the library measurement's production names.
+    deno test --config projects/mdma-console/deno.json --no-check --allow-read=projects/mdma-console/static,projects/mdma-console/templates,scripts/deploy/check-host.sh projects/mdma-console/tests-js/ projects/*/console/tests/*.test.js
 
 # Type-check the console JS and TS (JSDoc types in `// @ts-check` files, real types in .ts; via deno check)
 [group('test')]
@@ -570,6 +570,11 @@ pkg-usb:
 pkg-share:
     bash ./scripts/package/create-share-package.sh
 
+# Build mdma-node-profile Void package (data only: the beacon's MDMA node profile, ADR-071)
+[group('package')]
+pkg-node-profile:
+    bash ./scripts/package/create-node-profile-package.sh
+
 # Build mdma-audio Void package
 [group('package')]
 pkg-audio:
@@ -592,7 +597,7 @@ pkg-admin:
 
 # Create repository structure and index (all packages)
 [group('package')]
-pkg-repository: ci-build-all pkg-beacon pkg-library pkg-console pkg-playback pkg-audio pkg-capture pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb pkg-share
+pkg-repository: ci-build-all pkg-beacon pkg-node-profile pkg-library pkg-console pkg-playback pkg-audio pkg-capture pkg-acid pkg-admin pkg-gateway pkg-bandcamp pkg-usb pkg-share
     ./scripts/package/create-repository.sh
 
 # Full package build pipeline (what CI runs!)
@@ -602,7 +607,7 @@ pkg-build-all: check-prereqs pkg-repository
     @echo "🎉 Package build complete!"
     @echo ""
     @echo "Repository ready at: build/repository/"
-    @echo "Packages: beacon, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-capture, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin), mdma-share (optional plugin)"
+    @echo "Packages: beacon, mdma-node-profile, mdma-library, mdma-console, mdma-playback, mdma-audio, mdma-capture, mdma-acid, mdma-admin, mdma-gateway, mdma-bandcamp, mdma-usb (optional plugin), mdma-share (optional plugin)"
     @echo ""
     @echo "To test locally:"
     @echo "  1. Serve repository: just pkg-serve"

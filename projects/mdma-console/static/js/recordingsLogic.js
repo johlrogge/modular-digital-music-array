@@ -1,11 +1,12 @@
 // @ts-check
 // What the recordings pages decide and say, with no page (except `followJobView`, which runs a poll through poll.js): which preset to offer, how an export or a
 // restore job reads against what was asked, the refusals of the bin routes in words, and the lines
-// of a row. Pure: recordings.js is the thin DOM view over it. Tested in tests-js/recordings.test.js.
+// of a row. Pure: recordings.ts and bin.ts are the pages over it. Tested in tests-js/recordings.test.js.
 import { failure } from "./errors.js";
 import { refusalsFrom, restoreRefused } from "./destructive.js";
-import { formatDuration, plural } from "./format.js";
+import { plural } from "./format.js";
 import { followJob } from "./poll.js";
+import { isRecordingRef } from "./logic.js";
 
 /**
  * @typedef {import("../../types/api.d.ts").ApiRecording} ApiRecording
@@ -17,11 +18,6 @@ import { followJob } from "./poll.js";
  * @typedef {import("../../types/api.d.ts").RecordingMetadataBody} RecordingMetadataBody
  * @typedef {import("./errors.js").Failure} Failure
  */
-
-/** The label of a recording's Play locally button (it becomes node Play with ADR-065). */
-export const PLAY_LOCALLY = "Play locally";
-/** The kicker of the strip: says where the sound comes out, so it is never mistaken for the node. */
-export const ON_THIS_DEVICE = "On this device";
 
 /** The preset the page starts on. */
 export const DEFAULT_PRESET = "share";
@@ -166,10 +162,27 @@ export function importView(view) {
 /* ------------------------------------------------------------ rows */
 
 /**
- * The name a row goes by.
- * @param {Pick<ApiRecording, "title">} row
+ * The name a row goes by: the console's `name`, by the rule the CLI and the TUI use (title, else
+ * date, else the start of the id). The page has no rule of its own.
+ * @param {Pick<ApiRecording, "name">} row
  */
-export const titleOf = (row) => row.title || "Untitled recording";
+export const titleOf = (row) => row.name;
+
+/**
+ * The recording that plays on the node, as the bar, the full player and Now playing show it: its
+ * title, artist and cover, and what it is ("Playing recording"). When the node could not read its row
+ * (`recording_error`) that is said in place of what it is, never hidden. Null unless a recording is
+ * audible.
+ * @param {Pick<import("../../types/api.d.ts").StorePlayer, "state" | "ref" | "recording" | "recording_error"> | null | undefined} player
+ * @returns {{ title: string, artist: string, cover_url: string | null, says: string } | null}
+ */
+export function audibleRecording(player) {
+  if (!player || player.state === "idle" || !isRecordingRef(player.ref)) return null;
+  const row = player.recording;
+  if (row) return { title: titleOf(row), artist: row.artist || "", cover_url: row.cover_url, says: "Playing recording" };
+  const why = player.recording_error || "the node did not say";
+  return { title: "Recording", artist: "", cover_url: null, says: "Playing recording (details unavailable: " + why + ")" };
+}
 
 /**
  * "2 parts", and when it has parts, the shape of them: "1 part · FLAC · 1.4 GB".
@@ -227,49 +240,6 @@ export function metadataPlan(fields, row) {
  * @param {string[]} cleared
  */
 export const clearedText = (cleared) => (cleared.length ? "The node can't clear " + cleared.join(", ") + ", only replace " + (cleared.length === 1 ? "it" : "them") + "." : null);
-
-/* ------------------------------------------------------------ listening */
-
-/**
- * The lengths (ms) of the parts to play, as far as known: an unknown one counts as 0 until the
- * player has the part's metadata.
- * @param {import("../../types/api.d.ts").ListenAnswer["parts"]} parts the parts of GET /api/recordings/:id/listen
- * @returns {number[]}
- */
-export const partLengths = (parts) => parts.map((p) => p.duration_ms || 0);
-
-/**
- * Where global position `ms` of the whole recording falls: the index of the part and the offset
- * into it. A position past the end is the end of the last part; before 0, the start of the first.
- * A part of length 0 is never landed in (except as the last one).
- * @param {number[]} lengths
- * @param {number} ms
- * @returns {{ index: number, offset: number }}
- */
-export function locate(lengths, ms) {
-  const at = Math.max(0, ms);
-  let start = 0;
-  for (let index = 0; index < lengths.length; index++) {
-    const end = start + lengths[index];
-    if (at < end || index === lengths.length - 1) return { index, offset: Math.min(at - start, lengths[index]) };
-    start = end;
-  }
-  return { index: 0, offset: 0 };
-}
-
-/**
- * The global position (ms) of `offset` ms into part `index`.
- * @param {number[]} lengths
- * @param {number} index
- * @param {number} offset
- */
-export const globalPosition = (lengths, index, offset) => lengths.slice(0, index).reduce((a, b) => a + b, 0) + offset;
-
-/**
- * "3:07" or "1:02:06" for `ms`, rounded down to the second.
- * @param {number} ms
- */
-export const clock = (ms) => formatDuration(Math.floor(Math.max(0, ms) / 1000));
 
 /* ------------------------------------------------------------ a recording being saved */
 
@@ -336,51 +306,6 @@ export function pendingResolved(shown, list) {
 
 /** What the page says when it cannot ask which captures are being saved. */
 export const SAVING_UNKNOWN = "Couldn't check whether a recording is still being saved.";
-
-/** How long before a part ends the next one starts loading (ms). */
-export const PRELOAD_MS = 15000;
-
-/**
- * How long before a part ends the next one is started (ms): the time a start takes, so the join has
- * no gap. The outgoing part plays out, so the join overlaps by up to this much and nothing is cut.
- */
-export const HANDOFF_LEAD_MS = 20;
-
-/**
- * The part that follows `index`, or null after the last one.
- * @param {number} count how many parts there are
- * @param {number} index
- * @returns {number | null}
- */
-export const nextPart = (count, index) => (index + 1 < count ? index + 1 : null);
-
-/**
- * The part to start loading into the spare player now, or null: the one after `index` once the
- * current part has `remaining` ms or less to go, unless it is already loaded (`loaded`).
- * @param {number} count
- * @param {number} index the part playing
- * @param {number | null} loaded the part the spare player holds, if any
- * @param {number} remaining ms left of the part playing
- * @returns {number | null}
- */
-export function preloadPart(count, index, loaded, remaining) {
-  const next = nextPart(count, index);
-  return next !== null && next !== loaded && remaining <= PRELOAD_MS ? next : null;
-}
-
-/**
- * How long to wait (ms) before starting the next part so that it begins as the current one ends:
- * what is left of the part minus the start-up lead, never negative.
- * @param {number} remaining ms left of the part playing
- */
-export const handoffDelay = (remaining) => Math.max(0, remaining - HANDOFF_LEAD_MS);
-
-/**
- * The line beside the seek bar: "1:02 / 1:02:06".
- * @param {number[]} lengths
- * @param {number} position global ms
- */
-export const progressText = (lengths, position) => clock(position) + " / " + clock(lengths.reduce((a, b) => a + b, 0));
 
 /* ------------------------------------------------------------ answers in words */
 

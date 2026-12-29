@@ -1710,7 +1710,9 @@ mod download_tests {
     struct TestServer {
         addr: String,
         expected: usize,
-        served: Arc<AtomicUsize>,
+        /// Counted when a connection is accepted, not when it has been answered: a client
+        /// that has its answer was accepted, so `finish` never connects in its place.
+        accepted: Arc<AtomicUsize>,
         handle: std::thread::JoinHandle<Vec<String>>,
     }
 
@@ -1727,35 +1729,47 @@ mod download_tests {
     }
 
     fn serve(responses: Vec<Vec<u8>>) -> TestServer {
+        serve_then(responses, || {})
+    }
+
+    /// Like `serve`, with `after_answer` run on the server thread after each answer is
+    /// written, so a test can hold the server there.
+    fn serve_then(responses: Vec<Vec<u8>>, after_answer: impl Fn() + Send + 'static) -> TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let expected = responses.len();
-        let served = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&served);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
         let handle = std::thread::spawn(move || {
             let mut requests = Vec::new();
             for canned in responses {
                 let (mut stream, _) = listener.accept().unwrap();
+                counter.fetch_add(1, Ordering::SeqCst);
                 requests.push(read_head(&mut stream));
                 stream.write_all(&canned).unwrap();
-                counter.fetch_add(1, Ordering::SeqCst);
+                after_answer();
             }
             requests
         });
         TestServer {
             addr,
             expected,
-            served,
+            accepted,
             handle,
         }
     }
 
     impl TestServer {
+        /// The connections `finish` would still have to make for the server thread to end.
+        fn connections_owed(&self) -> usize {
+            self.expected - self.accepted.load(Ordering::SeqCst)
+        }
+
         /// The (lowercased) request heads it saw. Connections the client never made
         /// are made here, so the server thread always ends and a test that failed
         /// early cannot hang the suite.
         fn finish(self) -> Vec<String> {
-            while self.served.load(Ordering::SeqCst) < self.expected {
+            while self.connections_owed() > 0 {
                 let mut dummy = std::net::TcpStream::connect(&self.addr).unwrap();
                 dummy.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
                 // the server closes after answering, so this returns once it has
@@ -1774,6 +1788,33 @@ mod download_tests {
 
     fn url(server: &TestServer) -> String {
         format!("http://{}/file", server.addr)
+    }
+
+    #[test]
+    fn a_client_that_has_its_answer_is_owed_no_connection() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = serve_then(vec![ok("\"v1\"", b"0123456789")], move || {
+            // released by a send, or by the test dropping `release` when it fails
+            let _ = held.recv();
+        });
+        let dir = tempfile::tempdir().unwrap();
+
+        let outcome = download_to(&client(), &url(&server), &dir.path().join("a.flac"));
+
+        // The server thread is held right after writing the answer: where a count
+        // kept after the answer is still short, so `finish` would connect a surplus
+        // client that the ending server resets.
+        assert!(matches!(outcome, Ok(10)));
+        assert_eq!(server.connections_owed(), 0);
+        release.send(()).unwrap();
+        assert_eq!(server.finish().len(), 1);
+    }
+
+    #[test]
+    fn finish_makes_the_connections_a_client_never_made() {
+        let server = serve(vec![ok("\"v1\"", b"01"), ok("\"v1\"", b"23")]);
+
+        assert_eq!(server.finish().len(), 2);
     }
 
     #[test]

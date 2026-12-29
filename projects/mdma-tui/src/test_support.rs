@@ -90,11 +90,16 @@ impl World {
 }
 
 /// A library and a playback service at the sockets of a [`World`], answering what the
-/// TUI asks of the node with tracks titled "Node ...". They stop when this is dropped.
+/// TUI asks of the node with tracks titled "Node ...". The playback says [`node_hash`] is
+/// audible until a test holds [`NODE_RECORDING`] as a listen. They stop when this is dropped.
 pub(crate) struct Services {
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    audible: Arc<Mutex<mdma_client::PlayRef>>,
 }
+
+/// The recording the fake node's playback says is held as a listen, titled "Node Recording".
+pub(crate) const NODE_RECORDING: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
 
 /// The full hash a queue and a playlist hold in the fake node.
 pub(crate) fn node_hash() -> ContentHash {
@@ -105,13 +110,34 @@ impl Services {
     pub(crate) fn start(world: &World) -> Self {
         let options = world.options();
         let stop = Arc::new(AtomicBool::new(false));
+        let audible = Arc::new(Mutex::new(node_track_ref()));
         let library = serve(options.library_socket.unwrap(), &stop, answer_library);
-        let playback = serve(options.playback_socket.unwrap(), &stop, answer_playback);
+        let playback = serve(options.playback_socket.unwrap(), &stop, {
+            let audible = Arc::clone(&audible);
+            move |request| answer_playback(request, &audible.lock().unwrap())
+        });
         Services {
             stop,
             threads: vec![library, playback],
+            audible,
         }
     }
+
+    /// From now on the playback says [`NODE_RECORDING`] is held as a listen.
+    pub(crate) fn hold_recording(&self) {
+        *self.audible.lock().unwrap() =
+            mdma_client::PlayRef::Recording(NODE_RECORDING.parse().unwrap());
+    }
+
+    /// From now on the playback says [`node_hash`] plays, with no listen held.
+    pub(crate) fn play_track(&self) {
+        *self.audible.lock().unwrap() = node_track_ref();
+    }
+}
+
+/// [`node_hash`] as what plays.
+fn node_track_ref() -> mdma_client::PlayRef {
+    mdma_client::PlayRef::Track(CanonicalHash::try_from(node_hash()).expect("a full hash"))
 }
 
 impl Drop for Services {
@@ -126,7 +152,7 @@ impl Drop for Services {
 fn serve(
     address: String,
     stop: &Arc<AtomicBool>,
-    answer: fn(&[u8]) -> Vec<u8>,
+    answer: impl Fn(&[u8]) -> Vec<u8> + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let server = nng::Socket::new(nng::Protocol::Rep0).expect("server socket");
     server
@@ -151,6 +177,19 @@ fn answer_library(request: &[u8]) -> Vec<u8> {
                 crate::rows::make_track_info(hash.as_str(), "Node Artist", "Node Title", 60);
             LibraryResponse::Track(Box::new(track))
         }
+        Ok(LibraryRequest::GetRecording { id }) => {
+            let recording = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "recorded": null,
+                "origin": null,
+                "parts": [],
+                "duration_ms": null,
+                "continuation_missing": false,
+                "metadata": {"title": "Node Recording", "artist": "Node DJ"},
+            }))
+            .expect("a recording");
+            LibraryResponse::Recording { recording }
+        }
         Ok(LibraryRequest::PlaylistEntries { .. }) => {
             let hash = CanonicalHash::try_from(node_hash()).expect("a full hash");
             LibraryResponse::PlaylistEntries(vec![PlaylistEntry::Track { hash }])
@@ -162,9 +201,21 @@ fn answer_library(request: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&response).unwrap()
 }
 
-fn answer_playback(request: &[u8]) -> Vec<u8> {
+/// The playback's answer to `request`, with `audible` as what plays: a recording is held as a
+/// listen, a track is not.
+fn answer_playback(request: &[u8], audible: &mdma_client::PlayRef) -> Vec<u8> {
     let data = match serde_json::from_slice::<mdma_client::Command>(request) {
         Ok(mdma_client::Command::QueueList) => Some(ResponseData::Queue(vec![node_hash()])),
+        Ok(mdma_client::Command::GetTransport { .. }) => Some(ResponseData::Transport(
+            mdma_client::TransportStatus::Loaded {
+                transport: mdma_client::Transport::Playing,
+                now: audible.clone(),
+                position_ms: None,
+                duration_ms: None,
+                preview: matches!(audible, mdma_client::PlayRef::Recording(_))
+                    .then_some(mdma_client::PreviewStatus { back_to: None }),
+            },
+        )),
         _ => None,
     };
     serde_json::to_vec(&Response::Ok { data }).unwrap()

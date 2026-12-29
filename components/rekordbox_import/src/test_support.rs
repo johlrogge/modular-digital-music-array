@@ -344,12 +344,25 @@ impl FakeLibrary {
 
     /// The user retracts the service fact `key` with `value` that [`Self::seed_service`] seeded.
     pub fn retract_service(&self, hash: &ContentHash, key: &str, value: serde_json::Value) {
-        let fact = Self::service_value(key, value);
+        self.unseed_open(
+            hash,
+            &Self::service_value(key, value),
+            &user_fact_source("0"),
+        );
+    }
+
+    /// `source` retracts `fact`, which [`Self::seed`] seeded (not the import under test: the
+    /// user, say). Like a seed, it is no request the library was sent.
+    pub fn unseed(&self, hash: &ContentHash, fact: MusicValue, source: &FactSource) {
+        self.unseed_open(hash, &fact.into(), source);
+    }
+
+    fn unseed_open(&self, hash: &ContentHash, fact: &OpenMusicValue, source: &FactSource) {
         let mut stored = self.stored.lock().unwrap();
         let facts = stored.entry(hash.as_str().to_owned()).or_default();
         let at = facts
             .iter()
-            .position(|(f, _)| *f == fact)
+            .position(|(f, s)| f == fact && s.same_source(source))
             .expect("the seeded fact");
         facts.remove(at);
     }
@@ -420,6 +433,17 @@ pub fn rb(name: &str, rating: u32) -> RekordboxTrack {
         artist: "Artist".to_string(),
         rating,
         ..RekordboxTrack::default()
+    }
+}
+
+/// A rekordbox `<TEMPO>` on a downbeat (`Battito` 1) at `first_beat_ms`, 4/4 at `bpm`: what a
+/// rekordbox XML says of a grid whose first beat is a downbeat.
+pub fn tempo_on_downbeat(first_beat_ms: i32, bpm: f32) -> rekordbox_xml::xml::TempoAnchor {
+    rekordbox_xml::xml::TempoAnchor {
+        inizio_seconds: f64::from(first_beat_ms) / 1000.0,
+        bpm: Some(bpm),
+        metro_numerator: std::num::NonZeroU8::new(4),
+        battito: Some(1),
     }
 }
 

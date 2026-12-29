@@ -24,7 +24,7 @@ pub use service::{
 pub use source::{EmptyNameError, FactSource, Origin, OriginKind, SourceIdentity, ToolName};
 pub use subject::{Subject, SubjectParseError};
 pub use value::{
-    AlbumArtPresence, BeatGrid, CueKind, FactKind, FineLattice, GridMethod, GridPrecision,
-    GridStep, GridStepMark, HotSlot, MusicFormat, MusicValue, NoSuchHotSlot, StartReason,
-    StopReason, UnknownFactKind,
+    AlbumArtPresence, BeatGrid, CueKind, CueOrigin, CuesAdoption, FactKind, FineLattice,
+    GridMethod, GridPrecision, GridStep, GridStepMark, HotSlot, MusicFormat, MusicValue,
+    NoSuchHotSlot, StartReason, StopReason, UnknownFactKind,
 };

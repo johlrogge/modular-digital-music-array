@@ -144,6 +144,9 @@ pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
         // with another grid it would land at the wrong time, and stamped "now" it would win
         // the slot over the survivor's own. Translating cues across is issue #242.
         V::CueOnBeat { .. } => CarryRule::Skip,
+        // An adoption belongs with the user's cues it made (#250 C4): carried without them it
+        // would hide the survivor's imported cues.
+        V::CuesAdopted(_) => CarryRule::Skip,
         V::AddedAt(_) => CarryRule::AddedAt,
         // Every purchase the group stands for stays known to the source: a source's
         // `has_facts("ItemId")` must not report a retired copy's purchase as new.

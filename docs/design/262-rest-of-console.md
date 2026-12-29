@@ -30,7 +30,7 @@ The base is develop 45405878 (#274 S4.4 is on stage2). I wrote no files. I read:
 | collections.js | album and artist pages: `collectionHeader` (art, title, queue buttons, bin move), artist's album grid (`artistAbove`) | 167 / 11 | page | rowPane `above`/`onChange`, `queueButtons`, cards |
 | playlist.js | playlist page header: Bandcamp badge, Sync, options menu, rename and new-name asks | 497 / 8 | page | `collectionPage`, `askText`/`askName`, `openMenu` |
 | narrow.js | the narrowing bar (search, Sort, Filters badge, chips, hint), the `#fsheet` sheet painting, plus the controller, match cache, persistence and key reach | 731 / 17 | shell part on every list page, plus a modal | template `#fsheet`, relativeLogic |
-| recordings.js | list, pending saves, edit form, export with progress, two-`<audio>` local player, `recordings.top` plugin panels | 450 / 32 | page | recordingsLogic, poll, localSound, extensionsUi |
+| recordings.js | list, pending saves, edit form, export with progress, `recordings.top` plugin panels (the local player went in #237 slice 3) | 450 / 32 | page | recordingsLogic, poll, extensionsUi |
 | manage.js | Find duplicates: groups, toggles, paged merge with confirms | 304 / 27 | page | duplicatesLogic, destructive |
 | settings.js | Settings index (built-in and plugin entries) | 91 / 5 | page | extensionsUi `settingsSections` |
 | updates, speakers, cli, theme, keyNotation, bin, about, advanced, addmusic, bandcamp, rekordbox | already utsikt roots, under a DOM head (`settingsPage`/`pageHead`) and an `h("div")` host | 1 each | page | lists.js heads; 12 copies of the `start`/`renderer`/`gone` boilerplate |

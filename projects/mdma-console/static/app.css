@@ -192,40 +192,40 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .icon-btn.mute[aria-pressed="true"]{color:var(--accent-strong)}
 .npbar .mini-progress{position:absolute;left:0;right:0;bottom:0;height:2px;background:var(--line);border-radius:2px;overflow:hidden}
 .npbar .mini-progress i{display:block;height:100%;background:var(--progress);width:0}
-.npbar .desk{display:none}
-.npbar .mob{display:flex;align-items:center}
+/* One set of controls at every width (app.html): the title on the left, the transport, the speaker and the
+   other icons on the right. From 600 px the transport is centred between two alike tracks (#299); under it
+   the title takes the room (Joakim, Ludwig 1554), and Like and Listen, then Previous, then the cover give
+   way, never the speaker (#298); each is in the full player too. Wide adds the seek and Up next and paints
+   play as the accent; narrow has the mini progress instead. The widths: playerBar.test.ts. */
+.npbar .now{display:flex;align-items:center;gap:var(--s-3);min-width:0}
+.npbar .center,.npbar .right,.npbar .transport{display:flex;align-items:center;gap:0}
+.npbar .right{justify-content:flex-end}
 .app.offline .npbar .ctl{opacity:.35;pointer-events:none}
 @media (min-width:1024px){
   .npbar{left:0;right:0;bottom:0;border-radius:0;border:0;border-top:1px solid var(--line);display:grid;grid-template-columns:minmax(220px,1fr) minmax(320px,560px) minmax(220px,1fr);padding:0 var(--s-5);gap:var(--s-5);cursor:default;box-shadow:none}
-  .npbar .now{display:flex;align-items:center;gap:var(--s-3);min-width:0;cursor:pointer}
+  .npbar .now{cursor:pointer}
   .npbar .art{width:56px}
   .npbar .t{font-size:var(--fs-md)}
   .npbar .m{font-size:var(--fs-sm)}
-  .npbar .mini-progress,.npbar .mob{display:none}
-  .npbar .desk{display:flex}
-  .npbar .center{flex-direction:column;align-items:center;gap:2px}
-  .npbar .right{justify-content:flex-end;align-items:center;gap:var(--s-1)}
+  .npbar .mini-progress{display:none}
+  .npbar .center{flex-direction:column;gap:2px}
+  .npbar .transport{gap:var(--s-2)}
+  .npbar .right{gap:var(--s-1)}
+  .npbar .transport svg.i.fill{width:20px;height:20px}
+  .npbar .pp,.npbar .pp:hover{background:var(--accent);color:var(--accent-ink)}
+  .npbar .pp:hover{transform:scale(1.05)}
 }
-@media (max-width:1023px){ .npbar .now{display:flex;align-items:center;gap:var(--s-3);flex:1;min-width:0} }
+@media (max-width:1023px){
+  .npbar,.npbar[hidden]{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr)}
+  .npbar .seek,.npbar [data-open-queue]{display:none}
+}
+@media (max-width:599px){
+  .npbar,.npbar[hidden]{grid-template-columns:minmax(0,1fr) auto auto}
+  .npbar .right [data-like-now],.npbar .right .listen-btn{display:none}
+}
+@media (max-width:399px){ .npbar [data-prev]{display:none} }
+@media (max-width:359px){ .npbar .art{display:none} }
 
-/* A recording's Play locally: the "On this device" strip in its row (recordings.js).
-   Cyan and outlined, never the node's lime glass bar: it is this browser's sound, not the node's. */
-.local-strip{--progress:var(--local);display:flex;flex-wrap:wrap;align-items:center;gap:0 var(--s-2);background:var(--surface);border:1px solid var(--local);border-left-width:4px;border-radius:var(--r-md);padding:4px 4px 4px 10px;min-width:0}
-.local-strip[hidden]{display:none}
-.local-strip .ls-head{display:flex;align-items:center;gap:var(--s-2);flex:1;min-width:0}
-.local-strip .ls-icon{width:22px;height:22px;flex:none;color:var(--local)}
-.local-strip .info{min-width:0}
-.local-strip .k{font:600 var(--fs-xs)/16px var(--font-mono);letter-spacing:.06em;text-transform:uppercase;color:var(--local)}
-.local-strip .t{font-weight:600;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.local-strip .m{font-size:var(--fs-xs);color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.local-strip .ls-pp{color:var(--local)}
-.local-strip .ls-seek{order:5;flex-basis:100%;padding:0 4px 2px 0}
-@media (min-width:1024px){
-  .local-strip{flex-wrap:nowrap;gap:var(--s-3)}
-  .local-strip .ls-head{flex:0 1 300px}
-  .local-strip .ls-seek{order:0;flex:1 1 320px;padding:0}
-  .local-strip.inline .ls-head{flex:0 0 auto}
-}
 /* Listen along on this device (listen.js): the headphones toggle in the bar and the full player. Cyan when
    on, like everything that sounds in this browser rather than on the node. Usable offline too (to stop it). */
 .listen-btn[aria-pressed="true"]{color:var(--local)}
@@ -239,8 +239,6 @@ main{padding:0 var(--gutter) calc(var(--tabbar-h) + var(--bar-h) + 40px + env(sa
 .npbar .listen-note[hidden]{display:none}
 .player .listen-note{font-size:var(--fs-xs);color:var(--text-2);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .transport{display:flex;align-items:center;gap:var(--s-2)}
-.pp-big{width:44px;height:44px;border-radius:var(--r-sm);background:var(--accent);color:var(--accent-ink);display:grid;place-items:center}
-.pp-big:hover{transform:scale(1.05)}
 .seek{display:flex;align-items:center;gap:var(--s-2);width:100%;font-size:var(--fs-xs);color:var(--text-3)}
 .seek span{min-width:40px;text-align:center}
 input[type=range].slider{-webkit-appearance:none;appearance:none;flex:1;height:20px;background:transparent;cursor:pointer;--p:0%}
@@ -647,6 +645,7 @@ button.bc-badge{cursor:pointer}
 .rec-panel{flex:1 1 100%}
 .rec-panel:empty{display:none}
 .rec-edit,.rec-export{display:flex;flex-direction:column;gap:var(--s-3)}
+.rec-export .seg{flex-wrap:wrap}
 .rec-edit textarea{border-radius:var(--r-sm);border:1px solid var(--line);background:var(--surface);padding:var(--s-2) 12px;color:var(--text);font:inherit;min-width:0}
 /* Extension panels (ADR-049 slot `panel`; the vocabulary is `PanelClasses` in types/host.d.ts). An extension ships no CSS in host v1, so the console knows these generic names and no plugin's. A panel is hidden while it is empty. */
 .ext-panel{display:flex;flex-direction:column;gap:var(--s-3);margin-bottom:var(--s-5)}
@@ -707,14 +706,14 @@ button.bc-badge{cursor:pointer}
 @media (min-width:1024px){:root{--deck-bottom:var(--bar-h)}}
 .wb-deck{position:sticky;bottom:var(--deck-bottom);z-index:30;margin-top:var(--s-4);padding:var(--s-2) var(--s-3) var(--s-3);border-radius:var(--r-sm);background:var(--surface-2);box-shadow:inset 2px 0 0 var(--accent-strong),var(--shadow-2)}
 .wb-deck[hidden]{display:none}
-.wb-deck-head{color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wb-deck-size{position:absolute;inset:0;visibility:hidden;pointer-events:none}.wb-deck-head{color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* A row the focus goes to is scrolled clear of the deck and the bars under it. */
 html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0px) + var(--s-2))}
 
 /* ================= TIMELINE (in the preview deck) ================= */
-.tl{margin-top:var(--s-1)}
-.tl-pins{position:relative;height:20px;margin-bottom:2px}
-.tl-pin{position:absolute;top:0;transform:translateX(-50%);max-width:96px;padding:0 6px;border-radius:var(--r-xs);background:var(--accent);color:var(--accent-ink);font:600 10px/18px var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tl{margin-top:var(--s-1)}.wb-deck .tl{display:flex;flex-direction:column}.tl-root{display:contents}
+.tl-pins{order:-1;position:relative;height:20px;margin-bottom:2px}
+.tl-pin{position:absolute;top:0;left:var(--at);transform:translateX(-50%);max-width:96px;padding:0 6px;border-radius:var(--r-xs);background:var(--accent);color:var(--accent-ink);font:600 10px/18px var(--font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tl-bar{position:relative;height:36px;border-radius:var(--r-xs);background:var(--bg);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer;overflow:hidden}
 .tl-fill{position:absolute;top:0;bottom:0;left:0;width:var(--w);background:var(--accent-soft);pointer-events:none}
 .tl-phrase,.tl-cue{position:absolute;top:0;bottom:0;left:var(--at);width:1px;background:var(--line);pointer-events:none}
@@ -737,6 +736,7 @@ html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0
 .tl-ctl .btn{min-height:38px;padding:0 12px}
 .tl-time{margin-left:auto;font-size:var(--fs-xs);color:var(--text-3)}
 /* The visible window of a zoomed view on the overview (overviewStrip.ts): only when one is given. Dark strip, light edges, like the phrase lines. */
+.tl-loop{position:absolute;top:0;bottom:0;left:var(--at);width:var(--w);background:var(--cue);pointer-events:none}
 .tl-win{position:absolute;top:0;bottom:0;left:var(--at);width:var(--w);background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 1px #fff;pointer-events:none}
 /* The beat grid editor (editor.js): an overlay over the page. Its overview strip is dark in both themes, like the 1d strip. */
 .editor{position:fixed;inset:0;z-index:80;display:flex;flex-direction:column;gap:var(--s-3);padding:var(--s-4);padding-bottom:calc(var(--s-4) + env(safe-area-inset-bottom));background:var(--bg);overflow:auto;outline:0}
@@ -748,20 +748,22 @@ html.wb-decked{scroll-padding-bottom:calc(var(--deck-bottom) + var(--wb-deck-h,0
 .ed-help dt{font-family:monospace;color:var(--text)}
 .ed-help dd{margin:0;color:var(--text-3)}
 .ed-overview{min-width:0}
+.ed-top,.ed-foot{display:contents}.ed-foot>.tl-wf-row{margin-top:0}
 .ed-overview .tl-bar{height:160px}
-/* The editor's cursor is one colour: the overview's head (here) and the scrolling view's cursor (editorView.js reads this property).
+/* The editor's cursor is one colour: the overview's head (here) and the scrolling view's cursor (zoomedView.ts reads this property).
    Cue colours are one table too: waveformDraw.js CUE_COLOUR, used by the canvas and by the overview's DOM markers (--cue). */
-.editor{--ed-cursor:#00e5ff;--ed-playhead:#ff9100;--ed-beat-one:#c06bff}
+.editor{--ed-cursor:#00e5ff;--ed-playhead:#ff9100;--ed-beat-one:#c06bff;--ed-selection:rgba(0,229,255,.22)}
+.tl-sel{position:absolute;top:0;bottom:0;left:var(--at);width:var(--w);background:var(--ed-selection);pointer-events:none}
 .ed-overview .tl-head{background:var(--ed-cursor)}
 @media (max-width:479px){.ed-overview .tl-bar{height:120px}}
-/* The scrolling zoomed view under the overview (editorView.js): dark like the overview strip, drawn on one canvas. */
+/* The scrolling zoomed view under the overview (zoomedView.ts): dark like the overview strip, drawn on one canvas. */
 .ed-scroll{position:relative;height:240px;margin-top:var(--s-3);border-radius:var(--r-xs);background:var(--wf-bg);box-shadow:inset 0 0 0 1px var(--line);cursor:pointer;overflow:hidden;touch-action:none;user-select:none}
 .ed-canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 @media (max-width:479px){.ed-scroll{height:180px}}
 /* The waveform's colour legend (overview.js colourLegend), in the row under the waveform next to the profile picker: a swatch in each band's colour, its name and range. */
 .ed-colours{display:flex;flex-wrap:wrap;align-items:center;gap:var(--s-1) var(--s-3)}
 .ed-col{display:inline-flex;align-items:center;gap:var(--s-1);white-space:nowrap}
-.ed-col-swatch{display:inline-block;width:10px;height:10px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--line)}
+.ed-col-swatch{display:inline-block;background:var(--swatch);width:10px;height:10px;border-radius:2px;box-shadow:inset 0 0 0 1px var(--line)}
 /* The keymap under the editor's waveform (editor.js, keymapOf): groups of key + label, wrapping; the pending prefixes and grid mode tint it. */
 .ed-keymap{display:flex;flex-wrap:wrap;gap:var(--s-1) var(--s-4);padding-left:var(--s-2);font-size:var(--fs-xs);color:var(--text-3)}
 .ed-km-title{color:var(--text-2);font-weight:600}

@@ -13,8 +13,13 @@
 //! are no push events. The switch is observed through the `Loaded` poll as
 //! `content_hash` changing to the preloaded hash (`Loaded` always describes the track
 //! currently audible). `ClearPreload` cancels a pending preload.
+//!
+//! **Recordings:** `LoadRecording` loads a recording as one item (ADR-065 §2): the source
+//! joins its parts gaplessly, reports position and duration over the whole of it and
+//! `Finished` only after its last part. While one is loaded `Loaded` names it in
+//! `recording` (`content_hash` is `None`), and the source keeps its own preload slot.
 
-use music_primitives::ContentHash;
+use music_primitives::{ContentHash, RecordingId};
 pub use playback_primitives::{AudioOutputConfig, AudioSinkInfo, Click, OutputHealth, PositionMs};
 
 /// Commands sent FROM the queue manager TO a stream source.
@@ -33,6 +38,11 @@ pub enum StreamCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         click: Option<Click>,
     },
+    /// Load the recording `recording` as one continuous item, paused at its start
+    /// (ADR-065 §2). A source that cannot play it (not stored, gone, a part of
+    /// unknown length) answers `Error` with why. File playback sources only; an
+    /// older source answers "invalid command".
+    LoadRecording { recording: RecordingId },
     /// Preload the track that follows the current one so the source can switch
     /// to it gaplessly. Replaces any existing preload. File playback sources only.
     Preload { content_hash: ContentHash },
@@ -124,6 +134,10 @@ pub struct StreamTrackInfo {
     /// Absent in JSON from older sources; defaults to None.
     #[serde(default)]
     pub preloaded: Option<ContentHash>,
+    /// The recording that is audible, when one is (then `content_hash` is `None`).
+    /// Absent in JSON from older sources and for a track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<RecordingId>,
 }
 
 /// The playback state of what is currently loaded.
@@ -336,7 +350,53 @@ mod tests {
             position_ms: Some(1),
             duration_ms: Some(2),
             preloaded,
+            recording: None,
         }
+    }
+
+    const RECORDING: &str = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+
+    #[test]
+    fn load_recording_round_trips() {
+        let cmd = StreamCommand::LoadRecording {
+            recording: RECORDING.parse().unwrap(),
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(
+            json,
+            format!(r#"{{"cmd":"load_recording","recording":"{RECORDING}"}}"#)
+        );
+        assert_eq!(serde_json::from_str::<StreamCommand>(&json).unwrap(), cmd);
+    }
+
+    /// Golden: what a source says of a track is byte for byte what it said
+    /// before recordings could play.
+    #[test]
+    fn a_track_info_has_no_recording_on_the_wire() {
+        let json = serde_json::to_string(&sample_info(None)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"state":"playing","content_hash":"abc123","title":null,"artist":null,"album":null,"position_ms":1,"duration_ms":2,"preloaded":null}"#
+        );
+    }
+
+    #[test]
+    fn a_recording_info_names_the_recording_and_no_hash() {
+        let info = StreamTrackInfo {
+            content_hash: None,
+            recording: Some(RECORDING.parse().unwrap()),
+            ..sample_info(None)
+        };
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(
+            json.contains(&format!(r#""recording":"{RECORDING}""#)),
+            "{json}"
+        );
+        assert!(json.contains(r#""content_hash":null"#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<StreamTrackInfo>(&json).unwrap(),
+            info
+        );
     }
 
     #[test]
@@ -527,6 +587,7 @@ mod tests {
             position_ms: Some(30_000),
             duration_ms: Some(180_000),
             preloaded: None,
+            recording: None,
         };
         let expected = StreamTrackInfo {
             state: StreamPlaybackState::Finished,
@@ -537,6 +598,7 @@ mod tests {
             position_ms: Some(30_000),
             duration_ms: Some(180_000),
             preloaded: None,
+            recording: None,
         };
         assert_eq!(track, expected);
     }

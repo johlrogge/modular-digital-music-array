@@ -170,12 +170,12 @@ fn human_line(event: &PlaybackEvent, library: Option<&LibraryBackend>) -> Option
         PlaybackEvent::TrackPaused { hash, .. } => format!(
             "{} {}",
             "⏸ paused".yellow().bold(),
-            hash.as_str().bright_black()
+            hash.to_string().bright_black()
         ),
         PlaybackEvent::TrackResumed { hash, .. } => format!(
             "{} {}",
             "▶ resumed".green().bold(),
-            hash.as_str().bright_black()
+            hash.to_string().bright_black()
         ),
         PlaybackEvent::QueueChanged { length } => format!(
             "{} {} track(s)",
@@ -206,7 +206,7 @@ fn human_line(event: &PlaybackEvent, library: Option<&LibraryBackend>) -> Option
         PlaybackEvent::PreviewStarted { hash, back_to, .. } => format!(
             "{} {} {}",
             "◐ preview".magenta().bold(),
-            hash.as_str().bright_black(),
+            hash.to_string().bright_black(),
             match back_to {
                 Some(held) => format!("(back to {})", held.as_str()),
                 None => "(back stops)".to_string(),
@@ -216,7 +216,7 @@ fn human_line(event: &PlaybackEvent, library: Option<&LibraryBackend>) -> Option
         PlaybackEvent::PreviewEnded { hash, resumed, .. } => format!(
             "{} {} {}",
             "◑ preview ended".magenta().bold(),
-            hash.as_str().bright_black(),
+            hash.to_string().bright_black(),
             match resumed {
                 Some(held) => format!("(back to {})", held.as_str()),
                 None => "(stopped)".to_string(),
@@ -232,11 +232,38 @@ mod tests {
     use super::{deck_prefix, human_line, subscribe, TopicArg};
     use crate::test_support::{failure_text, local_ctx, run_arg};
     use event_protocol::PlaybackEvent;
-    use mdma_client::{ContentHash, Deck};
+    use mdma_client::{ContentHash, Deck, PlayRef};
+
+    fn audible() -> PlayRef {
+        PlayRef::Track(
+            ContentHash::new(format!("sha256:{}", "a".repeat(64)))
+                .try_into()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_recording_held_as_a_listen_is_named_by_its_id() {
+        let recording = PlayRef::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let line = human_line(
+            &PlaybackEvent::PreviewStarted {
+                hash: recording,
+                back_to: Some(ContentHash::new("sha256:held")),
+                deck: Deck::A,
+            },
+            None,
+        )
+        .unwrap();
+        let line = crate::test_support::strip_ansi(&line);
+        assert!(
+            line.contains("recording:1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9 (back to sha256:held)"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn human_output_names_the_deck_of_deck_events_only() {
-        let hash = ContentHash::new("sha256:aaaa");
+        let hash = audible();
         assert_eq!(
             deck_prefix(&PlaybackEvent::TrackPaused {
                 hash,
@@ -249,7 +276,7 @@ mod tests {
 
     #[test]
     fn human_output_hides_position_updates_and_shows_the_rest() {
-        let hash = ContentHash::new("sha256:aaaa");
+        let hash = audible();
         assert_eq!(
             human_line(
                 &PlaybackEvent::PositionUpdate {

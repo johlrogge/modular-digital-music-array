@@ -6,7 +6,7 @@
 // `{ mutations: "recorded" }`, a MutationObserver is told of the changes under the node it observes
 // instead, as a browser does (in a microtask after the change): a child added or removed, an
 // attribute set or removed, a text's data. A style property set is not one (it is no attribute here).
-import { FakeDocument, FakeElement, FakeStyle, FakeText } from "./ui/dom.ts";
+import { FakeDocument, FakeElement, type FakeObserver, FakeStyle, FakeText } from "./ui/dom.ts";
 
 /** utsikt's custom properties, plus the plain ones (`opacity`, `transform`) the DOM-world rows write. */
 class PageStyle extends FakeStyle {
@@ -114,7 +114,7 @@ export class El extends FakeElement {
   get tagName(): string {
     return this.tag.toUpperCase();
   }
-  /** As in a browser, the class attribute (art.js sets a mosaic cell's this way). */
+  /** As in a browser, the class attribute (art.js's DOM sleeve, gone since #262 S5.6, set a mosaic cell's this way). */
   get className(): string {
     return this.getAttribute("class") ?? "";
   }
@@ -183,7 +183,7 @@ export class El extends FakeElement {
   #changed(): void {
     (this.doc as Browser).changed(this);
   }
-  /** As in a browser, the value is kept as text (core.js h() sets numbers). */
+  /** As in a browser, the value is kept as text (host.js h() sets numbers). */
   override setAttribute(name: string, value: string): void {
     super.setAttribute(name, String(value));
     this.#changed();
@@ -234,10 +234,6 @@ export class El extends FakeElement {
   remove(): void {
     this.parent?.removeChild(this);
   }
-  removeEventListener(type: string, listener: (event: Event) => void): void {
-    const at = this.listeners.findIndex((l) => l.type === type && l.listener === listener);
-    if (at >= 0) this.listeners.splice(at, 1);
-  }
   hasAttribute(name: string): boolean {
     return this.getAttribute(name) !== null;
   }
@@ -274,10 +270,39 @@ export class Browser extends FakeDocument {
   /** The root element: its font size is a browser's default, 16px, unless a test says otherwise (a larger text size). */
   readonly documentElement: El = Object.assign(new El(this, "html"), { computedStyle: { display: "block", visibility: "visible", fontSize: "16px" } });
   /** What the page asked requestAnimationFrame for; utsikt's own `frame` and `tick` (autoscroll) are dom.ts's. */
-  readonly animations: (() => void)[] = [];
+  readonly animations: ((t: number) => void)[] = [];
   readonly watchers = new Set<() => void>();
   /** The observers told of changes as they happen (`{ mutations: "recorded" }`): each node it watches, and what to tell. */
   readonly recorders = new Set<{ target: FakeElement; changed: (node: FakeElement) => void }>();
+  /**
+   * Every renderer's resize observer that watches a node, not only the last one made (utsikt's `resizer`): a page
+   * of roots has many. One that watches none (its root stopped) is let go until it observes again.
+   */
+  readonly #resizers = new Set<FakeObserver<unknown>>();
+  constructor() {
+    super();
+    const make = this.observers.resize;
+    this.observers.resize = (seen) => {
+      make(seen);
+      const made = this.resizer! as FakeObserver<unknown>;
+      return {
+        observe: (node) => (made.observe(node), void this.#resizers.add(made)),
+        unobserve: (node) => {
+          made.unobserve(node);
+          if (!made.nodes.length) this.#resizers.delete(made);
+        },
+      };
+    };
+  }
+  /** How many resize observers watch a node now. */
+  get watching(): number {
+    return this.#resizers.size;
+  }
+  /** What a browser does after a draw: every observer tells what changed. */
+  override deliver(): void {
+    for (const r of this.#resizers) r.deliver();
+    this.intersector?.deliver();
+  }
   /** `node` changed (a child, an attribute or a text of it): every recorder watching a node that holds it is told. */
   changed(node: FakeElement): void {
     for (const r of this.recorders) if (r.target.contains(node)) r.changed(node);
@@ -310,7 +335,8 @@ export class Browser extends FakeDocument {
   }
   /** Runs the animation frames asked for until now: one frame of the page's. */
   step(): void {
-    this.animations.splice(0).forEach((f) => f());
+    const t = performance.now(); // as a browser, the frame's time: the page's clock
+    this.animations.splice(0).forEach((f) => f(t));
   }
   /** Tells the page watchers that the page changed, then runs the frames. */
   mutated(): void {
@@ -376,13 +402,16 @@ function inherited(e: El, name: string): string {
   return "";
 }
 
+/** The page's `Node`, as `install` gives it: `instanceof Node` holds for the fake's elements and texts. */
+export const FakeNodeClass = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
+
 /** Makes `doc` the page's document, with the window, frames, timers (never run) and watchers it needs. */
 export function install(doc: Browser, opts: { mutations?: "told" | "recorded" } = {}): void {
   const g = globalThis as Record<string, unknown>;
   g.document = doc;
-  g.Node = { [Symbol.hasInstance]: (x: unknown) => x instanceof FakeElement || x instanceof FakeText };
+  g.Node = FakeNodeClass;
   g.window = { scrollY: 0, innerHeight: 800, scrollTo() {}, scrollBy() {}, addEventListener() {}, removeEventListener() {} };
-  g.requestAnimationFrame = (f: () => void) => doc.animations.push(f);
+  g.requestAnimationFrame = (f: (t: number) => void) => doc.animations.push(f);
   g.cancelAnimationFrame = () => {};
   g.getComputedStyle = (e: El) => Object.assign(Object.create(e.computedStyle), { getPropertyValue: (name: string) => inherited(e, name) });
   g.setTimeout = () => 0;

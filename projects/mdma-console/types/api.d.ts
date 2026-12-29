@@ -79,13 +79,36 @@ export interface ApiWaveformRequest {
   status: "queued" | "complete";
 }
 
-/** One cue of GET /api/tracks/{hash}/timeline (timeline.rs ApiCue). Hot cues have a pad `index` counted from 0 (0 = A). */
+/**
+ * One cue of GET /api/tracks/{hash}/timeline and of a cue edit's answer (timeline.rs ApiCue). Hot cues have a pad `index`
+ * counted from 0 (0 = A). A loop always has `end_ms` (where it ends, after `at_ms`); a loop with an `index` is a hot loop in
+ * that pad, one without is a memory loop (rekordbox's imported loops among them). Point cues have no `end_ms`.
+ */
 export interface ApiCue {
   at_ms: number;
   kind: "memory" | "hot" | "loop";
   label: string | null;
   index: number | null;
+  end_ms?: number;
 }
+
+/**
+ * The body of POST /api/tracks/{hash}/cue (grid.rs; editorLogic editRequest). `at_ms` is where the cue goes (the node takes the
+ * nearest beat); with `to_ms` a memory or hot op saves a loop from `at_ms` to `to_ms` instead of a point cue (refused 422
+ * `{error, reason: "empty_loop"}` when both are on one beat). `seen` echoes the cues shown (409 `cue_changed` when they no longer are).
+ */
+export type ApiCueEdit =
+  | { op: "memory"; at_ms: number; to_ms?: number; seen: ApiCue[] }
+  | { op: "hot"; slot: number; at_ms: number; to_ms?: number; seen: ApiCue[] }
+  | { op: "delete"; target: "beat" | "memory" | { hot: number }; at_ms: number; seen: ApiCue[] }
+  /** Make the cues that show yours (422 `nothing_to_adopt` or `no_grid`), or go back to rekordbox's (422 `not_adopted`); #250 C4. */
+  | { op: "adopt" | "revert"; seen: ApiCue[] };
+
+/**
+ * Whose the cues that show are (#250 C4): the import's, or the user's; `from` and `at` when the user's were adopted from
+ * rekordbox (`at_ms`: when, in ms since the Unix epoch). Every timeline, `/grid` and `/cue` reply carries it.
+ */
+export type ApiCueOwner = { by: "imported" } | { by: "user"; from?: "rekordbox"; at_ms?: number };
 
 /** Where a beat grid came from (timeline.rs ApiGridSource). */
 export type ApiGridSource = "rekordbox_stick" | "rekordbox_xml" | "unknown";
@@ -121,12 +144,27 @@ export interface ApiTimeline {
   duration_ms: number | null;
   cues: ApiCue[];
   grid: ApiGrid | null;
+  /** Whose the cues are; absent from a node before #250 C4. */
+  cue_owner?: ApiCueOwner;
 }
 
-/** GET /api/player (player.rs). `output` is null when the node cannot say. */
+/**
+ * What is audible (playback_primitives PlayRef, ADR-065 §4): a track is its bare full hash, a
+ * recording `{ recording: "<uuid>" }`. The console keys both with logic.js `itemKey`.
+ */
+export type PlayRef = string | { recording: string };
+
+/**
+ * GET /api/player (player.rs). `output` is null when the node cannot say. The store keeps `now` as
+ * its `itemKey` (a string) and the raw value as `ref`.
+ */
 export interface ApiPlayer {
   state: "idle" | "playing" | "paused";
-  now: string | null;
+  now: PlayRef | null;
+  /** The recordings row (as GET /api/recordings has it) while a recording is audible, else null. */
+  recording?: ApiRecording | null;
+  /** While a recording is audible and the node could not read its row (`recording` null): the library's words. Else null. */
+  recording_error?: string | null;
   queue: string[];
   output: "absent" | "starting" | "running" | "stalled" | null;
   /** The node renders silence (ADR-064); null from a node that cannot say. Absent from old consoles' fakes. */
@@ -134,6 +172,9 @@ export interface ApiPlayer {
   /** True while the browser has lost the node (set by the console, not the server). */
   offline?: boolean;
 }
+
+/** The player as core.js keeps it (store.player): `now` as its itemKey, the node's raw value as `ref`. */
+export type StorePlayer = Omit<ApiPlayer, "now"> & { now: string | null; ref?: PlayRef | null };
 
 /** An inbox file of GET /api/inbox (system.rs InboxFileView). */
 export interface InboxFileView {
@@ -334,6 +375,8 @@ export interface RecordingRow {
  * GET /api/recordings and GET /api/recordings/bin, and the answer of the writes below.
  */
 export type ApiRecording = RecordingRow & {
+  /** What the user calls it, by the CLI's and the TUI's rule (recordings_view recording_name): its title, else its date, else the start of its id. */
+  name: string;
   /** "/covers/<hex>" when the recording states a cover, else null. */
   cover_url: string | null;
 };
@@ -343,9 +386,10 @@ export type ApiRecording = RecordingRow & {
  * is a Range-served take (GET /api/recordings/:id/parts/:n). 404 when the audio is not on the node.
  */
 export interface ListenAnswer {
-  parts: { url: string; duration_ms: number | null }[];
-  /** The sum of the parts; null unless every one is known. */
-  duration_ms: number | null;
+  /** Every length is known: a recording with a part of unknown length is a 404 (RecordingInfo::playable). */
+  parts: { url: string; duration_ms: number }[];
+  /** The sum of the parts. */
+  duration_ms: number;
 }
 
 /**

@@ -8,8 +8,8 @@
 //! is started. Every failure is logged and leaves the beacon exactly as it
 //! was without this feature.
 //!
-//! Hard rules: only the root partition is ever mounted (never music, var or
-//! metadata), always `ro,noload`, nothing is written under the mount, the
+//! Hard rules: only the root partition is ever mounted (never var or a data
+//! partition), always `ro,noload`, nothing is written under the mount, the
 //! mount is always undone, and neither the file contents nor the psk reach the
 //! log.
 
@@ -304,7 +304,7 @@ pub(crate) struct CmdOutput {
 }
 
 impl CmdOutput {
-    fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         self.code == Some(0)
     }
 }
@@ -662,19 +662,21 @@ mod tests {
                 label: "gpt".to_string(),
                 partitions: parts,
             },
+            identity: None,
         }
     }
 
     #[rstest]
     #[case::none(vec![], RootCandidate::None)]
     #[case::blank_drive(
-        vec![ScannedDrive { device: "/dev/nvme0n1".into(), table: OnDiskTable::NoTable }],
+        vec![ScannedDrive { device: "/dev/nvme0n1".into(), table: OnDiskTable::NoTable, identity: None }],
         RootCandidate::None
     )]
     #[case::signature_only(
         vec![ScannedDrive {
             device: "/dev/nvme0n1".into(),
             table: OnDiskTable::Unrecognised { signature: "ext4".into() },
+            identity: None,
         }],
         RootCandidate::None
     )]
@@ -685,6 +687,7 @@ mod tests {
                 label: "dos".into(),
                 partitions: vec![part("/dev/nvme0n1p1", Some("root"))],
             },
+            identity: None,
         }],
         RootCandidate::None
     )]

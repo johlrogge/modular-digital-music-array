@@ -1,0 +1,69 @@
+# MDMA's node profile (ADR-071): what the beacon installs on an MDMA node.
+# The format is documented in components/node_profile/src/lib.rs. A test in the beacon
+# (stage5_configure.rs) keeps the default provisioning equal to what it was before profiles.
+
+# Installed on every MDMA node.
+packages = [
+    "mdma-acid",
+    "mdma-admin",
+    "mdma-audio",
+    "mdma-console",
+    "mdma-gateway",
+    "mdma-library",
+    "mdma-playback",
+]
+
+# Enabled on every MDMA node. pipewire's service dir comes from mdma-audio; acpid comes with
+# mdma-admin's depends and mdma-klog is shipped by mdma-admin.
+services = [
+    "pipewire",
+    "acpid",
+    "mdma-acid",
+    "mdma-admin",
+    "mdma-audio",
+    "mdma-console",
+    "mdma-gateway",
+    "mdma-klog",
+    "mdma-library",
+    "mdma-playback",
+]
+
+# Written as /etc/xbps.d/10-mdma.conf.
+repository = "https://johlrogge.github.io/modular-digital-music-array/aarch64"
+
+# Offered in the provisioning form. The plugins (tags="mdma-plugin") can also be installed
+# later from the console's Updates page.
+[[optional_package]]
+name = "mdma-bandcamp"
+checked = true
+services = ["mdma-bandcamp"]
+
+[[optional_package]]
+name = "mdma-usb"
+services = ["mdma-usb"]
+
+[[optional_package]]
+name = "mdma-share"
+services = ["mdma-share"]
+
+[[optional_package]]
+name = "mdma-capture"
+services = ["mdma-capture"]
+
+[[user]]
+name = "mdma"
+groups = ["wheel", "audio", "video"]
+shell = "/bin/bash"
+
+# Data partitions, after the beacon's own boot, root and var. The fixed ones come in this order,
+# the rest partition last: on the first drive, or alone on a second drive more than two thirds
+# the size of the first. A drive that already has them is never repartitioned or reformatted.
+[[partition]]
+label = "metadata"
+mount = "/metadata"
+fixed_gb = 12
+
+[[partition]]
+label = "music"
+mount = "/music"
+rest = { min_gb = 200 }

@@ -1,4 +1,4 @@
-use media_protocol::ContentHash;
+use media_protocol::{ContentHash, RecordingId};
 use nng_transport::{ExchangeError, ReqSlot};
 use playback_primitives::PositionMs;
 use std::time::Duration;
@@ -114,6 +114,12 @@ impl StreamClient {
         })
     }
 
+    /// Load `recording` as one item, paused at its start (ADR-065 §2). A
+    /// recording the source cannot play is its refusal, in its own words.
+    pub fn load_recording(&self, recording: RecordingId) -> Result<(), ServerError> {
+        self.expect_ok(&StreamCommand::LoadRecording { recording })
+    }
+
     pub fn preload(&self, content_hash: ContentHash) -> Result<(), ServerError> {
         self.expect_ok(&StreamCommand::Preload { content_hash })
     }
@@ -180,10 +186,19 @@ impl StreamClient {
     }
 }
 
+/// A request the source did not take is `Unreachable`; one it took and did
+/// not answer is `NoAnswer`: what it did is unknown.
 fn unreachable(address: &str, cause: ExchangeError) -> ServerError {
-    ServerError::Unreachable {
-        address: address.to_string(),
-        cause: cause.to_string(),
+    let (address, cause_text) = (address.to_string(), cause.to_string());
+    match cause {
+        ExchangeError::Send(_) => ServerError::Unreachable {
+            address,
+            cause: cause_text,
+        },
+        ExchangeError::Recv(_) => ServerError::NoAnswer {
+            address,
+            cause: cause_text,
+        },
     }
 }
 
@@ -274,6 +289,28 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains(&addr), "{text}");
         assert!(text.contains("is mdma-audio running?"), "{text}");
+    }
+
+    /// It takes the load and never answers: what it did is unknown, so it is
+    /// no answer, not a source that never got the request.
+    #[test]
+    fn a_load_the_source_takes_and_never_answers_is_no_answer() {
+        let addr = unique_addr();
+        let source = nng::Socket::new(nng::Protocol::Rep0).unwrap();
+        source.listen(&addr).unwrap();
+        let client =
+            StreamClient::with_timeouts(&addr, Duration::from_secs(5), Duration::from_millis(50))
+                .expect("connect");
+
+        let error = client
+            .load(ContentHash::new(format!("sha256:{:0<64}", "ab")))
+            .expect_err("the source never answers");
+
+        let taken = source.recv().expect("the source took the load");
+        let command: StreamCommand = serde_json::from_slice(&taken).unwrap();
+        assert!(matches!(command, StreamCommand::Load { .. }), "{command:?}");
+        assert!(matches!(error, ServerError::NoAnswer { .. }), "{error}");
+        assert!(error.to_string().contains(&addr), "{error}");
     }
 
     #[test]

@@ -31,7 +31,7 @@
 // (either pane) previews its track; a click on the previewing row pauses or resumes it; Back, B or
 // the toast's Back action ends it. What a preview holds and goes back to is the node's (ADR-031),
 // and so is which track is the preview: every row of it shows as previewing. The preview deck under
-// the panes holds its timeline (timeline.js): seek, cues, bar lines and beat steps.
+// the panes holds its timeline (timeline.ts): seek, cues, bar lines and beat steps.
 //
 // Both panes are roots of the track list model (#274 S4.2, S4.3): rowPane.ts narrowedRows, owned by
 // workbenchRows.ts, whose adds, removes, moves and cursor moves reach `playlist` here (WorkbenchWorld).
@@ -46,7 +46,7 @@ import { exclusive } from "./flow.js";
 import { pageWorld } from "./pageFrames.js";
 import { classed, domPart, mountPage, mountRoot } from "./pageRoots.js";
 import { fixedPart } from "./pageHead.js";
-import { barView, deckHeadViews, frameInitial, frameUpdate, libHeadViews, noteViews, plHeadView, wbHeadViews } from "./workbenchFrame.js";
+import { barView, deckHeadViews, deckInitial, deckUpdate, frameInitial, frameUpdate, libHeadViews, noteViews, plHeadView, wbHeadViews } from "./workbenchFrame.js";
 import { narrowedRows } from "./rowPane.js";
 import { LIB_KIND, PL_KIND, libraryMount, playlistMount } from "./workbenchRows.js";
 import { WORKBENCH_LIB_KEY, filtersOf, matchRelative } from "./narrow.js";
@@ -55,7 +55,7 @@ import { NO_MUSIC, NONE } from "./collections.js";
 import { conflictCurrent, failure } from "./errors.js";
 import { lifetime } from "./poll.js";
 import { load, notes, rowsOf } from "./playlist.js";
-import { stopTimeline, timeline } from "./timeline.js";
+import { deckTimeline } from "./timeline.js";
 
 const LIB_KEY = WORKBENCH_LIB_KEY;
 const PL_KEY = "workbench-pl";
@@ -63,30 +63,30 @@ const quoted = (t) => "“" + trackTitle(t) + "”";
 
 /**
  * The preview deck: under the panes, kept in view at the bottom above the player bar, it says what is
- * being previewed and holds its timeline (timeline.js). It shows whatever the node previews, also a track
+ * being previewed and holds its timeline (timeline.ts). It shows whatever the node previews, also a track
  * whose rows narrowing hides, and is hidden while nothing is. It is painted on every player and tracks
- * event, but the timeline is drawn again only when it is out of date (timeline.js timeline). While the deck shows, the
+ * event, but the timeline is loaded again only when it is out of date (timeline.ts deckTimeline). While the deck shows, the
  * page keeps a focused row clear of it (scroll-padding-bottom, from the deck's height). A part of the page
- * (the section is its host, so it sticks within the frame); its stop is the page's. Its head is a root; its
- * timeline is DOM in a host of its own (timeline.js), so no root draws the section, and its height is watched
- * by hand until the timeline is a root (it waits for utsikt's `select`, for the profile picker; log, S5.9).
+ * (the section is its host, so it sticks within the frame); its stop is the page's. Its head is a root, which watches
+ * the deck's height; the timeline is a stack of roots in a host of its own (timeline.ts).
  */
 const previewDeck = classed("wb-deck", (el) => {
   const world = pageWorld();
-  /** @type {import("./pageRoots.ts").Root<{ type: "said"; said: string }>} */
+  const html = document.documentElement;
+  /** @type {import("./pageRoots.ts").Root<import("./workbenchFrame.ts").DeckAction>} */
   let head;
-  /** @type {any} */
-  let slot = null;
+  /** @type {ReturnType<typeof deckTimeline>} */
+  let tl;
   const stopParts = mountPage(el, [
     (host) => {
-      head = mountRoot(host, { init: { state: "", effects: [] }, update: (_s, a) => ({ state: a.said, effects: [] }), view: deckHeadViews }, world, () => {});
+      head = mountRoot(host, { init: { state: deckInitial, effects: [] }, update: deckUpdate, view: deckHeadViews }, world, (e) => html.style.setProperty("--wb-deck-h", e.px + "px"));
       return head.stop;
     },
-    (host) => void (slot = host),
+    (host) => {
+      tl = deckTimeline(host, world);
+      return tl.stop; // its clock and its strip, at once
+    },
   ], world.doc);
-  const html = document.documentElement;
-  const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => html.style.setProperty("--wb-deck-h", el.offsetHeight + "px"));
-  if (ro) ro.observe(el);
   let shown = null; // the hash previewed when last painted
   const previewed = () => (store.player.preview ? store.player.now : null);
   const paint = () => {
@@ -95,26 +95,16 @@ const previewDeck = classed("wb-deck", (el) => {
       shown = now;
       el.hidden = !now;
       html.classList.toggle("wb-decked", !!now);
-      if (!now) {
-        stopTimeline(slot);
-        slot.replaceChildren(); // no timeline left for the preview keys to find
-      }
     }
-    if (!now) return;
-    const t = store.tracks.get(now) || placeholderTrack(now); // the catalogue may not be loaded yet
-    const said = "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "");
-    head.dispatch({ type: "said", said });
-    // Drawn again only for another track, a spectrum the track has got since (a reload of the catalogue), or a fetch
-    // that failed; otherwise it stays as drawn, its playhead on player.js's clock.
-    timeline(slot, t);
+    const t = now ? store.tracks.get(now) || placeholderTrack(now) : null; // the catalogue may not be loaded yet
+    if (t) head.dispatch({ type: "said", said: "Previewing " + quoted(t) + (t.artist ? " · " + t.artist : "") });
+    tl.show(t);
   };
   const offs = [on("player", paint), on("tracks", paint)];
   paint();
   return () => {
     offs.forEach((off) => off());
-    stopTimeline(slot); // its clock and its strip, at once
     stopParts();
-    if (ro) ro.disconnect();
     html.classList.remove("wb-decked");
     html.style.removeProperty("--wb-deck-h");
   };

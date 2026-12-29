@@ -62,6 +62,12 @@ pub enum ValidationError {
     #[error("device path cannot be empty")]
     DevicePathEmpty,
 
+    #[error("not a whole NVMe disk such as /dev/nvme0n1: {0}")]
+    NotAnNvmeDisk(String),
+
+    #[error("not a drive fingerprint (16 hex digits): {0:?}")]
+    InvalidFingerprint(String),
+
     #[error("Drive too small: {0}")]
     DriveToSmall(String),
 
@@ -355,15 +361,14 @@ impl From<&str> for DevicePath {
 }
 
 // ============================================================================
-// Mount Point (validated enum)
+// Mount Point
 // ============================================================================
 
-/// Mount point path
-///
-/// All known mount points as enum variants for compile-time safety.
-/// Adding a new mount point requires explicitly deciding its filesystem type.
+pub use node_profile::{DataPartition, DataSize, PartitionLabel};
+
+/// The OS partitions: the beacon's own, the same on every node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MountPoint {
+pub enum OsMount {
     /// Boot partition (/boot) - FAT32, holds Pi firmware, kernel and cmdline.
     /// Mounted at /boot (as Void expects) so rpi-kernel/rpi-firmware packages
     /// write directly to it.
@@ -372,52 +377,66 @@ pub enum MountPoint {
     Root,
     /// Variable data (/var) - logs, journals
     Var,
-    /// Music library (/music) - Contains both FLAC library and CDJ export cache
-    Music,
-    /// ACID metadata (/metadata)
-    Metadata,
-    /// General cache (/cache) - Used by MDMA-303 satellite nodes
-    Cache,
+}
+
+impl OsMount {
+    /// Every OS partition, in the order they are laid out.
+    pub const ALL: [OsMount; 3] = [OsMount::Boot, OsMount::Root, OsMount::Var];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            OsMount::Boot => "/boot",
+            OsMount::Root => "/",
+            OsMount::Var => "/var",
+        }
+    }
+
+    /// The partition and filesystem label: the same on every node, so lsblk output is
+    /// recognizable.
+    pub fn label(&self) -> PartitionLabel {
+        let label = match self {
+            OsMount::Boot => "boot",
+            OsMount::Root => "root",
+            OsMount::Var => "var",
+        };
+        PartitionLabel::new(label).expect("an OS label is a valid partition label")
+    }
+
+    /// The labels no node profile may claim.
+    pub fn labels() -> Vec<PartitionLabel> {
+        Self::ALL.iter().map(OsMount::label).collect()
+    }
+
+    /// Whether `label` (a GPT partition name or a filesystem label) is one of the OS
+    /// partitions' labels. Every other label is data to protect, whoever declared it, on any
+    /// drive (ADR-007 §5 and §8, Joakim, Ludwig question 1115).
+    pub fn is_os_label(label: &str) -> bool {
+        Self::ALL.iter().any(|os| os.label().as_str() == label)
+    }
+}
+
+/// Where a partition is mounted: one of the beacon's OS partitions, or a data partition that
+/// the node profiles declare (ADR-071). The beacon names no data partition itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountPoint {
+    Os(OsMount),
+    /// User data: never touched wholesale by provisioning, mounted `nofail`.
+    Data(DataPartition),
 }
 
 impl MountPoint {
     /// Get the mount point as a string slice
-    pub const fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
-            MountPoint::Boot => "/boot",
-            MountPoint::Root => "/",
-            MountPoint::Var => "/var",
-            MountPoint::Music => "/music",
-            MountPoint::Metadata => "/metadata",
-            MountPoint::Cache => "/cache",
+            MountPoint::Os(os) => os.as_str(),
+            MountPoint::Data(data) => data.mount.as_str(),
         }
     }
 
     /// Whether this mount point holds user data (never to be touched wholesale
     /// by provisioning, and mounted `nofail`).
     pub const fn is_data(&self) -> bool {
-        matches!(
-            self,
-            MountPoint::Music | MountPoint::Metadata | MountPoint::Cache
-        )
-    }
-
-    /// Every mount point.
-    pub const ALL: [MountPoint; 6] = [
-        MountPoint::Boot,
-        MountPoint::Root,
-        MountPoint::Var,
-        MountPoint::Music,
-        MountPoint::Metadata,
-        MountPoint::Cache,
-    ];
-
-    /// Whether `label` is the partition/filesystem label of a data mount point
-    /// (music, metadata, cache). Derived from [`MountPoint::is_data`].
-    pub fn is_data_label(label: &str) -> bool {
-        Self::ALL
-            .iter()
-            .any(|m| m.is_data() && m.label().as_str() == label)
+        matches!(self, MountPoint::Data(_))
     }
 
     /// Get the mount point as a Path reference
@@ -425,39 +444,22 @@ impl MountPoint {
         std::path::Path::new(self.as_str())
     }
 
-    /// Get the filesystem type for this mount point
-    ///
-    /// All MDMA partitions use ext4.
-    ///
-    /// This method is exhaustive - adding a new MountPoint variant
-    /// will cause a compile error until filesystem_type is updated.
+    /// The filesystem type: FAT32 for boot, ext4 for all others.
     pub const fn filesystem_type(&self) -> FilesystemType {
         match self {
-            MountPoint::Boot => FilesystemType::Fat32,
-            MountPoint::Root
-            | MountPoint::Var
-            | MountPoint::Music
-            | MountPoint::Metadata
-            | MountPoint::Cache => FilesystemType::Ext4,
+            MountPoint::Os(OsMount::Boot) => FilesystemType::Fat32,
+            MountPoint::Os(OsMount::Root | OsMount::Var) | MountPoint::Data(_) => {
+                FilesystemType::Ext4
+            }
         }
     }
 
-    /// Get the partition label for this mount point
-    ///
-    /// Labels use kebab-case naming convention matching mount points.
-    ///
-    /// Labels are consistent across all MDMA hosts, making
-    /// lsblk output instantly recognizable.
+    /// The partition and filesystem label.
     pub fn label(&self) -> PartitionLabel {
-        let label = match self {
-            MountPoint::Boot => "boot",
-            MountPoint::Root => "root",
-            MountPoint::Var => "var",
-            MountPoint::Music => "music",
-            MountPoint::Metadata => "metadata",
-            MountPoint::Cache => "cache",
-        };
-        PartitionLabel::new(label)
+        match self {
+            MountPoint::Os(os) => os.label(),
+            MountPoint::Data(data) => data.label.clone(),
+        }
     }
 }
 
@@ -470,34 +472,6 @@ impl fmt::Display for MountPoint {
 impl AsRef<std::path::Path> for MountPoint {
     fn as_ref(&self) -> &std::path::Path {
         self.as_path()
-    }
-}
-
-// ============================================================================
-// Partition Label (static validated labels)
-// ============================================================================
-
-/// Partition label
-///
-/// A partition label. Inner field is private for consistency.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PartitionLabel(String);
-
-impl PartitionLabel {
-    /// Create a new partition label
-    pub fn new(label: impl Into<String>) -> Self {
-        PartitionLabel(label.into())
-    }
-
-    /// Get the label as a string slice
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for PartitionLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
     }
 }
 
@@ -541,7 +515,6 @@ impl fmt::Display for FilesystemType {
 pub enum UnitType {
     Mdma909,
     Mdma101,
-    Mdma303,
 }
 
 impl UnitType {
@@ -549,7 +522,6 @@ impl UnitType {
         match self {
             UnitType::Mdma909 => "mdma-909",
             UnitType::Mdma101 => "mdma-101",
-            UnitType::Mdma303 => "mdma-303",
         }
     }
 
@@ -572,7 +544,6 @@ impl std::str::FromStr for UnitType {
         match s {
             "mdma-909" => Ok(UnitType::Mdma909),
             "mdma-101" => Ok(UnitType::Mdma101),
-            "mdma-303" => Ok(UnitType::Mdma303),
             _ => Err(ValidationError::InvalidUnitType(s.to_owned())),
         }
     }
@@ -649,6 +620,109 @@ pub struct ProvisionConfig {
     pub existing_data: ExistingDataPolicy,
     /// What wifi the installed system gets.
     pub wifi: WifiSetup,
+    /// A drive the plan does not use, which the user confirmed to wipe on its own (typed
+    /// confirmation, bound to its fingerprint): its data would otherwise stop the run.
+    pub wipe_other: Option<OtherDriveWipe>,
+    /// With `WipeAll`: the fingerprint of the drives the user saw when confirming it. Stage 2
+    /// refuses a `WipeAll` without it, or when the drives no longer match it.
+    pub wipe_all_fingerprint: Option<DrivesFingerprint>,
+}
+
+/// The user's own confirmation to wipe a drive the plan does not use (Joakim, Ludwig question
+/// 1135). Built only by the route, after the typed confirmation; stage 2 re-reads the drive and
+/// refuses if its fingerprint changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherDriveWipe {
+    pub device: NvmeDisk,
+    /// The fingerprint of what the user saw on it, its identity included.
+    pub fingerprint: DrivesFingerprint,
+}
+
+/// A whole NVMe disk, `/dev/nvme<c>n<n>`: never a partition, never another kind of device.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NvmeDisk(DevicePath);
+
+impl NvmeDisk {
+    pub fn parse(path: &str) -> Result<Self, ValidationError> {
+        let device = DevicePath::new(path)?;
+        let name = path.strip_prefix("/dev/").unwrap_or_default();
+        if crate::block_devices::is_nvme_disk_name(name) {
+            Ok(NvmeDisk(device))
+        } else {
+            Err(ValidationError::NotAnNvmeDisk(path.to_string()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Display for NvmeDisk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The fingerprint of what drives hold, their identity included: 16 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DrivesFingerprint(String);
+
+impl DrivesFingerprint {
+    pub fn parse(text: &str) -> Result<Self, ValidationError> {
+        if text.len() == 16 && text.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) {
+            Ok(DrivesFingerprint(text.to_string()))
+        } else {
+            Err(ValidationError::InvalidFingerprint(text.to_string()))
+        }
+    }
+
+    pub(crate) fn of_hash(hash: u64) -> Self {
+        DrivesFingerprint(format!("{hash:016x}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DrivesFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Who a drive is, whatever path it has today: its namespace WWID and its controller serial
+/// from sysfs (`/sys/block/<disk>/wwid`, `/sys/block/<disk>/device/serial`). At least one is
+/// present; a drive with neither has no identity and is never fingerprinted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DriveIdentity {
+    wwid: Option<String>,
+    serial: Option<String>,
+}
+
+impl DriveIdentity {
+    /// From the two sysfs files' contents, trimmed; blank ones count as absent.
+    pub fn from_sysfs(wwid: Option<&str>, serial: Option<&str>) -> Option<Self> {
+        let clean = |s: Option<&str>| {
+            s.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (wwid, serial) = (clean(wwid), clean(serial));
+        (wwid.is_some() || serial.is_some()).then_some(DriveIdentity { wwid, serial })
+    }
+}
+
+impl fmt::Display for DriveIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.wwid, &self.serial) {
+            (Some(w), Some(s)) => write!(f, "wwid {w}, serial {s}"),
+            (Some(w), None) => write!(f, "wwid {w}"),
+            (None, Some(s)) => write!(f, "serial {s}"),
+            (None, None) => f.write_str("no identity"),
+        }
+    }
 }
 
 /// The wifi the installed system is given. Secrets stay out of `Debug`: the
@@ -671,7 +745,7 @@ pub enum WifiSetup {
 
 /// What provisioning may do with data already on the NVMe drive(s).
 ///
-/// Music and metadata are never lost by accident: only `WipeAll` touches them,
+/// The data partitions are never lost by accident: only `WipeAll` touches them,
 /// and it must be chosen and confirmed by the user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -680,9 +754,9 @@ pub enum ExistingDataPolicy {
     #[default]
     Preserve,
     /// Reformat the OS partitions (boot, root, var) for a fresh install.
-    /// Music and metadata partitions are never touched.
+    /// The data partitions are never touched.
     ReinstallOs,
-    /// Destroys ALL data on the target drive(s), music and metadata included,
+    /// Destroys ALL data on the target drive(s), data partitions included,
     /// and provisions a fresh layout. User-initiated only: the beacon route
     /// requires an explicit typed confirmation before it sets this.
     WipeAll,
@@ -691,6 +765,7 @@ pub enum ExistingDataPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node_profiles::mdma_data;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
 
@@ -867,12 +942,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case(MountPoint::Boot, "/boot", FilesystemType::Fat32, "boot")]
-    #[case(MountPoint::Root, "/", FilesystemType::Ext4, "root")]
-    #[case(MountPoint::Var, "/var", FilesystemType::Ext4, "var")]
-    #[case(MountPoint::Music, "/music", FilesystemType::Ext4, "music")]
-    #[case(MountPoint::Metadata, "/metadata", FilesystemType::Ext4, "metadata")]
-    #[case(MountPoint::Cache, "/cache", FilesystemType::Ext4, "cache")]
+    #[case(MountPoint::Os(OsMount::Boot), "/boot", FilesystemType::Fat32, "boot")]
+    #[case(MountPoint::Os(OsMount::Root), "/", FilesystemType::Ext4, "root")]
+    #[case(MountPoint::Os(OsMount::Var), "/var", FilesystemType::Ext4, "var")]
+    #[case(mdma_data("music"), "/music", FilesystemType::Ext4, "music")]
+    #[case(mdma_data("metadata"), "/metadata", FilesystemType::Ext4, "metadata")]
     fn mount_point(
         #[case] mp: MountPoint,
         #[case] expected_path: &str,
@@ -886,20 +960,38 @@ mod tests {
     }
 
     #[rstest]
-    #[case(MountPoint::Boot, false)]
-    #[case(MountPoint::Root, false)]
-    #[case(MountPoint::Var, false)]
-    #[case(MountPoint::Music, true)]
-    #[case(MountPoint::Metadata, true)]
-    #[case(MountPoint::Cache, true)]
+    #[case(MountPoint::Os(OsMount::Boot), false)]
+    #[case(MountPoint::Os(OsMount::Root), false)]
+    #[case(MountPoint::Os(OsMount::Var), false)]
+    #[case(mdma_data("music"), true)]
+    #[case(mdma_data("metadata"), true)]
     fn mount_point_is_data(#[case] mp: MountPoint, #[case] expected: bool) {
         assert_eq!(mp.is_data(), expected);
+    }
+
+    #[test]
+    fn the_os_labels_are_the_beacons_own() {
+        assert_eq!(
+            OsMount::labels()
+                .iter()
+                .map(|l| l.as_str())
+                .collect::<Vec<_>>(),
+            ["boot", "root", "var"]
+        );
+    }
+
+    /// The MDMA-303 layout is gone (Joakim, Ludwig question 986).
+    #[test]
+    fn the_303_unit_type_is_refused() {
+        assert_eq!(
+            "mdma-303".parse::<UnitType>(),
+            Err(ValidationError::InvalidUnitType("mdma-303".into()))
+        );
     }
 
     #[rstest]
     #[case(UnitType::Mdma909, "mdma-909")]
     #[case(UnitType::Mdma101, "mdma-101")]
-    #[case(UnitType::Mdma303, "mdma-303")]
     fn unit_type_display(#[case] unit: UnitType, #[case] expected: &str) {
         assert_eq!(unit.to_string(), expected);
         assert_eq!(unit.as_str(), expected);
@@ -907,7 +999,7 @@ mod tests {
 
     #[rstest]
     #[case(UnitType::Mdma909, true)]
-    #[case(UnitType::Mdma303, false)]
+    #[case(UnitType::Mdma101, false)]
     fn unit_type_requires_dual_nvme(#[case] unit: UnitType, #[case] expected: bool) {
         assert_eq!(unit.requires_dual_nvme(), expected);
     }

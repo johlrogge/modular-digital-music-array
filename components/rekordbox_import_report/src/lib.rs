@@ -332,6 +332,17 @@ pub enum GridVerdict {
     Differs,
     /// Rekordbox copies of the library track disagree: left as it is.
     Conflict,
+    /// The library's rekordbox grid is the stick's but for beat 1, a whole number of bars away:
+    /// bar 1 is the bar rekordbox's first beat sits in (#250), and the grid is re-read (written).
+    /// Its beats, and so the cues on them, stay.
+    BarOne,
+}
+
+impl GridVerdict {
+    /// Whether the re-read writes the stick's grid for a track in this case.
+    pub fn writes(self) -> bool {
+        matches!(self, Self::FinerPrecision | Self::New | Self::BarOne)
+    }
 }
 
 /// A grid as a row of the grids-only report shows it.
@@ -364,10 +375,33 @@ pub struct GridRow {
     pub cues_on_beat: usize,
     /// The largest distance, in ms, a cue on a beat moves when the grid is replaced.
     pub cue_shift_ms: i64,
+    /// How far the stick's beat numbering is from the shown grid's, when the import counts the
+    /// two the same grid (bar phase, ADR-059 §7; #250, bar phase (a)). Measured for
+    /// `FinerPrecision` and `Unchanged` rows alike, but only a `FinerPrecision` row is written:
+    /// there every user cue on a beat (`CueOnBeat`) moves by it. An `Unchanged` row writes
+    /// nothing, so nothing moves; its shift says the stick numbers the beats differently. None
+    /// when the grids are not the same or one is missing; zero when the numbering agrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beat_base_shift: Option<BeatBaseShift>,
+    /// The user's cues on beats (`CueOnBeat`) the library shows for the track: the ones a
+    /// written beat base shift moves. None when unknown: the library (or a gateway between)
+    /// predates the count, or the track could not be read. Never a guessed zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_cues_on_beat: Option<usize>,
     /// What else is worth knowing of the grid: copies of the track merged ("2 copies within
     /// 2 ms, kept #451"), a tempo the beats decided far from the stated one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// A beat base shift of a grids-only row: the beats every lattice index moves, and the bar they
+/// are counted in, so a reader can say whole bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeatBaseShift {
+    /// Beats later (earlier when negative) a cue on a beat would show.
+    pub beats: i64,
+    /// The beats in a bar of the grid.
+    pub beats_per_bar: u8,
 }
 
 /// How the files of a stick resolved.
@@ -730,6 +764,11 @@ pub struct FactTally {
     /// A dry run could not tell whether a retract would find its fact (a grid stored without
     /// a method, which may be another source's): see [`ChangeAction::RetractIfImported`].
     pub unknown_source: usize,
+    /// Of `unchanged`, the grids whose bar 1 is not rekordbox's and is left so, because the
+    /// library numbers their beats from another beat 0 and a re-read would move the cues on
+    /// them (#250, #304). Reports from before it have none.
+    #[serde(default)]
+    pub bar_one_late: usize,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1019,6 +1058,9 @@ pub enum ChangeWhy {
     /// The grid was the stick's at legacy precision: the exact grid replaces it (ADR-069). Not
     /// an edit in rekordbox.
     PrecisionUpgrade,
+    /// The library's rekordbox grid differed only in beat 1, by whole bars: bar 1 is re-read as
+    /// the bar rekordbox's first beat sits in (#250). Not an edit in rekordbox.
+    BarOne,
     /// `copies` rekordbox tracks of one library track state different grids (or, for a
     /// metadata field, different values of it).
     CopiesDisagree {
@@ -1077,6 +1119,19 @@ impl Change {
             Self::Grid { .. } => FactKind::BeatGrid,
             Self::Value { kind, .. } => *kind,
         }
+    }
+
+    /// The library track the change is for.
+    pub fn entity(&self) -> &str {
+        match self {
+            Self::Grid { entity, .. } | Self::Value { entity, .. } => entity,
+        }
+    }
+
+    /// Is this a library track's cues left alone because the user adopted them (#250 C4): its
+    /// cues, MDMA's kept? One per library track; what the count of them is made from.
+    pub fn keeps_adopted_cues(&self) -> bool {
+        self.kind() == FactKind::Cue && self.action() == ChangeAction::KeptMdma
     }
 }
 
@@ -1314,6 +1369,11 @@ mod tests {
                 user_grid: false,
                 cues_on_beat: 2,
                 cue_shift_ms: 3,
+                beat_base_shift: Some(BeatBaseShift {
+                    beats: -4,
+                    beats_per_bar: 4,
+                }),
+                user_cues_on_beat: Some(1),
                 note: None,
             }],
         }
@@ -1327,6 +1387,15 @@ mod tests {
         assert_eq!(back, report);
     }
 
+    /// Additive: a grid row from before the beat base shift decodes, with none.
+    #[test]
+    fn a_grid_row_from_before_the_beat_base_shift_still_decodes() {
+        let old = r#"{"track":{"who":"A - B","rekordbox_id":1,"location":""},"verdict":"unchanged","old":null,"new":null,
+            "drift_ms":null,"user_grid":false,"cues_on_beat":0,"cue_shift_ms":0}"#;
+        let row: GridRow = serde_json::from_str(old).expect("decodes");
+        assert_eq!((row.beat_base_shift, row.user_cues_on_beat), (None, None));
+    }
+
     /// Additive: tallies from before the metadata kind decode, with no metadata counted.
     #[test]
     fn tallies_from_before_the_metadata_kind_still_decode() {
@@ -1338,6 +1407,16 @@ mod tests {
         let tallies: FactTallies = serde_json::from_str(old).expect("decodes");
         assert_eq!(tallies.metadata, FactTally::default());
         assert_eq!(tallies.applied(), 1);
+    }
+
+    /// A tally written while it counted the tracks that kept MDMA's cues (`kept_adopted`, now
+    /// counted from the changes, #250 C4) still reads.
+    #[test]
+    fn a_tally_with_the_kept_adopted_count_still_decodes() {
+        let old = r#"{"applied":0,"unchanged":0,"kept_local":0,"kept_mdma_edit":0,"failed":0,
+            "unknown_source":0,"bar_one_late":0,"kept_adopted":2}"#;
+        let tally: FactTally = serde_json::from_str(old).expect("decodes");
+        assert_eq!(tally, FactTally::default());
     }
 
     #[test]
@@ -1774,6 +1853,7 @@ mod tests {
             ChangeWhy::EditedInMdma,
             ChangeWhy::VariableTempo,
             ChangeWhy::PrecisionUpgrade,
+            ChangeWhy::BarOne,
             ChangeWhy::CopiesDisagree { copies: 2 },
         ] {
             round_trips(&why);

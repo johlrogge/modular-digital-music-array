@@ -158,8 +158,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) transport: Option<mdma_client::TransportStatus>,
     /// What it answers `Seek` with: where the track is afterwards.
     pub(crate) seeked: Option<mdma_client::TransportStatus>,
-    /// The track it answers `EndPreview` with as audible afterwards.
-    pub(crate) resumed: Option<mdma_client::ContentHash>,
+    /// What it answers `EndPreview` with as audible afterwards.
+    pub(crate) resumed: Option<mdma_client::PlayRef>,
     /// The beat grid every track of the fake library has.
     pub(crate) grid: Option<library_ipc_client::BeatGridInfo>,
     /// How the fake library answers every request. When unset it answers `GetTrack`

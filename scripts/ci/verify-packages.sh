@@ -21,6 +21,8 @@
 #   - usr/bin/<pkgname> is an executable aarch64 ELF (every binary is named like its package),
 #     except a config-only package (template config_only=yes, e.g. mdma-share), which ships none
 #     and takes its version from the root Cargo.toml workspace version
+#   - every package ships its runit service files/<pkgname>/, except one with template
+#     no_service=yes (e.g. mdma-node-profile), which must ship none
 #   - run, log/run, finish, check, control/* are 0755; other files (and rootfs
 #     files) are 0755 iff the source has the x-bit, else 0644; etc/sudoers.d/* is 0440
 #     (and must pass visudo -cf where visudo exists); mdma-pkg refuses bad arguments (exit 2)
@@ -161,7 +163,14 @@ static_check() {
             fi
         done
     fi
-    [[ -f "$dir/files/$name/run" ]] || fail "files/$name/run missing (every package ships its service)"
+    # no_service: empty or yes; yes means the package ships no runit service of its own
+    [[ -z "$TPL_NO_SERVICE" || "$TPL_NO_SERVICE" = yes ]] ||
+        fail "no_service '$TPL_NO_SERVICE' must be empty or 'yes'"
+    if [[ "$TPL_NO_SERVICE" = yes ]]; then
+        [[ ! -e "$dir/files/$name" ]] || fail "no_service=yes but files/$name/ exists"
+    else
+        [[ -f "$dir/files/$name/run" ]] || fail "files/$name/run missing (every package ships its service, unless no_service=yes)"
+    fi
     while read -r d; do
         [[ -n "$d" ]] || continue
         if [[ ! -f "$dir/files/$d/run" ]]; then
@@ -479,6 +488,35 @@ for d in projects/*/console; do
     echo "[$pname] console extension"
     [[ -d "$SRCPKGS_DIR/$pname" ]] || fail "$d has no package: $SRCPKGS_DIR/$pname does not exist"
 done
+
+# The beacon refuses to provision without a node profile (ADR-071): it must depend on a package
+# that ships one in usr/share/beacon/profiles.d/. It reads the profile format of its own
+# version, so it depends on exactly that profile package's current version and revision as a
+# minimum: an older profile (one without [[partition]]) can never be paired with it.
+echo "[beacon] node profile"
+if srcpkg_load "$SRCPKGS_DIR/beacon"; then
+    profile_deps=()
+    for dep in $TPL_DEPENDS_RAW; do
+        d="${dep%%[<>=]*}"
+        if compgen -G "$SRCPKGS_DIR/$d/files/rootfs/usr/share/beacon/profiles.d/*.toml" >/dev/null; then
+            profile_deps+=("$dep")
+        fi
+    done
+    (( ${#profile_deps[@]} > 0 )) ||
+        fail "beacon depends on no package that ships usr/share/beacon/profiles.d/*.toml"
+    for dep in "${profile_deps[@]}"; do
+        d="${dep%%[<>=]*}"
+        if srcpkg_load "$SRCPKGS_DIR/$d"; then
+            want="$d>=${TPL_VERSION}_${TPL_REVISION}"
+            [[ "$dep" == "$want" ]] ||
+                fail "beacon depends on '$dep'; it must be '$want' (the profile package's version and revision)"
+        else
+            fail "cannot read the $d template"
+        fi
+    done
+else
+    fail "cannot read the beacon template"
+fi
 
 # Verify the freshly built packages and, when present, the indexed repository
 # copies (the published artifact).

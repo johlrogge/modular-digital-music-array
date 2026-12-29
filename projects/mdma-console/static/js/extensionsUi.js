@@ -5,18 +5,18 @@
 // The nav slot (navUi.ts) hooks in here: it subscribes with onExtensionsChange() and reads `extensions().list()`
 // (each entry's `contributes`, `parts.nav` and `host`), draws the entries and polls through the host's
 // createPoller, which stops when the extension is dropped.
-import { api, h } from "./core.js";
+import { api } from "./core.js";
 import { fill, icon } from "./dom.js";
 import { confirmDlg } from "./overlays.js";
 import { toast } from "./toast.js";
 import { route } from "./router.js";
 import { loadingNote, note } from "./listViews.js";
-import { mountPage, mountRoot } from "./pageRoots.js";
+import { emptyHost, mountPage, mountRoot } from "./pageRoots.js";
 import { headViews } from "./pageHead.js";
 import { pageWorld } from "./pageFrames.js";
 import { formatBytes, formatDuration } from "./format.js";
 import { createPoller, followJob, lifetime } from "./poll.js";
-import { createHost } from "./host.js";
+import { createHost, h } from "./host.js";
 import { browserImporter, createExtensions } from "./extensions.js";
 import { EXT_ROUTE, brokenLines, iconOr, mergeSettings, mountPanels as mountPanelsOf, pageChanged, pageOutcome, rawRest, refreshAfterInstall, runView } from "./extensionsLogic.js";
 
@@ -105,7 +105,7 @@ export function mountPanels(mount, container, ctx, life) {
     exts: () => reg.list(),
     subscribe: (fn) => reg.subscribe(fn),
     container,
-    makeSlot: (key) => h("div", { class: "ext-panel", "data-panel": key }),
+    makeSlot: (key) => emptyHost(document, { attrs: { class: "ext-panel", "data-panel": key } }),
     lifetime,
     ctx,
     life,

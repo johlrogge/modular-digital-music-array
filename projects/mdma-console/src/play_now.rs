@@ -9,7 +9,7 @@
 //! `QueueNow`, which playback runs atomically). Opening a row never plays anything.
 
 use crate::api::queue_entries;
-use media_protocol::{CanonicalHash, Command, ContentHash, QueuePlace};
+use media_protocol::{CanonicalHash, Command, PlayRef, QueuePlace};
 
 /// Proof that nothing is loaded. Only [`require_idle`] can make one.
 pub struct Idle(());
@@ -17,12 +17,12 @@ pub struct Idle(());
 /// Why the guard refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Busy {
-    /// This track is loaded (playing or paused).
-    Loaded(ContentHash),
+    /// This is loaded (playing or paused): a track, or a recording held as a listen.
+    Loaded(PlayRef),
 }
 
 /// `now` is the answer to `NowPlaying`: `Some` for playing and paused alike.
-pub fn require_idle(now: Option<ContentHash>) -> Result<Idle, Busy> {
+pub fn require_idle(now: Option<PlayRef>) -> Result<Idle, Busy> {
     match now {
         None => Ok(Idle(())),
         Some(hash) => Err(Busy::Loaded(hash)),
@@ -46,7 +46,7 @@ pub fn queue_insert_command(at: QueuePlace, hashes: &[CanonicalHash]) -> Command
 #[cfg(test)]
 mod tests {
     use super::*;
-    use media_protocol::Deck;
+    use media_protocol::{ContentHash, Deck};
 
     fn h(s: &str) -> ContentHash {
         ContentHash::new(s)
@@ -60,8 +60,16 @@ mod tests {
 
     #[test]
     fn a_loaded_track_is_busy() {
-        let err = require_idle(Some(h("sha256:a"))).err().expect("busy");
-        assert_eq!(err, Busy::Loaded(h("sha256:a")));
+        let loaded = PlayRef::Track(full('a'));
+        let err = require_idle(Some(loaded.clone())).err().expect("busy");
+        assert_eq!(err, Busy::Loaded(loaded));
+    }
+
+    #[test]
+    fn a_recording_held_as_a_listen_is_busy() {
+        let loaded = PlayRef::Recording("1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9".parse().unwrap());
+        let err = require_idle(Some(loaded.clone())).err().expect("busy");
+        assert_eq!(err, Busy::Loaded(loaded));
     }
 
     #[test]

@@ -931,13 +931,50 @@ mod tests {
             ..track("Two")
         });
         // The stick's own first downbeat, at the millisecond it gives it: what the XML would
-        // say of a first beat on the downbeat. The beat before it is remembered, not in the grid.
+        // say of a first beat on the downbeat. The beat before it is remembered, not in the grid,
+        // and bar 1 is the bar it sits in (#250): a bar before the downbeat.
         let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
             panic!("constant expected");
         };
         let grid = grid_from_constant(&constant);
-        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_656, 0));
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_656, -4));
         assert_eq!(constant.earlier_beat.map(|e| e.battito), Some(2));
+    }
+
+    /// Gloria (#250, Ludwig 1696): rekordbox's first beat at 461 ms on bar position 2, 130 BPM.
+    /// Through the whole reader, bar 1 starts about 0 ms, so the first phrase line is there;
+    /// beat 0 stays the first downbeat (1 846 ms).
+    #[test]
+    fn gloria_has_bar_one_at_about_zero() {
+        let beat_ms = 60_000.0 / 130.0;
+        let places = [
+            BeatInBar::One,
+            BeatInBar::Two,
+            BeatInBar::Three,
+            BeatInBar::Four,
+        ];
+        let beats = (0..400u32)
+            .map(|n| {
+                Beat::new(
+                    places[((n + 1) % 4) as usize],
+                    Bpm::from_centi(13_000),
+                    Millis::new((461.0 + f64::from(n) * beat_ms).round() as u32),
+                )
+            })
+            .collect();
+        let t = read_one(NewTrack {
+            grid: Grid::Beats(BeatGrid::new(beats)),
+            ..track("Gloria")
+        });
+        let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
+            panic!("constant expected");
+        };
+        let grid = grid_from_constant(&constant);
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_846, -4));
+        let lattice = grid.grid().expect("a lattice");
+        assert!(lattice.beat_one_ms().abs() <= 1, "{grid}");
+        let phrases = lattice.phrases(180_000, music_primitives::BarsPerPhrase::DEFAULT);
+        assert!(phrases[0] <= 1, "{phrases:?}");
     }
 
     fn constant(first_beat: u32, centi: u32, seconds: u32) -> NewTrack {
@@ -958,12 +995,14 @@ mod tests {
     fn a_constant_grid_from_a_later_bar_start_is_anchored_at_its_first_downbeat() {
         // 120 BPM from the bar start at 1 900 ms: the bar before it starts at -100 ms, so the
         // stick's first downbeat is 1 900 ms; the beats from 400 ms before it are not described.
+        // Bar 1 is the bar of the first beat the stick lists (#250): the one from -100 ms.
         let t = read_one(constant(1_900, 12_000, 5));
         let TempoKind::Constant(constant) = t.track.tempo.classify(None) else {
             panic!("constant expected");
         };
         let grid = grid_from_constant(&constant);
-        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_900, 0));
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (1_900, -4));
+        assert_eq!(constant.lattice.beat_one_ms(), -100);
     }
 
     proptest! {

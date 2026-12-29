@@ -196,30 +196,73 @@ impl BeatGrid {
         u32::try_from(at.max(0)).unwrap_or(u32::MAX)
     }
 
-    /// The number of the beat nearest to `ms` among the beats that are in the track (at or after
-    /// 0 ms): where a cue set at `ms` is placed, so its beat is never before the track.
+    /// The number of the beat nearest to `ms` among the beats that are in the track
+    /// ([`first_beat_in_track`](Self::first_beat_in_track) on): where a cue set at `ms` is
+    /// placed, so its beat is never before the track.
     pub fn nearest_beat_on_track(&self, ms: u64) -> i64 {
         self.nearest_beat_number(ms).max(self.first_beat_in_track())
     }
 
-    /// The number of the first beat of the lattice that is in the track (at or after 0 ms),
-    /// whichever side of beat 0 it is: negative when beats precede the anchor inside the track.
+    /// The number of the first beat of the lattice that is in the track, whichever side of beat
+    /// 0 it is (negative when beats precede the anchor inside the track). The one rule of what
+    /// is in the track (ADR-059 §1): a beat at or after 0 ms, or less than [`BEAT_TOLERANCE_NS`]
+    /// before it, which is the track's first beat within rekordbox's own rounding (Gloria's
+    /// bar 1 at -0.54 ms, #250). Such a beat shows at 0 ms.
     fn first_beat_in_track(&self) -> i64 {
+        let reach = -i128::from(BEAT_TOLERANCE_NS) * self.nano();
         let mut beat = self.nearest_beat_number_at(0).saturating_sub(2);
-        while self.beat_ms(beat) < 0 {
+        while beat.unsigned_abs() <= MAX_BEAT_NUMBER.unsigned_abs()
+            && self.position_scaled(beat) < reach
+        {
             beat += 1;
         }
         beat
     }
 
-    /// The first bar start (counted from beat 1) at or after 0 ms, in whole milliseconds, as
-    /// the lattice itself has it (ADR-059 §8). What an export names: the PQTZ's first beat (the
-    /// format counts the beats before it back to 0 ms) and the XML's `Inizio` with `Battito` 1.
+    /// The first beat a format can list (whole ms from 0): the first beat in the track, or the
+    /// one after it when that one is a fraction of a ms before 0. Rekordbox's own PQTZ starts
+    /// there (Gloria: 461 ms, not the beat at -0.54 ms), so an export that starts there reads
+    /// back as the grid it came from.
+    pub fn first_listed_beat(&self) -> i64 {
+        let first = self.first_beat_in_track();
+        if self.beat_ms(first) < 0 {
+            first + 1
+        } else {
+            first
+        }
+    }
+
+    /// The place of beat `n` in its bar, from 1, counted from beat 1: what a `Battito` says.
+    pub fn place_in_bar(&self, n: i64) -> u8 {
+        let bar = i64::from(self.beats_per_bar.get());
+        // (a place is at most the bar length, a u8)
+        ((n - i64::from(self.beat_one)).rem_euclid(bar) + 1) as u8
+    }
+
+    /// The first bar start (counted from beat 1) from the first listed beat on, in whole
+    /// milliseconds, as the lattice itself has it: the first downbeat a format lists (an export
+    /// lists the beats themselves: [`listed_beats`](Self::listed_beats), ADR-059 §8).
     pub fn first_bar_start_ms(&self) -> u32 {
         let bar = i64::from(self.beats_per_bar.get());
-        let first = self.first_beat_in_track();
+        let first = self.first_listed_beat();
         let bar_start = first + (i64::from(self.beat_one) - first).rem_euclid(bar);
-        u32::try_from(self.beat_ms(bar_start)).unwrap_or(u32::MAX)
+        u32::try_from(self.beat_ms(bar_start).max(0)).unwrap_or(u32::MAX)
+    }
+
+    /// The beats a format lists, as rekordbox's PQTZ does (ADR-059 §8): from the
+    /// [first listed beat](Self::first_listed_beat) to the last one before `duration_ms`, each
+    /// at its own whole ms of the lattice, with its [place in the bar](Self::place_in_bar).
+    /// A beat that rounds below 0 ms is not listed (Gloria's at -0.54 ms: the list starts at
+    /// 461 ms on beat 2, #308); one less than half a ms before 0 rounds to 0 and is listed there,
+    /// on its own place, as rekordbox lists it. Each beat is the lattice's own rounding, never a
+    /// beat counted from another one, so a format that reads the list back finds this lattice.
+    /// What an XML names (`Inizio`, `Battito`) is the first of them.
+    pub fn listed_beats(&self, duration_ms: u32) -> impl Iterator<Item = (u8, u32)> + '_ {
+        (self.first_listed_beat()..)
+            .map(|n| (n, self.beat_ms(n)))
+            .take_while(move |&(_, ms)| ms < i64::from(duration_ms))
+            // (0 <= ms < duration_ms: the first listed beat is at or after 0 ms)
+            .map(|(n, ms)| (self.place_in_bar(n), ms as u32))
     }
 
     /// Whether both grids have the same lattice (ADR-059 §7): the same tempo and bar length,
@@ -274,6 +317,18 @@ impl BeatGrid {
         self.nearest_bar_start_ms(one) - one
     }
 
+    /// How many beats of this lattice lie from its beat 0 to the beat nearest `other`'s beat 0:
+    /// how far every lattice index moves when `other` replaces this grid (ADR-059 §3, index
+    /// alignment). A cue on beat `k` shows at `beat_ms(k)` here and at about
+    /// `beat_ms(k + shift)` on `other`. 0 when `other` keeps the index base (a nudge, a moved
+    /// beat 1); a multiple of the bar for a grid that is the same bars anchored at another bar
+    /// ([`same_bar_phase`](Self::same_bar_phase) does not see it). Exact, in integers.
+    pub fn beat_base_shift(&self, other: &Self) -> i64 {
+        let offset_ns = i128::from(other.first_beat_ns) - i128::from(self.first_beat_ns);
+        let n = round_div(offset_ns, self.nano(), NANO_PER_MINUTE);
+        i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
+    }
+
     /// The tempo in hundredths, rounded from the exact one (what the library shows).
     pub fn bpm(&self) -> Bpm {
         self.nano_bpm.to_bpm()
@@ -316,7 +371,7 @@ impl BeatGrid {
 
     /// [`nearest_beat_number`](Self::nearest_beat_number) for a position that may be before
     /// the start of the track.
-    fn nearest_beat_number_at(&self, ms: i64) -> i64 {
+    pub fn nearest_beat_number_at(&self, ms: i64) -> i64 {
         let offset_ns = i128::from(ms) * i128::from(NS_PER_MS) - i128::from(self.first_beat_ns);
         let n = round_div(offset_ns, self.nano(), NANO_PER_MINUTE);
         i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX })
@@ -356,13 +411,17 @@ impl BeatGrid {
     pub fn lines(&self, duration_ms: u64, every_beats: NonZeroU32) -> Vec<u64> {
         let every = i64::from(every_beats.get());
         let one = i64::from(self.beat_one);
-        // One line outside each end, so rounding at either end cannot lose one.
-        let first = (self.nearest_beat_number(0) - one).div_euclid(every) - 1;
+        // The lines from the first beat in the track (one rule of what is in it), a beat a
+        // fraction of a ms before 0 drawn at 0; one line past the end, so rounding cannot lose it.
+        let in_track = self.first_beat_in_track();
+        let first = (in_track - one).div_euclid(every) - 1;
         let last = (self.nearest_beat_number(duration_ms) - one).div_euclid(every) + 1;
         let end = i64::try_from(duration_ms).unwrap_or(i64::MAX);
         (first..=last)
-            .map(|line| self.beat_ms(line.saturating_mul(every).saturating_add(one)))
-            .filter(|at| (0..=end).contains(at))
+            .map(|line| line.saturating_mul(every).saturating_add(one))
+            .filter(|&n| n >= in_track)
+            .map(|n| self.beat_ms(n).max(0))
+            .filter(|&at| at <= end)
             .map(|at| at as u64)
             .collect()
     }
@@ -705,6 +764,91 @@ mod tests {
         assert_eq!(g.lines(6_000, every(3)), vec![1_000, 2_500, 4_000, 5_500]);
     }
 
+    /// #250, Gloria: rekordbox's first beat at 461 ms on its bar's beat 2 at 130 BPM puts bar 1
+    /// at -0.54 ms, which rounds to -1. A line less than [`BEAT_TOLERANCE_NS`] before the track
+    /// is the track's first line, at 0; one further before is not in the track.
+    #[test]
+    fn a_line_within_the_beat_tolerance_before_the_track_is_at_zero() {
+        let gloria = grid(461, 130, 4).with_beat_one(-1);
+        assert_eq!(gloria.beat_one_ms(), -1);
+        let phrases = gloria.phrases(60_000, BarsPerPhrase::DEFAULT);
+        assert_eq!(phrases, vec![0, 29_538, 59_076]);
+        assert_eq!(gloria.bars(2_000), vec![0, 1_846]);
+        assert_eq!(gloria.lines(500, every(1)), vec![0, 461]);
+        // 0.8 ms before the track (beyond the tolerance) is before it.
+        let early = BeatGrid::from_fine(
+            499_200_000,
+            NanoBpm::from(Bpm::from_u32(120).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(early.lines(1_000, every(1)), vec![499, 999]);
+    }
+
+    /// One rule says what is in the track (#250): Gloria's beat 1 at -0.54 ms is, so a cue set at
+    /// 0 ms is placed on it and shows at 0, as its line does. A format lists whole ms from 0, so
+    /// what an export names starts at the first beat it can list (461 ms, as rekordbox's own
+    /// PQTZ does), and its first bar start is the next one, never a wrapped -1.
+    #[test]
+    fn a_beat_within_the_tolerance_before_the_track_is_in_it_for_cues_and_lines() {
+        let gloria = grid(461, 130, 4).with_beat_one(-1);
+        assert_eq!(gloria.nearest_beat_on_track(0), -1);
+        assert_eq!(gloria.resolve_cue_ms(&gloria, 0), 0);
+        assert_eq!(gloria.lines(500, every(1))[0], 0);
+        assert_eq!(gloria.first_listed_beat(), 0);
+        assert_eq!(gloria.first_bar_start_ms(), 1_846);
+        // 0.8 ms before the track is not in it.
+        let early = BeatGrid::from_fine(
+            499_200_000,
+            NanoBpm::from(Bpm::from_u32(120).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(early.nearest_beat_on_track(0), 0);
+        assert_eq!(early.first_listed_beat(), 0);
+    }
+
+    /// #308: the beats a format lists start at the first listed beat with its place, each at the
+    /// lattice's own whole ms, and end before the track does. Gloria's beat 1 at -0.54 ms is not
+    /// listed, nor rounded onto 0 ms; its first listed beat is beat 2, at 461 ms.
+    #[test]
+    fn the_listed_beats_are_the_lattices_own_from_the_first_listed_beat() {
+        let gloria = BeatGrid::from_fine(
+            1_845_600_000,
+            NanoBpm::from(Bpm::from_u32(130).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        )
+        .with_beat_one(-4);
+        let listed: Vec<(u8, u32)> = gloria.listed_beats(2_400).collect();
+        assert_eq!(
+            listed,
+            [(2, 461), (3, 923), (4, 1_384), (1, 1_846), (2, 2_307)]
+        );
+        // A whole-ms downbeat: the beats before it in the track, rounded each from the lattice.
+        let listed: Vec<(u8, u32)> = grid(1_000, 128, 4).listed_beats(1_500).collect();
+        assert_eq!(listed, [(3, 63), (4, 531), (1, 1_000), (2, 1_469)]);
+        // A beat at 0 ms is listed; one at the end is not.
+        let listed: Vec<(u8, u32)> = grid(0, 120, 4).listed_beats(1_000).collect();
+        assert_eq!(listed, [(1, 0), (2, 500)]);
+        assert_eq!(grid(0, 120, 4).listed_beats(0).count(), 0);
+        // Bar 1 0.3 ms before 0 rounds to 0: listed at 0 ms, as beat 1 of its bar.
+        let early = BeatGrid::from_fine(
+            -300_000,
+            NanoBpm::from(Bpm::from_u32(130).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        );
+        let listed: Vec<(u8, u32)> = early.listed_beats(1_000).collect();
+        assert_eq!(listed, [(1, 0), (2, 461), (3, 923)]);
+    }
+
+    /// The place of a beat in its bar, from 1, counted from beat 1: what a `Battito` says.
+    #[test]
+    fn a_beats_place_in_its_bar_counts_from_beat_one() {
+        let g = grid(461, 130, 4).with_beat_one(-1);
+        assert_eq!(g.place_in_bar(-1), 1);
+        assert_eq!(g.place_in_bar(0), 2);
+        assert_eq!(g.place_in_bar(3), 1);
+        assert_eq!(g.place_in_bar(-2), 4);
+    }
+
     #[test]
     fn lines_of_a_very_long_track_stay_bounded_and_end_inside_it() {
         // 20 BPM is 3 000 ms a beat; a 65 025-beat phrase is 195 075 000 ms: about 51 of
@@ -841,6 +985,28 @@ mod tests {
         assert!(!negative.same_bar_phase(&grid(1_901, 120, 4)));
         // Not the same lattice: beat 1 is a bar apart, so phrases would count from elsewhere.
         assert!(!negative.same_lattice(&grid(1_900, 120, 4)));
+    }
+
+    #[test]
+    fn the_same_bars_anchored_a_bar_later_shift_the_beat_base_by_a_bar() {
+        let g = grid_120();
+        // anchored 4 beats (2 000 ms) later: the same bars, but beat k there is beat k + 4 here
+        let later = grid(2_100, 120, 4);
+        assert!(g.same_bar_phase(&later));
+        assert_eq!(g.beat_base_shift(&later), 4);
+        assert_eq!(later.beat_base_shift(&g), -4);
+        assert_eq!(g.beat_ms(4), later.beat_ms(0));
+        // the same numbering: no shift, whatever beat 1 or a nudge says
+        assert_eq!(g.beat_base_shift(&grid(100, 120, 4)), 0);
+        assert_eq!(g.beat_base_shift(&g.with_beat_one(4)), 0);
+        assert_eq!(g.beat_base_shift(&g.nudged(3)), 0);
+        // a fine tempo against its hundredths: the anchors' beats, not the far ones
+        let fine = BeatGrid::from_fine(
+            -1_900_000_000,
+            NanoBpm::new(119_999_000_000).unwrap(),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(g.beat_base_shift(&fine), -4);
     }
 
     #[test]

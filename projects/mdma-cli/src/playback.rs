@@ -6,7 +6,7 @@ use color_eyre::eyre::eyre;
 use color_eyre::Result;
 use hicli::Arg;
 use library_ipc_client::ContentHash;
-use mdma_client::{AudioOutputConfig, Deck, PlaybackBackend, RateConversion};
+use mdma_client::{AudioOutputConfig, Deck, PlayRef, PlaybackBackend, RateConversion};
 use track_formatter::short_hash;
 
 /// Start playback from the queue (use `mdma queue append <hash>` to enqueue tracks)
@@ -108,12 +108,16 @@ pub(crate) fn skip(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// The hash of the track that is playing; an error when nothing is.
+/// The hash of the track that is playing; an error when nothing is, or when a recording is (it is
+/// no library track).
 pub(crate) fn playing_track(playback: &PlaybackBackend) -> Result<ContentHash> {
-    playback
-        .now_playing()
-        .map_err(display_error)?
-        .ok_or_else(|| eyre!("Nothing playing"))
+    match playback.now_playing().map_err(display_error)? {
+        None => Err(eyre!("Nothing playing")),
+        Some(PlayRef::Track(hash)) => Ok(hash.into()),
+        Some(PlayRef::Recording(id)) => {
+            Err(eyre!("A recording is playing ({id}), not a library track"))
+        }
+    }
 }
 
 /// Show what is currently playing
@@ -126,7 +130,14 @@ pub(crate) fn now(ctx: &Ctx) -> Result<()> {
         .is_terminal()
         .then(|| ctx.node().library())
         .transpose()?;
-    let h = playing_track(&playback)?;
+    let h = match playback.now_playing().map_err(display_error)? {
+        None => return Err(eyre!("Nothing playing")),
+        Some(PlayRef::Recording(id)) => {
+            println!("recording {id}");
+            return Ok(());
+        }
+        Some(PlayRef::Track(hash)) => ContentHash::from(hash),
+    };
     match library {
         None => println!("{}", h.as_str()),
         Some(library) => {

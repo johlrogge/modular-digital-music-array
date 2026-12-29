@@ -11,7 +11,7 @@ pub use music_facts::{
     MarkNameError, MusicValue, NanoBpm, OpaqueValue, OpenMusicValue, RecordingId, SampleRate,
     ServiceKey, ServiceValue, Subject,
 };
-pub use music_facts::{BitDepth, Channels};
+pub use music_facts::{BitDepth, Channels, CueOrigin, CuesAdoption};
 pub use music_primitives::{
     AudioHash, BarsPerPhrase, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode,
     PcmHash, TrackRole,
@@ -25,6 +25,9 @@ pub use recordings_facts::{
 pub use library_search::{
     DurationQuery, DurationUnit, KeyQuery, NumericQuery, StringQuery, TrackQuery,
 };
+mod playable;
+
+pub use playable::{NotPlayable, PlayablePart, PlayablePlan};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -685,6 +688,9 @@ pub enum ProtocolError {
         by: Option<GridBy>,
         #[serde(default)]
         cues: Vec<CueInfo>,
+        /// Whose the cues are (#250 C4); absent from a library that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_owner: Option<CueOwner>,
     },
 
     /// An `EditUserCue` whose `seen` is not the cues shown now: someone else changed them. Nothing was written; the rest is what shows now, as in `GridChanged`.
@@ -693,12 +699,35 @@ pub enum ProtocolError {
         shown: Option<BeatGridInfo>,
         by: Option<GridBy>,
         cues: Vec<CueInfo>,
+        /// Whose the cues are (#250 C4); absent from a library that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_owner: Option<CueOwner>,
     },
+
+    /// An `AdoptCues` of a track whose cues that show are all the user's already (adopted, or
+    /// never imported). Nothing was written.
+    #[error("there are no imported cues to adopt")]
+    NothingToAdopt,
+
+    /// An `AdoptCues` of cues that are not all claimed by rekordbox (an older import, a script):
+    /// only rekordbox's cues are adopted, so the adoption can say where they came from. Nothing
+    /// was written.
+    #[error("only rekordbox's cues can be adopted, and some of these are another source's")]
+    NotRekordbox,
+
+    /// A `RevertCues` of a track whose cues were not adopted. Nothing was written.
+    #[error("the cues were not adopted, so there is nothing to revert")]
+    NotAdopted,
 
     /// An `EditUserCue` delete that names none of the user's cues (rekordbox's are not theirs
     /// to delete). Nothing was written.
     #[error("you have no such cue")]
     NoCueHere,
+
+    /// An `EditUserCue` loop whose start and end are on the same beat of the shown grid (#250).
+    /// Nothing was written.
+    #[error("a loop needs at least one beat")]
+    EmptyLoop,
 
     /// A `SetUserGrid` revert of a track that has no grid at all, or an
     /// `EditUserCue` on one (a cue sits on a beat of the grid). Nothing was written.
@@ -1533,12 +1562,14 @@ pub enum LibraryRequest {
     /// Edit the user's cues, as the user's (ADR-059 §3). Setting a cue acts on the beat of the
     /// shown grid nearest `position_ms` (and not before the track starts): set hot cue A to H (it
     /// replaces the user's cue in that slot and hides any other source's claim there) or a memory
-    /// cue. A delete's target picks what goes: the user's cues on that beat, their memory cue
+    /// cue, or a loop to the beat nearest its end (`EmptyLoop` on one beat). A delete's target
+    /// picks what goes: the user's cues on that beat, their memory cue or loop
     /// there, or their cue in a hot slot wherever it is (imported cues are not theirs;
     /// `NoCueHere` when the user has none of what the target names). A
     /// cue the user already has writes nothing. `seen` is the cues the client shows: written
-    /// only if they are the cues shown now (a multiset of position, kind, index and label), else
-    /// refused with `CueChanged`. Refused with `NoGrid` on a track with no grid.
+    /// only if they are the cues shown now (a multiset of position, kind with a loop's length,
+    /// index and label), else refused with `CueChanged`. Refused with `NoGrid` on a track with
+    /// no grid.
     /// Answered with `LibraryResponse::UserGridSet`: the grid and the cues as they show.
     EditUserCue {
         hash: ContentHash,
@@ -1562,6 +1593,32 @@ pub enum LibraryRequest {
         step: GridStep,
         #[serde(default)]
         expect: Option<BeatGridInfo>,
+        #[serde(default)]
+        seen: Vec<CueInfo>,
+    },
+
+    /// Make the cues that show the user's own (#250 C4): every cue that shows and is not the
+    /// user's is copied as a user `CueOnBeat` on the nearest beat of the shown grid, with the
+    /// offset that keeps its exact time (and a loop's exact end), and a `CuesAdopted` marker is
+    /// written with them as the user's, in one batch: one state of the editor history. While the
+    /// marker is live only the user's cues show, so nothing moves and a cue deleted later stays
+    /// gone. `seen` is compared as for `EditUserCue` (`CueChanged`). Refused with `NoGrid` on a
+    /// track with no grid, `NothingToAdopt` when every cue that shows is the user's already,
+    /// `NotRekordbox` when a cue to adopt is not claimed by rekordbox (the marker names it).
+    /// Answered with `LibraryResponse::UserGridSet`.
+    AdoptCues {
+        hash: ContentHash,
+        #[serde(default)]
+        seen: Vec<CueInfo>,
+    },
+
+    /// Go back to the imported cues (#250 C4): the user's cues return to the editor state just
+    /// before the adoption and the `CuesAdopted` marker is retracted, so the source's cues show
+    /// again; the grid stays. `seen` is compared as for `EditUserCue` (`CueChanged`). Refused
+    /// with `NotAdopted` when no adoption is live.
+    /// Answered with `LibraryResponse::UserGridSet`.
+    RevertCues {
+        hash: ContentHash,
         #[serde(default)]
         seen: Vec<CueInfo>,
     },
@@ -1909,6 +1966,9 @@ pub enum LibraryResponse {
         by: Option<GridBy>,
         #[serde(default)]
         cues: Vec<CueInfo>,
+        /// Whose the cues are (#250 C4); absent from a library that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue_owner: Option<CueOwner>,
     },
 
     /// Fact written successfully.
@@ -2051,6 +2111,74 @@ pub enum GridBy {
     Other,
 }
 
+/// Whose the cues that show are (#250 C4): what the editor says about them, and whether it offers
+/// to adopt them. The projection derives it (`library_projection`); no reader re-derives it.
+///
+/// On the wire: `{"by":"imported"}`, `{"by":"user"}`, or `{"by":"user","from":"rekordbox","at_ms":
+/// <Unix epoch milliseconds, UTC>}` for adopted cues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "CueOwnerWire", try_from = "CueOwnerWire")]
+pub enum CueOwner {
+    /// Some cue that shows is another source's (a rekordbox import's): the user may adopt them.
+    Imported,
+    /// Every cue that shows is the user's; `adopted` says from where and when, when they were
+    /// adopted (the live `CuesAdopted` marker).
+    Yours { adopted: Option<CuesAdoption> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CueOwnerBy {
+    Imported,
+    User,
+}
+
+/// The wire form of [`CueOwner`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct CueOwnerWire {
+    by: CueOwnerBy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<CueOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_ms: Option<i64>,
+}
+
+impl From<CueOwner> for CueOwnerWire {
+    fn from(owner: CueOwner) -> Self {
+        match owner {
+            CueOwner::Imported => Self {
+                by: CueOwnerBy::Imported,
+                from: None,
+                at_ms: None,
+            },
+            CueOwner::Yours { adopted } => Self {
+                by: CueOwnerBy::User,
+                from: adopted.map(|a| a.from),
+                at_ms: adopted.map(|a| a.at.timestamp_millis()),
+            },
+        }
+    }
+}
+
+impl TryFrom<CueOwnerWire> for CueOwner {
+    type Error = String;
+
+    fn try_from(wire: CueOwnerWire) -> Result<Self, String> {
+        match (wire.by, wire.from, wire.at_ms) {
+            (CueOwnerBy::Imported, None, None) => Ok(CueOwner::Imported),
+            (CueOwnerBy::User, None, None) => Ok(CueOwner::Yours { adopted: None }),
+            (CueOwnerBy::User, Some(from), Some(at_ms)) => {
+                let at = chrono::DateTime::from_timestamp_millis(at_ms)
+                    .ok_or_else(|| format!("cue_owner: at_ms {at_ms} is no time"))?;
+                Ok(CueOwner::Yours {
+                    adopted: Some(CuesAdoption { from, at }),
+                })
+            }
+            _ => Err("cue_owner: adopted cues say both from where and when".to_owned()),
+        }
+    }
+}
+
 /// A step through the user's grid history (ADR-059 §6): defined with the fact that marks it
 /// (`music_facts::GridStepMark`), the wire form unchanged.
 pub use music_facts::GridStep;
@@ -2059,12 +2187,22 @@ pub use music_facts::GridStep;
 pub use music_facts::HotSlot;
 
 /// What an `EditUserCue` does on a beat (ADR-059 §3): set the user's hot cue in a slot (A to H,
-/// rejected past H when a request is read), set their memory cue, or delete some of their cues.
+/// rejected past H when a request is read), set their memory cue, set a loop, or delete some of
+/// their cues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CueEdit {
     Hot(HotSlot),
     Memory,
+    /// A loop (#250) from the beat nearest the position to the beat nearest `to_ms` (either way
+    /// round): a hot loop in `slot`, which it holds as a hot cue does, or a memory loop without
+    /// one. Both ends on one beat is `EmptyLoop`. Its own variant, so the point cues keep their
+    /// wire words and a library that predates loops refuses one instead of saving a point.
+    Loop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<HotSlot>,
+        to_ms: u32,
+    },
     Delete(DeleteTarget),
 }
 
@@ -2166,6 +2304,8 @@ impl TrackInfo {
             rekordbox_beat_grid: None,
             rekordbox_grids: Vec::new(),
             rekordbox_cues: Vec::new(),
+            user_cues_on_beat: None,
+            cue_owner: None,
             role: None,
             energy: None,
             genre: None,
@@ -2256,6 +2396,15 @@ pub struct TrackInfo {
     /// are none, and from nodes that predate it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rekordbox_cues: Vec<ClaimedCue>,
+    /// How many of the user's cues on beats (`CueOnBeat`) show: they follow the shown grid's
+    /// lattice indices (ADR-059 §3). Always given by a node that counts them, zero included;
+    /// absent (unknown, never zero) from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_cues_on_beat: Option<usize>,
+    /// Whose the cues in `memory_cues` are (#250 C4). Always given by a node that knows; absent
+    /// from nodes that predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_owner: Option<CueOwner>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -3441,6 +3590,7 @@ mod tests {
                 shown: Some(grid_at(7)),
                 by: Some(GridBy::User),
                 cues: vec![],
+                cue_owner: Some(CueOwner::Imported),
             },
             ProtocolError::NoGrid,
         ] {
@@ -3546,12 +3696,35 @@ mod tests {
             r#"{"delete":"beat"}"#
         );
         assert_eq!(DeleteTarget::default(), DeleteTarget::OnBeat);
+        // A loop (#250) names its end, and its slot when it is a hot loop; the point cues keep
+        // their wire words, so an older library refuses a loop rather than save a point.
+        let hot_loop = CueEdit::Loop {
+            slot: Some(HotSlot::new(1).unwrap()),
+            to_ms: 9_000,
+        };
+        let json = serde_json::to_string(&hot_loop).unwrap();
+        assert_eq!(json, r#"{"loop":{"slot":1,"to_ms":9000}}"#);
+        assert_eq!(serde_json::from_str::<CueEdit>(&json).unwrap(), hot_loop);
+        let memory_loop = CueEdit::Loop {
+            slot: None,
+            to_ms: 9_000,
+        };
+        assert_eq!(
+            serde_json::to_string(&memory_loop).unwrap(),
+            r#"{"loop":{"to_ms":9000}}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<CueEdit>(r#"{"loop":{"to_ms":9000}}"#).unwrap(),
+            memory_loop
+        );
+        assert!(serde_json::from_str::<CueEdit>(r#"{"loop":{"slot":8,"to_ms":1}}"#).is_err());
         assert!(serde_json::from_str::<CueEdit>(r#"{"delete":{"hot":8}}"#).is_err());
         assert!(serde_json::from_str::<CueEdit>(r#""delete""#).is_err());
         let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged {
             shown: Some(grid_at(7)),
             by: Some(GridBy::User),
             cues: vec![cue],
+            cue_owner: None,
         }))
         .unwrap();
         assert!(matches!(
@@ -3570,8 +3743,62 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn empty_loop_decodes_and_says_why() {
+        let json =
+            serde_json::to_string(&LibraryResponse::Error(ProtocolError::EmptyLoop)).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(&json).unwrap(),
+            LibraryResponse::Error(ProtocolError::EmptyLoop)
+        ));
+        assert_eq!(
+            ProtocolError::EmptyLoop.to_string(),
+            "a loop needs at least one beat"
+        );
+    }
+
     /// ADR-059 §3: an edit's answer carries the cues as they show; one from a library that
     /// predates the field reads with none.
+    /// #250 C4: the contract's three shapes of `cue_owner`, and nothing else reads as one.
+    #[test]
+    fn whose_the_cues_are_reads_and_writes_the_contracts_three_shapes() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-28T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let adopted = CueOwner::Yours {
+            adopted: Some(CuesAdoption {
+                from: CueOrigin::Rekordbox,
+                at,
+            }),
+        };
+        for (owner, wire) in [
+            (CueOwner::Imported, serde_json::json!({"by": "imported"})),
+            (
+                CueOwner::Yours { adopted: None },
+                serde_json::json!({"by": "user"}),
+            ),
+            (
+                adopted,
+                // The contract (docs/design/250-c4-adopt-cues.md): `at_ms` is Unix epoch ms, UTC.
+                serde_json::json!({"by": "user", "from": "rekordbox", "at_ms": 1_798_452_000_000_i64}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(owner).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<CueOwner>(wire).unwrap(), owner);
+        }
+        for bad in [
+            serde_json::json!({"by": "user", "from": "rekordbox"}),
+            serde_json::json!({"by": "imported", "from": "rekordbox", "at_ms": 1_798_452_000_000_i64}),
+            serde_json::json!({"by": "user", "from": "rekordbox", "at": "2026-12-28T10:00:00Z"}),
+            serde_json::json!({"by": "someone"}),
+        ] {
+            assert!(
+                serde_json::from_value::<CueOwner>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn a_grid_edits_answer_carries_the_cues_and_reads_without_them() {
         let cue = CueInfo {
@@ -3584,6 +3811,7 @@ mod tests {
             shown: Some(grid_at(7)),
             by: Some(GridBy::User),
             cues: vec![cue.clone()],
+            cue_owner: Some(CueOwner::Yours { adopted: None }),
         };
         let json = serde_json::to_string(&set).unwrap();
         let LibraryResponse::UserGridSet { cues, .. } = serde_json::from_str(&json).unwrap() else {
@@ -6306,6 +6534,24 @@ mod tests {
             "track_number":null,"disc_number":null,"added":null}"#;
         let decoded: TrackInfo = serde_json::from_str(old).unwrap();
         assert_eq!(decoded.marks, Vec::<Mark>::new());
+    }
+
+    /// A node that predates `user_cues_on_beat` sends none: unknown, not zero. A node that
+    /// counts sends its count, zero included, and it reads back as known.
+    #[test]
+    fn track_info_user_cues_on_beat_is_unknown_when_absent_and_known_when_zero() {
+        let old = r#"{"content_hash":"sha256:abc123","title":null,"artist":null,"album":null,
+            "duration":null,"bpm":null,"key":null,"blob_path":null,"cover_art_path":null,
+            "track_number":null,"disc_number":null,"added":null}"#;
+        let decoded: TrackInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(decoded.user_cues_on_beat, None);
+        for count in [0, 3] {
+            let mut info = decoded.clone();
+            info.user_cues_on_beat = Some(count);
+            let back: TrackInfo =
+                serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
+            assert_eq!(back.user_cues_on_beat, Some(count));
+        }
     }
 
     /// A node that predates `duration_ms` sends no such field: the track still

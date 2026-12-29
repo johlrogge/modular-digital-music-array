@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm).
+Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm). Amended 2026-12-28 (§9: hot cue slots are capitals after every prefix, and `ml` likes; Joakim decided, Ludwig 1688). Amended 2026-12-28 by #250 C4 (rekordbox's cues become yours, docs/design/250-c4-adopt-cues.md, Joakim's answers in Ludwig 1701): §3 the off-beat offset exists, for adopted cues; §9 the adopt offer and the revert key, `y` and `Y`; open question 4 is answered.
 
 - **Priority:** above every open issue (#221 rekordbox export date in the plan, #222 console extension JS tests in the baseline, #223 USB copy inbox-name error, #224 stick drop reads as cancelled, #225 same-named stick playlists). ROADMAP Priority 20 M4 and the structure half of M9, moved first.
 - **Builds on:** ADR-054 (spectrum and display profiles), ADR-063 (per-source claims), ADR-057 (rekordbox stick import), ADR-031 (preview hold and seek), ADR-040 (JS views, Rust view models), ADR-045 (CDJ stick export), ADR-056 (tests in memory).
@@ -53,7 +53,7 @@ A cue belongs to a beat, not to a beat number:
 
 ADR-059 must store positions so they survive renumbering.
 
-**Off-beat cues:** quantized only, for now. A ±ms offset fact (default 0, absent) can be added if a use case appears. Research found vocal pickups before beat 1 and finger drumming; neither is in Joakim's workflow. Imported cues that are not on a beat snap to the nearest beat and keep their offset as such a fact, so a stick roundtrip stays exact.
+**Off-beat cues:** set by hand, quantized only, for now. Research found vocal pickups before beat 1 and finger drumming; neither is in Joakim's workflow. The ±ms offset exists for adopted cues (#250 C4, ADR-059 §3): `CueOnBeat.offset_ms` (default 0, absent on the wire; old facts read unchanged), and for a loop `loop_end_offset_ms`. An imported cue that is adopted goes to the nearest beat and keeps its offset, so it shows, and is exported, exactly where it was, and from then on follows its beat.
 
 ### 4. Grids: whole from one source, never mixed
 
@@ -112,10 +112,12 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 
 - **Moving: an inside-out ruler on the home row**, left key = earlier. j/k beat back/forward, J/K bar, h/l phrase back/forward, H/L previous/next memory cue.
 - **Counts** are digits (`16k` = 16 beats). A count starts with 1–9.
-- **Hot cues as vim marks with CDJ letters.** `ma`–`mh` set hot cue A–H, `'a`–`'h` jump (uppercase accepted), `''` jumps back to where the cursor was before the last jump or pause (one place back for both), `ml` likes.
-- **Listening.** Space starts the preview at the cursor, pauses it in place (the cursor moves to where it paused, so `b`, `p` and `ma`–`mh` act there) and resumes it. Keydown only; no hold behaviour.
+- **Hot cues as vim marks with CDJ letters.** `mA`–`mH` set hot cue A–H, `'A`–`'H` jump, `''` jumps back to where the cursor was before the last jump or pause (one place back for both), `ml` likes (or unlikes) the track, as the page's `m` does.
+- **Slots are capitals after every prefix** (2026-12-28, Joakim, Ludwig 1688). A hot cue or hot loop slot is always a capital: `mA`–`mH` set, `'A`–`'H` jump, `dA`–`dH` delete. Lower case after `m`, `'` and `d` is never a slot: it is `mm`, `ml`, `''`, `dd` and `dm`; any other lower-case slot letter (`ma`, `'a`, `da`) does nothing and says "Hot cues are A-H". It replaces the earlier `ma`–`mh` and `'a`–`'h` (uppercase accepted).
+- **Listening.** Space starts the preview at the cursor, pauses it in place (the cursor moves to where it paused, so `b`, `p` and `mA`–`mH` act there) and resumes it. Keydown only; no hold behaviour.
 - **Structure.** `r` + letter names a block: i Intro, u Buildup, k Breakdown, d Drop, m Main, b Break, o Outro. `<` / `>` pull or push the block tail one bar (counts work).
-- **Deleting: `d` is a prefix, like `m`.** `dd` deletes every cue of yours on the cursor's beat, `dm` your memory cue (or loop) there, `dA`–`dH` your hot cue A–H wherever it is, as `'a` jumps to it from anywhere (capitals only; lower case after `d` is `dd` and `dm`, and any other key cancels the prefix, as after `m`). Esc cancels the prefix; a count before `d` is ignored. Imported rekordbox cues are never deleted (C4); one your hot cue hid shows again. Nothing of yours to delete is a refusal ("No hot cue A of yours"). Any delete is one undo step.
+- **Deleting: `d` is a prefix, like `m`.** `dd` deletes every cue of yours on the cursor's beat, `dm` your memory cue (or loop) there, `dA`–`dH` your hot cue A–H wherever it is, as `'A` jumps to it from anywhere (capitals only; lower case after `d` is `dd` and `dm`, and any other key cancels the prefix, as after `m`). Esc cancels the prefix; a count before `d` is ignored. Imported rekordbox cues are never deleted (C4); one your hot cue hid shows again. Nothing of yours to delete is a refusal ("No hot cue A of yours"). Any delete is one undo step.
+- **Whose the cues are** (2026-12-28, #250 C4; Joakim, Ludwig 1701: "a key or a button; opening writes nothing", "a revert key that drops my cue edits"). `y` makes rekordbox's cues yours, the same cues on the same beats ("yours"); the head offers it as a button, "Make these cues yours", while the cues shown are the import's. `Y` goes back to rekordbox's cues (`{"op": "revert"}`): your cues go back to what you had before the adoption, dropping your cue edits since; it asks first, and the head offers it as "Back to rekordbox's cues" while the cues are adopted. Each is one undo step, so `u` takes it back; after the adoption `d` deletes any of the cues. Opening a track writes nothing. The head reads "cues: rekordbox's" or "cues: yours, from rekordbox · 28 Dec". A refused delete of a rekordbox cue says that `y` makes the cues yours. Both keys work in grid mode too (it takes neither), and a count before them is ignored. `y` and `Y` were free: hjkl, the shared transport rows (arrows, page keys, `,` `.` `'`), the prefixes `m` `'` `d`, counts, and `r` (structure) and `o` (loops), which are kept for later.
 - **Other.** u/U undo/redo, +/- zoom, `?` help.
 - **Grid mode.** `t` is grid mode for one action, `T` until Esc. In it: b = this beat is a bar start, p = phrase start, h/l nudge phase 1 ms (H/L 10 ms; counts multiply, `5L` = 50 ms). +/- double/halve, c metronome. j/k/J/K still move. The half-beat shift (and its node op) was removed: you fine-tune in ms, not beats.
 - **Keyboard rule.** No frequent action on `[ ] { } \ | ~` or backtick (inaccessible on Swedish/Nordic layouts). Match on `e.key`, and do not drop symbols typed with Alt/Option.
@@ -143,7 +145,7 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 | 3 | Structure. | 2, cdj-media phrase reading |
 | 4 | Cues, patterns and export flags. | 2, 3; CDJ memory-cue limit measured |
 | 5 | Metronome. Moved into slice 1 by ADR-059. | — |
-| C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
+| C1 | Set hot cues A to H by hand (`ma` to `mh` on the cursor's beat, amended 2026-12-28 to `mA` to `mH`, capitals only, §9; a user cue wins its slot; `CueOnBeat`, ADR-059 §3). **Done.** | 2 |
 | C2 | `mm` sets a memory cue on the cursor's beat (the cursor is the semi cue point; with a loop set, `mm` will make a memory loop later) and the `d` prefix deletes your cues (`dd` on the beat, `dm` its memory cue, `dA`–`dH` a hot cue anywhere, §9); imported cues stay (C4). `EditUserCue`, ADR-059 §3. **Done.** | C1 |
 | C3a | `u` and `U` undo and redo cue edits as well as grid edits, in one editor history, one ACID batch per state (ADR-059 §6). `StepUserGrid` gains `seen`, the cues the client shows, compared like `expect` (`CueChanged`, 409); the facts are unchanged. **Done, pending merge.** | C2 |
 | C3b | Loops (`<n>o`; `ml` stays "like", §9). | C3a |
@@ -163,4 +165,4 @@ Editor mode only. Nothing leaks to the page; outside the editor nothing changes 
 1. Where patterns live: per node, as there is no per-DJ identity yet.
 2. The memory-cue limit per player (to be measured).
 3. The exact position encoding (ADR-059).
-4. Once MDMA exports user memory cues to a stick, re-importing that stick would add rekordbox `MemoryCue` duplicates of them: a rule is needed before export ships.
+4. ~~Once MDMA exports user memory cues to a stick, re-importing that stick would add rekordbox `MemoryCue` duplicates of them: a rule is needed before export ships.~~ Answered by #250 C4: a re-import leaves an adopted track's cues alone and reports "kept MDMA cues" (ADR-059 §5).

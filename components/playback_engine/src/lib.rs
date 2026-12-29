@@ -188,15 +188,6 @@ impl Preload {
     fn is_parked(&self) -> bool {
         matches!(self.slot, PreloadSlot::Parked(_))
     }
-
-    /// Take the parked consumer (leaving the slot `Registered`, as the caller
-    /// is about to register it). `None` if it was not parked.
-    fn take_parked(&mut self) -> Option<HeapConsumer<f32>> {
-        match std::mem::replace(&mut self.slot, PreloadSlot::Registered) {
-            PreloadSlot::Parked(consumer) => Some(consumer),
-            PreloadSlot::Registered => None,
-        }
-    }
 }
 
 /// What moves the engine's background work (decoding, mixing).
@@ -405,9 +396,13 @@ enum MixerCommand {
     /// The mix thread clears both slots and then signals `done`, so
     /// the sender knows no further track samples will reach the mixer ring.
     ClearTrack { done: mpsc::SyncSender<()> },
-    /// Drop only the current track; the pending next is kept (and not
-    /// promoted). Acked like `ClearTrack`.
-    DetachCurrent { done: mpsc::SyncSender<()> },
+    /// Drop only the current track while the pending next is `keep`, which
+    /// stays (and is not promoted). Answers whether it dropped it: not when
+    /// the mixer promoted `keep` on its own first.
+    DetachCurrent {
+        keep: u64,
+        done: mpsc::SyncSender<bool>,
+    },
     /// Make the pending next (if it has this id) the current track. Replies
     /// with the mixer's `produced_total` at that instant, or `None` if the id
     /// is not the pending next.
@@ -438,10 +433,9 @@ fn mix_step(mixer: &mut Mixer, temp_buffer: &mut [f32], commands: &mpsc::Receive
                 mixer.clear_all();
                 let _ = done.send(());
             }
-            MixerCommand::DetachCurrent { done } => {
-                tracing::debug!("MIX THREAD: Detaching current track");
-                mixer.clear_current();
-                let _ = done.send(());
+            MixerCommand::DetachCurrent { keep, done } => {
+                tracing::debug!("MIX THREAD: Detaching current track before {keep}");
+                let _ = done.send(mixer.clear_current_before(keep));
             }
             MixerCommand::PromoteNext { id, done } => {
                 tracing::info!("MIX THREAD: Promoting preloaded track {id}");
@@ -1036,14 +1030,30 @@ impl PlaybackEngine {
     /// Never returns `Ok` without an output. A device that cannot be opened
     /// is not an error: the engine falls back to the silent output and mutes
     /// (ADR-064 §6), so the node still plays. Only the silent output failing
-    /// is, which leaves the consumer in `mixer_consumer` and the output
-    /// absent, so the next call tries again.
+    /// is, [`PlaybackError::OutputGone`]: nothing plays, and the consumer is
+    /// left in `mixer_consumer` with the output absent, so the next call
+    /// tries again.
+    ///
+    /// A switch runs it before the cut, while the old track still plays: a
+    /// new output starts paused, so the old track is not heard at the new
+    /// rate.
     fn ensure_output(&mut self, target_rate: NonZeroU32) -> Result<(), PlaybackError> {
         let verdict = self.output_verdict();
         let target = self.output_spec(target_rate);
         if !needs_new_output(self.current_output.as_ref(), &target, verdict) {
             return Ok(());
         }
+        self.shared.paused.store(true, Ordering::Release);
+        self.replace_output(target, verdict)
+            .map_err(|e| PlaybackError::OutputGone(Box::new(e)))
+    }
+
+    /// Close the output and open `target` instead (see [`Self::ensure_output`]).
+    fn replace_output(
+        &mut self,
+        target: OutputSpec,
+        verdict: Option<OutputHealth>,
+    ) -> Result<(), PlaybackError> {
         if verdict == Some(OutputHealth::Stalled) {
             tracing::warn!("ensure_output: output stalled, re-creating the PipeWire stream");
             // The sink may be gone or changed (a default sink that moved, a
@@ -1066,7 +1076,7 @@ impl PlaybackEngine {
         // The sink the rate was planned for may not be there any more.
         self.sinks = SinkKnowledge::Unresolved;
         self.enter_silent();
-        let silent = self.output_spec(target_rate);
+        let silent = self.output_spec(target.rate);
         self.open_output(&silent)
     }
 
@@ -1239,28 +1249,44 @@ impl PlaybackEngine {
         self.discard_buffered_audio()
     }
 
-    /// Open `path`, (re)create the output if its rate differs, and register
-    /// the new track as the mixer's current track. Drops all previous tracks
-    /// and any preload first. With `seek_to` (interleaved sample index at the
-    /// source rate) the track starts there. With `click` it ticks along that grid for as long as it
-    /// is this track (the click is the track's own, [`TrackEntry::click`]).
-    fn start_fresh(
+    /// Open and probe `path` (from `seek_to`, see [`open_track`]) and make
+    /// sure the output runs at its rate: every step of a switch that can
+    /// fail, done before anything is cut. On an error nothing changed: the
+    /// audible track plays on and its preload stays (#294).
+    fn open_or_refuse(
         &mut self,
         path: &Path,
+        seek_to: Option<usize>,
+    ) -> Result<OpenedTrack, PlaybackError> {
+        let sink = self.sink_rates();
+        open_track(path, &sink, seek_to, self.mix.drive())
+            .and_then(|opened| self.ensure_output(opened.plan.rate).map(|()| opened))
+            .inspect_err(|e| refused(path, e))
+    }
+
+    /// Cut to `opened`, the track at `path` (see [`Self::open_or_refuse`]):
+    /// drop all previous tracks and any preload and register the new track
+    /// as the mixer's current track. Nothing here refuses: a mixer that does
+    /// not acknowledge the cut is logged (see [`Self::ask_mixer`]); only a
+    /// mix thread that is gone is an error. With `seek_to` (interleaved
+    /// sample index at the source rate, as it was opened) the track starts
+    /// there. With `click` it ticks along that grid for as long as it is this
+    /// track (the click is the track's own, [`TrackEntry::click`]).
+    fn cut_to(
+        &mut self,
+        path: &Path,
+        opened: OpenedTrack,
         seek_to: Option<usize>,
         click: Option<Click>,
     ) -> Result<(), PlaybackError> {
         self.drop_everything()?;
 
-        let sink = self.sink_rates();
         let OpenedTrack {
             track,
             consumer,
             format,
             plan,
-        } = open_track(path, &sink, seek_to, self.mix.drive())?;
-
-        self.ensure_output(plan.rate)?;
+        } = opened;
 
         let base_ms = seek_to.map_or(0, |position| format.position(position).as_millis());
         tracing::info!("Track is ready for playback");
@@ -1304,6 +1330,10 @@ impl PlaybackEngine {
     /// filled buffer is reused (instant skip). The track starts paused;
     /// `play()` unpauses.
     ///
+    /// Everything that can fail is done before anything is cut: the load
+    /// either switches, or is an error with the audible track and its preload
+    /// exactly as they were, still playing (#294).
+    ///
     /// With `click` the track ticks along that grid while it plays (the editor's metronome).
     /// The click belongs to the track: it survives a seek or an output switch of this track and
     /// nothing else (a preloaded track that takes over is plain). A track with a click is always
@@ -1316,85 +1346,80 @@ impl PlaybackEngine {
         tracing::info!("Starting track load");
         self.reconcile();
 
-        // A newly loaded track starts stopped; `play()` unpauses.
-        self.shared.paused.store(true, Ordering::Release);
-        if let Some(id) = self.audible_track_id() {
-            if let Some(e) = self.tracks.get_mut(&id) {
-                tracing::info!("Unloading existing track");
-                e.track.stop();
-            }
-        }
-
         if click.is_none() && self.try_cut_to_preload(path)? {
             tracing::info!("Loaded preloaded track {:?}", path);
             return Ok(());
         }
-
-        self.start_fresh(path, None, click)?;
+        let opened = self.open_or_refuse(path, None)?;
+        self.cut_to(path, opened, None, click)?;
+        // A newly loaded track starts stopped; `play()` unpauses. Its decoder
+        // is stopped and the mixer never pads, so nothing was heard of it yet.
+        self.shared.paused.store(true, Ordering::Release);
         tracing::info!("Loaded track from {:?}", path);
         Ok(())
     }
 
     /// Make the preloaded track current if `path` is that track. `Ok(false)`
-    /// means "not applicable, load normally".
+    /// means "not applicable, load normally", and that nothing was cut; an
+    /// error too leaves everything as it was.
     fn try_cut_to_preload(&mut self, path: &Path) -> Result<bool, PlaybackError> {
-        let Some(pre) = self.preload.as_ref() else {
+        let Some(id) = self.preload.as_ref().map(|p| p.id) else {
             return Ok(false);
         };
-        let id = pre.id;
-        let parked = pre.is_parked();
-        let Some(entry) = self.tracks.get(&id) else {
+        let Some(rate) = self
+            .tracks
+            .get(&id)
+            .filter(|e| e.path == path)
+            .map(|e| e.plan.rate)
+        else {
             return Ok(false);
         };
-        if entry.path != path {
-            return Ok(false);
-        }
-        let rate = entry.plan.rate;
 
-        // A registered preload plays through the existing output; if that is
-        // stalled (or gone) fall back to a fresh load, which re-creates it.
-        let target = self.output_spec(rate);
-        if !parked && needs_new_output(self.current_output.as_ref(), &target, self.output_verdict())
-        {
-            return Ok(false);
-        }
-
-        let start_sample = if parked {
-            // Rate differs from the output: cut everything, re-open the
-            // output at the track's rate, register its filled consumer.
-            self.discard_buffered_audio()?;
-            self.ensure_output(rate)?;
-            let Some(consumer) = self.preload.as_mut().and_then(Preload::take_parked) else {
-                return Ok(false);
-            };
-            let Some(entry) = self.tracks.get(&id) else {
-                return Ok(false);
-            };
-            let slot = make_slot(id, consumer, &entry.track, None);
-            let start = self.mixer_status.produced_total();
-            self.command_sender
-                .send(MixerCommand::RegisterTrack { slot })
-                .map_err(|_| PlaybackError::TaskCancelled)?;
-            start
-        } else {
-            // Registered as the mixer's next: cut the current track and its
-            // buffered audio (detach -> ring flush ack -> PipeWire flush ack),
-            // then promote next. Nothing is produced between the detach and
-            // the promote, and both flushes are complete before it, so they
-            // cannot eat the new track's audio.
-            self.detach_current_audio()?;
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.command_sender
-                .send(MixerCommand::PromoteNext { id, done: tx })
-                .map_err(|_| PlaybackError::TaskCancelled)?;
-            match self.await_ack(&rx) {
-                Ok(Some(start)) => start,
-                _ => {
-                    // Already promoted (it is playing) or mix thread stalled:
-                    // fall back to a normal load.
-                    tracing::warn!("load_track: preload not promotable, loading normally");
+        let start_sample = match self.preload.take() {
+            Some(Preload {
+                slot: PreloadSlot::Parked(consumer),
+                ..
+            }) => {
+                // Rate differs from the output: re-open the output at the
+                // track's rate (before the cut, as it can fail), then cut
+                // everything and register its consumer.
+                self.ensure_output(rate).inspect_err(|e| refused(path, e))?;
+                self.shared.paused.store(true, Ordering::Release);
+                self.discard_buffered_audio()?;
+                let slot = make_slot(id, consumer, &self.tracks[&id].track, None);
+                let start = self.mixer_status.produced_total();
+                self.command_sender
+                    .send(MixerCommand::RegisterTrack { slot })
+                    .map_err(|_| PlaybackError::TaskCancelled)?;
+                start
+            }
+            registered => {
+                self.preload = registered;
+                // A registered preload plays through the existing output; if
+                // that is stalled (or gone) load afresh, which re-creates it.
+                let target = self.output_spec(rate);
+                if needs_new_output(self.current_output.as_ref(), &target, self.output_verdict()) {
                     return Ok(false);
                 }
+                // Registered as the mixer's next: cut the current track, but
+                // only while the preload is still next (the mixer may have
+                // promoted it on its own since the last reconcile; then
+                // nothing is cut and it loads afresh). A late answer (logged)
+                // goes on: the commands stay in order. Then flush what was
+                // mixed and promote it. Nothing is produced between the
+                // detach and the promote, and the flushes are complete before
+                // it, so they cannot eat the new track's audio.
+                let detach = |done| MixerCommand::DetachCurrent { keep: id, done };
+                let detached = self.ask_mixer(detach)?;
+                if detached == Some(false) {
+                    tracing::warn!("load_track: the preload is no longer next, loading normally");
+                    return Ok(false);
+                }
+                self.shared.paused.store(true, Ordering::Release);
+                self.flush_mixed();
+                let promoted = self.ask_mixer(|done| MixerCommand::PromoteNext { id, done })?;
+                promoted_start(detached, promoted, self.mixer_status.produced_total())
+                    .ok_or(PlaybackError::NotPromoted)?
             }
         };
 
@@ -1545,31 +1570,33 @@ impl PlaybackEngine {
     ///
     /// ClearTrack is sent even without an output; only the flush needs one.
     fn discard_buffered_audio(&mut self) -> Result<(), PlaybackError> {
-        self.cut_and_flush(|done| MixerCommand::ClearTrack { done })
+        self.ask_mixer(|done| MixerCommand::ClearTrack { done })?;
+        self.flush_mixed();
+        Ok(())
     }
 
-    /// Like [`Self::discard_buffered_audio`] but keeps the pending next.
-    fn detach_current_audio(&mut self) -> Result<(), PlaybackError> {
-        self.cut_and_flush(|done| MixerCommand::DetachCurrent { done })
-    }
-
-    /// Cut the mixer's track, then flush what was already mixed: through the output when there
-    /// is one, otherwise (a headless engine, or between outputs) from the ring the engine itself
-    /// holds, as [`Self::close_output`] does.
-    fn cut_and_flush(
-        &mut self,
-        make: impl FnOnce(mpsc::SyncSender<()>) -> MixerCommand,
-    ) -> Result<(), PlaybackError> {
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    /// Send the mixer a command and wait for its answer. A mixer that does not
+    /// answer in time is logged and answers `None`, which is no failure: the
+    /// command is still queued. Only a mix thread that is gone is an error.
+    fn ask_mixer<T>(
+        &self,
+        make: impl FnOnce(mpsc::SyncSender<T>) -> MixerCommand,
+    ) -> Result<Option<T>, PlaybackError> {
+        let (done_tx, done_rx) = mpsc::sync_channel::<T>(1);
         self.command_sender
             .send(make(done_tx))
             .map_err(|_| PlaybackError::TaskCancelled)?;
-        if self.await_ack(&done_rx).is_err() {
-            tracing::warn!(
-                "cut_and_flush: mix thread did not acknowledge within {:?}",
-                MIX_ACK_TIMEOUT
-            );
+        let answer = self.await_ack(&done_rx).ok();
+        if answer.is_none() {
+            tracing::warn!("The mix thread did not answer within {:?}", MIX_ACK_TIMEOUT);
         }
+        Ok(answer)
+    }
+
+    /// Flush what was already mixed: through the output when there is one,
+    /// otherwise (a headless engine, or between outputs) from the ring the
+    /// engine itself holds, as [`Self::close_output`] does.
+    fn flush_mixed(&mut self) {
         match &self.audio_output {
             Some(output) => output.flush(),
             None => {
@@ -1578,7 +1605,6 @@ impl PlaybackEngine {
                 }
             }
         }
-        Ok(())
     }
 
     /// Id of the track currently being heard (switches at the exact output
@@ -1671,7 +1697,8 @@ impl PlaybackEngine {
                 PlaybackError::NoTrackLoaded
             })?;
         tracing::info!("Seeking to position {}", position);
-        self.start_fresh(&path, Some(position), click)
+        let opened = self.open_or_refuse(&path, Some(position))?;
+        self.cut_to(&path, opened, Some(position), click)
     }
 
     /// [`seek`](Self::seek) by time: converts `position` to an interleaved
@@ -1690,6 +1717,34 @@ impl PlaybackEngine {
         let position = within_track(position, duration_ms);
         self.seek(format.sample_index(position))?;
         Ok(position)
+    }
+}
+
+/// Where a preload cut to starts in the output stream, from the mixer's
+/// answers to the detach and the promote (`None`: late), `produced` being the
+/// stream position now. A promote that answered says; after a detach that
+/// answered nothing is produced until the queued promote, so `produced` is
+/// its start; with both late it is unknown.
+fn promoted_start(
+    detached: Option<bool>,
+    promoted: Option<Option<u64>>,
+    produced: u64,
+) -> Option<u64> {
+    match (detached, promoted) {
+        (_, Some(Some(start))) => Some(start),
+        (Some(true), None) => Some(produced),
+        _ => None,
+    }
+}
+
+/// Log, once, that `path` was refused before anything was cut (#294), or
+/// that the output was lost on the way.
+fn refused(path: &Path, error: &PlaybackError) {
+    match error {
+        PlaybackError::OutputGone(_) => tracing::error!("Load of {path:?} failed: {error}"),
+        _ => tracing::warn!(
+            "Load of {path:?} refused, nothing dropped and the audible track plays on: {error}"
+        ),
     }
 }
 
@@ -1939,6 +1994,232 @@ mod tests {
         engine.pull_until_for_test("the track to finish", |s| s.finished);
     }
 
+    /// #294: a load the engine cannot open leaves the audible track playing.
+    mod refused_load {
+        use super::*;
+
+        /// A file that is there but no audio.
+        fn not_audio(dir: &tempfile::TempDir) -> PathBuf {
+            let path = dir.path().join("not-audio.flac");
+            std::fs::write(&path, b"this is no flac").expect("write the file");
+            path
+        }
+
+        /// The 30 s fixture, playing, with the 5 s one preloaded after it.
+        fn playing_with_a_preload() -> PlaybackEngine {
+            let mut engine = headless_engine_playing_medium();
+            engine
+                .preload_track(&fixture("short.flac"))
+                .expect("preload");
+            engine
+        }
+
+        fn refuses(path: &Path) {
+            refuses_on(playing_with_a_preload(), path);
+        }
+
+        /// `engine`, playing with a preload, refuses `path`: the same track
+        /// plays on from where it was, and the preload stays.
+        fn refuses_on(mut engine: PlaybackEngine, path: &Path) {
+            engine.pull_until_for_test("the track to play", |s| {
+                s.position_ms.is_some_and(|p| p >= 1_000)
+            });
+            let before = engine.status();
+
+            let result = block_on(engine.load_track(path, None));
+
+            assert!(result.is_err(), "the load is refused, got {result:?}");
+            let after = engine.status();
+            assert_eq!(after.audible, before.audible, "the same track");
+            assert_eq!(after.next, before.next, "the preload is kept");
+            assert!(!after.paused, "still playing");
+            assert_eq!(after.position_ms, before.position_ms, "not restarted");
+            assert!(engine.is_live(before.audible.expect("an audible track")));
+            let at = before.position_ms.expect("a position");
+            engine.pull_until_for_test("the position to rise", |s| {
+                s.position_ms.is_some_and(|p| p >= at + 1_000)
+            });
+            assert_eq!(engine.status().audible, before.audible);
+        }
+
+        #[test]
+        fn a_missing_file_is_refused_and_the_track_plays_on() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            refuses(&dir.path().join("gone.flac"));
+        }
+
+        #[test]
+        fn a_file_that_is_no_audio_is_refused_and_the_track_plays_on() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            refuses(&not_audio(&dir));
+        }
+
+        /// Not a sample is lost: what is heard across the refused load is what
+        /// the track plays without one.
+        #[test]
+        fn a_refused_load_leaves_no_gap() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut refused = headless_engine_playing_medium();
+            let (rate, mut heard) = pull_seconds(&mut refused, 1.0);
+            block_on(refused.load_track(&dir.path().join("gone.flac"), None))
+                .expect_err("the load is refused");
+            heard.extend(pull_seconds(&mut refused, 1.0).1);
+
+            let mut plain = headless_engine_playing_medium();
+            let (plain_rate, expected) = pull_seconds(&mut plain, 2.0);
+
+            assert_eq!(rate, plain_rate);
+            assert!(heard == expected, "the refused load cut the audio");
+        }
+
+        #[test]
+        fn a_refused_load_says_which_file_and_why() {
+            let captured = Captured::default();
+            let writer = captured.clone();
+            let _logs = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let gone = dir.path().join("gone.flac");
+            let mut engine = headless_engine_playing_medium();
+
+            block_on(engine.load_track(&gone, None)).expect_err("the load is refused");
+
+            let logs = captured.text();
+            let line = logs
+                .lines()
+                .find(|l| l.contains("WARN") && l.contains("refused"))
+                .unwrap_or_else(|| panic!("no refusal logged: {logs}"));
+            assert!(line.contains("gone.flac"), "{line}");
+        }
+
+        /// A preload the mixer no longer holds as its next (as when it
+        /// promoted it on its own after the engine last looked) is not cut
+        /// to: it is opened afresh before anything is cut, and its file being
+        /// gone is a refusal that keeps the track playing.
+        #[test]
+        fn a_preload_that_falls_back_to_a_gone_file_is_refused_and_the_track_plays_on() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let copy = dir.path().join("short.flac");
+            std::fs::copy(fixture("short.flac"), &copy).expect("copy the fixture");
+            let mut engine = headless_engine_playing_medium();
+            let preloaded = engine.preload_track(&copy).expect("preload");
+            std::fs::remove_file(&copy).expect("remove the file");
+            engine
+                .command_sender
+                .send(MixerCommand::ClearNext { id: preloaded })
+                .expect("the mixer takes commands");
+            engine.settle_for_test();
+            assert_eq!(engine.mixer_status.snapshot().next_id, 0, "no longer next");
+
+            refuses_on(engine, &copy);
+        }
+
+        /// No output opens at the new track's rate, not even the silent one:
+        /// the error and the log say the output is gone, never that the track
+        /// plays on. Nothing tries to get the old one back.
+        #[test]
+        fn a_load_after_which_no_output_opens_says_the_output_is_gone() {
+            let captured = Captured::default();
+            let writer = captured.clone();
+            let _logs = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(move || writer.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let mut engine = headless_engine_playing_medium();
+            engine.sinks = SinkKnowledge::Resolved(SinkRates::discrete(&[96_000]));
+            engine.opener =
+                Box::new(|_, _, _| Err(AudioOutputError::AudioDevice("no output".to_string())));
+
+            let result = block_on(engine.load_track(&fixture("long.flac"), None));
+
+            let Err(error) = result else {
+                panic!("expected an error, got {result:?}");
+            };
+            assert!(matches!(error, PlaybackError::OutputGone(_)), "{error:?}");
+            assert!(error.to_string().contains("output is gone"), "{error}");
+            let logs = captured.text();
+            assert!(logs.contains("output is gone"), "{logs}");
+            assert!(!logs.contains("plays on"), "{logs}");
+        }
+
+        /// A mixer that answers the cut late is logged, and is no failure of
+        /// a load that was opened: its commands stay in order, and once
+        /// delivered the new track is the mixer's and plays.
+        #[test]
+        fn a_cut_the_mixer_answers_late_still_switches() {
+            let mut engine = headless_engine_playing_medium();
+            let old = engine.audible_track_id().expect("an audible track");
+            let (held, held_back) = mpsc::channel();
+            let mixer = std::mem::replace(&mut engine.command_sender, held);
+
+            block_on(engine.load_track(&fixture("long.flac"), None)).expect("load");
+
+            let new = engine.audible_track_id().expect("a loaded track");
+            assert_ne!(new, old);
+            for command in held_back.try_iter() {
+                mixer.send(command).expect("the mixer takes commands");
+            }
+            engine.command_sender = mixer;
+            engine.settle_for_test();
+            assert_eq!(engine.mixer_status.snapshot().current_id, new);
+            engine.play().expect("play");
+            engine.pull_until_for_test("the new track to play", |s| {
+                s.audible == Some(new) && s.position_ms.is_some_and(|p| p >= 500)
+            });
+        }
+
+        /// A good load still cuts to the new track, paused at its start.
+        #[test]
+        fn a_good_load_still_switches() {
+            let mut engine = playing_with_a_preload();
+            engine.pull_until_for_test("the track to play", |s| {
+                s.position_ms.is_some_and(|p| p >= 1_000)
+            });
+            let old = engine.status().audible.expect("an audible track");
+
+            block_on(engine.load_track(&fixture("long.flac"), None)).expect("load");
+
+            let status = engine.status();
+            assert_ne!(status.audible, Some(old));
+            assert_eq!(status.position_ms, Some(0));
+            assert_eq!(status.next, None, "the preload is dropped");
+            assert!(status.paused);
+            engine.reconcile();
+            assert!(!engine.is_live(old), "the old track is dropped");
+            engine.play().expect("play");
+            engine.pull_until_for_test("the new track to play", |s| {
+                s.position_ms.is_some_and(|p| p >= 500)
+            });
+        }
+
+        /// A tracing writer that keeps what was logged.
+        #[derive(Clone, Default)]
+        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl Captured {
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+            }
+        }
+
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+    }
+
     fn headless_engine() -> PlaybackEngine {
         PlaybackEngine::new_headless_with_config(AudioOutputConfig::default())
     }
@@ -1953,11 +2234,11 @@ mod tests {
         let wanted = (f64::from(rate) * seconds) as usize * 2;
         let mut samples = Vec::new();
         while samples.len() < wanted {
-            let got = engine.pull_samples_for_test(PULL_BLOCK_SAMPLES);
+            // Never more than wanted: what is left stays in the ring for the next pull.
+            let got = engine.pull_samples_for_test(PULL_BLOCK_SAMPLES.min(wanted - samples.len()));
             assert!(!got.is_empty(), "the track stopped after {}", samples.len());
             samples.extend(got);
         }
-        samples.truncate(wanted);
         (rate, samples)
     }
 
@@ -2218,9 +2499,31 @@ mod tests {
     fn mix_step_detaches_the_current_track_and_acknowledges() {
         let mut rig = MixRig::with_current_and_next();
         let (done, acked) = mpsc::sync_channel(1);
-        rig.run(MixerCommand::DetachCurrent { done });
+        rig.run(MixerCommand::DetachCurrent { keep: 2, done });
         assert_eq!(rig.ids(), (0, 2));
-        acked.try_recv().expect("the detach is acknowledged");
+        assert!(acked.try_recv().expect("the detach is acknowledged"));
+    }
+
+    #[test]
+    fn a_preload_cut_starts_where_the_mixer_says_or_where_a_detach_left_it() {
+        assert_eq!(promoted_start(Some(true), Some(Some(7)), 9), Some(7));
+        assert_eq!(promoted_start(None, Some(Some(7)), 9), Some(7));
+        assert_eq!(
+            promoted_start(Some(true), None, 9),
+            Some(9),
+            "a late promote"
+        );
+        assert_eq!(promoted_start(None, None, 9), None, "both late");
+        assert_eq!(promoted_start(Some(true), Some(None), 9), None, "not next");
+    }
+
+    #[test]
+    fn mix_step_keeps_the_current_track_when_the_next_is_another_and_says_so() {
+        let mut rig = MixRig::with_current_and_next();
+        let (done, acked) = mpsc::sync_channel(1);
+        rig.run(MixerCommand::DetachCurrent { keep: 3, done });
+        assert_eq!(rig.ids(), (1, 2));
+        assert!(!acked.try_recv().expect("the detach is answered"));
     }
 
     #[test]
@@ -2861,23 +3164,31 @@ mod tests {
         assert_eq!(engine.next_track_id(), Some(second));
     }
 
-    /// A mixer that never answers (its commands go to a queue nobody reads):
-    /// cutting to the preload cannot promote it, so the engine falls back to a
-    /// normal load. The engine is driven by hand, so a missing answer is
-    /// certain and the test does not wait.
+    /// A mixer that answers late (its commands are held back): the cut to
+    /// the preload goes on in order, and with no promotion to start it from
+    /// the load is an error, never a guess. Delivered late, the commands
+    /// still make the preload the mixer's track. The engine is driven by
+    /// hand, so a missing answer is certain and the test does not wait.
     #[test]
-    fn a_mixer_that_never_acknowledges_makes_a_preload_load_normally() {
+    fn a_preload_cut_the_mixer_does_not_promote_in_time_is_an_error() {
         let mut engine = headless_engine_playing_medium();
         let short = fixture("short.flac");
         let preloaded = engine.preload_track(&short).expect("preload");
-        assert!(engine.preload.is_some());
+        let (held, held_back) = mpsc::channel();
+        let mixer = std::mem::replace(&mut engine.command_sender, held);
 
-        let (stalled, _unread) = mpsc::channel();
-        engine.command_sender = stalled;
+        let result = block_on(engine.load_track(&short, None));
 
-        block_on(engine.load_track(&short, None)).expect("load falls back to a normal load");
-        let audible = engine.audible_track_id().expect("a track is loaded");
-        assert_ne!(audible, preloaded, "a fresh load, not the promoted preload");
+        assert!(
+            matches!(result, Err(PlaybackError::NotPromoted)),
+            "{result:?}"
+        );
+        for command in held_back.try_iter() {
+            mixer.send(command).expect("the mixer takes commands");
+        }
+        engine.command_sender = mixer;
+        engine.settle_for_test();
+        assert_eq!(engine.mixer_status.snapshot().current_id, preloaded);
     }
 
     /// What a test PipeWire answers when the engine asks for a sink.
@@ -3341,6 +3652,39 @@ mod tests {
                 speaker.tried(),
                 vec![spec(None, 48_000), silent_spec(48_000)]
             );
+        }
+
+        /// #291: a restart of mdma-audio, after an earlier fall back saved the
+        /// mute, with the speaker plugged in all along. No output opens until
+        /// the first track (so `Loaded` says absent until then); that track
+        /// opens the saved speaker, with no set-output, and stays muted.
+        #[test]
+        fn a_restart_opens_the_saved_speaker_at_the_first_track() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let path = tmp.path().join("audio_config.json");
+            let saved = AudioOutputConfig {
+                device_name: Some("dac".to_string()),
+                muted: true,
+                ..AudioOutputConfig::default()
+            };
+            save_audio_config(&path, &saved).expect("save");
+            let speaker = FakeSpeaker::default();
+            let pw = FakePipewire::up_with(Some(sink("dac", SinkRates::discrete(&[48_000]))));
+            let mut engine = PlaybackEngine::new_headless(path).expect("engine");
+            engine.opener = speaker.opener();
+            engine.lookup = pw.lookup();
+
+            assert_eq!(engine.current_output, None, "nothing opens before a track");
+            assert_eq!(engine.status().output, OutputHealth::Absent);
+
+            load_medium(&mut engine);
+            engine.play().expect("play");
+
+            assert_eq!(speaker.tried(), vec![spec(Some("dac"), 48_000)]);
+            assert_eq!(pw.asked(), vec![Some("dac".to_string())]);
+            let status = engine.status();
+            assert!(!status.silent, "the speaker is used");
+            assert!(status.muted, "the saved mute holds");
         }
 
         #[test]
@@ -3808,12 +4152,15 @@ mod tests {
         mix_step(&mut mixer, &mut scratch, &cmd_rx);
         assert_eq!(mixer_output.len(), 2048);
 
-        let (detach_tx, detach_rx) = mpsc::sync_channel::<()>(1);
+        let (detach_tx, detach_rx) = mpsc::sync_channel::<bool>(1);
         cmd_tx
-            .send(MixerCommand::DetachCurrent { done: detach_tx })
+            .send(MixerCommand::DetachCurrent {
+                keep: 2,
+                done: detach_tx,
+            })
             .unwrap();
         mix_step(&mut mixer, &mut scratch, &cmd_rx);
-        detach_rx.try_recv().expect("the detach is acknowledged");
+        assert!(detach_rx.try_recv().expect("the detach is acknowledged"));
 
         // The output flush: discard everything A produced.
         let mut sink = vec![0.0f32; 4096];

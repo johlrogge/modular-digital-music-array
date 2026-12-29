@@ -63,6 +63,8 @@ One shared type, `PlayRef::{Track(CanonicalHash), Recording(RecordingId)}`, in p
 - `StreamTrackInfo` gains `#[serde(default)] recording: Option<RecordingId>`, with `content_hash` set to `None`.
 - Older clients fail to parse only while a recording is audible. Upgrade node and CLI together, as now.
 
+> Amended (build plan #237): `ResponseData::NowPlaying` carries `Option<PlayRef>`. The console's `ApiPlayer.now` passes the PlayRef through unchanged, and its `recording` field carries the recordings row while one is audible. A recording is playable only when it is Active or Binned and every part is stored with a known duration: `RecordingInfo::playable()`, the one rule for the node and the browser. mdma-audio clears its part preload on any track `Load`.
+
 ## Alternatives considered
 
 - **A library track for the recording (option iii).** Rejected per ADR-038.
@@ -86,7 +88,7 @@ One shared type, `PlayRef::{Track(CanonicalHash), Recording(RecordingId)}`, in p
   - Tests: a recording is held and returned; Play now ends it with no recording fact; Skip is refused; the queue is untouched.
   - mdma-gateway passthrough test.
 - **B2: mdma-audio.**
-  - A pure `PartPlan` (durations, `locate`, `global`, next part to preload) with unit tests. The browser's twin of `PartPlan` lives in ADR-064's `gaplessChain.js` (`partLengths`/`globalPosition`).
+  - A pure `PartPlan` (durations, `locate`, `global`, next part to preload) with unit tests. The browser's twin of `PartPlan` lives in ADR-064's `gaplessChain.js` (`lengthsOf`/`globalPosition`).
   - Resolve and refuse; advance parts on each handled command, including the 200 ms `Loaded` poll. Seek across parts; `Finished` only after the last part.
   - One real-engine test with two short fixture FLACs (needs PipeWire, the existing pattern).
 - **B3: console.**

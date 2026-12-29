@@ -7,12 +7,16 @@ import {
   blocked,
   unblocked,
   refuse,
+  resolved,
+  unresolved,
   restart,
   initial,
   view,
   median,
   sourceOf,
+  listenOf,
   partsOf,
+  nextOf,
   failure,
   errorText,
   formatOf,
@@ -22,8 +26,6 @@ import {
   onHear,
   onLeave,
   onRestore,
-  onHold,
-  onFree,
   watch,
   sounds,
   PLAYING_ELSEWHERE,
@@ -39,7 +41,7 @@ import {
   LISTEN_HERE,
   LISTENING_HERE,
   CANT_KEEP_UP,
-  HELD_BY_RECORDING,
+  CANT_LOAD_RECORDING,
   TAP_TO_LISTEN,
   MEDIA_ERR_ABORTED,
   MEDIA_ERR_NETWORK,
@@ -47,6 +49,7 @@ import {
   MEDIA_ERR_SRC_NOT_SUPPORTED,
 } from "../static/js/listenLogic.js";
 import { nodeClock, clockTick, STALL_MS } from "../static/js/logic.js";
+import { api, ApiError } from "../static/js/core.js";
 
 function eq(actual, expected) {
   const [a, e] = [JSON.stringify(actual), JSON.stringify(expected)];
@@ -60,6 +63,9 @@ const T = 100000; // the time of the follower's last position update
 const L = LEAD_START_MS;
 
 const pos = (ms, hash = A) => ({ hash, position_ms: ms });
+/** The parts of track `hash` as a load carries them: its file, length unknown. */
+const track = (hash) => partsOf({ now: hash, ref: hash }, null);
+
 /** The node plays A at `ms`, the output running. */
 const node = (ms = 10000, over = {}) => ({ state: "playing", now: A, offline: false, output: "running", position: pos(ms), preview: null, ...over });
 /** The element plays A at `ms`. */
@@ -85,7 +91,7 @@ Deno.test("node idle: the element pauses, and a paused one is left alone", () =>
 
 Deno.test("the first update of an item the element does not hold: load at the node's position plus the lead, and play", () => {
   const r = tick(initial(), node(), element(0, { item: null, paused: true }), T);
-  eq(r.action, { type: "load", item: A, src: "/export/sha256%3Aaa", atMs: 10000 + L, play: true });
+  eq(r.action, { type: "load", item: A, parts: [{ url: "/export/sha256%3Aaa", duration_ms: null }], atMs: 10000 + L, play: true });
   eq(r.follower.requestedAt, T); // the lead is measured from here
 });
 
@@ -99,19 +105,19 @@ Deno.test("the extrapolation stops EXTRAPOLATE_CAP_MS (1500 ms) past the last up
 
 Deno.test("node paused on another item: load it where the node stands, paused, no lead and no request", () => {
   const r = tick(initial(), node(10000, { state: "paused" }), element(0, { item: B }), T);
-  eq(r.action, { type: "load", item: A, src: sourceOf(A), atMs: 10000, play: false });
+  eq(r.action, { type: "load", item: A, parts: track(A), atMs: 10000, play: false });
   eq(r.follower.requestedAt, null);
 });
 
 Deno.test("preview: the node previews another track, the element loads it like any other item", () => {
   const pv = node(30000, { now: PV, position: pos(30000, PV), preview: { back_to: A, back_at_ms: 42000 } });
   const r = tick(following(), pv, element(), T + 500);
-  eq(r.action, { type: "load", item: PV, src: sourceOf(PV), atMs: 30000 + L, play: true });
+  eq(r.action, { type: "load", item: PV, parts: track(PV), atMs: 30000 + L, play: true });
 });
 
 Deno.test("Back: the node returns to the held track where it was, the element follows by the same rule", () => {
   const f = { ...initial(), clock: clockTick(nodeClock(), pos(31000, PV), T, true) };
-  eq(tick(f, node(42000), element(31500, { item: PV }), T + 500).action, { type: "load", item: A, src: sourceOf(A), atMs: 42000 + L, play: true });
+  eq(tick(f, node(42000), element(31500, { item: PV }), T + 500).action, { type: "load", item: A, parts: track(A), atMs: 42000 + L, play: true });
 });
 
 Deno.test("a new item whose position has not come yet: the old one stops, nothing is guessed", () => {
@@ -129,7 +135,8 @@ Deno.test("a late position tick of the previous track is no position: no load at
 });
 
 Deno.test("a track is one part: its file as stored, the hash encoded", () => {
-  eq(partsOf("sha256:ab/c"), ["/export/sha256%3Aab%2Fc"]);
+  eq(partsOf({ now: "sha256:ab/c", ref: "sha256:ab/c" }, null), [{ url: "/export/sha256%3Aab%2Fc", duration_ms: null }]);
+  eq(sourceOf("sha256:ab/c"), "/export/sha256%3Aab%2Fc");
 });
 
 /* ------------------------------------------------------------ transport */
@@ -525,9 +532,6 @@ function browser(n) {
       take(i, onLeave(tabs[i].mode, tabs[i].f, env(i)));
       tabs[i].gone = true;
     },
-    /** A recording takes the device in tab `i`, and lets it go (local events, no messages). */
-    hold: (i) => take(i, onHold(tabs[i].mode, tabs[i].f)),
-    free: (i) => take(i, onFree(tabs[i].mode, tabs[i].f)),
     /** Deliver everything said, and what that makes the tabs say. */
     flush() {
       while (queue.length) {
@@ -550,7 +554,7 @@ const off50 = said50(LISTEN_OFF);
 
 Deno.test("onPress: the whole table, one press from each state", () => {
   for (const mode of ["off", "waiting"]) eq(sum(onPress(mode, initial(), at50)), ["on", false, at50, [claim50]]);
-  for (const mode of ["on", "held", "elsewhere"]) eq(sum(onPress(mode, initial(), at50)), ["off", false, null, [off50]]);
+  for (const mode of ["on", "elsewhere"]) eq(sum(onPress(mode, initial(), at50)), ["off", false, null, [off50]]);
   // The browser refused: the press is the gesture, it plays again and claims anew.
   eq(sum(onPress("on", blocked(initial()), at50)), ["on", false, at50, [claim50]]);
 });
@@ -577,7 +581,7 @@ Deno.test("onHear: a tab that does not sound shows what it hears: claim elsewher
 });
 
 Deno.test("onHear: a tab that sounds yields only to a message newer than its own claim, ordered by (at, tab)", () => {
-  for (const mode of ["on", "held"]) {
+  for (const mode of ["on"]) {
     for (const [kind, to] of [[LISTEN_CLAIM, "elsewhere"], [LISTEN_OFF, "off"], [LISTEN_LEFT, "waiting"]]) {
       for (const from of newerOnes) eq(heardBy(mode, kind, from).mode, to);
       for (const from of olderOnes) {
@@ -590,7 +594,7 @@ Deno.test("onHear: a tab that sounds yields only to a message newer than its own
 
 Deno.test("onHear: a query is answered with a claim, stamped as the tab's own, by the tab that sounds, whatever the browser did; nobody else answers", () => {
   const stamped = { kind: LISTEN_CLAIM, tab: "t5", at: 100 };
-  for (const mode of ["on", "held"]) {
+  for (const mode of ["on"]) {
     const next = heardBy(mode, LISTEN_QUERY, { tab: "t0", at: 500 });
     eq([next.mode, next.say], [mode, [stamped]]);
   }
@@ -600,7 +604,7 @@ Deno.test("onHear: a query is answered with a claim, stamped as the tab's own, b
 });
 
 Deno.test("onHear: what is not a message of ours changes nothing", () => {
-  for (const mode of ["off", "waiting", "on", "held", "elsewhere"]) {
+  for (const mode of ["off", "waiting", "on", "elsewhere"]) {
     for (const kind of ["hello", "constructor", undefined]) eq(heardBy(mode, kind, { tab: "t0", at: 999 }).mode, mode);
   }
 });
@@ -615,7 +619,7 @@ Deno.test("onRestore: a saved on is waiting, anything else is off; it asks, clai
 
 Deno.test("onLeave: the tab goes where a reload would put it; only a tab that sounds says left", () => {
   const left = [said50(LISTEN_LEFT)];
-  for (const mode of ["on", "held"]) eq([onLeave(mode, initial(), at50).mode, onLeave(mode, initial(), at50).say], ["waiting", left]);
+  for (const mode of ["on"]) eq([onLeave(mode, initial(), at50).mode, onLeave(mode, initial(), at50).say], ["waiting", left]);
   for (const mode of ["waiting", "elsewhere"]) eq([onLeave(mode, initial(), at50).mode, onLeave(mode, initial(), at50).say], ["waiting", []]);
   eq([onLeave("off", initial(), at50).mode, onLeave("off", initial(), at50).say], ["off", []]);
 });
@@ -625,7 +629,7 @@ Deno.test("a follower the browser refused loads nothing for a new item; the pres
   eq(tick(f, node(), element(0, { item: null, paused: true }), T).action, { type: "none" });
   eq(tick(f, node(), element(0, { item: B }), T).action, { type: "pause" }); // what was playing stops
   const pressed = onPress("on", f, at50).follower;
-  eq(tick(pressed, node(), element(0, { item: null, paused: true }), T).action, { type: "load", item: A, src: sourceOf(A), atMs: 10000 + L, play: true });
+  eq(tick(pressed, node(), element(0, { item: null, paused: true }), T).action, { type: "load", item: A, parts: track(A), atMs: 10000 + L, play: true });
   // The same item, already loaded: the press plays it from where the node is.
   eq(look(following({ blocked: false }), node(), element(10000, { paused: true }), T + 100).action, { type: "play", atMs: 10000 + 100 + L });
   eq(look(following({ blocked: true }), node(), element(10000, { paused: true }), T + 100).action, { type: "none" }); // not before the press
@@ -774,34 +778,6 @@ Deno.test("one browser: a tab whose browser refused to play is still the one tha
   eq([b.modes(), b.tabs[0].f.blocked], [["on", "elsewhere"], false]);
 });
 
-Deno.test("one browser: held by a recording is still the sounding tab: it answers a query, and a press turns all off", () => {
-  const b = browser(2);
-  b.press(0);
-  b.flush();
-  b.hold(0); // a recording took the device (a local event, not a message)
-  b.load(1);
-  b.flush();
-  eq(b.modes(), ["held", "elsewhere"]);
-  eq(b.tabs[0].f.claimed, { at: 1001, tab: "t0" }); // it still listens: the claim is kept
-  b.press(0);
-  b.flush();
-  eq(b.modes(), ["off", "off"]);
-  const c = browser(1);
-  c.press(0);
-  c.hold(0);
-  c.free(0); // the recording stopped: it plays on
-  eq([c.modes(), c.tabs[0].f.claimed], [["on"], { at: 1001, tab: "t0" }]);
-});
-
-Deno.test("onHold and onFree: only a tab that plays holds, only a held tab plays on; nothing is said", () => {
-  const f = { ...following({ lead: 300 }), claimed: own, blocked: false };
-  const held = onHold("on", f);
-  eq([held.mode, held.follower.claimed, held.follower.lead, held.follower.clock, held.say], ["held", own, 300, f.clock, []]);
-  for (const mode of ["off", "waiting", "held", "elsewhere"]) eq(onHold(mode, f), { mode, follower: f, say: [] });
-  eq(onFree("held", held.follower).mode, "on");
-  for (const mode of ["off", "waiting", "on", "elsewhere"]) eq(onFree(mode, f), { mode, follower: f, say: [] });
-});
-
 /* ------------------------------------------------------------ every tab keeps the node's clock */
 
 Deno.test("watch: reconcile is watch then decide; a tab that does not listen keeps the clock, and the follower is otherwise untouched", () => {
@@ -814,7 +790,7 @@ Deno.test("a waiting tab that watched a few ticks: the press loads inside the ge
   for (const i of [1, 2, 3]) f = watch(f, { player: node(10000 + 1000 * i), now: T + 1000 * i, tick: true }).follower;
   const pressedF = onPress("waiting", f, at50).follower;
   const r = reconcile(pressedF, { player: node(13000), now: T + 3500, element: element(0, { item: null, paused: true }), tick: false });
-  eq(r.action, { type: "load", item: A, src: sourceOf(A), atMs: 13500 + L, play: true });
+  eq(r.action, { type: "load", item: A, parts: track(A), atMs: 13500 + L, play: true });
   eq(r.follower.resyncs, []);
 });
 
@@ -826,37 +802,213 @@ Deno.test("a tab turned off mid-track while the node paused, resumed and ran on:
   step(node(13000), 6000, true);
   step(node(14000), 7000, true);
   const r = reconcile(onPress("off", f, at50).follower, { player: node(14500), now: T + 7500, element: element(0, { item: null, paused: true }) });
-  eq(r.action, { type: "load", item: A, src: sourceOf(A), atMs: 14500 + L, play: true });
+  eq(r.action, { type: "load", item: A, parts: track(A), atMs: 14500 + L, play: true });
   eq(r.follower.resyncs, []);
   // What a tab that stopped watching would do: load where the node was when it stopped, plus the capped run on.
   const stale = reconcile(onPress("off", restart(following()), at50).follower, { player: node(14500), now: T + 7500, element: element(0, { item: null, paused: true }) });
   eq(stale.action.atMs < 14500, true);
 });
 
-Deno.test("the states: off, waiting, on-playing, on-refused, held and elsewhere each show what they are", () => {
+Deno.test("the states: off, waiting, on-playing, on-refused and elsewhere each show what they are", () => {
   eq(view("off", initial(), node()).pressed, false);
   eq(view("waiting", initial(), node()), { pressed: true, tooltip: LISTENING_HERE + ": " + TAP_TO_LISTEN, note: TAP_TO_LISTEN });
   eq(view("on", initial(), node()), { pressed: true, tooltip: LISTENING_HERE, note: "" });
   eq(view("on", blocked(initial()), node()).note, TAP_TO_LISTEN);
-  eq(view("held", initial(), node()).note, HELD_BY_RECORDING);
   eq(view("elsewhere", initial(), node()).pressed, true);
   eq([PLAYING_ELSEWHERE], ["Playing in another tab"]);
-  eq([sounds("on"), sounds("held"), sounds("off"), sounds("waiting"), sounds("elsewhere")], [true, true, false, false, false]);
+  eq([sounds("on"), sounds("off"), sounds("waiting"), sounds("elsewhere")], [true, false, false, false]);
 });
 
 /* ------------------------------------------------------------ the toggle */
 
-Deno.test("the toggle: off, following, held by a recording, waiting for a press, can't keep up", () => {
+Deno.test("the toggle: off, following, waiting for a press, can't keep up", () => {
   eq(view("off", initial(), node()), { pressed: false, tooltip: LISTEN_HERE, note: "" });
   eq(view("on", initial(), node()), { pressed: true, tooltip: LISTENING_HERE, note: "" });
-  eq(view("held", initial(), node()), { pressed: true, tooltip: LISTENING_HERE + ": " + HELD_BY_RECORDING, note: HELD_BY_RECORDING });
   eq(view("on", blocked(initial()), node()).note, TAP_TO_LISTEN);
   eq(view("on", { ...initial(), struggling: true }, node()).note, CANT_KEEP_UP);
-  eq([LISTEN_HERE, HELD_BY_RECORDING, TAP_TO_LISTEN], ["Listen on this device", "Paused: a recording is playing here", "Tap to start listening here"]);
+  eq([LISTEN_HERE, TAP_TO_LISTEN], ["Listen on this device", "Tap to start listening here"]);
 });
 
 Deno.test("the toggle: a refusal outranks the other notes, only for the item it is about", () => {
   const f = refuse(blocked({ ...initial(), struggling: true }), A, "gone");
   eq(view("on", f, node()).note, "gone");
   eq(view("on", f, node(0, { now: B })).note, TAP_TO_LISTEN);
+});
+
+/* ------------------------------------------------------------ a recording (#237 slice 3, ADR-064 S5) */
+
+const UUID = "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9";
+const REC = "recording:" + UUID; // the key store.player.now holds; store.player.ref holds the node's value
+const ANSWER = { parts: [{ url: "/api/recordings/" + UUID + "/parts/0", duration_ms: 60_000 }, { url: "/api/recordings/" + UUID + "/parts/1", duration_ms: 30_000 }], duration_ms: 90_000 };
+/** The node plays the recording at global `ms`, held over A. */
+const recording = (ms = 59_000, over = {}) => node(ms, { now: REC, ref: { recording: UUID }, position: pos(ms, REC), preview: { back_to: A, back_at_ms: 42000 }, ...over });
+/** A follower that has the recording's parts and saw it at `ms` at time T. */
+const withParts = (ms = 59_000, over = {}) => ({ ...initial(), clock: clockTick(nodeClock(), pos(ms, REC), T, true), source: { item: REC, parts: ANSWER.parts }, ...over });
+
+Deno.test("a recording: its parts are asked for once, from the listen route, and the old item stops meanwhile", () => {
+  const r = tick(following(), recording(), element(), T + 500);
+  eq(r.action, { type: "resolve", item: REC, recording: UUID });
+  eq(r.follower.resolving, REC);
+  // While the answer is out nothing is asked again, and nothing of the old item plays.
+  eq(tick(r.follower, recording(60_000), element(), T + 1500).action, { type: "pause" });
+  eq(tick(r.follower, recording(60_000), element(0, { item: null, paused: true }), T + 1500).action, { type: "none" });
+});
+
+Deno.test("a recording: asked for as soon as it is audible, before its position or a press comes", () => {
+  eq(look(initial(), recording(0, { position: null }), element(0, { item: null, paused: true })).action.type, "resolve");
+  eq(look(blocked(initial()), recording(0, { position: null }), element(0, { item: null, paused: true })).action.type, "resolve");
+});
+
+Deno.test("a recording: once its parts came it loads them at the node's global position plus the lead", () => {
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  const f = resolved(asked, REC, ANSWER);
+  eq([f.resolving, f.source], [null, { item: REC, parts: ANSWER.parts }]);
+  const r = tick(f, recording(59_100), element(0, { item: null, paused: true }), T + 100);
+  eq(r.action, { type: "load", item: REC, parts: ANSWER.parts, atMs: 59_100 + L, play: true });
+});
+
+Deno.test("a recording: an answer the follower no longer waits for (it started over) changes nothing", () => {
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  const over = restart(asked);
+  eq(resolved(over, REC, ANSWER), over);
+  eq(unresolved(over, REC, { status: 404, body: { error: "gone" } }), over);
+});
+
+Deno.test("a recording: the element follows the node's global position, across the join of two parts, with no seek", () => {
+  // Part 0 is 60 s: the node goes from 58 s to 61 s, through the join; the chain's global position keeps up.
+  let f = withParts(58_000);
+  for (const [i, ms] of [[1, 59_000], [2, 60_000], [3, 61_000]]) {
+    const r = tick(f, recording(ms), element(ms + 40, { item: REC }), T + 1000 * i);
+    eq([ms, r.action, r.follower.clock.ms, r.follower.resyncs], [ms, { type: "none" }, ms, []]);
+    f = r.follower;
+  }
+});
+
+Deno.test("a recording: a seek on the node into the second part is followed at once, at the global position", () => {
+  const f = withParts(10_000);
+  const r = tick(f, recording(75_000), element(11_000, { item: REC }), T + 1000);
+  eq(r.action, { type: "seek", atMs: 75_000 + L });
+});
+
+Deno.test("a recording: the node goes back to the track: the element loads the track where the node is; back to the recording needs no new request", () => {
+  const f = withParts(61_000);
+  const back = tick(f, node(42_000), element(61_000, { item: REC }), T + 1000);
+  eq(back.action, { type: "load", item: A, parts: track(A), atMs: 42_000 + L, play: true });
+  const again = tick(back.follower, recording(0), element(43_000), T + 3000);
+  eq(again.action, { type: "load", item: REC, parts: ANSWER.parts, atMs: L, play: true });
+});
+
+Deno.test("a recording the listen route refuses: its own words, not tried again until the node plays another", () => {
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  const words = "the audio of that recording is not on the node";
+  const f = unresolved(asked, REC, { status: 404, body: { error: words } });
+  eq([f.resolving, f.refused], [null, { item: REC, notice: words }]);
+  eq(view("on", f, recording()).note, words);
+  eq(tick(f, recording(60_000), element(0, { item: null, paused: true }), T + 1000).action, { type: "none" });
+  // A 404 without words says what it is about: a recording, never "that track's file".
+  eq(unresolved(asked, REC, { status: 404, body: null }).refused.notice, "That recording's file is gone from the node");
+  // The node goes back to the track: that plays.
+  eq(tick(f, node(42_000), element(0, { item: null, paused: true }), T + 2000).action.type, "load");
+});
+
+Deno.test("a recording whose listen answer failed in passing is asked for again at the next update", () => {
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  for (const status of [0, 503, 500]) {
+    const f = unresolved(asked, REC, { status, body: { error: "the library: timed out" } });
+    eq([f.resolving, f.refused], [null, null]);
+    eq(tick(f, recording(60_000), element(0, { item: null, paused: true }), T + 1000).action.type, "resolve");
+  }
+});
+
+Deno.test("a recording whose listen answer fails in passing says why beside the toggle while it lasts, and the note goes once the answer comes", () => {
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  const timedOut = unresolved(asked, REC, { status: 503, body: { error: "the library: timed out" } });
+  eq(view("on", timedOut, recording()).note, CANT_LOAD_RECORDING + ": the library: timed out (trying again)");
+  // No words of the node's: the console's wording of a lost connection (errors.js), or errorText's of the status.
+  eq(view("on", unresolved(asked, REC, { status: 0, body: { error: "offline" } }), recording()).note, "The node did not answer. (trying again)");
+  eq(view("on", unresolved(asked, REC, { status: 502, body: null }), recording()).note, "Couldn't load that recording (HTTP 502) (trying again)");
+  // Only about that recording: the node back on the track shows no note.
+  eq(view("on", timedOut, node()).note, "");
+  // Asked again (one try per store event), and this time it answers: the note goes.
+  const again = tick(timedOut, recording(60_000), element(0, { item: null, paused: true }), T + 1000).follower;
+  eq(view("on", resolved(again, REC, ANSWER), recording()).note, "");
+});
+
+Deno.test("a listen answer given up while its body is read says the node did not answer, not that the file can't play", async () => {
+  // The headers came; the 10 s give-up aborts the body read. api() rejects with the ApiError of no answer.
+  const saved = globalThis.fetch;
+  globalThis.fetch = () => Promise.resolve({ status: 200, ok: true, text: () => Promise.reject(new DOMException("aborted", "AbortError")) });
+  let e;
+  try {
+    await api(listenOf(UUID), { signal: new AbortController().signal });
+  } catch (err) {
+    e = err;
+  } finally {
+    globalThis.fetch = saved;
+  }
+  eq([e instanceof ApiError, e.status], [true, 0]);
+  const asked = tick(initial(), recording(), element(0, { item: null, paused: true }), T).follower;
+  eq(view("on", unresolved(asked, REC, e), recording()).note, "The node did not answer. (trying again)");
+});
+
+Deno.test("a part of a recording that is gone says recording, a track's file says track", () => {
+  eq(failure({ code: MEDIA_ERR_SRC_NOT_SUPPORTED, reached: true, status: 404, recording: true }), { refuse: "That recording's file is gone from the node" });
+  eq(errorText({ status: 404, recording: true }), "That recording's file is gone from the node");
+  eq(errorText({ code: MEDIA_ERR_NETWORK, recording: true }), "Lost the connection while loading that recording");
+  eq(failure({ code: MEDIA_ERR_SRC_NOT_SUPPORTED, reached: true, status: 404 }), { refuse: "That track's file is gone from the node" });
+});
+
+/* ------------------------------------------------------------ the next track (#295, ADR-064 S3) */
+
+const LENGTH = 300_000; // A's length, as the node says it
+/** The node plays A at `ms` of LENGTH, with B then PV queued. */
+const ending = (ms, over = {}) => node(ms, { position: { hash: A, position_ms: ms, duration_ms: LENGTH }, queue: [B, PV], ...over });
+const offerB = { key: B, part: { url: "/export/sha256%3Abb", duration_ms: null }, at: LENGTH };
+
+Deno.test("next track: queue[0] is offered as one part from where the track ends (the chain decides when to load it)", () => {
+  eq(nextOf(ending(10_000)), offerB);
+  eq(nextOf(ending(299_000)), offerB);
+  eq(nextOf(ending(290_000, { state: "paused" })), offerB);
+});
+
+Deno.test("next track: none for a preview or a recording (the node goes back, not on), an empty queue, an unknown length, the same track again, idle, or a late tick of another item", () => {
+  const at = (over) => nextOf(ending(290_000, over));
+  eq(at({ preview: { back_to: PV, back_at_ms: 1000 } }), null);
+  eq(nextOf(recording(80_000, { queue: [B] })), null);
+  eq(at({ queue: [] }), null);
+  eq(at({ queue: undefined }), null);
+  eq(at({ position: { hash: A, position_ms: 290_000, duration_ms: null } }), null);
+  eq(at({ queue: [A, B] }), null);
+  eq(at({ state: "idle" }), null);
+  eq(at({ position: { hash: PV, position_ms: 290_000, duration_ms: LENGTH } }), null);
+});
+
+Deno.test("next track: the node switched to the track the chain plays already: a join, no load, and no request to time", () => {
+  const onB = node(400, { now: B, position: pos(400, B) });
+  const r = tick(following({}, 299_000), onB, element(300_300, { next: B, nextPlays: true }), T + 1000);
+  eq(r.action, { type: "join", item: B, parts: track(B), atMs: 400 + L, play: true });
+  eq([r.follower.requestedAt, r.follower.drifts, r.follower.refused], [null, [], null]);
+  // Not started yet (a Skip): the join starts it, so it is a request, timed for the lead.
+  const skipped = tick(following({}, 290_000), onB, element(290_000, { next: B, nextPlays: false, paused: true }), T + 1000);
+  eq([skipped.action.type, skipped.follower.requestedAt], ["join", T + 1000]);
+  // Paused on the node: joined where it stands, paused.
+  const paused = tick(following({}, 299_000), node(400, { now: B, state: "paused", position: pos(400, B) }), element(299_900, { next: B, paused: true }), T + 1000);
+  eq(paused.action, { type: "join", item: B, parts: track(B), atMs: 400, play: false });
+});
+
+Deno.test("next track: before the switch's position comes, a chain that started the next track at the end plays on", () => {
+  eq(look(following({}, 299_000), node(0, { now: B, position: null }), element(300_100, { next: B, nextPlays: true })).action, { type: "none" });
+});
+
+Deno.test("next track: a switch before the chain started it (a Skip) stops the old track at once; the spare is kept, and joined at the position", () => {
+  const skipped = node(0, { now: B, position: null });
+  eq(look(following({}, 290_000), skipped, element(290_000, { next: B, nextPlays: false })).action, { type: "pause" });
+  eq(look(following({}, 290_000), skipped, element(290_000, { next: B, nextPlays: false, paused: true })).action, { type: "none" });
+  const onB = node(300, { now: B, position: pos(300, B) });
+  eq(tick(following({}, 290_000), onB, element(290_000, { next: B, paused: true }), T + 300).action, { type: "join", item: B, parts: track(B), atMs: 300 + L, play: true });
+});
+
+Deno.test("next track: the node went somewhere else than the track followed: the normal load", () => {
+  const onPV = node(30_000, { now: PV, position: pos(30_000, PV) });
+  eq(tick(following({}, 290_000), onPV, element(290_500, { next: B }), T + 500).action, { type: "load", item: PV, parts: track(PV), atMs: 30_000 + L, play: true });
 });

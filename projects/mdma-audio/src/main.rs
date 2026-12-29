@@ -1,3 +1,4 @@
+mod part_plan;
 mod server;
 
 use clap::Parser;
