@@ -231,7 +231,8 @@ mod tests {
     // Raised 211 to 213 KiB with the beat grid editor as an utsikt App (#262 S2c: editorApp.ts, editorShell.ts; editor.js and overview.js's picker, legend and row deleted; the strip's marks action); measured 217396 B
     // Raised 213 to 215 KiB with one transport keymap for the deck and the editor (#250 F4: transportKeys.js; hot cue slots are capitals, pins lettered A-H); measured 219239 B
     // Raised 215 to 216 KiB with making rekordbox's cues yours in the editor (#250 C4 S3: y adopts, Y reverts, the cue owner readout); measured 220500 B
-    const JS_BUDGET_GZ: usize = 216 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
+    // Raised 216 to 218 KiB with your own phrase starts in the editor (#305 S1: p+letter, dp, > and <, tints by type); measured 222659 B
+    const JS_BUDGET_GZ: usize = 218 * 1024; // a tripwire against unintended growth of what goes over the wire for every view; when a feature needs the room, raise it on purpose to the measured size rounded up to a whole KiB
 
     fn header_of(res: &Response, name: header::HeaderName) -> &str {
         res.headers()
