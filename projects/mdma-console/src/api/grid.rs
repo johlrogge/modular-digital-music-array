@@ -558,11 +558,14 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
                 }));
                 return refused(&track, &ClientError::Protocol(changed));
             }
-            // The beat under the position is the node's to find: the same snap everywhere.
+            // The beat under the position is the node's to find: the nearest one in the track,
+            // the beat the editor shows, as a cue's (#311). A beat before the track is never it.
             let edited = match shift {
                 Shift::Nudge(ms) => grid.nudged(ms),
-                Shift::Bar(at_ms) => grid.with_bar_start_at(grid.nearest_beat_number(at_ms)),
-                Shift::Phrase(at_ms) => grid.with_phrase_start_at(grid.nearest_beat_number(at_ms)),
+                Shift::Bar(at_ms) => grid.with_bar_start_at(grid.nearest_beat_on_track(at_ms)),
+                Shift::Phrase(at_ms) => {
+                    grid.with_phrase_start_at(grid.nearest_beat_on_track(at_ms))
+                }
             };
             // An edit names the grid it was computed from, so a write between the read and
             // this one is refused by the library.
@@ -1284,6 +1287,53 @@ mod tests {
         let (grid, _) = written(&sent);
         assert_eq!((grid.first_beat_ms, grid.beat_one), (100, 3));
         assert_eq!(grid.bpm, grid_at(100).bpm);
+    }
+
+    /// #311, Gloria-like: 130 BPM, 4/4, beat 0 at 460.385 ms, so the lattice's beat -1 falls at
+    /// -1.153 ms, more than `BEAT_TOLERANCE_NS` before the track: the editor doesn't show it.
+    fn hidden_beat_grid() -> BeatGridInfo {
+        let grid = BeatGridInfo::new(460, Bpm::from_u32(130).unwrap(), 4)
+            .grid()
+            .unwrap()
+            .with_first_beat_ns(460_385_000);
+        assert_eq!(
+            grid.first_beat_in_track(),
+            0,
+            "beat -1 is outside the track"
+        );
+        assert_eq!(grid.nearest_beat_number(0), -1, "beat -1 is nearest 0 ms");
+        BeatGridInfo::from_lattice(&grid)
+    }
+
+    /// The grid that `op` at 0:00 on [`hidden_beat_grid`] asks the library to write.
+    async fn edit_at_zero_on_the_hidden_beat_grid(op: &str) -> BeatGridInfo {
+        let (gw, sent) = library(Some(hidden_beat_grid()), set_shown(460, GridBy::User));
+        let saw = json!({
+            "first_beat_ms": 460, "bpm_hundredths": 13000, "beats_per_bar": 4,
+            "nano_bpm": 130_000_000_000_u64, "first_beat_ns": 460_385_000_i64,
+        });
+        let res = post(
+            &gw,
+            "sha256:aa",
+            json!({"op": op, "at_ms": 0, "expect": saw}),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        written(&sent).0
+    }
+
+    #[tokio::test]
+    async fn a_bar_start_at_0_with_a_hidden_beat_before_the_track_starts_on_the_beat_shown() {
+        let grid = edit_at_zero_on_the_hidden_beat_grid("bar").await;
+        // The bar starts on beat 0 at 460 ms, the first the editor shows, not on beat -1.
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (460, 0));
+    }
+
+    #[tokio::test]
+    async fn a_phrase_start_at_0_with_a_hidden_beat_before_the_track_is_the_beat_shown() {
+        let grid = edit_at_zero_on_the_hidden_beat_grid("phrase").await;
+        // Beat 1 is the beat at 460 ms, not the hidden one at -1.15 ms.
+        assert_eq!((grid.first_beat_ms, grid.beat_one), (460, 0));
     }
 
     #[tokio::test]
