@@ -10,7 +10,8 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use library_ipc_client::{
-    BarsPerPhrase, ContentHash, CueInfo, CueKind, CueOwner, GridBy, GridMethod, TrackInfo,
+    ContentHash, CueInfo, CueKind, CueOwner, GridBy, GridMethod, Phrasing, SectionKind, Sections,
+    TrackInfo,
 };
 use serde::Serialize;
 use std::num::NonZeroU32;
@@ -79,7 +80,9 @@ impl From<Option<GridMethod>> for ApiGridSource {
 
 /// The beat grid with its lines worked out: `beats_ms` (every beat, for the editor's zoomed view),
 /// `bars_ms` (every downbeat within the track, for the keyboard's bar jumps) and `phrases_ms` (every
-/// default-sized phrase start, what the overview draws and the phrase jumps use). The overview
+/// phrase start, by the one rule of `music_primitives::Phrasing`: 16 bars from beat 1 and from each
+/// of the user's own starts, #305; what the overview draws and the phrase jumps use). Beats, bars,
+/// the metronome and the exports stay on the lattice. The overview
 /// never shows beats or bars. `first_beat_ms` is beat 0 and is negative when it lies before the
 /// track (ADR-059); the lines are only those inside the track. `by` says who the grid is by
 /// (`"user"`, `"rekordbox"` or `"other"`; null from a node that does not say).
@@ -118,15 +121,22 @@ pub struct ApiGrid {
 impl ApiGrid {
     /// The grid the track shows, with its lines worked out; none for no grid.
     pub fn of(t: &TrackInfo) -> Option<Self> {
-        Self::of_grid(t.beat_grid.as_ref()?, t.beat_grid_by, t.length_ms())
+        Self::of_grid(
+            t.beat_grid.as_ref()?,
+            t.beat_grid_by,
+            t.length_ms(),
+            &Phrasing::of_starts(Sections::starts_of(t.sections.as_ref())),
+        )
     }
 
     /// `info` as the timeline gives a grid, its lines worked out within a track of `duration_ms`
-    /// (none known: no lines); none for a grid of zero beats per bar.
+    /// (none known: no lines), the phrase lines by `phrasing`; none for a grid of zero beats per
+    /// bar.
     pub fn of_grid(
         info: &library_ipc_client::BeatGridInfo,
         by: Option<GridBy>,
         duration_ms: Option<u64>,
+        phrasing: &Phrasing,
     ) -> Option<Self> {
         let grid = info.grid()?;
         let beats_ms: Vec<u64> = duration_ms
@@ -156,9 +166,43 @@ impl ApiGrid {
             beats_ms,
             bars_ms: duration_ms.map(|d| grid.bars(d)).unwrap_or_default(),
             phrases_ms: duration_ms
-                .map(|d| grid.phrases(d, BarsPerPhrase::DEFAULT))
+                .map(|d| grid.phrases(d, phrasing))
                 .unwrap_or_default(),
         })
+    }
+}
+
+/// One of the user's phrases (#305): the lattice index it starts on (what an edit's `sections`
+/// sends back), where that is on the grid shown (clamped at 0 ms), and its type.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApiSection {
+    // newtype: a lattice index, as the wire's beat_one
+    pub beat: i32,
+    /// Signed, as `first_beat_ms` is: a start before the track (a nudge moved it there) shows
+    /// before 0; one in the track where its guide is (`BeatGrid::position_ms`).
+    // newtype: ms on the wire, as every at_ms of the timeline
+    pub at_ms: i64,
+    pub kind: SectionKind,
+}
+
+impl ApiSection {
+    /// `sections` on the grid `info` (none without a usable grid): the one mapping the timeline
+    /// and every edit's reply share.
+    pub fn of_sections(
+        sections: Option<&Sections>,
+        info: Option<&library_ipc_client::BeatGridInfo>,
+    ) -> Vec<Self> {
+        let (Some(sections), Some(grid)) = (sections, info.and_then(|g| g.grid())) else {
+            return Vec::new();
+        };
+        sections
+            .iter()
+            .map(|(beat, section)| Self {
+                beat,
+                at_ms: grid.position_ms(i64::from(beat)),
+                kind: section.kind,
+            })
+            .collect()
     }
 }
 
@@ -173,6 +217,8 @@ pub struct ApiTimeline {
     pub cues: Vec<ApiCue>,
     pub grid: Option<ApiGrid>,
     pub cue_owner: Option<CueOwner>,
+    /// The user's phrases (#305), `[{beat, at_ms, kind}]`; empty when there are none.
+    pub sections: Vec<ApiSection>,
 }
 
 impl ApiCue {
@@ -190,6 +236,7 @@ impl From<&TrackInfo> for ApiTimeline {
             cues: ApiCue::of_cues(&t.memory_cues),
             grid: ApiGrid::of(t),
             cue_owner: t.cue_owner,
+            sections: ApiSection::of_sections(t.sections.as_ref(), t.beat_grid.as_ref()),
         }
     }
 }
@@ -314,6 +361,8 @@ mod tests {
                     "bars_ms": [100, 2100, 4100],
                     "phrases_ms": [100],
                 },
+                // The user's phrase starts (#305): none here.
+                "sections": [],
             })
         );
     }
@@ -390,6 +439,65 @@ mod tests {
         assert_eq!(grid.phrases_ms[..3], [0, 29_538, 59_076]);
         assert_eq!(grid.beats_ms[..2], [0, 461]);
         assert_eq!(grid.first_beat_number, Some(0));
+    }
+
+    /// #305: the timeline carries the user's phrases on the grid with their types, and its
+    /// phrase guides reset at each start (Gloria-like, a Drop at beat 272: guides at 125 538 and
+    /// 155 077 ms, and bar 1's at 118 154 stays); beats and bars stay on the lattice.
+    #[test]
+    fn the_phrase_guides_follow_the_users_starts() {
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(185));
+        t.beat_grid = Some(BeatGridInfo::new(0, Bpm::from_u32(130).unwrap(), 4));
+        t.sections = Some(serde_json::from_str(r#"[{"beat":272,"kind":"drop"}]"#).unwrap());
+        let timeline = ApiTimeline::from(&t);
+        assert_eq!(
+            timeline.sections,
+            vec![ApiSection {
+                beat: 272,
+                at_ms: 125_538,
+                kind: SectionKind::Drop,
+            }]
+        );
+        let grid = timeline.grid.unwrap();
+        assert_eq!(
+            grid.phrases_ms,
+            vec![0, 29_538, 59_077, 88_615, 118_154, 125_538, 155_077, 184_615]
+        );
+        assert!(grid.bars_ms.contains(&118_154));
+        let body = serde_json::to_value(ApiTimeline::from(&t)).unwrap();
+        assert_eq!(
+            body["sections"],
+            json!([{"beat": 272, "at_ms": 125_538, "kind": "drop"}])
+        );
+    }
+
+    /// #305: a start shows where its guide does: one within the tolerance before 0 ms at 0, as
+    /// Gloria's bar 1 does; one before the track (a nudge moved it there) signed, as
+    /// `first_beat_ms` is, never clamped.
+    #[test]
+    fn a_starts_time_is_its_guides_and_signed_before_the_track() {
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(185));
+        let gloria = music_primitives::BeatGrid::from_fine(
+            -540_000,
+            music_primitives::NanoBpm::new(130_000_000_000).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        );
+        t.beat_grid = Some(BeatGridInfo::from_lattice(&gloria));
+        t.sections = Some(
+            serde_json::from_str(r#"[{"beat":-1,"kind":"intro"},{"beat":0,"kind":"drop"}]"#)
+                .unwrap(),
+        );
+        let body = serde_json::to_value(ApiTimeline::from(&t)).unwrap();
+        assert_eq!(
+            body["sections"],
+            json!([
+                {"beat": -1, "at_ms": -462, "kind": "intro"},
+                {"beat": 0, "at_ms": 0, "kind": "drop"},
+            ])
+        );
+        assert_eq!(body["grid"]["phrases_ms"][0], 0);
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/tracks/:hash/timeline", get(timeline::timeline))
         .route("/api/tracks/:hash/grid", post(grid::grid))
         .route("/api/tracks/:hash/cue", post(grid::cue))
+        .route("/api/tracks/:hash/sections", post(grid::sections))
         .route(
             "/api/tracks/:hash/waveform",
             post(track_waveform::prioritise),
@@ -593,7 +594,8 @@ pub fn library_backend(state: &AppState) -> Result<LibraryBackend, Reply> {
 /// - transport ([`transport_status`]: the gateway or the library behind it cannot be reached:
 ///   503, or 504 timed out; an answer that cannot be read: 502);
 /// - no such playlist, bin entry or recording, or a layer that is not installed: 404;
-/// - a grid or a cue that changed under the edit (`GridChanged`, `CueChanged`): 409;
+/// - a grid, a cue or a phrase start that changed under the edit (`GridChanged`, `CueChanged`,
+///   `SectionsChanged`): 409;
 /// - a playlist that already exists, a track holding a fact from a newer mdma that a merge
 ///   cannot retire, or a fact of a kind from a newer mdma that the library cannot take (the
 ///   node is older than the data, or the state of the node conflicts with the request): 409;
@@ -631,12 +633,17 @@ pub fn library_failure_status(error: &ClientError) -> StatusCode {
             | ProtocolError::NothingToRedo
             | ProtocolError::NothingToAdopt
             | ProtocolError::NotRekordbox
-            | ProtocolError::NotAdopted,
+            | ProtocolError::NotAdopted
+            | ProtocolError::WouldCross
+            | ProtocolError::NoNextStart
+            | ProtocolError::NoPhrase
+            | ProtocolError::NoLength,
         ) => StatusCode::UNPROCESSABLE_ENTITY,
         ClientError::Protocol(
             ProtocolError::PlaylistAlreadyExists { .. }
-            | ProtocolError::GridChanged { .. }
-            | ProtocolError::CueChanged { .. }
+            | ProtocolError::GridChanged(_)
+            | ProtocolError::CueChanged(_)
+            | ProtocolError::SectionsChanged(_)
             | ProtocolError::FactKindTooNew { .. }
             | ProtocolError::UnknownFactKind { .. }
             | ProtocolError::TrackNotBinned { .. }

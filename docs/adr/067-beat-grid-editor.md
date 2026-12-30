@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-16 (product model, decided by Joakim in a brainstorm). Amended 2026-12-28 (§9: hot cue slots are capitals after every prefix, and `ml` likes; Joakim decided, Ludwig 1688). Amended 2026-12-28 by #250 C4 (rekordbox's cues become yours, docs/design/250-c4-adopt-cues.md, Joakim's answers in Ludwig 1701): §3 the off-beat offset exists, for adopted cues; §9 the adopt offer and the revert key, `y` and `Y`; open question 4 is answered.
 
+Amended 2026-12-29 by #305 S1 (your own phrases, docs/design/305-s1-phrase-starts.md, Joakim's answers in Ludwig 1718, 1849, 1854 and 1855): §5 the user's typed phrase starts are the phrases, the 16-bar guides, and place, remove, `>`/`<`; §6 phrase jumps follow the guides.
+
 - **Priority:** above every open issue (#221 rekordbox export date in the plan, #222 console extension JS tests in the baseline, #223 USB copy inbox-name error, #224 stick drop reads as cancelled, #225 same-named stick playlists). ROADMAP Priority 20 M4 and the structure half of M9, moved first.
 - **Builds on:** ADR-054 (spectrum and display profiles), ADR-063 (per-source claims), ADR-057 (rekordbox stick import), ADR-031 (preview hold and seek), ADR-040 (JS views, Rust view models), ADR-045 (CDJ stick export), ADR-056 (tests in memory).
 - **Split:**
@@ -84,10 +86,22 @@ ADR-059 must store positions so they survive renumbering.
 
   The draft is a `…ByRekordbox` claim; accepting it writes the user claim. cdj-media reads the analysis (MDMA never parses ANLZ). The mapping lives in `rekordbox_import`.
 - **Proposed storage.** One value per claimant (the ordered phrases): latest within a claimant, tiered across claimants. Folded only in `library_projection`.
+- **Your own phrases (#305 S1, 2026-12-29; Joakim, Ludwig 1854 and 1855).** This replaces the draft storage above for the user's phrases:
+  - **The user's starts are the real phrases.** A phrase runs from its start to the next start or the end of the track; there is no end marker (1718). The bars before the first start are undefined. Bar 1 (beat 1, `p`) has nothing to do with phrases: a phrase may start on any bar, before bar 1 too.
+  - **Each start has a type**, one of the blocks above: Intro, Buildup, Breakdown, Drop, Main, Break, Outro. It is required. Its colour belongs to the type and is the page's, never stored. The editor's letters for them may still change; the names would not.
+  - **The fact.** One `Sections` fact per track, written as the user's: an ordered, non-empty map from a lattice index (a beat, as a `CueOnBeat`'s) to a section with its kind. Wire `{"t":"Sections","v":[{"beat":272,"kind":"drop"},…]}`; an empty, repeated or unsorted list, or a section without a known kind, is refused when read, and no starts is the retract. It is written whole, the old one retracted, and the latest live one shows. A start sits on its beat as a cue does, so a nudge moves it; `p`/`tp` move only bar 1. A merge does not carry it (#242), a rekordbox import never touches it, and it is not exported: the starts are markers that cues exported to a stick hang on (1849).
+  - **Guides** (`music_primitives::Phrasing`, `BeatGrid::phrases`, the timeline's `phrases_ms`): one at each start, then every 16 bars from it until the next start; before the first start, every 16 bars from bar 1. A guide that falls on a start is that start. With no starts they are exactly the grid's every 16 bars, as before. They are only visual guides: nothing is refused because of them. Beats, bars, the metronome and the exports stay on the lattice.
+  - **Edits**, at the cursor (the beat of the shown grid nearest it):
+    - **Place** a start of a type on the bar that holds the cursor (on that bar's first beat); a start on that bar already takes the type. On a partial first bar, whose first beat lies before the track, the start goes on the track's first beat instead.
+    - **A start is in the track** by the one rule of what is in the track (ADR-059 §1: at or after 0 ms, or less than the beat tolerance before it): place puts it there and `>`/`<` keep it there. A start shows where its guide does: one in the track at its time (within the tolerance before 0 ms, at 0, as Gloria's bar 1), one before the track (a nudge moved it there) at its signed time, never clamped.
+    - **Remove** the start of the cursor's phrase; before the first start there is none to remove (`no_phrase`).
+    - **`>` and `<`** move the next start after the cursor by a bar; a count multiplies (`4>`). Refused only when it would land on or past the start after it, on or before the start before it, or out of the track (`would_cross`); with no start after the cursor there is nothing to move (`no_next_start`). A start moved onto a 16-bar guide stays a start (1849).
+    - Each edit is one state of the editor history, so `u`/`U` walk them with grid and cue edits.
+  - **Y and a grid revert leave the starts;** #314 decides for the grid and the starts together.
 
 ### 6. Navigation
 
-By beat, bar, phrase and section. Without a structure, a phrase is the phrase size counted from the grid's beat 0.
+By beat, bar, phrase and section. Without a structure, a phrase is the phrase size counted from the grid's beat 0. With the user's starts (#305), the phrase jumps (`h`/`l` in the zoomed view, the deck's PgUp/PgDn) follow the lines of §5.
 
 ### 7. Cues, by hand and by pattern
 

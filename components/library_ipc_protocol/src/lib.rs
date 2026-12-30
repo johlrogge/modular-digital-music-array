@@ -11,10 +11,12 @@ pub use music_facts::{
     MarkNameError, MusicValue, NanoBpm, OpaqueValue, OpenMusicValue, RecordingId, SampleRate,
     ServiceKey, ServiceValue, Subject,
 };
-pub use music_facts::{BitDepth, Channels, CueOrigin, CuesAdoption};
+pub use music_facts::{
+    sections_list, BitDepth, Channels, CueOrigin, CuesAdoption, Section, SectionKind, Sections,
+};
 pub use music_primitives::{
     AudioHash, BarsPerPhrase, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode,
-    PcmHash, TrackRole,
+    PcmHash, PhraseStarts, Phrasing, TrackRole,
 };
 // The values of the recordings answers, so a client reads them without depending on the facts crate
 pub use recordings_facts::{
@@ -679,30 +681,43 @@ pub enum ProtocolError {
     },
 
     /// A `SetUserGrid` whose `expect` is not the grid shown now: someone else changed it.
-    /// Nothing was written; `shown` is what shows now, `by` who it is by and `cues` the cues as
-    /// they show with it (absent from a library that predates it: none).
+    /// Nothing was written; it carries what shows now ([`ShownNow`]).
     #[error("the beat grid changed under the edit")]
-    GridChanged {
-        shown: Option<BeatGridInfo>,
-        #[serde(default)]
-        by: Option<GridBy>,
-        #[serde(default)]
-        cues: Vec<CueInfo>,
-        /// Whose the cues are (#250 C4); absent from a library that predates it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cue_owner: Option<CueOwner>,
-    },
+    GridChanged(Box<ShownNow>),
 
-    /// An `EditUserCue` whose `seen` is not the cues shown now: someone else changed them. Nothing was written; the rest is what shows now, as in `GridChanged`.
+    /// An `EditUserCue` whose `seen` is not the cues shown now: someone else changed them.
+    /// Nothing was written; it carries what shows now, as `GridChanged` does.
     #[error("the cue changed under the edit")]
-    CueChanged {
-        shown: Option<BeatGridInfo>,
-        by: Option<GridBy>,
-        cues: Vec<CueInfo>,
-        /// Whose the cues are (#250 C4); absent from a library that predates it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cue_owner: Option<CueOwner>,
-    },
+    CueChanged(Box<ShownNow>),
+
+    /// An `EditSections` or a `StepUserGrid` whose `sections` are not the phrase starts shown
+    /// now (#305): someone else changed them. Nothing was written; it carries what shows now,
+    /// as `GridChanged` does.
+    #[error("the phrase starts changed under the edit")]
+    SectionsChanged(Box<ShownNow>),
+
+    /// An `EditSections` tail that would move the next start onto or before the start before
+    /// it, onto or past the start after it, or out of the track (#305): a phrase would vanish.
+    /// Nothing was written.
+    #[error(
+        "that would move the next phrase onto the one after it, onto this one, or out of the track"
+    )]
+    WouldCross,
+
+    /// An `EditSections` tail with no start of the user's after the cursor (#305): there is no
+    /// next phrase to move. Nothing was written.
+    #[error("no phrase of yours starts after the cursor, so there is none to move")]
+    NoNextStart,
+
+    /// An `EditSections` remove before the user's first start (#305): the cursor is in no phrase
+    /// of theirs. Nothing was written.
+    #[error("the cursor is in no phrase of yours, so there is none to remove")]
+    NoPhrase,
+
+    /// An `EditSections` on a track whose length the library does not know (#305): without it
+    /// the last phrase has no end. Nothing was written.
+    #[error("the track's length is not known, so neither are its phrases")]
+    NoLength,
 
     /// An `AdoptCues` of a track whose cues that show are all the user's already (adopted, or
     /// never imported). Nothing was written.
@@ -1595,6 +1610,29 @@ pub enum LibraryRequest {
         expect: Option<BeatGridInfo>,
         #[serde(default)]
         seen: Vec<CueInfo>,
+        /// The phrase sections the client shows (#305), beats and kinds, compared after the cues
+        /// (`SectionsChanged`); `[]` or absent is none, as a client that predates them sends.
+        #[serde(default, with = "music_facts::sections_list")]
+        sections: Option<Sections>,
+    },
+
+    /// Edit the user's phrase sections (#305, ADR-067 §5), as the user's, at the beat of the
+    /// shown grid nearest `position_ms` (the cursor): `Place` a start of a kind on the first
+    /// beat of the cursor's bar (one there already takes the kind), `Remove` the start of the
+    /// cursor's phrase (`NoPhrase` before the first start), or `Tail` the next start after the
+    /// cursor by `bars` (`NoNextStart` when there is none, `WouldCross` when it would reach a
+    /// neighbouring start or leave the track; `NoLength` when the track's length is unknown).
+    /// `expect` is the grid the client shows (`GridChanged`) and `sections` the sections it
+    /// shows, beats and kinds (`SectionsChanged`), checked in that order after `NoGrid`, and
+    /// nothing is written on a refusal. Answered with `LibraryResponse::UserGridSet`.
+    EditSections {
+        hash: ContentHash,
+        edit: SectionEdit,
+        #[serde(default)]
+        expect: Option<BeatGridInfo>,
+        /// The phrase sections the client shows, beats and kinds; `[]` or absent is none.
+        #[serde(default, with = "music_facts::sections_list")]
+        sections: Option<Sections>,
     },
 
     /// Make the cues that show the user's own (#250 C4): every cue that shows and is not the
@@ -1969,6 +2007,10 @@ pub enum LibraryResponse {
         /// Whose the cues are (#250 C4); absent from a library that predates it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cue_owner: Option<CueOwner>,
+        /// The user's phrase sections (#305), on lattice indices of `shown`; absent when none,
+        /// and from a library that predates them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sections: Option<Sections>,
     },
 
     /// Fact written successfully.
@@ -2206,6 +2248,78 @@ pub enum CueEdit {
     Delete(DeleteTarget),
 }
 
+/// What shows now, as the refusal of a write made against something else says it
+/// (`GridChanged`, `CueChanged`, `SectionsChanged`): the grid, who it is by, the cues as they
+/// show with it, whose they are and the user's phrase starts. Boxed in the refusals, so a
+/// `ProtocolError` stays small. A field a library that predates it leaves out reads as none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ShownNow {
+    pub shown: Option<BeatGridInfo>,
+    #[serde(default)]
+    pub by: Option<GridBy>,
+    #[serde(default)]
+    pub cues: Vec<CueInfo>,
+    /// Whose the cues are (#250 C4); absent from a library that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cue_owner: Option<CueOwner>,
+    /// The user's phrase sections (#305); absent when none, and from a library that predates
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Sections>,
+}
+
+impl From<ShownNow> for LibraryResponse {
+    /// The answer to every user edit (a grid, a cue, a section, a step, an adoption or its
+    /// revert): what shows after it.
+    fn from(now: ShownNow) -> Self {
+        let ShownNow {
+            shown,
+            by,
+            cues,
+            cue_owner,
+            sections,
+        } = now;
+        Self::UserGridSet {
+            shown,
+            by,
+            cues,
+            cue_owner,
+            sections,
+        }
+    }
+}
+
+impl ShownNow {
+    /// Where the user's phrases start (none without sections): what a client echoes back.
+    pub fn starts(&self) -> PhraseStarts {
+        Sections::starts_of(self.sections.as_ref())
+    }
+}
+
+/// What an `EditSections` does (#305).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionEdit {
+    /// A phrase of `kind` starting on the first beat of the bar the cursor is in; a start there
+    /// already takes the kind.
+    Place {
+        // newtype: ms of audio, as EditUserCue's position_ms
+        position_ms: u32,
+        kind: SectionKind,
+    },
+    /// Remove the start of the phrase the cursor is in.
+    Remove {
+        // newtype: ms of audio, as EditUserCue's position_ms
+        position_ms: u32,
+    },
+    /// Move the next start after the cursor by `bars` (later when positive).
+    Tail {
+        // newtype: ms of audio, as EditUserCue's position_ms
+        position_ms: u32,
+        bars: std::num::NonZeroI32,
+    },
+}
+
 /// Which of the user's cues a `CueEdit::Delete` removes (ADR-059 §3). Imported cues are never
 /// deleted; what is deleted is what shows.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2278,6 +2392,18 @@ pub struct AudioProperties {
     pub channels: Option<Channels>,
 }
 
+impl AudioProperties {
+    /// The track's length in milliseconds: the exact `duration_ms` when it is known, else the
+    /// whole `seconds` times 1000. `None` when neither is known. The one rule of a track's
+    /// length ([`TrackInfo::length_ms`], the projection's).
+    // newtype: ms, as TrackInfo::length_ms has always answered
+    pub fn length_ms(&self, seconds: Option<DurationSeconds>) -> Option<u64> {
+        self.duration_ms
+            .map(DurationMs::value)
+            .or_else(|| seconds.map(|d| u64::from(d.value()) * 1000))
+    }
+}
+
 impl TrackInfo {
     /// A track with only its hash known: everything else is `None` or empty.
     pub fn new(content_hash: ContentHash) -> Self {
@@ -2305,6 +2431,7 @@ impl TrackInfo {
             rekordbox_grids: Vec::new(),
             rekordbox_cues: Vec::new(),
             user_cues_on_beat: None,
+            sections: None,
             cue_owner: None,
             role: None,
             energy: None,
@@ -2328,10 +2455,7 @@ impl TrackInfo {
     /// For MP3 the exact value is the tag reader's estimate (Xing/VBRI header, or the
     /// bitrate for CBR), so it can be off by tens of milliseconds.
     pub fn length_ms(&self) -> Option<u64> {
-        self.audio
-            .duration_ms
-            .map(DurationMs::value)
-            .or_else(|| self.duration.map(|d| u64::from(d.value()) * 1000))
+        self.audio.length_ms(self.duration)
     }
 }
 
@@ -2405,6 +2529,10 @@ pub struct TrackInfo {
     /// from nodes that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cue_owner: Option<CueOwner>,
+    /// The user's own phrase sections (#305), on lattice indices of `beat_grid`. Absent when
+    /// there are none, and from nodes that predate them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Sections>,
     /// DJ curation role (Opener, BuildUp, Peak, etc.). None when not set.
     #[serde(default)]
     pub role: Option<TrackRole>,
@@ -3586,20 +3714,205 @@ mod tests {
             }
         ));
         for error in [
-            ProtocolError::GridChanged {
+            ProtocolError::GridChanged(Box::new(ShownNow {
                 shown: Some(grid_at(7)),
                 by: Some(GridBy::User),
                 cues: vec![],
                 cue_owner: Some(CueOwner::Imported),
-            },
+                sections: Default::default(),
+            })),
             ProtocolError::NoGrid,
         ] {
             let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
             assert!(matches!(
                 serde_json::from_str::<LibraryResponse>(&json).unwrap(),
-                LibraryResponse::Error(ProtocolError::GridChanged { .. } | ProtocolError::NoGrid)
+                LibraryResponse::Error(ProtocolError::GridChanged(_) | ProtocolError::NoGrid)
             ));
         }
+    }
+
+    /// #305: the refusals of a stale write carry what shows now in one boxed `ShownNow`, and
+    /// the wire is as it was with the fields inline (the sections now with their kinds): each
+    /// written so and read back.
+    #[test]
+    fn the_refusals_of_a_stale_write_keep_their_wire_form() {
+        let cue = CueInfo {
+            position_ms: 1_100,
+            kind: music_facts::CueKind::Hot,
+            label: Some("Drop".into()),
+            index: Some(0),
+        };
+        let grid = Some(BeatGridInfo::new(100, Bpm::from_u32(120).unwrap(), 4));
+        let starts: Sections =
+            serde_json::from_str(r#"[{"beat":272,"kind":"drop"},{"beat":336,"kind":"main"}]"#)
+                .unwrap();
+        let now = |by, cue_owner, sections: &Sections| {
+            Box::new(ShownNow {
+                shown: grid,
+                by: Some(by),
+                cues: vec![cue.clone()],
+                cue_owner: Some(cue_owner),
+                sections: Some(sections.clone()),
+            })
+        };
+        let grid_json = r#"{"first_beat_ms":100,"bpm":12000,"beats_per_bar":4}"#;
+        let cue_json = r#"[{"position_ms":1100,"kind":"Hot","label":"Drop","index":0}]"#;
+        let wire = |kind: &str, by: &str, owner: &str| {
+            format!(
+                r#"{{"type":"Error","data":{{"{kind}":{{"shown":{grid_json},"by":"{by}","cues":{cue_json},"cue_owner":{{"by":"{owner}"}},"sections":[{{"beat":272,"kind":"drop"}},{{"beat":336,"kind":"main"}}]}}}}}}"#
+            )
+        };
+        for (error, json) in [
+            (
+                ProtocolError::GridChanged(now(GridBy::User, CueOwner::Imported, &starts)),
+                wire("GridChanged", "user", "imported"),
+            ),
+            (
+                ProtocolError::CueChanged(now(
+                    GridBy::Rekordbox,
+                    CueOwner::Yours { adopted: None },
+                    &starts,
+                )),
+                wire("CueChanged", "rekordbox", "user"),
+            ),
+            (
+                ProtocolError::SectionsChanged(now(GridBy::User, CueOwner::Imported, &starts)),
+                wire("SectionsChanged", "user", "imported"),
+            ),
+            (
+                ProtocolError::GridChanged(Box::default()),
+                r#"{"type":"Error","data":{"GridChanged":{"shown":null,"by":null,"cues":[]}}}"#
+                    .to_owned(),
+            ),
+            (
+                ProtocolError::CueChanged(Box::default()),
+                r#"{"type":"Error","data":{"CueChanged":{"shown":null,"by":null,"cues":[]}}}"#
+                    .to_owned(),
+            ),
+        ] {
+            let written = serde_json::to_string(&LibraryResponse::Error(error.clone())).unwrap();
+            assert_eq!(written, json);
+            let read: LibraryResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), json);
+        }
+        // A library that predates the starts and the owner: they read as none.
+        let old = r#"{"type":"Error","data":{"GridChanged":{"shown":null,"by":"user","cues":[]}}}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(old).unwrap(),
+            LibraryResponse::Error(ProtocolError::GridChanged(now))
+                if now.sections.is_none() && now.cue_owner.is_none() && now.by == Some(GridBy::User)
+        ));
+    }
+
+    /// #305: a push of a phrase's end travels with the grid and the starts the client shows,
+    /// and its refusals decode; an older client's undo, without `sections`, still reads.
+    #[test]
+    fn edit_sections_travels_and_its_refusals_decode() {
+        // The sections the client shows travel with their kinds, so a kind changed under the
+        // edit is seen too.
+        let starts: Option<Sections> = Some(
+            serde_json::from_str(r#"[{"beat":272,"kind":"drop"},{"beat":336,"kind":"main"}]"#)
+                .unwrap(),
+        );
+        let request = |edit| LibraryRequest::EditSections {
+            hash: ContentHash::new("sha256:aa"),
+            edit,
+            expect: None,
+            sections: starts.clone(),
+        };
+        let bars = |n| std::num::NonZeroI32::new(n).unwrap();
+        for (edit, wire) in [
+            (
+                SectionEdit::Place {
+                    position_ms: 125_538,
+                    kind: SectionKind::Drop,
+                },
+                r#"{"place":{"position_ms":125538,"kind":"drop"}}"#,
+            ),
+            (
+                SectionEdit::Remove {
+                    position_ms: 125_538,
+                },
+                r#"{"remove":{"position_ms":125538}}"#,
+            ),
+            (
+                SectionEdit::Tail {
+                    position_ms: 88_600,
+                    bars: bars(-4),
+                },
+                r#"{"tail":{"position_ms":88600,"bars":-4}}"#,
+            ),
+        ] {
+            let json = serde_json::to_string(&request(edit)).unwrap();
+            assert_eq!(
+                json,
+                format!(
+                    r#"{{"type":"EditSections","hash":"sha256:aa","edit":{wire},"expect":null,"sections":[{{"beat":272,"kind":"drop"}},{{"beat":336,"kind":"main"}}]}}"#
+                )
+            );
+            assert!(matches!(
+                serde_json::from_str::<LibraryRequest>(&json).unwrap(),
+                LibraryRequest::EditSections { edit: back, sections, .. } if back == edit && sections == starts
+            ));
+        }
+        // No sections shown is an empty list; a list of bare beats is no longer one.
+        let none = r#"{"type":"EditSections","hash":"sha256:aa","edit":{"remove":{"position_ms":0}},"sections":[]}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(none).unwrap(),
+            LibraryRequest::EditSections { sections: None, .. }
+        ));
+        for bad in [
+            r#"{"type":"EditSections","hash":"sha256:aa","edit":{"remove":{"position_ms":0}},"sections":[272]}"#,
+            r#"{"type":"EditSections","hash":"sha256:aa","edit":{"tail":{"position_ms":0,"bars":0}}}"#,
+            r#"{"type":"EditSections","hash":"sha256:aa","edit":{"place":{"position_ms":0}}}"#,
+            r#"{"type":"EditSections","hash":"sha256:aa","edit":{"place":{"position_ms":0,"kind":"verse"}}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<LibraryRequest>(bad).is_err(),
+                "{bad}"
+            );
+        }
+        let decoded = |error: ProtocolError| {
+            let json = serde_json::to_string(&LibraryResponse::Error(error)).unwrap();
+            serde_json::from_str::<LibraryResponse>(&json).unwrap()
+        };
+        for (error, wire) in [
+            (ProtocolError::WouldCross, r#""WouldCross""#),
+            (ProtocolError::NoNextStart, r#""NoNextStart""#),
+            (ProtocolError::NoPhrase, r#""NoPhrase""#),
+            (ProtocolError::NoLength, r#""NoLength""#),
+            (ProtocolError::NoGrid, r#""NoGrid""#),
+        ] {
+            let json = serde_json::to_string(&LibraryResponse::Error(error.clone())).unwrap();
+            assert_eq!(json, format!(r#"{{"type":"Error","data":{wire}}}"#));
+            assert_eq!(
+                serde_json::to_string(&decoded(error)).unwrap(),
+                json,
+                "{wire}"
+            );
+        }
+        // A reply carries the sections with their kinds; one from a library that predates them
+        // has none.
+        let sections: Sections =
+            serde_json::from_str(r#"[{"beat":272,"kind":"drop"},{"beat":336,"kind":"drop"}]"#)
+                .unwrap();
+        let reply = LibraryResponse::UserGridSet {
+            shown: None,
+            by: None,
+            cues: vec![],
+            cue_owner: None,
+            sections: Some(sections.clone()),
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"UserGridSet","data":{"shown":null,"by":null,"cues":[],"sections":[{"beat":272,"kind":"drop"},{"beat":336,"kind":"drop"}]}}"#
+        );
+        let old = r#"{"type":"UserGridSet","data":{"shown":null,"by":null}}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryResponse>(old).unwrap(),
+            LibraryResponse::UserGridSet { sections: None, .. }
+        ));
     }
 
     #[test]
@@ -3614,9 +3927,11 @@ mod tests {
                 label: None,
                 index: None,
             }],
+            sections: None,
         })
         .unwrap();
         assert!(json.contains(r#""step":"undo""#), "{json}");
+        assert!(json.contains(r#""sections":[]"#), "{json}");
         assert!(matches!(
             serde_json::from_str::<LibraryRequest>(&json).unwrap(),
             LibraryRequest::StepUserGrid {
@@ -3631,7 +3946,8 @@ mod tests {
         assert!(
             matches!(
                 serde_json::from_str::<LibraryRequest>(old),
-                Ok(LibraryRequest::StepUserGrid { seen, .. }) if seen.is_empty()
+                Ok(LibraryRequest::StepUserGrid { seen, sections, .. })
+                    if seen.is_empty() && sections.is_none()
             ),
             "{old}"
         );
@@ -3720,16 +4036,19 @@ mod tests {
         assert!(serde_json::from_str::<CueEdit>(r#"{"loop":{"slot":8,"to_ms":1}}"#).is_err());
         assert!(serde_json::from_str::<CueEdit>(r#"{"delete":{"hot":8}}"#).is_err());
         assert!(serde_json::from_str::<CueEdit>(r#""delete""#).is_err());
-        let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged {
-            shown: Some(grid_at(7)),
-            by: Some(GridBy::User),
-            cues: vec![cue],
-            cue_owner: None,
-        }))
+        let json = serde_json::to_string(&LibraryResponse::Error(ProtocolError::CueChanged(
+            Box::new(ShownNow {
+                shown: Some(grid_at(7)),
+                by: Some(GridBy::User),
+                cues: vec![cue],
+                cue_owner: None,
+                sections: Default::default(),
+            }),
+        )))
         .unwrap();
         assert!(matches!(
             serde_json::from_str::<LibraryResponse>(&json).unwrap(),
-            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. }) if cues.len() == 1
+            LibraryResponse::Error(ProtocolError::CueChanged(now)) if now.cues.len() == 1
         ));
     }
 
@@ -3812,6 +4131,7 @@ mod tests {
             by: Some(GridBy::User),
             cues: vec![cue.clone()],
             cue_owner: Some(CueOwner::Yours { adopted: None }),
+            sections: Default::default(),
         };
         let json = serde_json::to_string(&set).unwrap();
         let LibraryResponse::UserGridSet { cues, .. } = serde_json::from_str(&json).unwrap() else {

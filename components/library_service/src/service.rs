@@ -2502,7 +2502,18 @@ impl LibraryService {
                 step,
                 expect,
                 seen,
-            } => match self.step_user_grid(&hash, step, expect, seen) {
+                sections,
+            } => match self.step_user_grid(&hash, step, expect, seen, sections.as_ref()) {
+                Ok(shown) => shown.into(),
+                Err(e) => LibraryResponse::Error(e),
+            },
+
+            LibraryRequest::EditSections {
+                hash,
+                edit,
+                expect,
+                sections,
+            } => match self.edit_sections(&hash, edit, expect, sections.as_ref()) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -8371,7 +8382,7 @@ mod tests {
         });
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::CueChanged { .. })
+            LibraryResponse::Error(ProtocolError::CueChanged(_))
         ));
         assert_eq!(
             owner(&service),
@@ -8482,8 +8493,8 @@ mod tests {
         let stale = set_user_cue(&service, &hash, 0, beat(7), vec![rekordbox_a]);
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
-                if cues == vec![hot_cue_info(beat(5), 0)]
+            LibraryResponse::Error(ProtocolError::CueChanged(now))
+                if now.cues == vec![hot_cue_info(beat(5), 0)]
         ));
 
         // Replaced, not added: still one cue in the slot, on the new beat.
@@ -8550,8 +8561,8 @@ mod tests {
         });
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
-                if cues == vec![memory(beat(3))]
+            LibraryResponse::Error(ProtocolError::CueChanged(now))
+                if now.cues == vec![memory(beat(3))]
         ));
         let deleted = edit_user_cues(&service, &hash, DELETE, beat(3));
         assert!(matches!(
@@ -8632,14 +8643,15 @@ mod tests {
         let stale = set_user_grid(&service, &hash, Some(bar_grid(5)), Some(bar_grid(99)));
         assert!(matches!(
             stale,
-            LibraryResponse::Error(ProtocolError::GridChanged { shown: Some(g), by: Some(crate::ipc::GridBy::Rekordbox), .. })
-                if g.first_beat_ms == 100
+            LibraryResponse::Error(ProtocolError::GridChanged(now))
+                if now.shown.is_some_and(|g| g.first_beat_ms == 100)
+                    && now.by == Some(crate::ipc::GridBy::Rekordbox)
         ));
         // Expecting no grid when there is one is as stale.
         let none = set_user_grid(&service, &hash, Some(bar_grid(5)), None);
         assert!(matches!(
             none,
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
         assert_eq!(shown_grid(&service, &hash).0, Some(100));
     }
@@ -8716,7 +8728,122 @@ mod tests {
             step,
             expect,
             seen,
+            sections: Default::default(),
         })
+    }
+
+    /// #305 through the real write path: a placed start and a push write the user's sections, a
+    /// reload of the log shows them, `u` takes the push back, and a stale request writes nothing.
+    #[test]
+    fn placed_and_pushed_phrases_are_written_shown_after_a_reload_and_undone() {
+        let (service, _metadata_dir, _acid, addrs) = make_empty_service_with_addrs();
+        let hash = track_with_rekordbox_grid(&service, "sections_g", 0);
+        let response = service.handle_request(LibraryRequest::WriteFact {
+            hash: hash.clone(),
+            fact: MusicValue::DurationMs(crate::ipc::DurationMs::new(200_000)).into(),
+            source: None,
+            layer: LayerName::Library,
+        });
+        assert!(matches!(response, LibraryResponse::FactWritten));
+        // The sections the client shows: Drops on the beats.
+        let drops = |beats: &[i32]| -> Option<crate::ipc::Sections> {
+            let list: Vec<serde_json::Value> = beats
+                .iter()
+                .map(|b| serde_json::json!({"beat": b, "kind": "drop"}))
+                .collect();
+            (!beats.is_empty()).then(|| serde_json::from_value(serde_json::json!(list)).unwrap())
+        };
+        let edit = |edit, sections: &[i32]| {
+            service.handle_request(LibraryRequest::EditSections {
+                hash: hash.clone(),
+                edit,
+                expect: Some(bar_grid(0)),
+                sections: drops(sections),
+            })
+        };
+        let starts = |response: &LibraryResponse| match response {
+            LibraryResponse::UserGridSet {
+                sections: Some(s), ..
+            } => s.starts().iter().collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        // 128 BPM: a beat is 468.75 ms; beat 82 (38 438 ms) is in the bar from 80.
+        let placed = edit(
+            crate::ipc::SectionEdit::Place {
+                position_ms: 38_438,
+                kind: crate::ipc::SectionKind::Drop,
+            },
+            &[],
+        );
+        assert_eq!(starts(&placed), vec![80]);
+        // From beat 10 (4 688 ms), `4>` moves it to 96.
+        let tail = |bars, sections: &[i32]| {
+            edit(
+                crate::ipc::SectionEdit::Tail {
+                    position_ms: 4_688,
+                    bars: std::num::NonZeroI32::new(bars).unwrap(),
+                },
+                sections,
+            )
+        };
+        assert_eq!(starts(&tail(4, &[80])), vec![96]);
+        // Stale starts: refused, nothing written.
+        assert!(matches!(
+            tail(1, &[80]),
+            LibraryResponse::Error(ProtocolError::SectionsChanged(_))
+        ));
+        let reloaded = restart_service(&addrs);
+        let LibraryResponse::Track(track) =
+            reloaded.handle_request(LibraryRequest::GetTrack { hash: hash.clone() })
+        else {
+            panic!("no track");
+        };
+        assert_eq!(
+            serde_json::to_string(&track.sections).unwrap(),
+            r#"[{"beat":96,"kind":"drop"}]"#
+        );
+        let undone = service.handle_request(LibraryRequest::StepUserGrid {
+            hash: hash.clone(),
+            step: crate::ipc::GridStep::Undo,
+            expect: Some(bar_grid(0)),
+            seen: vec![],
+            sections: drops(&[96]),
+        });
+        assert_eq!(starts(&undone), vec![80]);
+        // Removing the last start is a retract alone: no sections show, after a reload too.
+        let removed = edit(
+            crate::ipc::SectionEdit::Remove {
+                position_ms: 38_438,
+            },
+            &[80],
+        );
+        assert!(
+            matches!(removed, LibraryResponse::UserGridSet { sections: None, .. }),
+            "{removed:?}"
+        );
+        let reloaded = restart_service(&addrs);
+        let LibraryResponse::Track(track) =
+            reloaded.handle_request(LibraryRequest::GetTrack { hash: hash.clone() })
+        else {
+            panic!("no track");
+        };
+        assert!(track.sections.is_none(), "{:?}", track.sections);
+        // `u` brings it back, and `U` takes it away again.
+        let step = |step, sections: &[i32]| {
+            service.handle_request(LibraryRequest::StepUserGrid {
+                hash: hash.clone(),
+                step,
+                expect: Some(bar_grid(0)),
+                seen: vec![],
+                sections: drops(sections),
+            })
+        };
+        assert_eq!(starts(&step(crate::ipc::GridStep::Undo, &[])), vec![80]);
+        let redone = step(crate::ipc::GridStep::Redo, &[80]);
+        assert!(
+            matches!(redone, LibraryResponse::UserGridSet { sections: None, .. }),
+            "{redone:?}"
+        );
     }
 
     /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and
@@ -8752,7 +8879,7 @@ mod tests {
         assert_eq!(shown_grid(&service, &hash), (Some(101), Some(GridBy::User)));
         assert!(matches!(
             step_user_grid(&service, &hash, Redo, Some(bar_grid(5))),
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
 
         set_user_grid(&service, &hash, Some(bar_grid(110)), Some(bar_grid(101)));
@@ -9002,8 +9129,8 @@ mod tests {
             assert!(
                 matches!(
                     &refused,
-                    LibraryResponse::Error(ProtocolError::CueChanged { cues, .. })
-                        if *cues == vec![hot_cue_info(beat(5), 0)]
+                    LibraryResponse::Error(ProtocolError::CueChanged(now))
+                        if now.cues == vec![hot_cue_info(beat(5), 0)]
                 ),
                 "{step:?}: {refused:?}"
             );
@@ -9012,7 +9139,7 @@ mod tests {
         let both = step_user_grid_seeing(&service, &hash, Undo, Some(bar_grid(5)), vec![]);
         assert!(matches!(
             both,
-            LibraryResponse::Error(ProtocolError::GridChanged { .. })
+            LibraryResponse::Error(ProtocolError::GridChanged(_))
         ));
         assert_eq!(owned_stream(&addrs).0.len(), before);
     }

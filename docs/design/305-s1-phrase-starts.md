@@ -45,9 +45,15 @@ In the editor, `>` and `<` push or pull the end of the cursor's phrase by one ba
 4. Y and grid revert leave the starts; #314 decides both.
 5. Starts aren't exported: "the starts are just markers onto which you can attach cue points that will be exported to a stick. The phrases are music structure, and the different phrase types will color the background differently." (Phrase types and colours come with naming, a later slice.)
 
-## The line rule, made precise (2026-12-29, found while building)
+## The model (Joakim, Ludwig 1854 and 1855, 2026-12-29)
 
-"Every 16 bars from beat 1 up to the first start" alone would leave a short phrase behind a push: on Gloria, a start at beat 272 would keep the line at 256, leaving a 4-bar phrase. Following 1718 ("pushing a phrase's end means pushing the following phrase's start"), the rule is:
-- lines go every 16 bars from the previous start (or bar 1);
-- a lattice line is kept only if a whole 16-bar phrase fits before the next start; a shorter remainder joins the phrase before it, so the pushed phrase gets longer;
-- a push or pull also pins the cursor's own phrase start, so pulling a phrase's end keeps that phrase where it starts. That's two starts in one edit, and one `u`.
+This replaces the line rule written while building ("a whole phrase fits", pinning the cursor's phrase start, bar 1 as a line), and the plan's "`>` makes a start at a 16-bar line".
+
+- **Your phrase starts are the real phrases.** A phrase runs from its start to the next start or the track's end. The bars before the first start are undefined. Bar 1 (beat 1, `p`) has nothing to do with phrases: a phrase can start on any bar.
+- **Each start has a type**, required: Intro, Buildup, Breakdown, Drop, Main, Break or Outro. Colours belong to the type and are the page's, not stored. Wire `{"t":"Sections","v":[{"beat":272,"kind":"drop"},…]}`. The editor's letters may still change; the names would not.
+- **Guides** (`phrases_ms`): one line at each start, then every 16 bars from it until the next start; before the first start, every 16 bars from bar 1. A guide that falls on a start is that start. They are only visual guides: nothing refuses because of them. With no starts they are today's lines.
+- **Edits** (`EditSections`, compare-and-set on the grid and the starts):
+  - `place`: a start of a type on the bar that holds the cursor (its first beat); a start already on that bar takes the type.
+  - `remove`: the start of the cursor's phrase goes; before the first start, 422 `no_phrase`.
+  - `tail` (`>`/`<`, a count multiplies): the next start after the cursor moves by the bars. Refused with 422 `would_cross` only when it would land on or past the start after it, on or before the start before it, or out of the track; with no next start, 422 `no_next_start`; on a track of unknown length, 422 `no_length`.
+- **Gloria done-check:** a Drop at beat 272 and one at 336 put guides at 0, 29 538, 59 077, 88 615 and 118 154 ms (bar 1's, the one at 256 stays), then at 125 538 (272), 155 077 (336) and 184 615 ms.

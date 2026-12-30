@@ -1299,7 +1299,7 @@ pub mod xml {
             assert!(grid.lattice.beat_one_ms().abs() <= 1, "{grid:?}");
             let phrases = grid
                 .lattice
-                .phrases(400_000, music_primitives::BarsPerPhrase::DEFAULT);
+                .phrases(400_000, &music_primitives::Phrasing::default());
             assert!(phrases[0] <= 1, "{phrases:?}");
         }
 
@@ -1324,7 +1324,7 @@ pub mod xml {
             assert!(grid.lattice.beat_one_ms().abs() <= 1, "{grid:?}");
             let phrases = grid
                 .lattice
-                .phrases(180_000, music_primitives::BarsPerPhrase::DEFAULT);
+                .phrases(180_000, &music_primitives::Phrasing::default());
             assert!(phrases[0] <= 1, "{phrases:?}");
         }
 

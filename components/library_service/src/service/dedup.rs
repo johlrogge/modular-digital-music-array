@@ -147,6 +147,8 @@ pub(super) fn carry_rule(v: &MusicValue) -> CarryRule {
         // An adoption belongs with the user's cues it made (#250 C4): carried without them it
         // would hide the survivor's imported cues.
         V::CuesAdopted(_) => CarryRule::Skip,
+        // The user's phrase starts are beats of the copy's grid, as its cues are (#305, #242).
+        V::Sections(_) => CarryRule::Skip,
         V::AddedAt(_) => CarryRule::AddedAt,
         // Every purchase the group stands for stays known to the source: a source's
         // `has_facts("ItemId")` must not report a retired copy's purchase as new.

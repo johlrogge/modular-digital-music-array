@@ -380,35 +380,10 @@ pub fn claimed_with_shown(
         .collect()
 }
 
-/// What an edit of the grid leaves showing: the grid, who it is by, and the cues as they show
-/// with it (they follow their beats, ADR-059 §3).
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShownGrid {
-    pub shown: Option<music_facts::BeatGrid>,
-    pub by: Option<library_ipc_protocol::GridBy>,
-    pub cues: Vec<library_ipc_protocol::CueInfo>,
-    /// Whose the cues are (#250 C4).
-    pub cue_owner: library_ipc_protocol::CueOwner,
-}
-
-impl From<ShownGrid> for library_ipc_protocol::LibraryResponse {
-    /// The answer to every user edit (a grid, a cue, a step, an adoption or its revert): what
-    /// shows after it.
-    fn from(shown: ShownGrid) -> Self {
-        let ShownGrid {
-            shown,
-            by,
-            cues,
-            cue_owner,
-        } = shown;
-        Self::UserGridSet {
-            shown,
-            by,
-            cues,
-            cue_owner: Some(cue_owner),
-        }
-    }
-}
+/// What an edit leaves showing (the grid, who it is by, the cues as they show with it, whose
+/// they are, and the user's phrase sections): the one `ShownNow`, which a refusal of a stale
+/// write carries too.
+pub use library_ipc_protocol::ShownNow;
 
 /// The hot slot a cue of `kind` and `index` is in, if it is in one: the unit of the user's tier
 /// (ADR-059 §3). A hot loop holds its slot as a hot cue does (#250): the user's is stored as
@@ -530,19 +505,21 @@ pub enum EditMove {
 /// What the user's editing holds: the user's grid (`None` for "no user grid"), the user's
 /// cues that show, each `CueOnBeat` as stored (what a retract names): a memory cue, and the
 /// cue that shows in each hot slot (an older one the user's later cue hides is not held), and
-/// the live adoption (#250 C4), which decides whether the imported cues show beside them.
-/// The cues are a set: their order says nothing.
+/// the live adoption (#250 C4), which decides whether the imported cues show beside them, and
+/// the user's phrase sections (#305). The cues are a set: their order says nothing.
 #[derive(Debug, Clone, Default)]
 pub struct UserEditor {
     pub grid: Option<music_facts::BeatGrid>,
     pub cues: Vec<MusicValue>,
     pub adopted: Option<music_facts::CuesAdoption>,
+    pub sections: Option<music_facts::Sections>,
 }
 
 impl PartialEq for UserEditor {
     fn eq(&self, other: &Self) -> bool {
         self.grid == other.grid
             && self.adopted == other.adopted
+            && self.sections == other.sections
             && self.cues.len() == other.cues.len()
             && self.cues.iter().all(|c| other.cues.contains(c))
     }
@@ -623,6 +600,8 @@ pub struct IndexedTrackInfo {
     pub beat_grid: Option<music_facts::BeatGrid>,
     /// Memory/hot cue and loop points stored as typed structs.
     pub memory_cues: Vec<IndexedCue>,
+    /// The user's phrase sections (#305): the latest live `Sections` fact.
+    pub sections: Option<music_facts::Sections>,
     /// The user's editor history (ADR-059 §6): what the user's editing held (grid and cues)
     /// after each fact that changed it, oldest first, each with how it came to be. The track
     /// starts with no user grid and no user cues, so the first state is the first edit.
@@ -860,13 +839,14 @@ impl IndexedTrackInfo {
     }
 
     /// [`shown_grid`](Self::shown_grid) with the cues as they show: what an edit's answer says.
-    pub fn shown_grid_and_cues(&self) -> ShownGrid {
+    pub fn shown_grid_and_cues(&self) -> ShownNow {
         let (shown, by) = self.shown_grid();
-        ShownGrid {
+        ShownNow {
             shown,
             by,
             cues: self.shown_cues(),
-            cue_owner: self.cue_owner(),
+            cue_owner: Some(self.cue_owner()),
+            sections: self.sections.clone(),
         }
     }
 
@@ -1068,12 +1048,7 @@ impl IndexedTrackInfo {
         if library_ipc_protocol::same_lattice(expect.as_ref(), self.beat_grid.as_ref()) {
             return Ok(());
         }
-        Err(ProtocolError::GridChanged {
-            shown: self.beat_grid,
-            by: self.beat_grid_by(),
-            cues: self.shown_cues(),
-            cue_owner: Some(self.cue_owner()),
-        })
+        Err(ProtocolError::GridChanged(self.shown_now()))
     }
 
     /// Where `u` and `U` lead from here (ADR-059 §6): the editor state an undo writes and the
@@ -1131,10 +1106,12 @@ impl IndexedTrackInfo {
         step: music_facts::GridStep,
         expect: Option<music_facts::BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
+        sections: Option<&music_facts::Sections>,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<UserEdit, ProtocolError> {
         self.expect_shown(expect)?;
         self.expect_seen(&seen)?;
+        self.expect_sections(sections)?;
         let steps = self.history_steps();
         let (target, nothing) = match step {
             music_facts::GridStep::Undo => (steps.undo, ProtocolError::NothingToUndo),
@@ -1144,9 +1121,11 @@ impl IndexedTrackInfo {
             grid,
             cues,
             adopted,
+            sections,
         } = target.ok_or(nothing)?;
         let mut edit = self.grid_write(grid)?;
         self.cue_write(&mut edit, &cues, adopted);
+        self.sections_write(&mut edit, sections);
         // The step is marked only when it writes something: there is no state to mark otherwise.
         // `at` (the caller's clock) makes two steps of one kind two facts.
         let mark =
@@ -1338,14 +1317,152 @@ impl IndexedTrackInfo {
         Err(self.cue_changed())
     }
 
+    /// What shows now, as every refusal of a stale write says it (`GridChanged`, `CueChanged`,
+    /// `SectionsChanged`).
+    fn shown_now(&self) -> Box<ShownNow> {
+        Box::new(self.shown_grid_and_cues())
+    }
+
     /// The refusal of a cue edit made against cues that are not the ones shown: what shows now.
     fn cue_changed(&self) -> ProtocolError {
-        ProtocolError::CueChanged {
-            shown: self.beat_grid,
-            by: self.beat_grid_by(),
-            cues: self.shown_cues(),
-            cue_owner: Some(self.cue_owner()),
+        ProtocolError::CueChanged(self.shown_now())
+    }
+
+    /// The compare-and-set of every write computed from the phrase sections (#305): `seen`, the
+    /// sections the client shows (beats and kinds), must be the ones shown now, else
+    /// `SectionsChanged` with what shows now.
+    fn expect_sections(&self, seen: Option<&music_facts::Sections>) -> Result<(), ProtocolError> {
+        if seen == self.sections.as_ref() {
+            return Ok(());
         }
+        Err(ProtocolError::SectionsChanged(self.shown_now()))
+    }
+
+    /// Where the user's phrases start (#305): the shown `Sections`' beats, none without one.
+    pub fn phrase_starts(&self) -> music_primitives::PhraseStarts {
+        music_facts::Sections::starts_of(self.sections.as_ref())
+    }
+
+    /// How the track is cut into phrases (#305): 16 bars and the user's starts. What every
+    /// line of a phrase is drawn and jumped by.
+    pub fn phrasing(&self) -> music_primitives::Phrasing {
+        music_primitives::Phrasing::of_starts(self.phrase_starts())
+    }
+
+    /// The track's length in ms, by the one rule of it (`AudioProperties::length_ms`).
+    // newtype: ms, as TrackInfo::length_ms answers
+    pub fn length_ms(&self) -> Option<u64> {
+        self.audio
+            .length_ms(self.duration_seconds.map(music_facts::DurationSeconds::new))
+    }
+
+    /// The distinct `Sections` facts the user has live, as stored (what a retract names), oldest
+    /// first: the last is the one that shows.
+    fn live_user_sections(&self) -> Vec<music_facts::Sections> {
+        let mut live: Vec<music_facts::Sections> = Vec::new();
+        for (value, source) in &self.provenance {
+            if let MusicValue::Sections(sections) = value {
+                if library_ipc_protocol::is_user_source(source) && !live.contains(sections) {
+                    live.push(sections.clone());
+                }
+            }
+        }
+        // The latest assertion shows, so it goes last.
+        if let Some(shown) = &self.sections {
+            if let Some(at) = live.iter().position(|s| s == shown) {
+                let shown = live.remove(at);
+                live.push(shown);
+            }
+        }
+        live
+    }
+
+    /// Add to `edit` what leads the user's sections to `sections` (none: no sections), as
+    /// `grid_write` does for a grid: the new one asserted unless it is live, the live ones it is
+    /// not retracted.
+    fn sections_write(&self, edit: &mut UserEdit, sections: Option<music_facts::Sections>) {
+        let live = self.live_user_sections();
+        edit.assert.extend(
+            sections
+                .iter()
+                .filter(|s| !live.contains(s))
+                .cloned()
+                .map(MusicValue::Sections),
+        );
+        edit.retract.extend(
+            live.into_iter()
+                .filter(|s| sections.as_ref() != Some(s))
+                .map(MusicValue::Sections),
+        );
+    }
+
+    /// What an `EditSections` does (#305; Joakim, Ludwig 1854 and 1855), at the beat of the
+    /// shown grid nearest `position_ms` and not before the track (the cursor), written whole as
+    /// the user's sections (the old ones retracted), one state of the editor history:
+    ///
+    /// - `Place { kind }`: a phrase of `kind` starting on the first beat of the cursor's bar; a
+    ///   start there already takes the kind (the same kind writes nothing).
+    /// - `Remove`: the start of the cursor's phrase goes (`NoPhrase` before the first start).
+    /// - `Tail { bars }`: the next start after the cursor moves by the bars
+    ///   (`music_primitives::Phrasing::tail`: `NoNextStart`, `WouldCross`); it needs the
+    ///   track's length (`NoLength`).
+    ///
+    /// Refused first, in this order and with nothing written: `NoGrid` (and `InvalidFact` for a
+    /// grid of zero beats per bar), `GridChanged` when `expect` is not the grid shown,
+    /// `SectionsChanged` when `seen` is not the sections shown (beats and kinds).
+    pub fn plan_sections(
+        &self,
+        edit: library_ipc_protocol::SectionEdit,
+        expect: Option<music_facts::BeatGrid>,
+        seen: Option<&music_facts::Sections>,
+    ) -> Result<UserEdit, ProtocolError> {
+        use library_ipc_protocol::SectionEdit;
+        let grid = self.shown_lattice()?;
+        self.expect_shown(expect)?;
+        self.expect_sections(seen)?;
+        let cursor = |position_ms| i64::from(nearest_beat_index(&grid, position_ms));
+        let new = match edit {
+            SectionEdit::Place { position_ms, kind } => {
+                // The cursor's bar, or its part in the track when the first bar starts before it
+                // (the one rule of what is in the track, as `tail` keeps a start in it).
+                let bar = grid
+                    .bar_of(cursor(position_ms))
+                    .max(grid.first_beat_in_track());
+                let beat = i32::try_from(bar).map_err(|_| ProtocolError::InvalidFact {
+                    reason: format!("beat {bar} is no lattice index"),
+                })?;
+                Some(music_facts::Sections::placed(
+                    self.sections.as_ref(),
+                    beat,
+                    kind,
+                ))
+            }
+            SectionEdit::Remove { position_ms } => {
+                let start = self
+                    .phrase_starts()
+                    .phrase_at(cursor(position_ms))
+                    .ok_or(ProtocolError::NoPhrase)?;
+                self.sections
+                    .as_ref()
+                    .and_then(|sections| sections.removed(start))
+            }
+            SectionEdit::Tail { position_ms, bars } => {
+                let duration = self.length_ms().ok_or(ProtocolError::NoLength)?;
+                let phrase_move = self
+                    .phrasing()
+                    .tail(&grid, cursor(position_ms), bars, duration)
+                    .map_err(|refusal| match refusal {
+                        music_primitives::TailRefusal::WouldCross => ProtocolError::WouldCross,
+                        music_primitives::TailRefusal::NoNextStart => ProtocolError::NoNextStart,
+                    })?;
+                self.sections
+                    .as_ref()
+                    .map(|sections| sections.moved(phrase_move))
+            }
+        };
+        let mut edit = UserEdit::default();
+        self.sections_write(&mut edit, new);
+        Ok(edit)
     }
 
     /// The user's `CueOnBeat` that shows in hot slot `slot`, as stored: the latest assertion
@@ -1408,6 +1525,7 @@ impl IndexedTrackInfo {
             grid,
             cues,
             adopted: live_adoption(&self.provenance),
+            sections: self.live_user_sections().pop(),
         }
     }
 
@@ -1440,7 +1558,10 @@ impl IndexedTrackInfo {
     fn note_editor_history(&mut self, value: &MusicValue, at: chrono::DateTime<chrono::Utc>) {
         if !matches!(
             value,
-            MusicValue::BeatGrid(_) | MusicValue::CueOnBeat { .. } | MusicValue::CuesAdopted(_)
+            MusicValue::BeatGrid(_)
+                | MusicValue::CueOnBeat { .. }
+                | MusicValue::CuesAdopted(_)
+                | MusicValue::Sections(_)
         ) {
             return;
         }
@@ -1516,6 +1637,7 @@ impl IndexedTrackInfo {
             energy: None,
             beat_grid: None,
             memory_cues: vec![],
+            sections: None,
             editor_states: Vec::new(),
             provenance: Vec::new(),
             raw_file_path: None,
@@ -2178,6 +2300,7 @@ fn apply_assert_scalar(
         MusicValue::BeatGrid(grid) => {
             entry.beat_grid = Some(*grid);
         }
+        MusicValue::Sections(sections) => entry.sections = Some(sections.clone()),
         MusicValue::MemoryCue { .. } => {
             if let Some(cue) = IndexedCue::of(value) {
                 push_unique(&mut entry.memory_cues, cue);
@@ -2388,6 +2511,12 @@ fn apply_retract_scalar(entry: &mut IndexedTrackInfo, retracted: &MusicValue) {
         MusicValue::BeatGrid(_) => {
             entry.beat_grid = last_surviving_map(&entry.provenance, |v| match v {
                 MusicValue::BeatGrid(grid) => Some(*grid),
+                _ => None,
+            });
+        }
+        MusicValue::Sections(_) => {
+            entry.sections = last_surviving_map(&entry.provenance, |v| match v {
+                MusicValue::Sections(sections) => Some(sections.clone()),
                 _ => None,
             });
         }
@@ -4453,22 +4582,19 @@ mod tests {
         let refused = track.plan_user_grid(Some(plain_grid(5)), Some(plain_grid(99)));
         assert!(matches!(
             refused,
-            Err(ProtocolError::GridChanged { shown: Some(g), by: Some(library_ipc_protocol::GridBy::Rekordbox), .. })
-                if g.first_beat_ms == 100
+            Err(ProtocolError::GridChanged(now))
+                if now.shown.is_some_and(|g| g.first_beat_ms == 100)
+                    && now.by == Some(library_ipc_protocol::GridBy::Rekordbox)
         ));
         // Expecting no grid when there is one is as stale; so is the reverse.
         assert!(matches!(
             track.plan_user_grid(Some(plain_grid(5)), None),
-            Err(ProtocolError::GridChanged { .. })
+            Err(ProtocolError::GridChanged(_))
         ));
         let bare = track_with_grids(&[]);
         assert!(matches!(
             bare.plan_user_grid(Some(plain_grid(5)), Some(plain_grid(5))),
-            Err(ProtocolError::GridChanged {
-                shown: None,
-                by: None,
-                ..
-            })
+            Err(ProtocolError::GridChanged(now)) if now.shown.is_none() && now.by.is_none()
         ));
     }
 
@@ -4651,7 +4777,13 @@ mod tests {
         let track = reloaded(log);
         // The mark's own time is the log's (a step of one kind is a fact of its own).
         let at = last_stamp(log) + chrono::Duration::seconds(1);
-        let plan = track.plan_grid_step(step, track.beat_grid, track.shown_cues(), at)?;
+        let plan = track.plan_grid_step(
+            step,
+            track.beat_grid,
+            track.shown_cues(),
+            track.sections.as_ref(),
+            at,
+        )?;
         write_plan(log, plan);
         Ok(())
     }
@@ -4661,7 +4793,13 @@ mod tests {
         track: &IndexedTrackInfo,
         step: library_ipc_protocol::GridStep,
     ) -> Result<UserEdit, ProtocolError> {
-        track.plan_grid_step(step, track.beat_grid, track.shown_cues(), ts(20))
+        track.plan_grid_step(
+            step,
+            track.beat_grid,
+            track.shown_cues(),
+            track.sections.as_ref(),
+            ts(20),
+        )
     }
 
     fn shown_ms(log: &[MusicFact]) -> Option<i32> {
@@ -4900,8 +5038,9 @@ mod tests {
         for step in [Undo, Redo] {
             assert!(
                 matches!(
-                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), ts(20)),
-                    Err(ProtocolError::GridChanged { shown: Some(g), .. }) if g.first_beat_ms == 110
+                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), track.sections.as_ref(), ts(20)),
+                    Err(ProtocolError::GridChanged(now))
+                        if now.shown.is_some_and(|g| g.first_beat_ms == 110)
                 ),
                 "{step:?}"
             );
@@ -5377,12 +5516,12 @@ mod tests {
         let shown = track.shown_grid_and_cues();
         assert_eq!(shown.shown.map(|g| g.first_beat_ms), Some(130));
         assert_eq!(shown.cues[0].position_ms, 1_100);
-        let Err(ProtocolError::GridChanged { cues, .. }) =
+        let Err(ProtocolError::GridChanged(now)) =
             track.plan_user_grid(Some(plain_grid(5)), Some(plain_grid(99)))
         else {
             panic!("a stale edit is refused");
         };
-        assert_eq!(cues[0].position_ms, 1_100);
+        assert_eq!(now.cues[0].position_ms, 1_100);
     }
 
     // ---- The user's hot cues (ADR-059 §3, ADR-067 C1) -----------------------------
@@ -5608,7 +5747,7 @@ mod tests {
         result: Result<UserEdit, ProtocolError>,
     ) -> (Option<music_facts::BeatGrid>, Vec<CueInfo>) {
         match result {
-            Err(ProtocolError::CueChanged { shown, cues, .. }) => (shown, cues),
+            Err(ProtocolError::CueChanged(now)) => (now.shown, now.cues),
             other => panic!("a stale view is refused, not {other:?}"),
         }
     }
@@ -5643,7 +5782,7 @@ mod tests {
         for edit in [hot_edit(1), library_ipc_protocol::CueEdit::Memory, DELETE] {
             assert!(matches!(
                 track.plan_user_cue(edit, 3_100, seen.clone()),
-                Err(ProtocolError::CueChanged { .. })
+                Err(ProtocolError::CueChanged(_))
             ));
         }
     }
@@ -6053,7 +6192,7 @@ mod tests {
         // A stale view is refused first, as for every edit.
         assert!(matches!(
             track.plan_user_cue(loop_edit(None, 3_100), 3_100, vec![]),
-            Err(ProtocolError::CueChanged { .. })
+            Err(ProtocolError::CueChanged(_))
         ));
     }
 
@@ -6168,7 +6307,7 @@ mod tests {
         );
         assert!(matches!(
             reloaded(&moved).plan_user_cue(library_ipc_protocol::CueEdit::Memory, 100, shown),
-            Err(ProtocolError::CueChanged { .. })
+            Err(ProtocolError::CueChanged(_))
         ));
     }
 
@@ -6421,6 +6560,7 @@ mod tests {
             grid: None,
             cues,
             adopted: None,
+            sections: None,
         };
         assert_eq!(editor(vec![cue(1), cue(2)]), editor(vec![cue(2), cue(1)]));
         assert_ne!(editor(vec![cue(1), cue(2)]), editor(vec![cue(1)]));
@@ -6431,6 +6571,7 @@ mod tests {
                 grid: Some(plain_grid(100)),
                 cues: vec![cue(1)],
                 adopted: None,
+                sections: None,
             }
         );
     }
@@ -7037,8 +7178,14 @@ mod tests {
         set_cue(&mut log, 0, 3_100).unwrap();
         let track = reloaded(&log);
         assert!(matches!(
-            track.plan_grid_step(Undo, Some(plain_grid(5)), track.shown_cues(), ts(20)),
-            Err(ProtocolError::GridChanged { .. })
+            track.plan_grid_step(
+                Undo,
+                Some(plain_grid(5)),
+                track.shown_cues(),
+                track.sections.as_ref(),
+                ts(20)
+            ),
+            Err(ProtocolError::GridChanged(_))
         ));
     }
 
@@ -7052,20 +7199,33 @@ mod tests {
         let track = reloaded(&log);
         let stale = vec![hot(1_100, 0)];
         for step in [Undo, Redo] {
-            let refused = track.plan_grid_step(step, track.beat_grid, stale.clone(), ts(20));
+            let refused = track.plan_grid_step(
+                step,
+                track.beat_grid,
+                stale.clone(),
+                track.sections.as_ref(),
+                ts(20),
+            );
             assert!(
                 matches!(
                     &refused,
-                    Err(ProtocolError::CueChanged { cues, shown: Some(g), .. })
-                        if *cues == vec![hot(3_100, 0)] && g.first_beat_ms == 100
+                    Err(ProtocolError::CueChanged(now))
+                        if now.cues == vec![hot(3_100, 0)]
+                            && now.shown.is_some_and(|g| g.first_beat_ms == 100)
                 ),
                 "{step:?}: {refused:?}"
             );
         }
         // Both wrong: the grid is the first refusal.
         assert!(matches!(
-            track.plan_grid_step(Undo, Some(plain_grid(5)), stale, ts(20)),
-            Err(ProtocolError::GridChanged { .. })
+            track.plan_grid_step(
+                Undo,
+                Some(plain_grid(5)),
+                stale,
+                track.sections.as_ref(),
+                ts(20)
+            ),
+            Err(ProtocolError::GridChanged(_))
         ));
         // Both right, but nothing to redo: the end of the history comes after the compare.
         assert!(matches!(
@@ -7078,7 +7238,13 @@ mod tests {
         let mut shown = track.shown_cues();
         shown.reverse();
         assert!(track
-            .plan_grid_step(Undo, track.beat_grid, shown, ts(20))
+            .plan_grid_step(
+                Undo,
+                track.beat_grid,
+                shown,
+                track.sections.as_ref(),
+                ts(20)
+            )
             .is_ok());
     }
 
@@ -9363,10 +9529,8 @@ mod tests {
         let stale = track.shown_cues()[1..].to_vec();
         assert!(matches!(
             track.plan_cue_adoption(stale.clone(), adoption_at()),
-            Err(ProtocolError::CueChanged {
-                cue_owner: Some(library_ipc_protocol::CueOwner::Imported),
-                ..
-            })
+            Err(ProtocolError::CueChanged(now))
+                if now.cue_owner == Some(library_ipc_protocol::CueOwner::Imported)
         ));
         assert!(matches!(
             track.plan_cue_revert(track.shown_cues()),
@@ -9376,7 +9540,7 @@ mod tests {
         let track = reloaded(&log);
         assert!(matches!(
             track.plan_cue_revert(stale),
-            Err(ProtocolError::CueChanged { .. })
+            Err(ProtocolError::CueChanged(_))
         ));
         assert!(
             matches!(
@@ -9576,5 +9740,364 @@ mod tests {
             reloaded(&log).cue_owner(),
             library_ipc_protocol::CueOwner::Imported
         );
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // #305: your own phrases (place, remove, `>`/`<`), each one state of the editor history.
+    // ------------------------------------------------------------------------------------------
+
+    /// The history log (120 BPM, beat 0 at 100 ms: a bar every 4 beats, 2 000 ms) on a track
+    /// 200 s long.
+    fn sections_log() -> Vec<MusicFact> {
+        let mut log = history_log();
+        log.push(assert_fact(
+            "sha256:aabbcc",
+            MusicValue::DurationMs(music_facts::DurationMs::new(200_000)),
+            1,
+            &src("ingest", "1.0.0"),
+        ));
+        log
+    }
+
+    /// The ms of beat `k` on the history log's grid.
+    fn at(k: u32) -> u32 {
+        100 + 500 * k
+    }
+
+    fn starts_of(track: &IndexedTrackInfo) -> Vec<i32> {
+        track.phrase_starts().iter().collect()
+    }
+
+    fn kinds_of(track: &IndexedTrackInfo) -> Vec<(i32, music_facts::SectionKind)> {
+        track
+            .sections
+            .iter()
+            .flat_map(|s| s.iter().map(|(beat, section)| (beat, section.kind)))
+            .collect()
+    }
+
+    /// An edit of the sections the way the console does: naming the grid and the starts shown.
+    fn sections_edit(
+        log: &mut Vec<MusicFact>,
+        edit: library_ipc_protocol::SectionEdit,
+    ) -> Result<(), ProtocolError> {
+        let track = reloaded(log);
+        let plan = track.plan_sections(edit, track.beat_grid, track.sections.as_ref())?;
+        write_plan(log, plan);
+        Ok(())
+    }
+
+    fn place(
+        log: &mut Vec<MusicFact>,
+        position_ms: u32,
+        kind: music_facts::SectionKind,
+    ) -> Result<(), ProtocolError> {
+        sections_edit(
+            log,
+            library_ipc_protocol::SectionEdit::Place { position_ms, kind },
+        )
+    }
+
+    fn remove(log: &mut Vec<MusicFact>, position_ms: u32) -> Result<(), ProtocolError> {
+        sections_edit(
+            log,
+            library_ipc_protocol::SectionEdit::Remove { position_ms },
+        )
+    }
+
+    fn tail(log: &mut Vec<MusicFact>, position_ms: u32, bars: i32) -> Result<(), ProtocolError> {
+        sections_edit(
+            log,
+            library_ipc_protocol::SectionEdit::Tail {
+                position_ms,
+                bars: std::num::NonZeroI32::new(bars).unwrap(),
+            },
+        )
+    }
+
+    use music_facts::SectionKind::{Breakdown, Drop, Intro};
+
+    /// A start goes on the first beat of the cursor's bar, on any bar: before bar 1's first
+    /// 16-bar guide too. Each place is one state of the history.
+    #[test]
+    fn a_start_is_placed_on_the_cursors_bar_any_bar() {
+        let mut log = sections_log();
+        // Beat 6 is in the bar from beat 4.
+        place(&mut log, at(6), Drop).unwrap();
+        // Beat 70 is in the bar from beat 68: not on a 16-bar guide.
+        place(&mut log, at(70), Breakdown).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(kinds_of(&track), vec![(4, Drop), (68, Breakdown)]);
+        assert_eq!(track.editor_states.len(), 2);
+        // The guides reset at each start: 4, 68, 132 and on.
+        let grid = track.beat_grid.unwrap().grid().unwrap();
+        assert_eq!(
+            grid.phrases(200_000, &track.phrasing())[..4],
+            [100, 2_100, 34_100, 66_100]
+        );
+        // The answer carries them.
+        assert_eq!(
+            track
+                .shown_grid_and_cues()
+                .starts()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![4, 68]
+        );
+    }
+
+    /// A partial first bar (bar 1 on lattice beat 3, so the bar before it starts at beat -1,
+    /// before the track): a start placed there goes on the first beat in the track, beat 0, so
+    /// it has its guide and an exact time.
+    #[test]
+    fn a_start_on_a_partial_first_bar_goes_on_the_tracks_first_beat() {
+        let mut log = sections_log();
+        let track = reloaded(&log);
+        let late = music_facts::BeatGrid {
+            beat_one: 3,
+            ..plain_grid(100)
+        };
+        write_plan(
+            &mut log,
+            track.plan_user_grid(Some(late), track.beat_grid).unwrap(),
+        );
+        place(&mut log, 0, Intro).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(kinds_of(&track), vec![(0, Intro)]);
+        let grid = track.beat_grid.unwrap().grid().unwrap();
+        assert_eq!(grid.phrases(200_000, &track.phrasing())[..2], [100, 32_100]);
+    }
+
+    #[test]
+    fn placing_on_a_start_changes_its_kind_and_the_same_kind_writes_nothing() {
+        let mut log = sections_log();
+        place(&mut log, at(70), Drop).unwrap();
+        place(&mut log, at(69), Breakdown).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(kinds_of(&track), vec![(68, Breakdown)]);
+        assert_eq!(track.live_user_sections().len(), 1);
+        let again = track
+            .plan_sections(
+                library_ipc_protocol::SectionEdit::Place {
+                    position_ms: at(71),
+                    kind: Breakdown,
+                },
+                track.beat_grid,
+                track.sections.as_ref(),
+            )
+            .unwrap();
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn remove_takes_the_start_of_the_cursors_phrase() {
+        let mut log = sections_log();
+        place(&mut log, at(8), Intro).unwrap();
+        place(&mut log, at(80), Drop).unwrap();
+        // Beat 100 is in the phrase from 80.
+        remove(&mut log, at(100)).unwrap();
+        assert_eq!(kinds_of(&reloaded(&log)), vec![(8, Intro)]);
+        remove(&mut log, at(9)).unwrap();
+        let track = reloaded(&log);
+        assert!(track.sections.is_none());
+        // Before the first start the cursor is in no phrase of the user's.
+        place(&mut log, at(80), Drop).unwrap();
+        assert!(matches!(
+            remove(&mut log, at(10)),
+            Err(ProtocolError::NoPhrase)
+        ));
+    }
+
+    #[test]
+    fn tail_moves_the_next_start_and_its_refusals() {
+        let mut log = sections_log();
+        place(&mut log, at(40), Intro).unwrap();
+        place(&mut log, at(80), Drop).unwrap();
+        place(&mut log, at(160), Breakdown).unwrap();
+        // From the phrase at 40, `4>` moves the start at 80 to 96, `2<` back to 88.
+        tail(&mut log, at(50), 4).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![40, 96, 160]);
+        tail(&mut log, at(50), -2).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(
+            kinds_of(&track),
+            vec![(40, Intro), (88, Drop), (160, Breakdown)]
+        );
+        let bars = |n| std::num::NonZeroI32::new(n).unwrap();
+        let try_tail = |position_ms, n| {
+            track.plan_sections(
+                library_ipc_protocol::SectionEdit::Tail {
+                    position_ms,
+                    bars: bars(n),
+                },
+                track.beat_grid,
+                track.sections.as_ref(),
+            )
+        };
+        // Onto the start after it, onto the start before it, out of the track.
+        assert!(matches!(
+            try_tail(at(50), 18),
+            Err(ProtocolError::WouldCross)
+        ));
+        assert!(matches!(
+            try_tail(at(50), -12),
+            Err(ProtocolError::WouldCross)
+        ));
+        assert!(matches!(
+            try_tail(at(100), 60),
+            Err(ProtocolError::WouldCross)
+        ));
+        // No start after the last.
+        assert!(matches!(
+            try_tail(at(170), 1),
+            Err(ProtocolError::NoNextStart)
+        ));
+        // Before the first start the next start is the first one.
+        assert!(try_tail(at(10), -1).is_ok());
+    }
+
+    /// u/U walk the place, the push and the remove, one state each, with grid edits between.
+    #[test]
+    fn undo_and_redo_walk_place_push_and_remove() {
+        let mut log = sections_log();
+        place(&mut log, at(80), Drop).unwrap();
+        tail(&mut log, at(10), 4).unwrap();
+        edit_to(&mut log, 110);
+        remove(&mut log, at(100)).unwrap();
+        assert!(reloaded(&log).sections.is_none());
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![96]);
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(
+            (starts_of(&reloaded(&log)), shown_ms(&log)),
+            (vec![96], Some(100))
+        );
+        step_log(&mut log, Undo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
+        step_log(&mut log, Undo).unwrap();
+        assert!(reloaded(&log).sections.is_none());
+        assert!(matches!(
+            step_log(&mut log, Undo),
+            Err(ProtocolError::NothingToUndo)
+        ));
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(kinds_of(&reloaded(&log)), vec![(80, Drop)]);
+        step_log(&mut log, Redo).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![96]);
+    }
+
+    #[test]
+    fn the_bulk_fold_and_the_incremental_one_agree_on_the_sections() {
+        let mut log = sections_log();
+        place(&mut log, at(80), Drop).unwrap();
+        tail(&mut log, at(10), -2).unwrap();
+        step_log(&mut log, Undo).unwrap();
+        let mut tracks = Vec::new();
+        let mut positions = HashMap::new();
+        let mut index = HashMap::new();
+        for fact in &log {
+            apply_fact(&mut tracks, &mut positions, &mut index, fact);
+        }
+        let fresh = reloaded(&log);
+        assert_eq!(starts_of(&fresh), vec![80]);
+        assert_eq!(tracks[0].sections, fresh.sections);
+        assert_eq!(tracks[0].editor_states, fresh.editor_states);
+    }
+
+    #[test]
+    fn a_stale_grid_or_stale_starts_write_nothing() {
+        let mut log = sections_log();
+        place(&mut log, at(80), Drop).unwrap();
+        let track = reloaded(&log);
+        let push = library_ipc_protocol::SectionEdit::Tail {
+            position_ms: at(10),
+            bars: std::num::NonZeroI32::new(4).unwrap(),
+        };
+        assert!(matches!(
+            track.plan_sections(push, Some(plain_grid(5)), track.sections.as_ref()),
+            Err(ProtocolError::GridChanged(now)) if now.starts().iter().eq([80])
+        ));
+        let none: Option<&music_facts::Sections> = None;
+        assert!(matches!(
+            track.plan_sections(push, track.beat_grid, none),
+            Err(ProtocolError::SectionsChanged(now)) if now.starts().iter().eq([80])
+        ));
+        // An undo is computed from the starts too.
+        assert!(matches!(
+            track.plan_grid_step(Undo, track.beat_grid, track.shown_cues(), none, ts(20)),
+            Err(ProtocolError::SectionsChanged(_))
+        ));
+    }
+
+    /// The compare-and-set is on beats and kinds: a client that shows the start at 80 as a Drop
+    /// while it is a Breakdown now (another device changed it) is refused, nothing written.
+    #[test]
+    fn a_kind_changed_under_the_edit_is_sections_changed() {
+        let mut log = sections_log();
+        place(&mut log, at(80), Drop).unwrap();
+        let seen = reloaded(&log).sections;
+        place(&mut log, at(80), Breakdown).unwrap();
+        let track = reloaded(&log);
+        let push = library_ipc_protocol::SectionEdit::Tail {
+            position_ms: at(10),
+            bars: std::num::NonZeroI32::new(1).unwrap(),
+        };
+        assert!(matches!(
+            track.plan_sections(push, track.beat_grid, seen.as_ref()),
+            Err(ProtocolError::SectionsChanged(now))
+                if now.sections == track.sections
+        ));
+        assert!(matches!(
+            track.plan_grid_step(
+                Undo,
+                track.beat_grid,
+                track.shown_cues(),
+                seen.as_ref(),
+                ts(20)
+            ),
+            Err(ProtocolError::SectionsChanged(_))
+        ));
+    }
+
+    #[test]
+    fn no_grid_and_unknown_length_are_refused_by_name() {
+        let mut log = history_log();
+        let track = reloaded(&log);
+        assert_eq!(track.length_ms(), None);
+        let push = library_ipc_protocol::SectionEdit::Tail {
+            position_ms: at(10),
+            bars: std::num::NonZeroI32::new(1).unwrap(),
+        };
+        let none: Option<&music_facts::Sections> = None;
+        assert!(matches!(
+            track.plan_sections(push, track.beat_grid, none),
+            Err(ProtocolError::NoLength)
+        ));
+        // Placing needs no length.
+        place(&mut log, at(80), Drop).unwrap();
+        log.retain(|f| !matches!(f.value(), MusicValue::BeatGrid(_)));
+        let track = reloaded(&log);
+        assert!(matches!(
+            track.plan_sections(push, None, track.sections.as_ref()),
+            Err(ProtocolError::NoGrid)
+        ));
+    }
+
+    /// Y (the cue revert) and a grid revert leave the starts (Joakim, 1849; #314 decides).
+    #[test]
+    fn a_cue_revert_and_a_grid_revert_leave_the_starts() {
+        let mut log = rekordbox_cues_log(plain_grid(100));
+        adopt(&mut log).unwrap();
+        place(&mut log, at(80), Drop).unwrap();
+        revert(&mut log).unwrap();
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
+        edit_to(&mut log, 110);
+        let track = reloaded(&log);
+        write_plan(
+            &mut log,
+            track.plan_user_grid(None, track.beat_grid).unwrap(),
+        );
+        assert_eq!(shown_ms(&log), Some(100));
+        assert_eq!(starts_of(&reloaded(&log)), vec![80]);
     }
 }
