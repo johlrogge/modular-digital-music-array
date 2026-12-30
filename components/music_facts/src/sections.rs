@@ -100,6 +100,12 @@ impl Sections {
         self.0.keys().copied().collect()
     }
 
+    /// Where the phrases of `sections` start; none without sections. The one way from an
+    /// optional `Sections` to its starts (the projection, the wire, the console).
+    pub fn starts_of(sections: Option<&Self>) -> PhraseStarts {
+        sections.map(Self::starts).unwrap_or_default()
+    }
+
     /// Each start with its section, in order.
     pub fn iter(&self) -> impl Iterator<Item = (i32, Section)> + '_ {
         self.0.iter().map(|(&beat, &section)| (beat, section))
@@ -141,6 +147,36 @@ impl Sections {
         let mut held = self.0.clone();
         held.remove(&beat);
         (!held.is_empty()).then_some(Self(held))
+    }
+}
+
+/// The sections a client shows, as a request carries them (#305): a list of `{beat, kind}`, the
+/// same as the fact's, where an empty list is no sections (the fact itself is never empty).
+/// Used as `#[serde(default, with = "music_facts::sections_list")]` on an `Option<Sections>`.
+pub mod sections_list {
+    use super::{SectionEntry, Sections};
+    use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        sections: &Option<Sections>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match sections {
+            Some(sections) => sections.serialize(serializer),
+            None => Vec::<SectionEntry>::new().serialize(serializer),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Sections>, D::Error> {
+        let entries = Vec::<SectionEntry>::deserialize(deserializer)?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        Sections::try_from(entries)
+            .map(Some)
+            .map_err(D::Error::custom)
     }
 }
 
@@ -255,6 +291,40 @@ mod tests {
         assert_eq!(
             Sections::placed(Some(&two), 272, Breakdown),
             on(&[(8, Intro), (272, Breakdown)])
+        );
+    }
+
+    /// What a client sends: the same list, an empty one for none; a bad list is refused.
+    #[test]
+    fn a_clients_sections_are_the_list_and_empty_is_none() {
+        #[derive(Debug, Serialize, Deserialize, PartialEq)]
+        struct Seen {
+            #[serde(default, with = "sections_list")]
+            sections: Option<Sections>,
+        }
+        let two = Seen {
+            sections: Some(on(&[(272, Drop), (336, Drop)])),
+        };
+        let json = serde_json::to_string(&two).unwrap();
+        assert_eq!(
+            json,
+            r#"{"sections":[{"beat":272,"kind":"drop"},{"beat":336,"kind":"drop"}]}"#
+        );
+        assert_eq!(serde_json::from_str::<Seen>(&json).unwrap(), two);
+        let none = Seen { sections: None };
+        assert_eq!(serde_json::to_string(&none).unwrap(), r#"{"sections":[]}"#);
+        assert_eq!(
+            serde_json::from_str::<Seen>(r#"{"sections":[]}"#).unwrap(),
+            none
+        );
+        assert_eq!(serde_json::from_str::<Seen>("{}").unwrap(), none);
+        assert!(serde_json::from_str::<Seen>(r#"{"sections":[272]}"#).is_err());
+        assert_eq!(Sections::starts_of(None), PhraseStarts::default());
+        assert_eq!(
+            Sections::starts_of(two.sections.as_ref())
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![272, 336]
         );
     }
 

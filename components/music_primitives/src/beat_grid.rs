@@ -217,7 +217,7 @@ impl BeatGrid {
     /// is in the track (ADR-059 §1): a beat at or after 0 ms, or less than [`BEAT_TOLERANCE_NS`]
     /// before it, which is the track's first beat within rekordbox's own rounding (Gloria's
     /// bar 1 at -0.54 ms, #250). Such a beat shows at 0 ms.
-    pub(crate) fn first_beat_in_track(&self) -> i64 {
+    pub fn first_beat_in_track(&self) -> i64 {
         let reach = -i128::from(BEAT_TOLERANCE_NS) * self.nano();
         let mut beat = self.nearest_beat_number_at(0).saturating_sub(2);
         while beat.unsigned_abs() <= MAX_BEAT_NUMBER.unsigned_abs()
@@ -440,14 +440,31 @@ impl BeatGrid {
         self.lines(duration_ms, NonZeroU32::from(self.beats_per_bar))
     }
 
+    /// Where beat `k` shows, in ms: a beat in the track ([`first_beat_in_track`] on) at its time,
+    /// a fraction of a ms before 0 at 0 (as Gloria's bar 1, and its guide); a beat before the
+    /// track at its signed time, never clamped. The one mapping of the guides and the starts
+    /// (#305).
+    ///
+    /// [`first_beat_in_track`]: Self::first_beat_in_track
+    // newtype: ms and a lattice index, as beat_ms() gives and takes them
+    pub fn position_ms(&self, k: i64) -> i64 {
+        let at = self.beat_ms(k);
+        if k >= self.first_beat_in_track() {
+            at.max(0)
+        } else {
+            at
+        }
+    }
+
     /// The phrase guides within `0..=duration_ms` (#305, `phrasing`'s docs): every
     /// `phrasing.size` bars from bar 1 up to the first of the user's starts, then one at each
     /// start and every `phrasing.size` bars from it up to the next. Without starts, every
     /// `phrasing.size` bars from bar 1, as always.
     pub fn phrases(&self, duration_ms: u64, phrasing: &Phrasing) -> Vec<u64> {
+        // Every guide is in the track, so its position is not negative.
         self.phrase_beats(duration_ms, phrasing)
             .into_iter()
-            .map(|n| self.beat_ms(n).max(0) as u64)
+            .map(|n| u64::try_from(self.position_ms(n)).unwrap_or(0))
             .collect()
     }
 
@@ -782,6 +799,24 @@ mod tests {
     fn bars_include_the_ones_before_a_late_anchor() {
         let g = grid(2_500, 120, 4);
         assert_eq!(g.bars(5_000), vec![500, 2_500, 4_500]);
+    }
+
+    /// #305: a beat in the track shows where its guide does (within the tolerance before 0 ms,
+    /// at 0, as Gloria's bar 1); one before the track is signed, never clamped.
+    #[test]
+    fn a_position_is_the_guides_in_the_track_and_signed_before_it() {
+        let gloria = BeatGrid::from_fine(
+            -540_000,
+            NanoBpm::from(Bpm::from_u32(130).unwrap()),
+            NonZeroU8::new(4).unwrap(),
+        );
+        assert_eq!(gloria.first_beat_in_track(), 0);
+        assert_eq!(gloria.position_ms(0), 0);
+        assert_eq!(gloria.position_ms(-1), -462);
+        assert_eq!(gloria.position_ms(1), 461);
+        // A start before the track keeps its signed time: beat -1 of a grid from 100 ms.
+        assert_eq!(grid_120().position_ms(-1), -400);
+        assert_eq!(grid_120().first_beat_in_track(), 0);
     }
 
     /// #305: a start is placed on the first beat of the bar that holds the cursor.

@@ -2503,7 +2503,7 @@ impl LibraryService {
                 expect,
                 seen,
                 sections,
-            } => match self.step_user_grid(&hash, step, expect, seen, &sections) {
+            } => match self.step_user_grid(&hash, step, expect, seen, sections.as_ref()) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -2513,7 +2513,7 @@ impl LibraryService {
                 edit,
                 expect,
                 sections,
-            } => match self.edit_sections(&hash, edit, expect, &sections) {
+            } => match self.edit_sections(&hash, edit, expect, sections.as_ref()) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -8745,12 +8745,20 @@ mod tests {
             layer: LayerName::Library,
         });
         assert!(matches!(response, LibraryResponse::FactWritten));
+        // The sections the client shows: Drops on the beats.
+        let drops = |beats: &[i32]| -> Option<crate::ipc::Sections> {
+            let list: Vec<serde_json::Value> = beats
+                .iter()
+                .map(|b| serde_json::json!({"beat": b, "kind": "drop"}))
+                .collect();
+            (!beats.is_empty()).then(|| serde_json::from_value(serde_json::json!(list)).unwrap())
+        };
         let edit = |edit, sections: &[i32]| {
             service.handle_request(LibraryRequest::EditSections {
                 hash: hash.clone(),
                 edit,
                 expect: Some(bar_grid(0)),
-                sections: sections.iter().copied().collect(),
+                sections: drops(sections),
             })
         };
         let starts = |response: &LibraryResponse| match response {
@@ -8799,9 +8807,43 @@ mod tests {
             step: crate::ipc::GridStep::Undo,
             expect: Some(bar_grid(0)),
             seen: vec![],
-            sections: [96].into_iter().collect(),
+            sections: drops(&[96]),
         });
         assert_eq!(starts(&undone), vec![80]);
+        // Removing the last start is a retract alone: no sections show, after a reload too.
+        let removed = edit(
+            crate::ipc::SectionEdit::Remove {
+                position_ms: 38_438,
+            },
+            &[80],
+        );
+        assert!(
+            matches!(removed, LibraryResponse::UserGridSet { sections: None, .. }),
+            "{removed:?}"
+        );
+        let reloaded = restart_service(&addrs);
+        let LibraryResponse::Track(track) =
+            reloaded.handle_request(LibraryRequest::GetTrack { hash: hash.clone() })
+        else {
+            panic!("no track");
+        };
+        assert!(track.sections.is_none(), "{:?}", track.sections);
+        // `u` brings it back, and `U` takes it away again.
+        let step = |step, sections: &[i32]| {
+            service.handle_request(LibraryRequest::StepUserGrid {
+                hash: hash.clone(),
+                step,
+                expect: Some(bar_grid(0)),
+                seen: vec![],
+                sections: drops(sections),
+            })
+        };
+        assert_eq!(starts(&step(crate::ipc::GridStep::Undo, &[])), vec![80]);
+        let redone = step(crate::ipc::GridStep::Redo, &[80]);
+        assert!(
+            matches!(redone, LibraryResponse::UserGridSet { sections: None, .. }),
+            "{redone:?}"
+        );
     }
 
     /// ADR-059 §6 through the real write path: the history is the fact log's, so undo and

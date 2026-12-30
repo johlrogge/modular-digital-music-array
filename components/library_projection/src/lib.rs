@@ -1106,7 +1106,7 @@ impl IndexedTrackInfo {
         step: music_facts::GridStep,
         expect: Option<music_facts::BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
-        sections: &music_primitives::PhraseStarts,
+        sections: Option<&music_facts::Sections>,
         at: chrono::DateTime<chrono::Utc>,
     ) -> Result<UserEdit, ProtocolError> {
         self.expect_shown(expect)?;
@@ -1328,11 +1328,11 @@ impl IndexedTrackInfo {
         ProtocolError::CueChanged(self.shown_now())
     }
 
-    /// The compare-and-set of every write computed from the phrase starts (#305): `seen`, the
-    /// starts the client shows, must be the ones shown now, else `SectionsChanged` with what
-    /// shows now.
-    fn expect_sections(&self, seen: &music_primitives::PhraseStarts) -> Result<(), ProtocolError> {
-        if *seen == self.phrase_starts() {
+    /// The compare-and-set of every write computed from the phrase sections (#305): `seen`, the
+    /// sections the client shows (beats and kinds), must be the ones shown now, else
+    /// `SectionsChanged` with what shows now.
+    fn expect_sections(&self, seen: Option<&music_facts::Sections>) -> Result<(), ProtocolError> {
+        if seen == self.sections.as_ref() {
             return Ok(());
         }
         Err(ProtocolError::SectionsChanged(self.shown_now()))
@@ -1340,10 +1340,7 @@ impl IndexedTrackInfo {
 
     /// Where the user's phrases start (#305): the shown `Sections`' beats, none without one.
     pub fn phrase_starts(&self) -> music_primitives::PhraseStarts {
-        self.sections
-            .as_ref()
-            .map(music_facts::Sections::starts)
-            .unwrap_or_default()
+        music_facts::Sections::starts_of(self.sections.as_ref())
     }
 
     /// How the track is cut into phrases (#305): 16 bars and the user's starts. What every
@@ -1412,12 +1409,12 @@ impl IndexedTrackInfo {
     ///
     /// Refused first, in this order and with nothing written: `NoGrid` (and `InvalidFact` for a
     /// grid of zero beats per bar), `GridChanged` when `expect` is not the grid shown,
-    /// `SectionsChanged` when `seen` is not the starts shown.
+    /// `SectionsChanged` when `seen` is not the sections shown (beats and kinds).
     pub fn plan_sections(
         &self,
         edit: library_ipc_protocol::SectionEdit,
         expect: Option<music_facts::BeatGrid>,
-        seen: &music_primitives::PhraseStarts,
+        seen: Option<&music_facts::Sections>,
     ) -> Result<UserEdit, ProtocolError> {
         use library_ipc_protocol::SectionEdit;
         let grid = self.shown_lattice()?;
@@ -1426,7 +1423,11 @@ impl IndexedTrackInfo {
         let cursor = |position_ms| i64::from(nearest_beat_index(&grid, position_ms));
         let new = match edit {
             SectionEdit::Place { position_ms, kind } => {
-                let bar = grid.bar_of(cursor(position_ms));
+                // The cursor's bar, or its part in the track when the first bar starts before it
+                // (the one rule of what is in the track, as `tail` keeps a start in it).
+                let bar = grid
+                    .bar_of(cursor(position_ms))
+                    .max(grid.first_beat_in_track());
                 let beat = i32::try_from(bar).map_err(|_| ProtocolError::InvalidFact {
                     reason: format!("beat {bar} is no lattice index"),
                 })?;
@@ -4780,7 +4781,7 @@ mod tests {
             step,
             track.beat_grid,
             track.shown_cues(),
-            &track.phrase_starts(),
+            track.sections.as_ref(),
             at,
         )?;
         write_plan(log, plan);
@@ -4796,7 +4797,7 @@ mod tests {
             step,
             track.beat_grid,
             track.shown_cues(),
-            &track.phrase_starts(),
+            track.sections.as_ref(),
             ts(20),
         )
     }
@@ -5037,7 +5038,7 @@ mod tests {
         for step in [Undo, Redo] {
             assert!(
                 matches!(
-                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), &track.phrase_starts(), ts(20)),
+                    track.plan_grid_step(step, Some(plain_grid(5)), track.shown_cues(), track.sections.as_ref(), ts(20)),
                     Err(ProtocolError::GridChanged(now))
                         if now.shown.is_some_and(|g| g.first_beat_ms == 110)
                 ),
@@ -7181,7 +7182,7 @@ mod tests {
                 Undo,
                 Some(plain_grid(5)),
                 track.shown_cues(),
-                &track.phrase_starts(),
+                track.sections.as_ref(),
                 ts(20)
             ),
             Err(ProtocolError::GridChanged(_))
@@ -7202,7 +7203,7 @@ mod tests {
                 step,
                 track.beat_grid,
                 stale.clone(),
-                &track.phrase_starts(),
+                track.sections.as_ref(),
                 ts(20),
             );
             assert!(
@@ -7221,7 +7222,7 @@ mod tests {
                 Undo,
                 Some(plain_grid(5)),
                 stale,
-                &track.phrase_starts(),
+                track.sections.as_ref(),
                 ts(20)
             ),
             Err(ProtocolError::GridChanged(_))
@@ -7237,7 +7238,13 @@ mod tests {
         let mut shown = track.shown_cues();
         shown.reverse();
         assert!(track
-            .plan_grid_step(Undo, track.beat_grid, shown, &track.phrase_starts(), ts(20))
+            .plan_grid_step(
+                Undo,
+                track.beat_grid,
+                shown,
+                track.sections.as_ref(),
+                ts(20)
+            )
             .is_ok());
     }
 
@@ -9775,7 +9782,7 @@ mod tests {
         edit: library_ipc_protocol::SectionEdit,
     ) -> Result<(), ProtocolError> {
         let track = reloaded(log);
-        let plan = track.plan_sections(edit, track.beat_grid, &track.phrase_starts())?;
+        let plan = track.plan_sections(edit, track.beat_grid, track.sections.as_ref())?;
         write_plan(log, plan);
         Ok(())
     }
@@ -9839,6 +9846,28 @@ mod tests {
         );
     }
 
+    /// A partial first bar (bar 1 on lattice beat 3, so the bar before it starts at beat -1,
+    /// before the track): a start placed there goes on the first beat in the track, beat 0, so
+    /// it has its guide and an exact time.
+    #[test]
+    fn a_start_on_a_partial_first_bar_goes_on_the_tracks_first_beat() {
+        let mut log = sections_log();
+        let track = reloaded(&log);
+        let late = music_facts::BeatGrid {
+            beat_one: 3,
+            ..plain_grid(100)
+        };
+        write_plan(
+            &mut log,
+            track.plan_user_grid(Some(late), track.beat_grid).unwrap(),
+        );
+        place(&mut log, 0, Intro).unwrap();
+        let track = reloaded(&log);
+        assert_eq!(kinds_of(&track), vec![(0, Intro)]);
+        let grid = track.beat_grid.unwrap().grid().unwrap();
+        assert_eq!(grid.phrases(200_000, &track.phrasing())[..2], [100, 32_100]);
+    }
+
     #[test]
     fn placing_on_a_start_changes_its_kind_and_the_same_kind_writes_nothing() {
         let mut log = sections_log();
@@ -9854,7 +9883,7 @@ mod tests {
                     kind: Breakdown,
                 },
                 track.beat_grid,
-                &track.phrase_starts(),
+                track.sections.as_ref(),
             )
             .unwrap();
         assert!(again.is_empty(), "{again:?}");
@@ -9902,7 +9931,7 @@ mod tests {
                     bars: bars(n),
                 },
                 track.beat_grid,
-                &track.phrase_starts(),
+                track.sections.as_ref(),
             )
         };
         // Onto the start after it, onto the start before it, out of the track.
@@ -9985,17 +10014,47 @@ mod tests {
             bars: std::num::NonZeroI32::new(4).unwrap(),
         };
         assert!(matches!(
-            track.plan_sections(push, Some(plain_grid(5)), &track.phrase_starts()),
+            track.plan_sections(push, Some(plain_grid(5)), track.sections.as_ref()),
             Err(ProtocolError::GridChanged(now)) if now.starts().iter().eq([80])
         ));
-        let none = music_primitives::PhraseStarts::default();
+        let none: Option<&music_facts::Sections> = None;
         assert!(matches!(
-            track.plan_sections(push, track.beat_grid, &none),
+            track.plan_sections(push, track.beat_grid, none),
             Err(ProtocolError::SectionsChanged(now)) if now.starts().iter().eq([80])
         ));
         // An undo is computed from the starts too.
         assert!(matches!(
-            track.plan_grid_step(Undo, track.beat_grid, track.shown_cues(), &none, ts(20)),
+            track.plan_grid_step(Undo, track.beat_grid, track.shown_cues(), none, ts(20)),
+            Err(ProtocolError::SectionsChanged(_))
+        ));
+    }
+
+    /// The compare-and-set is on beats and kinds: a client that shows the start at 80 as a Drop
+    /// while it is a Breakdown now (another device changed it) is refused, nothing written.
+    #[test]
+    fn a_kind_changed_under_the_edit_is_sections_changed() {
+        let mut log = sections_log();
+        place(&mut log, at(80), Drop).unwrap();
+        let seen = reloaded(&log).sections;
+        place(&mut log, at(80), Breakdown).unwrap();
+        let track = reloaded(&log);
+        let push = library_ipc_protocol::SectionEdit::Tail {
+            position_ms: at(10),
+            bars: std::num::NonZeroI32::new(1).unwrap(),
+        };
+        assert!(matches!(
+            track.plan_sections(push, track.beat_grid, seen.as_ref()),
+            Err(ProtocolError::SectionsChanged(now))
+                if now.sections == track.sections
+        ));
+        assert!(matches!(
+            track.plan_grid_step(
+                Undo,
+                track.beat_grid,
+                track.shown_cues(),
+                seen.as_ref(),
+                ts(20)
+            ),
             Err(ProtocolError::SectionsChanged(_))
         ));
     }
@@ -10009,9 +10068,9 @@ mod tests {
             position_ms: at(10),
             bars: std::num::NonZeroI32::new(1).unwrap(),
         };
-        let none = music_primitives::PhraseStarts::default();
+        let none: Option<&music_facts::Sections> = None;
         assert!(matches!(
-            track.plan_sections(push, track.beat_grid, &none),
+            track.plan_sections(push, track.beat_grid, none),
             Err(ProtocolError::NoLength)
         ));
         // Placing needs no length.
@@ -10019,7 +10078,7 @@ mod tests {
         log.retain(|f| !matches!(f.value(), MusicValue::BeatGrid(_)));
         let track = reloaded(&log);
         assert!(matches!(
-            track.plan_sections(push, None, &track.phrase_starts()),
+            track.plan_sections(push, None, track.sections.as_ref()),
             Err(ProtocolError::NoGrid)
         ));
     }

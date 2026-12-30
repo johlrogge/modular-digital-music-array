@@ -14,9 +14,9 @@ use library_ipc_client::{
     GridStep, IdentityBackfillScope, IdentityBackfillStart, IdentityBackfillStatus,
     IdentityPriority, InboxPath, IngestAllItem, IngestResult, IngestSettings, IngestSource,
     LayerName, LibraryClient, LibraryRequest, LibraryResponse, Mark, MarkFilter, MarkWrite,
-    MusicValue, OpaqueValue, OrphanInfo, PhraseStarts, PlaylistEntry, PlaylistName, ProtocolError,
-    RecordingId, RecordingInfo, ResolveError, SectionEdit, ServiceFactList, ServiceKey,
-    ServiceStatus, TrackInfo, TrackQuery, Unmark,
+    MusicValue, OpaqueValue, OrphanInfo, PlaylistEntry, PlaylistName, ProtocolError, RecordingId,
+    RecordingInfo, ResolveError, SectionEdit, Sections, ServiceFactList, ServiceKey, ServiceStatus,
+    TrackInfo, TrackQuery, Unmark,
 };
 use playlist_import::PlaylistWriteOps;
 
@@ -444,34 +444,38 @@ impl LibraryBackend {
         step: GridStep,
         expect: Option<&BeatGridInfo>,
         seen: &[CueInfo],
-        sections: &PhraseStarts,
+        sections: Option<&Sections>,
     ) -> Result<UserGrid, ClientError> {
         interpret_user_grid_set(self.request(&LibraryRequest::StepUserGrid {
             hash: hash.clone(),
             step,
             expect: expect.copied(),
             seen: seen.to_vec(),
-            sections: sections.clone(),
+            sections: sections.cloned(),
         })?)
     }
 
-    /// Edit the user's phrase sections (#305): push or pull the end of the phrase at a position,
-    /// if the grid shown now is the lattice `expect` and the phrase starts shown now are
-    /// `sections`. Answers like [`set_user_grid`](Self::set_user_grid); a stale grid is
-    /// `ProtocolError::GridChanged`, stale starts `SectionsChanged`, a phrase that would vanish
-    /// `WouldCross`, the last phrase `NoPhraseEnd`, a track with no grid `NoGrid`.
+    /// Edit the user's phrase sections (#305) at the cursor (`position_ms` in the edit): place a
+    /// start of a kind on the cursor's bar (one there takes the kind), remove the start of the
+    /// cursor's phrase, or move the next start after the cursor by bars. Written only if the grid
+    /// shown now is the lattice `expect` and the sections shown now are `sections` (beats and
+    /// kinds). Answers like [`set_user_grid`](Self::set_user_grid). Refused with
+    /// `ProtocolError::NoGrid` on a track with no grid, `GridChanged` for a stale grid,
+    /// `SectionsChanged` for stale sections, `NoPhrase` for a remove before the first start,
+    /// `NoNextStart` for a move with no start after the cursor, `WouldCross` for one onto or past
+    /// a neighbouring start or out of the track, `NoLength` for one on a track of unknown length.
     pub fn edit_sections(
         &self,
         hash: &ContentHash,
         edit: SectionEdit,
         expect: Option<&BeatGridInfo>,
-        sections: &PhraseStarts,
+        sections: Option<&Sections>,
     ) -> Result<UserGrid, ClientError> {
         interpret_user_grid_set(self.request(&LibraryRequest::EditSections {
             hash: hash.clone(),
             edit,
             expect: expect.copied(),
-            sections: sections.clone(),
+            sections: sections.cloned(),
         })?)
     }
 

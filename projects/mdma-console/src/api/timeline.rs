@@ -125,12 +125,7 @@ impl ApiGrid {
             t.beat_grid.as_ref()?,
             t.beat_grid_by,
             t.length_ms(),
-            &Phrasing::of_starts(
-                t.sections
-                    .as_ref()
-                    .map(Sections::starts)
-                    .unwrap_or_default(),
-            ),
+            &Phrasing::of_starts(Sections::starts_of(t.sections.as_ref())),
         )
     }
 
@@ -183,8 +178,10 @@ impl ApiGrid {
 pub struct ApiSection {
     // newtype: a lattice index, as the wire's beat_one
     pub beat: i32,
+    /// Signed, as `first_beat_ms` is: a start before the track (a nudge moved it there) shows
+    /// before 0; one in the track where its guide is (`BeatGrid::position_ms`).
     // newtype: ms on the wire, as every at_ms of the timeline
-    pub at_ms: u64,
+    pub at_ms: i64,
     pub kind: SectionKind,
 }
 
@@ -202,7 +199,7 @@ impl ApiSection {
             .iter()
             .map(|(beat, section)| Self {
                 beat,
-                at_ms: u64::try_from(grid.beat_ms(i64::from(beat)).max(0)).unwrap_or(0),
+                at_ms: grid.position_ms(i64::from(beat)),
                 kind: section.kind,
             })
             .collect()
@@ -473,6 +470,34 @@ mod tests {
             body["sections"],
             json!([{"beat": 272, "at_ms": 125_538, "kind": "drop"}])
         );
+    }
+
+    /// #305: a start shows where its guide does: one within the tolerance before 0 ms at 0, as
+    /// Gloria's bar 1 does; one before the track (a nudge moved it there) signed, as
+    /// `first_beat_ms` is, never clamped.
+    #[test]
+    fn a_starts_time_is_its_guides_and_signed_before_the_track() {
+        let mut t = gridded();
+        t.duration = Some(DurationSeconds::new(185));
+        let gloria = music_primitives::BeatGrid::from_fine(
+            -540_000,
+            music_primitives::NanoBpm::new(130_000_000_000).unwrap(),
+            std::num::NonZeroU8::new(4).unwrap(),
+        );
+        t.beat_grid = Some(BeatGridInfo::from_lattice(&gloria));
+        t.sections = Some(
+            serde_json::from_str(r#"[{"beat":-1,"kind":"intro"},{"beat":0,"kind":"drop"}]"#)
+                .unwrap(),
+        );
+        let body = serde_json::to_value(ApiTimeline::from(&t)).unwrap();
+        assert_eq!(
+            body["sections"],
+            json!([
+                {"beat": -1, "at_ms": -462, "kind": "intro"},
+                {"beat": 0, "at_ms": 0, "kind": "drop"},
+            ])
+        );
+        assert_eq!(body["grid"]["phrases_ms"][0], 0);
     }
 
     #[test]

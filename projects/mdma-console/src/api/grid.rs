@@ -14,8 +14,8 @@ use axum::{
 };
 use library_ipc_client::{
     same_lattice, BeatGridInfo, Bpm, ClientError, ContentHash, CueEdit, CueInfo, CueKind,
-    DeleteTarget, FineLattice, GridStep, HotSlot, NanoBpm, PhraseStarts, Phrasing, ProtocolError,
-    SectionEdit, SectionKind, ShownNow, TrackInfo,
+    DeleteTarget, FineLattice, GridStep, HotSlot, NanoBpm, Phrasing, ProtocolError, SectionEdit,
+    SectionKind, Sections, ShownNow, TrackInfo,
 };
 use mdma_client::{LibraryBackend, UserGrid};
 use serde::Deserialize;
@@ -82,7 +82,7 @@ pub enum GridEdit {
         #[serde(default)]
         expect: Option<ExpectedGrid>,
     },
-    /// Phrase start here: the beat nearest `at_ms` becomes beat 1 (no beat moves).
+    /// Bar 1 here: the cursor's beat (the one nearest `at_ms`) becomes beat 1 (no beat moves).
     Phrase {
         at_ms: u64,
         #[serde(default)]
@@ -102,8 +102,8 @@ pub enum GridEdit {
         #[serde(default)]
         seen: Vec<SeenCue>,
         /// The phrase starts the browser shows, as beats (#305); absent is none.
-        #[serde(default)]
-        sections: PhraseStarts,
+        #[serde(default, with = "library_ipc_client::sections_list")]
+        sections: Option<Sections>,
     },
     /// Redo the edit undone last.
     Redo {
@@ -111,8 +111,8 @@ pub enum GridEdit {
         expect: Option<ExpectedGrid>,
         #[serde(default)]
         seen: Vec<SeenCue>,
-        #[serde(default)]
-        sections: PhraseStarts,
+        #[serde(default, with = "library_ipc_client::sections_list")]
+        sections: Option<Sections>,
     },
 }
 
@@ -126,10 +126,11 @@ enum Shift {
 
 /// `POST /api/tracks/{hash}/grid` with `{"op": "nudge", "ms": 1, "expect": <grid|null>}`,
 /// `{"op": "bar", "at_ms": 1234, "expect": ...}` (bar start here), `{"op": "phrase", "at_ms":
-/// 1234, "expect": ...}` (phrase start here), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
+/// 1234, "expect": ...}` (bar 1 here: the cursor's beat becomes beat 1), `{"op": "revert", "expect": <grid|null>}` or `{"op": "undo"}` /
 /// `{"op": "redo"}` (the node reads its own history, ADR-059 §6), `expect` being the grid as the
 /// timeline gave it. An undo or a redo also says the cues the browser shows, `"seen": [<the cues
-/// shown, as the timeline gives them>]`, and the phrase starts it shows, `"sections": [<beats>]`
+/// shown, as the timeline gives them>]`, and the phrase sections it shows, `"sections": [{beat,
+/// kind}]` (`[]` for none)
 /// (#305): it is computed from the grid, the cues and the starts, so all are compared with what
 /// shows now (409 `sections_changed` for the starts).
 ///
@@ -368,8 +369,8 @@ pub enum SectionsBody {
         kind: SectionKind,
         #[serde(default)]
         expect: Option<ExpectedGrid>,
-        #[serde(default)]
-        sections: PhraseStarts,
+        #[serde(default, with = "library_ipc_client::sections_list")]
+        sections: Option<Sections>,
     },
     /// Remove the start of the phrase the cursor is in.
     Remove {
@@ -377,8 +378,8 @@ pub enum SectionsBody {
         at_ms: u32,
         #[serde(default)]
         expect: Option<ExpectedGrid>,
-        #[serde(default)]
-        sections: PhraseStarts,
+        #[serde(default, with = "library_ipc_client::sections_list")]
+        sections: Option<Sections>,
     },
     /// Move the next start after the cursor by `bars` (later when positive; 0 does not parse).
     Tail {
@@ -387,14 +388,14 @@ pub enum SectionsBody {
         bars: std::num::NonZeroI32,
         #[serde(default)]
         expect: Option<ExpectedGrid>,
-        #[serde(default)]
-        sections: PhraseStarts,
+        #[serde(default, with = "library_ipc_client::sections_list")]
+        sections: Option<Sections>,
     },
 }
 
 impl SectionsBody {
     /// The edit, the grid the browser saw and the starts (beats) it shows.
-    fn parts(self) -> (SectionEdit, Option<ExpectedGrid>, PhraseStarts) {
+    fn parts(self) -> (SectionEdit, Option<ExpectedGrid>, Option<Sections>) {
         match self {
             Self::Place {
                 at_ms,
@@ -433,7 +434,7 @@ impl SectionsBody {
 
 /// `POST /api/tracks/{hash}/sections` (#305; Joakim, Ludwig 1854 and 1855), each with the grid
 /// the browser shows (`"expect"`, as the timeline gives it) and the starts it shows
-/// (`"sections": [<beats>]`):
+/// (`"sections": [{"beat": 272, "kind": "drop"}, …]`, `[]` for none; compared beats and kinds):
 /// - `{"op": "place", "at_ms": 125538, "kind": "drop", ...}`: a phrase of that kind (`intro`,
 ///   `buildup`, `breakdown`, `drop`, `main`, `break`, `outro`) starts on the first beat of the
 ///   cursor's bar; one there already takes the kind;
@@ -478,7 +479,7 @@ fn edit_sections(backend: &LibraryBackend, hash: &ContentHash, body: SectionsBod
     };
     grid_reply(
         &track,
-        backend.edit_sections(hash, edit, expect.as_ref(), &sections),
+        backend.edit_sections(hash, edit, expect.as_ref(), sections.as_ref()),
     )
 }
 
@@ -491,11 +492,11 @@ enum Write {
     Revert,
     /// Undo or redo: the node reads its own history (ADR-059 §6), against the cues the browser
     /// shows as well as its grid.
-    Step(GridStep, Vec<CueInfo>, PhraseStarts),
+    Step(GridStep, Vec<CueInfo>, Option<Sections>),
 }
 
 fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> Reply {
-    let step = |step, seen: &[SeenCue], sections: &PhraseStarts| {
+    let step = |step, seen: &[SeenCue], sections: &Option<Sections>| {
         Ok(Write::Step(
             step,
             seen_cues(seen.to_vec())?,
@@ -537,7 +538,7 @@ fn edit_grid(backend: &LibraryBackend, hash: &ContentHash, edit: &GridEdit) -> R
         Write::Step(step, seen, sections) => {
             return grid_reply(
                 &track,
-                backend.step_user_grid(hash, step, expect.as_ref(), &seen, &sections),
+                backend.step_user_grid(hash, step, expect.as_ref(), &seen, sections.as_ref()),
             );
         }
         Write::Revert => (None, expect),
@@ -1573,8 +1574,12 @@ mod tests {
         json!({"first_beat_ms": 0, "bpm_hundredths": 13000, "beats_per_bar": 4})
     }
 
-    fn starts(beats: &[i32]) -> PhraseStarts {
-        beats.iter().copied().collect()
+    /// Drops on `beats` as the browser sends them back: `[{beat, kind}]`.
+    fn seen_drops(beats: &[i32]) -> serde_json::Value {
+        json!(beats
+            .iter()
+            .map(|b| json!({"beat": b, "kind": "drop"}))
+            .collect::<Vec<_>>())
     }
 
     /// Drops on `beats`, as the library holds them; none for none.
@@ -1664,13 +1669,13 @@ mod tests {
                 expect: Some(_),
                 sections,
                 ..
-            }] if sections.is_empty()
+            }] if sections.is_none()
         ));
 
         let (gw, sent) = gloria_library(&[272], gloria_shown(&[272, 336]));
         let res = post_sections(
             &gw,
-            json!({"op": "place", "at_ms": 155_100, "kind": "drop", "expect": gloria_seen(), "sections": [272]}),
+            json!({"op": "place", "at_ms": 155_100, "kind": "drop", "expect": gloria_seen(), "sections": seen_drops(&[272])}),
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -1689,7 +1694,7 @@ mod tests {
         );
         assert!(matches!(
             sent.lock().unwrap().as_slice(),
-            [LibraryRequest::EditSections { sections, .. }] if *sections == starts(&[272])
+            [LibraryRequest::EditSections { sections, .. }] if *sections == drops(&[272])
         ));
     }
 
@@ -1698,8 +1703,8 @@ mod tests {
     async fn remove_and_tail_send_the_cursor_and_the_starts_shown() {
         let (gw, sent) = gloria_library(&[272, 336], gloria_shown(&[272]));
         for body in [
-            json!({"op": "remove", "at_ms": 160_000, "expect": gloria_seen(), "sections": [272, 336]}),
-            json!({"op": "tail", "at_ms": 100_000, "bars": -1, "expect": gloria_seen(), "sections": [272, 336]}),
+            json!({"op": "remove", "at_ms": 160_000, "expect": gloria_seen(), "sections": seen_drops(&[272, 336])}),
+            json!({"op": "tail", "at_ms": 100_000, "bars": -1, "expect": gloria_seen(), "sections": seen_drops(&[272, 336])}),
         ] {
             let res = post_sections(&gw, body.clone()).await;
             assert_eq!(res.status(), StatusCode::OK, "{body}");
@@ -1710,7 +1715,7 @@ mod tests {
             [
                 LibraryRequest::EditSections { edit: SectionEdit::Remove { position_ms: 160_000 }, sections: a, .. },
                 LibraryRequest::EditSections { edit: SectionEdit::Tail { position_ms: 100_000, bars }, sections: b, .. },
-            ] if bars.get() == -1 && *a == starts(&[272, 336]) && *b == starts(&[272, 336])
+            ] if bars.get() == -1 && *a == drops(&[272, 336]) && *b == drops(&[272, 336])
         ));
     }
 
@@ -1789,6 +1794,24 @@ mod tests {
         }
     }
 
+    /// The browser says the kinds it shows, so the node can tell a kind changed under the edit.
+    #[tokio::test]
+    async fn the_sections_shown_travel_with_their_kinds() {
+        let (gw, sent) = gloria_library(&[272], gloria_shown(&[272]));
+        let body = json!({
+            "op": "tail", "at_ms": 100_000, "bars": 1, "expect": gloria_seen(),
+            "sections": [{"beat": 272, "kind": "breakdown"}],
+        });
+        let res = post_sections(&gw, body).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let want: Option<library_ipc_client::Sections> =
+            Some(serde_json::from_value(json!([{"beat": 272, "kind": "breakdown"}])).unwrap());
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [LibraryRequest::EditSections { sections, .. }] if *sections == want
+        ));
+    }
+
     #[tokio::test]
     async fn a_sections_body_that_is_not_an_edit_is_422_and_sends_nothing() {
         let (gw, sent) = gloria_library(&[], gloria_shown(&[]));
@@ -1798,6 +1821,7 @@ mod tests {
             json!({"op": "place", "at_ms": 88_600}),
             json!({"op": "place", "at_ms": 88_600, "kind": "verse"}),
             json!({"op": "remove"}),
+            json!({"op": "remove", "at_ms": 1, "sections": [272]}),
             json!({"op": "name", "at_ms": 88_600}),
         ] {
             let res = post_sections(&gw, body.clone()).await;
@@ -1810,14 +1834,13 @@ mod tests {
     #[tokio::test]
     async fn undo_sends_the_starts_shown() {
         let (gw, sent) = gloria_library(&[272, 336], gloria_shown(&[]));
-        let body =
-            json!({"op": "undo", "expect": gloria_seen(), "seen": [], "sections": [272, 336]});
+        let body = json!({"op": "undo", "expect": gloria_seen(), "seen": [], "sections": seen_drops(&[272, 336])});
         let res = post(&gw, "sha256:aa", body).await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(body_json(res).await["sections"], json!([]));
         assert!(matches!(
             sent.lock().unwrap().as_slice(),
-            [LibraryRequest::StepUserGrid { sections, .. }] if *sections == starts(&[272, 336])
+            [LibraryRequest::StepUserGrid { sections, .. }] if *sections == drops(&[272, 336])
         ));
     }
 }

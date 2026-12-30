@@ -12,7 +12,7 @@ pub use music_facts::{
     ServiceKey, ServiceValue, Subject,
 };
 pub use music_facts::{
-    BitDepth, Channels, CueOrigin, CuesAdoption, Section, SectionKind, Sections,
+    sections_list, BitDepth, Channels, CueOrigin, CuesAdoption, Section, SectionKind, Sections,
 };
 pub use music_primitives::{
     AudioHash, BarsPerPhrase, BeatGrid, CanonicalHash, CoverHash, EnergyLevel, MatchTier, Mode,
@@ -1610,10 +1610,10 @@ pub enum LibraryRequest {
         expect: Option<BeatGridInfo>,
         #[serde(default)]
         seen: Vec<CueInfo>,
-        /// The phrase starts the client shows (#305), compared after the cues
-        /// (`SectionsChanged`); absent is none, as a client that predates them sends.
-        #[serde(default)]
-        sections: PhraseStarts,
+        /// The phrase sections the client shows (#305), beats and kinds, compared after the cues
+        /// (`SectionsChanged`); `[]` or absent is none, as a client that predates them sends.
+        #[serde(default, with = "music_facts::sections_list")]
+        sections: Option<Sections>,
     },
 
     /// Edit the user's phrase sections (#305, ADR-067 §5), as the user's, at the beat of the
@@ -1622,16 +1622,17 @@ pub enum LibraryRequest {
     /// cursor's phrase (`NoPhrase` before the first start), or `Tail` the next start after the
     /// cursor by `bars` (`NoNextStart` when there is none, `WouldCross` when it would reach a
     /// neighbouring start or leave the track; `NoLength` when the track's length is unknown).
-    /// `expect` is the grid the client shows (`GridChanged`) and `sections` the starts it shows
-    /// (`SectionsChanged`), checked in that order after `NoGrid`, and nothing is written on a
-    /// refusal. Answered with `LibraryResponse::UserGridSet`.
+    /// `expect` is the grid the client shows (`GridChanged`) and `sections` the sections it
+    /// shows, beats and kinds (`SectionsChanged`), checked in that order after `NoGrid`, and
+    /// nothing is written on a refusal. Answered with `LibraryResponse::UserGridSet`.
     EditSections {
         hash: ContentHash,
         edit: SectionEdit,
         #[serde(default)]
         expect: Option<BeatGridInfo>,
-        #[serde(default)]
-        sections: PhraseStarts,
+        /// The phrase sections the client shows, beats and kinds; `[]` or absent is none.
+        #[serde(default, with = "music_facts::sections_list")]
+        sections: Option<Sections>,
     },
 
     /// Make the cues that show the user's own (#250 C4): every cue that shows and is not the
@@ -2291,10 +2292,7 @@ impl From<ShownNow> for LibraryResponse {
 impl ShownNow {
     /// Where the user's phrases start (none without sections): what a client echoes back.
     pub fn starts(&self) -> PhraseStarts {
-        self.sections
-            .as_ref()
-            .map(Sections::starts)
-            .unwrap_or_default()
+        Sections::starts_of(self.sections.as_ref())
     }
 }
 
@@ -3810,7 +3808,12 @@ mod tests {
     /// and its refusals decode; an older client's undo, without `sections`, still reads.
     #[test]
     fn edit_sections_travels_and_its_refusals_decode() {
-        let starts: PhraseStarts = [272, 336].into_iter().collect();
+        // The sections the client shows travel with their kinds, so a kind changed under the
+        // edit is seen too.
+        let starts: Option<Sections> = Some(
+            serde_json::from_str(r#"[{"beat":272,"kind":"drop"},{"beat":336,"kind":"main"}]"#)
+                .unwrap(),
+        );
         let request = |edit| LibraryRequest::EditSections {
             hash: ContentHash::new("sha256:aa"),
             edit,
@@ -3844,7 +3847,7 @@ mod tests {
             assert_eq!(
                 json,
                 format!(
-                    r#"{{"type":"EditSections","hash":"sha256:aa","edit":{wire},"expect":null,"sections":[272,336]}}"#
+                    r#"{{"type":"EditSections","hash":"sha256:aa","edit":{wire},"expect":null,"sections":[{{"beat":272,"kind":"drop"}},{{"beat":336,"kind":"main"}}]}}"#
                 )
             );
             assert!(matches!(
@@ -3852,7 +3855,14 @@ mod tests {
                 LibraryRequest::EditSections { edit: back, sections, .. } if back == edit && sections == starts
             ));
         }
+        // No sections shown is an empty list; a list of bare beats is no longer one.
+        let none = r#"{"type":"EditSections","hash":"sha256:aa","edit":{"remove":{"position_ms":0}},"sections":[]}"#;
+        assert!(matches!(
+            serde_json::from_str::<LibraryRequest>(none).unwrap(),
+            LibraryRequest::EditSections { sections: None, .. }
+        ));
         for bad in [
+            r#"{"type":"EditSections","hash":"sha256:aa","edit":{"remove":{"position_ms":0}},"sections":[272]}"#,
             r#"{"type":"EditSections","hash":"sha256:aa","edit":{"tail":{"position_ms":0,"bars":0}}}"#,
             r#"{"type":"EditSections","hash":"sha256:aa","edit":{"place":{"position_ms":0}}}"#,
             r#"{"type":"EditSections","hash":"sha256:aa","edit":{"place":{"position_ms":0,"kind":"verse"}}}"#,
@@ -3917,10 +3927,11 @@ mod tests {
                 label: None,
                 index: None,
             }],
-            sections: PhraseStarts::default(),
+            sections: None,
         })
         .unwrap();
         assert!(json.contains(r#""step":"undo""#), "{json}");
+        assert!(json.contains(r#""sections":[]"#), "{json}");
         assert!(matches!(
             serde_json::from_str::<LibraryRequest>(&json).unwrap(),
             LibraryRequest::StepUserGrid {
@@ -3936,7 +3947,7 @@ mod tests {
             matches!(
                 serde_json::from_str::<LibraryRequest>(old),
                 Ok(LibraryRequest::StepUserGrid { seen, sections, .. })
-                    if seen.is_empty() && sections.is_empty()
+                    if seen.is_empty() && sections.is_none()
             ),
             "{old}"
         );

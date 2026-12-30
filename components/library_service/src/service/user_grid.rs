@@ -35,7 +35,7 @@ impl LibraryService {
         step: GridStep,
         expect: Option<BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
-        sections: &library_ipc_protocol::PhraseStarts,
+        sections: Option<&library_ipc_protocol::Sections>,
     ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| {
             t.plan_grid_step(step, expect, seen, sections, chrono::Utc::now())
@@ -49,7 +49,7 @@ impl LibraryService {
         hash: &ContentHash,
         edit: library_ipc_protocol::SectionEdit,
         expect: Option<BeatGrid>,
-        sections: &library_ipc_protocol::PhraseStarts,
+        sections: Option<&library_ipc_protocol::Sections>,
     ) -> Result<ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_sections(edit, expect, sections))
     }

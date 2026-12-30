@@ -802,7 +802,7 @@ impl LibraryService {
                 expect,
                 seen,
                 sections,
-            } => match self.step_user_grid(&hash, step, expect, seen, &sections) {
+            } => match self.step_user_grid(&hash, step, expect, seen, sections.as_ref()) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -812,7 +812,7 @@ impl LibraryService {
                 edit,
                 expect,
                 sections,
-            } => match self.edit_sections(&hash, edit, expect, &sections) {
+            } => match self.edit_sections(&hash, edit, expect, sections.as_ref()) {
                 Ok(shown) => shown.into(),
                 Err(e) => LibraryResponse::Error(e),
             },
@@ -1311,7 +1311,7 @@ impl LibraryService {
         step: library_ipc_protocol::GridStep,
         expect: Option<music_facts::BeatGrid>,
         seen: Vec<library_ipc_protocol::CueInfo>,
-        sections: &library_ipc_protocol::PhraseStarts,
+        sections: Option<&library_ipc_protocol::Sections>,
     ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| {
             t.plan_grid_step(step, expect, seen, sections, chrono::Utc::now())
@@ -1325,7 +1325,7 @@ impl LibraryService {
         hash: &ContentHash,
         edit: library_ipc_protocol::SectionEdit,
         expect: Option<music_facts::BeatGrid>,
-        sections: &library_ipc_protocol::PhraseStarts,
+        sections: Option<&library_ipc_protocol::Sections>,
     ) -> Result<library_projection::ShownNow, ProtocolError> {
         self.write_user_edit(hash, |t| t.plan_sections(edit, expect, sections))
     }
