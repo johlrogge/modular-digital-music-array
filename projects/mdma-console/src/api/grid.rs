@@ -1291,7 +1291,8 @@ mod tests {
 
     /// #311, Gloria-like: 130 BPM, 4/4, beat 0 at 460.385 ms, so the lattice's beat -1 falls at
     /// -1.153 ms, more than `BEAT_TOLERANCE_NS` before the track: the editor doesn't show it.
-    fn hidden_beat_grid() -> BeatGridInfo {
+    /// Beat 1 is on beat `beat_one`.
+    fn hidden_beat_grid(beat_one: i32) -> BeatGridInfo {
         let grid = BeatGridInfo::new(460, Bpm::from_u32(130).unwrap(), 4)
             .grid()
             .unwrap()
@@ -1302,15 +1303,23 @@ mod tests {
             "beat -1 is outside the track"
         );
         assert_eq!(grid.nearest_beat_number(0), -1, "beat -1 is nearest 0 ms");
-        BeatGridInfo::from_lattice(&grid)
+        BeatGridInfo {
+            beat_one,
+            ..BeatGridInfo::from_lattice(&grid)
+        }
     }
 
-    /// The grid that `op` at 0:00 on [`hidden_beat_grid`] asks the library to write.
-    async fn edit_at_zero_on_the_hidden_beat_grid(op: &str) -> BeatGridInfo {
-        let (gw, sent) = library(Some(hidden_beat_grid()), set_shown(460, GridBy::User));
+    /// The grid that `op` at 0:00 on [`hidden_beat_grid`] with beat 1 on `beat_one` asks the
+    /// library to write.
+    async fn edit_at_zero_on_the_hidden_beat_grid(op: &str, beat_one: i32) -> BeatGridInfo {
+        let (gw, sent) = library(
+            Some(hidden_beat_grid(beat_one)),
+            set_shown(460, GridBy::User),
+        );
         let saw = json!({
             "first_beat_ms": 460, "bpm_hundredths": 13000, "beats_per_bar": 4,
             "nano_bpm": 130_000_000_000_u64, "first_beat_ns": 460_385_000_i64,
+            "beat_one": beat_one,
         });
         let res = post(
             &gw,
@@ -1324,14 +1333,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_bar_start_at_0_with_a_hidden_beat_before_the_track_starts_on_the_beat_shown() {
-        let grid = edit_at_zero_on_the_hidden_beat_grid("bar").await;
+        // Beat 1 on beat 1: a bar start on beat 0 moves it back one beat; on the hidden beat -1
+        // it would move two beats on, to beat 3.
+        let grid = edit_at_zero_on_the_hidden_beat_grid("bar", 1).await;
         // The bar starts on beat 0 at 460 ms, the first the editor shows, not on beat -1.
         assert_eq!((grid.first_beat_ms, grid.beat_one), (460, 0));
     }
 
     #[tokio::test]
     async fn a_phrase_start_at_0_with_a_hidden_beat_before_the_track_is_the_beat_shown() {
-        let grid = edit_at_zero_on_the_hidden_beat_grid("phrase").await;
+        let grid = edit_at_zero_on_the_hidden_beat_grid("phrase", 2).await;
         // Beat 1 is the beat at 460 ms, not the hidden one at -1.15 ms.
         assert_eq!((grid.first_beat_ms, grid.beat_one), (460, 0));
     }
