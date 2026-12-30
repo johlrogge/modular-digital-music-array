@@ -781,11 +781,17 @@ Deno.test("scene: a phrase is a band cut to the window with its type, and its na
   eq(sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [] }).phrases, []);
 });
 
-Deno.test("scene: a phrase that starts before the track (a nudged grid) is drawn from where the track starts, its name there, never dropped", () => {
-  const phrases = phraseSpans([{ beat: 0, at_ms: -120, kind: "intro" }, { beat: 8, at_ms: 4_000, kind: "drop" }], 5_000);
-  eq(phrases[0], { fromMs: -120, toMs: 4_000, kind: "intro", name: "Intro" });
-  // The window -900..3100 ms over 2000 px: the track starts at 450 px. The tint and its name start there, where the track does, as on the overview.
-  eq(sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], phrases }).phrases, [{ x: 450, endX: 2000, kind: "intro", name: "Intro", labelX: 450 }]);
+Deno.test("phraseSpans: starts before the track (a large nudge) are cut to it; a phrase that lies wholly before it is no phrase on screen", () => {
+  const sections = [{ beat: 0, at_ms: -3_000, kind: "intro" }, { beat: 2, at_ms: -1_000, kind: "buildup" }, { beat: 8, at_ms: 2_000, kind: "drop" }];
+  eq(phraseSpans(sections, 5_000), [{ fromMs: 0, toMs: 2_000, kind: "buildup", name: "Buildup" }, { fromMs: 2_000, toMs: 5_000, kind: "drop", name: "Drop" }]);
+  // Nor past the end: a start the track does not reach has no span, and the one before it runs to the end.
+  eq(phraseSpans([{ beat: 0, at_ms: 1_000, kind: "main" }, { beat: 40, at_ms: 6_000, kind: "outro" }], 5_000), [{ fromMs: 1_000, toMs: 5_000, kind: "main", name: "Main" }]);
+});
+
+Deno.test("scene: of two phrases before the track only the one that reaches into it is drawn, from where the track starts, its name there", () => {
+  const phrases = phraseSpans([{ beat: 0, at_ms: -3_000, kind: "intro" }, { beat: 2, at_ms: -120, kind: "buildup" }, { beat: 8, at_ms: 4_000, kind: "drop" }], 5_000);
+  // The window -900..3100 ms over 2000 px: the track starts at 450 px. Nothing is drawn before it.
+  eq(sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], phrases }).phrases, [{ x: 450, endX: 2000, kind: "buildup", name: "Buildup", labelX: 450 }]);
 });
 
 Deno.test("editShown: the phrase starts the node says show after an edit ride along, from a 200 or a 409", () => {

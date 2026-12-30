@@ -572,10 +572,17 @@ const kindName = (kind) => PHRASE_KINDS.find((k) => k.kind === kind)?.name ?? ki
 /**
  * Your phrases as spans (Ludwig 1854): each from its start to the next start or the track's end (`endMs`), with its
  * type and name. Nothing before the first start: those bars are no phrase of yours. The 16-bar lines are only guides.
+ * Both ends are cut to the track, 0 to `endMs` (a nudged grid may put starts before it), and a phrase left with no
+ * length lies wholly outside it: it has no span. The one place both views (the zoomed view and the overview) cut them.
  * @param {readonly import("../../types/api.d.ts").ApiSection[]} sections in beat order, as the node sends them @param {number} endMs
  * @returns {{ fromMs: number, toMs: number, kind: import("../../types/api.d.ts").ApiSectionKind, name: string }[]}
  */
-export const phraseSpans = (sections, endMs) => sections.map((s, i) => ({ fromMs: s.at_ms, toMs: sections[i + 1]?.at_ms ?? endMs, kind: s.kind, name: kindName(s.kind) }));
+export const phraseSpans = (sections, endMs) => {
+  const inTrack = (/** @type {number} */ ms) => Math.min(endMs, Math.max(0, ms));
+  return sections
+    .map((s, i) => ({ fromMs: inTrack(s.at_ms), toMs: inTrack(sections[i + 1]?.at_ms ?? endMs), kind: s.kind, name: kindName(s.kind) }))
+    .filter((p) => p.toMs > p.fromMs);
+};
 
 /**
  * The body of `POST /api/tracks/{hash}/sections` for a phrase key (#305 S1), at the cursor `cursorMs` (the node finds
@@ -760,7 +767,7 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * the selection (`selection`, a span { fromMs, toMs }, as `{ x, endX }` cut to the window; null when none or out of it). A cue says
  * whether its marker is at the `top` (waveformDraw cueOnTop); a loop (a cue with `end_ms`) has its `span` too, placed like the selection.
  * Your phrases (`phrases`, phraseSpans) are bands cut to the window with their type and name, `labelX` where the name goes: their start, null when it is out of the window.
- * One that starts before the track (a nudged grid's start may be before 0) is drawn from the track's start, its name there, as on the overview.
+ * One that starts before the track is drawn from the track's start, its name there: phraseSpans cut it, for the overview too.
  * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null, selection?: { fromMs: number, toMs: number } | null, phrases?: ReturnType<typeof phraseSpans> }} view
  */
 export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null, selection = null, phrases = [] }) {
@@ -771,9 +778,8 @@ export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs:
     selection: selection && spanPlaced(selection.fromMs, selection.toMs, win, scroll),
     beatOne: placed(grid.beat_one_ms, win, scroll),
     phrases: phrases.flatMap((p) => {
-      const fromMs = Math.max(0, p.fromMs);
-      const span = spanPlaced(fromMs, p.toMs, win, scroll);
-      return span ? [{ ...span, kind: p.kind, name: p.name, labelX: placed(fromMs, win, scroll)?.x ?? null }] : [];
+      const span = spanPlaced(p.fromMs, p.toMs, win, scroll);
+      return span ? [{ ...span, kind: p.kind, name: p.name, labelX: placed(p.fromMs, win, scroll)?.x ?? null }] : [];
     }),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),
