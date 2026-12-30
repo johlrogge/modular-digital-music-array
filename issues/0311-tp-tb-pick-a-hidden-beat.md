@@ -1,5 +1,5 @@
 ---
-status: doing
+status: done
 roadmap: rekordbox
 ---
 
@@ -10,3 +10,5 @@ Found by reading the code in #250 (2026-12-29), not yet run. On Gloria (130 BPM,
 Joakim (1785): after v0.69.0. Which beat `tp`/`tb` should take is still his call; the proposal is the beat the editor shows, as `m` does.
 
 Done when `tp` and `tb` at a position with no listed beat under it act on the beat the editor shows (or whatever Joakim decides), proved by a test on a Gloria-like grid.
+
+Done (2026-12-30): `B` (bar 1 here) and `tb` (bar start here) snap to `nearest_beat_on_track`, the rule cues and phrase starts use (c3caa456). Two tests in `api/grid.rs` on a grid with the beat before 0 at -1.153 ms, each starting from another beat 1, failed with the old snap (beat 1 on 3 and on -1) and pass. Not yet on stage2 (Pis off the network); goes with #305 S1.
