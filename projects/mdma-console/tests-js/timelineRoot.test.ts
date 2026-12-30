@@ -36,7 +36,7 @@ const GRID = {
   beats_ms: Array.from({ length: 480 }, (_, i) => i * 500),
 } as unknown as ApiTimeline["grid"];
 const HOT = [{ at_ms: 30_000, kind: "hot" as const, label: null, index: 0 }, { at_ms: 60_000, kind: "hot" as const, label: "Drop", index: 1 }];
-const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID };
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: HOT, grid: GRID, sections: [] };
 const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
 const profile = (id: string, name: string) => ({ id, name, builtin: true, normalise: "partition", silence_floor: 0, zoom_headroom: 1, bands: [], weights: [] });
 const PROFILES = { active: "rgb", bands: [], profiles: [profile("rgb", "RGB"), profile("blue", "Blue")] };
@@ -452,11 +452,42 @@ Deno.test("a timeline that can't be fetched says so; shown again, it is asked fo
   }
 });
 
+Deno.test("the deck's strip tints your phrases by type from their start to the next start or the end, their names at their start (#305)", async () => {
+  const path = "GET /api/tracks/" + enc(A) + "/timeline";
+  // Two starts before the track (a large nudge): the Intro lies wholly before it and is no tint; the Buildup is cut to the track.
+  node.answers[path] = { status: 200, body: { ...TIMELINE, sections: [{ beat: 0, at_ms: -3_000, kind: "intro" }, { beat: 2, at_ms: -120, kind: "buildup" }, { beat: 96, at_ms: 120_000, kind: "drop" }] } };
+  previewing(C); // another preview first: A's kept timeline is forgotten, and asked for anew
+  const d = await deck(TRACK_A);
+  try {
+    const tints = d.qa(".tl-strip .tl-sec").map((t) => [t.getAttribute("data-text"), t.style.getPropertyValue("--sec"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
+    assertEquals(tints, [["Buildup", "var(--phrase-buildup)", "0%", "50%"], ["Drop", "var(--phrase-drop)", "50%", "50%"]]);
+  } finally {
+    d.stop();
+    node.answers[path] = { status: 200, body: TIMELINE };
+    previewing(C); // and the next test asks for A's own again
+  }
+});
+
+Deno.test("a timeline without sections can't be read: the deck says it is unavailable, as for any timeline it can't read, and draws no strip", async () => {
+  const path = "GET /api/tracks/" + enc(A) + "/timeline";
+  const { sections: _, ...unread } = TIMELINE;
+  node.answers[path] = { status: 200, body: unread };
+  previewing(C);
+  const d = await deck(TRACK_A);
+  try {
+    assertEquals([d.q(".tl")!.textContent, d.qa(".tl-strip .tl-bar").length], ["Timeline unavailable", 0]);
+  } finally {
+    d.stop();
+    node.answers[path] = { status: 200, body: TIMELINE };
+    previewing(C); // and the next test asks for A's own again
+  }
+});
+
 Deno.test("an edit stored is what the deck shows once released, and the kept timeline is a new object", async () => {
   const d = await deck(TRACK_A);
   try {
     const before = await timeline.loadTimeline(TRACK_A);
-    timeline.storeTimeline(A, { grid: GRID, cues: [...HOT, { at_ms: 90_000, kind: "hot", label: null, index: 2 }] });
+    timeline.storeTimeline(A, { grid: GRID, cues: [...HOT, { at_ms: 90_000, kind: "hot", label: null, index: 2 }], sections: [] });
     const unreleased = d.qa(".tl-pin").length;
     timeline.releaseTimeline(A);
     await drawn();

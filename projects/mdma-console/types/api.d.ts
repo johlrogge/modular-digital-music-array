@@ -146,7 +146,44 @@ export interface ApiTimeline {
   grid: ApiGrid | null;
   /** Whose the cues are; absent from a node before #250 C4. */
   cue_owner?: ApiCueOwner;
+  /** Your phrase starts, in beat order (`grid.phrases_ms` already has their lines). Always there: a timeline without them can't be read. */
+  sections: ApiSection[];
 }
+
+/** A phrase's type (#305 S1, Ludwig 1854): what its tint and name say (editorLogic PHRASE_KINDS). */
+export type ApiSectionKind = "intro" | "buildup" | "breakdown" | "drop" | "main" | "break" | "outro";
+
+/**
+ * A phrase of yours (#305 S1): it starts on lattice beat `beat` (as a cue sits on its beat, a nudge moves it), at
+ * `at_ms` (signed: a nudged grid may put the first start before the track, as `first_beat_ms`), and runs to the next
+ * start or the track's end. Every timeline, `/grid`, `/cue` and `/sections` reply carries
+ * them, top level, as `sections`, in beat order.
+ */
+export interface ApiSection {
+  beat: number;
+  at_ms: number;
+  kind: ApiSectionKind;
+}
+
+/** A start on screen as an edit echoes it (`sections` of a /sections or an undo/redo body): the node compares both. */
+export type ApiSectionSeen = Pick<ApiSection, "beat" | "kind">;
+
+/** The grid on screen as an edit names it (`expect`): the exact tempo and anchor (ADR-069) and beat 1; null without a grid. */
+export type ApiGridExpect = Pick<ApiGrid, "first_beat_ms" | "bpm_hundredths" | "nano_bpm" | "first_beat_ns" | "beats_per_bar" | "beat_one"> | null;
+
+/**
+ * The body of POST /api/tracks/{hash}/sections (editorLogic sectionsEdit, #305 S1), at the cursor `at_ms`: `place` a start
+ * of `kind` on its bar (a start there already changes its type), `remove` the start of its phrase, or move the next start
+ * after it `bars` bars (`tail`: > later, < earlier). `expect` is the grid on screen and `sections` your starts on screen,
+ * their beats and types (empty: none). Replies 200 `{grid, cues, cue_owner, sections}`; 409 `{error, reason: "grid_changed" | "sections_changed",
+ * grid, cues, cue_owner, sections}` (what shows now); 422 `{error, reason: "no_grid" | "would_cross" | "no_next_start" |
+ * "no_phrase" | "no_length"}`.
+ */
+export type ApiSectionsEdit = { at_ms: number; expect: ApiGridExpect; sections: ApiSectionSeen[] } & (
+  | { op: "place"; kind: ApiSectionKind }
+  | { op: "remove" }
+  | { op: "tail"; bars: number }
+);
 
 /**
  * What is audible (playback_primitives PlayRef, ADR-065 §4): a track is its bare full hash, a

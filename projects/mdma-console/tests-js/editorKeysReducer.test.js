@@ -26,7 +26,7 @@ const flat = (shown) => shown.groups.flatMap((g) => g.items.map((i) => g.name + 
 Deno.test("keymap view: normal mode shows Move, Cues, Play, Grid entry, Edit and View from the keymap, none of the grid-mode keys", () => {
   const shown = keymapOf(press("").state);
   same(shown.mode, "normal");
-  same(shown.groups.map((g) => g.name), ["Move", "Cues", "Play", "View", "Grid", "Edit", "Out"]);
+  same(shown.groups.map((g) => g.name), ["Move", "Cues", "Play", "View", "Grid", "Phrases", "Edit", "Out"]);
   const keys = flat(shown);
   for (const want of ["Move:j", "Move:K", "Cues:'", "Cues:m", "Play:Space", "View:+/=", "Grid:T", "Grid:t", "Edit:u"]) same([want, keys.includes(want)], [want, true]);
   same(keys.includes("Grid:b"), false); // b is a grid-mode key
@@ -41,7 +41,7 @@ Deno.test("keymap view: grid mode (T or t) shows the grid keys and every other k
     const keys = flat(shown);
     // The keys grid mode takes over (h l H L) are the grid's, in the Grid group; the moves j k J K, Space, c and the rest still work and show.
     for (const still of ["Move:j", "Move:k", "Move:J", "Move:K", "Move:1-9", "Play:Space", "Play:c", "Cues:m", "View:+/=", "Edit:u", "Edit:U", "Out:Esc"]) same([still, keys.includes(still)], [still, true]);
-    for (const grid of ["Grid:h", "Grid:l", "Grid:H", "Grid:L", "Grid:b", "Grid:p", "Grid:R"]) same([grid, keys.includes(grid)], [grid, true]);
+    for (const grid of ["Grid:h", "Grid:l", "Grid:H", "Grid:L", "Grid:b", "Grid:B", "Grid:R"]) same([grid, keys.includes(grid)], [grid, true]);
     for (const taken of ["Move:h", "Move:l", "Move:H", "Move:L"]) same([taken, keys.includes(taken)], [taken, false]); // the phrase and memory moves are not what h l H L do here
     // Derived, not listed: every normal-mode key whose reducer effect is not overridden in grid mode is still shown.
     const overridden = new Set(["h", "l", "H", "L"]);
@@ -237,8 +237,8 @@ Deno.test("d followed by something that is no target cancels and does nothing; E
 
 Deno.test("keymap view: after d the keys that finish it, drawn from the keymap", () => {
   const then = keymapOf(press("d").state);
-  same([then.mode, flat(then)], ["d", ["Then:dd", "Then:dm", "Then:dA-dH", "Out:Esc"]]);
-  same(then.groups[0].items.map((i) => i.label), ["delete on beat", "delete memory", "delete hot cue"]);
+  same([then.mode, flat(then)], ["d", ["Then:dd", "Then:dm", "Then:dA-dH", "Then:dp", "Out:Esc"]]);
+  same(then.groups[0].items.map((i) => i.label), ["delete on beat", "delete memory", "delete hot cue", "remove phrase"]);
   const shorts = new Set(KEYMAP.map((r) => r.short));
   same(then.groups[0].items.every((i) => shorts.has(i.label)), true);
 });
@@ -311,16 +311,16 @@ Deno.test("u undoes and U redoes the grid edit, in grid mode and out of it; a co
   same(press("x").last, "none");
 });
 
-Deno.test("b and p in grid mode set the bar start and the phrase start; outside it they do nothing", () => {
+Deno.test("b and B in grid mode set the bar start and bar 1; outside it they do nothing", () => {
   const grid = press("T");
   same(press("b", grid.state).last, { grid: "bar" });
-  same(press("p", grid.state).last, { grid: "phrase" });
+  same(press("B", grid.state).last, { grid: "phrase" });
   same(press("3b", grid.state).last, { grid: "bar" }); // a count means nothing to them
   const once = press("tb");
   same([once.last, once.state], [{ grid: "bar" }, initialKeys()]);
-  same(press("p").last, "none");
+  same(press("B").last, "none");
   same(press("b").last, "none");
-  same(press("tbp").last, "none"); // the shot is spent
+  same(press("tbB").last, "none"); // the shot is spent
   same(press(["T", k("b", { repeat: true })]).last, "consumed"); // a held key does not set it again
 });
 
@@ -493,7 +493,7 @@ Deno.test("every key of the keymap, pressed, gives the effect of its row; none i
     for (const key of row.keys) {
       same([key, /[[\]{}\\|~`]/.test(key)], [key, false]);
       const out = editorKey(row.mode === "grid" ? { ...initialKeys(), grid: "sticky" } : initialKeys(), { key, beat: 0 });
-      const prefix = { cue: "m", delete: "d" }[row.effect]; // a prefix key waits for its letter
+      const prefix = { cue: "m", delete: "d", place: "p" }[row.effect]; // a prefix key waits for its letter
       const expected = prefix ?? (typeof row.effect === "string" || !("dir" in row.effect) ? row.effect : { ...row.effect, n: 1 });
       same([key, prefix ? out.state.pending : out.effect], [key, expected]);
     }
@@ -553,4 +553,75 @@ Deno.test("y makes rekordbox's cues yours and Y asks to go back to them, in and 
   // No other row takes them, nor a shared transport row.
   same(KEYMAP.filter((r) => r.keys.includes("y") || r.keys.includes("Y")).length, 2);
   same(TRANSPORT.some((r) => r.keys.includes("y") || r.keys.includes("Y")), false);
+});
+
+/* ------------------------------------------------------------ your own phrases (#305 S1, Ludwig 1854, 1855, 1858) */
+
+Deno.test("p then a type's letter places a phrase of that type on the cursor's bar; any other key cancels; a count is ignored", () => {
+  const kinds = { i: "intro", u: "buildup", k: "breakdown", d: "drop", m: "main", b: "break", o: "outro" };
+  for (const [letter, kind] of Object.entries(kinds)) same([letter, press("p" + letter).last], [letter, { sections: "place", kind }]);
+  same([press("p").last, press("p").state.pending], ["consumed", "p"]);
+  same([press("4pd").last, press("4pd").state], [{ sections: "place", kind: "drop" }, initialKeys()]);
+  for (const other of ["x", "D", "j", "p"]) same([other, press("p" + other).last, press("p" + other).state.pending], [other, "consumed", null]);
+  same(press([k("p"), k("Escape")]).state, initialKeys());
+  // Grid mode leaves p to the phrases: bar 1 is B there.
+  same([press("Tpd").last, press("Tpd").state.grid], [{ sections: "place", kind: "drop" }, "sticky"]);
+  same(pendingText(press("p").state), "p");
+});
+
+Deno.test("dp removes the start of the cursor's phrase; d's other targets stay", () => {
+  same(press("dp").last, { sections: "remove" });
+  same(press("3dp").last, { sections: "remove" });
+  same(press("dd").last, { cueEdit: "delete", target: "beat" });
+});
+
+Deno.test("> and < move the next phrase start after the cursor by a bar; a count multiplies; they work in grid mode too", () => {
+  same(press(">").last, { sections: "tail", dir: 1, n: 1 });
+  same(press("<").last, { sections: "tail", dir: -1, n: 1 });
+  same(press("4>").last, { sections: "tail", dir: 1, n: 4 });
+  same(press("12<").last, { sections: "tail", dir: -1, n: 12 });
+  same([press("T4>").last, press("T4>").state.grid], [{ sections: "tail", dir: 1, n: 4 }, "sticky"]);
+  same([press("t<").last, press("t<").state.grid], [{ sections: "tail", dir: -1, n: 1 }, null]);
+  same(press("4T>").last, { sections: "tail", dir: 1, n: 4 });
+  same(editorKey(initialKeys(), keyOf({ key: ">", shiftKey: true, ctrlKey: true, altKey: true, getModifierState: () => true })).effect, { sections: "tail", dir: 1, n: 1 });
+  same(editorKey(initialKeys(), { key: ">", repeat: true }).effect, "consumed");
+});
+
+Deno.test("grid mode's B makes the cursor's beat beat 1, paired with b; it never says phrase, and B outside grid mode does nothing", () => {
+  const grid = { ...initialKeys(), grid: "sticky" };
+  same([editorKey(grid, { key: "B" }).effect, editorKey(grid, { key: "b" }).effect], [{ grid: "phrase" }, { grid: "bar" }]);
+  same(press("B").last, "none");
+  const rows = KEYMAP.filter((r) => r.mode === "grid");
+  const at = (key) => rows.findIndex((r) => r.keys[0] === key);
+  same([at("B") === at("b") + 1, rows[at("B")].text, rows[at("B")].label, /phrase/i.test(rows[at("B")].text + rows[at("B")].short)], [true, "Bar 1 here: the cursor's beat becomes beat 1", "B (grid mode)", false]);
+  same(rows.some((r) => r.keys.includes("p")), false);
+  // B was free in grid mode, and is a plain letter on a Nordic layout.
+  same(KEYMAP.filter((r) => r.keys.includes("B")).length, 1);
+});
+
+Deno.test("the help and the keymap list the phrase keys in their own group, in both modes; after p the types' letters", () => {
+  const rows = KEYMAP.filter((r) => r.group === "Phrases");
+  same(rows.map((r) => r.keys[0]), ["p", "dp", ">", "<"]);
+  const text = (/** @type {string} */ key) => /** @type {string} */ (rows.find((r) => r.keys[0] === key)?.text);
+  for (const name of ["Intro", "Buildup", "Breakdown", "Drop", "Main", "Break", "Outro"]) same([name, text("p").includes(name)], [name, true]);
+  same([/next start or the track's end/.test(text("p")), /16-bar lines/.test(text("p")), /changes its type/.test(text("p"))], [true, true, true]);
+  same([/next phrase start after the cursor/.test(text(">")), /later/.test(text(">")), /4>/.test(text(">")), /earlier/.test(text("<"))], [true, true, true, true]);
+  for (const mode of ["", "T"]) {
+    const keys = flat(keymapOf(press(mode).state));
+    for (const want of ["Phrases:p", "Phrases:>", "Phrases:<"]) same([mode, want, keys.includes(want)], [mode, want, true]);
+  }
+  const after = keymapOf(press("p").state);
+  same([after.mode, flat(after)], ["p", ["Then:i", "Then:u", "Then:k", "Then:d", "Then:m", "Then:b", "Then:o", "Out:Esc"]]);
+  same(after.groups[0].items.map((i) => i.label), ["Intro", "Buildup", "Breakdown", "Drop", "Main", "Break", "Outro"]);
+  same(flat(keymapOf(press("d").state)).includes("Then:dp"), true);
+  same(TRANSPORT.some((r) => r.keys.some((key) => [">", "<", "p", "B"].includes(key))), false);
+});
+
+Deno.test("h, l, PgUp and PgDn walk the 16-bar guides and say so: the phrases are your starts, not the lines (Ludwig 1854)", () => {
+  const row = (key) => KEYMAP.find((r) => r.keys[0] === key && !r.mode);
+  same([row("h").text, row("l").text, row("h").short, row("l").short], ["16 bars back", "16 bars forward (to the next guide)", "16 bars back", "16 bars fwd"]);
+  same([row("h").effect, row("l").effect], [{ move: "phrase", dir: -1 }, { move: "phrase", dir: 1 }]); // the same move
+  const pages = TRANSPORT.find((r) => r.keys[0] === "PageUp");
+  same([pages.text, pages.short], ["16 bars back or forward, to the guides (h l)", "16 bars"]);
+  for (const r of [...KEYMAP, ...TRANSPORT].filter((r) => r.group === "Move")) same([r.keys[0], /phrase/i.test(r.text + r.short)], [r.keys[0], false]);
 });

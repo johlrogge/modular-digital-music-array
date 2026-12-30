@@ -19,7 +19,8 @@
 import type { Dispatch, Step } from "./ui/app.js";
 import { type View, viewsOf } from "./ui/view.js";
 import type { HostElement } from "./ui/reconcile.js";
-import { api, cachedPromise, call, enc, loadCatalogue, on, plural, store } from "./core.js";
+import { api, ApiError, cachedPromise, call, enc, loadCatalogue, on, plural, store } from "./core.js";
+import { UNREADABLE } from "./errors.js";
 import { typing } from "./dom.js";
 import { toast } from "./toast.js";
 import { clockText, fmtMs } from "./format.js";
@@ -48,7 +49,15 @@ export const stepNow = (): number => Number(stepPref.read());
 
 // One request per track while it is previewed; a failed one is asked again next time.
 const timelines = new Map<string, Promise<ApiTimeline>>();
-const timelineOf = (hash: string): Promise<ApiTimeline> => cachedPromise(timelines, hash, () => api("/api/tracks/" + enc(hash) + "/timeline"));
+/**
+ * A timeline as the node answers it, for the editor and the deck both. One without your phrases (`sections`, #305) can't
+ * be read, as a 2xx that is no JSON (errors.js answerOf): it fails, and never reads as "no phrases".
+ */
+const readable = (t: ApiTimeline): ApiTimeline => {
+  if (!Array.isArray(t?.sections)) throw new ApiError(200, { error: UNREADABLE });
+  return t;
+};
+const timelineOf = (hash: string): Promise<ApiTimeline> => cachedPromise(timelines, hash, () => api("/api/tracks/" + enc(hash) + "/timeline").then(readable));
 
 /** What a timeline knows of the track's spectrum: { meta, url, profiles }, { meta: null } (none) or { error }. Never rejects. */
 async function spectrumOf(t: Pick<ApiTrack, "spectrum_url">): Promise<Spec> {
@@ -71,12 +80,12 @@ export interface Loaded {
 export const loadTimeline = (t: Pick<ApiTrack, "hash" | "spectrum_url">): Promise<Loaded> => Promise.all([timelineOf(t.hash), spectrumOf(t)]).then(([data, spec]) => ({ data, spec }));
 
 /**
- * The grid and cues of `hash` as an edit left them (the editor): the timeline kept for it from now on, a new object.
+ * The grid, cues and phrase starts of `hash` as an edit left them (the editor): the timeline kept for it from now on, a new object.
  * One not kept (the preview moved on) is fetched again when next asked for, and the node has the edit.
  */
-export function storeTimeline(hash: string, { grid, cues, cue_owner }: Pick<ApiTimeline, "grid" | "cues" | "cue_owner">): void {
+export function storeTimeline(hash: string, { grid, cues, cue_owner, sections }: Pick<ApiTimeline, "grid" | "cues" | "cue_owner" | "sections">): void {
   const was = timelines.get(hash);
-  if (was) timelines.set(hash, was.then((data) => ({ ...data, grid, cues, cue_owner })));
+  if (was) timelines.set(hash, was.then((data) => ({ ...data, grid, cues, cue_owner, sections })));
 }
 
 /** The decks that show a timeline, told when the one of a hash they may show was released. */
@@ -450,6 +459,7 @@ export function deckTimeline(slot: HostElement, world: TimelineWorld = pageWorld
       strip = overview({
         phrases_ms: phrasesOf(data),
         cues: data.cues.filter((c) => c.kind !== "hot"), // the hot cues are the pins
+        sections: data.sections,
         span,
         spec,
         profile,

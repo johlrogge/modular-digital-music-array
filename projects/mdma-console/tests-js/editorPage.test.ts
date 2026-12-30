@@ -8,6 +8,7 @@
 // (Space, and closing stops only the editor's own), the metronome, zooming, the overview, the profile, a timeline
 // that fails, and the keymap and help.
 import { Browser, type El, install } from "./fakeBrowser.ts";
+import { setPhraseTokens } from "./themeTokens.ts";
 import { assertEquals, fakeNode, settle } from "./fakeNode.ts";
 import type { ApiGrid, ApiTimeline, ApiTrack } from "../types/api.d.ts";
 
@@ -21,6 +22,7 @@ Object.defineProperty(globalThis, "localStorage", {
 
 const doc = new Browser();
 install(doc);
+await setPhraseTokens(doc.body); // the theme's phrase tints, as app.css gives every page
 // player.js's progress tick, run only when a test says (progressTick).
 const intervals: (() => void)[] = [];
 g.setInterval = (f: () => void) => (intervals.push(f), 0);
@@ -104,7 +106,7 @@ const grid = (over: Partial<ApiGrid> = {}): ApiGrid => ({
   ...over,
 });
 const GRID = grid();
-const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: [], grid: GRID };
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: [], grid: GRID, sections: [] };
 const SPECTRUM = path(W, "spectrum");
 const META = { version: 1, per_second: 50, sample_rate: 44_100, frames: 240 * 44_100, entries: 12_000, tile_entries: 4_096, entry_bytes: 9, bands: 8, levels: [] };
 const band = (name: string, colour: string) => ({ name, range: "0-100 Hz", colour });
@@ -119,8 +121,8 @@ const node = fakeNode({
   ["GET " + path(F, "timeline")]: { status: 500, body: { error: "down" } },
   ["GET " + SPECTRUM + "/meta"]: { status: 200, body: META },
   ["GET /api/waveform/profiles"]: { status: 200, body: PROFILES },
-  [GRID_POST]: { status: 200, body: { grid: grid({ first_beat_ms: 1, by: "user" }), cues: [] } },
-  [CUE_POST]: { status: 200, body: { grid: GRID, cues: [] } },
+  [GRID_POST]: { status: 200, body: { grid: grid({ first_beat_ms: 1, by: "user" }), cues: [], sections: [] } },
+  [CUE_POST]: { status: 200, body: { grid: GRID, cues: [], sections: [] } },
 }, [GRID_POST]);
 
 const core = await import("../static/js/core.js");
@@ -196,8 +198,8 @@ function test(name: string, fn: () => void | Promise<void>): void {
     app.append(doc.el("ul", { class: "trows" }, doc.el("li", { "data-at": "0" }, row)));
     app.inert = false;
     playerBox.inert = false;
-    node.answers[GRID_POST] = { status: 200, body: { grid: grid({ first_beat_ms: 1, by: "user" }), cues: [] } };
-    node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [] } };
+    node.answers[GRID_POST] = { status: 200, body: { grid: grid({ first_beat_ms: 1, by: "user" }), cues: [], sections: [] } };
+    node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [], sections: [] } };
     await drawn();
     node.sent.splice(0);
     pageHeard.splice(0);
@@ -303,6 +305,17 @@ test("a timeline that can't be fetched says so", async () => {
   assertEquals(node.posts(), []);
 });
 
+test("a timeline without sections can't be read: the editor says the timeline is unavailable, as for one it can't fetch (#305)", async () => {
+  const { sections: _, ...unread } = TIMELINE;
+  node.answers["GET " + path(A, "timeline")] = { status: 200, body: unread };
+  try {
+    const ed = await open();
+    assertEquals([ed.textContent.includes("Timeline unavailable"), ed.querySelector(".ed-canvas")], [true, null]);
+  } finally {
+    node.answers["GET " + path(A, "timeline")] = { status: 200, body: TIMELINE };
+  }
+});
+
 /* ------------------------------------------------------------ edits */
 
 test("grid edits go to the node one after the other, each against the grid the one before left", async () => {
@@ -322,7 +335,7 @@ test("grid edits go to the node one after the other, each against the grid the o
 });
 
 test("a 409 shows the grid the node has now, and says why", async () => {
-  node.answers[GRID_POST] = { status: 409, body: { error: "changed", reason: "grid_changed", grid: grid({ bpm: 128, bpm_hundredths: 12_800 }), cues: [] } };
+  node.answers[GRID_POST] = { status: 409, body: { error: "changed", reason: "grid_changed", grid: grid({ bpm: 128, bpm_hundredths: 12_800 }), cues: [], sections: [] } };
   await open();
   typed("Tb");
   await drawn();
@@ -343,7 +356,7 @@ test("mm, mA, dd and dA go to the cue route with what they say", async () => {
 });
 
 test("a lower-case slot after m, ' or d does nothing and says the slots are A-H; 'A jumps", async () => {
-  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [{ at_ms: 2_000, kind: "hot", label: null, index: 0 }] } };
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [{ at_ms: 2_000, kind: "hot", label: null, index: 0 }], sections: [] } };
   await open();
   typed("KmA"); // hot cue A at 2 s
   await drawn();
@@ -361,8 +374,8 @@ test("a lower-case slot after m, ' or d does nothing and says the slots are A-H;
 /* ------------------------------------------------------------ rekordbox's cues become yours (#250 C4 S3) */
 
 const HOT_B = [{ at_ms: 4_000, kind: "hot" as const, label: null, index: 1 }];
-const IMPORTED = { cues: HOT_B, cue_owner: { by: "imported" as const } };
-const ADOPTED = { grid: GRID, cues: HOT_B, cue_owner: { by: "user" as const, from: "rekordbox" as const, at_ms: Date.UTC(2026, 11, 28, 12) } };
+const IMPORTED = { cues: HOT_B, cue_owner: { by: "imported" as const }, sections: [] };
+const ADOPTED = { grid: GRID, cues: HOT_B, cue_owner: { by: "user" as const, from: "rekordbox" as const, at_ms: Date.UTC(2026, 11, 28, 12) }, sections: [] };
 /** The adopted readout on this machine's day (the words and the zone are editorLogic.test.js's, pinned to UTC there). */
 const YOURS = cueOwnerText(ADOPTED);
 const cuesNote = () => note("Whose").textContent;
@@ -566,7 +579,7 @@ test("a refused edit says the node's words: a loop of no beats (422 empty_loop)"
 
 test("a hot cue set in the editor is the timeline the deck shows after Esc, without asking the node again", async () => {
   const cue = { at_ms: 0, kind: "hot", label: null, index: 0 };
-  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [cue] } };
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [cue], sections: [] } };
   await nodeSays("playing", A); // a preview from a list: the deck keeps its timeline
   await open();
   typed("mA");
@@ -574,6 +587,94 @@ test("a hot cue set in the editor is the timeline the deck shows after Esc, with
   press("Escape");
   const kept = await timeline.loadTimeline(ALPHA);
   assertEquals([kept.data.cues, node.sent.filter((s) => s.path === path(A, "timeline")).length], [[cue], 1]);
+});
+
+/* ------------------------------------------------------------ your own phrases (#305 S1, Ludwig 1854, 1855, 1858) */
+
+const SECTIONS_POST = "POST " + path(A, "sections");
+/** GRID after 4>: the Drop at beat 48 (24 s), the guides 16 bars from it. */
+const PUSHED = grid({ by: "user", phrases_ms: [0, ...Array.from({ length: 14 }, (_, i) => 24_000 + i * 16_000)] });
+const PUSHED_SECTIONS = [{ beat: 48, at_ms: 24_000, kind: "drop" as const }];
+/** The overview's phrase tints: type, name and where. */
+const tints = () => editor()!.querySelectorAll(".ed-overview .tl-sec").map((t) => [t.getAttribute("class"), t.getAttribute("data-text"), t.style.getPropertyValue("--sec"), t.style.getPropertyValue("--at"), t.style.getPropertyValue("--w")]);
+
+test("4> moves the next start: the node is asked, l lands on the new guide, the overview tints the phrase, and the deck keeps it after Esc", async () => {
+  node.answers[SECTIONS_POST] = { status: 200, body: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } };
+  await nodeSays("playing", A); // a preview from a list: the deck keeps its timeline
+  await open();
+  assertEquals(tints(), []); // no starts, no tint
+  typed("4>");
+  await drawn();
+  const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
+  assertEquals(posts(path(A, "sections")), [{ op: "tail", at_ms: 0, bars: 4, expect, sections: [] }]);
+  // The Drop runs from 24 s to the end (240 s); the bars before it get no tint.
+  assertEquals(tints(), [["tl-sec", "Drop", "var(--phrase-drop)", "10%", "90%"]]);
+  typed("l");
+  await drawn();
+  assertEquals(time(), "0:24 / 4:00");
+  press("Escape");
+  const kept = await timeline.loadTimeline(ALPHA);
+  assertEquals([kept.data.sections, kept.data.grid?.phrases_ms.slice(0, 3)], [PUSHED_SECTIONS, [0, 24_000, 40_000]]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("pd asks the node for a Drop on the cursor's bar, and dp to remove the cursor's phrase start", async () => {
+  node.answers[SECTIONS_POST] = { status: 200, body: { grid: GRID, cues: [], sections: [{ beat: 0, at_ms: 0, kind: "drop" }] } };
+  await open();
+  typed("pd");
+  await drawn();
+  typed("dp");
+  await drawn();
+  const expect = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
+  assertEquals(posts(path(A, "sections")), [{ op: "place", at_ms: 0, kind: "drop", expect, sections: [] }, { op: "remove", at_ms: 0, expect, sections: [{ beat: 0, kind: "drop" }] }]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("a refused phrase edit says why", async () => {
+  for (const [reason, keys, want] of [
+    ["would_cross", ">", "That would move the next phrase's start onto or past the start after it, or past the track's end"],
+    ["would_cross", "<", "That would move the next phrase's start onto or before the start before it, or before the track's start"],
+    ["no_next_start", ">", "No phrase starts after the cursor"],
+    ["no_phrase", "dp", "The cursor isn't in a phrase of yours"],
+    ["no_length", ">", "The track's length isn't known yet, so its phrases can't be moved"],
+    ["no_grid", "pi", "No beat grid for phrases"],
+  ]) {
+    node.answers[SECTIONS_POST] = { status: 422, body: { error: "refused", reason } };
+    await open();
+    typed(keys);
+    await drawn();
+    assertEquals([reason, keys, toastText()], [reason, keys, want]);
+    press("Escape");
+    await drawn();
+  }
+  node.answers[SECTIONS_POST] = { status: 409, body: { error: "changed", reason: "sections_changed", grid: PUSHED, cues: [], sections: PUSHED_SECTIONS } };
+  await open();
+  typed(">");
+  await drawn();
+  typed("l");
+  await drawn();
+  assertEquals([toastText(), time()], ["The phrases changed elsewhere; shown now", "0:24 / 4:00"]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("an answer without sections can't be read: it says so and shows nothing new, never no starts", async () => {
+  node.answers[SECTIONS_POST] = { status: 200, body: { grid: PUSHED, cues: [], cue_owner: { by: "imported" } } };
+  await open();
+  typed(">");
+  await drawn();
+  typed("l");
+  await drawn();
+  assertEquals([toastText(), time()], ["Couldn't move the next phrase's start: The node's answer could not be read.", "0:16 / 4:00"]);
+  delete node.answers[SECTIONS_POST];
+});
+
+test("the help lists p, dp, > and <, and grid mode's B for bar 1", async () => {
+  await open();
+  typed("?");
+  await drawn();
+  const terms = editor()!.querySelectorAll(".ed-help dt").map((dt) => dt.textContent);
+  assertEquals(["p", "dp", ">", "<", "B (grid mode)"].map((t) => terms.includes(t)), [true, true, true, true, true]);
+  assertEquals(terms.includes("p (grid mode)"), false);
 });
 
 test("an edit heard while the editor's preview plays with the click on starts it again from the cursor", async () => {
@@ -643,7 +744,7 @@ test("a click on the overview moves the cursor there, and '' goes back", async (
 });
 
 test("an edit keeps both views on the page, and the overview shows the cue it set: nothing is drawn anew (#262 S2c)", async () => {
-  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [{ at_ms: 0, kind: "hot", label: null, index: 0 }] } };
+  node.answers[CUE_POST] = { status: 200, body: { grid: GRID, cues: [{ at_ms: 0, kind: "hot", label: null, index: 0 }], sections: [] } };
   const ed = await open();
   const [canvas, bar] = [ed.querySelector(".ed-canvas"), ed.querySelector(".tl-bar")];
   const cues = () => bar!.querySelectorAll(".tl-cue").map((c) => c.getAttribute("data-text"));

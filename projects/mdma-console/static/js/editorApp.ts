@@ -20,7 +20,7 @@ import { type View, viewsOf } from "./ui/view.js";
 import { KEYMAP, editorKey, initialKeys, keymapMode, keymapOfMode, pendingText } from "./editorKeys.js";
 import {
   ADOPT_KEY, adoptable, adopted, cueOwnerText, NOT_ADOPTED, REVERT_KEY, theirsAt,
-  afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionMiss, motionStops,
+  afterPause, afterStart, beatAt, changesGrid, editRequest, editShown, editUnreadable, followPlayhead, gridEditWhat, gridReadout, isJumpKind, jumpTarget, jumpTo, motionMiss, motionStops,
   NO_GRID_FOR_CLICK, NO_PINCH, overviewRect, pinchStep, previewDecision, restartAfterEdit, selectedSpan, selectionAnchor, selectionText, smoothPlayhead, toggleClick, windowOf, zoomBy,
 } from "./editorLogic.js";
 import { clockText, plural } from "./format.js";
@@ -29,7 +29,7 @@ import { fracOf } from "./waveformDraw.js";
 import { pickedProfile, spanOf, waveformRow } from "./waveformParts.js";
 import type { Spec } from "./overviewStrip.js";
 import type { ZoomView } from "./zoomedView.js";
-import type { ApiCue, ApiCueOwner, ApiGrid, ApiTimeline, WaveformProfile } from "../../types/api.d.ts";
+import type { ApiCue, ApiCueOwner, ApiGrid, ApiSection, ApiTimeline, WaveformProfile } from "../../types/api.d.ts";
 
 type Profile = WaveformProfile;
 type KeyState = ReturnType<typeof initialKeys>;
@@ -51,7 +51,7 @@ export interface PlayerNow {
 }
 
 /** The timeline as the editor shows it: the node's, with the grid and cues the last edit left. */
-export type Shown = Pick<ApiTimeline, "duration_ms" | "grid" | "cues" | "cue_owner">;
+export type Shown = Pick<ApiTimeline, "duration_ms" | "grid" | "cues" | "cue_owner" | "sections">;
 
 /** The preview: whose it is (none; a start the editor `asked` for; `ours`, the node said it plays it), and whether a Space request is out. */
 export interface Preview {
@@ -146,8 +146,8 @@ export type EdEffect =
   | { readonly type: "views"; readonly ready: Ready; readonly view: ZoomView }
   /** Where the strip's head, window and selection go, and what the zoomed view shows. */
   | { readonly type: "paint"; readonly strip: StripPaint; readonly zoom: ZoomView }
-  /** An edit left this grid and these cues: kept (timeline.ts storeTimeline), and drawn by both views. */
-  | { readonly type: "timeline"; readonly grid: ApiGrid | null; readonly cues: readonly ApiCue[]; readonly cue_owner?: ApiCueOwner }
+  /** An edit left this grid, these cues and these phrase starts: kept (timeline.ts storeTimeline), and drawn by both views (the grid has the lines). */
+  | { readonly type: "timeline"; readonly grid: ApiGrid | null; readonly cues: readonly ApiCue[]; readonly cue_owner?: ApiCueOwner; readonly sections: readonly ApiSection[] }
   | { readonly type: "profile"; readonly profile: Profile }
   | { readonly type: "foot"; readonly foot: FootState }
   /** An edit to send; `theirs`: a cue not yours shows where a delete aimed (editorLogic theirsAt), which a refusal says. */
@@ -314,7 +314,7 @@ function keyed(s: EdState, effect: KeyEffect, repeat: boolean): Step<EdState, Ed
     const clicked = { ...s, click: out.click };
     return out.restart ? start(clicked, r, false) : none(clicked);
   }
-  if (effect.grid || effect.cue || effect.cueEdit) {
+  if (effect.grid || effect.cue || effect.cueEdit || effect.sections) {
     const edit = { effect, at: r.cursorMs };
     return s.edits.inFlight ? none({ ...s, edits: { ...s.edits, queued: [...s.edits.queued, edit] } }) : send(s, r, edit, []);
   }
@@ -412,12 +412,17 @@ function step(s: EdState, a: EdAction): Step<EdState, EdEffect> {
       const shown = editShown(a.sent as Parameters<typeof editShown>[0]);
       const heard = s.edits.heard || (a.sent.ok && changesGrid(edit.effect)); // a hot cue changes nothing a click along the grid can hear
       const answered = { ...s, edits: { ...s.edits, heard } };
+      if (shown.unreadable) {
+        // An answer without the starts is no answer: said, nothing new shown, and the next edit goes from what shows.
+        const after = next(answered);
+        return { state: after.state, effects: [{ type: "toast", text: editUnreadable(edit.effect) }, ...after.effects] };
+      }
       if (!r || shown.grid === undefined) return next(answered);
       // The cues moved with their beats (or a cue was set): the node resolves them, with the grid.
-      const timeline = { ...r.timeline, grid: shown.grid, cues: shown.cues ?? [], cue_owner: shown.cue_owner };
+      const timeline = { ...r.timeline, grid: shown.grid, cues: shown.cues ?? [], cue_owner: shown.cue_owner, sections: shown.sections! }; // editShown read them
       const edited = { ...withReady(answered, { ...r, timeline }), keys: { ...s.keys, selection: selectionAnchor(s.keys.selection, shown.grid) } };
       const after = next(edited);
-      return { state: after.state, effects: [{ type: "timeline", grid: timeline.grid, cues: timeline.cues, cue_owner: timeline.cue_owner }, ...after.effects] };
+      return { state: after.state, effects: [{ type: "timeline", grid: timeline.grid, cues: timeline.cues, cue_owner: timeline.cue_owner, sections: timeline.sections }, ...after.effects] };
     }
     case "do":
       return keyed(s, a.effect, false);

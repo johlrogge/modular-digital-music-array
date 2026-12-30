@@ -6,12 +6,14 @@
 // for its own pages; a drag scrubs, a click picks, the wheel adds up until it goes idle; a stopped view draws and
 // asks nothing. The update is plain data.
 import { Browser, type El, install } from "./fakeBrowser.ts";
+import { setPhraseTokens } from "./themeTokens.ts";
 import { assertEquals, clock, settle } from "./fakeNode.ts";
 import { frames } from "../static/js/ui/frame.ts";
 import type { WaveformProfiles } from "../types/api.d.ts";
 
 const doc = new Browser();
 install(doc);
+await setPhraseTokens(doc.body); // the theme's phrase tints, as app.css gives every page
 const { zoomedView, zoomInitial, zoomUpdate } = await import("../static/js/zoomedView.ts");
 const { RESIZE_MS } = await import("../static/js/overview.js");
 const { WHEEL_IDLE_MS } = await import("../static/js/editorLogic.js");
@@ -21,7 +23,7 @@ const PROFILES = { active: "rgb", profiles: [{ id: "rgb" }, { id: "blue" }] } as
 const [RGB, BLUE] = [PROFILES.profiles[0]!, PROFILES.profiles[1]!];
 const SPEC = { meta: { version: 1 }, url: "/spectra/a", profiles: PROFILES };
 const GRID = { beats_ms: [], bars_ms: [], phrases_ms: [8_000] };
-const DATA = { grid: GRID, cues: [] };
+const DATA = { grid: GRID, cues: [], sections: [] };
 /** The cursor at 8 s, 16 s in view: the window is 0 to 16 s, one page wide. */
 const VIEW = { cursorMs: 8_000, zoomSec: 16, viewMs: 8_000 };
 const CURSOR = "#00e5ff";
@@ -251,11 +253,42 @@ Deno.test("the preview's playhead and the selection band are drawn in their colo
   assertEquals([after("rgba(0,229,255,0.22)"), after("#ff9100")], [["fillRect", 50, 0, 50, 60], ["fillRect", 149, 0, 2, 60]]);
 });
 
+Deno.test("a phrase of yours is tinted in its type's theme colour from its start to the end, its name at its start in the name's; none before it (#305)", async () => {
+  const token = (name: string) => getComputedStyle(doc.body as never).getPropertyValue(name);
+  const [drop, name] = [token("--phrase-drop"), token("--phrase-name")];
+  const { zv, canvas } = zoomed(SPEC, 1);
+  await sized(canvas(), 200, 60);
+  drawnSince(canvas());
+  zv.setTimeline({ grid: GRID, cues: [], sections: [{ beat: 8, at_ms: 4_000, kind: "drop" }] });
+  doc.tick();
+  const record = drawnSince(canvas());
+  const after = (style: string) => record[record.findIndex((d) => d[0] === "fillStyle" && d[1] === style) + 1];
+  // 0 to 16 s over 200 px: the Drop from 4 s (50 px) runs past the window's end; nothing is tinted before it.
+  assertEquals([drop !== "", after(drop)], [true, ["fillRect", 50, 0, 150, 60]]);
+  assertEquals([name !== "", after(name)?.slice(0, 2)], [true, ["fillText", "Drop"]]);
+});
+
+Deno.test("a phrase token the theme lacks is an error when the view starts, never a tint of no colour", () => {
+  const was = getComputedStyle(doc.body as never).getPropertyValue("--phrase-outro");
+  doc.body.style.removeProperty("--phrase-outro");
+  try {
+    let thrown: unknown = null;
+    try {
+      zoomed(SPEC, 1);
+    } catch (e) {
+      thrown = e;
+    }
+    assertEquals(thrown instanceof Error ? thrown.message : thrown, "the theme has no --phrase-outro (app.css)");
+  } finally {
+    doc.body.style.setProperty("--phrase-outro", was);
+  }
+});
+
 Deno.test("a new timeline draws its lines without a new view; a track without a spectrum draws its lines and asks for nothing", async () => {
   const { zv, canvas } = zoomed(SPEC, 1);
   await sized(canvas(), 200, 60);
   drawnSince(canvas());
-  zv.setTimeline({ grid: { ...GRID, phrases_ms: [4_000] }, cues: [] });
+  zv.setTimeline({ grid: { ...GRID, phrases_ms: [4_000] }, cues: [], sections: [] });
   doc.tick();
   const moved = phrases(canvas());
   const plain = zoomed({ meta: null }, 1);

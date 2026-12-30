@@ -29,7 +29,7 @@ function strip(spec: object = SPEC, ratio = 2, scrolls = false, cues: ApiCue[] =
   const failed: unknown[] = [];
   const scrolled: number[] = [];
   const ov = overview(
-    { phrases_ms: [0, 120_000], cues, span: () => 240_000, spec, profile: RGB, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
+    { phrases_ms: [0, 120_000], cues, sections: [], span: () => 240_000, spec, profile: RGB, title: "Click to seek", onPick: (frac, e) => void picked.push([frac, e.altKey]), onFail: (e) => void failed.push(e), ...(scrolls && { onScroll: (ms: number) => void scrolled.push(ms) }) },
     {
       doc,
       frames: frames((f) => doc.frame(f)),
@@ -76,7 +76,7 @@ Deno.test("other marks (an edit in the editor) move the phrase lines and cues ov
   const { ov, asked, bar, canvas } = strip();
   await sized(canvas(), 200, 56);
   const was = canvas();
-  ov.setMarks([60_000], [{ at_ms: 120_000, kind: "hot", label: null, index: 1 }] as unknown as ApiCue[]);
+  ov.setMarks([60_000], [{ at_ms: 120_000, kind: "hot", label: null, index: 1 }] as unknown as ApiCue[], []);
   doc.tick();
   const marks = bar().querySelectorAll("i").map((i) => [i.getAttribute("class"), i.style.getPropertyValue("--at"), i.getAttribute("data-text")]);
   assertEquals([canvas() === was, asked.length], [true, 1]);

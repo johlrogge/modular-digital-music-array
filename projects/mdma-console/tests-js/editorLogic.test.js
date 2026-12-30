@@ -3,6 +3,7 @@
 import { NO_GRID, hotCueMs, motionTarget } from "../static/js/logic.js";
 import { NO_GRID_FOR_CLICK, afterPause, afterStart, toggleClick, barBeat, changesGrid, editRequest, editShown, gridEdit, gridEditWhat, gridReadout, gridRefusal, restartAfterEdit, playheadMs, previewDecision, isJumpKind, jumpTarget, jumpTo, memoryCues, motionLines, motionMiss, motionStops, DEFAULT_ZOOM, MIN_BEAT_GAP_PX, NO_LINES, ZOOMS, gridLines, msAt, neighbourPages, overviewRect, pagesOf, sceneOf, followPlayhead, smoothPlayhead, viewWindow, visibleLines, windowOf, xOf, zoomBy } from "../static/js/editorLogic.js";
 
+import { PHRASE_KINDS, editCall, phraseSpans } from "../static/js/editorLogic.js";
 import { ADOPT_KEY, EMPTY_LOOP, NOT_ADOPTED, adoptable, adopted, cueOwnerText, theirsAt, beatAt, selectedSpan, selectionAnchor, selectionSpan, selectionText } from "../static/js/editorLogic.js";
 import { DRAG_PX, NO_GRAB, NO_PINCH, NO_WHEEL, PINCH_STEP_PX, dragTarget, grabStep, isDrag, pinchStep, wheelStep, wheelTarget } from "../static/js/editorLogic.js";
 import { wheelPx } from "../static/js/wheel.js";
@@ -596,10 +597,15 @@ Deno.test("gridEdit: undo and redo name the grid and the cues on screen; the nod
   const grid = nodeGrid({ first: 156, bpm: 128 });
   const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
   const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
-  eq(gridEdit({ grid: "undo" }, grid, 0, cues), { op: "undo", expect, seen: cues });
-  eq(gridEdit({ grid: "redo" }, grid, 0, cues), { op: "redo", expect, seen: cues });
-  eq(gridEdit({ grid: "undo" }, null), { op: "undo", expect: null, seen: [] });
-  eq(editRequest({ grid: "undo" }, { grid, cues }, 10), { path: "grid", body: { op: "undo", expect, seen: cues } });
+  eq(gridEdit({ grid: "undo" }, grid, 0, cues, []), { op: "undo", expect, seen: cues, sections: [] });
+  eq(gridEdit({ grid: "redo" }, grid, 0, cues, []), { op: "redo", expect, seen: cues, sections: [] });
+  eq(gridEdit({ grid: "undo" }, null, 0, [], []), { op: "undo", expect: null, seen: [], sections: [] });
+  eq(editRequest({ grid: "undo" }, { grid, cues, sections: [] }, 10), { path: "grid", body: { op: "undo", expect, seen: cues, sections: [] } });
+  // The phrase starts on screen ride along as their beats (#305 S1): an undo or redo is computed from them too.
+  const sections = [{ beat: 48, at_ms: 22_656, kind: "drop" }, { beat: 112, at_ms: 52_656, kind: "outro" }];
+  eq(gridEdit({ grid: "undo" }, grid, 0, cues, sections), { op: "undo", expect, seen: cues, sections: [{ beat: 48, kind: "drop" }, { beat: 112, kind: "outro" }] });
+  eq(editRequest({ grid: "redo" }, { grid, cues, sections }, 10), { path: "grid", body: { op: "redo", expect, seen: cues, sections: [{ beat: 48, kind: "drop" }, { beat: 112, kind: "outro" }] } });
+  eq(editRequest({ grid: "nudge", dir: 1, n: 1, step: 1 }, { grid, cues, sections }, 10), { path: "grid", body: { op: "nudge", ms: 1, expect } }); // only the history's ops say them
   eq(gridRefusal({ body: { reason: "nothing_to_undo" } }, { grid: "undo" }), "Nothing to undo");
   eq(gridRefusal({ body: { reason: "nothing_to_redo" } }, { grid: "redo" }), "Nothing to redo");
   eq(gridRefusal({ body: { reason: "grid_changed" } }, { grid: "undo" }), "The grid changed elsewhere; shown now");
@@ -690,21 +696,21 @@ Deno.test("a cue's words: what it is called, why it was refused, and a hot cue s
   eq(gridRefusal({ body: { error: "boom" } }, cue), null);
   // The 409 carries the grid and the cues that show now, like a grid edit's.
   const cues = [{ at_ms: 3100, kind: "hot", label: null, index: 0 }];
-  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: { first_beat_ms: 7 }, cues } } }), { grid: { first_beat_ms: 7 }, cues });
+  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: { first_beat_ms: 7 }, cues, sections: [] } } }), { unreadable: false, grid: { first_beat_ms: 7 }, cues, sections: [] });
   eq(changesGrid(cue), false);
   eq(changesGrid({ grid: "nudge", dir: 1, n: 1 }), true);
 });
 
 Deno.test("editShown: the grid and the cues the node says show after an edit, from a 200 or a 409", () => {
   const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
-  eq(editShown({ ok: true, value: { grid: { first_beat_ms: 5 }, cues } }), { grid: { first_beat_ms: 5 }, cues });
-  eq(editShown({ ok: false, error: { body: { reason: "grid_changed", grid: { first_beat_ms: 7 }, cues } } }), { grid: { first_beat_ms: 7 }, cues });
-  eq(editShown({ ok: true, value: { grid: null, cues: [] } }), { grid: null, cues: [] }); // no grid is a grid to draw
+  eq(editShown({ ok: true, value: { grid: { first_beat_ms: 5 }, cues, sections: [] } }), { unreadable: false, grid: { first_beat_ms: 5 }, cues, sections: [] });
+  eq(editShown({ ok: false, error: { body: { reason: "grid_changed", grid: { first_beat_ms: 7 }, cues, sections: [] } } }), { unreadable: false, grid: { first_beat_ms: 7 }, cues, sections: [] });
+  eq(editShown({ ok: true, value: { grid: null, cues: [], sections: [] } }), { unreadable: false, grid: null, cues: [], sections: [] }); // no grid is a grid to draw
   eq(editShown({ ok: false, error: { body: { error: "boom" } } }).grid, undefined); // nothing to redraw
   eq(editShown({ ok: false, error: null }).grid, undefined);
   // Whose the cues are rides along on every answer (#250 C4), a 409's too.
-  eq(editShown({ ok: true, value: { grid: null, cues: [], cue_owner: { by: "user" } } }).cue_owner, { by: "user" });
-  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: null, cues: [], cue_owner: { by: "imported" } } } }).cue_owner, { by: "imported" });
+  eq(editShown({ ok: true, value: { grid: null, cues: [], cue_owner: { by: "user" }, sections: [] } }).cue_owner, { by: "user" });
+  eq(editShown({ ok: false, error: { body: { reason: "cue_changed", grid: null, cues: [], cue_owner: { by: "imported" }, sections: [] } } }).cue_owner, { by: "imported" });
 });
 
 Deno.test("gridRefusal: the words for each refusal of the node, none for others", () => {
@@ -717,8 +723,104 @@ Deno.test("gridRefusal: the words for each refusal of the node, none for others"
   eq(gridRefusal({ body: { error: "boom" } }, nudge), null);
   eq(gridRefusal(null, nudge), null);
   eq([gridEditWhat(nudge), gridEditWhat(revert)], ["shift the grid", "revert the grid"]);
-  eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set the phrase start"]);
+  // B (grid mode) makes the cursor's beat beat 1: bar 1, which has nothing to do with phrases (Ludwig 1858).
+  eq([gridEditWhat({ grid: "bar" }), gridEditWhat({ grid: "phrase" })], ["set the bar start", "set bar 1"]);
   eq(gridRefusal({ body: { reason: "no_grid" } }, { grid: "bar" }), "No beat grid to set a start on");
+  eq(gridRefusal({ body: { reason: "no_grid" } }, { grid: "phrase" }), "No beat grid to set bar 1 on");
+});
+
+/* ------------------------------------------------------------ your own phrases (#305 S1, Ludwig 1854, 1855, 1858) */
+
+Deno.test("editRequest: place, remove and move go to the sections route, at the cursor, with the grid as expect and the starts on screen as beats", () => {
+  const grid = nodeGrid({ first: 156, bpm: 128 });
+  const expect = { first_beat_ms: 156, bpm_hundredths: 12800, nano_bpm: 128_000_000_000, first_beat_ns: 156_000_000, beats_per_bar: 4, beat_one: 0 };
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  const sections = [{ beat: 48, at_ms: 22_656, kind: "drop" }];
+  eq(editRequest({ sections: "place", kind: "intro" }, { grid, cues, sections }, 5_000.4), { path: "sections", body: { op: "place", at_ms: 5_000, kind: "intro", expect, sections: [{ beat: 48, kind: "drop" }] } });
+  eq(editRequest({ sections: "remove" }, { grid, cues, sections }, 23_000), { path: "sections", body: { op: "remove", at_ms: 23_000, expect, sections: [{ beat: 48, kind: "drop" }] } });
+  eq(editRequest({ sections: "tail", dir: 1, n: 4 }, { grid, cues, sections }, 5_000.4), { path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect, sections: [{ beat: 48, kind: "drop" }] } });
+  eq(editRequest({ sections: "tail", dir: -1, n: 1 }, { grid, cues, sections }, 30_000), { path: "sections", body: { op: "tail", at_ms: 30_000, bars: -1, expect, sections: [{ beat: 48, kind: "drop" }] } });
+  eq(editRequest({ sections: "tail", dir: 1, n: 1 }, { grid: null, cues: [], sections: [] }, 0).body, { op: "tail", at_ms: 0, bars: 1, expect: null, sections: [] });
+  for (const e of [{ sections: "place", kind: "drop" }, { sections: "remove" }, { sections: "tail", dir: 1, n: 1 }]) eq(changesGrid(e), false); // no beat moves: a click hears nothing new
+});
+
+Deno.test("a phrase edit's words: what it is called, and why the node refused it", () => {
+  const move = { sections: "tail", dir: 1, n: 4 };
+  const back = { sections: "tail", dir: -1, n: 1 };
+  const place = { sections: "place", kind: "breakdown" };
+  const remove = { sections: "remove" };
+  eq([gridEditWhat(move), gridEditWhat(back), gridEditWhat(place), gridEditWhat(remove)], ["move the next phrase's start", "move the next phrase's start", "place the Breakdown start", "remove the phrase's start"]);
+  eq(gridRefusal({ body: { reason: "would_cross" } }, move), "That would move the next phrase's start onto or past the start after it, or past the track's end");
+  eq(gridRefusal({ body: { reason: "would_cross" } }, back), "That would move the next phrase's start onto or before the start before it, or before the track's start");
+  eq(gridRefusal({ body: { reason: "no_next_start" } }, move), "No phrase starts after the cursor");
+  eq(gridRefusal({ body: { reason: "no_phrase" } }, remove), "The cursor isn't in a phrase of yours");
+  eq(gridRefusal({ body: { reason: "no_length" } }, move), "The track's length isn't known yet, so its phrases can't be moved");
+  for (const e of [move, place, remove]) eq(gridRefusal({ body: { reason: "no_grid" } }, e), "No beat grid for phrases");
+  eq(gridRefusal({ body: { reason: "sections_changed" } }, place), "The phrases changed elsewhere; shown now");
+  eq(gridRefusal({ body: { reason: "grid_changed" } }, back), "The grid changed elsewhere; shown now");
+  // Reasons of the earlier model are gone: the generic words say them.
+  for (const reason of ["bar_one", "no_phrase_end"]) eq(gridRefusal({ body: { reason } }, move), null);
+});
+
+Deno.test("the phrase types: seven, each with its letter after p and its name", () => {
+  eq(PHRASE_KINDS.map((k) => [k.key, k.kind, k.name]), [["i", "intro", "Intro"], ["u", "buildup", "Buildup"], ["k", "breakdown", "Breakdown"], ["d", "drop", "Drop"], ["m", "main", "Main"], ["b", "break", "Break"], ["o", "outro", "Outro"]]);
+});
+
+Deno.test("phraseSpans: each phrase runs from its start to the next start or the track's end; nothing before the first", () => {
+  const sections = [{ beat: 32, at_ms: 16_000, kind: "intro" }, { beat: 96, at_ms: 48_000, kind: "drop" }];
+  eq(phraseSpans(sections, 240_000), [{ fromMs: 16_000, toMs: 48_000, kind: "intro", name: "Intro" }, { fromMs: 48_000, toMs: 240_000, kind: "drop", name: "Drop" }]);
+  eq(phraseSpans([], 240_000), []);
+});
+
+Deno.test("scene: a phrase is a band cut to the window with its type, and its name sits at its start when that is in the window", () => {
+  const phrases = phraseSpans([{ beat: 2, at_ms: 1_000, kind: "drop" }, { beat: 8, at_ms: 4_000, kind: "outro" }], 5_000);
+  const at = (cursorMs) => sceneOf({ win: viewWindow(cursorMs, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], phrases }).phrases;
+  // The window is -900..3100 ms over 2000 px: half a px per ms.
+  eq(at(1100), [{ x: 950, endX: 2000, kind: "drop", name: "Drop", labelX: 950 }]);
+  eq(at(3900).map((p) => [p.kind, p.labelX === null]), [["drop", true], ["outro", false]]);
+  eq(sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [] }).phrases, []);
+});
+
+Deno.test("phraseSpans: starts before the track (a large nudge) are cut to it; a phrase that lies wholly before it is no phrase on screen", () => {
+  const sections = [{ beat: 0, at_ms: -3_000, kind: "intro" }, { beat: 2, at_ms: -1_000, kind: "buildup" }, { beat: 8, at_ms: 2_000, kind: "drop" }];
+  eq(phraseSpans(sections, 5_000), [{ fromMs: 0, toMs: 2_000, kind: "buildup", name: "Buildup" }, { fromMs: 2_000, toMs: 5_000, kind: "drop", name: "Drop" }]);
+  // Nor past the end: a start the track does not reach has no span, and the one before it runs to the end.
+  eq(phraseSpans([{ beat: 0, at_ms: 1_000, kind: "main" }, { beat: 40, at_ms: 6_000, kind: "outro" }], 5_000), [{ fromMs: 1_000, toMs: 5_000, kind: "main", name: "Main" }]);
+});
+
+Deno.test("scene: of two phrases before the track only the one that reaches into it is drawn, from where the track starts, its name there", () => {
+  const phrases = phraseSpans([{ beat: 0, at_ms: -3_000, kind: "intro" }, { beat: 2, at_ms: -120, kind: "buildup" }, { beat: 8, at_ms: 4_000, kind: "drop" }], 5_000);
+  // The window -900..3100 ms over 2000 px: the track starts at 450 px. Nothing is drawn before it.
+  eq(sceneOf({ win: viewWindow(1100, 4), widthPx: 2000, dpr: 2, durationMs: 5000, grid: NO_LINES, cues: [], phrases }).phrases, [{ x: 450, endX: 2000, kind: "buildup", name: "Buildup", labelX: 450 }]);
+});
+
+Deno.test("editShown: the phrase starts the node says show after an edit ride along, from a 200 or a 409", () => {
+  const sections = [{ beat: 48, at_ms: 24_000 }];
+  eq(editShown({ ok: true, value: { grid: null, cues: [], sections } }).sections, sections);
+  eq(editShown({ ok: false, error: { body: { reason: "sections_changed", grid: null, cues: [], sections } } }).sections, sections);
+  eq(editShown({ ok: false, error: null }).sections, undefined);
+});
+
+Deno.test("editCall: a refusal is said in its own words, but one that can't be read (a 409 without sections) is left to the editor, which says it once", () => {
+  const move = { sections: "tail", dir: 1, n: 1 };
+  const opts = editCall(move, false);
+  const conflict = { status: 409, body: { reason: "sections_changed", grid: null, cues: [], sections: [] } };
+  const unread = { status: 409, body: { reason: "sections_changed", grid: null, cues: [] } };
+  eq([opts.reasons(conflict), opts.ignore(conflict)], ["The phrases changed elsewhere; shown now", false]);
+  eq(opts.ignore(unread), true);
+  eq([opts.ignore({ status: 422, body: { reason: "would_cross" } }), opts.ignore({ status: 0, body: { error: "offline" } })], [false, false]); // nothing to show: said as before
+  eq(editCall({ cueEdit: "delete", target: "beat" }, true).reasons({ body: { reason: "no_cue_here" } }), "No cue of yours here: these cues are rekordbox's; y makes them yours");
+});
+
+Deno.test("editShown: an answer with something to show but no sections can't be read; never no starts (every reply carries them)", () => {
+  const cues = [{ at_ms: 1234, kind: "hot", label: null, index: 0 }];
+  eq(editShown({ ok: true, value: { grid: { first_beat_ms: 5 }, cues } }), { unreadable: true });
+  eq(editShown({ ok: true, value: { grid: null, cues: [] } }), { unreadable: true });
+  eq(editShown({ ok: false, error: { body: { reason: "sections_changed", grid: { first_beat_ms: 7 }, cues } } }), { unreadable: true });
+  eq(editShown({ ok: true, value: { grid: null, cues: [], sections: null } }), { unreadable: true });
+  // Read: what shows, with the starts. A refusal with nothing to show has nothing to read.
+  eq(editShown({ ok: true, value: { grid: null, cues: [], sections: [] } }).unreadable, false);
+  eq(editShown({ ok: false, error: { body: { reason: "would_cross" } } }), { unreadable: false, grid: undefined, cues: undefined, cue_owner: undefined, sections: undefined });
 });
 
 Deno.test("barBeat: with beat 1 off the anchor the node's first_beat_number counts from beat 1, so the readout is 1.1 on it", () => {

@@ -15,7 +15,7 @@ const grid = (first = 0): ApiGrid => ({
   bars_ms: Array.from({ length: 120 }, (_, i) => first + i * 2_000),
   phrases_ms: Array.from({ length: 15 }, (_, i) => first + i * 16_000),
 });
-const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: [], grid: grid() };
+const TIMELINE: ApiTimeline = { duration_ms: 240_000, cues: [], grid: grid(), sections: [] };
 const IDLE = { previewing: false, paused: false };
 const PLAYING = { previewing: true, paused: false };
 
@@ -79,7 +79,7 @@ const BEAT_130 = 60_000 / 130;
 const gloriaBeat = (i: number) => Math.round(-1.15 + (i + 1) * BEAT_130);
 const GLORIA: ApiTimeline = {
   duration_ms: 240_000,
-  cues: [],
+  cues: [], sections: [],
   grid: {
     ...grid(460), bpm: 130, bpm_hundredths: 13_000, nano_bpm: 130_000_000_000,
     beats_ms: Array.from({ length: 500 }, (_, i) => gloriaBeat(i)), // the last at 230 768 ms, short of the end
@@ -120,17 +120,17 @@ Deno.test("edits are sent one after the other: the next is built when the one be
   const first = run(loaded(), ...keys("Tl"), key("K"), key("b"));
   const sent = first.s.edits;
   assertEquals([first.types.filter((t) => t === "send").length, sent.inFlight?.at, sent.queued.map((e) => e.at)], [1, 0, [2_000]]);
-  const answered = run(first.s, { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [] } } });
+  const answered = run(first.s, { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [], sections: [] } } });
   const body = answered.last.find((e) => e.type === "send") as { path: string; body: { op: string; at_ms: number; expect: { first_beat_ms: number } } };
   assertEquals(answered.types, ["timeline", "send", "paint"]);
   assertEquals([body.path, body.body.op, body.body.at_ms, body.body.expect.first_beat_ms], ["grid", "bar", 2_000, 1]);
-  const done = run(answered.s, { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [] } } });
+  const done = run(answered.s, { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [], sections: [] } } });
   assertEquals([done.s.edits, done.types], [{ inFlight: null, queued: [], heard: false }, ["timeline", "paint"]]);
 });
 
 Deno.test("a 409 shows the grid the node sent with it; an answer with no grid shows nothing new", () => {
   const sentOne = run(loaded(), ...keys("Tl")).s;
-  const conflict = run(sentOne, { type: "sent", sent: { ok: false, error: { body: { reason: "grid_changed", grid: grid(7), cues: [] } } } });
+  const conflict = run(sentOne, { type: "sent", sent: { ok: false, error: { body: { reason: "grid_changed", grid: grid(7), cues: [], sections: [] } } } });
   assertEquals([conflict.types, typeof conflict.s.load === "object" && conflict.s.load.timeline.grid?.first_beat_ms], [["timeline", "paint"], 7]);
   assertEquals(run(sentOne, { type: "sent", sent: { ok: false, error: null } }).types, []);
 });
@@ -138,9 +138,9 @@ Deno.test("a 409 shows the grid the node sent with it; an answer with no grid sh
 Deno.test("a grid edit heard while the editor's preview plays with the click on starts it again from the cursor; a cue does not", () => {
   const clicking = run(loaded(TIMELINE, PLAYING), key("c")).s; // c with a preview playing: restarted with the click
   const ours = run(clicking, { type: "started", ok: true, space: false }).s;
-  const nudged = run(ours, ...keys("Tl"), { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [] } } });
+  const nudged = run(ours, ...keys("Tl"), { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [], sections: [] } } });
   assertEquals([ours.click, ours.preview.own, nudged.last.find((e) => e.type === "start")], [true, "ours", { type: "start", fromMs: 0, click: true, space: false }]);
-  const cued = run(ours, ...keys("mA"), { type: "sent", sent: { ok: true, value: { grid: grid(), cues: [] } } });
+  const cued = run(ours, ...keys("mA"), { type: "sent", sent: { ok: true, value: { grid: grid(), cues: [], sections: [] } } });
   assertEquals(cued.types.includes("start"), false);
 });
 
@@ -226,15 +226,15 @@ Deno.test("opening a track with rekordbox's cues writes nothing; y sends the ado
   const s = loaded(IMPORTED);
   const adopt = run(s, key("y"));
   assertEquals(sends(adopt), [{ type: "send", what: "make the cues yours", path: "cue", body: { op: "adopt", seen: HOT_B }, effect: { cueEdit: "adopt" }, theirs: false }]);
-  const done = run(adopt.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: ADOPTED } } });
-  assertEquals([owner(done.s), done.last[0]], [ADOPTED, { type: "timeline", grid: grid(), cues: HOT_B, cue_owner: ADOPTED }]);
+  const done = run(adopt.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: ADOPTED, sections: [] } } });
+  assertEquals([owner(done.s), done.last[0]], [ADOPTED, { type: "timeline", grid: grid(), cues: HOT_B, cue_owner: ADOPTED, sections: [] }]);
   assertEquals(run(s, { type: "do", effect: { cueEdit: "adopt" } }).types, ["send"]); // the button does what y does
 });
 
 Deno.test("u after an adopt is the grid route's undo, and the owner its answer says shows: rekordbox's again", () => {
   const adopted = run(loaded({ ...IMPORTED, cue_owner: ADOPTED }), key("u"));
   assertEquals((sends(adopted)[0] as { body: { op: string; seen: unknown } }).body.op, "undo");
-  const undone = run(adopted.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: { by: "imported" } } } });
+  const undone = run(adopted.s, { type: "sent", sent: { ok: true, value: { grid: grid(), cues: HOT_B, cue_owner: { by: "imported" }, sections: [] } } });
   assertEquals(owner(undone.s), { by: "imported" });
 });
 
@@ -249,7 +249,7 @@ Deno.test("Y on adopted cues asks first, and only the yes sends the revert; on c
 Deno.test("a refused adopt shows nothing new; a 409 shows what the node has now, with its owner", () => {
   const out = run(loaded(IMPORTED), key("y"));
   assertEquals(run(out.s, { type: "sent", sent: { ok: false, error: { body: { reason: "nothing_to_adopt" } } } }).types, []);
-  const changed = run(out.s, { type: "sent", sent: { ok: false, error: { body: { reason: "cue_changed", grid: grid(), cues: [], cue_owner: { by: "user" } } } } });
+  const changed = run(out.s, { type: "sent", sent: { ok: false, error: { body: { reason: "cue_changed", grid: grid(), cues: [], cue_owner: { by: "user" }, sections: [] } } } });
   assertEquals(owner(changed.s), { by: "user" });
 });
 
@@ -263,3 +263,66 @@ Deno.test("the foot is drawn anew only for another spectrum, profile or keymap m
   assertEquals(footUpdate(f, { type: "show", foot: footOf(counted.s) }).state === f, true);
   assertEquals(footUpdate(f, { type: "pick", id: "blue" }).effects, [{ type: "pick", id: "blue" }]);
 });
+
+/* ------------------------------------------------------------ your own phrases (#305 S1, Ludwig 1854, 1855, 1858) */
+
+const EXPECT = { first_beat_ms: 0, bpm_hundredths: 12_000, nano_bpm: 120_000_000_000, first_beat_ns: 0, beats_per_bar: 4, beat_one: 0 };
+/** An Intro from bar 1 and a Drop at 16 s (beat 32); the guides run 16 bars from each. */
+const PLACED_SECTIONS = [{ beat: 0, at_ms: 0, kind: "intro" as const }, { beat: 32, at_ms: 16_000, kind: "drop" as const }];
+/** After 4> from inside the Intro: the Drop moved 4 bars later, to beat 48 (24 s), and the guides run 16 bars from it. */
+const PUSHED_SECTIONS = [{ beat: 0, at_ms: 0, kind: "intro" as const }, { beat: 48, at_ms: 24_000, kind: "drop" as const }];
+const PUSHED = { ...grid(), by: "user" as const, phrases_ms: [0, ...Array.from({ length: 14 }, (_, i) => 24_000 + i * 16_000)] };
+const PLACED: ApiTimeline = { ...TIMELINE, sections: PLACED_SECTIONS };
+const sectionsOf = (s: State) => (typeof s.load === "object" ? s.load.timeline.sections : null);
+
+Deno.test("pd places a Drop on the cursor's bar and dp removes the cursor's phrase start, with the starts seen; a count is ignored", () => {
+  const placed = run(loaded(PLACED), at(5_000), ...keys("3pd"));
+  assertEquals(sends(placed), [{ type: "send", what: "place the Drop start", path: "sections", body: { op: "place", at_ms: 5_000, kind: "drop", expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 32, kind: "drop" }] }, effect: { sections: "place", kind: "drop" }, theirs: false }]);
+  const removed = run(loaded(PLACED), at(20_000), ...keys("dp"));
+  assertEquals(sends(removed), [{ type: "send", what: "remove the phrase's start", path: "sections", body: { op: "remove", at_ms: 20_000, expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 32, kind: "drop" }] }, effect: { sections: "remove" }, theirs: false }]);
+  assertEquals(run(loaded(PLACED), ...keys("px")).types.includes("send"), false); // any other key cancels
+});
+
+Deno.test("4> moves the next start after the cursor; the answer's starts and guides show, l stops on the new guide, and u sends the starts seen", () => {
+  const pushed = run(loaded(PLACED), at(5_000), ...keys("4>"));
+  assertEquals(sends(pushed), [{ type: "send", what: "move the next phrase's start", path: "sections", body: { op: "tail", at_ms: 5_000, bars: 4, expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 32, kind: "drop" }] }, effect: { sections: "tail", dir: 1, n: 4 }, theirs: false }]);
+  const done = run(pushed.s, { type: "sent", sent: { ok: true, value: { grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS } } });
+  // Kept for the deck (timeline.ts storeTimeline) with the new guides, which the overview and the zoomed view draw.
+  assertEquals([sectionsOf(done.s), done.last[0]], [PUSHED_SECTIONS, { type: "timeline", grid: PUSHED, cues: [], cue_owner: { by: "imported" }, sections: PUSHED_SECTIONS }]);
+  // h and l walk the new guides: from 5 s the next is 24 s (16 s is gone), then 40 s; back from 40 s is 24 s.
+  const forward = run(done.s, key("l"));
+  assertEquals([cursor(forward.s), cursor(run(forward.s, key("l")).s), cursor(run(forward.s, key("l"), key("h")).s)], [24_000, 40_000, 24_000]);
+  assertEquals(cursor(run(done.s, press("PageDown")).s), 24_000); // the deck's phrase key in the editor too
+  // u and U are computed from the starts too: they ride along as the beats seen.
+  const undo = sends(run(done.s, key("u")))[0] as { path: string; body: { op: string; sections: unknown } };
+  assertEquals([undo.path, undo.body.op, undo.body.sections], ["grid", "undo", [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }]]);
+  const redo = sends(run(done.s, key("U")))[0] as { body: { op: string; sections: unknown } };
+  assertEquals([redo.body.op, redo.body.sections], ["redo", [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }]]);
+  assertEquals((sends(run(done.s, at(30_000), key("<")))[0] as { body: unknown }).body, { op: "tail", at_ms: 30_000, bars: -1, expect: EXPECT, sections: [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }] });
+});
+
+Deno.test("> works in grid mode, queues behind an edit in flight, and a 409 shows the starts the node has now; a refusal shows nothing new", () => {
+  const queued = run(loaded(), ...keys("Tl>"));
+  assertEquals([queued.types.filter((t) => t === "send").length, queued.s.edits.queued.map((e) => e.effect)], [1, [{ sections: "tail", dir: 1, n: 1 }]]);
+  const next = run(queued.s, { type: "sent", sent: { ok: true, value: { grid: grid(1), cues: [], sections: [] } } });
+  assertEquals((sends(next)[0] as { path: string; body: { expect: { first_beat_ms: number } } }).body.expect.first_beat_ms, 1); // built from the grid the nudge left
+  const pushed = run(loaded(), key(">")).s;
+  const changed = run(pushed, { type: "sent", sent: { ok: false, error: { body: { reason: "sections_changed", grid: PUSHED, cues: [], sections: PUSHED_SECTIONS } } } });
+  assertEquals([changed.types, sectionsOf(changed.s)], [["timeline", "paint"], PUSHED_SECTIONS]);
+  const refused = run(pushed, { type: "sent", sent: { ok: false, error: { body: { reason: "would_cross" } } } });
+  assertEquals([refused.types, sectionsOf(refused.s), refused.s.edits.inFlight], [[], [], null]);
+});
+
+Deno.test("an edit's answer without sections can't be read: it says so as for any unreadable answer, shows nothing new, and the next edit goes", () => {
+  const shown = loaded({ ...TIMELINE, sections: PUSHED_SECTIONS });
+  const pushed = run(shown, key(">"), key("u"));
+  const unread = run(pushed.s, { type: "sent", sent: { ok: true, value: { grid: PUSHED, cues: [], cue_owner: { by: "imported" } } } });
+  assertEquals(unread.last.filter((e) => e.type === "toast"), [{ type: "toast", text: "Couldn't move the next phrase's start: The node's answer could not be read." }]);
+  assertEquals([unread.types.includes("timeline"), sectionsOf(unread.s), typeof unread.s.load === "object" && unread.s.load.timeline.grid?.phrases_ms[1]], [false, PUSHED_SECTIONS, 16_000]);
+  assertEquals((sends(unread)[0] as { body: { op: string; sections: unknown } }).body.sections, [{ beat: 0, kind: "intro" }, { beat: 48, kind: "drop" }]); // the u queued behind it still goes, from what shows
+  // A 409 without them is no more readable than a 200: the grid edits' answers too.
+  const nudged = run(loaded(), ...keys("Tl"));
+  const conflict = run(nudged.s, { type: "sent", sent: { ok: false, error: { body: { reason: "grid_changed", grid: grid(7), cues: [] } } } });
+  assertEquals([conflict.types, conflict.last], [["toast"], [{ type: "toast", text: "Couldn't shift the grid: The node's answer could not be read." }]]);
+});
+

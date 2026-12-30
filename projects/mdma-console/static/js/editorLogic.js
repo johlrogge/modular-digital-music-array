@@ -8,6 +8,7 @@
 // smoothPlayhead's, so it moves smoothly and the track scrolls continuously): the window is `zoom` seconds wide
 // with that time at its centre, and may reach
 // before the start or past the end of the track (nothing is drawn there). x is in device pixels along the view.
+import { failure, UNREADABLE } from "./errors.js";
 import { bpmText } from "./format.js";
 import { NO_GRID, hotCueMs, isPreviewOf } from "./logic.js";
 import { cueOnTop, cueText, isLoop, isMemoryCue } from "./waveformDraw.js";
@@ -524,16 +525,82 @@ export const gridReadout = ({ grid }, cursorMs) => (grid ? [barBeat(cursorMs, gr
  * `{ grid: "bar" }`, `{ grid: "phrase" }`, `{ grid: "revert" }`, `{ grid: "undo" }` or `{ grid: "redo" }`): the op (in ms for a nudge: `dir * n * step`,
  * at the cursor `cursorMs` for a bar or phrase start: the node finds the beat), and `expect`, the lattice of the grid on screen (the node refuses with 409
  * when that is no longer the grid shown). An undo or a redo is computed from the grid and the cues, so it also says `seen`, the cues on screen, echoed as they
- * are (409 when they are no longer what shows, the grid checked first). Null when the effect is no grid edit.
- * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} [cursorMs] @param {import("../../types/api.d.ts").ApiCue[]} [cues]
+ * are (409 when they are no longer what shows, the grid checked first), and `sections`, the beats and types of your phrase
+ * starts on screen (#305 S1: the history holds pushes too). Null when the effect is no grid edit.
+ * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} cursorMs @param {import("../../types/api.d.ts").ApiCue[]} cues
+ * @param {readonly import("../../types/api.d.ts").ApiSection[]} sections required: a missing list is never read as no starts
  */
-export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
-  // The exact tempo and anchor (ADR-069) always ride along, so a fine grid compares exactly.
-  const expect = grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, nano_bpm: grid.nano_bpm, first_beat_ns: grid.first_beat_ns, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
+export function gridEdit(effect, grid, cursorMs, cues, sections) {
+  const expect = expectOf(grid);
   if (effect?.grid === "nudge") return { op: "nudge", ms: effect.dir * effect.n * effect.step, expect }; // the key's step (1 or 10 ms) times the count
   if (effect?.grid === "bar" || effect?.grid === "phrase") return { op: effect.grid, at_ms: Math.round(cursorMs), expect };
   if (effect?.grid === "revert") return { op: effect.grid, expect };
-  if (effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect, seen: cues }; // the node reads its own history
+  if (effect?.grid === "undo" || effect?.grid === "redo") return { op: effect.grid, expect, seen: cues, sections: sectionsSeen(sections) }; // the node reads its own history
+  return null;
+}
+
+/**
+ * The grid on screen as an edit names it (`expect`): the exact tempo and anchor (ADR-069) always ride along, so a fine
+ * grid compares exactly. Null without a grid. @param {import("../../types/api.d.ts").ApiGrid | null} grid
+ */
+const expectOf = (grid) => grid && { first_beat_ms: grid.first_beat_ms, bpm_hundredths: grid.bpm_hundredths, nano_bpm: grid.nano_bpm, first_beat_ns: grid.first_beat_ns, beats_per_bar: grid.beats_per_bar, beat_one: grid.beat_one };
+
+/**
+ * Your phrase starts on screen as an edit echoes them (#305 S1): their beats and types, which the node compares (409
+ * `sections_changed` when a start moved or was retyped elsewhere). An empty list is no starts.
+ * @param {readonly import("../../types/api.d.ts").ApiSection[]} sections @returns {import("../../types/api.d.ts").ApiSectionSeen[]}
+ */
+const sectionsSeen = (sections) => sections.map((s) => ({ beat: s.beat, kind: s.kind }));
+
+/**
+ * The phrase types (#305 S1, Ludwig 1854): the letter that follows p (editorKeys), the type the node keeps and its
+ * name, in the help and on the phrase's tint. Each has its colour as a theme token, `--phrase-<kind>` (app.css).
+ * @type {readonly { key: string, kind: import("../../types/api.d.ts").ApiSectionKind, name: string }[]}
+ */
+export const PHRASE_KINDS = [
+  { key: "i", kind: "intro", name: "Intro" },
+  { key: "u", kind: "buildup", name: "Buildup" },
+  { key: "k", kind: "breakdown", name: "Breakdown" },
+  { key: "d", kind: "drop", name: "Drop" },
+  { key: "m", kind: "main", name: "Main" },
+  { key: "b", kind: "break", name: "Break" },
+  { key: "o", kind: "outro", name: "Outro" },
+];
+/** The name of a phrase type ("Drop"). @param {string} kind */
+const kindName = (kind) => PHRASE_KINDS.find((k) => k.kind === kind)?.name ?? kind;
+
+/**
+ * Your phrases as spans (Ludwig 1854): each from its start to the next start or the track's end (`endMs`), with its
+ * type and name. Nothing before the first start: those bars are no phrase of yours. The 16-bar lines are only guides.
+ * Both ends are cut to the track, 0 to `endMs` (a nudged grid may put starts before it), and a phrase left with no
+ * length lies wholly outside it: it has no span. The one place both views (the zoomed view and the overview) cut them.
+ * @param {readonly import("../../types/api.d.ts").ApiSection[]} sections in beat order, as the node sends them @param {number} endMs
+ * @returns {{ fromMs: number, toMs: number, kind: import("../../types/api.d.ts").ApiSectionKind, name: string }[]}
+ */
+export const phraseSpans = (sections, endMs) => {
+  const inTrack = (/** @type {number} */ ms) => Math.min(endMs, Math.max(0, ms));
+  return sections
+    .map((s, i) => ({ fromMs: inTrack(s.at_ms), toMs: inTrack(sections[i + 1]?.at_ms ?? endMs), kind: s.kind, name: kindName(s.kind) }))
+    .filter((p) => p.toMs > p.fromMs);
+};
+
+/**
+ * The body of `POST /api/tracks/{hash}/sections` for a phrase key (#305 S1), at the cursor `cursorMs` (the node finds
+ * the bar and the phrase), against the grid on screen (`expect`) and your starts on screen (`sections`, their beats and types):
+ * 409 `grid_changed` or `sections_changed` when either is no longer what shows. `{ sections: "place", kind }` (p then a
+ * letter) places a start of that type on the cursor's bar, `{ sections: "remove" }` (dp) removes the start of the
+ * cursor's phrase, and `{ sections: "tail", dir, n }` (> <) moves the next start after the cursor `dir * n` bars.
+ * Null when the effect is no such edit.
+ * @param {any} effect @param {import("../../types/api.d.ts").ApiGrid | null} grid @param {number} cursorMs @param {readonly import("../../types/api.d.ts").ApiSection[]} sections
+ * @returns {import("../../types/api.d.ts").ApiSectionsEdit | null}
+ */
+export function sectionsEdit(effect, grid, cursorMs, sections) {
+  if (typeof effect?.sections !== "string") return null;
+  const seen = { expect: expectOf(grid), sections: sectionsSeen(sections) };
+  const at_ms = Math.round(cursorMs);
+  if (effect?.sections === "place") return { op: "place", at_ms, kind: effect.kind, ...seen };
+  if (effect?.sections === "remove") return { op: "remove", at_ms, ...seen };
+  if (effect?.sections === "tail") return { op: "tail", at_ms, bars: effect.dir * effect.n, ...seen };
   return null;
 }
 
@@ -542,11 +609,14 @@ export function gridEdit(effect, grid, cursorMs = 0, cues = []) {
  * The request of an edit key: where it goes and what it says (a cue's body is an ApiCueEdit). A grid effect is a grid edit (`gridEdit`). A cue effect goes to the
  * cue route as `{ op, at_ms, seen }`: `{ cue: "A".."H" }` (ma to mh) is op "hot" with its `slot`, `{ cueEdit: "memory" }` (mm) is
  * op "memory"; either with a `loop` ({ fromMs, toMs }, a selection: editorKeys) saves a loop, from `at_ms` its start to `to_ms` its end, `{ cueEdit: "delete", target }` (dd, dm, dA to dH) is op "delete" with its `target`: "beat", "memory" or `{ hot: slot }`. `at_ms` is the cursor (the node finds the beat) and `seen` the cues on screen, echoed as they are: the node refuses
- * with 409 when they are no longer what shows. Null when the effect is no edit.
- * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[] }} shown what is on screen @param {number} cursorMs
- * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | null}
+ * with 409 when they are no longer what shows. A phrase key (`{ sections: "place" | "remove" | "tail", ... }`) goes to the sections route (`sectionsEdit`).
+ * Null when the effect is no edit. `sections` are your phrase starts on screen, as the timeline says them (always: never assumed none).
+ * @param {any} effect @param {{ grid: import("../../types/api.d.ts").ApiGrid | null, cues: import("../../types/api.d.ts").ApiCue[], sections: readonly import("../../types/api.d.ts").ApiSection[] }} shown what is on screen @param {number} cursorMs
+ * @returns {{ path: "cue", body: import("../../types/api.d.ts").ApiCueEdit } | { path: "grid", body: NonNullable<ReturnType<typeof gridEdit>> } | { path: "sections", body: import("../../types/api.d.ts").ApiSectionsEdit } | null}
  */
-export function editRequest(effect, { grid, cues }, cursorMs) {
+export function editRequest(effect, { grid, cues, sections }, cursorMs) {
+  const phrase = sectionsEdit(effect, grid, cursorMs, sections);
+  if (phrase) return { path: "sections", body: phrase };
   if (effect?.cueEdit === "adopt" || effect?.cueEdit === "revert") return { path: "cue", body: { op: effect.cueEdit, seen: cues } };
   const loop = effect?.loop;
   const at = loop ? { at_ms: Math.round(loop.fromMs), to_ms: Math.round(loop.toMs), seen: cues } : { at_ms: Math.round(cursorMs), seen: cues };
@@ -555,7 +625,7 @@ export function editRequest(effect, { grid, cues }, cursorMs) {
     const target = effect.target && typeof effect.target === "object" ? { hot: slotIndex(effect.target.hot) } : effect.target;
     return { path: "cue", body: { op: effect.cueEdit, ...(target !== undefined && { target }), ...at } };
   }
-  const body = gridEdit(effect, grid, cursorMs, cues);
+  const body = gridEdit(effect, grid, cursorMs, cues, sections);
   return body && { path: "grid", body };
 }
 
@@ -606,13 +676,23 @@ export function theirsAt(effect, { grid, cues }, atMs) {
 /** @type {Record<string, string>} */
 const OWNER_WHAT = { adopt: "make the cues yours", revert: "go back to rekordbox's cues" };
 
-/** What the edit is called in a failure toast ("Couldn't revert the grid"). @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect */
-export const gridEditWhat = (effect) => (effect.cueEdit ? OWNER_WHAT[effect.cueEdit] ?? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set the phrase start" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
+/** What a phrase edit is called (#305 S1). @param {{ sections?: string, kind?: string }} effect */
+const sectionsWhat = (effect) => (effect.sections === "place" ? `place the ${kindName(/** @type {string} */ (effect.kind))} start` : effect.sections === "remove" ? "remove the phrase's start" : "move the next phrase's start");
+
+/**
+ * What the edit is called in a failure toast ("Couldn't revert the grid"). The grid's "phrase" op is B's: bar 1 here, which has nothing to do with phrases.
+ * @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown, sections?: string, dir?: number, kind?: string }} effect
+ */
+export const gridEditWhat = (effect) => (effect.sections ? sectionsWhat(effect) : effect.cueEdit ? OWNER_WHAT[effect.cueEdit] ?? (effect.cueEdit === "delete" ? ({ beat: "delete your cue", memory: "delete your memory cue" })[/** @type {string} */ (effect.target)] ?? `delete your hot cue ${effect.target.hot}` : effect.loop ? "set the memory loop" : "set the memory cue") : effect.cue ? (effect.loop ? "set the hot loop" : "set the hot cue") : ({ revert: "revert the grid", undo: "undo the edit", redo: "redo the edit", bar: "set the bar start", phrase: "set bar 1" })[/** @type {string} */ (effect.grid)] ?? "shift the grid");
 
 /**
  * What a refused grid edit says, by the node's reason; null for a failure the generic toast words.
  * A delete refused where a cue not yours shows (`theirs`, theirsAt) says how to make the cues yours.
- * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown }} effect the edit that was refused
+ * A phrase edit (#305 S1): `would_cross` is the next start moved onto or past the start after it or the track's end
+ * (>), or onto or before the start before it or the track's start (<),
+ * `no_next_start` no start after the cursor to move, `no_phrase` the cursor before your first start (dp), and
+ * `no_length` a track whose length the node does not know.
+ * @param {{ body?: { reason?: string } } | null} e @param {{ grid?: string, cue?: string, cueEdit?: string, target?: any, loop?: unknown, sections?: string, dir?: number }} effect the edit that was refused
  * @param {boolean} [theirs]
  */
 export function gridRefusal(e, effect, theirs) {
@@ -620,11 +700,16 @@ export function gridRefusal(e, effect, theirs) {
   const say = {
     grid_changed: "The grid changed elsewhere; shown now",
     cue_changed: "The cue changed elsewhere; shown now",
+    sections_changed: "The phrases changed elsewhere; shown now",
+    would_cross: Number(effect.dir) < 0 ? "That would move the next phrase's start onto or before the start before it, or before the track's start" : "That would move the next phrase's start onto or past the start after it, or past the track's end",
+    no_next_start: "No phrase starts after the cursor",
+    no_phrase: "The cursor isn't in a phrase of yours",
+    no_length: "The track's length isn't known yet, so its phrases can't be moved",
     no_cue_here: (effect.target === "memory" ? "No memory cue of yours here" : typeof effect.target === "object" ? `No hot cue ${effect.target.hot} of yours` : "No cue of yours here") + hint,
     nothing_to_adopt: "No rekordbox cues to make yours",
     not_rekordbox: "These cues aren't all rekordbox's, so they can't be adopted",
     not_adopted: NOT_ADOPTED,
-    no_grid: effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" || effect.grid === "phrase" ? "No beat grid to set a start on" : "No beat grid to shift",
+    no_grid: effect.sections ? "No beat grid for phrases" : effect.cueEdit && effect.cueEdit !== "memory" ? "No beat grid for cues" : effect.cue || effect.cueEdit ? "No beat grid to set a cue on" : effect.grid === "revert" ? "No beat grid to revert" : effect.grid === "bar" ? "No beat grid to set a start on" : effect.grid === "phrase" ? "No beat grid to set bar 1 on" : "No beat grid to shift",
     nothing_beneath: "Nothing to revert to: this is the only grid",
     nothing_to_undo: "Nothing to undo",
     nothing_to_redo: "Nothing to redo",
@@ -637,14 +722,34 @@ export function gridRefusal(e, effect, theirs) {
 /**
  * What shows after a grid edit, from the node's answer to it (the 200, or the 409 that says what shows now): the grid
  * (undefined when the answer has none: nothing to redraw; null is no grid) and the cues, which follow their beats and
- * which the node resolves and sends with the grid.
+ * which the node resolves and sends with the grid, and your phrase starts (#305 S1), whose lines the grid's phrases_ms has.
+ * Every answer that shows a grid carries the starts: one without them is `unreadable` (never "no starts"), as a 2xx
+ * that is no JSON is (errors.js answerOf), and shows nothing (editUnreadable says so).
  * @param {{ ok: boolean, value?: any, error?: { body?: any } | null }} sent
- * @returns {{ grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined }}
+ * @returns {{ unreadable: true } | { unreadable: false, grid: any, cues: any[] | undefined, cue_owner: import("../../types/api.d.ts").ApiCueOwner | undefined, sections: import("../../types/api.d.ts").ApiSection[] | undefined }}
  */
 export function editShown(sent) {
   const body = sent.ok ? sent.value : sent.error?.body;
-  return { grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner };
+  if (body?.grid !== undefined && !Array.isArray(body.sections)) return { unreadable: true };
+  return { unreadable: false, grid: body?.grid, cues: body?.cues, cue_owner: body?.cue_owner, sections: body?.sections };
 }
+
+/**
+ * How the request of an edit is said when it fails (core.js call's options): a refusal in its own words (gridRefusal),
+ * except one that can't be read (a 409 without sections, editShown), which is left to the editor: it says that once
+ * (editUnreadable), never "shown now" first.
+ * @param {any} effect @param {boolean} theirs a cue not yours shows where a delete aimed (theirsAt)
+ */
+export const editCall = (effect, theirs) => ({
+  reasons: (/** @type {{ body?: { reason?: string } } | null} */ e) => gridRefusal(e, effect, theirs),
+  ignore: (/** @type {{ body?: any } | null} */ e) => editShown({ ok: false, error: e }).unreadable,
+});
+
+/**
+ * What an edit whose answer can't be read (editShown) says: "Couldn't <what>: The node's answer could not be read.", as
+ * the toast of any answer nobody can read (errors.js answerOf, failure). @param {Parameters<typeof gridEditWhat>[0]} effect
+ */
+export const editUnreadable = (effect) => failure(gridEditWhat(effect), { status: 200, body: { error: UNREADABLE } });
 
 /**
  * Whether a preview that plays starts again from the cursor after a grid edit: only when the click is on (without it
@@ -661,15 +766,21 @@ export const restartAfterEdit = ({ click, mine, previewing }) => click && (mine 
  * optional `cursorMs`: null when none is given or it is out of the window, which happens while the view follows a playhead), and
  * the selection (`selection`, a span { fromMs, toMs }, as `{ x, endX }` cut to the window; null when none or out of it). A cue says
  * whether its marker is at the `top` (waveformDraw cueOnTop); a loop (a cue with `end_ms`) has its `span` too, placed like the selection.
- * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null, selection?: { fromMs: number, toMs: number } | null }} view
+ * Your phrases (`phrases`, phraseSpans) are bands cut to the window with their type and name, `labelX` where the name goes: their start, null when it is out of the window.
+ * One that starts before the track is drawn from the track's start, its name there: phraseSpans cut it, for the overview too.
+ * @param {{ win: Window, widthPx: number, dpr: number, durationMs: number, grid: GridLines & { beat_one_ms?: number }, cues: Cue[], playheadMs?: number | null, cursorMs?: number | null, selection?: { fromMs: number, toMs: number } | null, phrases?: ReturnType<typeof phraseSpans> }} view
  */
-export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null, selection = null }) {
+export function sceneOf({ win, widthPx, dpr, durationMs, grid, cues, playheadMs: head = null, cursorMs = null, selection = null, phrases = [] }) {
   const scroll = scrollOf(win, widthPx); // the one rounding of the scroll; every x below is relative to it and exact (paintScroll snaps each by its centre)
   return {
     head: placed(head, win, scroll),
     cursor: placed(cursorMs, win, scroll),
     selection: selection && spanPlaced(selection.fromMs, selection.toMs, win, scroll),
     beatOne: placed(grid.beat_one_ms, win, scroll),
+    phrases: phrases.flatMap((p) => {
+      const span = spanPlaced(p.fromMs, p.toMs, win, scroll);
+      return span ? [{ ...span, kind: p.kind, name: p.name, labelX: placed(p.fromMs, win, scroll)?.x ?? null }] : [];
+    }),
     pages: pagesOf(win, widthPx, durationMs),
     lines: visibleLines(grid, win, widthPx / dpr).map((l) => ({ x: scroll.at(l.ms), kind: l.kind })),
     cues: cues.flatMap((c) => {

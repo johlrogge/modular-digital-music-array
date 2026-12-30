@@ -7,7 +7,7 @@
 // e.key, never e.code: the keys the ADR keeps off [ ] { } \ | ~ and backtick are the ones a Swedish layout types
 // with AltGr. The keys that move are one table (KEYMAP); the help lists the same table. The keys that move the play
 // position (arrows, page keys, , . and ') are transportKeys.js's, shared with the deck; KEYMAP lists its rows.
-import { ADOPT_KEY, EMPTY_LOOP, REVERT_KEY, selectionSpan } from "./editorLogic.js";
+import { ADOPT_KEY, EMPTY_LOOP, PHRASE_KINDS, REVERT_KEY, selectionSpan } from "./editorLogic.js";
 import { altGr, typedKey } from "./keys.js";
 import { isModifierKey, SLOT_RANGE, slotAfter, TRANSPORT, cycleStep, transportKey } from "./transportKeys.js";
 
@@ -17,15 +17,15 @@ import { isModifierKey, SLOT_RANGE, slotAfter, TRANSPORT, cycleStep, transportKe
  * `label` names the keys in the help when they do not show (Space).
  * The keymap shown under the editor (keymapOf) is drawn from the same rows: `group` (Move, Cues, Play, Grid, Edit, View)
  * and `short` (a few words) name a row in it. `always` rows show in every mode.
- * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { cueEdit: string } | { grid: string, dir?: number, step?: number } }[]}
+ * @type {{ keys: string[], label?: string, mode?: "grid", text: string, group: string, short: string, always?: boolean, effect?: string | { move: string, dir: number } | { cueEdit: string } | { grid: string, dir?: number, step?: number } | { sections: "tail", dir: number } }[]}
  */
 export const KEYMAP = [
   { keys: ["j"], text: "Beat back", group: "Move", short: "beat back", effect: { move: "beat", dir: -1 } },
   { keys: ["k"], text: "Beat forward", group: "Move", short: "beat fwd", effect: { move: "beat", dir: 1 } },
   { keys: ["J"], text: "Bar back", group: "Move", short: "bar back", effect: { move: "bar", dir: -1 } },
   { keys: ["K"], text: "Bar forward", group: "Move", short: "bar fwd", effect: { move: "bar", dir: 1 } },
-  { keys: ["h"], text: "Phrase back", group: "Move", short: "phrase back", effect: { move: "phrase", dir: -1 } },
-  { keys: ["l"], text: "Phrase forward", group: "Move", short: "phrase fwd", effect: { move: "phrase", dir: 1 } },
+  { keys: ["h"], text: "16 bars back", group: "Move", short: "16 bars back", effect: { move: "phrase", dir: -1 } },
+  { keys: ["l"], text: "16 bars forward (to the next guide)", group: "Move", short: "16 bars fwd", effect: { move: "phrase", dir: 1 } },
   { keys: ["H"], text: "Previous memory cue or memory loop", group: "Move", short: "prev memory", effect: { move: "memory", dir: -1 } },
   { keys: ["L"], text: "Next memory cue or memory loop", group: "Move", short: "next memory", effect: { move: "memory", dir: 1 } },
   ...TRANSPORT.filter((r) => r.group === "Move"),
@@ -36,7 +36,7 @@ export const KEYMAP = [
   { keys: ["mm"], text: "Set a memory cue on the cursor's beat (H and L visit it); a second one there writes nothing. On a selection (v) it saves the selection as a memory loop instead; the selection stays, so mA can make it a hot loop too", group: "Cues", short: "memory cue" },
   { keys: ["ml"], text: "Like the track, or unlike it, as m does on the page", group: "Cues", short: "like" },
   { keys: ["v"], text: "Select from the cursor's beat: every move (and jump) takes the other end to the cursor's beat, either way; the selection stays until Esc. v again starts a new one at the cursor", group: "Cues", short: "select", effect: "select" },
-  { keys: ["d"], text: "then d, m or a slot, as ': delete your cues (any other key cancels; a count is ignored). rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
+  { keys: ["d"], text: "then d, m or a slot, as ': delete your cues (any other key cancels; a count is ignored); dp removes the cursor's phrase start. rekordbox's cues stay, and one your hot cue hid shows again. Put a deleted cue back with u", group: "Cues", short: "delete cue", effect: "delete" },
   { keys: ["dd"], text: "Delete all your cues (hot and memory) on the cursor's beat", group: "Cues", short: "delete on beat" },
   { keys: ["dm"], text: "Delete your memory cue or memory loop on the cursor's beat (a loop's start); your hot cue there stays", group: "Cues", short: "delete memory" },
   { keys: ["dA"], label: "dA-dH", text: "Delete your hot cue or hot loop in that slot wherever it is, as ' jumps to it from anywhere", group: "Cues", short: "delete hot cue" },
@@ -54,14 +54,18 @@ export const KEYMAP = [
   { keys: ["H"], mode: "grid", label: "H (grid mode)", text: "Shift the grid 10 ms earlier (a count multiplies: 5H is 50 ms); the cues move with their beats", group: "Grid", short: "10 ms earlier", effect: { grid: "nudge", dir: -1, step: 10 } },
   { keys: ["L"], mode: "grid", label: "L (grid mode)", text: "Shift the grid 10 ms later (a count multiplies: 5L is 50 ms); the cues follow", group: "Grid", short: "10 ms later", effect: { grid: "nudge", dir: 1, step: 10 } },
   { keys: ["b"], mode: "grid", label: "b (grid mode)", text: "Bar start here: the cursor's beat becomes beat 1 of its bar (no beat moves)", group: "Grid", short: "bar start", effect: { grid: "bar" } },
-  { keys: ["p"], mode: "grid", label: "p (grid mode)", text: "Phrase start here: the cursor's beat becomes beat 1, where phrases start", group: "Grid", short: "phrase start", effect: { grid: "phrase" } },
+  { keys: ["B"], mode: "grid", label: "B (grid mode)", text: "Bar 1 here: the cursor's beat becomes beat 1", group: "Grid", short: "bar 1", effect: { grid: "phrase" } },
   { keys: ["R"], mode: "grid", label: "R (grid mode)", text: "Revert to the grid beneath, the imported one", group: "Grid", short: "revert", effect: { grid: "revert" } },
+  { keys: ["p"], text: "then a type: a phrase of that type starts on the cursor's bar (" + PHRASE_KINDS.map((k) => k.key + " " + k.name).join(", ") + "); on a bar that starts one already it changes its type. A phrase runs to the next start or the track's end; the 16-bar lines are guides, every 16 bars from each start. Any other key cancels; a count is ignored. u undoes it", group: "Phrases", short: "phrase start", effect: "place" },
+  { keys: ["dp"], text: "Remove the start of the cursor's phrase: the phrase before it runs on", group: "Phrases", short: "remove phrase" },
+  { keys: [">"], text: "Move the next phrase start after the cursor 1 bar later (a count multiplies: 4> is 4 bars). In grid mode too; u undoes it", group: "Phrases", short: "next start later", effect: { sections: "tail", dir: 1 } },
+  { keys: ["<"], text: "Move the next phrase start after the cursor 1 bar earlier (a count multiplies)", group: "Phrases", short: "next start earlier", effect: { sections: "tail", dir: -1 } },
   { keys: ["u"], text: "Undo the last edit, as far back as the node remembers it, in or out of grid mode; u undoes grid and cue edits (cues you set or deleted too) in one history", group: "Edit", short: "undo", effect: { grid: "undo" } },
   { keys: ["U"], text: "Redo the grid or cue edit undone, until you make a new edit (U redoes grid and cue edits in order)", group: "Edit", short: "redo", effect: { grid: "redo" } },
   { keys: ["Esc"], text: "Clear a count, leave the selection, leave grid mode, close help, leave", group: "View", short: "back / leave", always: true },
 ];
 
-/** Which keymap shows for a key state: grid mode, a pending ', m or d, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m" | "d"} */
+/** Which keymap shows for a key state: grid mode, a pending ', m, d or p, or normal. @param {KeyState} state @returns {"normal" | "grid" | "'" | "m" | "d" | "p"} */
 export const keymapMode = (state) => state.pending ?? (state.grid ? "grid" : "normal");
 
 /**
@@ -73,9 +77,10 @@ export const keymapOf = (state) => keymapOfMode(keymapMode(state));
 /**
  * What the keymap shows in `mode`: groups of { keys, label } in the table's order.
  * Normal mode: every row outside grid mode. Grid mode (T or t): the grid-mode keys, and every other row whose key grid
- * mode does not take over (GRID_EFFECTS), since those still work. After ' or m: the letters that finish it. Esc shows in every mode.
- * @param {"normal" | "grid" | "'" | "m" | "d"} mode
- * @returns {{ mode: "normal" | "grid" | "'" | "m" | "d", groups: { name: string, items: { keys: string, label: string }[] }[] }}
+ * mode does not take over (GRID_EFFECTS), since those still work. After ', m, d or p: the keys that finish it (after p
+ * the phrase types' letters). Esc shows in every mode.
+ * @param {"normal" | "grid" | "'" | "m" | "d" | "p"} mode
+ * @returns {{ mode: "normal" | "grid" | "'" | "m" | "d" | "p", groups: { name: string, items: { keys: string, label: string }[] }[] }}
  */
 export function keymapOfMode(mode) {
   const item = (/** @type {typeof KEYMAP[number]} */ r) => ({ keys: r.mode ? r.keys.join("/") : (r.label ?? r.keys.join("/")), label: r.short });
@@ -85,6 +90,7 @@ export function keymapOfMode(mode) {
   if (mode === "'") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.keys[0] === "'") }, { keys: "'", label: shortOf((r) => r.keys[0] === "''") }] }]);
   if (mode === "m") return withAlways([{ name: "Then", items: [{ keys: SLOT_RANGE, label: shortOf((r) => r.effect === "cue") }, ...["m", "l"].map((key) => ({ keys: key, label: shortOf((r) => r.keys[0] === "m" + key) }))] }]);
   if (mode === "d") return withAlways([{ name: "Then", items: KEYMAP.filter((r) => r.keys[0].length === 2 && r.keys[0][0] === "d").map(item) }]);
+  if (mode === "p") return withAlways([{ name: "Then", items: PHRASE_KINDS.map((k) => ({ keys: k.key, label: k.name })) }]);
   const taken = (/** @type {typeof KEYMAP[number]} */ r) => r.keys.some((k) => GRID_EFFECTS.has(k));
   const rows = KEYMAP.filter((r) => !r.always && (mode === "grid" ? r.mode === "grid" || (!r.mode && !taken(r)) : !r.mode));
   const names = [...new Set(rows.map((r) => r.group))];
@@ -125,7 +131,7 @@ export function keyOf(e) {
 
 /**
  * @typedef {{ anchorMs: number }} Selection a selection (v): from its anchor beat to the cursor's beat, either way round (editorLogic selectionSpan)
- * @typedef {{ count: string, pending: "'" | "m" | "d" | null, help: boolean, grid: "sticky" | "once" | null, selection: Selection | null }} KeyState a count being typed, a ', m or d waiting for its letter, the help showing, grid mode (T until Esc, t for one action), the selection (until Esc)
+ * @typedef {{ count: string, pending: "'" | "m" | "d" | "p" | null, help: boolean, grid: "sticky" | "once" | null, selection: Selection | null }} KeyState a count being typed, a ', m, d or p waiting for its letter, the help showing, grid mode (T until Esc, t for one action), the selection (until Esc)
  */
 export const initialKeys = () => /** @type {KeyState} */ ({ count: "", pending: null, help: false, grid: null, selection: null });
 
@@ -144,7 +150,8 @@ const CONTROL_KEYS = new Set([" ", "Enter"]);
  * (the help was toggled: state.help says whether it shows), "zoom-in", "zoom-out", "preview", "click", "select" (the selection
  * started or was left: state.selection says which), { move: "beat" | "bar" | "phrase" | "memory", dir: 1 | -1, n },
  * { jump: "A".."H" | "back" }, { cue: "A".."H" } (m then the capital), "like" (ml: like the track, or unlike it),
- * { stepSize: n } (, or .: the step size n becomes this) or
+ * { stepSize: n } (, or .: the step size n becomes this), { sections: "place", kind } (p then a type's letter), { sections: "remove" } (dp), { sections: "tail", dir: 1 | -1, n } (> or <: the next
+ * phrase start after the cursor n bars later or earlier, in grid mode too) or
  * { refuse: words } (nothing done; the editor says why, as for a slot typed in lower case).
  * The keys that move the play position are transportKeys.js's: ← and → move n beats (`step`, the deck's step size,
  * times the count). A held key repeats only moves. A selection is kept through every other key (moves extend it) until Esc.
@@ -182,7 +189,13 @@ function step(state, k) {
       const loop = selectionSpan(state.selection.anchorMs, k.beat ?? state.selection.anchorMs);
       return { state: after, effect: loop.toMs > loop.fromMs ? { ...set, loop } : { refuse: EMPTY_LOOP } };
     }
+    if (state.pending === "p") {
+      // A phrase type's letter (lower case: these are no slots); any other key cancels.
+      const kind = PHRASE_KINDS.find((t) => t.key === k.key)?.kind;
+      return { state: after, effect: kind ? { sections: "place", kind } : "consumed" };
+    }
     if (state.pending === "d") {
+      if (k.key === "p") return { state: after, effect: { sections: "remove" } };
       const target = k.key === "d" ? "beat" : k.key === "m" ? "memory" : slot && { hot: slot };
       return { state: after, effect: target ? { cueEdit: "delete", target } : miss };
     }
@@ -204,6 +217,7 @@ function step(state, k) {
   if (!effect) return { state: after, effect: "none" };
   if (effect === "cue") return { state: { ...after, pending: "m" }, effect: "consumed" }; // `after` has no count: one typed before m is ignored
   if (effect === "delete") return { state: { ...after, pending: "d" }, effect: "consumed" }; // no count either
+  if (effect === "place") return { state: { ...after, pending: "p" }, effect: "consumed" }; // nor here
   if (effect === "help") return { state: { ...after, help: !state.help }, effect };
   if (effect === "select") return typeof k.beat === "number" ? { state: { ...after, selection: { anchorMs: k.beat } }, effect } : { state: after, effect: { refuse: NO_GRID_TO_SELECT } };
   return { state: after, effect: typeof effect === "string" || !("dir" in effect) ? effect : { ...effect, n: count } };
