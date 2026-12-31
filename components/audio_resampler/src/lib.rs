@@ -48,11 +48,15 @@ impl std::ops::Sub for Frames {
 /// a decoded packet) is carried over to the next call, never padded. At the
 /// end of the stream [`flush`](Self::flush) resamples the rest.
 ///
-/// The output is aligned with the input: the filter's delay is dropped from
-/// the start, and after the flush exactly `frames_in * target / source`
-/// frames (to the nearest frame) have come out, so no audio is lost or
-/// invented. A resampler serves one stream: a seek opens a new track, and so
-/// a new resampler.
+/// The output is in time with the input: rubato's `SincFixedIn` places each
+/// output frame at its instant (within a frame) and holds back the last half
+/// filter of each chunk until more input comes, so nothing is dropped from
+/// the start. (Its `output_delay()` says 139 frames at 44.1 → 48 kHz, but an
+/// impulse comes out where it went in: dropping those frames cut 2.9 ms of
+/// every track.) After the flush exactly `frames_in * target / source` frames
+/// (to the nearest frame) have come out, so no audio is lost or invented. A
+/// resampler serves one stream: a seek opens a new track, and so a new
+/// resampler.
 pub struct Resampler {
     inner: SincFixedIn<f32>,
     channels: usize,
@@ -69,8 +73,6 @@ pub struct Resampler {
     frames_in: Frames,
     /// Output frames handed out since the stream started.
     frames_out: Frames,
-    /// Output frames of filter delay still to drop from the start.
-    delay_left: Frames,
 }
 
 impl Resampler {
@@ -101,7 +103,6 @@ impl Resampler {
             chunk_frames
         );
 
-        let delay_left = Frames(inner.output_delay());
         let output_bufs = inner.output_buffer_allocate(true);
         Ok(Self {
             inner,
@@ -114,7 +115,6 @@ impl Resampler {
             output_bufs,
             frames_in: Frames::default(),
             frames_out: Frames::default(),
-            delay_left,
         })
     }
 
@@ -164,21 +164,19 @@ impl Resampler {
     }
 
     /// Resample the loaded chunk and append its output, interleaved, to
-    /// `result`, less any filter delay still to drop.
+    /// `result`.
     fn resample_chunk(&mut self, result: &mut Vec<f32>) -> Result<(), ResamplerError> {
         let (_, n_out_frames) = self
             .inner
             .process_into_buffer(&self.input_bufs, &mut self.output_bufs, None)
             .map_err(|e| ResamplerError::Resample(e.to_string()))?;
-        let skip = self.delay_left.0.min(n_out_frames);
-        self.delay_left = self.delay_left - Frames(skip);
-        result.reserve((n_out_frames - skip) * self.channels);
-        for i in skip..n_out_frames {
+        result.reserve(n_out_frames * self.channels);
+        for i in 0..n_out_frames {
             for channel in &self.output_bufs {
                 result.push(channel[i]);
             }
         }
-        self.frames_out = self.frames_out + Frames(n_out_frames - skip);
+        self.frames_out = self.frames_out + Frames(n_out_frames);
         Ok(())
     }
 
@@ -188,7 +186,6 @@ impl Resampler {
         self.queued.clear();
         self.frames_in = Frames::default();
         self.frames_out = Frames::default();
-        self.delay_left = Frames(self.inner.output_delay());
     }
 }
 
@@ -236,12 +233,80 @@ mod tests {
         assert!(!output.unwrap().is_empty(), "expected non-empty output");
     }
 
+    /// 100 Hz: one period is 480 frames at 48 kHz, so a lag of a few hundred
+    /// frames cannot hide behind a whole number of periods.
+    const TONE_HZ: f64 = 100.0;
+    const AMPLITUDE: f64 = 0.5;
+
+    /// A stereo sine (left sin, right cos) at `rate`, `frames` long.
+    fn stereo_sine_at(frames: usize, rate: u32) -> Vec<f32> {
+        let w = 2.0 * std::f64::consts::PI * TONE_HZ / f64::from(rate);
+        (0..frames)
+            .flat_map(|i| {
+                let phase = w * i as f64;
+                [
+                    (AMPLITUDE * phase.sin()) as f32,
+                    (AMPLITUDE * phase.cos()) as f32,
+                ]
+            })
+            .collect()
+    }
+
     /// A stereo sine at 44.1 kHz, `frames` long.
     fn stereo_sine(frames: usize) -> Vec<f32> {
-        let w = 2.0 * std::f32::consts::PI * 1_000.0 / 44_100.0;
-        (0..frames)
-            .flat_map(|i| [0.5 * (w * i as f32).sin(), 0.5 * (w * i as f32).cos()])
-            .collect()
+        stereo_sine_at(frames, 44_100)
+    }
+
+    /// The largest difference between `out` and the same sine sampled at
+    /// 48 kHz at the same instants, over output frames `from..to`.
+    fn worst_deviation_from_the_48k_sine(out: &[f32], from: usize, to: usize) -> f64 {
+        let ideal = stereo_sine_at(to, 48_000);
+        (from * 2..to * 2)
+            .map(|i| (f64::from(out[i]) - f64::from(ideal[i])).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// How far the output may sit from the ideal sine: in time to within half
+    /// an output frame (rubato lands within 0.1 of a frame), plus the
+    /// filter's own error (about 3e-4). A sine of slope at most A·w per frame
+    /// then differs by at most A·w/2; a frame of lag already exceeds it.
+    fn half_a_frame_of_lag() -> f64 {
+        AMPLITUDE * 2.0 * std::f64::consts::PI * TONE_HZ / 48_000.0 / 2.0
+    }
+
+    /// The sinc filter is 256 input taps: a sine that starts or stops
+    /// abruptly rings within half of it, 128 input frames, about 140 output
+    /// frames at 48 kHz. Outside that span the output is the steady tone.
+    const SWITCH_SPAN: usize = 140;
+
+    /// Nothing is dropped from the start or added before it: output frame n
+    /// is the input at instant n / 48 kHz. Dropping rubato's reported
+    /// `output_delay()` (139 frames) put it 139 frames early.
+    #[test]
+    fn the_output_is_in_time_with_the_input() {
+        let out = resampled_in_slices(&stereo_sine(1152 * 40), &[SEGMENT_SIZE]);
+        let frames = out.len() / 2;
+        let worst = worst_deviation_from_the_48k_sine(&out, SWITCH_SPAN, frames - SWITCH_SPAN);
+        assert!(
+            worst < half_a_frame_of_lag(),
+            "deviates by {worst} from the 48 kHz sine at the same instants"
+        );
+    }
+
+    /// The last chunk is partial (400 of 512 frames): flush resamples those
+    /// frames, so the tone goes on until the filter's switch-off.
+    #[test]
+    fn the_flush_resamples_the_last_partial_chunk() {
+        let input_frames = 20 * (SEGMENT_SIZE / 2) + 400;
+        let out = resampled_in_slices(&stereo_sine(input_frames), &[SEGMENT_SIZE]);
+        let frames = out.len() / 2;
+        // The 400 frames are about 435 at 48 kHz: check them up to the switch-off.
+        let tail_from = frames - 435;
+        let worst = worst_deviation_from_the_48k_sine(&out, tail_from, frames - SWITCH_SPAN);
+        assert!(
+            worst < half_a_frame_of_lag(),
+            "the tail deviates by {worst} from the 48 kHz sine"
+        );
     }
 
     /// The whole stream through a fresh 44.1 → 48 kHz resampler, handed over
