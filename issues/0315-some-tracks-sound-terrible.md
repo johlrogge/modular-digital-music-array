@@ -7,6 +7,8 @@ roadmap: listening
 
 Joakim (2048, 2026-12-31): "Some files, probably mp3s sound terrible. Examples: tixotrop and strumpbyten". Asked in 2063 which Pi, what it sounds like and where he heard it. My session can't reach a Pi until it starts again on the network, so the first pass is the code: the MP3 decode path in `playback_engine` (Symphonia) and how samples reach PipeWire.
 
+Joakim (2063): heard on `dudemusic.local`, played by its own deck; it sounds "scratcy roboty", which he thinks is MP3 decoding. Read-only ssh there is OK once he gives the sandbox access to it.
+
 Done when the cause is found on the tracks named and fixed, proved by a test that fails on it before the fix, and the tracks sound right on the node.
 
 ## Likely cause (read from the code, 2026-12-31, not yet run)
