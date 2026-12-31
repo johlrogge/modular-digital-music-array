@@ -929,7 +929,12 @@ mod tests {
         let mut r = rig(ScriptedSource::new(script), 1 << 20, TrackState::Playing);
         r.decoder.resampler =
             make_resampler(test_rate(SOURCE_HZ), test_rate(OUTPUT_HZ), 2).expect("resampler");
+        // One step per packet and per ring write is a few hundred: a decoder
+        // that stalls fails here instead of spinning.
+        let mut steps = 0;
         while !r.input_complete() {
+            steps += 1;
+            assert!(steps <= 10_000, "no complete input after {steps} steps");
             assert_ne!(r.decoder.step(), Step::Exit);
         }
         let mut out = Vec::new();
