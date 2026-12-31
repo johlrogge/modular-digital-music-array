@@ -27,3 +27,15 @@ They come above a separator, the rest follow by name. "Last used" is kept in thi
 - "Last used" on the node, or as a fact: a protocol change, or ADR-035.
 - A list that stays open.
 - "New playlist…" in the picker.
+
+## Joakim's answers (Ludwig 2068, 2026-12-31)
+1. **Build order:** yes, S1 then S2 then S4, with three changes.
+   - **The heart goes:** the playlist icon replaces it in the full player, on the wide player bar and on the phone's bar. "Noone uses it. I will use the role tagging but not the heart."
+   - **The `…` menu:** "Add to playlist" must sit much higher in it ("one of the most important features").
+2. **One press:** a quick add if a playlist was used recently, otherwise the menu.
+3. **Last used:** this browser's adds and removes, within 60 min.
+4. **Already in a playlist:** no duplicates. It shows checked, and a quick add says "Already in X".
+5. **Unchecking:** removes every copy, with one Undo.
+6. **The S4 dialogue:** a modal that closes itself after about 30 s, not a toast.
+7. **Where:** the icon is also on the phone's bar, where it replaces the heart.
+8. **Row menu:** "Add to playlist" uses the same order (S2). No "New playlist…" yet.

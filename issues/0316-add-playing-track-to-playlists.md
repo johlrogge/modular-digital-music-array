@@ -1,5 +1,5 @@
 ---
-status: open
+status: doing
 roadmap: listening
 ---
 
@@ -11,3 +11,5 @@ Joakim (2067, 2026-12-31), important for the beta tester:
 - As in YouTube Music's new flow: one press adds the track to the playlist used last (within a reasonable time), and a dialogue lets you change which playlist; it goes away after about 30 seconds if you don't change it.
 
 To be scoped (product-owner) and planned before it is built.
+
+Plan and Joakim's answers: `docs/design/316-add-playing-track-to-playlists.md` (2068). S1 is being built.
