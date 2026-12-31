@@ -21,3 +21,7 @@ The resampler takes only whole chunks, and is fed short ones.
 - Only resampled sources are hit: a 44.1 kHz file into the 48 kHz output. MP3s are mostly 44.1 kHz. A 44.1 kHz FLAC with 4096-frame blocks splits into whole chunks, and 48 kHz files skip the resampler, so those sound right.
 
 Fix: the resampler keeps a partial chunk between calls and resamples only whole chunks (and flushes the tail at the end of the track), with a test that a 44.1 kHz source made of 1152-frame packets comes out at 48/44.1 of its length, without repeated frames.
+
+## Merged (2026-12-31, c21b927f)
+
+The fix is in develop: `audio_resampler` resamples only whole chunks, keeps the partial one between calls, and flushes the tail at the end. It drops no start delay, because rubato 0.15's `SincFixedIn` adds none (its `output_delay()` of 139 frames doesn't describe it). Tests through `DecoderLoop` with 1152-frame packets at 44.1 → 48 kHz failed before the fix (1.33× too long, the sine off by 0.848) and pass after it; the timing and tail tests fail against the broken variants. Reviewed to merge, gate green. Left: audio deployed on a node, and Joakim listening to tixotrop and strumpbyten.
