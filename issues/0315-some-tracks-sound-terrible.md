@@ -8,3 +8,14 @@ roadmap: listening
 Joakim (2048, 2026-12-31): "Some files, probably mp3s sound terrible. Examples: tixotrop and strumpbyten". Asked in 2063 which Pi, what it sounds like and where he heard it. My session can't reach a Pi until it starts again on the network, so the first pass is the code: the MP3 decode path in `playback_engine` (Symphonia) and how samples reach PipeWire.
 
 Done when the cause is found on the tracks named and fixed, proved by a test that fails on it before the fix, and the tracks sound right on the node.
+
+## Likely cause (read from the code, 2026-12-31, not yet run)
+
+The resampler takes only whole chunks, and is fed short ones.
+
+- `audio_decoder` cuts each decoded packet into segments of `SEGMENT_SIZE` (1024) interleaved samples; the last one of a packet is short (`valid_samples`).
+- `playback_engine::track::DecoderLoop::decode_more` hands that short slice to `Resampler::process_segment`, whose doc says the input "must be exactly SEGMENT_SIZE samples". It deinterleaves only the frames given into its 512-frame buffers, and the rest keep the previous chunk's frames, which rubato's `SincFixedIn` then resamples as if they were audio.
+- An MP3 packet is 1152 frames, 2304 stereo samples: 1024 + 1024 + 256. So every packet gets 384 stale frames appended (about 8.7 ms every 26 ms). The track plays about a third longer, stuttering at about 38 Hz, and the playhead drifts off the audio.
+- Only resampled sources are hit: a 44.1 kHz file into the 48 kHz output. MP3s are mostly 44.1 kHz. A 44.1 kHz FLAC with 4096-frame blocks splits into whole chunks, and 48 kHz files skip the resampler, so those sound right.
+
+Fix: the resampler keeps a partial chunk between calls and resamples only whole chunks (and flushes the tail at the end of the track), with a test that a 44.1 kHz source made of 1152-frame packets comes out at 48/44.1 of its length, without repeated frames.
