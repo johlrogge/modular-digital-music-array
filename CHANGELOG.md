@@ -4,6 +4,14 @@ All notable changes to MDMA are documented here.
 
 ---
 
+## [0.69.2] — 2026-12-31
+
+### Fixed
+
+- MP3s and other 44.1 kHz files played scratchy and a third too long; the resampler now takes whole chunks (#315).
+
+---
+
 ## [0.69.1] — 2026-12-29
 
 ### Fixed

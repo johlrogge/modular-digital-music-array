@@ -7,7 +7,7 @@
 # version is the workspace version in the root Cargo.toml. `no_service=yes`: no runit service.
 # beacon depends on this package until the beacon moves to its own repository (#276).
 pkgname=mdma-node-profile
-version=0.69.1
+version=0.69.2
 revision=1
 archs="aarch64"
 config_only=yes
