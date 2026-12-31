@@ -185,12 +185,19 @@ impl<S: Source> DecoderLoop<S> {
             Ok(segments) if segments.is_empty() => {
                 tracing::debug!("Decoder reached EOF");
                 self.eof = true;
+                // The resampler holds the last partial chunk and its filter's tail.
+                if let Some(ref mut r) = self.resampler {
+                    match r.flush() {
+                        Ok(tail) => self.pending.extend(tail),
+                        Err(e) => tracing::error!("Resampler error at the end of the track: {e}"),
+                    }
+                }
             }
             Ok(segments) => {
                 for seg in segments {
                     let valid = &seg.segment.samples[..seg.valid_samples];
                     let samples = if let Some(ref mut r) = self.resampler {
-                        match r.process_segment(valid) {
+                        match r.process(valid) {
                             Ok(s) => s,
                             Err(e) => {
                                 tracing::error!("Resampler error: {e}");
@@ -225,7 +232,7 @@ fn make_resampler(
         );
         return Ok(None);
     }
-    let resampler = Resampler::new(source_rate.get(), target_rate.get(), channels)?;
+    let resampler = Resampler::new(source_rate, target_rate, channels)?;
     tracing::info!(
         "Resampling {}Hz → {}Hz ({}ch)",
         source_rate,
@@ -889,6 +896,86 @@ mod tests {
         );
         assert_eq!(r.decoder.step(), Step::Continue);
         assert_eq!(r.consumer.len(), 96_000);
+    }
+
+    // --- resampling a source decoded in MP3-sized packets (#315) ---
+
+    const MP3_PACKET_FRAMES: usize = 1152;
+    const PACKETS: usize = 100;
+    const SOURCE_HZ: u32 = 44_100;
+    const OUTPUT_HZ: u32 = 48_000;
+    const TONE_HZ: f64 = 1_000.0;
+
+    /// A stereo sine at `rate` (left and right a quarter turn apart), `frames` long.
+    fn stereo_sine(frames: usize, rate: u32) -> Vec<f32> {
+        let w = 2.0 * std::f64::consts::PI * TONE_HZ / f64::from(rate);
+        (0..frames)
+            .flat_map(|i| {
+                let phase = w * i as f64;
+                [(0.5 * phase.sin()) as f32, (0.5 * phase.cos()) as f32]
+            })
+            .collect()
+    }
+
+    /// Every sample the decoder loop delivers for a 44.1 kHz stereo sine decoded
+    /// in 1152-frame packets (each cut 1024 + 1024 + 256 samples, as
+    /// `audio_decoder` cuts them) and resampled to 48 kHz.
+    fn resampled_mp3_packets() -> Vec<f32> {
+        let sine = stereo_sine(MP3_PACKET_FRAMES * PACKETS, SOURCE_HZ);
+        let script = sine
+            .chunks(MP3_PACKET_FRAMES * 2)
+            .map(|packet| Ok(TestSource::create_segments_from_samples(packet.to_vec())))
+            .collect();
+        let mut r = rig(ScriptedSource::new(script), 1 << 20, TrackState::Playing);
+        r.decoder.resampler =
+            make_resampler(test_rate(SOURCE_HZ), test_rate(OUTPUT_HZ), 2).expect("resampler");
+        while !r.input_complete() {
+            assert_ne!(r.decoder.step(), Step::Exit);
+        }
+        let mut out = Vec::new();
+        while let Some(s) = r.consumer.pop() {
+            out.push(s);
+        }
+        out
+    }
+
+    /// Frames of `frames` at `from` Hz, at `to` Hz, to the nearest frame.
+    fn frames_at(frames: usize, from: u32, to: u32) -> usize {
+        let (frames, from, to) = (frames as u64, u64::from(from), u64::from(to));
+        ((frames * to + from / 2) / from) as usize
+    }
+
+    #[test]
+    fn a_resampled_track_decoded_in_mp3_packets_keeps_its_length() {
+        let out = resampled_mp3_packets();
+        assert_eq!(
+            out.len() / 2,
+            frames_at(MP3_PACKET_FRAMES * PACKETS, SOURCE_HZ, OUTPUT_HZ),
+            "48 kHz frames for {} frames at 44.1 kHz",
+            MP3_PACKET_FRAMES * PACKETS
+        );
+    }
+
+    /// A clean sine x satisfies x[n-1] + x[n+1] = 2·cos(w)·x[n]. Frames left
+    /// over from an earlier chunk break that wherever they are spliced in.
+    #[test]
+    fn a_resampled_track_decoded_in_mp3_packets_stays_a_clean_sine() {
+        let out = resampled_mp3_packets();
+        let two_cos_w = 2.0 * (2.0 * std::f64::consts::PI * TONE_HZ / f64::from(OUTPUT_HZ)).cos();
+        // The ends hold the sine's switch-on and switch-off, spread by the
+        // sinc filter (256 taps): only the frames between are a steady tone.
+        let edge = 512;
+        let frames = out.len() / 2;
+        for ch in 0..2 {
+            let x = |n: usize| f64::from(out[n * 2 + ch]);
+            let worst = (edge..frames - edge)
+                .map(|n| (x(n - 1) + x(n + 1) - two_cos_w * x(n)).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                worst < 1e-5,
+                "channel {ch}: the sine deviates by {worst} from a clean one"
+            );
+        }
     }
 
     /// A (manual) `Track` follows `play` and `stop` through its public surface:

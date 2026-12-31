@@ -46,7 +46,7 @@ components/audio_output/src/lib.rs	4
 components/audio_output/src/pipewire_devices.rs	12
 components/audio_output/src/pipewire_output.rs	50
 components/audio_output/src/silent_output.rs	26
-components/audio_resampler/src/lib.rs	7
+components/audio_resampler/src/lib.rs	5
 components/audio_transcoder/src/ffmpeg.rs	2
 components/audio_transcoder/src/lib.rs	26
 components/audio_transcoder/src/quality.rs	22

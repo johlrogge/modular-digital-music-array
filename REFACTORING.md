@@ -122,7 +122,7 @@ cargo build -p playback-engine
 **Public interface to expose:**
 ```rust
 pub struct Resampler { ... }
-// methods: new(), process_segment()
+// methods: new(), process(), flush()
 ```
 
 **Steps:**
