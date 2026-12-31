@@ -9,6 +9,8 @@ Joakim (2048, 2026-12-31): "Some files, probably mp3s sound terrible. Examples: 
 
 Joakim (2063): heard on `dudemusic.local`, played by its own deck; it sounds "scratcy roboty", which he thinks is MP3 decoding. Read-only ssh there is OK once he gives the sandbox access to it.
 
+Joakim (2069): dudemusic is the beta tester's node, like production: updated only through its Updates page, never by a deploy recipe.
+
 Done when the cause is found on the tracks named and fixed, proved by a test that fails on it before the fix, and the tracks sound right on the node.
 
 ## Likely cause (read from the code, 2026-12-31, not yet run)
