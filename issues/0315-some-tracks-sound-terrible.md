@@ -27,3 +27,7 @@ Fix: the resampler keeps a partial chunk between calls and resamples only whole 
 ## Merged (2026-12-31, c21b927f)
 
 The fix is in develop: `audio_resampler` resamples only whole chunks, keeps the partial one between calls, and flushes the tail at the end. It drops no start delay, because rubato 0.15's `SincFixedIn` adds none (its `output_delay()` of 139 frames doesn't describe it). Tests through `DecoderLoop` with 1152-frame packets at 44.1 → 48 kHz failed before the fix (1.33× too long, the sine off by 0.848) and pass after it; the timing and tail tests fail against the broken variants. Reviewed to merge, gate green. Left: audio deployed on a node, and Joakim listening to tixotrop and strumpbyten.
+
+## Hotfix 0.69.2 (2026-12-31)
+
+With Joakim's OK (Ludwig 2070, 2075), the fix alone went out as hotfix 0.69.2: merged to master, tagged v0.69.2, back-merged to develop. Left: Joakim pushes master, develop and the tag; CI publishes the packages; stage2, then dudemusic, update through their Updates pages; Joakim listens to tixotrop and strumpbyten.
